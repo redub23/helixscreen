@@ -24,6 +24,10 @@ jobs:
         with:
           fetch-depth: 0
           submodules: false
+          # Upstream merges usually touch .github/workflows, which the default
+          # GITHUB_TOKEN may not push. SYNC_TOKEN is a fine-grained token with
+          # Contents, Pull requests and Workflows read/write on this repo.
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Configure Git
         run: |
@@ -71,7 +75,7 @@ jobs:
         if: steps.check.outputs.has_changes == 'true'
         uses: peter-evans/create-pull-request@v6
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
           base: main
           branch: automated-upstream-sync
           title: "chore(upstream): sync prestonbrown/helixscreen ${{ steps.check.outputs.upstream_version }} (${{ steps.check.outputs.upstream_sha }})"
