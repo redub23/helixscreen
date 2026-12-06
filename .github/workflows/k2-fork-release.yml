@@ -136,9 +136,11 @@ jobs:
         echo "zip=$zip" >> "$GITHUB_OUTPUT"
         echo "tar=$tar" >> "$GITHUB_OUTPUT"
 
+    # The release creates its tag, and GitHub refuses the workflow token a new
+    # ref whose history touches .github/workflows/; SYNC_TOKEN carries that scope.
     - name: Publish GitHub release
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
         VERSION: ${{ steps.version.outputs.version }}
         NOTES: ${{ inputs.notes }}
       run: |
