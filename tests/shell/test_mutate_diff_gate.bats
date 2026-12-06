@@ -449,6 +449,61 @@ SUITE
     done
 }
 
+# The run's own cap, not the suite's timeout: --max-minutes stops a suite that is
+# still running, and its runner and the child the runner spawned die with it.
+stub_tests_that_outlast_the_cap() {
+    cat > "$WORK/build/bin/helix-tests" <<'SUITE'
+#!/usr/bin/env bash
+grep -q NEW_BEHAVIOR src/feature.cpp && grep -qs NEW_BEHAVIOR src/second.cpp && exit 0
+echo $$ >> "$PIDS"
+sleep 300 >/dev/null 2>&1 &
+echo $! >> "$PIDS"
+wait
+SUITE
+    chmod +x "$WORK/build/bin/helix-tests"
+}
+
+assert_all_dead() {
+    [ -s "$PIDS" ] || fail "the suite never ran the mutant"
+    for p in $(cat "$PIDS"); do
+        n=0
+        while kill -0 "$p" 2>/dev/null && [ "$n" -lt 50 ]; do
+            sleep 0.1; n=$((n + 1))
+        done
+        if kill -0 "$p" 2>/dev/null; then kill -9 "$p"; fail "pid $p outlived the --max-minutes stop"; fi
+    done
+}
+
+@test "the time cap stops a running suite and the child it spawned" {
+    export PIDS="$BATS_TEST_TMPDIR/suite-pids"
+    printf 'int g() { return 1; }  // NEW_BEHAVIOR\n' > "$WORK/src/second.cpp"
+    stub_tests_that_outlast_the_cap
+    SECONDS=0
+    run mutate --max-minutes 0.1 --timeout 600
+    [ "$SECONDS" -lt 60 ] || fail "the run waited ${SECONDS}s for the suite the cap stopped"
+    [ "$status" -eq 3 ] || fail "$output"
+    contains "UNEXAMINED    src/feature.cpp:1" "$output"
+    assert_all_dead
+}
+
+@test "the time cap stops a running suite in a worker copy too" {
+    export PIDS="$BATS_TEST_TMPDIR/suite-pids"
+    printf 'int g() { return 1; }\n' > "$WORK/src/second.cpp"
+    git -C "$WORK" add src/second.cpp
+    git -C "$WORK" commit -qm second -- src/second.cpp
+    BASE=$(git -C "$WORK" rev-parse HEAD)
+    printf 'int g() { return 2; }  // NEW_BEHAVIOR\n' > "$WORK/src/second.cpp"
+    stub_tests_that_outlast_the_cap
+    SECONDS=0
+    MUTATE_DIFF_PLAIN_COPY=1 run mutate --max-minutes 0.1 --timeout 600 --workers 2
+    [ "$SECONDS" -lt 60 ] || fail "the run waited ${SECONDS}s for the suite the cap stopped"
+    [ "$status" -eq 3 ] || fail "$output"
+    contains "2 workers, each in a copy of the tree" "$output"
+    contains "UNEXAMINED    src/feature.cpp:1" "$output"
+    contains "UNEXAMINED    src/second.cpp:1" "$output"
+    assert_all_dead
+}
+
 @test "a suite that outruns the limit once is judged by its re-run, not killed" {
     cat > "$WORK/build/bin/helix-tests" <<'SUITE'
 #!/usr/bin/env bash
@@ -732,10 +787,9 @@ EOF
 # A `data` hunk is visible with no build -- the binary reads ui_xml/ off the
 # source tree -- but the suite that judges it is still a compiled program, so
 # every catch2 run has to answer for the binary whether or not this hunk paid
-# for a build. The binary can be absent without this run having removed it:
-# `make test-build` drops it in prune-orphan-test-objs, a sibling prerequisite
-# of the link rather than a step before it, so a peer make in the same tree
-# removes what this one linked and still exits 0.
+# for a build. The binary can be absent without this run having removed it: a
+# peer make in the same tree drops it in prune-orphan-test-objs (whenever a
+# test source is gone) or clean-tests, after this run linked it.
 #
 # The zero-build property is the constraint on the answer. Giving `data` a build
 # would make the suite reachable and cost every XML hunk a compile and a
@@ -976,7 +1030,7 @@ reset_to() {
     # a hunk that removes a declaration its own file still uses. The verdict
     # names the cheap check, so a run says which step reached it.
     stub_tests_that_ignore
-    printf 'import sys\nsys.exit(1)\n' > "$WORK/scripts/syntax_check.py"
+    printf 'import sys\nprint(sys.argv[1] + ": FAILED (1.0s)")\nsys.exit(1)\n' > "$WORK/scripts/syntax_check.py"
 
     run mutate
     contains "uncompilable (syntax)" "$output"
@@ -1014,7 +1068,8 @@ reset_to() {
     git -C "$WORK" add include/feature.h
     git -C "$WORK" commit -qm "add header"
     BASE=$(git -C "$WORK" rev-parse HEAD)
-    printf 'int g(int n);\nint h(int n);\n' > "$WORK/include/feature.h"
+    # An inline body, so the header hunk is behaviour and not declaration-only.
+    printf 'int g(int n);\ninline int h(int n) { return n; }\n' > "$WORK/include/feature.h"
     printf 'int f(int n) {\n    return n + 3;\n}\n' > "$WORK/src/feature.cpp"
 
     run mutate --list-only
@@ -1026,10 +1081,9 @@ reset_to() {
     [ "$cpp_at" -lt "$hdr_at" ]
 }
 
-@test "an include-only hunk is skipped, not reported as a survivor" {
-    # An include has no behaviour to detect, and reverting one usually still
-    # compiles because the symbol arrives transitively - the one hunk shape
-    # guaranteed to cost a full build and come back SURVIVED.
+@test "an include-only hunk is mutated, not skipped" {
+    # A dropped include can flip an #if, change which overload a call picks
+    # (<cmath> abs) or lose a specialisation, and still compile.
     stub_tests_that_ignore
     reset_to 'int f(int n) {
     return n + 1;
@@ -1040,9 +1094,8 @@ int f(int n) {
 }
 '
     run mutate
-    [ "$status" -eq 0 ]
-    contains "include only" "$output"
-    [[ "$output" != *"SURVIVED"* ]]
+    [[ "$output" != *"declaration-only"* ]] || false
+    contains "SURVIVED" "$output"
 }
 
 @test "an include riding along with a code change is still mutated" {
@@ -1058,7 +1111,7 @@ int f(int n) {
 }
 '
     run mutate
-    [[ "$output" != *"include only"* ]]
+    [[ "$output" != *"declaration-only"* ]]
 }
 
 @test "a whitespace-only hunk is skipped" {

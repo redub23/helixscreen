@@ -13,21 +13,22 @@
  * second box has a sensor and whose first does not showed "42%" with the row
  * hidden, and the reverse pairing showed an empty row for a box with no sensor.
  *
- * The fix gives the overlay its own ams_env_overlay_humidity_visible subject,
+ * The overlay has its own ams_env_overlay_humidity_visible subject,
  * set from the shown unit's environment, matching how every other value in that
  * overlay is produced.
  */
 
 #include "ui_ams_environment_overlay.h"
+#include "ui_humidity_drop.h"
 #include "ui_nav_manager.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "ams_types.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
-#include "static_panel_registry.h"
 
 #include <lvgl/lvgl.h>
 
@@ -122,6 +123,7 @@ void reset_overlay_singleton() {
 /// revert of the XML binding pass — the binding is where the bug lived.
 struct HumidityRowState {
     int subject = -1;
+    int drop = 0; ///< the readout drop's reading, tenths of %RH
     bool readout_hidden = true;
     bool comfort_strip_hidden = true;
 };
@@ -129,7 +131,7 @@ struct HumidityRowState {
 bool widget_hidden(LVGLUITestFixture& fixture, const char* name) {
     lv_obj_t* obj = lv_obj_find_by_name(fixture.test_screen(), name);
     REQUIRE(obj != nullptr);
-    return lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return lv_obj_is_hidden(obj);
 }
 
 /// Open the overlay on `unit`, read the humidity state, then tear the push down.
@@ -144,6 +146,8 @@ HumidityRowState humidity_state_for_unit(LVGLUITestFixture& fixture, int unit) {
     HumidityRowState state;
     state.subject = subject_int("ams_env_overlay_humidity_visible");
     state.readout_hidden = widget_hidden(fixture, "humidity_readout");
+    state.drop =
+        helix::ui::humidity_drop_value(lv_obj_find_by_name(fixture.test_screen(), "humidity_drop"));
     state.comfort_strip_hidden = widget_hidden(fixture, "comfort_strip");
 
     NavigationManager::instance().go_back();
@@ -165,11 +169,12 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     REQUIRE(subject_int("ams_env_ind_0_humidity_visible") == 0);
     REQUIRE(subject_int("ams_env_ind_1_humidity_visible") == 1);
 
-    // THE REGRESSION ASSERTION. Pre-fix both widgets were bound to
-    // ams_env_ind_0_humidity_visible, so unit 1's overlay hid a row whose
+    // THE REGRESSION ASSERTION. Binding both widgets to
+    // ams_env_ind_0_humidity_visible would make unit 1's overlay hide a row whose
     // reading ("42%") was right there next to it.
     const HumidityRowState state = humidity_state_for_unit(*this, 1);
     CHECK(state.subject == 1);
+    CHECK(state.drop == 420);
     CHECK_FALSE(state.readout_hidden);
     CHECK_FALSE(state.comfort_strip_hidden);
 
@@ -190,6 +195,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // on, would show an empty humidity row for a box that has no sensor.
     const HumidityRowState state = humidity_state_for_unit(*this, 0);
     CHECK(state.subject == 0);
+    CHECK(state.drop < 0);
     CHECK(state.readout_hidden);
     CHECK(state.comfort_strip_hidden);
 

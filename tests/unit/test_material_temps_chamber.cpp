@@ -16,14 +16,14 @@
  */
 
 #include "ui_settings_material_temps.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "filament_database.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "material_settings_manager.h"
 #include "panel_widget_manager.h"
-#include "static_panel_registry.h"
 #include "temperature_controller.h"
 #include "test_helpers/press_wash_probe.h"
 #include "test_helpers/scoped_shared_resource.h"
@@ -49,7 +49,11 @@ namespace {
 /// test_ams_environment_overlay_zones.cpp).
 void reset_material_temps_singleton() {
     helix::ui::UpdateQueue::instance().drain();
-    StaticPanelRegistry::instance().destroy_all();
+    // destroy_all() hands back the trees its destructors may not delete inside
+    // the window; they belong to this case's screen, so free them here.
+    for (lv_obj_t* orphan : StaticPanelRegistry::instance().destroy_all()) {
+        lv_obj_delete(orphan);
+    }
     helix::ui::UpdateQueue::instance().drain();
 }
 
@@ -72,7 +76,7 @@ lv_obj_t* find_widget(const char* name) {
 }
 
 bool hidden(lv_obj_t* obj) {
-    return obj == nullptr || lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return obj == nullptr || lv_obj_is_hidden(obj);
 }
 
 /// Registers a TemperatureController over this fixture's PrinterState/API as
@@ -111,17 +115,7 @@ void open_abs_edit_view(XMLTestFixture& f) {
 TEST_CASE_METHOD(XMLTestFixture,
                  "Chamber row shows the material's chamber default when a heater exists",
                  "[material_temps][chamber]") {
-    reset_material_temps_singleton();
-    MaterialSettingsManager::instance().clear_override("ABS");
-    set_capability("printer_has_chamber_heater", 1);
-    register_overlay_deps(*this);
-    REQUIRE(register_component("material_temps_overlay"));
-
-    auto& overlay = helix::settings::get_material_temps_overlay();
-    overlay.show(lv_screen_active());
-    helix::ui::UpdateQueue::instance().drain();
-
-    overlay.handle_material_row_clicked("ABS");
+    open_abs_edit_view(*this);
 
     lv_obj_t* chamber_input = find_widget("edit_chamber_temp");
     REQUIRE(chamber_input != nullptr);
@@ -136,16 +130,8 @@ TEST_CASE_METHOD(XMLTestFixture,
 TEST_CASE_METHOD(XMLTestFixture,
                  "Saving the edit view persists a chamber override find_material applies",
                  "[material_temps][chamber]") {
-    reset_material_temps_singleton();
-    MaterialSettingsManager::instance().clear_override("ABS");
-    set_capability("printer_has_chamber_heater", 1);
-    register_overlay_deps(*this);
-    REQUIRE(register_component("material_temps_overlay"));
-
+    open_abs_edit_view(*this);
     auto& overlay = helix::settings::get_material_temps_overlay();
-    overlay.show(lv_screen_active());
-    helix::ui::UpdateQueue::instance().drain();
-    overlay.handle_material_row_clicked("ABS");
 
     lv_obj_t* chamber_input = find_widget("edit_chamber_temp");
     REQUIRE(chamber_input != nullptr);
@@ -217,58 +203,103 @@ TEST_CASE_METHOD(XMLTestFixture, "Chamber row is absent when the printer has no 
     reset_material_temps_singleton();
 }
 
-// The layout-variant files the app loads at 480x272 (micro) and 272x480
-// (micro_portrait) reflow the temperature inputs to two rows of two; a
-// four-across row cannot fit those screens. Pins the reflow's structure.
+// At 272x480 (micro portrait) the five inputs wrap three to a row: the columns
+// carry a 30% min-width bound there, and four of those cannot share a row, so
+// the form keeps two rows. 480x272 keeps one row, which the form needs to fit
+// 272px of height.
 namespace {
 
-void check_two_by_two_reflow(const char* variant_path, XMLTestFixture& f) {
-    reset_material_temps_singleton();
-    MaterialSettingsManager::instance().clear_override("ABS");
-    set_capability("printer_has_chamber_heater", 1);
-    register_overlay_deps(f);
-    REQUIRE(lv_xml_register_component_from_file(variant_path) == LV_RESULT_OK);
+int32_t input_top(lv_obj_t* obj) {
+    lv_area_t area;
+    lv_obj_get_coords(obj, &area);
+    return area.y1;
+}
 
-    auto& overlay = helix::settings::get_material_temps_overlay();
-    overlay.show(lv_screen_active());
-    helix::ui::UpdateQueue::instance().drain();
-    overlay.handle_material_row_clicked("ABS");
+void check_temp_rows(XMLTestFixture& f, int32_t screen_w, int32_t screen_h, bool wrapped) {
+    lv_display_t* disp = lv_display_get_default();
+    REQUIRE(disp != nullptr);
 
-    lv_obj_t* nozzle_min = find_widget("edit_nozzle_min");
-    lv_obj_t* chamber_input = find_widget("edit_chamber_temp");
-    REQUIRE(nozzle_min != nullptr);
-    REQUIRE(chamber_input != nullptr);
+    {
+        ScopedResolution res(disp, screen_w, screen_h);
+        theme_manager_refresh_layout_constants(disp);
 
-    lv_obj_t* nozzle_row = lv_obj_get_parent(lv_obj_get_parent(nozzle_min));
-    lv_obj_t* chamber_row = lv_obj_get_parent(lv_obj_get_parent(chamber_input));
-    REQUIRE(nozzle_row != nullptr);
-    REQUIRE(chamber_row != nullptr);
-    CHECK(nozzle_row != chamber_row);
-    CHECK_FALSE(hidden(lv_obj_get_parent(chamber_input)));
+        reset_material_temps_singleton();
+        MaterialSettingsManager::instance().clear_override("ABS");
+        set_capability("printer_has_chamber_heater", 1);
+        register_overlay_deps(f);
+        REQUIRE(lv_xml_register_component_from_file("A:ui_xml/material_temps_overlay.xml") ==
+                LV_RESULT_OK);
 
-    MaterialSettingsManager::instance().clear_override("ABS");
-    reset_material_temps_singleton();
-    // Restore the standard component registration for any case that follows.
-    REQUIRE(lv_xml_register_component_from_file("A:ui_xml/material_temps_overlay.xml") ==
-            LV_RESULT_OK);
+        auto& overlay = helix::settings::get_material_temps_overlay();
+        overlay.show(lv_screen_active());
+        helix::ui::UpdateQueue::instance().drain();
+        overlay.handle_material_row_clicked("ABS");
+        lv_obj_update_layout(lv_screen_active());
+
+        lv_obj_t* nozzle_min = find_widget("edit_nozzle_min");
+        lv_obj_t* nozzle_max = find_widget("edit_nozzle_max");
+        lv_obj_t* bed = find_widget("edit_bed_temp");
+        lv_obj_t* chamber = find_widget("edit_chamber_temp");
+        REQUIRE(nozzle_min != nullptr);
+        REQUIRE(nozzle_max != nullptr);
+        REQUIRE(bed != nullptr);
+        REQUIRE(chamber != nullptr);
+        CHECK_FALSE(hidden(lv_obj_get_parent(chamber)));
+
+        lv_obj_t* flow = find_widget("edit_max_flow");
+        REQUIRE(flow != nullptr);
+        CHECK(input_top(nozzle_max) == input_top(nozzle_min));
+        CHECK(input_top(bed) == input_top(nozzle_min));
+        if (wrapped) {
+            CHECK(input_top(chamber) > input_top(nozzle_min));
+        } else {
+            CHECK(input_top(chamber) == input_top(nozzle_min));
+        }
+        CHECK(input_top(flow) == input_top(chamber));
+
+        MaterialSettingsManager::instance().clear_override("ABS");
+        reset_material_temps_singleton();
+    }
+    theme_manager_refresh_layout_constants(disp);
 }
 
 } // namespace
 
-TEST_CASE_METHOD(XMLTestFixture, "Micro variant reflows the temp inputs to two rows of two",
+TEST_CASE_METHOD(XMLTestFixture, "Micro landscape keeps the temp inputs on one row",
                  "[material_temps][chamber]") {
-    check_two_by_two_reflow("A:ui_xml/micro/material_temps_overlay.xml", *this);
+    check_temp_rows(*this, 480, 272, false);
 }
 
-TEST_CASE_METHOD(XMLTestFixture,
-                 "Micro-portrait variant reflows the temp inputs to two rows of two",
+// The header's back button carries ui_breakpoint style observers that
+// unsubscribe from its delete event; an overlay that strips the button's
+// events leaves them to fire on the next breakpoint change, into freed memory.
+TEST_CASE_METHOD(XMLTestFixture, "Destroying the overlay releases its ui_breakpoint observers",
                  "[material_temps][chamber]") {
-    check_two_by_two_reflow("A:ui_xml/micro_portrait/material_temps_overlay.xml", *this);
+    lv_subject_t* breakpoint = lv_xml_get_subject(nullptr, "ui_breakpoint");
+    REQUIRE(breakpoint != nullptr);
+    // The first overlay built in a process also adds the XML engine's own
+    // observers for the component's <subject_expr> definitions that read
+    // ui_breakpoint. They live as long as the component's scope, so the
+    // baseline has to hold them: open one before measuring.
+    open_abs_edit_view(*this);
+    reset_material_temps_singleton();
+    const uint32_t baseline = lv_ll_get_len(&breakpoint->subs_ll);
+
+    open_abs_edit_view(*this);
+    REQUIRE(lv_ll_get_len(&breakpoint->subs_ll) > baseline);
+
+    MaterialSettingsManager::instance().clear_override("ABS");
+    reset_material_temps_singleton();
+    CHECK(lv_ll_get_len(&breakpoint->subs_ll) == baseline);
 }
 
-// TINY (480x320) and TINY_PORTRAIT (320x480) have no ui_xml/tiny*/ override, so
-// LayoutManager::variant_chain() falls through to this base file's own
-// four-across row. Each column fills its own share of the row instead of
+TEST_CASE_METHOD(XMLTestFixture, "Micro-portrait wraps the inputs to two rows of three and two",
+                 "[material_temps][chamber]") {
+    check_temp_rows(*this, 272, 480, true);
+}
+
+// TINY (480x320) and TINY_PORTRAIT (320x480) keep this file's four-across
+// row. Each column fills its own share of the row instead of
 // carrying a fixed input width, so the row has to shrink with the screen
 // rather than overflow it (prestonbrown/helixscreen#1263).
 namespace {
@@ -312,6 +343,8 @@ void check_row_fits_at(XMLTestFixture& f, int32_t screen_w, int32_t screen_h) {
         lv_obj_t* chamber_input = find_widget("edit_chamber_temp");
         REQUIRE(chamber_input != nullptr);
         CHECK_FALSE(hidden(lv_obj_get_parent(chamber_input)));
+        // One row here: the micro wrap above must not reach the tiny tiers.
+        CHECK(input_top(chamber_input) == input_top(find_widget("edit_nozzle_min")));
 
         // Checked per column, not just against the row's trailing edge: flex_grow
         // divides the row evenly regardless of a child's own declared width, so a
@@ -641,7 +674,7 @@ TEST_CASE("fr nozzle range key carries its intended value in the loaded catalog"
     std::ifstream catalog("ui_xml/translations/fr.xml");
     REQUIRE(catalog.is_open());
 
-    const std::string needle = "<translation tag=\"Nozzle temp must be 100-%d°C\" fr=\"";
+    const std::string needle = "<translation tag=\"Nozzle temp must be %d-%s\" fr=\"";
     bool found = false;
     std::string line;
     while (std::getline(catalog, line)) {
@@ -653,7 +686,7 @@ TEST_CASE("fr nozzle range key carries its intended value in the loaded catalog"
         const auto value_end = line.find("\"/>", pos + needle.size());
         REQUIRE(value_end != std::string::npos);
         CHECK(line.substr(pos + needle.size(), value_end - pos - needle.size()) ==
-              "La température de la buse doit être entre 100 et %d°C");
+              "La température de la buse doit être entre %d et %s");
     }
     REQUIRE(found);
 }
@@ -680,6 +713,21 @@ TEST_CASE_METHOD(XMLTestFixture,
     REQUIRE(lv_subject_get_int(editing) == 0);
     lv_obj_send_event(row, LV_EVENT_CLICKED, nullptr);
     CHECK(lv_subject_get_int(editing) == 1);
+
+    reset_material_temps_singleton();
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "The header's back button leaves the edit view for the list",
+                 "[material_temps]") {
+    open_abs_edit_view(*this);
+    lv_obj_t* edit_view = find_widget("material_edit_view");
+    REQUIRE_FALSE(hidden(edit_view));
+    REQUIRE(hidden(find_widget("material_list_view")));
+
+    lv_obj_send_event(find_widget("back_button"), LV_EVENT_CLICKED, nullptr);
+
+    CHECK(hidden(edit_view));
+    CHECK_FALSE(hidden(find_widget("material_list_view")));
 
     reset_material_temps_singleton();
 }

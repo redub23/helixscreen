@@ -7,11 +7,11 @@
  *
  * Run with: ./build/bin/helix-tests "[filament][op_slot]"
  *
- * Regression guard for prestonbrown/helixscreen#1065: on a single-extruder
- * multi-lane AMS (AD5X native ZMOD IFS) the backend never populates
- * tool_to_slot_map, so the old fallback collapsed the slot to the tool index
- * (0) and read slot 0's load-state — wrongly greying Unload while a *different*
- * lane was loaded to the toolhead. The loaded lane must come from current_slot.
+ * prestonbrown/helixscreen#1065: on a single-extruder multi-lane AMS (AD5X
+ * native ZMOD IFS) the backend never populates tool_to_slot_map, so a fallback
+ * that collapses the slot to the tool index (0) reads slot 0's load-state and
+ * wrongly greys Unload while a *different* lane is loaded to the toolhead. The
+ * loaded lane must come from current_slot.
  */
 
 #include "../test_helpers/print_state_test_drivers.h"
@@ -80,6 +80,30 @@ TEST_CASE("Single tool, nothing loaded → -1 (Unload stays disabled)", "[filame
     CHECK(resolve_op_button_slot(sys, /*selected_tool=*/0, /*tool_count=*/1) == -1);
 }
 
+TEST_CASE("AD5X IFS module: an unaccounted toolhead resolves to the active head, not the "
+          "selected tool's lane",
+          "[filament][op_slot][1324]") {
+    // Live AD5X (standalone IFS module): four virtual tools with an identity
+    // tool->slot map, filament at the toolhead, and no lane claiming it
+    // (ifs_loaded=0, current_slot=-1). The dropdown always names a tool, so the
+    // map alone hands back that tool's lane, which is not the one in the nozzle.
+    AmsSystemInfo sys = make_sys(/*tool_map=*/{0, 1, 2, 3}, /*current_slot=*/-1);
+    for (int tool = 0; tool < 4; ++tool) {
+        CAPTURE(tool);
+        CHECK(resolve_op_button_slot(sys, tool, /*tool_count=*/4,
+                                     /*toolhead_unaccounted=*/true) == helix::ui::kActiveHeadSlot);
+        CHECK(resolve_op_button_slot(sys, tool, /*tool_count=*/4,
+                                     /*toolhead_unaccounted=*/false) == tool);
+    }
+}
+
+TEST_CASE("An unaccounted toolhead never outranks the bypass spool", "[filament][op_slot][1324]") {
+    AmsSystemInfo sys =
+        make_sys(/*tool_map=*/{0, 1, 2, 3}, /*current_slot=*/helix::ui::kExternalSpoolSlot);
+    CHECK(resolve_op_button_slot(sys, /*selected_tool=*/0, /*tool_count=*/4,
+                                 /*toolhead_unaccounted=*/true) == helix::ui::kExternalSpoolSlot);
+}
+
 TEST_CASE("Toolchanger: multi-tool, no map → tool index == slot index", "[filament][op_slot]") {
     // A real toolchanger must keep per-tool selection: selecting tool 2 gates on
     // slot 2, NOT on current_slot (which is the *active* tool's lane).
@@ -122,13 +146,13 @@ TEST_CASE("Bypass: the external spool outranks any tool->slot map", "[filament][
     // a lane; no map entry can describe it, so it has to short-circuit.
     AmsSystemInfo bypassed = make_sys(/*tool_map=*/{0, 1, 2, 3}, /*current_slot=*/-2);
     CHECK(resolve_op_button_slot(bypassed, /*selected_tool=*/0, /*tool_count=*/1) ==
-          helix::ui::EXTERNAL_SPOOL_SLOT);
+          helix::ui::kExternalSpoolSlot);
 
     // AFC/Happy Hare reach the same sentinel by a different road (bypass_state /
     // the selector position), and a non-identity remap must not rescue a lane.
     AmsSystemInfo remapped = make_sys(/*tool_map=*/{3, 2, 1, 0}, /*current_slot=*/-2);
     CHECK(resolve_op_button_slot(remapped, /*selected_tool=*/0, /*tool_count=*/4) ==
-          helix::ui::EXTERNAL_SPOOL_SLOT);
+          helix::ui::kExternalSpoolSlot);
 
     // The guard rail: with bypass OFF the map still wins, exactly as before.
     // This is the BoxTurtle contract above and must not become collateral.
@@ -141,10 +165,10 @@ TEST_CASE("Bypass: the external spool outranks any tool->slot map", "[filament][
     CHECK(resolve_op_button_slot(nothing, /*selected_tool=*/0, /*tool_count=*/1) == -1);
 }
 
-// Snapmaker U1 regression guard (commit 504905a2 "Unload visits T0 first").
+// Snapmaker U1: unload must not visit T0 first.
 // U1 = 4 virtual tools T0..T3 with an identity tool->slot map
 // (ams_backend_snapmaker.cpp), current_slot == current_tool == the picked-up
-// toolhead. The original bug came from a stuck current_slot == -1 forcing a
+// toolhead. A stuck current_slot == -1 would force a
 // bare-default (T0) unload. Resolving the op slot from the dropdown-selected
 // tool through the identity map must (a) match current_slot in steady state
 // and (b) STILL yield the selected tool even when current_slot is stuck at -1,
@@ -173,7 +197,7 @@ TEST_CASE("Panel op-target contract: Load follows the dropdown, Unload gated on 
     auto only_slot3_loaded = [](int s) { return s == 3; };
 
     // BoxTurtle: T0 selected while lane4 (slot 3) is loaded. Load targets slot 0
-    // (the selection), NOT the loaded slot 3 — the exact bug this fix closes.
+    // (the selection), NOT the loaded slot 3.
     AmsSystemInfo bt = make_sys(/*tool_map=*/{0, 1, 2, 3}, /*current_slot=*/3);
     CHECK(panel_load_target(bt, /*T0=*/0, /*tool_count=*/4) == 0);
     // Unload of T0 is refused (slot 0 not loaded → button greyed); Unload of T3
@@ -191,9 +215,7 @@ TEST_CASE("Panel op-target contract: Load follows the dropdown, Unload gated on 
     CHECK(panel_load_target(make_sys(/*tool_map=*/{}, /*current_slot=*/-1), /*T0=*/0, 1) == -1);
 }
 
-// ---------------------------------------------------------------------------
-// Print-state gating (bundle JX2FVRB9, bundle XWPBR2DX)
-// ---------------------------------------------------------------------------
+// Print-state gating
 //
 // Load/Unload both run through AmsSubscriptionBackend::check_preconditions(true)
 // -> refuse_if_printing(). The panel gated on load state alone, so during a
@@ -329,7 +351,7 @@ TEST_CASE("compute_machine_op_gating: Reset greys per backend, Check slots alway
     // answer about its own reset G-code.
     auto sidebar = [](PrintState lifecycle, bool self_homes, bool reset_moves_filament) {
         return compute_machine_op_gating(print_blocks_filament_op(lifecycle, self_homes),
-                                         reset_moves_filament);
+                                         reset_moves_filament, /*unit_offline=*/false);
     };
 
     SECTION("an idle machine gates nothing, whatever the backend claims") {
@@ -520,7 +542,7 @@ TEST_CASE("compute_op_button_gating: cold lane ops survive a print, heated Unloa
 // Note the two halves of that report. Before, the button was live and the op was
 // refused. Now the button is live *and the op succeeds*, because a paused unload
 // is permitted on every backend but AD5X — so the gate must not simply become
-// "grey it whenever print_active", or the fix would be invisible.
+// "grey it whenever print_active", or the allowed cases would be invisible.
 //
 // Mutation check: hardcode unload_is_cold_lane_op = true in
 // build_unload_gating_state() and the PRINTING cases fail; feed the raw
@@ -593,8 +615,9 @@ TEST_CASE("build_external_spool_gating_state: the bypass spool's fixed answers",
                     .slot_has_filament.has_value());
     CHECK_FALSE(bypass(false, false, false, false, false).load_disabled);
 
-    // Loaded: nothing to load into, something to unload.
-    CHECK(bypass(true, false, false, false, false).load_disabled);
+    // Loaded: Load stays live, since the toolhead sensor seeing the strand does
+    // not put it at the nozzle; and there is something to unload.
+    CHECK_FALSE(bypass(true, false, false, false, false).load_disabled);
     CHECK_FALSE(bypass(true, false, false, false, false).unload_disabled);
     CHECK(bypass(false, false, false, false, false).unload_disabled);
 

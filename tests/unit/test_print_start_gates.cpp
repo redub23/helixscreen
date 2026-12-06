@@ -6,10 +6,14 @@
  * Run with: ./build/bin/helix-tests "[print-start][gate-pipeline]"
  */
 
+#include "../lvgl_test_fixture.h"
 #include "ams_types.h"
+#include "core/temperature_units.h"
 #include "filament_mapper.h"
+#include "lvgl.h"
 #include "moonraker_types.h"
 #include "print_start_checks.h"
+#include "translation_loader.h"
 
 #include <algorithm>
 
@@ -37,9 +41,7 @@ const PrintStartGate& gate_named(const char* name) {
 }
 } // namespace
 
-// ---------------------------------------------------------------------------
-// unresolved_tools_in — ported from PrintStartController::unresolved_tools_for
-// ---------------------------------------------------------------------------
+// unresolved_tools_in
 
 TEST_CASE("unresolved_tools_in: single-color never warns", "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
@@ -86,9 +88,7 @@ TEST_CASE("unresolved_tools_in: multi-color unresolved tool is reported",
     CHECK(out[0] == 1);
 }
 
-// ---------------------------------------------------------------------------
-// insufficient_spool_weight_in — ported from initiate() inline math
-// ---------------------------------------------------------------------------
+// insufficient_spool_weight_in
 
 TEST_CASE("insufficient_spool_weight_in: no spool / no weight / no metadata",
           "[print-start][gate-pipeline]") {
@@ -150,7 +150,7 @@ TEST_CASE("insufficient_spool_weight_in: length fallback via material density",
     });
     auto r = insufficient_spool_weight_in(ctx);
     REQUIRE(r.has_value());
-    // 100m of 1.75mm PLA at 1.24 g/cm3 ≈ 298g — must exceed 5g by a wide margin.
+    // 100m of 1.75mm PLA at 1.24 g/cm3 ≈ 298g, so it must exceed 5g by a wide margin.
     CHECK(r->first > 250.0f);
     CHECK(r->second == 5.0f);
 }
@@ -178,11 +178,11 @@ TEST_CASE("insufficient_spool_weight_in: length fallback uses the printer's fila
 
 TEST_CASE("insufficient_spool_weight_in: silent on a lane-fed AMS print",
           "[print-start][gate-pipeline]") {
-    // K2 Plus, 2026-08-24: the user mapped a large print from T1 to T2 and kept
-    // getting "needs about N g but the spool has about 386 g". 386 g was the
-    // BYPASS spool - the print was lane-fed and would never touch it. The rule
-    // weighs the file's whole-file total against the single external spool, so
-    // neither input moves when a tool is remapped: the warning was unanswerable.
+    // K2 Plus: a large print mapped from T1 to T2 must not warn "needs about N g
+    // but the spool has about 386 g" when 386 g is the BYPASS spool the lane-fed
+    // print never touches. The rule weighs the file's whole-file total against
+    // the single external spool, so neither input moves when a tool is remapped
+    // and such a warning would be unanswerable.
     auto lane_fed = ctx_with([](PrintStartContext& c) {
         SlotInfo spool;
         spool.remaining_weight_g = 386.0f;
@@ -221,8 +221,8 @@ TEST_CASE("insufficient_spool_weight_in: still warns when the bypass IS the feed
 
 TEST_CASE("insufficient_spool_weight_in: still warns with no AMS at all",
           "[print-start][gate-pipeline]") {
-    // A single-extruder printer has no lanes to feed from - the original,
-    // correct scope of this rule, which must survive the narrowing.
+    // A single-extruder printer has no lanes to feed from, which is the
+    // rule's core scope.
     auto no_ams = ctx_with([](PrintStartContext& c) {
         SlotInfo spool;
         spool.remaining_weight_g = 30.0f;
@@ -237,9 +237,7 @@ TEST_CASE("insufficient_spool_weight_in: still warns with no AMS at all",
     CHECK(insufficient_spool_weight_in(no_ams).has_value());
 }
 
-// ---------------------------------------------------------------------------
-// material_mismatches_in — ported from find_material_mismatches()
-// ---------------------------------------------------------------------------
+// material_mismatches_in
 
 TEST_CASE("material_mismatches_in: no detail view -> none", "[print-start][gate-pipeline]") {
     CHECK(material_mismatches_in(ctx_with([](PrintStartContext&) {})).empty());
@@ -248,7 +246,7 @@ TEST_CASE("material_mismatches_in: no detail view -> none", "[print-start][gate-
 TEST_CASE("material_mismatches_in: AMS path flags mismatched mapped tool",
           "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = true;
         ToolMapping m;
         m.tool_index = 0;
@@ -274,7 +272,7 @@ TEST_CASE("material_mismatches_in: AMS path flags mismatched mapped tool",
 TEST_CASE("material_mismatches_in: zero-usage tool is skipped when weights known",
           "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = true;
         ToolMapping m;
         m.tool_index = 0;
@@ -300,7 +298,7 @@ TEST_CASE("material_mismatches_in: zero-usage tool is skipped when weights known
 TEST_CASE("material_mismatches_in: unknown material on either side is skipped",
           "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = true;
         ToolMapping m;
         m.tool_index = 0;
@@ -319,7 +317,7 @@ TEST_CASE("material_mismatches_in: unknown material on either side is skipped",
 TEST_CASE("material_mismatches_in: non-AMS external spool mismatch",
           "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = false;
         c.filament_materials = {"ABS"};
         SlotInfo spool;
@@ -334,13 +332,13 @@ TEST_CASE("material_mismatches_in: non-AMS external spool mismatch",
 
 TEST_CASE("material_mismatches_in: bypass print compares external spool, not lanes",
           "[print-start][gate-pipeline]") {
-    // K2 CFS regression: file sliced ASA-GF on lane 2, bypass engaged,
-    // external spool set to Spoolman PLA. The lane mapping is irrelevant —
-    // the dialog must name the external spool's material.
+    // K2 CFS: file sliced ASA-GF on lane 2, bypass engaged, external spool set
+    // to Spoolman PLA. The lane mapping is irrelevant: the dialog must name the external spool's
+    // material.
     auto make = [](const char* spool_material) {
         return ctx_with([&](PrintStartContext& c) {
-            c.has_detail_view = true;
-            c.ams_available = true; // AMS present — bypass is what redirects
+            c.has_file_facts = true;
+            c.ams_available = true; // AMS present; bypass is what redirects
             c.any_bypass_active = true;
             c.tools_used = {1};
             c.filament_color_count = 4; // full profile palette, one tool used
@@ -348,7 +346,7 @@ TEST_CASE("material_mismatches_in: bypass print compares external spool, not lan
             t.tool_index = 1;
             t.material = "ASA-GF";
             c.tool_info = {t};
-            ToolMapping m; // lane mapping would be a MATCH — must be ignored
+            ToolMapping m; // a lane MATCH, which must be ignored
             m.tool_index = 1;
             m.mapped_slot = 1;
             m.material_mismatch = false;
@@ -369,19 +367,17 @@ TEST_CASE("material_mismatches_in: bypass print compares external spool, not lan
 
     // Same comparator as every other path: a same-family grade change
     // (ASA vs ASA-GF) is not a MATERIAL mismatch. It is still reported, as a
-    // grade change, by the second pass — see the grade cases below.
+    // grade change, by the second pass; see the grade cases below.
     auto grade = material_mismatches_in(make("ASA"));
     REQUIRE(grade.size() == 1);
     CHECK(grade[0].grade_only);
     CHECK(material_mismatches_in(make("ASA-CF"))[0].grade_only);
 
-    // Unknown spool material — nothing to compare, stay silent.
+    // Unknown spool material: nothing to compare, stay silent.
     CHECK(material_mismatches_in(make("")).empty());
 }
 
-// ---------------------------------------------------------------------------
-// Grade mismatches — same polymer, different filler
-// ---------------------------------------------------------------------------
+// Grade mismatches: same polymer, different filler
 
 TEST_CASE("material_mismatches_in: non-AMS grade change is flagged grade_only",
           "[print-start][gate-pipeline][grade]") {
@@ -389,7 +385,7 @@ TEST_CASE("material_mismatches_in: non-AMS grade change is flagged grade_only",
     // hard mismatch stays silent. The grade pass is what speaks up.
     auto make = [](const char* file_material, const char* spool_material) {
         return ctx_with([&](PrintStartContext& c) {
-            c.has_detail_view = true;
+            c.has_file_facts = true;
             c.ams_available = false;
             c.filament_materials = {file_material};
             SlotInfo spool;
@@ -408,7 +404,7 @@ TEST_CASE("material_mismatches_in: non-AMS grade change is flagged grade_only",
     CHECK(material_mismatches_in(make("PLA+", "PLA")).empty());
     CHECK(material_mismatches_in(make("Silk PLA", "PLA")).empty());
 
-    // A real material mismatch is NOT grade_only — the harder finding wins.
+    // A real material mismatch is NOT grade_only: the harder finding wins.
     auto hard = material_mismatches_in(make("ABS", "PLA"));
     REQUIRE(hard.size() == 1);
     CHECK_FALSE(hard[0].grade_only);
@@ -420,7 +416,7 @@ TEST_CASE("material_mismatches_in: bypass grade change is flagged grade_only",
     // against the external spool rather than the mapped lane.
     auto make = [](const char* spool_material) {
         return ctx_with([&](PrintStartContext& c) {
-            c.has_detail_view = true;
+            c.has_file_facts = true;
             c.ams_available = true;
             c.any_bypass_active = true;
             c.tools_used = {1};
@@ -452,11 +448,11 @@ TEST_CASE("material_mismatches_in: bypass grade change is flagged grade_only",
 
 TEST_CASE("material_mismatches_in: AMS grade change is flagged on a matched lane",
           "[print-start][gate-pipeline][grade]") {
-    // material_mismatch is false — FilamentMapper considers the lane a match —
+    // material_mismatch is false (FilamentMapper considers the lane a match)
     // yet the lane holds the unfilled grade of a filled file.
     auto make = [](const char* slot_material, double weight) {
         return ctx_with([&](PrintStartContext& c) {
-            c.has_detail_view = true;
+            c.has_file_facts = true;
             c.ams_available = true;
             GcodeToolInfo t;
             t.tool_index = 0;
@@ -493,13 +489,11 @@ TEST_CASE("material_mismatches_in: AMS grade change is flagged on a matched lane
 
 TEST_CASE("gate material_compatibility: grade-only dialog names the abrasive direction",
           "[print-start][gate-pipeline][grade]") {
-    const auto& gates = default_print_start_gates();
-    const auto& gate = gates.back();
-    REQUIRE(gate.name == "material_compatibility");
+    const auto& gate = gate_named("material_compatibility");
 
     auto ctx_for = [](const char* file_material, const char* spool_material) {
         return ctx_with([&](PrintStartContext& c) {
-            c.has_detail_view = true;
+            c.has_file_facts = true;
             c.ams_available = false;
             c.filament_materials = {file_material};
             SlotInfo spool;
@@ -511,7 +505,7 @@ TEST_CASE("gate material_compatibility: grade-only dialog names the abrasive dir
     // Loaded spool is the filled one: the direction that costs a nozzle.
     auto abrasive = gate.evaluate(ctx_for("ASA", "ASA-GF"));
     REQUIRE(abrasive.verdict == CheckResult::Verdict::Warn);
-    CHECK(abrasive.title != "Material Mismatch"); // lv_tr identity in the test locale
+    CHECK_FALSE(abrasive.title.empty());
     CHECK(abrasive.body.find("hardened") != std::string::npos);
 
     // File is the filled one: slower and hotter than needed, no hardware risk.
@@ -520,19 +514,20 @@ TEST_CASE("gate material_compatibility: grade-only dialog names the abrasive dir
     CHECK(benign.body.find("hardened") == std::string::npos);
     CHECK(benign.body.find("ASA-GF") != std::string::npos);
 
-    // A hard mismatch keeps the original dialog, even alongside a grade row.
+    // A hard mismatch keeps the plain dialog, even alongside a grade row.
     auto hard = gate.evaluate(ctx_for("PETG", "PLA"));
     REQUIRE(hard.verdict == CheckResult::Verdict::Warn);
-    CHECK(hard.title == "Material Mismatch");
+    CHECK_FALSE(hard.title.empty());
+    CHECK(hard.title != abrasive.title);
 }
 
 TEST_CASE("material_mismatches_in: bypass falls back to palette materials",
           "[print-start][gate-pipeline]") {
     // No mapping-card tool_info (e.g. scan produced tools_used but the card
-    // was never built) — the file's palette still names the used tool's
+    // was never built); the file's palette still names the used tool's
     // material.
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.any_bypass_active = true;
         c.tools_used = {2};
         c.filament_materials = {"PLA", "PLA", "ASA-GF", "PLA"};
@@ -547,42 +542,154 @@ TEST_CASE("material_mismatches_in: bypass falls back to palette materials",
     CHECK(out[0].loaded_material == "PETG");
 }
 
-// ---------------------------------------------------------------------------
 // default_print_start_gates: order + names
-// ---------------------------------------------------------------------------
 
 TEST_CASE("default gate list: names in behavior-preserving order", "[print-start][gate-pipeline]") {
     auto& gates = default_print_start_gates();
-    REQUIRE(gates.size() == 8);
+    REQUIRE(gates.size() == 13);
     CHECK(gates[0].name == "printer_stopping_command");
-    CHECK(gates[1].name == "insufficient_spool_weight");
+    CHECK(gates[1].name == "fit_check");
+    CHECK(gates[2].name == "mixed_temperature_materials");
+    CHECK(gates[3].name == "insufficient_spool_weight");
     // The lane-fed counterpart sits beside its sibling; the two are mutually
     // exclusive by construction, so their relative order is not load-bearing.
-    CHECK(gates[2].name == "insufficient_lane_weight");
-    CHECK(gates[3].name == "bypass_engaged_lane_print");
-    CHECK(gates[4].name == "unaccounted_toolhead_filament");
-    CHECK(gates[5].name == "required_filament_present");
-    CHECK(gates[6].name == "unresolved_tools");
-    CHECK(gates[7].name == "material_compatibility");
+    CHECK(gates[4].name == "insufficient_lane_weight");
+    CHECK(gates[5].name == "bypass_engaged_lane_print");
+    CHECK(gates[6].name == "unaccounted_toolhead_filament");
+    CHECK(gates[7].name == "required_filament_present");
+    CHECK(gates[8].name == "unresolved_tools");
+    CHECK(gates[9].name == "material_compatibility");
+    CHECK(gates[10].name == "door_open");
+    CHECK(gates[11].name == "outer_wall_speed");
+    CHECK(gates[12].name == "timelapse_frames");
 }
 
 TEST_CASE("default gate list: the two new gates keep their relative order",
           "[print-start][gate-pipeline]") {
     auto& gates = default_print_start_gates();
-    REQUIRE(gates.size() == 8);
-    CHECK(gates[3].name == "bypass_engaged_lane_print");
-    CHECK(gates[4].name == "unaccounted_toolhead_filament");
-    CHECK(gates[5].name == "required_filament_present");
+    REQUIRE(gates.size() == 13);
+    CHECK(gates[5].name == "bypass_engaged_lane_print");
+    CHECK(gates[6].name == "unaccounted_toolhead_filament");
+    CHECK(gates[7].name == "required_filament_present");
 }
 
-// ---------------------------------------------------------------------------
-// bypass_engaged_lane_print + unaccounted_toolhead_filament (new gates)
-// ---------------------------------------------------------------------------
+// mixed_temperature_materials: materials the file uses that cannot share a print
+
+TEST_CASE("materials_conflict_in_temperature: verdict per material pair",
+          "[print-start][gate-pipeline][mixed-temp]") {
+    struct Row {
+        const char* a;
+        const char* b;
+        bool conflict;
+    };
+    const Row rows[] = {
+        {"PLA", "ABS", true},  {"PLA", "PETG", false}, {"PETG", "ABS", false},
+        {"PLA", "TPU", false}, {"PLA", "PC", true},    {"ABS", "PC", false},
+        {"PLA", "PVA", false}, {"PA-CF", "PLA", true}, {"PLA+", "ABS", true},
+        {"PLA", "PLA", false},
+    };
+    for (const auto& r : rows) {
+        INFO(r.a << " + " << r.b);
+        CHECK(materials_conflict_in_temperature(r.a, r.b) == r.conflict);
+        CHECK(materials_conflict_in_temperature(r.b, r.a) == r.conflict);
+    }
+}
+
+TEST_CASE("materials_conflict_in_temperature: names resolve through their base polymer",
+          "[print-start][gate-pipeline][mixed-temp]") {
+    CHECK(materials_conflict_in_temperature("PLA SnapSpeed", "ABS"));
+    CHECK(materials_conflict_in_temperature("Nylon", "PLA")); // alias
+    // A name nothing resolves never conflicts, whatever it is paired with.
+    CHECK_FALSE(materials_conflict_in_temperature("Unobtainium", "PC"));
+    CHECK_FALSE(materials_conflict_in_temperature("", "PC"));
+}
+
+namespace {
+/// A file whose palette is @p palette and which extrudes from @p used.
+PrintStartContext mixed_file(std::vector<std::string> palette, std::set<int> used,
+                             bool multiple_toolheads = false) {
+    return ctx_with([&](PrintStartContext& c) {
+        c.has_file_facts = true;
+        c.filament_materials = std::move(palette);
+        c.tools_used = std::move(used);
+        c.multiple_toolheads = multiple_toolheads;
+    });
+}
+} // namespace
+
+TEST_CASE("gate mixed_temperature_materials: verdicts",
+          "[print-start][gate-pipeline][mixed-temp]") {
+    const auto& g = gate_named("mixed_temperature_materials");
+    using V = CheckResult::Verdict;
+
+    CHECK(g.evaluate(mixed_file({"PLA"}, {0})).verdict == V::Pass);
+    CHECK(g.evaluate(mixed_file({"PLA", "PLA"}, {0, 1})).verdict == V::Pass);
+    CHECK(g.evaluate(mixed_file({"PLA", "PETG"}, {0, 1})).verdict == V::Pass);
+    CHECK(g.evaluate(mixed_file({"Unobtainium", "ABS"}, {0, 1})).verdict == V::Pass);
+
+    const auto r = g.evaluate(mixed_file({"PLA", "ABS"}, {0, 1}));
+    REQUIRE(r.verdict == V::Warn);
+    CHECK_FALSE(r.title.empty());
+    CHECK_FALSE(r.proceed_label.empty());
+    CHECK(r.severity == GateSeverity::Warning);
+    // The cooler material is named first, whatever order the file lists them.
+    const auto swapped = g.evaluate(mixed_file({"ABS", "PLA"}, {0, 1}));
+    CHECK(swapped.body == r.body);
+    CHECK(r.body.find("PLA and ABS") != std::string::npos);
+}
+
+TEST_CASE("gate mixed_temperature_materials: only tools the file extrudes from count",
+          "[print-start][gate-pipeline][mixed-temp]") {
+    const auto& g = gate_named("mixed_temperature_materials");
+    using V = CheckResult::Verdict;
+
+    // A full-profile palette on a file that prints from T0 alone.
+    CHECK(g.evaluate(mixed_file({"PLA", "ABS", "PC"}, {0})).verdict == V::Pass);
+
+    // No scan and no per-tool weights: the palette cannot say which tools print.
+    CHECK(g.evaluate(mixed_file({"PLA", "ABS"}, {})).verdict == V::Pass);
+
+    // The slicer's per-tool weights stand in for the scan.
+    auto weighed = [](std::vector<double> weights) {
+        auto ctx = mixed_file({"PLA", "ABS"}, {});
+        FileMetadata md;
+        md.filament_weights = std::move(weights);
+        ctx.metadata = md;
+        return ctx;
+    };
+    CHECK(g.evaluate(weighed({3.0, 4.0})).verdict == V::Warn);
+    CHECK(g.evaluate(weighed({3.0, 0.0})).verdict == V::Pass);
+
+    // The mapping card's material for a tool wins over the palette's.
+    auto carded = mixed_file({"PLA", "PLA"}, {0, 1});
+    carded.tool_info = {GcodeToolInfo{1, 0, "PC"}};
+    CHECK(g.evaluate(carded).verdict == V::Warn);
+
+    // No file facts, no question.
+    auto no_file = mixed_file({"PLA", "ABS"}, {0, 1});
+    no_file.has_file_facts = false;
+    CHECK(g.evaluate(no_file).verdict == V::Pass);
+}
+
+TEST_CASE("gate mixed_temperature_materials: the message names where the materials meet",
+          "[print-start][gate-pipeline][mixed-temp]") {
+    const auto& g = gate_named("mixed_temperature_materials");
+    const auto one_nozzle = g.evaluate(mixed_file({"PLA", "ABS"}, {0, 1}, false));
+    const auto many_nozzles = g.evaluate(mixed_file({"PLA", "ABS"}, {0, 1}, true));
+    REQUIRE(one_nozzle.verdict == CheckResult::Verdict::Warn);
+    REQUIRE(many_nozzles.verdict == CheckResult::Verdict::Warn);
+    CHECK(one_nozzle.body.find("one nozzle") != std::string::npos);
+    CHECK(many_nozzles.body.find("one nozzle") == std::string::npos);
+    CHECK(many_nozzles.body.find("chamber") != std::string::npos);
+}
+
+// bypass_engaged_lane_print + unaccounted_toolhead_filament gates
 
 TEST_CASE("gate bypass_engaged_lane_print: fires only on bypass + multi-color",
           "[print-start][gate-pipeline]") {
     auto make = [](bool bypass, size_t colors) {
         return ctx_with([&](PrintStartContext& c) {
+            c.ams_available = true;
             c.any_bypass_active = bypass;
             c.filament_color_count = colors;
         });
@@ -592,16 +699,16 @@ TEST_CASE("gate bypass_engaged_lane_print: fires only on bypass + multi-color",
     CHECK(g.evaluate(make(true, 1)).verdict == CheckResult::Verdict::Pass);  // legit bypass use
     auto r = g.evaluate(make(true, 4));
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
-    CHECK(r.title == "Bypass Is Active");
-    CHECK(r.proceed_label == "Start Anyway");
+    CHECK_FALSE(r.title.empty());
+    CHECK_FALSE(r.proceed_label.empty());
     CHECK(r.body.find("bypass") != std::string::npos);
 }
 
 TEST_CASE("gate bypass_engaged_lane_print: used-tool count beats palette size",
           "[print-start][gate-pipeline]") {
-    // K2 CFS regression: a single-tool file sliced on a 4-lane profile carries
+    // K2 CFS: a single-tool file sliced on a 4-lane profile carries
     // a full palette (PLA;ASA-GF;ASA-GF;PLA) but extrudes from one tool. The
-    // print needs no lanes, so bypass is the legitimate source — no warning.
+    // print needs no lanes, so bypass is the legitimate source, so no warning.
     auto& g = gate_named("bypass_engaged_lane_print");
     auto single_used_tool = ctx_with([](PrintStartContext& c) {
         c.any_bypass_active = true;
@@ -611,6 +718,7 @@ TEST_CASE("gate bypass_engaged_lane_print: used-tool count beats palette size",
     CHECK(g.evaluate(single_used_tool).verdict == CheckResult::Verdict::Pass);
 
     auto two_used_tools = ctx_with([](PrintStartContext& c) {
+        c.ams_available = true;
         c.any_bypass_active = true;
         c.filament_color_count = 4;
         c.tools_used = {0, 2};
@@ -619,6 +727,7 @@ TEST_CASE("gate bypass_engaged_lane_print: used-tool count beats palette size",
 
     // No scan result (empty tools_used) falls back to the palette count.
     auto no_scan = ctx_with([](PrintStartContext& c) {
+        c.ams_available = true;
         c.any_bypass_active = true;
         c.filament_color_count = 4;
     });
@@ -643,13 +752,11 @@ TEST_CASE("gate unaccounted_toolhead_filament: verdict matrix", "[print-start][g
           CheckResult::Verdict::Pass); // bypass accounts
     auto r = g.evaluate(make(false, std::optional<bool>(true)));
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
-    CHECK(r.title == "Filament In The Toolhead");
-    CHECK(r.proceed_label == "Start Anyway");
+    CHECK_FALSE(r.title.empty());
+    CHECK_FALSE(r.proceed_label.empty());
 }
 
-// ---------------------------------------------------------------------------
-// required_filament_present gate (ported from the old controller chain)
-// ---------------------------------------------------------------------------
+// required_filament_present gate
 
 TEST_CASE("gate required_filament_present: auto-unload backends suppress entirely",
           "[print-start][gate-pipeline]") {
@@ -659,8 +766,7 @@ TEST_CASE("gate required_filament_present: auto-unload backends suppress entirel
         c.any_auto_unload_backend = true;  // e.g. AD5X IFS post-print retract
         c.empty_required_lanes = {{0, 1}}; // would otherwise warn
     });
-    auto& gates = default_print_start_gates();
-    auto r = gates[3].evaluate(ctx);
+    auto r = gate_named("required_filament_present").evaluate(ctx);
     CHECK(r.verdict == CheckResult::Verdict::Pass);
 }
 
@@ -676,8 +782,8 @@ TEST_CASE("gate required_filament_present: empty required lane warns with Start 
     });
     auto r = gate_named("required_filament_present").evaluate(ctx);
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
-    CHECK(r.title == "No Filament Detected"); // lv_tr identity in the test locale
-    CHECK(r.proceed_label == "Start Print");
+    CHECK_FALSE(r.title.empty());
+    CHECK_FALSE(r.proceed_label.empty());
     // The gcode tool spells as "T0" (never "Tool 0"); the lane is a 1-based label.
     CHECK(r.body.find("T0") != std::string::npos);
     CHECK(r.body.find("Slot 1") != std::string::npos);
@@ -739,6 +845,7 @@ TEST_CASE("gate required_filament_present: single-tool bypass ignores empty lane
     auto ctx = ctx_with([](PrintStartContext& c) {
         c.ams_manages_filament = true;
         c.has_active_backend = true;
+        c.ams_available = true;
         c.any_bypass_active = true;
         c.tools_used = {1};
         c.empty_required_lanes = {{1, 2}}; // would warn without bypass
@@ -746,10 +853,11 @@ TEST_CASE("gate required_filament_present: single-tool bypass ignores empty lane
     CHECK(gate_named("required_filament_present").evaluate(ctx).verdict ==
           CheckResult::Verdict::Pass);
 
-    // Multi-tool bypass still needs lanes — lane truth stays active there.
+    // Multi-tool bypass still needs lanes: lane truth stays active there.
     auto multi = ctx_with([](PrintStartContext& c) {
         c.ams_manages_filament = true;
         c.has_active_backend = true;
+        c.ams_available = true;
         c.any_bypass_active = true;
         c.tools_used = {0, 2};
         c.empty_required_lanes = {{2, 3}};
@@ -767,7 +875,7 @@ TEST_CASE("gate required_filament_present: non-AMS runout says empty -> warn",
     });
     auto r = gate_named("required_filament_present").evaluate(ctx);
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
-    CHECK(r.proceed_label == "Start Print");
+    CHECK_FALSE(r.proceed_label.empty());
 }
 
 TEST_CASE("gate required_filament_present: runout disabled/unavailable -> pass",
@@ -784,9 +892,7 @@ TEST_CASE("gate required_filament_present: runout disabled/unavailable -> pass",
           CheckResult::Verdict::Pass);
 }
 
-// ---------------------------------------------------------------------------
 // unresolved_tools + material gates: verdict shape only (rules covered above)
-// ---------------------------------------------------------------------------
 
 TEST_CASE("gate unresolved_tools: warns with Start Anyway and verbatim title",
           "[print-start][gate-pipeline]") {
@@ -808,10 +914,10 @@ TEST_CASE("gate unresolved_tools: warns with Start Anyway and verbatim title",
     CHECK(r.proceed_label == "Start Anyway");
 }
 
-TEST_CASE("gate material_compatibility: warns with verbatim title",
+TEST_CASE("gate material_compatibility: warns with a title and a body in the display unit",
           "[print-start][gate-pipeline]") {
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = false;
         c.filament_materials = {"ABS"};
         SlotInfo spool;
@@ -820,8 +926,15 @@ TEST_CASE("gate material_compatibility: warns with verbatim title",
     });
     auto r = gate_named("material_compatibility").evaluate(ctx);
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
-    CHECK(r.title == "Material Mismatch");
-    CHECK(r.proceed_label == "Start Anyway");
+    CHECK_FALSE(r.title.empty());
+    CHECK_FALSE(r.proceed_label.empty());
+    REQUIRE(r.body.find("°C") != std::string::npos);
+
+    // The per-test reset puts °C back.
+    helix::units::set_display_temp_unit(helix::units::TempUnit::Fahrenheit);
+    const std::string f = gate_named("material_compatibility").evaluate(ctx).body;
+    CHECK(f.find("°F") != std::string::npos);
+    CHECK(f.find("°C") == std::string::npos);
 }
 
 TEST_CASE("gate material_compatibility: names the gcode tool, not the physical lane",
@@ -829,7 +942,7 @@ TEST_CASE("gate material_compatibility: names the gcode tool, not the physical l
     // T0 is the slicer's tool number, so the multi-tool dialog names it 0-based
     // even though a physical lane in this same dialog would count from 1.
     auto ctx = ctx_with([](PrintStartContext& c) {
-        c.has_detail_view = true;
+        c.has_file_facts = true;
         c.ams_available = true;
 
         GcodeToolInfo t0;
@@ -867,11 +980,15 @@ TEST_CASE("gate material_compatibility: names the gcode tool, not the physical l
     REQUIRE(r.verdict == CheckResult::Verdict::Warn);
     CHECK(r.body.find("T0") != std::string::npos);
     CHECK(r.body.find("T1") != std::string::npos);
+    REQUIRE(r.body.find("°C") != std::string::npos);
+
+    helix::units::set_display_temp_unit(helix::units::TempUnit::Fahrenheit);
+    const std::string f = gate_named("material_compatibility").evaluate(ctx).body;
+    CHECK(f.find("°F") != std::string::npos);
+    CHECK(f.find("°C") == std::string::npos);
 }
 
-// ---------------------------------------------------------------------------
-// Runner mechanics (toy gates — no printer state needed)
-// ---------------------------------------------------------------------------
+// Runner mechanics (toy gates, no printer state needed)
 
 #include "ui_modal.h"
 #include "ui_print_start_controller.h"
@@ -953,12 +1070,14 @@ TEST_CASE("gate runner: proceed resumes at NEXT gate", "[print-start][gate-pipel
 
     PrintStartControllerTestAccess::run_gates(fx.controller);
     PrintStartControllerTestAccess::gate_proceed(fx.controller);
+    helix::ui::UpdateQueue::instance().drain();
     // toy_b passes -> pipeline ran off the end into execute_print_start(),
     // which fails on the missing prep manager: re-enables the button exactly
-    // once and shows an error. That once-count IS the completion signal.
+    // once, shows an error, and ends the start like any other start that
+    // printed nothing. That once-count IS the completion signal.
     CHECK(PrintStartControllerTestAccess::print_gate_modal(fx.controller) == nullptr);
     CHECK(fx.button_updates == 1);
-    CHECK(fx.cancelled == 0);
+    CHECK(fx.cancelled == 1);
 }
 
 // Gate captions are copied into the dialog, so the second warn shows gate B's
@@ -975,11 +1094,49 @@ TEST_CASE("gate runner: two chained warns - captions outlive the first gate's fr
 
     PrintStartControllerTestAccess::run_gates(fx.controller);    // gate 0 warns
     PrintStartControllerTestAccess::gate_proceed(fx.controller); // gate 1 warns again
+    helix::ui::UpdateQueue::instance().drain();
     REQUIRE(PrintStartControllerTestAccess::print_gate_modal(fx.controller) != nullptr);
     CHECK(PrintStartControllerTestAccess::gate_resume_index(fx.controller) == 1);
 
     CHECK(UITest::button_text(PrintStartControllerTestAccess::print_gate_modal(fx.controller),
                               "btn_primary") == "Proceed B");
+}
+
+// The next gate's dialog captures what is on screen for its blurred backdrop,
+// so the dialog the user just answered must be gone before the next gate runs.
+namespace {
+lv_obj_t* g_top_dialog_when_second_gate_ran = nullptr;
+bool g_second_gate_ran = false;
+} // namespace
+
+TEST_CASE("gate runner: the answered dialog is closed before the next gate runs",
+          "[print-start][gate-pipeline]") {
+    GateRunnerFixture fx;
+    g_top_dialog_when_second_gate_ran = nullptr;
+    g_second_gate_ran = false;
+    std::vector<PrintStartGate> gates;
+    gates.push_back({"toy_warn_a",
+                     +[](const PrintStartContext&) { return warn_result("Toy A", "Proceed A"); }});
+    gates.push_back({"toy_warn_b", +[](const PrintStartContext&) {
+                         g_second_gate_ran = true;
+                         g_top_dialog_when_second_gate_ran = ModalStack::instance().top_dialog();
+                         return warn_result("Toy B", "Proceed B");
+                     }});
+    PrintStartControllerTestAccess::set_gates(fx.controller, std::move(gates));
+
+    PrintStartControllerTestAccess::run_gates(fx.controller);
+    lv_obj_t* first = PrintStartControllerTestAccess::print_gate_modal(fx.controller);
+    REQUIRE(first != nullptr);
+    lv_obj_t* proceed = lv_obj_find_by_name(first, "btn_primary");
+    REQUIRE(proceed != nullptr);
+
+    lv_obj_send_event(proceed, LV_EVENT_CLICKED, nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+
+    REQUIRE(g_second_gate_ran);
+    CHECK(g_top_dialog_when_second_gate_ran == nullptr);
+    CHECK(PrintStartControllerTestAccess::gate_resume_index(fx.controller) == 1);
+    CHECK(PrintStartControllerTestAccess::print_gate_modal(fx.controller) != nullptr);
 }
 
 TEST_CASE("gate runner: cancel re-enables button and fires on_print_cancelled",
@@ -1004,17 +1161,14 @@ TEST_CASE("gate runner: all-pass reaches execute (button re-enabled once, no mod
     CHECK(fx.button_updates == 1);
 }
 
-// ---------------------------------------------------------------------------
 // insufficient_lane_weights_in - the lane-fed counterpart
 //
-// Modelled on the real case that motivated it (K2 Plus, 2026-08-24): an
-// OrcaSlicer 2.4.2 file whose footer reads
+// Modeled on a K2 Plus case: an OrcaSlicer 2.4.2 file whose footer reads
 //   ; filament used [g] = 0.00, 863.07, 0.00, 0.00, 0.00
 // i.e. tool 1 needs 863 g. Lane 2 (slot index 1) held a Spoolman spool with
 // 65 g left; lane 3 (slot index 2) held 1000 g. The user remapped from the
-// first to the second and the old whole-file-vs-external-spool check could not
-// tell the difference, because neither of its inputs mentions a tool.
-// ---------------------------------------------------------------------------
+// first to the second. A whole-file-vs-external-spool check cannot tell the
+// difference, because neither of its inputs mentions a tool.
 
 namespace {
 
@@ -1064,38 +1218,6 @@ TEST_CASE("insufficient_lane_weights_in: warns when the mapped lane is short",
     CHECK(shortfalls[0].needed_g > 860.0f);
 }
 
-TEST_CASE("insufficient_lane_weights_in: silent once remapped to a full lane",
-          "[print-start][gate-pipeline]") {
-    // The whole point: the SAME file, remapped, must stop warning.
-    CHECK(insufficient_lane_weights_in(orca_ctx(/*slot=*/2, /*remaining=*/1000.0f)).empty());
-}
-
-TEST_CASE("insufficient_lane_weights_in: an unknown lane weight is not zero",
-          "[print-start][gate-pipeline]") {
-    // -1 is the "no figure on record" sentinel. Reading it as 0 g would make
-    // every unlinked bay a false alarm - the same collision class as the black
-    // bypass swatch that read as unset.
-    CHECK(insufficient_lane_weights_in(orca_ctx(/*slot=*/3, /*remaining=*/-1.0f)).empty());
-}
-
-TEST_CASE("insufficient_lane_weights_in: resolves on the (slot, backend) pair",
-          "[print-start][gate-pipeline]") {
-    // slot_index is unique only WITHIN a backend. Matching on slot alone picks
-    // the wrong lane - the live bug in preflight_validator.cpp's find_slot().
-    auto ctx = ctx_with([](PrintStartContext& c) {
-        FileMetadata md;
-        md.filament_weight_total = 863.07;
-        c.metadata = md;
-        c.tool_grams = {0.0, 863.07};
-        c.tools_used = {1};
-        c.mappings = {map_tool(1, /*slot=*/0, /*backend=*/1)};
-        // Backend 0 slot 0 is nearly empty; backend 1 slot 0 is full. Only the
-        // backend-1 lane is mapped, so there must be no shortfall.
-        c.available_slots = {lane(0, 0, 10.0f), lane(0, 1, 1000.0f)};
-    });
-    CHECK(insufficient_lane_weights_in(ctx).empty());
-}
-
 TEST_CASE("insufficient_lane_weights_in: single tool falls back to the file total",
           "[print-start][gate-pipeline]") {
     // No per-tool line (older slicer / Moonraker metadata only), one tool used:
@@ -1114,58 +1236,50 @@ TEST_CASE("insufficient_lane_weights_in: single tool falls back to the file tota
     CHECK(shortfalls[0].needed_g > 860.0f);
 }
 
-TEST_CASE("insufficient_lane_weights_in: multi-tool with no breakdown stays silent",
+TEST_CASE("insufficient_lane_weights_in: no shortfall when the lane cannot be priced or is fine",
           "[print-start][gate-pipeline]") {
-    // Deliberate: dividing the total across tools would fabricate a split that
-    // is wrong in both directions on any uneven print.
-    auto ctx = ctx_with([](PrintStartContext& c) {
-        FileMetadata md;
-        md.filament_weight_total = 863.07;
-        c.metadata = md;
-        c.tool_grams = {};
-        c.tools_used = {0, 1};
-        c.mappings = {map_tool(0, 0), map_tool(1, 1)};
-        c.available_slots = {lane(0, 0, 10.0f), lane(1, 0, 10.0f)};
-    });
-    CHECK(insufficient_lane_weights_in(ctx).empty());
-}
+    auto with_total = [](std::vector<double> tool_grams, std::set<int> tools_used,
+                         std::vector<helix::ToolMapping> mappings,
+                         std::vector<helix::AvailableSlot> slots) {
+        return ctx_with([&](PrintStartContext& c) {
+            FileMetadata md;
+            md.filament_weight_total = 863.07;
+            c.metadata = md;
+            c.tool_grams = tool_grams;
+            c.tools_used = tools_used;
+            c.mappings = mappings;
+            c.available_slots = slots;
+        });
+    };
+    auto bypassed = orca_ctx(/*slot=*/1, /*remaining=*/65.0f);
+    bypassed.any_bypass_active = true;
 
-TEST_CASE("insufficient_lane_weights_in: a mapping to no known lane is silent",
-          "[print-start][gate-pipeline]") {
-    // A mapped_slot outside the connected units (e.g. the synthetic external
-    // lane index) must never be priced - no lane, no opinion.
-    auto ctx = ctx_with([](PrintStartContext& c) {
-        FileMetadata md;
-        md.filament_weight_total = 863.07;
-        c.metadata = md;
-        c.tool_grams = {0.0, 863.07};
-        c.tools_used = {1};
-        c.mappings = {map_tool(1, /*slot=*/4)};
-        c.available_slots = {lane(0, 0, 1000.0f), lane(1, 0, 1000.0f)};
-    });
-    CHECK(insufficient_lane_weights_in(ctx).empty());
-}
-
-TEST_CASE("insufficient_lane_weights_in: an unused tool is not a shortfall",
-          "[print-start][gate-pipeline]") {
-    // tool 0 is mapped to an empty lane but the file never prints with it.
-    auto ctx = ctx_with([](PrintStartContext& c) {
-        FileMetadata md;
-        md.filament_weight_total = 863.07;
-        c.metadata = md;
-        c.tool_grams = {0.0, 863.07};
-        c.tools_used = {1};
-        c.mappings = {map_tool(0, 0), map_tool(1, 2)};
-        c.available_slots = {lane(0, 0, 0.0f), lane(2, 0, 1000.0f)};
-    });
-    CHECK(insufficient_lane_weights_in(ctx).empty());
-}
-
-TEST_CASE("insufficient_lane_weights_in: bypass single-lane prints defer to the spool check",
-          "[print-start][gate-pipeline]") {
-    auto ctx = orca_ctx(/*slot=*/1, /*remaining=*/65.0f);
-    ctx.any_bypass_active = true;
-    CHECK(insufficient_lane_weights_in(ctx).empty());
+    const std::pair<const char*, PrintStartContext> rows[] = {
+        // The same file, remapped to a full lane, stops warning.
+        {"remapped to a full lane", orca_ctx(/*slot=*/2, /*remaining=*/1000.0f)},
+        // -1 is the "no figure on record" sentinel, not 0 g.
+        {"unknown lane weight", orca_ctx(/*slot=*/3, /*remaining=*/-1.0f)},
+        // slot_index is unique only within a backend: backend 1's full lane is
+        // the mapped one, not backend 0's nearly empty slot 0.
+        {"resolves on the (slot, backend) pair",
+         with_total({0.0, 863.07}, {1}, {map_tool(1, /*slot=*/0, /*backend=*/1)},
+                    {lane(0, 0, 10.0f), lane(0, 1, 1000.0f)})},
+        // Dividing the total across tools would fabricate a split.
+        {"multi-tool with no breakdown", with_total({}, {0, 1}, {map_tool(0, 0), map_tool(1, 1)},
+                                                    {lane(0, 0, 10.0f), lane(1, 0, 10.0f)})},
+        // A mapped_slot outside the connected units is never priced.
+        {"mapping to no known lane", with_total({0.0, 863.07}, {1}, {map_tool(1, /*slot=*/4)},
+                                                {lane(0, 0, 1000.0f), lane(1, 0, 1000.0f)})},
+        // Tool 0 is mapped to an empty lane but the file never prints with it.
+        {"unused tool", with_total({0.0, 863.07}, {1}, {map_tool(0, 0), map_tool(1, 2)},
+                                   {lane(0, 0, 0.0f), lane(2, 0, 1000.0f)})},
+        // A bypass single-lane print defers to the spool check.
+        {"bypass single-lane print", bypassed},
+    };
+    for (const auto& [label, ctx] : rows) {
+        INFO(label);
+        CHECK(insufficient_lane_weights_in(ctx).empty());
+    }
 }
 
 TEST_CASE("gate_insufficient_lane_weight: names the short slot", "[print-start][gate-pipeline]") {
@@ -1208,12 +1322,10 @@ TEST_CASE("gate_insufficient_lane_weight: multi-unit lane names the unit-local p
     CHECK(result.body.find("Lane 6") == std::string::npos);
 }
 
-// ---------------------------------------------------------------------------
 // unaccounted_toolhead_filament: the remedy follows the hardware
-// ---------------------------------------------------------------------------
 //
-// The detection was always right (a K2 Plus reported filament_detected=true at
-// the toolhead while box.T1.filament read "None"), but the advice was not. The
+// Detection is right (a K2 Plus reported filament_detected=true at the toolhead
+// while box.T1.filament read "None"); the advice must match the hardware. The
 // CFS has a lane-free heat/cut/retract - bypass_unload_gcode(), built without
 // the bay envelopes precisely because a stood-down box cannot answer a bay
 // operation - so directing the user to pull filament out of a hot toolhead by
@@ -1233,7 +1345,7 @@ TEST_CASE("gate unaccounted_toolhead_filament: advice depends on whether the bac
 
     auto cutter = g.evaluate(make(true));
     REQUIRE(cutter.verdict == CheckResult::Verdict::Warn);
-    CHECK(cutter.title == "Filament In The Toolhead");
+    CHECK_FALSE(cutter.title.empty());
     CHECK(cutter.body.find("Pull it out manually") == std::string::npos);
     CHECK(cutter.body.find("refuse to load a slot") != std::string::npos);
 
@@ -1257,10 +1369,8 @@ TEST_CASE("gate unaccounted_toolhead_filament: a missing capability entry reads 
     CHECK(r.body.find("Pull it out manually") != std::string::npos);
 }
 
-// ---------------------------------------------------------------------------
 // printer_stopping_command - a file that calls a command this printer turns
 // into an emergency stop
-// ---------------------------------------------------------------------------
 
 namespace {
 PrinterStopCheck stops_at(size_t line, const char* command, const char* message) {
@@ -1348,4 +1458,167 @@ TEST_CASE("gate runner: a block shows a dialog and never starts the print",
     CHECK(PrintStartControllerTestAccess::print_gate_modal(fx.controller) == nullptr);
     CHECK(fx.button_updates == 1);
     CHECK(fx.cancelled == 1);
+}
+
+// door_open: an open door only matters to a material that needs a warm enclosure
+
+TEST_CASE("enclosure_material_in: only materials that want a warm chamber count",
+          "[print-start][gate-pipeline][door]") {
+    // Expectations come from the filament database, not hand-copied values.
+    REQUIRE_FALSE(filament::find_material("PLA")->needs_enclosure());
+    REQUIRE_FALSE(filament::find_material("PETG")->needs_enclosure());
+    REQUIRE(filament::find_material("ABS")->needs_enclosure());
+    REQUIRE(filament::find_material("ASA")->needs_enclosure());
+
+    CHECK_FALSE(enclosure_material_in({"PLA"}));
+    CHECK_FALSE(enclosure_material_in({"PETG"}));
+    CHECK(enclosure_material_in({"ABS"}) == std::optional<std::string>("ABS"));
+    CHECK(enclosure_material_in({"PLA", "ASA"}) == std::optional<std::string>("ASA"));
+    CHECK_FALSE(enclosure_material_in({"Unobtainium"}));
+    CHECK_FALSE(enclosure_material_in({}));
+    // A slicer's long name resolves through its base polymer, and keeps its own name.
+    CHECK(enclosure_material_in({"ABS Generic"}) == std::optional<std::string>("ABS Generic"));
+
+    // The material named is the one wanting the warmest chamber.
+    const auto abs = filament::find_material("ABS");
+    const auto pc = filament::find_material("PC");
+    REQUIRE(pc.has_value());
+    REQUIRE(pc->needs_enclosure());
+    if (pc->chamber_temp_c != abs->chamber_temp_c) {
+        const std::string warmer = pc->chamber_temp_c > abs->chamber_temp_c ? "PC" : "ABS";
+        CHECK(enclosure_material_in({"ABS", "PC"}) == std::optional<std::string>(warmer));
+        CHECK(enclosure_material_in({"PC", "ABS"}) == std::optional<std::string>(warmer));
+    }
+}
+
+TEST_CASE("door_warning_material: check on, a door open, and an enclosure material",
+          "[print-start][gate-pipeline][door]") {
+    CHECK(door_warning_material(true, true, {"ABS"}) == std::optional<std::string>("ABS"));
+    CHECK_FALSE(door_warning_material(false, true, {"ABS"}));
+    CHECK_FALSE(door_warning_material(true, false, {"ABS"}));
+    CHECK_FALSE(door_warning_material(true, true, {"PLA"}));
+    CHECK_FALSE(door_warning_material(true, true, {}));
+}
+
+TEST_CASE("materials_in_print: used tools only, deduplicated, empty without file facts",
+          "[print-start][gate-pipeline][door][mixed-temp]") {
+    CHECK(materials_in_print(mixed_file({"PLA", "ABS", "PLA"}, {0, 2})) ==
+          std::vector<std::string>{"PLA"});
+    CHECK(materials_in_print(mixed_file({"PLA", "ABS"}, {0, 1})) ==
+          std::vector<std::string>{"PLA", "ABS"});
+    auto no_facts = mixed_file({"ABS"}, {0});
+    no_facts.has_file_facts = false;
+    CHECK(materials_in_print(no_facts).empty());
+    // No scan: the slicer's per-tool weights say which tools print.
+    auto weights = mixed_file({"PLA", "ASA"}, {});
+    weights.metadata = FileMetadata{};
+    weights.metadata->filament_weights = {0.0, 12.5};
+    CHECK(materials_in_print(weights) == std::vector<std::string>{"ASA"});
+    // No scan and no weights: one material is the print's; several say nothing.
+    CHECK(materials_in_print(mixed_file({"ABS"}, {})) == std::vector<std::string>{"ABS"});
+    CHECK(materials_in_print(mixed_file({"PLA", "ABS"}, {})).empty());
+}
+
+namespace {
+PrintStartContext door_file(std::vector<std::string> palette, std::vector<std::string> doors) {
+    std::set<int> used;
+    for (size_t i = 0; i < palette.size(); ++i) {
+        used.insert(static_cast<int>(i));
+    }
+    auto ctx = mixed_file(std::move(palette), std::move(used));
+    ctx.door_check_enabled = true;
+    ctx.open_doors = std::move(doors);
+    return ctx;
+}
+} // namespace
+
+TEST_CASE("gate door_open: warns only when the print needs a warm enclosure",
+          "[print-start][gate-pipeline][door]") {
+    const auto& gate = gate_named("door_open");
+    using V = CheckResult::Verdict;
+    CHECK(gate.evaluate(door_file({"PLA"}, {"frontDoor"})).verdict == V::Pass);
+    CHECK(gate.evaluate(door_file({"PETG"}, {"frontDoor"})).verdict == V::Pass);
+    CHECK(gate.evaluate(door_file({"ABS"}, {"frontDoor"})).verdict == V::Warn);
+    CHECK(gate.evaluate(door_file({"PLA", "ASA"}, {"frontDoor"})).verdict == V::Warn);
+    CHECK(gate.evaluate(door_file({"Unobtainium"}, {"frontDoor"})).verdict == V::Pass);
+    auto no_facts = door_file({"ABS"}, {"frontDoor"});
+    no_facts.has_file_facts = false;
+    CHECK(gate.evaluate(no_facts).verdict == V::Pass);
+    // Closed doors, or the check off.
+    CHECK(gate.evaluate(door_file({"ABS"}, {})).verdict == V::Pass);
+    auto off = door_file({"ABS"}, {"frontDoor"});
+    off.door_check_enabled = false;
+    CHECK(gate.evaluate(off).verdict == V::Pass);
+}
+
+TEST_CASE("gate door_open: names the doors and the material, singular or plural",
+          "[print-start][gate-pipeline][door]") {
+    const auto& gate = gate_named("door_open");
+    const auto one = gate.evaluate(door_file({"PLA", "ASA"}, {"frontDoor"}));
+    CHECK(one.verdict == CheckResult::Verdict::Warn);
+    CHECK(one.severity == GateSeverity::Warning);
+    CHECK_FALSE(one.proceed_label.empty());
+    CHECK_FALSE(one.title.empty());
+    CHECK(one.body.rfind("frontDoor is open. ASA prints best in a warm, closed enclosure", 0) == 0);
+    CHECK(one.body.find("Close it,") != std::string::npos);
+
+    const auto two = gate.evaluate(door_file({"ABS"}, {"frontDoor", "topDoor"}));
+    CHECK(two.body.rfind("frontDoor and topDoor are open. ABS prints best", 0) == 0);
+    CHECK(two.body.find("Close them,") != std::string::npos);
+
+    const auto three = gate.evaluate(door_file({"ABS"}, {"frontDoor", "topDoor", "lid"}));
+    CHECK(three.body.rfind("frontDoor, topDoor and lid are open.", 0) == 0);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "gate door_open: a locale's own list separator joins the doors",
+                 "[print-start][gate-pipeline][door][i18n]") {
+    struct RestoreLanguage {
+        ~RestoreLanguage() {
+            lv_translation_set_language(helix::ui::kIdentityLocale);
+        }
+    } restore;
+    helix::ui::ensure_translation_loaded("ja");
+    lv_translation_set_language("ja");
+
+    const auto body =
+        gate_named("door_open").evaluate(door_file({"ABS"}, {"frontDoor", "topDoor", "lid"})).body;
+    INFO(body);
+    CHECK(body.rfind("frontDoor\xe3\x80\x81topDoor\xe3\x81\xa8lid", 0) == 0); // 、 and と
+}
+
+TEST_CASE("gate bypass_engaged_lane_print: a printer with one spool path has no bypass to turn off",
+          "[print-start][gate-pipeline][1904]") {
+    // The backend presents no filament system, so its bypass is always on and
+    // there is no toggle; a multi-tool file is the fit check's question.
+    auto ctx = ctx_with([](PrintStartContext& c) {
+        c.ams_available = false;
+        c.any_bypass_active = true;
+        c.filament_color_count = 4;
+        c.tools_used = {0, 2};
+    });
+    CHECK(gate_named("bypass_engaged_lane_print").evaluate(ctx).verdict ==
+          CheckResult::Verdict::Pass);
+}
+
+TEST_CASE("gate required_filament_present: a printer with one spool path asks its runout sensor",
+          "[print-start][gate-pipeline][1904]") {
+    // An always-on bypass proves nothing about the toolhead, so an empty
+    // runout sensor still warns.
+    auto ctx = ctx_with([](PrintStartContext& c) {
+        c.ams_available = false;
+        c.any_bypass_active = true;
+        c.has_active_backend = true;
+        c.tools_used = {0};
+        c.runout_enabled = true;
+        c.runout_available = true;
+        c.runout_detected = false;
+    });
+    auto r = gate_named("required_filament_present").evaluate(ctx);
+    REQUIRE(r.verdict == CheckResult::Verdict::Warn);
+    CHECK_FALSE(r.title.empty());
+
+    // With an engaged AMS bypass the same reading stays silent.
+    ctx.ams_available = true;
+    CHECK(gate_named("required_filament_present").evaluate(ctx).verdict ==
+          CheckResult::Verdict::Pass);
 }

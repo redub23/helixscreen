@@ -3,12 +3,15 @@
 
 #pragma once
 
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "lvgl.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
+namespace helix {
 class IMoonrakerAPI;
+}
 
 /**
  * @file ui_overlay_retraction_settings.h
@@ -19,9 +22,9 @@ class IMoonrakerAPI;
  *
  * ## Features
  * - Enable/disable firmware retraction
- * - Retract length (0-6mm, 0.1mm steps)
+ * - Retract length (0-6mm, 0.01mm steps)
  * - Retract speed (10-80 mm/s)
- * - Unretract extra length (0-1mm, 0.1mm steps)
+ * - Unretract extra length (0-1mm, 0.01mm steps)
  * - Unretract speed (10-60 mm/s)
  *
  * ## Klipper G-codes
@@ -34,7 +37,7 @@ class RetractionSettingsOverlay : public OverlayBase {
     /**
      * @param api IMoonrakerAPI for sending G-code (may be nullptr until set_api())
      */
-    explicit RetractionSettingsOverlay(IMoonrakerAPI* api = nullptr);
+    explicit RetractionSettingsOverlay(helix::IMoonrakerAPI* api = nullptr);
     ~RetractionSettingsOverlay() override;
 
     void init_subjects() override;
@@ -49,6 +52,9 @@ class RetractionSettingsOverlay : public OverlayBase {
     const char* xml_component() const override {
         return "retraction_settings_overlay";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
     void on_activate() override;
 
@@ -56,7 +62,7 @@ class RetractionSettingsOverlay : public OverlayBase {
      * @brief Update IMoonrakerAPI pointer
      * @param api New API pointer (may be nullptr)
      */
-    void set_api(IMoonrakerAPI* api) {
+    void set_api(helix::IMoonrakerAPI* api) {
         api_ = api;
     }
 
@@ -117,14 +123,24 @@ class RetractionSettingsOverlay : public OverlayBase {
     lv_obj_t* unretract_extra_slider_ = nullptr;
     lv_obj_t* unretract_speed_slider_ = nullptr;
 
+    /// A rebuilt tree has no typed value to keep, so its first activate syncs.
+    void on_ui_destroyed() override {
+        enable_switch_ = nullptr;
+        retract_length_slider_ = nullptr;
+        retract_speed_slider_ = nullptr;
+        unretract_extra_slider_ = nullptr;
+        unretract_speed_slider_ = nullptr;
+        returning_from_keypad_ = false;
+    }
+
     // Subject manager for automatic cleanup
     SubjectManager subjects_;
 
     // Display label subjects
-    lv_subject_t retract_length_display_{};
-    lv_subject_t retract_speed_display_{};
-    lv_subject_t unretract_extra_display_{};
-    lv_subject_t unretract_speed_display_{};
+    helix::Subject retract_length_display_{};
+    helix::Subject retract_speed_display_{};
+    helix::Subject unretract_extra_display_{};
+    helix::Subject unretract_speed_display_{};
 
     // Static buffers for subject strings
     char retract_length_buf_[16];
@@ -132,11 +148,7 @@ class RetractionSettingsOverlay : public OverlayBase {
     char unretract_extra_buf_[16];
     char unretract_speed_buf_[16];
 
-    //
-    // === Injected Dependencies ===
-    //
-
-    IMoonrakerAPI* api_ = nullptr;
+    helix::IMoonrakerAPI* api_ = nullptr;
 
     // Debounce - don't send G-code while syncing from printer state
     bool syncing_from_state_ = false;
@@ -147,6 +159,6 @@ inline RetractionSettingsOverlay& get_global_retraction_settings() {
 }
 
 /// Points the overlay at the API it sends G-code through.
-inline void init_global_retraction_settings(IMoonrakerAPI* api) {
+inline void init_global_retraction_settings(helix::IMoonrakerAPI* api) {
     get_global_retraction_settings().set_api(api);
 }

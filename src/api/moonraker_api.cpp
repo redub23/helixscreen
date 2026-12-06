@@ -3,9 +3,9 @@
 
 #include "moonraker_api.h"
 
-#include "ui_update_queue.h"
-
 #include "bed_mesh_presence.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
 #include "json_utils.h"
 #include "moonraker_api_internal.h"
 #include "runtime_config.h"
@@ -38,7 +38,7 @@ MoonrakerAPI::MoonrakerAPI(IMoonrakerClient& client, PrinterState& state)
     timelapse_api_ = std::make_unique<MoonrakerTimelapseAPI>(client, http_base_url_);
 
     // Initialize build_volume_version subject for change notifications
-    lv_subject_init_int(&build_volume_version_, 0);
+    build_volume_version_.init_int(0);
 
     // Wire up bed mesh callback: Client pushes data to advanced API when it arrives from WebSocket
     client_.set_bed_mesh_callback([this](const json& bed_mesh) {
@@ -53,8 +53,8 @@ MoonrakerAPI::MoonrakerAPI(IMoonrakerClient& client, PrinterState& state)
             std::lock_guard<std::mutex> lock(bed_mesh_presence_mutex_);
             observer = bed_mesh_presence_observer_;
         }
-        if (bed_mesh.contains("probed_matrix")) {
-            const bool present = helix::probed_matrix_has_mesh(bed_mesh["probed_matrix"]);
+        if (const json* matrix = json_util::find_member(bed_mesh, "probed_matrix")) {
+            const bool present = helix::probed_matrix_has_mesh(*matrix);
             if (observer) {
                 observer(present);
             } else {
@@ -77,7 +77,7 @@ MoonrakerAPI::~MoonrakerAPI() {
 
     // Deinit LVGL subject before destruction to prevent dangling observer crashes
     // (same pattern as StaticSubjectRegistry — observers must be disconnected before lv_deinit)
-    lv_subject_deinit(&build_volume_version_);
+    build_volume_version_.reset();
 
     // HTTP work runs on process-wide HttpExecutor::fast()/slow() singletons,
     // which are stopped in Application::shutdown() after MoonrakerManager is
@@ -145,7 +145,8 @@ std::string MoonrakerAPI::get_websocket_url() const {
     return client_.get_last_url();
 }
 
-SubscriptionId MoonrakerAPI::subscribe_notifications(std::function<void(const json&)> callback) {
+SubscriptionId
+MoonrakerAPI::subscribe_notifications(helix::SharedCallback<void(const json&)> callback) {
     return client_.register_notify_update(std::move(callback));
 }
 
@@ -158,7 +159,7 @@ std::weak_ptr<bool> MoonrakerAPI::client_lifetime_weak() const {
 }
 
 void MoonrakerAPI::register_method_callback(const std::string& method, const std::string& name,
-                                            std::function<void(const json&)> callback) {
+                                            helix::SharedCallback<void(const json&)> callback) {
     client_.register_method_callback(method, name, std::move(callback));
 }
 
@@ -172,7 +173,7 @@ void MoonrakerAPI::suppress_disconnect_modal(uint32_t duration_ms) {
 
 void MoonrakerAPI::get_gcode_store(
     int count, std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
-    std::function<void(const MoonrakerError&)> on_error) {
+    helix::SharedCallback<void(const MoonrakerError&)> on_error) {
     client_.get_gcode_store(count, std::move(on_success), std::move(on_error));
 }
 
@@ -181,7 +182,7 @@ void MoonrakerAPI::get_gcode_store(
 // ============================================================================
 
 void MoonrakerAPI::database_get_item(const std::string& namespace_name, const std::string& key,
-                                     std::function<void(const json&)> on_success,
+                                     helix::SharedCallback<void(const json&)> on_success,
                                      ErrorCallback on_error) {
     json params = {{"namespace", namespace_name}, {"key", key}};
     // Silent: missing keys are expected (first-time reads before any save).
@@ -194,9 +195,7 @@ void MoonrakerAPI::database_get_item(const std::string& namespace_name, const st
             // before extracting the "value" field — the shape is
             // {"jsonrpc","id","result":{"namespace","key","value": <payload>}}.
             if (on_success) {
-                const json& result =
-                    response.contains("result") ? response["result"] : json::object();
-                const json* value = json_util::find_member(result, "value");
+                const json* value = json_util::find_path(response, "result", "value");
                 on_success(value ? *value : json{});
             }
         },
@@ -209,7 +208,7 @@ void MoonrakerAPI::database_get_item(const std::string& namespace_name, const st
 }
 
 void MoonrakerAPI::database_post_item(const std::string& namespace_name, const std::string& key,
-                                      const json& value, std::function<void()> on_success,
+                                      const json& value, helix::SharedCallback<void()> on_success,
                                       ErrorCallback on_error) {
     json params = {{"namespace", namespace_name}, {"key", key}, {"value", value}};
     client_.send_jsonrpc(
@@ -225,7 +224,7 @@ void MoonrakerAPI::database_post_item(const std::string& namespace_name, const s
 }
 
 void MoonrakerAPI::database_get_namespace(const std::string& namespace_name,
-                                          std::function<void(const json&)> on_success,
+                                          helix::SharedCallback<void(const json&)> on_success,
                                           ErrorCallback on_error) {
     // Moonraker's server.database.get_item accepts just a namespace (no key)
     // and returns the full namespace contents as a JSON object.
@@ -235,9 +234,7 @@ void MoonrakerAPI::database_get_namespace(const std::string& namespace_name,
         [on_success](const json& response) {
             // See database_get_item above: unwrap response["result"] first.
             if (on_success) {
-                const json& result =
-                    response.contains("result") ? response["result"] : json::object();
-                const json* value = json_util::find_member(result, "value");
+                const json* value = json_util::find_path(response, "result", "value");
                 on_success(value ? *value : json::object());
             }
         },
@@ -250,7 +247,8 @@ void MoonrakerAPI::database_get_namespace(const std::string& namespace_name,
 }
 
 void MoonrakerAPI::database_delete_item(const std::string& namespace_name, const std::string& key,
-                                        std::function<void()> on_success, ErrorCallback on_error) {
+                                        helix::SharedCallback<void()> on_success,
+                                        ErrorCallback on_error) {
     json params = {{"namespace", namespace_name}, {"key", key}};
     client_.send_jsonrpc(
         "server.database.delete_item", params,

@@ -3,14 +3,15 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
 #include "console_filter_engine.h"
+#include "core/observer_guard.h"
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "in_flight_guard.h"
+#include "json_fwd.h"
 #include "lvgl.h"
 #include "moonraker_types.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
 #include <chrono>
@@ -19,8 +20,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-
-#include "hv/json.hpp"
 
 /**
  * @file ui_panel_console.h
@@ -40,13 +39,10 @@
  * - Temperature message filtering (periodic T:/B: reports)
  * - Auto-scroll to newest messages (pauses when user scrolls up)
  * - Empty state when no history available
- *
  * ## Moonraker API
  * - server.gcode_store - Fetch command history
  * - notify_gcode_response - Real-time response subscription
  * - printer.gcode.script - Send G-code commands
- *
- * @see docs/FEATURE_STATUS.md for implementation progress
  */
 class ConsolePanel : public OverlayBase {
   public:
@@ -76,6 +72,13 @@ class ConsolePanel : public OverlayBase {
 
     /// Send the current G-code command from the input field via Moonraker
     void send_gcode_command();
+    /// Up/Down in the input step through the command history.
+    void step_history(uint32_t key);
+
+    /// Where Up (older) or Down (newer) moves the history cursor: an index into
+    /// a history of @p history_size commands, newest at 0, or -1 for the input
+    /// the user was typing. nullopt when the key does not move it.
+    static std::optional<int> next_history_index(int index, size_t history_size, uint32_t key);
 
     /// Clear all entries from the console display and show empty state
     void clear_display();
@@ -107,10 +110,9 @@ class ConsolePanel : public OverlayBase {
 
     /// The filtering decision, shared by the history and the live paths.
     ///
-    /// These two used to decide independently and drifted: the live path applied
-    /// both filters while populate_entries() rendered the fetched history verbatim,
-    /// so opening the console showed a screenful of exactly the noise the filters
-    /// existed to remove. Both paths now route through here.
+    /// Both paths route through here: if populate_entries() rendered the fetched
+    /// history verbatim while the live path filtered, opening the console would
+    /// show a screenful of exactly the noise the filters exist to remove.
     ///
     /// `is_temp` is passed in rather than recomputed because the live path already
     /// derives it on the WebSocket thread, off the main loop.
@@ -162,10 +164,13 @@ class ConsolePanel : public OverlayBase {
     /// Append a single entry, create its widget, and auto-scroll if appropriate
     void add_entry(const GcodeEntry& entry);
 
+    /// Append a line the app itself writes (not Klipper output), styled as a response.
+    void add_status_line(const std::string& text);
+
     /// Subscribe to real-time G-code responses (called from on_activate)
     void subscribe_to_gcode_responses();
 
-    /// Unsubscribe from real-time G-code responses (called from on_deactivate)
+    /// Unsubscribe from real-time G-code responses (called from on_deactivating)
     void unsubscribe_from_gcode_responses();
 
     /// Rebuild the firmware-noise filter engine for the current printer.
@@ -189,7 +194,7 @@ class ConsolePanel : public OverlayBase {
     // Data
     std::deque<GcodeEntry> entries_;           ///< History buffer
     static constexpr size_t MAX_ENTRIES = 200; ///< Maximum entries to display
-    static constexpr int FETCH_COUNT = 100;    ///< Number of entries to fetch
+    static constexpr int kFetchCount = 100;    ///< Number of entries to fetch
     /// Source of GcodeEntry::id. Starts at 1 so 0 stays reserved for "unassigned".
     /// Deliberately never reset, including across clear_entries().
     uint64_t next_entry_id_ = 1;
@@ -198,7 +203,7 @@ class ConsolePanel : public OverlayBase {
     std::deque<std::string> command_history_; ///< Previously sent commands (newest first)
     int history_index_ = -1;                  ///< -1 = not browsing, 0 = most recent
     std::string saved_input_;                 ///< In-progress text saved when browsing history
-    static constexpr size_t MAX_HISTORY = 20; ///< Maximum commands to remember
+    static constexpr size_t kMaxHistory = 20; ///< Maximum commands to remember
 
     // Real-time subscription state
     std::string gcode_handler_name_; ///< Unique handler name for callback registration
@@ -218,9 +223,9 @@ class ConsolePanel : public OverlayBase {
     // Subjects
     SubjectManager subjects_;
     char status_buf_[128] = {};
-    lv_subject_t status_subject_{};
-    lv_subject_t status_visible_subject_{}; ///< 1 = status text visible, 0 = hidden
-    lv_subject_t has_entries_subject_{};    ///< 1 = has console entries, 0 = empty
+    helix::Subject status_subject_{};
+    helix::Subject status_visible_subject_{}; ///< 1 = status text visible, 0 = hidden
+    helix::Subject has_entries_subject_{};    ///< 1 = has console entries, 0 = empty
 };
 
 /**

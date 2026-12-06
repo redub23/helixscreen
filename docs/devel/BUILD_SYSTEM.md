@@ -17,23 +17,13 @@ make pi-docker
 # Build for Raspberry Pi 32-bit (armhf/armv7l)
 make pi32-docker
 
-# Build for Flashforge Adventurer 5M (armv7-a/ARM32)
-make ad5m-docker
+# Build the unified armv7 binary (armv7-a/ARM32, static glibc): the Flashforge
+# Adventurer 5M and the Elegoo Centauri Carbon 1 both run this one binary
+make armv7-docker         # Aliases: ad5m-docker, cc1-docker
 
-# Build for Elegoo Centauri Carbon 1 (armv7-a/ARM32)
-make cc1-docker
-
-# Build for Creality K1 (MIPS32, static/musl)
-make mips-docker          # Or: make k1-docker (alias)
-
-# Build for FlashForge AD5X (MIPS32r5, glibc)
-make ad5x-docker
-
-# Build for Creality K1 series (MIPS32, dynamic/glibc)
-make k1-dynamic-docker
-
-# Build for FlashForge Creator 5 Pro (MIPS32r2, static/musl, shares the K1 image)
-make creator5-docker
+# Build the unified MIPS binary (MIPS32r2, static/musl): Creality K1 series,
+# FlashForge AD5X and FlashForge Creator 5 Pro all run this one binary
+make mips-docker          # Aliases: k1-docker, ad5x-docker, creator5-docker
 
 # Build for Creality K2 series (ARM, tested on K2 Plus)
 make k2-docker
@@ -41,11 +31,8 @@ make k2-docker
 # Verify the binaries
 file build/pi/bin/helix-screen     # ELF 64-bit LSB, ARM aarch64
 file build/pi32/bin/helix-screen   # ELF 32-bit LSB, ARM, EABI5
-file build/ad5m/bin/helix-screen   # ELF 32-bit LSB, ARM, EABI5
-file build/cc1/bin/helix-screen    # ELF 32-bit LSB, ARM, EABI5
-file build/mips/bin/helix-screen   # ELF 32-bit LSB, MIPS32 (static)
-file build/ad5x/bin/helix-screen  # ELF 32-bit LSB, MIPS32r5 (dynamic)
-file build/k1-dynamic/bin/helix-screen  # ELF 32-bit LSB, MIPS32 (dynamic)
+file build/armv7/bin/helix-screen  # ELF 32-bit LSB, ARM, EABI5 (static)
+file build/mips/bin/helix-screen   # ELF 32-bit LSB, MIPS32 rel2 (static)
 file build/k2/bin/helix-screen     # ELF 32-bit LSB, ARM, EABI5
 ```
 
@@ -57,19 +44,18 @@ Docker images are **automatically built** on first use - no manual setup require
 |--------|---------|--------------|---------|------------------|
 | **Raspberry Pi (64-bit)** | `make pi-docker` | aarch64 (ARM64) | DRM/fbdev | `build/pi/` |
 | **Raspberry Pi (32-bit)** | `make pi32-docker` | armv7-a (armhf) | DRM/fbdev | `build/pi32/` |
-| **Adventurer 5M** | `make ad5m-docker` | armv7-a (hard-float) | fbdev | `build/ad5m/` |
-| **Centauri Carbon 1** | `make cc1-docker` | armv7-a (hard-float) | fbdev | `build/cc1/` |
-| **Creality K1** | `make mips-docker` | MIPS32r2 (musl) | fbdev | `build/mips/` |
-| **FlashForge AD5X** | `make ad5x-docker` | MIPS32r5 (glibc) | fbdev | `build/ad5x/` |
-| **Creality K1 (dynamic)** | `make k1-dynamic-docker` | MIPS32r2 (glibc) | fbdev | `build/k1-dynamic/` |
+| **Adventurer 5M, Centauri Carbon 1** | `make armv7-docker` (aliases `ad5m-docker`, `cc1-docker`) | armv7-a (hard-float, static glibc) | fbdev | `build/armv7/` |
+| **Creality K1 series, FlashForge AD5X, FlashForge Creator 5 Pro** | `make mips-docker` (aliases `k1-docker`, `ad5x-docker`, `creator5-docker`) | MIPS32r2, nan2008 (static musl) | fbdev | `build/mips/` |
 | **Creality K2** | `make k2-docker` | armv7-a (musl) | fbdev | `build/k2/` |
+| **x86_64 SBC / mini PC (kiosk)** | `make x86-all-docker` | x86_64 (glibc 2.31) | DRM/fbdev | `build/x86/`, `build/x86-fbdev/` |
+| **x86_64 Linux desktop (window)** | `make x86-desktop-docker` | x86_64 (glibc 2.31) | SDL2 | `build/x86-desktop/` |
 | **Native (SDL)** | `make` | Host architecture | SDL2 | `build/` |
 
 ### How It Works
 
-1. **Docker Toolchains**: Each target has a Dockerfile (`docker/Dockerfile.pi`, `docker/Dockerfile.pi32`, `docker/Dockerfile.ad5m`, etc.) that contains the cross-compiler, sysroot libraries, and build tools.
+1. **Docker Toolchains**: Each target has a Dockerfile (`docker/Dockerfile.pi`, `docker/Dockerfile.pi32`, `docker/Dockerfile.armv7`, etc.) that contains the cross-compiler, sysroot libraries, and build tools.
 
-2. **Auto-Build Images**: When you run `make pi-docker`, `make pi32-docker`, or `make ad5m-docker`, the build system automatically:
+2. **Auto-Build Images**: When you run `make pi-docker`, `make pi32-docker`, or `make armv7-docker`, the build system automatically:
    - Checks if the Docker image exists
    - Builds the image if missing (takes 2-5 minutes first time)
    - Runs the cross-compilation inside the container
@@ -125,6 +111,9 @@ Docker images are **automatically built** on first use - no manual setup require
 5. **Display Backend Selection**: Cross-compilation automatically selects the appropriate display backend:
    - **Pi / Pi32**: DRM (preferred) with fbdev fallback
    - **AD5M / CC1**: fbdev (framebuffer)
+   - **x86**: DRM with fbdev fallback (`x86-both` links both from one compile)
+   - **x86-desktop**: SDL2. A separate compile, never a relink of `x86-both`:
+     `HELIX_DISPLAY_SDL` selects `LV_USE_SDL` in `lv_conf.h`, so every LVGL object differs
 
 ### Build Targets
 
@@ -134,20 +123,19 @@ make pi-docker           # Raspberry Pi 64-bit via Docker (DRM only)
 make pi-all-docker       # Raspberry Pi 64-bit — both DRM + fbdev (single pass)
 make pi32-docker         # Raspberry Pi 32-bit via Docker (DRM only)
 make pi32-all-docker     # Raspberry Pi 32-bit — both DRM + fbdev (single pass)
-make ad5m-docker         # Adventurer 5M via Docker
-make cc1-docker          # Centauri Carbon 1 via Docker
+make armv7-docker        # Adventurer 5M + Centauri Carbon 1 via Docker (one binary)
 make k1-docker           # Creality K1 series via Docker (static/musl)
-make k1-dynamic-docker   # Creality K1 series via Docker (dynamic/glibc)
 make k2-docker           # Creality K2 series via Docker (tested on K2 Plus)
+make x86-all-docker      # x86_64 kiosk — both DRM + fbdev (single pass)
+make x86-desktop-docker  # x86_64 Linux desktop — SDL window, no service
 make docker-toolchains   # Pre-build all Docker images
 
 # Direct cross-compilation (requires toolchain installed on host)
 make pi                  # Raspberry Pi 64-bit (needs aarch64-linux-gnu-gcc)
 make pi32                # Raspberry Pi 32-bit (needs arm-linux-gnueabihf-gcc)
-make ad5m                # Adventurer 5M (needs arm-linux-gnueabihf-gcc)
-make cc1                 # Centauri Carbon 1 (needs arm-linux-gnueabihf-gcc)
-make k1                  # Creality K1 static (needs Bootlin mips32el-musl toolchain)
-make k1-dynamic          # Creality K1 dynamic (needs custom NaN2008 GCC 7.5 toolchain)
+make armv7               # Adventurer 5M + Centauri Carbon 1 (needs arm-none-linux-gnueabihf-gcc;
+                         # ad5m and cc1 are spellings of it)
+make mips                # Unified MIPS: K1, AD5X, Creator 5 Pro (needs the ct-ng mipsel-k1-linux-musl toolchain; aliases k1, ad5x, creator5)
 make k2                  # Creality K2 (needs Bootlin armv7-eabihf-musl toolchain)
 
 # Information
@@ -171,48 +159,57 @@ make cross-info          # Show cross-compilation help
 - **Docker Image**: `helixscreen/toolchain-pi32` (Debian Bullseye)
 - **Coverage**: Pi 2, 3, 4, 5 running 32-bit Raspberry Pi OS / MainsailOS
 
-#### Flashforge Adventurer 5M
-- **CPU**: Cortex-A7 (32-bit ARM, hard-float)
-- **Toolchain**: `arm-linux-gnueabihf-gcc` (GCC 8.3)
-- **Display**: 800×480 framebuffer (`/dev/fb0`)
-- **Input**: evdev for touch (`/dev/input/event4`)
-- **C Library**: glibc 2.25 (requires older toolchain for compatibility)
-- **RAM**: 110MB total (~36MB available with Klipper running)
-- **Docker Image**: `helixscreen/toolchain-ad5m` (Debian Buster)
+#### Unified armv7: Flashforge Adventurer 5M and Elegoo Centauri Carbon 1
+One binary, `make armv7` / `make armv7-docker` (`ad5m` and `cc1` are spellings of
+the same target), built into `build/armv7/` with `-DHELIX_PLATFORM_ARMV7`. Both boards
+are Cortex-A7, armv7-a hard-float, so the build is ARM GCC 10.3
+(`arm-none-linux-gnueabihf-gcc`), `-Os`, LTO and section GC, linked fully `-static`
+against glibc: the boards' own glibc 2.25 and 2.23 never matter. It reports the platform
+key `armv7`, and `helix::board::resolve` tells the boards apart at runtime: a host with
+an executable `/usr/bin/update-cosmos` (OpenCentauri COSMOS) is the Centauri Carbon,
+every other host the AD5M, the same rule the installer's `detect_platform()` applies.
+Anything that differs per board asks `helix::board::current_info()`: the panel, touch
+calibration, cache paths, and whether the sysfs PWM controller carries a buzzer (the
+AD5M's does; the Centauri Carbon's drives its backlight and is never probed).
 
-#### Elegoo Centauri Carbon 1
-- **SoC**: Allwinner R528 / sun8iw20 (Cortex-A7 dual-core, armv7-a hard-float)
-- **Toolchain**: ARM GCC 10.3 (`arm-none-linux-gnueabihf-gcc`)
-- **Display**: 480×272 framebuffer (`/dev/fb0`), 32bpp ARGB8888
-- **Input**: evdev for touch (Goodix gt9xxnew_ts on `/dev/input/event1`)
-- **C Library**: glibc 2.23 (static linking avoids version conflicts)
-- **RAM**: 112MB total (~34MB available with Klipper running)
-- **Docker Image**: `helixscreen/toolchain-cc1` (Debian Bookworm)
+The build links all four font tiers (`micro tiny medium large`), the label printer and
+gesture recognition. The AD5M's own two tiers already link the same font objects, so
+the CC1's tiers cost it nothing: measured at 16,793,512 bytes stripped either way, and
+16,949,160 with the label printer (+152 KiB). A release publishes the binary as two
+packages, `helixscreen-ad5m.zip` and `helixscreen-cc1.zip` (`make release-armv7`), each
+pruned to its own board's splash classes and printer renders and carrying its own
+preset. There is no `helixscreen-armv7.zip`: a deployed binary asks for its platform
+key's asset first and its board's second (`helix::platform::release_asset_keys`), so it
+lands on its own board's package. Docker image: `helixscreen/toolchain-armv7`
+(`docker/Dockerfile.armv7`, Debian Bookworm).
+
+- **Adventurer 5M**: 800×480 framebuffer (`/dev/fb0`), evdev touch (`/dev/input/event4`),
+  110MB RAM (~36MB available with Klipper running)
+- **Centauri Carbon 1**: Allwinner R528 / sun8iw20 (dual-core), 480×272 framebuffer
+  (`/dev/fb0`, 32bpp ARGB8888), Goodix gt9xxnew_ts touch on `/dev/input/event1`, 112MB
+  RAM (~34MB available with Klipper running)
+- **ad5m-br** (Klipper Mod's buildroot) stays its own target: buildroot's toolchain,
+  dynamic linking, the AD5M's tiers only. It defines `-DHELIX_PLATFORM_AD5M` and keeps the
+  compile-time `ad5m` key and board, with no runtime probe: Klipper Mod runs it in a chroot
+  whose view need not show the probe's markers.
+- An `armv7` host that shows neither board's evidence takes the board its package is for
+  (the install's release_info.json `asset_name`, `helixscreen-ad5m.zip` or `helixscreen-cc1.zip`),
+  with a warning; a package never overrides a board's own markers. With no package either,
+  it runs as `Generic` (no buzzer probe, no board panel table, no rollback, no update
+  package) and logs a warning naming the probes it tried.
 
 #### Creality K1 Series — Static (K1C, K1 Max)
 - **CPU**: Ingenic X2000E (MIPS32r2 dual-core @ 1.2 GHz)
-- **Toolchain**: Bootlin `mips32el-musl` (GCC 12, musl libc)
+- **Build**: the unified `mips` target (`make k1` / `make mips-docker`), shared with the AD5X and Creator 5 Pro: ct-ng `mipsel-k1-linux-musl-` (GCC 13.2, musl 1.2.4), `-march=mips32r2 -mnan=2008 -mfp64`
 - **Display**: 480×400 framebuffer
 - **Input**: evdev for touch
 - **C Library**: musl (fully static binary — no system library dependencies)
 - **RAM**: 256MB
-- **Docker Image**: `helixscreen/toolchain-k1` (Debian Bookworm)
-
-#### Creality K1 Series — Dynamic (K1C, K1 Max)
-- **CPU**: Ingenic X2000E (MIPS32r2 dual-core @ 1.2 GHz)
-- **Toolchain**: Custom `mipsel-k1-linux-gnu-` (GCC 7.5 built via crosstool-NG, NaN2008+FP64 ABI)
-- **Display**: 480×400 framebuffer
-- **Input**: evdev for touch
-- **C Library**: glibc 2.29 (links dynamically against K1's native system libraries)
-- **Linking**: Mixed — project libraries (libhv, libnl, wpa) static; system libraries (libc, libstdc++, libm, libpthread) dynamic
-- **RAM**: 256MB
-- **Docker Image**: `helixscreen/toolchain-k1-dynamic` (custom, builds toolchain from source)
-- **GCC 7.5 constraints**: See [GCC 7.5 Compatibility](#gcc-75-compatibility-k1-dynamic-target) section above
-- **Why two K1 targets?** Static/musl is simpler and more portable. Dynamic/glibc produces smaller binaries (shared system libs) and avoids musl edge cases, but requires the custom NaN2008 toolchain.
+- **Docker Image**: `helixscreen/toolchain-mips` (`docker/Dockerfile.mips`), shared with the AD5X and Creator 5 Pro
 
 #### FlashForge Creator 5 Pro
-- **CPU**: Ingenic X2000 (XBurst2, MIPS32r2 dual-core @ 1.2 GHz)
-- **Build**: the unified `mips` target (`make creator5` / `make creator5-docker`) — same binary and toolchain as the K1/AD5X (`mipsel-k1-linux-musl-`, GCC 13 + musl, NaN2008/FP64, fully static, LTO on)
+- **CPU**: Ingenic X2600 (XBurst2, MIPS32r2 dual-core; the device tree reports `ingenic,x2600`)
+- **Build**: the unified `mips` target (`make creator5` / `make creator5-docker`) — same binary and toolchain as the K1 and AD5X (`mipsel-k1-linux-musl-`, GCC 13 + musl, NaN2008/FP64, fully static, LTO on)
 - **Display**: 480×800 portrait framebuffer (`/dev/fb0`); the creator5 preset rotates 90
 - **Input**: evdev for touch (`/dev/input/event2`)
 - **NaN encoding**: the Creator 5 Pro kernel refuses legacy-NaN executables with `ENOEXEC`; the unified target's NaN2008 output is the encoding it execs
@@ -230,18 +227,35 @@ make cross-info          # Show cross-compilation help
 - **OS**: OpenWrt 21.02-SNAPSHOT, Linux 5.4.61 armv7l, procd init (NOT systemd)
 - See `docs/devel/printers/CREALITY_K2_SUPPORT.md` for full hardware details.
 
+#### x86_64 Linux Desktop (`x86-desktop`)
+- **What it is**: the app in an SDL window beside the user's own desktop, connected to a
+  printer over the network. Released as `helixscreen-x86-desktop.zip`; the
+  installer's `--desktop` flavour installs it per user (`docs/devel/INSTALLER.md`).
+- **Toolchain**: the x86 Bullseye image (`helixscreen/toolchain-x86`), glibc 2.31, so the
+  binary runs on Debian 11 / Ubuntu 20.04 and newer.
+- **SDL2**: built statically from `lib/sdl2` (the image has no `libsdl2-dev`, so
+  `sdl2-config` is absent and the Makefile takes the submodule path). SDL dlopens X11,
+  Wayland, PulseAudio, ALSA and DBus at runtime, so none of them is a load-time
+  dependency; the image carries their headers so SDL compiles that support in.
+- **Runtime dependencies**: glibc, libstdc++, zlib and `libusb-1.0`. OpenSSL is static, as on
+  `x86`; libsystemd is not linked.
+- **3D G-code view**: GLES2 is resolved at runtime from the SDL context
+  (`include/gles2_loader.h`), so a machine without GLES falls back to the 2D renderer
+  instead of failing to start. Same for every SDL build, dev builds included.
+- **No splash or watchdog**: both exist to own a framebuffer, so `all` builds neither and
+  `strip` strips only what was built.
+- **Platform key**: `x86-desktop` (`HELIX_PLATFORM_X86_DESKTOP`). Its Install Update opens the
+  release page instead of running the tarball updater.
+
 ### Dockerfile Architecture
 
 ```
 docker/
 ├── Dockerfile.pi          # Pi 64-bit toolchain (Debian Bullseye, GCC 10)
 ├── Dockerfile.pi32        # Pi 32-bit toolchain (Debian Bullseye, GCC 10)
-├── Dockerfile.ad5m        # AD5M toolchain (Debian Buster, GCC 8)
-├── Dockerfile.cc1         # CC1 toolchain (Debian Bookworm, ARM GCC 10.3)
-├── Dockerfile.k1          # K1 static toolchain (Bootlin mips32el-musl, GCC 12)
-├── Dockerfile.k1-dynamic  # K1 dynamic toolchain (crosstool-NG, GCC 7.5, glibc 2.29)
+├── Dockerfile.armv7       # Unified armv7 toolchain: AD5M, CC1 (Debian Bookworm, ARM GCC 10.3)
+├── Dockerfile.mips        # Unified MIPS toolchain: K1, AD5X, Creator 5 Pro (ct-ng musl, GCC 13.2)
 ├── Dockerfile.k2          # K2 toolchain (Bootlin armv7-eabihf-musl, GCC 12)
-├── Dockerfile.ad5x        # AD5X toolchain (MIPS, ZMOD)
 ├── Dockerfile.snapmaker-u1 # Snapmaker U1 toolchain
 └── Dockerfile.x86         # x86 native/container build
 ```
@@ -257,7 +271,7 @@ The Dockerfiles handle:
 Cross-compilation is handled by `mk/cross.mk`, which defines:
 
 ```makefile
-# Set target platform (native, pi, pi32, ad5m, cc1, k1, k1-dynamic, k2)
+# Set target platform (native, pi, pi32, armv7, ad5m, cc1, mips, k1, ad5x, k2, ...)
 PLATFORM_TARGET ?= native
 
 # Cross-compiler configuration
@@ -272,32 +286,6 @@ TARGET_LDFLAGS := -lstdc++fs  # GCC 8 requires this for std::filesystem
 # Display backend selection
 DISPLAY_BACKEND := fbdev  # or drm, sdl
 ```
-
-### GCC 7.5 Compatibility (K1 Dynamic Target)
-
-The K1 dynamic build uses a custom GCC 7.5 toolchain targeting the K1's native glibc 2.29. GCC 7.5 only supports C++17 partially, so code must avoid certain features. This applies to **all code in the codebase** — even native builds should stay compatible.
-
-**What works:**
-- Most of C++17 (`std::optional`, `std::string_view`, structured bindings, `if constexpr`, etc.)
-- `<filesystem>` via the compat shim at `include/compat/filesystem` (aliases `std::experimental::filesystem` → `std::filesystem`)
-
-**Gotchas to avoid:**
-
-| Feature | GCC 7 Status | Workaround | Example |
-|---------|-------------|------------|---------|
-| **`std::from_chars` (integers)** | Not available | Use `std::strtol` / `std::strtod` | `src/util/version.cpp` |
-| **`std::atomic<time_point>`** | Doesn't compile | Store as `std::atomic<int64_t>` (nanoseconds) | `include/gcode_streaming_controller.h` |
-| **C++20 designated initializers** | Not supported (`{.foo = 1}`) | Initialize struct explicitly, then assign fields | `src/ui/ui_fan_control_overlay.cpp` |
-| **`directory_entry` member functions** | `.is_regular_file()`, `.file_size()`, `.last_write_time()` missing | Use free functions: `std::filesystem::is_regular_file(entry.path())` | `src/print/thumbnail_cache.cpp` |
-| **`-lstdc++fs`** | Required for `<experimental/filesystem>` | Added automatically for `k1-dynamic` in `mk/cross.mk` and `mk/watchdog.mk` | — |
-| **LTO (`-flto`)** | GCC 7.5 static toolchain lacks `liblto_plugin.so` | Disabled for `k1-dynamic`; uses plain `ar`/`ranlib` instead of `gcc-ar`/`gcc-ranlib` | `mk/cross.mk` |
-
-**Filesystem compat shim** (`include/compat/filesystem`):
-- For GCC < 8: includes `<experimental/filesystem>` and aliases it into `std::filesystem`
-- For GCC 8+/Clang/MSVC: passes through to the real `<filesystem>` via `#include_next`
-- Activated by `-isystem include/compat` in the K1 dynamic target flags
-
-**When adding new code:** Always use `std::filesystem::is_regular_file(path)` (free function) rather than `entry.is_regular_file()` (member function). The free-function forms work on both GCC 7 and modern compilers.
 
 ### Troubleshooting
 
@@ -326,14 +314,14 @@ colima status                   # Check if running
 **Docker image build fails:**
 ```bash
 # Rebuild with no cache
-docker build --no-cache -t helixscreen/toolchain-ad5m -f docker/Dockerfile.ad5m docker/
+docker build --no-cache -t helixscreen/toolchain-armv7 -f docker/Dockerfile.armv7 docker/
 ```
 
 **"file format not recognized" linker error:**
 This means a library was built for the wrong architecture. Clean and rebuild:
 ```bash
-rm -rf build/ad5m lib/wpa_supplicant/wpa_supplicant/*.a
-make ad5m-docker
+rm -rf build/armv7 lib/wpa_supplicant/wpa_supplicant/*.a
+make armv7-docker
 ```
 
 **std::filesystem undefined references (AD5M only):**
@@ -377,13 +365,28 @@ make deploy-ad5m AD5M_HOST=192.168.1.67
 AD5M_HOST=192.168.1.67 make deploy-ad5m
 ```
 
+**Using make targets for the K2 series:**
+```bash
+make deploy-k2 K2_HOST=192.168.x.x       # Full deploy, start in background
+make deploy-k2-fg K2_HOST=192.168.x.x    # Deploy and run in foreground (debug)
+make deploy-k2-bin K2_HOST=192.168.x.x   # Binaries only (fast iteration)
+```
+
+`K2_HOST` has no default. The K2 targets work on stock Creality firmware (OpenWrt, procd) and on Jacobean's K2 image (systemd). They decide on the device with `K2_SYSTEMD_TEST` (`mk/cross.mk#K2_SYSTEMD_TEST`), true when systemd is running and has a `helixscreen` unit:
+
+- Every K2 target stops the app with the shared `deploy-stop-app` step (`scripts/deploy-stop-app-remote.sh`), as `deploy-common` does for the other targets. A systemd unit is stopped through `systemctl` before anything is synced, because killing a `Restart=always` unit's process makes systemd respawn it from a half-copied `bin/`; a unit that will not stop ends the deploy with instructions.
+- The OpenWrt init script, procd shim and web-server carve-out install only where systemd does not run HelixScreen.
+- `k2-start` starts the app through `systemctl start helixscreen` where there is a unit, and through the installed launcher (`<deploy dir>/bin/helix-launcher.sh`) otherwise.
+
+Details: `docs/devel/printers/CREALITY_K2_SUPPORT.md` § "Stock firmware and Jacobean's systemd image".
+
 **Manual deployment:**
 ```bash
 # Raspberry Pi
 scp build/pi/bin/helix-screen pi@mainsailos.local:~/
 
 # Adventurer 5M (via SSH or SD card)
-scp build/ad5m/bin/helix-screen root@192.168.1.x:/usr/data/
+scp build/armv7/bin/helix-screen root@192.168.1.x:/usr/data/
 ```
 
 ### Logging on Target
@@ -517,8 +520,8 @@ cd .worktrees/my-feature
 # Set up existing worktree without creating
 ./scripts/setup-worktree.sh --setup-only feature/i18n
 
-# Skip the initial build
-./scripts/setup-worktree.sh --no-build feature/quick-test
+# Build right after setup (off by default: the first make in the worktree builds)
+./scripts/setup-worktree.sh --build feature/quick-test
 ```
 
 A new branch is cut from the HEAD of **whichever tree you run the script in**,
@@ -554,7 +557,7 @@ The script optimizes for **fast builds** by sharing artifacts from the main tree
 2. **Adopts the main tree's mtimes** for every byte-identical file — without this, nothing below actually saves you anything (see next section)
 3. **Clones compiled libraries** — `libhv.a`, `libwpa_client.a` from main tree
 4. **Symlinks tools** — `node_modules/`, `.venv/`
-5. **Clones build objects** — copies `build/obj/` and `build/generated/` from the main tree (APFS clonefile on macOS; plain copy on Linux)
+5. **Clones build objects** — copies `build/obj/` and `build/generated/` from the main tree (APFS clonefile on macOS costs no disk; on ext4 and other filesystems without reflinks it is a full copy of `build/obj/`, which takes real disk and time per worktree)
 6. **Configures ccache for cross-worktree reuse** — so the worktree builds against the *same* ccache the main tree populated, when ccache is installed (see below)
 7. **Validates architecture** — wrong-arch `.o`/`.a` files (left by a prior cross-compile) are detected and cleared so `make` rebuilds them correctly
 8. **Configures git** — `.git/info/exclude` + `--skip-worktree` keep `git status` clean despite the symlinks. `--skip-worktree` covers the symlinked submodules only: on a private checkout it would hide a real change of pinned revision from `git status`, `git add` and the revision check.
@@ -566,7 +569,7 @@ The script optimizes for **fast builds** by sharing artifacts from the main tree
 > rewrites it, and `cp` (the tail of `make libhv-build`) follows a symlink, writing straight into
 > the main tree. A worktree build that moves the main tree's `libhv.a` mtime forward puts every
 > main-tree object back on its next build. On APFS `cp -c` is a clonefile, so a private copy
-> costs nothing.
+> costs nothing there; on ext4 it is a full copy.
 
 ### Why worktree builds are fast
 
@@ -638,7 +641,7 @@ between ~400s and a few tens of seconds.
 
 But it only helps across worktrees if it is configured for it. The native build compiles with `-g` (debug info), and ccache's default `hash_dir=true` folds the absolute working directory into the cache key — so an object cached while building in the main tree never matches the same source compiled under `.worktrees/<name>/`. Every worktree would start stone cold.
 
-`setup-worktree.sh` fixes this once, by writing global ccache config (only when unset, so it never clobbers a value you chose):
+`setup-worktree.sh` fixes this once, by writing global ccache config through `scripts/ccache-shared-config.sh apply`, which keeps a `base_dir` that already covers `$HOME` and a larger `max_size`:
 
 | ccache setting | Set to | Why |
 |----------------|--------|-----|
@@ -647,7 +650,7 @@ But it only helps across worktrees if it is configured for it. The native build 
 | `sloppiness` | `pch_defines,time_macros` | Without it ccache refuses to cache any `-include include/lvgl_pch.h` compile — i.e. all of them. See the box above for the `__DATE__` tradeoff |
 | `max_size` | `25G` (raised, never lowered) | The default 5 GiB thrashes once several worktrees + cross-compile caches share it, re-causing cold misses |
 
-For the script's own initial build it also exports `CCACHE_BASEDIR` (the longest common ancestor of the main tree and the worktree, so it works even for out-of-tree paths like `/tmp/foo`), `CCACHE_NOHASHDIR=1`, and `CCACHE_SLOPPINESS`.
+For the initial build `--build` runs, it also exports `CCACHE_BASEDIR` (the longest common ancestor of the main tree and the worktree, so it works even for out-of-tree paths like `/tmp/foo`), `CCACHE_NOHASHDIR=1`, and `CCACHE_SLOPPINESS`.
 
 These are global ccache settings, so they apply to normal main-tree builds too, not just worktrees — running `setup-worktree.sh` once is enough to fix a whole machine. Worth doing on every machine you build on, including remote build hosts: an existing ccache install with `base_dir`/`hash_dir` already set can still be caching nothing if `sloppiness` was never configured.
 
@@ -660,10 +663,30 @@ ccache -s        # "Hits" should climb sharply on the 2nd+ worktree build
 ccache -p | grep -E 'base_dir|hash_dir|max_size'
 ```
 
+### The third-party header ABI stamp
+
+Our objects reach the patched LVGL, libhv and Lua headers through `-isystem`, which `-MMD` leaves
+out of the `.d` files, so a patch that moves a struct member would otherwise invalidate nothing.
+`mk/patches.mk` hashes those headers plus `patches/*.patch` with `cksum` into
+`build/.thirdparty-abi` (a prerequisite of every compile rule) and onto every compile line as
+`-DHELIX_TP_ABI=<hash>`, so ccache keys on it too. The patch step re-records the stamp after it
+rewrites the headers, and both links run `check_abi_unchanged`, which fails a link whose headers
+moved under it after the stamp was recorded.
+
+The hash reads libhv's **source** headers (`lib/libhv/evpp/TcpClient.h` and so on), never the
+`lib/libhv/include/hv/` copies the compiler actually resolves. Those copies are gitignored and
+only libhv's own build creates them, from those same sources, before any object that includes
+them compiles. Hashing them would give a cold tree (fresh clone, new worktree, test-host mirror)
+one hash on its first `make` and another on its second, and the second would recompile every
+object with no ccache hit. In a tree whose patches are already applied (every `setup-worktree.sh` tree, every test-host mirror), a cold tree's second `make` compiles nothing. A fresh clone that runs `make` before `make apply-patches` still compiles twice, because the first parse hashes the unpatched headers; so does the build after any patch edit.
+
+Editing any `patches/*.patch` still rebuilds every object: `build/.patches-applied` is a
+prerequisite of all of them, independent of this hash.
+
 ### Typical worktree workflow
 
 ```bash
-# 1. Spin up an isolated workspace for a feature (builds automatically)
+# 1. Spin up an isolated workspace for a feature (no build; add --build for one)
 ./scripts/setup-worktree.sh feature/my-feature
 cd .worktrees/my-feature
 
@@ -673,7 +696,7 @@ cd .worktrees/my-feature
 make -j && ./build/bin/helix-screen --test -vv
 
 # 3. Run the relevant tests before committing
-make test-run
+make t F='[tag]'
 
 # 4. Commit in the worktree (it's a normal checkout on its own branch)
 git add -A && git commit -m "feat(scope): ..."
@@ -758,6 +781,7 @@ The build system is organized into focused modules:
 | `mk/pi-dual-link.mk` | ~249 | Pi dual-link build (compile once, link DRM + fbdev) |
 | `mk/watchdog.mk` | ~198 | Hardware watchdog support |
 | `mk/splash.mk` | ~183 | Splash screen generation |
+| `mk/verify.mk` | ~62 | `helix-verify`, install.sh's static manifest-signature checker (`make verify`) |
 | `mk/translations.mk` | ~168 | Translation string generation |
 | `mk/format.mk` | ~110 | Code and XML formatting |
 | `mk/bluetooth.mk` | ~86 | Bluetooth support |
@@ -814,6 +838,19 @@ make -j
 make -j V=1
 ```
 
+**Debug info** (`DBGLEVEL`, default 2; `TEST_DBGLEVEL`, default 1)
+```bash
+make test-build               # app objects at -g2, the test binary's own objects at -g1
+make test-build DBGLEVEL=2    # every object at -g2, for a gdb session on a test
+DBGLEVEL=0 make test-build    # every object at -g0 (CI)
+```
+The test binary's own objects (`tests/`, its mocks and fixtures, Catch2) are about 70% of
+its link's bytes, and two thirds of those are DWARF. `-g1` keeps function names and line
+tables (clang reads it as `-gline-tables-only`), so a crash or a failed assertion still
+resolves to file and line; locals and types are gone. The app objects it links are the
+app's own and keep `DBGLEVEL`. A `DBGLEVEL` given on the command line or in the environment
+sets every object's level. Both are in the flags stamp, so a change rebuilds the objects once.
+
 ## Dependency Management
 
 The build system includes comprehensive dependency checking and automatic installation.
@@ -866,18 +903,104 @@ Individual clean targets are available for forcing rebuilds of specific librarie
 
 ```bash
 make libhv-clean    # Clean libhv WebSocket library artifacts
-make sdl2-clean     # Clean SDL2 CMake build directory
+make sdl2-clean     # Clean SDL2 CMake build directory ($(BUILD_DIR)/sdl2)
 make lvgl-clean     # Clean LVGL compiled objects
 make libs-clean     # Clean all library artifacts at once
 ```
 
 **Thread stacks on musl targets**: musl gives every thread a 128 KiB stack unless the binary's `PT_GNU_STACK` header asks for more (musl 1.1.21 and later). The Moonraker callbacks run on such a thread, so recursion that is harmless on glibc overflows there and dies with no crash file. The unified `mips` target (K1, AD5X, Creator 5 Pro) and `k2` link with `MUSL_THREAD_STACK_LDFLAGS` (`-Wl,-z,stack-size=1048576`, defined in `mk/cross.mk`), which raises the default to 1 MiB of address space; a thread commits only the pages it touches. glibc targets size thread stacks from `RLIMIT_STACK` and ignore the flag, so they do not carry it. Check a build with `readelf -lW build/k2/bin/helix-screen | grep GNU_STACK` (the memsz reads `0x100000`). `std::regex` is kept out of app code for the same reason: libstdc++'s matcher recurses once per input character.
 
-**Cross-Compilation Note**: When cross-compiling (e.g., `make ad5m-docker`), libhv is **automatically cleaned** before each build to prevent architecture mixing. This adds ~5 seconds but ensures correct builds.
+**Cross-Compilation Note**: When cross-compiling (e.g., `make armv7-docker`), libhv is **automatically cleaned** before each build to prevent architecture mixing. This adds ~5 seconds but ensures correct builds.
 
 ### Test Binary Link
 
 `helix-tests` links through a response file: make's `$(file ...)` function writes the object list to `$(OBJ_DIR)/<binary>.objs` (for the plain build, `build/obj/helix-tests.objs`) and the compiler reads it as `@<that file>`. Inline, the list passes Linux's 128 KiB per-argument limit once object paths grow, as the ASAN build's do, and bash refuses the recipe with "Argument list too long".
+
+The link also compiles in `helix_build_tree_stamp`, the output of `scripts/tree_stamp.sh` taken when the test build's make starts, before anything compiles: the HEAD commit and a hash of every file the binary is built from whose content differs from it, tracked or untracked. "Built from" is the list `scripts/test_link_sources.py` derives from the link's objects and their `.d` files (`$(OBJ_DIR)/<binary>.stamp-paths`), so an app-only source such as `src/main.cpp` never marks the binary stale. At startup the binary runs `scripts/tree_stamp.sh --paths <that list> <that commit>` from its working directory and prints `WARNING: helix-tests is stale` when the answer differs, so running `./build/bin/helix-tests` after an edit without `make test` says so instead of quietly reporting the previous build's results. Measuring against the recorded commit keeps a commit of already-built edits from reading as stale. A source saved while the build ran leaves the binary stamped with the tree as the build started, and the link dates the binary back so the next `make test` relinks it. The stamp never forces a relink by itself, and `tree_stamp.sh` never writes the index (a refresh there would take `index.lock` in a shared tree). `HELIX_TESTS_NO_STALE_CHECK=1` skips the check, and `mk/tests.mk` exports it for every run make starts. `helix-screen` carries no stamp: its link rule is shared by every cross and packaging target, and `scripts/check_link_parity.py` requires the fbdev and EGL variant links to carry every object the main link has.
+
+### The build lock
+
+Two makes in one tree take turns where they would collide, through exclusive flock(1) locks on files beside the tree, `.build-lock.<path, / as _>` (gitignored; `mk/build-lock.mk`, `scripts/build-lock.sh`). A container that mounts the tree locks the same files.
+
+| Lock | Held by |
+|---|---|
+| one per object directory (`build/obj`, `build/obj-asan`, `build/pi/obj`, ...) | the Phase 2 make that the Phase 1 re-exec of `all` (mk/rules.mk) or of `$(TEST_BIN)` (mk/tests.mk) starts; the re-execs of the goals that compile outside those (`moonraker-inspector`, `validate-xml-constants`, `validate-xml-attrs`, the `asan-app`/`tsan-app` builds); `clean` and `clean-tests`. A dual link (`pi-both`, `pi32-both`, `x86-both`) writes the fbdev build's binary, symbols and strip, so its Phase 2 also takes that build's object directory lock (`build/<platform>-fbdev/obj`), always after its own: two makes take the pair in one order |
+| one per binary (`build/bin/helix-tests`, `build/bin/helix-screen`, ...) | its link (`atomic-link`) |
+
+A run takes no lock. Every recipe that runs a test binary (the sweeps and their case selection, `t`, the tag targets, `suite-report`, `test-order-dependence`, the sanitizer runs, `cov-run`) runs a snapshot of it, a hard link beside it, `<bin dir>/.<name>.run-<pid namespace>_<shell pid>` (`scripts/bin-snapshot.sh`; a reflink copy where a hard link fails). It stays in the binary's directory because the binary finds its data root, `libhelix-bluetooth.so` and `moonraker-plugin/install.sh` from its own path (`/proc/self/exe`), so a snapshot anywhere else would see another layout. A link writes a new file and renames it into place, so the snapshot keeps the old binary whole: a relink in the middle of a sweep never hands its later shards a different binary, and no compile or link waits on a run. The run's shell drops its snapshot when it ends; the next snapshot, and `make clean-tests`, remove those of shells that no longer run, and any older than a day, judged by the owner's record `<bin dir>/.runs/<pid namespace>_<shell pid>/` since a hard link shares the binary's times. A test that starts the binary again (`/proc/self/exe`) starts the snapshot. The app runs (`test-ui-ci`, `test-ui-pytest`, `asan-app`, `tsan-app`, `make run`) use the binary directly, under its own name. `make run` builds through a sub-make (`make all`), which holds the lock for the build alone, and starts the app with the lock's descriptors (5-8) closed, so an app left open never holds up the next make, even when `make run` itself starts under a build that holds the lock.
+
+`make all t` builds `all` under the lock, and its Phase 2 builds `all` alone; `t` runs in the outer make after the lock is gone. `make land-gate`'s lanes overlap as before: the app lane and the C++ lane already build one after the other, and the runs take no lock.
+
+A lock is a descriptor (one of 5-8: the jobpool daemon closes 3-9 when it starts, and jobpool uses 9 for a lock of its own), so everything make starts under it inherits it and it lasts until the last of those exits: a make killed outright still holds it through the compilers it left running. Python's subprocess closes inherited descriptors by default, so what a Python harness starts (xdist workers, the tests/ui app, mutate_diff's suite runs) never holds a lock. A make that already inherits the lock, a sub-make reaching the exec point again, passes straight through. A Phase 1 recipe that is the make's only job runs in its implicit job slot, so a make waiting there holds no jobserver token. With two locking goals at once (`make all t`, compile_commands' `make all test-build`) the second one's Phase 1 waits holding one token until the first's Phase 2 lets the lock go. A dry run (`-n`, `-q`) never waits.
+
+A wait prints one line naming the live holders (each process with the lock, by pid and command), repeated every `HELIX_BUILD_LOCK_REPEAT` seconds (300):
+
+```
+[22:36:18] make: make t waits for .build-lock.build_obj, held by 561631 (make), 561702 (clang++) and 14 more; HELIX_BUILD_LOCK_TIMEOUT=<s> gives up, HELIX_BUILD_LOCK=0 skips it
+```
+
+`HELIX_BUILD_LOCK_TIMEOUT=<seconds>` fails the wait, `HELIX_BUILD_LOCK=0` turns the lock off, and without flock(1), without `/proc/<pid>/fd` (macOS, bash 3.2), or with a lock file this user cannot open (left by a root build) a build warns once and runs unlocked.
+
+What the lock covers, and what it does not:
+
+| Covered | Not covered |
+|---|---|
+| the Phase 2 build of each object directory | `compile-prereqs` (the commit hook and the land gate's `no-mocks` step reach it; it builds libhv and writes stamps unlocked, as before) |
+| every link | an object named as the goal (`make build/obj/src/x.o`) |
+| the XML tools and the sanitizer app builds | anything started from Python, which never inherits the lock |
+| `clean`, `clean-tests` | the order of `make all install`, `strip` or `symbols`, which is make's own as before |
+| runs, through snapshots rather than the lock | `make clean` under a running sweep: it removes `build/` and the snapshots in it |
+
+### What a landing gate runs
+
+`make land-gate` runs what a change can reach (#2004). The full C++ suite and every bats
+file run nightly, on every push to main and at a release, so a landing does not repeat
+them. `scripts/gate_select.py plan` reads the paths that differ from the merge-base and
+prints one verdict per step above the lanes: `run`, `select` (a narrower run), `full` (a
+safety valve fired) or `skip`. A skipped step's row reads `SKIP` with its reason and counts
+as a pass. `HELIX_GATE_FULL=1` and a `release/*` or `release-prep/*` branch run everything; the release
+procedure sets it.
+
+The C++ selection comes from the build's dependency files. After the test build, the sweep
+(`make unit-sweep TEST_SELECT_CHANGED=<paths>`, and `make test-slow` the same way) asks
+`gate_select.py cxx` which test units list a changed header or source in their `.d`, which
+include a header a changed `.cpp` implements, which name a changed data file
+(`ui_xml/`, `assets/`, `tests/fixtures/`), and which include the header of the code
+that loads a changed data file (`printer_database.json` counts as a change to
+`printer_detector.h`); it writes their cases as a Catch2 `--input-file`
+under `build/test-select/` and shards them, one shard per case up to `NPROCS`. The rule,
+its blind spot (a test that reaches a `.cpp` only through another class) and its valves
+are in the script's header. The valves run the whole suite: a change to the build
+(`Makefile`, `mk/`, `lv_conf.h`, `patches/`, `lib/`, the build steps the test link
+compiles), the test harness (`tests/*.cpp`), more than 200 changed paths, or a selection
+over half of the test units, which is where a core header most of them include lands. The
+selector follows no callers, so a break a test reaches only through another class reds
+main instead: build.yml runs the whole C++ suite on every push to main, the backstop.
+
+`ui` runs when an app input changed, and then only some `tests/ui` files (`make test-ui-ci
+UI_TESTS=<files>`): five smoke files always (boot, XML expressions, navigation, text,
+state), a changed file, a file one of whose `UI_TRIGGERS` paths changed (the components,
+sources and data behind its screens; a header counts as its same-stem sources), and a file
+naming a changed component. Every file runs for a change to the ui harness
+(`tests/ui/conftest.py`, `tests/ui/helix/`), `ui_xml/globals.xml`, the UI framework at the
+top of `src/ui/` and the theme, the app's startup, navigation and ctl server, a mock
+(`src/mock/`, any `*mock*` source or header), fonts, the build, a building block most
+components use (`icon`, `header_bar`, `ui_button`), or a pick of more than three quarters of
+the files. A new `tests/ui` file with screens of its own wants a `UI_TRIGGERS` row in
+`scripts/gate_select.py`; without one it runs only when it changes, when the change names its
+components, or under a valve. build.yml runs the whole slice on every push to main.
+
+The other steps go by path: `no-mocks` runs when an app input changed, `packaging-link` (the
+release configuration's link, `HELIX_PACKAGING=1` in `build/packaging-link`, which drops
+`src/remote/`) when a source or build-system path did, `plugin`
+when `moonraker-plugin/` did, `python` whole for `scripts/` and the data it reads and only
+its C++-reading files for a change to `src/` or `include/`. No step compiles the ESP32
+firmware: CI's `esp32-build` job (`.github/workflows/esp32-build.yml`) is the ESP32 check.
+bats runs with `BATS_GATE=1` (`scripts/bats_select.py --gate`): a change confined to the
+app's C++ and XML, the C++ and pytest suites and docs runs a product file only when the
+file names a changed path or drives the built app. A docs-only change builds nothing and
+runs the quality gates whose `QC_TRIGGER` its paths match, plus the untriggered ones (`HELIX_QC_CHANGED_FROM`); a tests-only change runs its tests and the
+quality sweep.
 
 ### Test Harness
 
@@ -964,16 +1087,75 @@ Formatting is automatically checked by the pre-commit hook (`.git/hooks/pre-comm
 3. **Prevents commit** if a formatted file could not be re-staged (partially staged hunks)
 4. **Full sweeps (pre-push, CI) fail** on any unformatted file outside `CLANG_FORMAT_BASELINE`, the list of files that predate the gate; an entry leaves the list once the file is auto-formatted on its next staging
 
+After the commit, `.githooks/post-commit` runs `.githooks/lib/sync-index-to-head.sh`.
+`git commit -- <paths>` commits from a temporary index, so a file the hook
+reformatted lands formatted in HEAD and on disk while the real index keeps the
+pre-format blob, and `git status` reads `MM`. For each committed path whose working
+tree equals HEAD but whose index entry does not, the step points the entry at HEAD's
+own blob. It never hashes the working tree, so nothing that is not already committed
+reaches the index.
+
 To bypass (not recommended):
 ```bash
 git commit --no-verify
 ```
 
+### What a commit runs, and what waits for a full sweep
+
+Every gate has a tier in `scripts/quality-checks.sh`, and the sweep refuses to start on a
+gate without one:
+
+| Tier | List | Runs |
+|------|------|------|
+| Per-file | `QC_PER_FILE` (19 gates) | at a commit (`--staged-only`), each on the staged content as the commit will hold it and behind its `QC_TRIGGER_qc_<gate>`; and in every full sweep |
+| Whole-tree | `QC_WHOLE_TREE` (41 gates) | in every full sweep only: a push to `main`, `release/*` or a tag, `make land-gate`, CI |
+
+A gate belongs in the per-file tier when it judges each staged file on its own: formatting,
+copyright headers, whitespace, XML well-formedness, the pattern rules that read one file, the
+XML rules. One that needs other files to decide, a tree walk, a generated list, a ratchet's
+baseline or a built tool, is whole-tree. The whole-tree gates that used to run at a commit
+when their inputs were staged (`qc_toolhead_census`, `qc_double_binds`,
+`qc_xml_linter` with `qc_xml_tools`, the
+translation gates, `qc_cjk_fonts` among them) now first run at a push to `main`. The design
+ratchets stay at a commit: their warning has to meet the author while the commit body is
+being written.
+
+At a commit the driver writes the staged files' content from the index to a scratch directory
+and the per-file gates read them there (`qc_read_path`, `scripts/qc/_lib.sh`), so a file edited
+after staging, or partly staged, is judged as it will be committed. A repair (clang-format, the
+XML formatter) formats that staged copy and makes it the index's version; the working file gets
+the result only where it holds nothing unstaged.
+
+A commit compiles nothing: whoever commits a source has just built or syntax-checked it,
+and `make land-gate` builds everything once per batch. `HELIX_QC_ALL_AT_COMMIT=1` runs the
+whole-tree gates at commit too, each still behind its path trigger, and
+syntax-checks the staged sources and one includer per staged header; `HELIX_QC_FULL_BUILD=1`
+builds the app instead.
+`scripts/qc_timing.py --staged-only` shows where a commit's time went.
+
+Three committed files are generated from files a commit can edit. A stale one found first
+at the land gate costs a red gate and one more commit at the end of the batch, so the
+commit that touches the inputs refreshes or judges each:
+
+| Artifact | At a commit | Cost |
+|---|---|---|
+| `tools/xml-linter/schema/schema.json` | `qc_xml_schema` runs `make regen-xml-schema` and stages the snapshot when the staged diff adds or removes one of its inputs: a const definition in the XML, a C++ registration, or a path the extractor reads. The lint that reads the snapshot, `qc_xml_linter`, is the full sweep's | about 2 s, of which make's startup is 1.6 s, in parallel with the other gates, and only on a commit that touches an input |
+| `src/generated/theme_token_table.cpp` | `qc_theme_artifacts` renders the table from the staged tokens and the hook stages it | 0.1 s |
+| `tests/fixtures/theme_const_golden.txt` | judged, never written: only the test binary can produce it, so a change that provably invalidates it fails the commit with the command | the same 0.1 s |
+
+Both gates stage through `qc_index_write` (`scripts/qc/_lib.sh`), which tries an index write again while git holds its `index.lock`, so a commit that wakes both, a token edit does, stages both.
+
+A commit does not refresh the CJK font bake (`qc_cjk_fonts`: the rebake takes minutes) or
+the translation packs (`qc_translation_packs_fresh`: a 3 s check). Both run in every full
+sweep.
+
 ### Pre-push Integration
 
 `.githooks/pre-push` runs the **full, ungated** sweep - every gate, not just the
-ones whose inputs you staged - because a commit can pass `--staged-only` while
-breaking a repo-wide invariant that mode never ran.
+per-file ones a commit ran - because a commit can pass `--staged-only` while
+breaking a repo-wide invariant that mode never ran. A push that only updates work
+branches runs no sweep: patch drift alone, the whole-tree gates left to
+`make land-gate` and CI (`HELIX_PREPUSH_FULL=1` sweeps a work branch).
 
 It sweeps **the commit being pushed, not the working tree.** `quality-checks.sh`
 reads file content off disk (CI mode walks `src/` and `include/` with `find`), so
@@ -988,15 +1170,68 @@ worktrees sharing one checkout, a dirty tree is the normal case.
   `lib/` submodules (patch-drift and the doc-reference gate resolve against the
   filesystem, so an empty `lib/` reads as mass breakage).
 
-`build/` is deliberately **not** shared wholesale: `build/helix-xml-tests` holds a
-cmake cache recording an absolute source path, and sharing it bakes the throwaway
-path into the real tree's cache, breaking that gate for every later run. The
-consequence is that the helix-xml submodule-test gate finds no configured build
-tree on the isolated path and skips - its designed behaviour, since its first
-configure clones LVGL over the network.
+`build/` is deliberately **not** shared wholesale: the throwaway checkout must never write
+into the real tree's caches.
+
+- **The pushed commit passed `make land-gate`** (its stamp, `.githooks/lib/land-gate-stamp.sh`)
+  - the quality sweep and its clang/GCC divergence gate are skipped: the gate ran them on that
+  commit, so only patch drift runs, in seconds, with no throwaway worktree. Patch drift
+  always runs: it describes this tree's `lib/`, not the commit.
+  `HELIX_PREPUSH_FULL=1` runs everything anyway.
+
+No push compiles the ESP32 firmware: CI's `esp32-build` job is the ESP32 check.
 
 Escape hatches: `HELIX_PREPUSH_IN_PLACE=1` forces the old in-place sweep, and
 `git push --no-verify` skips the hook. Expect CI to find whatever you skipped.
+
+### Count ratchets warn; the design ratchets ask for a better design
+
+No count ratchet fails a commit, a push, `make land-gate` or CI (#2004), and a count under
+its baseline passes at every stage (`ratchet.under_baseline`). There are two kinds.
+
+**Bookkeeping:** C++ test lines, TestAccess and friend counts, C++ files over the line cap
+(`check_growth_ratchets.FILE_CAP`), hardcoded pixels (`check_hardcoded_pixels.py`) and
+unreferenced callbacks (`check_orphan_callbacks.py`). The first four print nothing at commit
+or at the gate and need no grant line; the last two warn through `qc_ratchet_verdict`
+(`scripts/qc/_lib.sh`, exit 3 = `ratchet.WARN_EXIT`).
+
+**Design:** namespace, layering, vendor branches, hand-rolled swatches, imperative UI,
+orphan subjects, overlay boilerplate, raw widget pointers, LVGL 9.6 names, work markers,
+comment SHAs and the AmsBackend virtual count. `qc_design_ratchets` runs `scripts/design_ratchets.py` at commit (the staged
+lines) and at every full sweep (the fork point onward). For each rule a change grows it
+prints a block naming the rule, why it exists, its doc and each new `file:line`, and the
+driver repeats the blocks beside the final verdict. A site counts only when it sits on a
+line the change adds, so old debt in a touched file stays quiet. The warning asks for the
+better design first; when there is none, the commit body says why with a line
+`Ratchet: <rule>: <reason>`, which the next gate run shows beside the block.
+
+`scripts/ratchet_report.py` prints every count against a week ago and its baseline, and
+lists each new design site in the window with the commit that wrote it (`git blame` at HEAD)
+and the reason that commit stated, weekly in `.github/workflows/ratchet-report.yml`.
+
+Global access, active instance and the bans in `check_growth_ratchets.py`, and an
+unregistered or duplicate callback, still fail.
+
+### Generated files on a merge
+
+`ui_xml/translations/*.xml` and `assets/fonts/cjk/**` are generated from
+`translations/*.yml`, so `.gitattributes` merges them with the `helix-generated` driver,
+which keeps this side's copy instead of conflicting (`make` and `make setup` configure it
+in the clone). No hook regenerates or commits anything. Two gates hold the result to the
+YAML instead:
+
+- `qc_translation_packs_fresh` (`scripts/check_translation_packs_fresh.py`, about 2 s)
+  regenerates the packs from the index's YAML and generator into a scratch directory, never
+  the working tree, and fails a pack that differs, is missing or no locale generates. It
+  runs at a push to `main`, `release/*` or a tag, in `make land-gate` and in CI,
+  and `.githooks/pre-merge-commit` runs it on a clean merge, which then stops before its
+  commit with the fix: `make translations && git add ui_xml/translations && git commit`. A
+  rebase or cherry-pick that kept one side's packs fails it at the next push the
+  same way.
+- `qc_cjk_fonts` fails a CJK bake that lacks a glyph the strings use: `make
+  regen-text-fonts`, then commit `assets/fonts/cjk/`. A merge commit passes it with a
+  warning, since the bake takes minutes; the push to main, `make land-gate` and CI fail
+  it.
 
 ### Quality Checks
 
@@ -1007,12 +1242,12 @@ The `scripts/quality-checks.sh` script runs multiple checks:
 - **Copyright headers** (GPL v3 SPDX identifiers)
 - **Merge conflict markers**
 - **Trailing whitespace**
-- **Build verification** (pre-commit only)
+- **Build verification** (pre-commit only, under `HELIX_QC_ALL_AT_COMMIT=1` or `HELIX_QC_FULL_BUILD=1`)
 
 Used by all three:
-- **Pre-commit hook** (staged files only, working tree)
-- **Pre-push hook** (all gates, against the commit being pushed)
-- **CI/CD** (all files)
+- **Pre-commit hook** (the per-file gates, on the staged content)
+- **Pre-push hook** (every gate, against the commit being pushed; work branches: patch drift only)
+- **CI/CD** (every gate, all files)
 
 ## Automatic Patch Application
 
@@ -1044,6 +1279,16 @@ The build system automatically applies patches to git submodules before compilat
 `$(APPLY_PATCH)` is `scripts/apply_submodule_patch.sh`, which owns a three-way
 verdict for every patch: apply it, recognize it as already applied (reverse
 check), or report that it matches no reachable state of the submodule.
+
+**Building from a source tarball.** A submodule that is not its own git checkout
+(no `.git`, as a distribution package unpacks it) is patched too, with the same
+verdict. `scripts/own_git_dir.sh` decides whether a directory is its own checkout;
+when it is not, the helper runs `git apply` inside the directory with repository
+discovery stopped there, so an enclosing repository cannot claim the paths and
+skip them, and falls back to GNU `patch -p1 --fuzz=0` when git is not installed.
+Such a tree has no drift stamp (there is no git dir to keep it in), never takes the
+from-clean fatal, and `make reset-patches` leaves it alone with a warning:
+re-extract the source to reset it.
 
 **Status Messages**:
 - `✓ <label> applied` - Patch was applied during this build
@@ -1113,7 +1358,8 @@ regression-tested in `tests/shell/test_libhv_dns_resolver_patch.bats`.
    ```make
    $(LIBHV_LIB): $(PATCHES_STAMP)
    ```
-   When in doubt, `rm build/<plat>/lib/libhv.a` to force a clean archive, and
+   When in doubt, `rm build/<plat>/lib/libhv.a` (`libhv-asan.a`/`libhv-tsan.a`
+   for a native sanitizer build) to force a clean archive, and
    confirm a patch's marker actually made it in: `strings <binary> | grep <sym>`.
 
 3. **A file a patch creates needs a producer rule in every build flavour.** The
@@ -1215,7 +1461,8 @@ pool is live, `jobs` says so on stderr (stdout stays the bare number), and the
 resource advisor names a runner sized from it.
 
 The same number sizes the unit sweep (3 shards per slot, `SHARD_CONCURRENCY`
-overrides) and the commit hook's build (`qc_build_jobs` in `scripts/qc/_lib.sh`,
+overrides) and the commit hook's build under `HELIX_QC_FULL_BUILD=1` (`qc_build_jobs` in
+`scripts/qc/_lib.sh`,
 `HELIX_QC_JOBS` overrides). The build uses `--output-sync=target`, so parallel
 output does not interleave.
 
@@ -1256,7 +1503,16 @@ Where it is installed:
   count while the suite runs; bats is handed `scripts/parallel-jobs-file.sh` as
   its parallel, which gives GNU parallel that file (re-read about once a second)
   in place of the number bats insists on. Without it the suite runs at the
-  start-time `JOBPOOL_SLOTS`.
+  start-time `JOBPOOL_SLOTS`. With no GNU parallel installed at all,
+  `make test-shell` stops with the install line rather than run the files one
+  after another, which takes most of an hour; `BATS_ALLOW_SERIAL=1` runs them
+  serially anyway, except under `BATS_REQUIRED=1` (land-gate and CI).
+  `make test-python` runs `tests/python` as that many pytest-xdist workers
+  (`hold -n 8 --fallback 4`; `--fallback` is `JOBPOOL_SLOTS` with no pool or
+  under `JOBPOOL=0`). Inside a recipe a hold never blocks: the recipe's own
+  slot is the first and the rest are what is free. A grant of one slot runs the
+  suite in one process; `PYTEST_JOBS=N` fixes the count and `PYTEST_JOBS=1`
+  runs it serially.
 - Container builds go through `scripts/pool-docker.sh`: a container's make
   joins the pool (state dir mounted, FIFO opened inside, `-j` dropped, kept as
   the fallback when the container cannot open the FIFO). An idf.py or ninja
@@ -1286,12 +1542,26 @@ Where it is installed:
 Two kinds of remote machine help here, and both are optional:
 
 - a **test host** runs the expensive, non-interactive jobs (`sweep`, `asan`,
-  `tsan`, `mutate`) in a container: `scripts/test-host-run.sh`. It mirrors your
+  `tsan`, `mutate`, or any command through `exec`) in a container: `scripts/test-host-run.sh`. It mirrors your
   working tree as it is on disk, uncommitted edits included, into a per-tree
   directory whose `build/` persists, so a warm run rebuilds only what changed.
+  A tree's first run copies the nearest warm mirror first, so it starts warm
+  too (below).
   With one configured, `make full-test-run` runs the C++ sweep there while bats
   runs locally whenever the link makes that pay (`TEST_HOST=1` forces it,
-  `TEST_HOST=0` or `HELIX_TEST_HOST_AUTO=0` keeps both local).
+  `TEST_HOST=0` or `HELIX_TEST_HOST_AUTO=0` keeps both local). `make land-gate`
+  makes the same choice for its two C++ sweeps (`scripts/lib/sweep_location.sh`
+  holds it for both gates).
+  Run ASAN there rather than on thelio: thelio's `/etc/ld.so.preload` makes
+  ASAN's runtime load second, so the binary produces no test output and exits
+  0, a pass that ran nothing. The container has no `ld.so.preload` and its
+  image matches CI's. `test-host-run.sh test` with no arguments runs the
+  suite in one process, where cross-test contamination fails cases no branch
+  touched, so it is not a gate.
+  An `asan` or `tsan` run writes its report to a file named for its job
+  (`/tmp/tsan_output-<job tag>.txt` in the container) and brings it back beside
+  the run's log as `<log>.reports.txt`. One file per job is what lets two
+  sanitizer runs at once, one per tree, read their own verdict.
 - a **remote build host** builds natively or for the cross targets:
   `make remote-native`, `make remote-test`, `make remote-pi` and siblings
   (`mk/remote.mk`, `scripts/remote-build.sh`).
@@ -1317,6 +1587,35 @@ ordinary `make` never reads the file at all. Its rules:
 - A variable set in the environment (or on the make command line) wins over
   the file. `HELIX_BUILD_HOSTS_FILE` names a different file.
 
+A host key (`REMOTE_HOST`, `HELIX_TEST_HOST`; `BUILD_HOSTS_HOST_KEYS` in the
+parser) may name several **candidates**, comma-separated, best first. Name
+every host the same way, its mDNS name, then its router DNS name, then its IP:
+
+```
+REMOTE_HOST=thelio.local,thelio.lan,192.168.1.42
+HELIX_TEST_HOST=zeus.local,zeus.lan,192.168.1.58
+```
+
+mDNS does not cross subnets, so a `.local` name can fail, or hang in the name
+lookup for good, from another network, and ssh's `ConnectTimeout` does not
+cover the lookup. Before the first ssh, `resolve_build_host` (run by
+`require_build_host`, by `--make` for a host key, and by the gates' automatic
+test-host choice) tries each candidate with `ssh -o BatchMode=yes true`, kills
+one that has not answered in 5 seconds (`HELIX_HOST_PROBE_SECS`), and takes
+the first that answers. One line on stderr names the pick and why each earlier
+candidate lost (`no such name`, `timeout`, `refused`, `auth refused`):
+
+```
+→ REMOTE_HOST=thelio.lan (not answering: thelio.local: no such name)
+```
+
+None answering is a one-line failure listing every candidate tried. The pick
+is exported, so the commands a script runs inherit it without probing again,
+and it is never saved: the next command probes afresh, because the candidate
+that answers depends on the network you are on. A single host is used as
+written and never probed. `REMOTE_USER` applies to every `REMOTE_HOST`
+candidate.
+
 Nothing has a host default: a command that needs a host you have not
 configured stops with one line naming the variable and this file, and nothing
 ever connects to a host you did not name. `make full-test-run` with no test
@@ -1324,15 +1623,24 @@ host simply runs both suites locally, without a word.
 
 | Variable | Used by | Meaning (default) |
 |----------|---------|-------------------|
-| `HELIX_TEST_HOST` | `test-host-run.sh`, `full-test-run`, `helix-claim resources`, teardown | ssh name of the test host (none) |
+| `HELIX_TEST_HOST` | `test-host-run.sh`, `full-test-run`, `land-gate`, `helix-claim resources`, teardown | ssh name of the test host, or a candidate list (none) |
 | `HELIX_TEST_CONTAINER` | same | container name (`helix-test`) |
 | `HELIX_TEST_TREES_HOST` | same | mirror root on the host, relative to the ssh user's home unless absolute (`helix-test/trees`) |
 | `HELIX_TEST_TREES` | same | the same directory inside the container (`/work/trees`) |
 | `HELIX_TEST_CCACHE` | same | ccache dir inside the container (`/work/ccache`) |
-| `HELIX_TEST_WORKDIR` | `test-host-run.sh --commit`, `mutate` | git checkout inside the container (`/work/helixscreen`) |
+| `HELIX_TEST_CCACHE_SIZE` | `test-host-run.sh`, `test-host-setup.sh` | `max_size` floor for that cache, never lowered (`200G`) |
+| `HELIX_TEST_WORKDIR` | `test-host-run.sh --commit` | the shared git checkout inside the container (`/work/helixscreen`); mutate checkouts copy it |
+| `HELIX_TEST_MAX_LOAD` | `test-host-run.sh` | a run waits until the host's one-minute load is under this, and refuses after `HELIX_TEST_LOAD_WAIT_SECS` (3600); default four fifths of the host's logical CPUs (57 on zeus's 72 threads), `0` never waits; beside a running jobpool a run with no ceiling named does not wait, since the pool shares the CPUs itself |
+| `HELIX_TEST_GATE` | `land-gate.sh` sets it, `test-host-run.sh` reads it | `1` marks a test-host run as a gate's: it keeps the container's priority while every other run steps down to nice 19 (`HELIX_TEST_GATE_PRIORITY`) |
+| `HELIX_TEST_GATE_PRIORITY` | `test-host-run.sh` | `1` (default): a run that is not a gate's (no `HELIX_TEST_GATE=1`, which `land-gate.sh` sets) renices its container shell to 19 before its command, so gates get the CPU first; `0` leaves every run at the container's own priority |
+| `HELIX_TEST_KILL_GRACE_SECS` | `test-host-run.sh` | stopping a job sends each of its processes TERM (a make only once no process of the job is its child any more), then KILL after this many seconds (`15`) |
+| `HELIX_TEST_CLIENT_GONE_SECS` / `HELIX_TEST_CLIENT_GRACE_SECS` | `test-host-run.sh` | the host-side watchdog stops a job this long after its run's connection closed (`30`), or after its last ping when the link went silent (`HELIX_TEST_RECONNECT_SECS` + 60) |
+| `HELIX_TEST_SEED` | `test-host-run.sh` | `0` starts a new mirror cold instead of copying the nearest warm one (`1`) |
+| `HELIX_TEST_PRUNE_DAYS` | `test-host-run.sh` | creating a mirror or mutate checkout removes those unused this many days; `0` never (`14`) |
 | `HELIX_TEST_LOCK_DIR` | `test-host-run.sh` | lock directory on the host (`/tmp`) |
-| `HELIX_TEST_HOST_AUTO` | `full-test-run` | `0` keeps an unforced gate local even with a test host configured (`1`) |
-| `REMOTE_HOST`, `REMOTE_USER` | `mk/remote.mk`, `remote-build.sh` | remote build host and optional user (none) |
+| `HELIX_TEST_HOST_AUTO` | `full-test-run`, `land-gate` | `0` keeps an unforced gate local even with a test host configured (`1`) |
+| `HELIX_LAND_GATE_HOSTS` | pre-push | comma-separated hosts whose `make land-gate` passes count here: when no local stamp names the pushed commit, pre-push asks each in order over ssh (BatchMode, 8s each) for its shared record of that SHA and skips the quality sweep on the first yes. For a gate host with no push credentials, such as a build container (none: no lookup, no ssh) |
+| `REMOTE_HOST`, `REMOTE_USER` | `mk/remote.mk`, `remote-build.sh` | remote build host (or a candidate list) and optional user (none) |
 | `REMOTE_DIR` | `mk/remote.mk` | rsync target on the remote for the cross targets (none). `remote-sync` rsyncs `--delete` into it, so give it a directory of its own, never a checkout you work in |
 | `REMOTE_BUILD_DIR` | `remote-build.sh` | its own clone on the remote (`~/helix-remote`), which it hard-resets and cleans every run. It works only in a directory it created (marked `.helix-remote-build`) and refuses any other |
 
@@ -1357,13 +1665,108 @@ scripts/test-host-setup.sh --commit-checkout  # also clone the checkout --commit
 scripts/test-host-run.sh test '[netd]'        # first run: syncs the tree and builds (minutes)
 ```
 
+`test` hands every argument to `helix-tests` (`test -# '[#test_foo]'`, `test
+--list-tags`); with none it runs the whole suite in one process. `exec --
+COMMAND [ARG...]` runs any command in the synced mirror inside the container,
+with the same sync, lock and jobpool handling, and `exec --build --` runs
+`make test` first. Both quote each argument with `printf %q` before it crosses
+ssh, so an argument holding a space, a quote or a `;` arrives as one word and is
+never run as shell:
+
+```bash
+scripts/test-host-run.sh exec --build -- bash ./scripts/my_probe.sh 'two words'
+```
+
 The setup builds the image from `docker/Dockerfile.sanitizer` in your tree,
 streamed over ssh, and starts the container with the parent of
 `HELIX_TEST_TREES_HOST` mounted at the parent of `HELIX_TEST_TREES`. Re-run it
 after the Dockerfile changes; `--recreate` swaps the container for one from the
-new image. `scripts/test-host-run.sh --prune [DAYS]` removes mirrors nobody has
-synced for DAYS (14), and `teardown-worktree.sh` drops a tree's mirror with the
-tree.
+new image.
+
+**One cache for every tree.** The setup and every `test-host-run.sh` run apply
+`scripts/ccache-shared-config.sh` to `HELIX_TEST_CCACHE` (`base_dir` = the
+mounted work directory, `hash_dir=false`, `max_size` at least
+`HELIX_TEST_CCACHE_SIZE`), so mirrors, mutate checkouts and the `--commit`
+checkout reuse each other's compiles; a run whose build directory the effective
+`base_dir` does not cover prints a `⚠ ccache base_dir` warning.
+
+**Mirrors start warm.** A tree whose mirror has no `build/` yet (a new worktree)
+is seeded before its first sync: the run copies the mirror whose recorded HEAD
+is fewest commits away from yours (each run writes the HEAD it synced to
+`.helix-mirror-head` in its mirror; a mirror qualifies once it has linked
+`helix-tests`, records a HEAD, is not locked by a run, and has no orphaned
+make in it), then syncs over it, and make rebuilds only what differs. A mirror
+that predates the HEAD record rebuilds once on its next run (ccache serves most
+of it), since its file times came from the local tree. A run that is killed
+mid-copy leaves the copying shell running on the host; it holds a seed lock
+that the tree's next run waits on. On zeus a fresh worktree's first `sweep` took 15 minutes cold and
+2 minutes 20 seeded (a 28 s copy). The copy is `cp -a --reflink=auto`: on a ZFS (2.2 or later, with
+`feature@block_cloning`) or btrfs host the copy shares blocks and takes
+seconds, elsewhere it is a plain copy. A per-mirror ZFS dataset and `zfs clone`
+would cost the same, but would tie each clone to its origin's snapshot, so the
+seed could not be pruned while any clone lived. The build's own dependency
+files and compile-command fragments name the mirror's absolute path; the copy
+rewrites them to the new mirror's path. `HELIX_TEST_SEED=0` starts a mirror
+cold.
+
+The sync compares files by content (`rsync -c`) and writes a changed file with
+the test host's clock rather than its local time. That is what makes a copied
+`build/` trustworthy: an unchanged file keeps the time make last saw, and a
+changed one is always newer than its object, even when its local time is older
+(a seeded mirror, a checkout that restored an old time, two machines' clocks).
+It costs a few seconds of checksumming a run.
+
+**mutate gets a checkout per tree.** mutate needs git history, so it runs the
+pushed HEAD as `--commit` does, but in `<parent of HELIX_TEST_TREES>/mutate/<tree>`
+under that tree's own lock instead of the one shared `HELIX_TEST_WORKDIR`: two
+trees mutate at once, one tree's second mutate waits for its first. The
+checkout's first run copies the most recently used checkout (another tree's,
+or the shared one), `build/` included, and refreshes git's index before the
+reset, so only files that differ are rewritten and rebuilt. With every
+checkout busy it waits for the newest. `--commit` with any other job still
+runs in the shared checkout. The run passes `--workers auto`, so it mutates
+several hunks at once (one per 12 cores, at most 6), each in a reflink copy of
+the checkout beside it (`mutate/.<tree>.mutate-w<i>`) that the run removes when
+it ends; a run killed with SIGKILL leaves them for its tree's next run to
+replace. Its builds and test shards draw from the host's jobpool.
+
+**Stopping a run stops its build.** `docker exec` never stops the process it
+started when its own client dies, so killing the local run, its ssh, or the
+host-side wrapper alone leaves the build compiling in the container. Under the
+host's jobpool that orphan is worse than one stray build: once the wrapper's
+`jobpool exec` is gone the daemon sees no consumer, takes the pool's tokens for
+lost and refills it every five seconds, and the orphaned make takes every
+refill. On 2026-11-07 one orphan reached about 900 concurrent compiles against
+a pool of 70 and drove zeus's load to 700. So every process of a job carries
+`HELIX_TEST_JOB=<job id>` in its environment, and one function
+(`helix_job_kill`) stops a job: TERM to every process with that tag or with its
+cwd in the job's directory or a mutate worker copy, KILL after
+`HELIX_TEST_KILL_GRACE_SECS`, and it returns only once none is left. A make is
+TERM'd only once no process of the job is its child any more. TERM'd, make
+kills its children itself and returns each one's jobserver token as it reaps
+it, but make 4.3 resets SIGTERM to its default at the top of that handler and
+unblocks the fatal signals after every reap, so a second TERM arriving while it
+waits (the parent make's own forward comes in the same pass as the loop's) kills
+it holding the tokens of the children not reaped yet; under the host's pool a
+stopped TSan build loses 69 of its 70 tokens that way about every second stop.
+A make that gets no TERM leaves through `die(2)` once its children have died,
+which returns every token. An INT,
+TERM or HUP to the run calls it before killing the wrapper; the wrapper calls it
+on its own exit; and a watchdog on the host calls it when the run is gone. The
+run pings its log follow every two seconds; the watchdog stops the job 30s
+after the run's end of that connection closes (a run killed with SIGKILL), or
+`HELIX_TEST_RECONNECT_SECS` + 60 after the last ping when the link went silent,
+by which time the run itself has stopped reconnecting. A pooled job's watchdog
+also holds a jobpool consumer for as long as any process of the job lives, so
+the pool never refills under it. A tree on an older branch runs that branch's
+copy of the script, which may lack all of this.
+
+**Cleanup.** `scripts/test-host-run.sh --prune [DAYS]` removes mirrors and
+mutate checkouts nobody has run for DAYS (14); a run that creates either one
+does the same pass with `HELIX_TEST_PRUNE_DAYS` (14, `0` never), so the copies
+do not accumulate. One whose lock is held is in use and stays. `--drop TREE`
+removes one tree's mirror and mutate checkout, and `teardown-worktree.sh` runs
+it with the tree.
 
 ## Font Generation
 
@@ -1372,10 +1775,10 @@ The build system uses `lv_font_conv` to convert TrueType fonts into LVGL-compati
 ### Font Types
 
 **Material Design Icons (MDI):**
-- Source: `scripts/regen_mdi_fonts.sh` (single source of truth)
+- Source: `scripts/regen_mdi_fonts.sh`, fed the codepoint list by `scripts/mdi_icon_codepoints.py`
 - Font: `assets/fonts/materialdesignicons-webfont.ttf`
 - Output: `mdi_icons_16.c`, `mdi_icons_24.c`, `mdi_icons_32.c`, `mdi_icons_48.c`, `mdi_icons_64.c`
-- Codepoint mapping: `include/ui_icon_codepoints.h`
+- Codepoint mapping: `include/ui_icon_codepoints.h` (name -> glyph) and the `ICON_*` macros in `include/ui_fonts.h` (glyphs C++ writes directly). Together they are the font's glyph list: nothing else names one
 
 **Noto Sans Text Fonts:**
 - Source: `package.json` npm scripts
@@ -1403,15 +1806,13 @@ To add new Material Design Icons:
 
 1. **Find the icon** at https://pictogrammers.com/library/mdi/
 2. **Get the codepoint** (e.g., `wifi-strength-4` = `0xF0928`)
-3. **Edit `scripts/regen_mdi_fonts.sh`** and add the codepoint:
-   ```bash
-   MDI_ICONS+=",0xF0928"    # wifi-strength-4
-   ```
-4. **Add to codepoints header** (`include/ui_icon_codepoints.h`):
+3. **Add to codepoints header** (`include/ui_icon_codepoints.h`, kept sorted by name):
    ```cpp
    {"wifi_strength_4",    "\xF3\xB0\xA4\xA8"},  // F0928 wifi-strength-4
    ```
-5. **Regenerate fonts:**
+   The comment's codepoint must match the bytes: `scripts/mdi_icon_codepoints.py`,
+   which turns both headers into the font list, refuses a mismatch.
+4. **Regenerate fonts** (the desktop faces and the ESP32 firmware's twins):
    ```bash
    make regen-fonts
    make -j
@@ -1634,7 +2035,10 @@ The build system has 30+ test targets by feature area; see **[TESTING.md](TESTIN
 | Target | What it does |
 |--------|--------------|
 | `make test` | Build tests (does **not** run them) |
-| `make test-run` | Build **and** run tests in parallel (recommended, ~4–8× faster) |
+| `make t F='[tag]'` | Build, then run one tag or case |
+| `make unit-sweep` | Build **and** run the C++ suite in parallel shards |
+| `make full-test-run` | `unit-sweep` plus the bats shell suite |
+| `make test-run` | Runs nothing: prints which of the targets above fits and exits non-zero |
 | `make test-serial` | Run sequentially (debugging thread issues) |
 | `make test-smoke` | Quick smoke subset (~30s) for rapid iteration |
 | `make test-all` | All tests incl. `[slow]` |
@@ -1692,7 +2096,7 @@ Usually invoked after editing icons/images. See **[Font Generation](#font-genera
 
 These get their own deep section above — see **[Cross-Compilation](#cross-compilation-embedded-targets)**. Shape of it:
 
-- **Build:** `make <target>-docker` (recommended, no local toolchain) or `make <target>` (needs host toolchain). Targets: `pi`, `pi32`, `ad5m`, `ad5x`, `cc1`, `k1`, `k1-dynamic`, `k2`, `snapmaker-u1`, `x86`.
+- **Build:** `make <target>-docker` (recommended, no local toolchain) or `make <target>` (needs host toolchain). Targets: `pi`, `pi32`, `armv7` (spelled `ad5m` or `cc1` too), `mips` (spelled `ad5x` or `k1` too), `k2`, `snapmaker-u1`, `x86`, `x86-desktop`.
 - **Deploy + run on device:** `make <target>-test` (build + deploy + run fg), `make deploy-<target>` (background), `deploy-<target>-fg` (foreground), `deploy-<target>-bin` (binaries only, fast iteration), `<target>-ssh`.
 - **Host override:** `make deploy-pi PI_HOST=192.168.1.50`. Defaults live in `mk/cross.mk` — note `PI_HOST` actually defaults to `192.168.1.113` (the `make help-cross` text saying `helixpi.local` is stale, and `helixpi.local` does not resolve). `K2_HOST` has **no** default and must be supplied.
 - **Remote build:** two transports, and the choice matters on a slow link.
@@ -1714,10 +2118,9 @@ These get their own deep section above — see **[Cross-Compilation](#cross-comp
 
 | Target | What it does |
 |--------|--------------|
-| `make demo` | Build LVGL demo widgets (LVGL API testing) |
 | `make symbols` | Extract `.sym` + `.debug` (crash-backtrace resolution) |
 | `make strip` | Strip the binary for release |
-| `make screenshots` | Generate documentation screenshots |
+| `make doc-screenshots [ONLY=<glob>]` | Regenerate every doc image from `docs/images/doc-screenshots.yml`, headless (`make screenshots` is an alias) |
 | `make print-cxxflags` / `print-ldflags` | Dump resolved flags (build debugging) |
 
 ## Dependency Checking
@@ -1823,7 +2226,7 @@ The project uses git submodules for external dependencies:
 
 Additionally, `lib/helix-xml/` is the XML engine — a permanent MIT fork taken from LVGL at `a15dcbeb5` (`v9.4.0-358`), the last commit before v9.5 removed XML from core. It is a submodule, but **ours**: [prestonbrown/helix-xml](https://github.com/prestonbrown/helix-xml). That makes its workflow the opposite of every other submodule here — edit the files directly, commit and push inside `lib/helix-xml/`, then commit the bumped pointer in this repo. It gets no `patches/*.patch` entry, and it is excluded from clang-format. See `HELIX_XML_FORK.md`.
 
-Being its own repo, it also carries its own tests and its own CI. `lib/helix-xml/tests/` is a standalone CMake + Unity suite that builds the engine against a pinned upstream LVGL v9.5.0 rather than our patched `lib/lvgl`; run it with `make test-xml` (`make test` does not build it), and see **[TESTING.md](TESTING.md)** § "helix-xml Engine Tests". `.github/workflows/ci.yml` *inside* the submodule covers a gcc + clang matrix, ASAN/UBSAN, and a conf-guards job. `scripts/quality-checks.sh` runs the suite on commits that stage a `lib/helix-xml` change, but only once `build/helix-xml-tests/` has been configured by hand - the first configure fetches LVGL and is too slow for a commit hook.
+Being its own repo, it also carries its own tests and its own CI. `lib/helix-xml/tests/` is a standalone CMake + Unity suite that builds the engine against a pinned upstream LVGL v9.5.0 rather than our patched `lib/lvgl`; run it with `make test-xml` (`make test` does not build it), and see **[TESTING.md](TESTING.md)** § "helix-xml Engine Tests". `.github/workflows/ci.yml` *inside* the submodule covers a gcc + clang matrix, ASAN/UBSAN, and a conf-guards job. That CI judges every helix-xml commit before this repo pins it, so this repo's quality sweep does not rerun the suite; run `make test-xml` by hand when you change the engine and want the answer before you push it.
 
 **Automatic handling**: Submodule dependencies are built automatically when missing. Patches are applied automatically before builds. Never commit changes directly to submodules - always create patches instead.
 
@@ -1909,14 +2312,14 @@ The build compiles ~566 app source files. The dominant cost is **template instan
 | Header | Files affected |
 |--------|---------------|
 | `theme_manager.h` | ~144 |
-| `ui_update_queue.h` | ~144 |
+| `core/update_queue.h` | ~144 |
 | `moonraker_api.h` | ~122 |
 | `app_globals.h` | ~121 |
 | `printer_state.h` | ~104 |
 
 With ccache installed, touching these headers without content changes costs ~8s (direct cache hit). Actual content changes recompile all dependents (~2 min at `-O2`, ~1 min at `-O0`).
 
-**Forced include** (`include/lvgl_pch.h`, `$(FORCED_INCLUDE)` in the Makefile): covers LVGL, helix-xml, spdlog, nlohmann JSON, and common STL headers, and is passed as `-include` to every app and test C++ source, so many sources compile only because of it. It is an ordinary header, not precompiled: every TU parses it and tracks it through its `.d` file, so editing it rebuilds every C++ object. Don't add project headers to it — only stable external libraries. LVGL's own C++ sources (ThorVG, compiled out by `lv_conf.h`) do not get it.
+**Forced include** (`include/lvgl_pch.h`, `$(FORCED_INCLUDE)` in the Makefile): covers LVGL, helix-xml and common STL headers, and is passed as `-include` to every app and test C++ source, so many sources compile only because of it. It is an ordinary header, not precompiled: every TU parses it and tracks it through its `.d` file, so editing it rebuilds every C++ object. Don't add project headers to it — only stable external libraries. spdlog and nlohmann JSON stay out: a source that logs or builds a json includes them itself, and a header that only names `json` by reference, pointer or return type includes `json_fwd.h` (`scripts/code_lint.sh json_hpp_in_headers`; a header that needs the complete type says why with `// JSON_HPP_OK: <reason>`). LVGL's own C++ sources (ThorVG, compiled out by `lv_conf.h`) do not get it.
 
 #### ccache across worktrees and Docker cross-builds
 
@@ -1931,7 +2334,7 @@ DOCKER_CCACHE_BASE ?= $(HOME)/.cache/helixscreen-ccache
 docker-ccache-args = -v "$(DOCKER_CCACHE_BASE)/$(1)":/ccache -e CCACHE_DIR=/ccache
 ```
 
-So `make pi-docker` caches into `~/.cache/helixscreen-ccache/pi/`, `make ad5m-docker` into `.../ad5m/`, etc. — one cache per architecture (they must stay separate; a Pi aarch64 object is meaningless to an AD5M armv7-a build). First cross-build of a target is cold; subsequent ones hit ~98%. Override the base location with `DOCKER_CCACHE_BASE=/path make pi-docker`. To wipe a single target's cache, `rm -rf ~/.cache/helixscreen-ccache/<target>`.
+So `make pi-docker` caches into `~/.cache/helixscreen-ccache/pi/`, `make armv7-docker` into `.../armv7/`, etc. — one cache per architecture (they must stay separate; a Pi aarch64 object is meaningless to an AD5M armv7-a build). First cross-build of a target is cold; subsequent ones hit ~98%. Override the base location with `DOCKER_CCACHE_BASE=/path make pi-docker`. To wipe a single target's cache, `rm -rf ~/.cache/helixscreen-ccache/<target>`.
 
 Every Docker cross-build runs through `scripts/pool-docker.sh`. With jobpool installed, the container's make joins the machine pool (its `-j` is dropped) and any other in-container build holds pool tokens through `helix-claim hold`; without jobpool the command runs exactly as written.
 
@@ -1983,7 +2386,7 @@ Absorbed from the `helix-build` skill so there is one home for it. Values verifi
 | `OPT` | `2` | Optimization level: 0 (dev), 1, 2 (release) |
 | `CXXFLAGS` | `-std=c++17 -Wall -Wextra -O{OPT} -g` | Extended per platform |
 | `SUBMODULE_CFLAGS` | `-std=c11 -O2 -g -D_GNU_SOURCE -w` | Third-party code, warnings suppressed |
-| `DEPFLAGS` | `-MMD -MP` | Header dependency tracking |
+| `DEPFLAGS` | `-MMD -MP` | Header dependency tracking. A `.d` whose source is gone is deleted with its object at parse time (`mk/depfiles.mk`) |
 
 ### Version
 
@@ -2004,7 +2407,7 @@ project's cache on every push (measured: 86% direct hits on a sha matching the
 restored cache, 43.7% on any other, and a 12-minute build became two hours).
 `scripts/gen-git-hash.sh` writes it to `build/generated/helix_git_hash.h`
 instead, rewriting only when the hash changes, and only
-`src/system/helix_version.cpp` includes it. Read it through `helix_git_hash()`
+`src/core/helix_version.cpp` includes it. Read it through `helix_git_hash()`
 from `helix_version.h`; the macro is not visible anywhere else.
 
 ### Build directories
@@ -2014,7 +2417,7 @@ from `helix_version.h`; the macro is not visible anywhere else.
 | `BUILD_DIR` | `build` | `mk/cross.mk` sets per platform |
 | `BIN_DIR` | `build/bin` | e.g. `build/pi/bin` |
 | `OBJ_DIR` | `build/obj` | e.g. `build/pi/obj` |
-| `BUILD_SUBDIR` | (none) | Platform name: `pi`, `ad5m`, `k1` |
+| `BUILD_SUBDIR` | (none) | Platform name: `pi`, `armv7`, `mips` |
 
 ### Cross-compile variables
 
@@ -2035,12 +2438,13 @@ target in `mk/cross.mk`:
 | `PLATFORM_TARGET` | Tiers |
 |-------------------|-------|
 | `pi`, `pi-fbdev`, `pi-both`, `pi32`, `pi32-fbdev`, `pi32-both` | `all` |
-| `x86`, `x86-fbdev`, `x86-both`, `native` | `all` |
-| `ad5m`, `ad5m-br`, `ad5x` | `medium large` |
-| `mips` / `k1`, `k1-dynamic` | `small medium` |
+| `x86`, `x86-fbdev`, `x86-both`, `x86-desktop`, `native` | `all` |
+| `armv7` / `ad5m` / `cc1` | `micro tiny medium large` |
+| `ad5m-br` | `medium large` |
+| `mips` / `k1` / `ad5x` | `small medium large` |
 | `k2` | `large xlarge` |
 | `snapmaker-u1` | `tiny small` |
-| `cc1`, `yocto` | `micro tiny` |
+| `yocto` | `micro tiny` |
 
 `HELIX_MAX_FONT_TIER` is derived from this (`mk/cross.mk`; `micro=0` …
 `xxlarge=6`). Two consumers read it: `theme_manager` uses it to distinguish an
@@ -2058,29 +2462,31 @@ for the high-DPI UI scale factor to step into on phone-class panels. No printer 
 declares the `xxlarge` tier, so none of them links these (~11MB of `.rodata`). Android
 does not build through this Makefile at all: `android/app/jni/CMakeLists.txt` globs
 `assets/fonts/*.c` wholesale, so every face including these six is linked, and its
-`target_compile_definitions` declares `HELIX_MAX_FONT_TIER=6` and
-`HELIX_HAS_HIDPI_FONTS=1` to match, since both macros default to a conservative fallback
-when a build path leaves them undefined (`HELIX_HAS_HIDPI_FONTS` to 0), which would
-otherwise drop these six faces' mappings and asset registrations for a build that
-did link them.
+`target_compile_definitions` declares `HELIX_MAX_FONT_TIER=6` to match, and
+`HELIX_HAS_HIDPI_FONTS` keeps its default of 1 from `include/helix_features.h`.
 
 ### Feature gates
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `ENABLE_SDL` | yes (native) | SDL2 desktop display |
+| `ENABLE_SDL` | yes (native, `x86-desktop`) | SDL2 desktop display |
 | `ENABLE_OPENGLES` | no (all targets) | Requests LVGL's DRM EGL path; the #error in display_backend_drm.cpp fails the build if set without LV_USE_OPENGLES |
-| `ENABLE_GLES_3D` | yes (Linux) | 3D gcode rendering |
+| `ENABLE_GLES_3D` | yes (Linux) | 3D gcode rendering. DRM builds link `-lGLESv2`; SDL builds resolve GLES2 at runtime and link nothing |
 | `ENABLE_SCREENSAVER` | yes (desktop/Pi) | Flying toasters |
-| `ENABLE_MOCKS` | yes (no on `cc1`/`ad5m`/`ad5m-br`) | Mock backends for development |
+| `ENABLE_MOCKS` | yes (no on `armv7`/`ad5m-br`) | Mock backends for development |
 | `ENABLE_SSL` | per target | OpenSSL for HTTPS/WSS |
-| `HELIX_HAS_LABEL_PRINTER` | 1 | Label printer feature |
-| `HELIX_HAS_CFS` | 1 | CFS feature |
-| `HELIX_HAS_IFS` | 1 | IFS feature |
-| `HELIX_HAS_ACE` | 1 | ACE vendor backend (0 on non-Anker cross targets) |
-| `HELIX_HAS_QIDI` | 1 | QIDI Box vendor backend (0 on non-QIDI cross targets) |
-| `HELIX_HAS_SNAPMAKER` | 1 | SnapSwap vendor backend (0 except `snapmaker-u1`) |
 | `HELIX_BACKLIGHT_FLOOR_PERCENT` | 0 | Lowest visible raw backlight level, percent of the raw range. 20 on `k2`, applied only by the sysfs and Sonic Pad CLI backends (the sysfs panel on community K2 firmware renders lower levels as off, #1709); the Allwinner `/dev/disp` backend ignores it. `/display/backlight_floor_percent` in settings.json overrides it on every backend |
+
+The `HELIX_HAS_*` compile-out gates (label printing, the vendor filament systems, the G-code
+viewer, the 3D bed mesh, plugins, timelapse viewing, Belt Tension, the Toolhead widget, the
+image tagger, the hi-DPI font rungs, CJK) take their defaults from `include/helix_features.h`,
+one `#ifndef` block each. `lvgl_pch.h` brings that header into every C++ source in all three
+builds, so a gate a build does not pass keeps its default instead of reading as 0 in `#if`.
+The Makefile reads the defaults from it into make variables, `mk/cross.mk` turns gates off per
+platform, and the Android and firmware CMakeLists list only what they change.
+`scripts/check_feature_gates.py` (`qc_feature_gates`) keeps the header the one place a default
+lives. Presence flags the build sets by probing the host (`HELIX_HAS_SOUND`, `HELIX_HAS_ALSA`,
+`HELIX_HAS_SYSTEMD`, ...) are tested with `#ifdef` and are never passed as `=0`.
 
 ### Linker flags by platform
 
@@ -2091,8 +2497,6 @@ Linux native   -lSDL2 -lhv -lwpa_client -lusb-1.0 -lssl -lcrypto -ldl -lstdc++fs
 Pi (aarch64)   -L/usr/lib/aarch64-linux-gnu -lhv -lwpa_client -lnl-genl-3 -lnl-3
                -ldrm -linput -lEGL -lGLESv2 -lgbm -lusb-1.0 -lssl -lcrypto -lasound …
 K1 static      -lhv -lwpa_client -lnl-genl-3 -lnl-3 -latomic -ldl -lz -lm -lpthread
-K1 dynamic     -Wl,-Bstatic -lhv -lwpa_client -lnl-genl-3 -lnl-3 -lstdc++fs
-               -Wl,-Bdynamic -lstdc++ -lz -lm -lpthread -lrt -ldl -latomic -lgcc_s
 K2 (ARM musl)  -lhv -lwpa_client -lnl-genl-3 -lnl-3 -ldl -lz -lm -lpthread
 Yocto          preserves bitbake LDFLAGS, appends the project libs
 ```
@@ -2104,7 +2508,7 @@ macOS Objective-C++ WiFi code. `src/tools/*.cpp` and `src/bluetooth/*.cpp` build
 rules.
 
 Excluded from the main binary: `test_*.cpp`, `src/helix_splash.cpp` and
-`src/helix_watchdog.cpp` (separate binaries), and `src/lvgl-demo/main.cpp`.
+`src/helix_watchdog.cpp` (separate binaries).
 
 Bundled libraries: `lib/lvgl/` (XML and expat sources excluded — those live in
 `lib/helix-xml/`), `lib/helix-xml/`, `lib/lv_markdown/`, `lib/quirc/`, `lib/cpp-terminal/`.

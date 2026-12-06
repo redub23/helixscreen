@@ -5,8 +5,8 @@
  * @file gcode_preview_fetcher.h
  * @brief Gets a print's G-code onto local disk for the preview viewer.
  *
- * Acquisition only: the render-mode gates, the cache path, the QIDI native .3mf
- * shadow lookup, the metadata size check, the streaming-safety check and the
+ * Acquisition only: the render-mode gates, the cache path, the firmware .3mf
+ * extract lookup, the metadata size check, the streaming-safety check and the
  * download. It touches no widget; the owner turns the two outcomes into
  * display changes.
  *
@@ -18,6 +18,7 @@
 #pragma once
 
 #include "async_lifetime_guard.h"
+#include "gcode_preview_cache.h"
 #include "i_moonraker_api.h"
 
 #include <cstdint>
@@ -36,6 +37,7 @@ class GcodePreviewFetcher {
         Disabled,       ///< Thumbnail Only, or 3D rendering switched off
         NoCacheDir,     ///< nowhere writable to put the copy
         TooLarge,       ///< the file would not fit the device's memory to render
+        TooExpensive,   ///< Auto mode: the preview would cost this board too much CPU now
         MetadataFailed, ///< the size lookup failed and no cached copy could stand in
         NoGcode,        ///< a .3mf whose extracted G-code the printer does not expose
         NoLocalCopies,  ///< the transport cannot write a local copy at all
@@ -82,10 +84,8 @@ class GcodePreviewFetcher {
                       const std::string& local_path, uint64_t expected_bytes, LocalReadyCb on_ready,
                       UnavailableCb on_unavailable);
 
-    /// Is a download to @p local_path still running?
-    bool is_downloading(const std::string& local_path) const {
-        return in_flight_.count(local_path) != 0;
-    }
+    /// Is a download to @p local_path still running (from any fetcher instance)?
+    bool is_downloading(const std::string& local_path) const;
 
     /// Drop every fetch still waiting on the network. A running transfer is not
     /// aborted and may finish writing its file; a later fetch of that file
@@ -94,18 +94,23 @@ class GcodePreviewFetcher {
         ++generation_;
     }
 
-    /// Name of the cache file for @p file_key, e.g. "print_view_<hash>.gcode".
-    /// Keyed by the connected printer's address as well as @p file_key: a file of
-    /// the same name on another printer is a different file, and a copy of it
-    /// can match the new one's size.
-    static std::string cache_file_name(const char* prefix, const std::string& file_key);
-
     /// Does the fetcher hold a local copy it will delete?
     bool owns_file() const {
-        return !owned_path_.empty();
+        return !owned_lease_.empty();
     }
 
-    /// Delete the local copy this fetcher handed over, if any.
+    /// Adopt an already-downloaded cache file path so discard_file() manages
+    /// its lease and cleans it up when the print finishes. Replaces and tries to
+    /// remove any different previously owned path.
+    void adopt_owned_file(const std::string& path) {
+        if (!owned_lease_.empty() && owned_lease_.path() != path) {
+            owned_lease_.release_and_try_remove();
+        }
+        owned_lease_.reset(path);
+    }
+
+    /// Delete the local copy this fetcher handed over, if any and no other
+    /// owner still retains it.
     void discard_file();
 
   private:
@@ -123,27 +128,27 @@ class GcodePreviewFetcher {
         return req->generation != generation_;
     }
 
-    void list_qidi_shadow(const RequestPtr& req);
+    void list_firmware_extract(const RequestPtr& req);
     void lookup_metadata(const RequestPtr& req, const std::string& metadata_target,
                          const std::string& root, const std::string& download_target);
     void stream_if_safe(const RequestPtr& req, const std::string& root,
                         const std::string& download_target, uint64_t size);
     void ensure_local(const RequestPtr& req, const std::string& root,
                       const std::string& remote_path, uint64_t expected_bytes);
-    /// Remove and return the requests waiting on the download to @p temp_path.
-    std::vector<RequestPtr> take_waiters(const std::string& temp_path);
     void hand_over(const RequestPtr& req, const std::string& path, Source source);
     void give_up(const RequestPtr& req, Unavailable why);
+
+    struct SharedWaiter;
+    static std::map<std::string, std::vector<SharedWaiter>>& shared_in_flight();
+    static std::vector<SharedWaiter> take_waiters(const std::string& temp_path);
 
     std::string log_tag_;
     IMoonrakerAPI* api_ = nullptr;
     std::function<bool()> rendered_probe_;
-    /// The copy handed to the owner, deleted when replaced or discarded.
-    std::string owned_path_;
+    /// The copy handed to the owner, retained while active and removed when
+    /// replaced or discarded (once no other owner holds a lease on it).
+    helix::gcode::PreviewCacheLease owned_lease_;
     uint64_t generation_ = 0;
-    /// Downloads still running, by local path, each with the requests its
-    /// completion is delivered to.
-    std::map<std::string, std::vector<RequestPtr>> in_flight_;
     AsyncLifetimeGuard lifetime_;
 };
 

@@ -4,6 +4,7 @@
 #include "gcode_console_widget.h"
 
 #include "ui_event_safety.h"
+#include "ui_obj_flags.h"
 #include "ui_panel_console.h"
 #include "ui_utils.h"
 
@@ -12,6 +13,7 @@
 #include "grid_layout.h"
 #include "i_moonraker_api.h"
 #include "panel_widget_registry.h"
+#include "src/ui/panel_widgets/content_chrome.h"
 #include "theme_manager.h"
 
 #include <spdlog/spdlog.h>
@@ -25,7 +27,7 @@ namespace {
 /// server.gcode_store rows asked for. More than MAX_LINES because filtering
 /// runs before trimming, and a chatty printer's temperature reports would
 /// otherwise crowd the real lines out.
-constexpr int FETCH_COUNT = 100;
+constexpr int kFetchCount = 100;
 
 const lv_font_t* row_font() {
     const lv_font_t* font = theme_manager_get_font("font_mono");
@@ -115,7 +117,7 @@ void GCodeConsoleWidget::on_size_changed(int colspan, int rowspan, int width_px,
     sizing_.measure_and_publish(width_px, height_px);
 
     const lv_font_t* font = row_font();
-    const int line_h = font ? static_cast<int>(lv_font_get_line_height(font)) : 0;
+    const int line_h = line_px(font);
     // One extra so a partial row fills the top edge instead of leaving a gap.
     max_rows_ = line_h > 0 ? static_cast<size_t>(height_px / line_h) + 1 : MAX_LINES;
 
@@ -187,7 +189,7 @@ void GCodeConsoleWidget::fetch_history() {
         return;
     }
     api->get_gcode_store(
-        FETCH_COUNT,
+        kFetchCount,
         [this, token = lifetime_.token()](const std::vector<GcodeStoreEntry>& stored) {
             std::vector<Entry> entries;
             entries.reserve(stored.size());
@@ -256,8 +258,8 @@ void GCodeConsoleWidget::create_row(const Entry& entry) {
     lv_obj_set_style_text_font(row, row_font(), 0);
     lv_spangroup_set_max_lines(row, 1);
     lv_spangroup_set_overflow(row, LV_SPAN_OVERFLOW_ELLIPSIS);
-    lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_set_clickable(row, false);
+    lv_obj_set_event_bubble(row, true);
 
     const bool is_command = entry.type == Entry::Type::COMMAND;
     for (const auto& run :
@@ -286,7 +288,7 @@ void GCodeConsoleWidget::clicked_cb(lv_event_t* e) {
     // Both faces share this callback, so the owner comes from the tile root
     // rather than from whichever child was tapped.
     lv_obj_t* obj = lv_event_get_current_target_obj(e);
-    while (obj && !lv_obj_has_flag(obj, PANEL_WIDGET_TILE_FLAG)) {
+    while (obj && !helix::ui::obj_has_flags(obj, kPanelWidgetTileFlag)) {
         obj = lv_obj_get_parent(obj);
     }
     auto* self = obj ? static_cast<GCodeConsoleWidget*>(lv_obj_get_user_data(obj)) : nullptr;

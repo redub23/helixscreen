@@ -50,6 +50,8 @@ from typing import Iterable
 
 from staged_content import read_index_blobs, staged_paths
 
+from source_strip import blank_cxx
+
 # Log calls that reach the ring buffer. spdlog::trace is deliberately absent:
 # the ring's level is debug even when the logger is at trace, so trace lines
 # never leave the machine.
@@ -90,6 +92,11 @@ PII_PATTERNS = [
 # PII scan so that redact::ssid(status.ssid) does not flag on `status.ssid`.
 REDACT_CALL_RE = re.compile(r"(?:\bhelix::)?\bredact::(?:ssid|mac)\s*\(")
 
+# names_in_text(text, name) takes the network's name as its second argument in
+# order to scrub it, so only that argument is removed; its text, and the
+# one-argument form, which tokenizes no bare name, are still scanned.
+NAMES_IN_TEXT_RE = re.compile(r"(?:\bhelix::)?\bredact::names_in_text\s*\(")
+
 # Expressions that mention an identifier but yield its length or emptiness
 # rather than its value. `mac.size()` and `bt_mac.empty()` disclose nothing, and
 # both appear alongside a properly redacted value on the same log line.
@@ -115,105 +122,6 @@ def is_excluded(path) -> bool:
     return posix.startswith(EXCLUDE_PREFIXES)
 
 
-def strip_noise(text: str) -> str:
-    """Blank out comments and string-literal bodies, preserving offsets.
-
-    Every removed character becomes a space and newlines are kept, so byte
-    offsets and line numbers still map back to the original file. This is what
-    stops the gate matching a comment that *describes* the anti-pattern, or a
-    format string that merely contains the word "ssid" -- the mistake the L081
-    gate shipped with (see tests/shell/test_l081_gate.bats).
-    """
-    out = list(text)
-    i, n = 0, len(text)
-    state = None  # None | 'line' | 'block' | 'str' | 'char' | 'raw'
-    raw_delim = ""
-
-    while i < n:
-        c = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-
-        if state is None:
-            if c == "/" and nxt == "/":
-                state = "line"
-                out[i] = out[i + 1] = " "
-                i += 2
-                continue
-            if c == "/" and nxt == "*":
-                state = "block"
-                out[i] = out[i + 1] = " "
-                i += 2
-                continue
-            # Raw string: R"delim( ... )delim"
-            if c == "R" and nxt == '"':
-                m = re.match(r'R"([^(]{0,16})\(', text[i:])
-                if m:
-                    raw_delim = ")" + m.group(1) + '"'
-                    state = "raw"
-                    for k in range(i, i + m.end()):
-                        out[k] = " "
-                    i += m.end()
-                    continue
-            if c == '"':
-                state = "str"
-                i += 1  # keep the opening quote so the token still parses
-                continue
-            if c == "'":
-                state = "char"
-                i += 1
-                continue
-            i += 1
-            continue
-
-        if state == "line":
-            if c == "\n":
-                state = None
-            else:
-                out[i] = " "
-            i += 1
-            continue
-
-        if state == "block":
-            if c == "*" and nxt == "/":
-                out[i] = out[i + 1] = " "
-                i += 2
-                state = None
-                continue
-            if c != "\n":
-                out[i] = " "
-            i += 1
-            continue
-
-        if state == "raw":
-            if text.startswith(raw_delim, i):
-                for k in range(i, i + len(raw_delim)):
-                    out[k] = " "
-                i += len(raw_delim)
-                state = None
-                continue
-            if c != "\n":
-                out[i] = " "
-            i += 1
-            continue
-
-        # 'str' or 'char'
-        if c == "\\":
-            out[i] = " "
-            if i + 1 < n and text[i + 1] != "\n":
-                out[i + 1] = " "
-            i += 2
-            continue
-        if (state == "str" and c == '"') or (state == "char" and c == "'"):
-            state = None
-            i += 1
-            continue
-        if c != "\n":
-            out[i] = " "
-        i += 1
-
-    return "".join(out)
-
-
 def call_span(text: str, open_paren: int) -> int:
     """Return the index just past the ')' matching the '(' at open_paren."""
     depth = 0
@@ -233,8 +141,9 @@ def call_span(text: str, open_paren: int) -> int:
 def remove_redacted_args(body: str) -> str:
     """Drop already-safe sub-expressions from a log call's argument text.
 
-    Two kinds: redact::ssid(...) / redact::mac(...) wrappers, and accessors that
-    yield only a length or emptiness. Removing both first means the PII scan
+    Three kinds: redact::ssid(...) / redact::mac(...) wrappers, the name handed
+    to names_in_text(text, name), and accessors that yield only a length or
+    emptiness. Removing both first means the PII scan
     sees just the argument text that still carries a raw value.
     """
     while True:
@@ -243,7 +152,32 @@ def remove_redacted_args(body: str) -> str:
             break
         end = call_span(body, m.end() - 1)
         body = body[: m.start()] + " " + body[end:]
+    search_from = 0
+    while True:
+        m = NAMES_IN_TEXT_RE.search(body, search_from)
+        if not m:
+            break
+        open_paren = m.end() - 1
+        end = call_span(body, open_paren)
+        comma = top_level_comma(body, open_paren + 1, end - 1)
+        if comma is not None:
+            body = body[:comma] + body[end - 1 :]
+        search_from = m.end()
     return NON_VALUE_ACCESSOR_RE.sub(" ", body)
+
+
+def top_level_comma(text: str, start: int, stop: int):
+    """Index of the first comma between start and stop outside nested brackets."""
+    depth = 0
+    for i in range(start, stop):
+        c = text[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            return i
+    return None
 
 
 def check_file(path: Path) -> list[tuple[int, str, str]]:
@@ -260,7 +194,7 @@ def check_source(original: str) -> list[tuple[int, str, str]]:
     if "spdlog::" not in original and "_INTERNAL" not in original:
         return []
 
-    code = strip_noise(original)
+    code = blank_cxx(original, strings="body")
     lines = original.splitlines()
     findings: list[tuple[int, str, str]] = []
 
@@ -357,7 +291,7 @@ def main() -> int:
         print("   A set of nearby SSIDs is a geolocation fingerprint, and a scan")
         print("   enumerates the neighbours' networks too.")
         print()
-        print("   Fix: wrap with helix::redact::ssid() / ::mac() (see include/log_redact.h),")
+        print("   Fix: wrap with helix::redact::ssid() / ::mac() (see include/core/log_redact.h),")
         print("   or drop the call to spdlog::trace, which the ring never captures.")
         print("   Deliberate exception: append  // PII_OK: <reason>")
         return 1

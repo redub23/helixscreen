@@ -2,39 +2,49 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "ui_busy_overlay.h"
-#include "ui_filename_utils.h"
 #include "ui_pre_print_options_renderer.h"
 #include "ui_print_preparation_manager.h"
 
+#include "../fake_moonraker_client.h"
 #include "../helix_test_fixture.h"
 #include "../lvgl_test_fixture.h"
 #include "../mocks/mock_websocket_server.h"
 #include "../test_helpers/mock_printer.h"
+#include "../test_helpers/moonraker_client_mock_test_access.h"
+#include "../test_helpers/moonraker_manager_test_access.h"
 #include "../test_helpers/planted_gcode.h"
 #include "../test_helpers/preprint_config_scope.h"
 #include "../test_helpers/print_preparation_manager_test_access.h"
+#include "../test_helpers/print_start_collector_test_access.h"
 #include "../test_helpers/printer_state_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
 #include "capability_matrix.h"
+#include "core/gcode_filename.h"
+#include "core/update_queue.h"
+#include "gcode_edit_list.h"
 #include "gcode_file_modifier.h"
 #include "gcode_ops_detector.h"
 #include "hv/EventLoopThread.h"
 #include "macro_param_cache.h"
 #include "moonraker_api.h"
 #include "moonraker_api_mock.h"
+#include "moonraker_auth.h"
 #include "moonraker_client.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_error.h"
+#include "moonraker_manager.h"
 #include "operation_registry.h"
 #include "pre_start_exclude.h"
 #include "preprint_predictor.h"
 #include "print_start_analyzer.h"
 #include "print_start_checks.h"
+#include "print_start_collector.h"
+#include "print_start_phase_label.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
+#include "storage_report.h"
 
 #include <spdlog/sinks/null_sink.h>
 #include <spdlog/spdlog.h>
@@ -46,6 +56,8 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,16 +67,12 @@
 using namespace helix;
 using namespace helix::ui;
 
-// ============================================================================
 // Test Fixture: Mock Dependencies
-// ============================================================================
 
 // PrintPreparationManager has nullable dependencies - we can test formatting
 // and state management without actual API/printer connections.
 
-// ============================================================================
 // Tests: Macro Analysis Formatting
-// ============================================================================
 
 namespace {
 /// The pre-start block carries a line per applicable PreStartGcode option, so a
@@ -88,9 +96,7 @@ TEST_CASE("PrintPreparationManager: has_macro_analysis when no analysis availabl
     REQUIRE(manager.has_macro_analysis() == false);
 }
 
-// ============================================================================
 // Tests: File Operations Scanning
-// ============================================================================
 
 TEST_CASE("PrintPreparationManager: scan cache state when no scan done",
           "[print_preparation][gcode]") {
@@ -112,9 +118,7 @@ TEST_CASE("PrintPreparationManager: clear_scan_cache", "[print_preparation][gcod
     }
 }
 
-// ============================================================================
 // Tests: Resource Safety
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "PrintPreparationManager: can_modify_gcode",
                  "[print_preparation][safety]") {
@@ -163,8 +167,7 @@ TEST_CASE_METHOD(HelixTestFixture, "PrintPreparationManager: can_modify_gcode",
 
     SECTION("file size does not enter into it") {
         // The rewrite streams a line at a time, so the answer cannot depend on
-        // how big the file is. A size rule here is what the retired
-        // ModificationCapability struct still claimed to enforce.
+        // how big the file is, so no size rule applies.
         manager.set_dependencies(nullptr, &printer_state);
         printer_state.set_helix_plugin_installed(true);
         helix::ui::UpdateQueue::instance().drain();
@@ -242,9 +245,7 @@ TEST_CASE_METHOD(HelixTestFixture,
 
     auto card = [&state]() {
         // The plugin lands through the queue and its observer queues the count.
-        for (int i = 0; i < 4; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
         return lv_subject_get_int(
             state.composite_visibility_state().get_has_any_preprint_options_subject());
     };
@@ -286,18 +287,14 @@ TEST_CASE_METHOD(HelixTestFixture,
     state.set_helix_plugin_installed(true);
     helix::ui::UpdateQueue::instance().drain();
     device.reset();
-    for (int i = 0; i < 4; ++i) {
-        helix::ui::UpdateQueue::instance().drain();
-    }
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(manager.gcode_rewrite_block() == helix::GcodeRewriteBlock::None);
 
     // Clearing the dependencies drops the observer, so a later change queues
     // nothing for this manager.
     manager.set_dependencies(nullptr, nullptr);
     state.set_helix_plugin_installed(false);
-    for (int i = 0; i < 4; ++i) {
-        helix::ui::UpdateQueue::instance().drain();
-    }
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 }
 
 TEST_CASE("PrintPreparationManager: get_temp_directory", "[print_preparation][safety]") {
@@ -313,9 +310,7 @@ TEST_CASE("PrintPreparationManager: get_temp_directory", "[print_preparation][sa
     }
 }
 
-// ============================================================================
-// Tests: Option-State Provider (replaces removed legacy subject API)
-// ============================================================================
+// Tests: Option-State Provider
 
 /**
  * The pre-print options framework reads option state through
@@ -358,149 +353,93 @@ struct MockOptionState {
     }
 };
 
-TEST_CASE("PrintPreparationManager: read_options_from_subjects via OptionStateProvider",
+namespace {
+
+/// The six option ids PrePrintOptions carries, with the field each one fills.
+struct OptionField {
+    const char* id;
+    bool PrePrintOptions::*field;
+};
+const OptionField kOptionFields[] = {
+    {"bed_mesh", &PrePrintOptions::bed_mesh},     {"qgl", &PrePrintOptions::qgl},
+    {"z_tilt", &PrePrintOptions::z_tilt},         {"nozzle_clean", &PrePrintOptions::nozzle_clean},
+    {"purge_line", &PrePrintOptions::purge_line}, {"timelapse", &PrePrintOptions::timelapse},
+};
+
+} // namespace
+
+TEST_CASE("PrintPreparationManager: the option-state provider decides each option's state",
           "[print_preparation][options]") {
+    // No printer DB is attached, so nothing falls back to a database default.
     lv_init_safe();
     PrintPreparationManager manager;
     MockOptionState state;
     manager.set_option_state_provider(state.provider());
 
-    SECTION("All options enabled - returns all true") {
+    SECTION("every id follows its provider value: 1 enabled, 0 disabled, -1 hidden") {
+        const std::pair<int, PrePrintOptionState> values[] = {
+            {1, PrePrintOptionState::ENABLED},
+            {0, PrePrintOptionState::DISABLED},
+            {-1, PrePrintOptionState::NOT_APPLICABLE},
+        };
+        for (const auto& [value, expected] : values) {
+            for (const auto& f : kOptionFields) {
+                state.values[f.id] = value;
+            }
+            const auto options = manager.read_options_from_subjects();
+            for (const auto& f : kOptionFields) {
+                INFO(f.id << " = " << value);
+                CHECK(options.*(f.field) == (value == 1));
+                CHECK(manager.get_option_state(f.id) == expected);
+            }
+        }
+    }
+
+    SECTION("ids are independent; hidden is never read as disabled") {
         state.enable("bed_mesh");
-        state.enable("qgl");
-        state.enable("z_tilt");
-        state.enable("nozzle_clean");
+        state.disable("qgl");
+        state.hide("z_tilt");
+        state.hide("nozzle_clean");
         state.enable("purge_line");
-        state.enable("timelapse");
-
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == true);
-        REQUIRE(options.qgl == true);
-        REQUIRE(options.z_tilt == true);
-        REQUIRE(options.nozzle_clean == true);
-        REQUIRE(options.purge_line == true);
-        REQUIRE(options.timelapse == true);
-    }
-
-    SECTION("Mixed enabled/disabled states") {
-        state.enable("bed_mesh");
-        state.disable("qgl");
-        state.enable("z_tilt");
-        state.disable("nozzle_clean");
-        state.enable("timelapse");
-
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == true);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == true);
-        REQUIRE(options.nozzle_clean == false);
-        REQUIRE(options.timelapse == true);
-    }
-
-    SECTION("All disabled - returns all false") {
-        state.disable("bed_mesh");
-        state.disable("qgl");
-        state.disable("z_tilt");
-        state.disable("nozzle_clean");
-        state.disable("purge_line");
         state.disable("timelapse");
 
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == false);
-        REQUIRE(options.nozzle_clean == false);
-        REQUIRE(options.purge_line == false);
-        REQUIRE(options.timelapse == false);
-    }
-}
-
-TEST_CASE("PrintPreparationManager: read_options_from_subjects treats hidden as false",
-          "[print_preparation][options]") {
-    // Hidden = NOT_APPLICABLE (provider returns -1) — must NOT be treated as enabled.
-    // Without an attached printer DB the cached fallback also yields NOT_APPLICABLE,
-    // so read_options_from_subjects() returns false for a hidden id.
-    lv_init_safe();
-    PrintPreparationManager manager;
-    MockOptionState state;
-    manager.set_option_state_provider(state.provider());
-
-    SECTION("Provider returning -1 yields options.bed_mesh = false") {
-        state.hide("bed_mesh");
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);
+        const auto options = manager.read_options_from_subjects();
+        CHECK(options.bed_mesh);
+        CHECK_FALSE(options.qgl);
+        CHECK_FALSE(options.z_tilt);
+        CHECK_FALSE(options.nozzle_clean);
+        CHECK(options.purge_line);
+        CHECK_FALSE(options.timelapse);
+        CHECK(manager.get_option_state("qgl") == PrePrintOptionState::DISABLED);
+        CHECK(manager.get_option_state("z_tilt") == PrePrintOptionState::NOT_APPLICABLE);
     }
 
-    SECTION("Multiple hidden ids: only enabled ones are true") {
-        state.hide("bed_mesh");
-        state.enable("qgl");
-        state.hide("z_tilt");
-        state.enable("nozzle_clean");
-        state.hide("timelapse");
-
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);    // hidden
-        REQUIRE(options.qgl == true);          // enabled
-        REQUIRE(options.z_tilt == false);      // hidden
-        REQUIRE(options.nozzle_clean == true); // enabled
-        REQUIRE(options.timelapse == false);   // hidden
+    SECTION("an id the provider does not know is not applicable") {
+        CHECK(manager.get_option_state("nonexistent_op") == PrePrintOptionState::NOT_APPLICABLE);
     }
-}
 
-TEST_CASE("PrintPreparationManager: read_options_from_subjects without provider",
-          "[print_preparation][options]") {
-    // No provider, no PrinterState — every id falls through to NOT_APPLICABLE
-    // and read_options_from_subjects() reports all options as false.
-    lv_init_safe();
-    PrintPreparationManager manager;
-
-    auto options = manager.read_options_from_subjects();
-    REQUIRE(options.bed_mesh == false);
-    REQUIRE(options.qgl == false);
-    REQUIRE(options.z_tilt == false);
-    REQUIRE(options.nozzle_clean == false);
-    REQUIRE(options.purge_line == false);
-    REQUIRE(options.timelapse == false);
-}
-
-TEST_CASE("PrintPreparationManager: provider state changes are reflected immediately",
-          "[print_preparation][options]") {
-    lv_init_safe();
-    PrintPreparationManager manager;
-    MockOptionState state;
-    manager.set_option_state_provider(state.provider());
-
-    SECTION("Provider value flips between reads") {
+    SECTION("each read sees the provider's current value") {
         state.disable("bed_mesh");
-        state.disable("qgl");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == false);
-        REQUIRE(manager.read_options_from_subjects().qgl == false);
-
+        REQUIRE_FALSE(manager.read_options_from_subjects().bed_mesh);
         state.enable("bed_mesh");
-        state.enable("qgl");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == true);
-        REQUIRE(manager.read_options_from_subjects().qgl == true);
-
-        state.disable("bed_mesh");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == false);
-        REQUIRE(manager.read_options_from_subjects().qgl == true);
+        CHECK(manager.read_options_from_subjects().bed_mesh);
+        state.hide("bed_mesh");
+        CHECK_FALSE(manager.read_options_from_subjects().bed_mesh);
+        state.enable("bed_mesh");
+        CHECK(manager.read_options_from_subjects().bed_mesh);
     }
 
-    SECTION("Hide/show transitions") {
-        state.enable("bed_mesh");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == true);
-
-        state.hide("bed_mesh");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == false);
-
-        state.enable("bed_mesh");
-        REQUIRE(manager.read_options_from_subjects().bed_mesh == true);
+    SECTION("without a provider every option reads false") {
+        PrintPreparationManager bare_manager;
+        const auto options = bare_manager.read_options_from_subjects();
+        for (const auto& f : kOptionFields) {
+            INFO(f.id);
+            CHECK_FALSE(options.*(f.field));
+        }
     }
 }
 
-// ============================================================================
 // Tests: Lifecycle Management
-// ============================================================================
 
 TEST_CASE("PrintPreparationManager: is_print_in_progress", "[print_preparation][lifecycle]") {
     PrintPreparationManager manager;
@@ -511,16 +450,12 @@ TEST_CASE("PrintPreparationManager: is_print_in_progress", "[print_preparation][
     }
 }
 
-// ============================================================================
 // Tests: Move Semantics
-// ============================================================================
 
 // PrintPreparationManager is non-movable (contains AsyncLifetimeGuard)
 // Move constructor/assignment tests removed
 
-// ============================================================================
 // Tests: Capability Database Key Naming Convention
-// ============================================================================
 
 /**
  * BUG: collect_macro_skip_params() looks up "bed_leveling" but database uses "bed_mesh".
@@ -610,6 +545,11 @@ TEST_CASE("PrintPreparationManager: collect_macro_skip_params uses correct optio
         const auto* macro = std::get_if<PrePrintStrategyMacroParam>(&bed_cap->strategy);
         REQUIRE(macro != nullptr);
         REQUIRE(macro->param_name == "SKIP_LEVELING");
+
+        // The AD5M Pro's START_PRINT takes no purge or skew parameter, so the card
+        // must offer no toggle that would send one.
+        CHECK(caps.find("purge_line") == nullptr);
+        CHECK(caps.find("skew_correct") == nullptr);
     }
 
     SECTION("All option ids match category_to_string output") {
@@ -631,9 +571,7 @@ TEST_CASE("PrintPreparationManager: collect_macro_skip_params uses correct optio
     }
 }
 
-// ============================================================================
 // Tests: Macro Analysis Progress Tracking
-// ============================================================================
 
 /**
  * Tests for macro analysis in-progress flag behavior.
@@ -673,9 +611,7 @@ TEST_CASE("PrintPreparationManager: macro analysis in-progress tracking",
     }
 }
 
-// ============================================================================
 // Tests: Capabilities from PrinterState (LT1 Refactor)
-// ============================================================================
 
 /**
  * Tests for the LT1 refactor: capabilities should come from PrinterState.
@@ -743,8 +679,48 @@ TEST_CASE_METHOD(HelixTestFixture, "PrintPreparationManager: capabilities come f
     }
 }
 
+namespace {
+
+/// Known heating rates for the estimate tests, cleared again on the way out.
+struct EstimateRatesScope {
+    EstimateRatesScope() {
+        auto& rates = ThermalRateManager::instance();
+        rates.reset();
+        rates.get_model("extruder").set_default_rate(0.5f);
+        rates.get_model("heater_bed").set_default_rate(2.0f);
+    }
+    ~EstimateRatesScope() {
+        ThermalRateManager::instance().reset();
+    }
+};
+
+FileMetadata file_at(double bed_c, double nozzle_c) {
+    FileMetadata m;
+    m.filename = "estimate.gcode";
+    m.first_layer_bed_temp = bed_c;
+    m.first_layer_extr_temp = nozzle_c;
+    return m;
+}
+
+void set_temps(PrinterState& ps, int bed_c, int nozzle_c) {
+    lv_subject_set_int(ps.temperature_state().get_bed_temp_subject(), bed_c * 10);
+    lv_subject_set_int(ps.temperature_state().get_active_extruder_temp_subject(), nozzle_c * 10);
+}
+
+int sum_of_default_phases() {
+    const auto homing = static_cast<int>(helix::PrintStartPhase::HOMING);
+    int total = 0;
+    for (const auto& [phase, secs] : helix::PreprintPredictor::default_phase_durations()) {
+        total +=
+            phase == homing ? std::max(secs, helix::PreprintPredictor::kMinHomingSeconds) : secs;
+    }
+    return total;
+}
+
+} // namespace
+
 TEST_CASE_METHOD(HelixTestFixture,
-                 "PrintPreparationManager: estimate takes its homing time from the predictor",
+                 "PrintPreparationManager: estimate heats to the file's temperatures",
                  "[print_preparation][estimate]") {
     lv_init_safe();
     PrinterState& printer_state = get_printer_state();
@@ -753,24 +729,115 @@ TEST_CASE_METHOD(HelixTestFixture,
 
     PrintPreparationManager manager;
     manager.set_dependencies(nullptr, &printer_state);
-    lv_subject_t* estimate = manager.get_preprint_estimate_subject();
-    const int homing = static_cast<int>(helix::PrintStartPhase::HOMING);
+    lv_subject_t* const estimate = manager.get_preprint_estimate_subject();
+    PreprintConfigScope config;
+    EstimateRatesScope rates;
+    auto& thermal = ThermalRateManager::instance();
+    const FileMetadata file = file_at(60, 220);
 
-    // Heaters idle and no pre-print options: the estimate is the homing time.
-    SECTION("a printer with measured default phases") {
-        const std::string name = "Elegoo Centauri Carbon";
-        PreprintConfigScope config(name);
-        printer_state.set_printer_type_sync(name);
-        manager.recalculate_estimate();
-        REQUIRE(lv_subject_get_int(estimate) ==
-                PrinterDetector::get_print_start_default_phases(name).at(homing));
+    SECTION("no metadata yet: no estimate") {
+        set_temps(printer_state, 25, 25);
+        lv_subject_set_int(estimate, 123);
+        manager.recalculate_estimate(nullptr, file.filename);
+        REQUIRE(lv_subject_get_int(estimate) == 0);
     }
 
-    SECTION("a printer on the generic defaults") {
-        PreprintConfigScope config;
-        manager.recalculate_estimate();
-        REQUIRE(lv_subject_get_int(estimate) ==
-                helix::PreprintPredictor::default_phase_durations().at(homing));
+    SECTION("cold printer, no history: the full heat-up plus every default phase") {
+        set_temps(printer_state, 25, 25);
+        manager.recalculate_estimate(&file, file.filename);
+        const float heat = thermal.estimate_heating_seconds("extruder", 25.0f, 220.0f) +
+                           thermal.estimate_heating_seconds("heater_bed", 25.0f, 60.0f);
+        REQUIRE(heat > 100.0f);
+        REQUIRE(lv_subject_get_int(estimate) == static_cast<int>(heat + sum_of_default_phases()));
+        REQUIRE(lv_subject_get_int(estimate) > 300);
+    }
+
+    SECTION("a warm printer heats less") {
+        set_temps(printer_state, 25, 25);
+        manager.recalculate_estimate(&file, file.filename);
+        const int cold = lv_subject_get_int(estimate);
+        set_temps(printer_state, 55, 200);
+        manager.recalculate_estimate(&file, file.filename);
+        const float heat = thermal.estimate_heating_seconds("extruder", 200.0f, 220.0f) +
+                           thermal.estimate_heating_seconds("heater_bed", 55.0f, 60.0f);
+        REQUIRE(lv_subject_get_int(estimate) == static_cast<int>(heat + sum_of_default_phases()));
+        REQUIRE(lv_subject_get_int(estimate) < cold);
+    }
+
+    SECTION("a printer with its own default phases uses them") {
+        const std::string name = "Elegoo Centauri Carbon";
+        PreprintConfigScope typed(name);
+        printer_state.set_printer_type_sync(name);
+        set_temps(printer_state, 25, 25);
+        manager.invalidate_predictor_cache();
+        manager.recalculate_estimate(&file, file.filename);
+        const float heat = thermal.estimate_heating_seconds("extruder", 25.0f, 220.0f) +
+                           thermal.estimate_heating_seconds("heater_bed", 25.0f, 60.0f);
+        REQUIRE(sum_of_default_phases() != 260);
+        REQUIRE(lv_subject_get_int(estimate) == static_cast<int>(heat + sum_of_default_phases()));
+    }
+
+    SECTION("history: the recorded wall clock, heating included") {
+        helix::PreprintEntry e;
+        e.total_seconds = 400;
+        e.timestamp = 1000;
+        e.temp_bucket = 1;
+        e.window = helix::PreprintWindow::PrinterEdge;
+        e.phase_durations = {{static_cast<int>(helix::PrintStartPhase::HOMING), 30},
+                             {static_cast<int>(helix::PrintStartPhase::BED_MESH), 120}};
+        helix::PreprintPredictor::append_to_config(e);
+        set_temps(printer_state, 25, 25);
+        manager.invalidate_predictor_cache();
+        manager.recalculate_estimate(&file, file.filename);
+        REQUIRE(lv_subject_get_int(estimate) == 400);
+
+        SECTION("a toggle turned off subtracts its phase") {
+            manager.set_option_state_provider(
+                [](const std::string& id) { return id == "bed_mesh" ? 0 : -1; });
+            manager.recalculate_estimate(&file, file.filename);
+            REQUIRE(lv_subject_get_int(estimate) == 280);
+        }
+
+        SECTION("a toggle left on keeps its phase") {
+            manager.set_option_state_provider(
+                [](const std::string& id) { return id == "bed_mesh" ? 1 : -1; });
+            manager.recalculate_estimate(&file, file.filename);
+            REQUIRE(lv_subject_get_int(estimate) == 400);
+        }
+    }
+
+    SECTION("history that never named a phase: a toggle left on adds nothing") {
+        // AD5M-style: the start meshes, the matcher never mapped it, so the
+        // mesh is already inside the recorded 400s.
+        helix::PreprintEntry e;
+        e.total_seconds = 400;
+        e.timestamp = 1000;
+        e.temp_bucket = 1;
+        e.window = helix::PreprintWindow::PrinterEdge;
+        e.phase_durations = {{static_cast<int>(helix::PrintStartPhase::HOMING), 30}};
+        helix::PreprintPredictor::append_to_config(e);
+        set_temps(printer_state, 25, 25);
+        manager.invalidate_predictor_cache();
+        manager.set_option_state_provider([](const std::string& id) {
+            return id == "bed_mesh" || id == "qgl" || id == "z_tilt" || id == "nozzle_clean" ||
+                           id == "purge_line"
+                       ? 1
+                       : -1;
+        });
+        manager.recalculate_estimate(&file, file.filename);
+        REQUIRE(lv_subject_get_int(estimate) == 400);
+    }
+
+    SECTION("no history: a toggle turned off subtracts its default phase") {
+        set_temps(printer_state, 25, 25);
+        manager.recalculate_estimate(&file, file.filename);
+        const int all = lv_subject_get_int(estimate);
+        manager.set_option_state_provider(
+            [](const std::string& id) { return id == "bed_mesh" ? 0 : -1; });
+        manager.recalculate_estimate(&file, file.filename);
+        const int mesh = helix::PreprintPredictor::default_phase_durations().at(
+            static_cast<int>(helix::PrintStartPhase::BED_MESH));
+        REQUIRE(lv_subject_get_int(estimate) == all - mesh);
     }
 }
 
@@ -790,12 +857,16 @@ TEST_CASE_METHOD(
     manager.set_dependencies(nullptr, &printer_state);
 
     PreprintConfigScope config;
-    manager.recalculate_estimate();
+    EstimateRatesScope rates;
+    set_temps(printer_state, 25, 25);
+    const FileMetadata file = file_at(60, 220);
+    manager.recalculate_estimate(&file, file.filename);
 
+    auto& thermal = ThermalRateManager::instance();
+    const float heat = thermal.estimate_heating_seconds("extruder", 25.0f, 220.0f) +
+                       thermal.estimate_heating_seconds("heater_bed", 25.0f, 60.0f);
     lv_subject_t* const estimate = manager.get_preprint_estimate_subject();
-    const int homing = static_cast<int>(helix::PrintStartPhase::HOMING);
-    REQUIRE(lv_subject_get_int(estimate) ==
-            helix::PreprintPredictor::default_phase_durations().at(homing));
+    REQUIRE(lv_subject_get_int(estimate) == static_cast<int>(heat + sum_of_default_phases()));
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -889,9 +960,7 @@ TEST_CASE_METHOD(HelixTestFixture,
     }
 }
 
-// ============================================================================
 // Tests: Pre-Print Option Set Cache Behavior (using PrinterDetector directly)
-// ============================================================================
 
 /**
  * Tests for PrinterDetector pre-print option set lookup behavior.
@@ -962,9 +1031,7 @@ TEST_CASE("PrintPreparationManager: pre-print options cache behavior",
     }
 }
 
-// ============================================================================
 // Tests: Database option key consistency
-// ============================================================================
 
 /**
  * Verifies the option ids used by the database match those produced by
@@ -987,9 +1054,7 @@ TEST_CASE("PrintPreparationManager: option id keys are consistent",
     }
 }
 
-// ============================================================================
-// T3a: collect_pre_start_gcode_lines — per-option line emission
-// ============================================================================
+// collect_pre_start_gcode_lines: per-option line emission
 
 /**
  * Locks `collect_pre_start_gcode_lines()` for the K2 Plus DB shape: one
@@ -999,60 +1064,66 @@ TEST_CASE("PrintPreparationManager: option id keys are consistent",
  * to default_enabled, but that option is `macro_param` (not `pre_start_gcode`)
  * so it's filtered out here regardless.
  */
-TEST_CASE_METHOD(HelixTestFixture,
-                 "PrintPreparationManager: collect_pre_start_gcode_lines (K2 Plus ai_detect)",
-                 "[print_preparation][pre_print_options]") {
+/**
+ * Input shaping is not a pre-print step: a U1 start offers no shaper option
+ * and sends no SHAPER_CALIBRATE preference.
+ */
+TEST_CASE_METHOD(HelixTestFixture, "PrintPreparationManager: a U1 start sends no SHAPER_CALIBRATE",
+                 "[print_preparation][pre_print_options][snapmaker_u1]") {
     lv_init_safe();
 
     PrinterState& printer_state = get_printer_state();
     PrinterStateTestAccess::reset(printer_state);
     printer_state.init_subjects(false);
-    printer_state.set_printer_type_sync("Creality K2 Plus");
+    printer_state.set_printer_type_sync("Snapmaker U1");
 
-    // ai_detect is gated by requires_macro=LOAD_AI_RUN — only fires when the
-    // firmware registers that macro. Populate the cache so the option is
-    // applicable in this test (real K2 Plus firmware variants that ship AI
-    // detect declare LOAD_AI_RUN; stock variants don't, and the option is
-    // correctly skipped on those).
-    MacroParamCache::instance().clear();
-    nlohmann::json config = nlohmann::json::object();
-    config["gcode_macro LOAD_AI_RUN"] = {{"gcode", "{action_respond_info('ai run')}"}};
-    MacroParamCache::instance().populate_from_configfile(config, {"LOAD_AI_RUN"});
+    REQUIRE(printer_state.profile_state().pre_print_option_set().find("shaper_calibrate") ==
+            nullptr);
 
     PrintPreparationManager manager;
     manager.set_dependencies(nullptr, &printer_state);
+    // Even a provider answering "on" for a shaper id it was never offered
+    // changes nothing.
+    manager.set_option_state_provider([](const std::string&) { return 1; });
 
-    bool ai_detect_on = false;
-    manager.set_option_state_provider([&](const std::string& id) -> int {
-        if (id == "ai_detect") {
-            return ai_detect_on ? 1 : 0;
-        }
-        return -1;
-    });
-
-    SECTION("ai_detect ON emits SWITCH=1") {
-        ai_detect_on = true;
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN") == "LOAD_AI_RUN SWITCH=1");
-    }
-
-    SECTION("ai_detect OFF still emits, with SWITCH=0") {
-        ai_detect_on = false;
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN") == "LOAD_AI_RUN SWITCH=0");
-    }
-
-    SECTION("ai_detect skipped entirely when LOAD_AI_RUN macro is absent") {
-        MacroParamCache::instance().clear();
-        ai_detect_on = true;
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN").empty());
-    }
+    auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
+    REQUIRE(line_containing(lines, "SHAPER").empty());
+    REQUIRE(line_containing(lines, "BED_LEVEL") == "SET_PRINT_PREFERENCES BED_LEVEL=1");
 }
 
-// ============================================================================
-// T3b: build_pre_start_gcode_block — the actual join contract
-// ============================================================================
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: U1 flow calibration needs every used slot's material",
+                 "[print_preparation][pre_print_options][snapmaker_u1][preflight]") {
+    lv_init_safe();
+
+    PrinterState& printer_state = get_printer_state();
+    PrinterStateTestAccess::reset(printer_state);
+    printer_state.init_subjects(false);
+    printer_state.set_printer_type_sync("Snapmaker U1");
+    const PrePrintOption* flow =
+        printer_state.profile_state().pre_print_option_set().find("flow_calibrate");
+    REQUIRE(flow != nullptr);
+    REQUIRE(flow->needs_material);
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(nullptr, &printer_state);
+    int flow_state = 1;
+    manager.set_option_state_provider(
+        [&flow_state](const std::string& id) { return id == "flow_calibrate" ? flow_state : 1; });
+    CHECK(manager.enabled_options_need_material());
+    flow_state = 0;
+    CHECK_FALSE(manager.enabled_options_need_material());
+
+    // A queued job's saved choice is asked first.
+    CHECK(manager.enabled_options_need_material([](const std::string&) { return 1; }));
+    flow_state = 1;
+    CHECK_FALSE(manager.enabled_options_need_material(
+        [](const std::string& id) { return id == "flow_calibrate" ? 0 : -1; }));
+    // A saved set that does not name the option falls through to the live state.
+    CHECK(manager.enabled_options_need_material([](const std::string&) { return -1; }));
+}
+
+// build_pre_start_gcode_block: the actual join contract
 
 /**
  * `start_print()` calls `build_pre_start_gcode_block()` with the live inputs;
@@ -1103,9 +1174,7 @@ TEST_CASE("PrintPreparationManager: build_pre_start_gcode_block (join contract)"
     }
 }
 
-// ============================================================================
 // Tests: Macro Analysis Retry Logic (with MockWebSocketServer)
-// ============================================================================
 
 /**
  * @brief Test fixture for macro analysis retry tests using real WebSocket infrastructure
@@ -1117,11 +1186,11 @@ TEST_CASE("PrintPreparationManager: build_pre_start_gcode_block (join contract)"
  * - Helper methods for waiting on async operations with queue draining
  *
  * The PrintStartAnalyzer flow:
- * 1. Calls api->list_files("config", ...) which sends server.files.list via WebSocket
+ * 1. Lists the config root with server.files.get_directory via WebSocket
  * 2. For each .cfg file found, calls api->download_file() via HTTP
  * 3. Scans each file for [gcode_macro PRINT_START] or similar
  *
- * We can test retry logic by controlling the server.files.list response:
+ * We can test retry logic by controlling the server.files.get_directory response:
  * - Return error to trigger retry
  * - Return empty list to complete with "not found"
  * - Return file list to proceed to download phase
@@ -1199,7 +1268,7 @@ class MacroAnalysisRetryFixture {
         // Disconnect posts a close event to the libhv event loop. The Channel
         // must remain alive until that event is dispatched (or the loop is
         // stopped), otherwise the loop thread will run Channel::close() on
-        // freed memory — heap-use-after-free observed under ASAN nightly.
+        // freed memory (heap-use-after-free under ASAN).
         if (client_) {
             client_->disconnect();
         }
@@ -1223,8 +1292,8 @@ class MacroAnalysisRetryFixture {
         // Stop the event loop BEFORE deleting client_. Once stop(true) returns,
         // the loop thread has joined and no further posted events will fire,
         // so it is safe to free the Channel. Doing this in the opposite order
-        // (delete client → loop processes posted close → UAF on Channel) is
-        // exactly the bug the ASAN nightly caught.
+        // (delete client → loop processes posted close → UAF on Channel)
+        // is a use-after-free.
         loop_thread_->stop(true);
 
         api_.reset();
@@ -1232,7 +1301,7 @@ class MacroAnalysisRetryFixture {
 
         // Drain pending callbacks (manager_ is still alive here, so any final
         // deferred success/error lambda runs against a valid manager).
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
 
         // Shutdown queue
         helix::ui::update_queue_shutdown();
@@ -1250,7 +1319,7 @@ class MacroAnalysisRetryFixture {
      * @brief Drain pending UI updates (simulates main loop iteration)
      */
     void drain_queue() {
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
         lv_timer_handler_safe(); // Process LVGL timers for retry scheduling
     }
 
@@ -1290,7 +1359,7 @@ class MacroAnalysisRetryFixture {
         server_->clear_handlers();
 
         // Handler that fails N times, then succeeds
-        server_->on_method("server.files.list", [this](const json& params) -> json {
+        server_->on_method("server.files.get_directory", [this](const json& params) -> json {
             (void)params;
             list_files_call_count_++;
             {
@@ -1304,11 +1373,11 @@ class MacroAnalysisRetryFixture {
             }
 
             // Success: return file list
-            json result = json::array();
+            json files = json::array();
             for (const auto& file : list_files_success_files_) {
-                result.push_back({{"path", file}, {"size", 1024}, {"modified", 1234567890.0}});
+                files.push_back({{"filename", file}, {"size", 1024}, {"modified", 1234567890.0}});
             }
-            return result;
+            return json{{"dirs", json::array()}, {"files", files}};
         });
     }
 
@@ -1319,7 +1388,7 @@ class MacroAnalysisRetryFixture {
         list_files_call_count_ = 0;
 
         server_->clear_handlers();
-        server_->on_method_error("server.files.list", [this](const json&) {
+        server_->on_method_error("server.files.get_directory", [this](const json&) {
             list_files_call_count_++;
             {
                 std::lock_guard<std::mutex> lock(call_times_mutex_);
@@ -1338,13 +1407,13 @@ class MacroAnalysisRetryFixture {
         list_files_call_count_ = 0;
 
         server_->clear_handlers();
-        server_->on_method("server.files.list", [this](const json&) -> json {
+        server_->on_method("server.files.get_directory", [this](const json&) -> json {
             list_files_call_count_++;
             {
                 std::lock_guard<std::mutex> lock(call_times_mutex_);
                 list_files_call_times_.push_back(std::chrono::steady_clock::now());
             }
-            return json::array(); // Empty file list
+            return json{{"dirs", json::array()}, {"files", json::array()}}; // Empty directory
         });
     }
 
@@ -1489,6 +1558,44 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
 }
 
 TEST_CASE_METHOD(MacroAnalysisRetryFixture,
+                 "PrintPreparationManager: a failed analysis is reported unless the login was "
+                 "refused",
+                 "[print_preparation][retry][eventloop][slow][api-key]") {
+    const bool refused = GENERATE(false, true);
+    if (refused) {
+        helix::moonraker_auth::set_credential({"printer.lan", 7125, ""});
+        helix::moonraker_auth::mark_unauthorized();
+        REQUIRE(helix::moonraker_auth::unauthorized());
+    }
+    auto errors = std::make_shared<std::vector<std::string>>();
+    helix::ui::set_test_notification_event_hook([errors](const helix::ui::NotificationEvent& e) {
+        if (e.severity == ToastSeverity::ERROR) {
+            errors->push_back(e.message);
+        }
+    });
+
+    set_list_files_always_fail();
+    std::atomic<bool> landed{false};
+    manager_.set_macro_analysis_callback(
+        [&](const helix::PrintStartAnalysis& /*analysis*/) { landed = true; });
+    manager_.analyze_print_start_macro();
+    const bool finished = wait_for([&]() { return landed.load(); }, 8000);
+    helix::ui::set_test_notification_event_hook(nullptr);
+    helix::moonraker_auth::set_credential({});
+
+    INFO("refused login: " << refused);
+    REQUIRE(finished);
+    REQUIRE(get_list_files_call_count() == 3);
+    if (refused) {
+        CHECK(errors->empty());
+    } else {
+        CHECK(*errors == std::vector<std::string>{
+                             "Could not analyze PRINT_START macro. Some print options may be "
+                             "unavailable."});
+    }
+}
+
+TEST_CASE_METHOD(MacroAnalysisRetryFixture,
                  "PrintPreparationManager: a failed analysis runs again on reconnect",
                  "[print_preparation][retry][eventloop][slow][1233]") {
     set_list_files_always_fail();
@@ -1629,9 +1736,7 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
     }
 }
 
-// ============================================================================
-// Tests: Provider-Driven Option State (replaces removed legacy subject API)
-// ============================================================================
+// Tests: Provider-Driven Option State
 
 /**
  * The pre-print options framework reads option state through OptionStateProvider.
@@ -1645,120 +1750,12 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
  *   reports as DISABLED — never for hidden ids.
  */
 
-TEST_CASE("PrintPreparationManager: read_options_from_subjects returns correct PrePrintOptions",
-          "[print_preparation][p1][subjects]") {
-    lv_init_safe();
-    PrintPreparationManager manager;
-    MockOptionState state;
-    manager.set_option_state_provider(state.provider());
-
-    SECTION("All options enabled - returns all true") {
-        for (const char* id :
-             {"bed_mesh", "qgl", "z_tilt", "nozzle_clean", "purge_line", "timelapse"}) {
-            state.enable(id);
-        }
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == true);
-        REQUIRE(options.qgl == true);
-        REQUIRE(options.z_tilt == true);
-        REQUIRE(options.nozzle_clean == true);
-        REQUIRE(options.purge_line == true);
-        REQUIRE(options.timelapse == true);
-    }
-
-    SECTION("All options disabled - returns all false") {
-        for (const char* id :
-             {"bed_mesh", "qgl", "z_tilt", "nozzle_clean", "purge_line", "timelapse"}) {
-            state.disable(id);
-        }
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == false);
-        REQUIRE(options.nozzle_clean == false);
-        REQUIRE(options.purge_line == false);
-        REQUIRE(options.timelapse == false);
-    }
-
-    SECTION("Hidden options return false (NOT_APPLICABLE)") {
-        for (const char* id :
-             {"bed_mesh", "qgl", "z_tilt", "nozzle_clean", "purge_line", "timelapse"}) {
-            state.hide(id);
-        }
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == false);
-        REQUIRE(options.nozzle_clean == false);
-        REQUIRE(options.purge_line == false);
-        REQUIRE(options.timelapse == false);
-    }
-
-    SECTION("Mixed enabled/disabled/hidden states") {
-        state.enable("bed_mesh");
-        state.disable("qgl");
-        state.hide("z_tilt");
-        state.hide("nozzle_clean");
-        state.enable("purge_line");
-        state.disable("timelapse");
-
-        auto options = manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == true);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == false);       // hidden
-        REQUIRE(options.nozzle_clean == false); // hidden
-        REQUIRE(options.purge_line == true);
-        REQUIRE(options.timelapse == false);
-    }
-
-    SECTION("Without provider - all options report as false") {
-        // No provider set; with no PrinterState DB attached, every id falls
-        // through to NOT_APPLICABLE -> false. (read_options_from_subjects
-        // doesn't itself differentiate "no panel attached" from "explicitly
-        // not applicable" — both result in the conservative false.)
-        PrintPreparationManager bare_manager;
-        auto options = bare_manager.read_options_from_subjects();
-        REQUIRE(options.bed_mesh == false);
-        REQUIRE(options.qgl == false);
-        REQUIRE(options.z_tilt == false);
-    }
-}
-
-TEST_CASE("PrintPreparationManager: get_option_state tri-state via provider",
-          "[print_preparation][p1][subjects]") {
-    lv_init_safe();
-    PrintPreparationManager manager;
-    MockOptionState state;
-    manager.set_option_state_provider(state.provider());
-
-    SECTION("Provider returns 1 -> ENABLED") {
-        state.enable("bed_mesh");
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::ENABLED);
-    }
-
-    SECTION("Provider returns 0 -> DISABLED (user explicitly skipped)") {
-        state.disable("bed_mesh");
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::DISABLED);
-    }
-
-    SECTION("Provider returns -1 (hidden) -> NOT_APPLICABLE") {
-        state.hide("bed_mesh");
-        // Without a printer DB attached the hidden state surfaces as NOT_APPLICABLE.
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::NOT_APPLICABLE);
-    }
-
-    SECTION("Unknown id -> NOT_APPLICABLE") {
-        // Provider returns -1 for unset ids; no DB fallback either.
-        REQUIRE(manager.get_option_state("nonexistent_op") == PrePrintOptionState::NOT_APPLICABLE);
-    }
-}
-
 TEST_CASE("PrintPreparationManager: hidden options don't produce macro skip params",
           "[print_preparation][p1][subjects]") {
-    // Bug regression: when an option is hidden (provider returns -1, NOT_APPLICABLE),
-    // collect_macro_skip_params() must NOT emit a skip param for it. The old
-    // visibility=0 + unchecked combination was misclassified as "user disabled"
-    // and produced phantom SKIP_* params, triggering unnecessary file modification.
+    // When an option is hidden (provider returns -1, NOT_APPLICABLE),
+    // collect_macro_skip_params() must NOT emit a skip param for it. A
+    // visibility=0 + unchecked combination is not "user disabled"; treating it
+    // so would produce phantom SKIP_* params and needless file modification.
     lv_init_safe();
     PrintPreparationManager manager;
     MockOptionState state;
@@ -1798,51 +1795,7 @@ TEST_CASE("PrintPreparationManager: hidden options don't produce macro skip para
     }
 }
 
-TEST_CASE("PrintPreparationManager: get_option_state in collection context",
-          "[print_preparation][p1][subjects]") {
-    // Sanity-check that the provider correctly drives get_option_state(id) for
-    // the six option ids the legacy subject path used to handle. This is the
-    // contract collect_ops_to_disable() and collect_macro_skip_params() rely on.
-    lv_init_safe();
-    PrintPreparationManager manager;
-    MockOptionState state;
-    manager.set_option_state_provider(state.provider());
-
-    SECTION("Disabled provider state surfaces as DISABLED for every id") {
-        state.disable("bed_mesh");
-        state.disable("qgl");
-        state.disable("z_tilt");
-        state.disable("nozzle_clean");
-
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::DISABLED);
-        REQUIRE(manager.get_option_state("qgl") == PrePrintOptionState::DISABLED);
-        REQUIRE(manager.get_option_state("z_tilt") == PrePrintOptionState::DISABLED);
-        REQUIRE(manager.get_option_state("nozzle_clean") == PrePrintOptionState::DISABLED);
-    }
-
-    SECTION("Hidden ids surface as NOT_APPLICABLE — not as DISABLED") {
-        state.hide("bed_mesh");
-        state.hide("qgl");
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::NOT_APPLICABLE);
-        REQUIRE(manager.get_option_state("qgl") == PrePrintOptionState::NOT_APPLICABLE);
-    }
-
-    SECTION("Mixed state: enabled / disabled / hidden distinguishable per id") {
-        state.disable("bed_mesh");
-        state.hide("qgl");
-        state.enable("z_tilt");
-        state.hide("nozzle_clean");
-
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::DISABLED);
-        REQUIRE(manager.get_option_state("qgl") == PrePrintOptionState::NOT_APPLICABLE);
-        REQUIRE(manager.get_option_state("z_tilt") == PrePrintOptionState::ENABLED);
-        REQUIRE(manager.get_option_state("nozzle_clean") == PrePrintOptionState::NOT_APPLICABLE);
-    }
-}
-
-// ============================================================================
 // Tests: CapabilityMatrix Integration (P3)
-// ============================================================================
 
 /**
  * @brief Phase 3 Tests: CapabilityMatrix integration into PrintPreparationManager
@@ -2120,51 +2073,33 @@ TEST_CASE_METHOD(HelixTestFixture, "PrintPreparationManager: collect_macro_skip_
     }
 }
 
-// ============================================================================
-// Tests: Option State Provider (Phase 3 — pre-print options framework)
-// ============================================================================
+// Tests: Option State Provider (pre-print options framework)
 
 /**
- * Phase 3 introduced an OptionStateProvider callback so the print-detail
- * panel can surface dynamic per-option subjects without the manager knowing
+ * An OptionStateProvider callback lets the print-detail
+ * panel surface dynamic per-option subjects without the manager knowing
  * about their LVGL pointers. The manager's get_option_state(id) overload
  * resolves through three layers:
  *   1. Provider (when set and returning 0/1)
  *   2. Legacy subject path (the six built-in toggles)
  *   3. Cached PrePrintOptionSet's default_enabled fallback
  */
-TEST_CASE("PrintPreparationManager: get_option_state(id) provider takes priority",
+TEST_CASE("PrintPreparationManager: get_option_state(id) asks the provider once, for that id",
           "[print_preparation][option_state][p3]") {
     lv_init_safe();
     PrintPreparationManager manager;
 
     int provider_calls = 0;
     std::string last_id;
-    int provider_returns = 1;
     manager.set_option_state_provider([&](const std::string& id) {
         ++provider_calls;
         last_id = id;
-        return provider_returns;
+        return 1;
     });
 
-    SECTION("Provider returning 1 yields ENABLED") {
-        provider_returns = 1;
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::ENABLED);
-        REQUIRE(provider_calls == 1);
-        REQUIRE(last_id == "bed_mesh");
-    }
-
-    SECTION("Provider returning 0 yields DISABLED") {
-        provider_returns = 0;
-        REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::DISABLED);
-    }
-
-    SECTION("Provider returning -1 falls through to default") {
-        // No legacy subjects set, no printer state — so falls all the way
-        // through to "unknown id" -> NOT_APPLICABLE.
-        provider_returns = -1;
-        REQUIRE(manager.get_option_state("ai_detect") == PrePrintOptionState::NOT_APPLICABLE);
-    }
+    REQUIRE(manager.get_option_state("bed_mesh") == PrePrintOptionState::ENABLED);
+    CHECK(provider_calls == 1);
+    CHECK(last_id == "bed_mesh");
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -2239,517 +2174,80 @@ TEST_CASE_METHOD(HelixTestFixture,
     }
 }
 
-// ============================================================================
-// Tests: Extension Safety and Documentation (Phase 5)
-// ============================================================================
+// The operation registry: the one list of controllable operations
+//
+// Adding a controllable operation means an OperationCategory value, an
+// OperationRegistry entry, keyword patterns, skip/perform parameter variations,
+// category_key()/category_name(), and printer database entries. Source priority
+// and OPT_IN/OPT_OUT semantics are test_capability_matrix.cpp's.
 
-/**
- * Phase 5: Extension Safety Tests
- *
- * These tests document the expected behavior of the pre-print subsystem's
- * extension points. They serve as both tests and documentation for developers
- * who need to add new operations or capability sources.
- *
- * Key extension points:
- * 1. OperationRegistry - Single point for adding new controllable operations
- * 2. CapabilityMatrix - Unified capability lookup with priority ordering
- * 3. CapabilityOrigin - Priority system for source ordering
- * 4. ParameterSemantic - OPT_IN/OPT_OUT parameter interpretation
- */
+TEST_CASE("PrepManager: the operation registry lists every controllable operation once",
+          "[print_preparation][p5]") {
+    const OperationCategory controllable[] = {
+        OperationCategory::BED_MESH, OperationCategory::QGL, OperationCategory::Z_TILT,
+        OperationCategory::NOZZLE_CLEAN, OperationCategory::PURGE_LINE};
 
-TEST_CASE("PrepManager: Extension safety - registry completeness", "[print_preparation][p5]") {
-    SECTION("All controllable operations have registry entries") {
-        // The five controllable operations should all be in the registry.
-        // This test ensures that any controllable operation can be looked up.
-        for (auto cat :
-             {OperationCategory::BED_MESH, OperationCategory::QGL, OperationCategory::Z_TILT,
-              OperationCategory::NOZZLE_CLEAN, OperationCategory::PURGE_LINE}) {
+    SECTION("each controllable category has an entry keyed by category_key()") {
+        for (auto cat : controllable) {
             auto info = OperationRegistry::get(cat);
             INFO("Checking category: " << category_key(cat));
             REQUIRE(info.has_value());
-            REQUIRE_FALSE(info->capability_key.empty());
             REQUIRE_FALSE(info->friendly_name.empty());
-
-            // Verify capability_key matches category_key()
             REQUIRE(info->capability_key == std::string(category_key(cat)));
         }
+        CHECK(std::string(category_key(OperationCategory::BED_MESH)) == "bed_mesh");
+        CHECK(std::string(category_key(OperationCategory::QGL)) == "qgl");
+        CHECK(std::string(category_key(OperationCategory::Z_TILT)) == "z_tilt");
+        CHECK(std::string(category_key(OperationCategory::NOZZLE_CLEAN)) == "nozzle_clean");
+        CHECK(std::string(category_key(OperationCategory::PURGE_LINE)) == "purge_line");
     }
 
-    SECTION("Non-controllable operations return nullopt") {
-        // Operations that cannot be toggled in the UI should NOT be in the registry.
-        // This ensures the registry only contains operations that make sense to show
-        // in the pre-print options panel.
-
-        // HOMING: Always required, never skippable
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::HOMING).has_value());
-
-        // START_PRINT: The macro itself, not a toggleable option
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::START_PRINT).has_value());
-
-        // UNKNOWN: Invalid/unrecognized operation
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::UNKNOWN).has_value());
-
-        // CHAMBER_SOAK: Not currently controllable (complex timing semantics)
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::CHAMBER_SOAK).has_value());
-
-        // SKEW_CORRECT: Not currently controllable
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::SKEW_CORRECT).has_value());
-
-        // BED_LEVEL: Parent category, not directly controllable (QGL/Z_TILT are)
-        REQUIRE_FALSE(OperationRegistry::get(OperationCategory::BED_LEVEL).has_value());
+    SECTION("operations the options panel cannot toggle have no entry") {
+        // HOMING is always required, START_PRINT is the macro itself, BED_LEVEL is
+        // the parent of QGL/Z_TILT, and soak/skew have no toggle.
+        for (auto cat : {OperationCategory::HOMING, OperationCategory::START_PRINT,
+                         OperationCategory::UNKNOWN, OperationCategory::CHAMBER_SOAK,
+                         OperationCategory::SKEW_CORRECT, OperationCategory::BED_LEVEL}) {
+            INFO(static_cast<int>(cat));
+            CHECK_FALSE(OperationRegistry::get(cat).has_value());
+        }
     }
 
-    SECTION("Registry::all() returns complete set of controllable operations") {
-        // Verify that OperationRegistry::all() returns all controllable operations.
-        // This is the single extension point for adding new operations.
-        auto all = OperationRegistry::all();
-
-        // At least the 5 current controllable operations
-        REQUIRE(all.size() >= 5);
-
-        // Each entry should have complete metadata
+    SECTION("all() holds every controllable operation, each round-tripping its key and name") {
+        const auto all = OperationRegistry::all();
+        std::set<OperationCategory> listed;
         for (const auto& info : all) {
-            INFO("Validating operation: " << info.capability_key);
-            REQUIRE_FALSE(info.capability_key.empty());
-            REQUIRE_FALSE(info.friendly_name.empty());
-            REQUIRE(info.category != OperationCategory::UNKNOWN);
-        }
-
-        // Verify specific operations are present
-        bool has_bed_mesh = false;
-        bool has_qgl = false;
-        bool has_z_tilt = false;
-        bool has_nozzle_clean = false;
-        bool has_purge_line = false;
-
-        for (const auto& info : all) {
-            if (info.capability_key == "bed_mesh") {
-                has_bed_mesh = true;
-            }
-            if (info.capability_key == "qgl") {
-                has_qgl = true;
-            }
-            if (info.capability_key == "z_tilt") {
-                has_z_tilt = true;
-            }
-            if (info.capability_key == "nozzle_clean") {
-                has_nozzle_clean = true;
-            }
-            if (info.capability_key == "purge_line") {
-                has_purge_line = true;
-            }
-        }
-
-        REQUIRE(has_bed_mesh);
-        REQUIRE(has_qgl);
-        REQUIRE(has_z_tilt);
-        REQUIRE(has_nozzle_clean);
-        REQUIRE(has_purge_line);
-    }
-
-    SECTION("Reverse lookup by key works for all controllable operations") {
-        // OperationRegistry::get_by_key() should find operations by their capability key
-        auto bed_mesh = OperationRegistry::get_by_key("bed_mesh");
-        REQUIRE(bed_mesh.has_value());
-        REQUIRE(bed_mesh->category == OperationCategory::BED_MESH);
-
-        auto qgl = OperationRegistry::get_by_key("qgl");
-        REQUIRE(qgl.has_value());
-        REQUIRE(qgl->category == OperationCategory::QGL);
-
-        auto z_tilt = OperationRegistry::get_by_key("z_tilt");
-        REQUIRE(z_tilt.has_value());
-        REQUIRE(z_tilt->category == OperationCategory::Z_TILT);
-
-        auto nozzle_clean = OperationRegistry::get_by_key("nozzle_clean");
-        REQUIRE(nozzle_clean.has_value());
-        REQUIRE(nozzle_clean->category == OperationCategory::NOZZLE_CLEAN);
-
-        auto purge_line = OperationRegistry::get_by_key("purge_line");
-        REQUIRE(purge_line.has_value());
-        REQUIRE(purge_line->category == OperationCategory::PURGE_LINE);
-
-        // Non-existent key returns nullopt
-        REQUIRE_FALSE(OperationRegistry::get_by_key("nonexistent").has_value());
-        REQUIRE_FALSE(OperationRegistry::get_by_key("").has_value());
-    }
-}
-
-TEST_CASE("PrepManager: Extension safety - priority ordering", "[print_preparation][p5]") {
-    SECTION("Database priority = 0 (highest)") {
-        // DATABASE source is authoritative - curated and tested capabilities from
-        // printer_database.json. It should always take priority over dynamic detection.
-        // Priority 0 = highest (lower number = higher priority)
-
-        // Create a matrix with DATABASE source
-        CapabilityMatrix matrix;
-        PrePrintOptionSet db_caps;
-        db_caps.macro_name = "START_PRINT";
-        {
-            PrePrintOption opt;
-            opt.id = "bed_mesh";
-            opt.strategy_kind = PrePrintStrategyKind::MacroParam;
-            opt.strategy = PrePrintStrategyMacroParam{"FORCE_LEVELING", "true", "false", ""};
-            db_caps.options.push_back(opt);
-        }
-        matrix.add_from_database(db_caps);
-
-        auto source = matrix.get_best_source(OperationCategory::BED_MESH);
-        REQUIRE(source.has_value());
-        REQUIRE(source->origin == CapabilityOrigin::DATABASE);
-    }
-
-    SECTION("Macro analysis priority = 1 (medium)") {
-        // MACRO_ANALYSIS is dynamically detected from the printer's PRINT_START macro.
-        // It's trustworthy but may be incomplete or non-standard.
-
-        CapabilityMatrix matrix;
-        PrintStartAnalysis analysis;
-        analysis.found = true;
-
-        PrintStartOperation op;
-        op.name = "QUAD_GANTRY_LEVEL";
-        op.category = PrintStartOpCategory::QGL;
-        op.has_skip_param = true;
-        op.skip_param_name = "SKIP_QGL";
-        op.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis.operations.push_back(op);
-
-        matrix.add_from_macro_analysis(analysis);
-
-        auto source = matrix.get_best_source(OperationCategory::QGL);
-        REQUIRE(source.has_value());
-        REQUIRE(source->origin == CapabilityOrigin::MACRO_ANALYSIS);
-    }
-
-    SECTION("File scan priority = 2 (lowest)") {
-        // FILE_SCAN is detected from the G-code file itself. It's the least
-        // reliable because it's specific to one file and may not have parameter info.
-
-        CapabilityMatrix matrix;
-        gcode::ScanResult scan;
-        scan.lines_scanned = 100;
-
-        gcode::DetectedOperation op;
-        op.type = gcode::OperationType::NOZZLE_CLEAN;
-        op.embedding = gcode::OperationEmbedding::MACRO_PARAMETER;
-        op.param_name = "SKIP_NOZZLE_CLEAN";
-        op.line_number = 10;
-        scan.operations.push_back(op);
-
-        matrix.add_from_file_scan(scan);
-
-        auto source = matrix.get_best_source(OperationCategory::NOZZLE_CLEAN);
-        REQUIRE(source.has_value());
-        REQUIRE(source->origin == CapabilityOrigin::FILE_SCAN);
-    }
-
-    SECTION("Lower priority number wins in get_best_source") {
-        // When multiple sources exist for the same operation, DATABASE wins over
-        // MACRO_ANALYSIS, which wins over FILE_SCAN.
-
-        CapabilityMatrix matrix;
-
-        // Add FILE_SCAN source first (lowest priority)
-        gcode::ScanResult scan;
-        scan.lines_scanned = 100;
-        gcode::DetectedOperation file_op;
-        file_op.type = gcode::OperationType::BED_MESH;
-        file_op.embedding = gcode::OperationEmbedding::MACRO_PARAMETER;
-        file_op.param_name = "SKIP_BED_MESH_FILE";
-        file_op.line_number = 5;
-        scan.operations.push_back(file_op);
-        matrix.add_from_file_scan(scan);
-
-        // Add MACRO_ANALYSIS source (medium priority)
-        PrintStartAnalysis analysis;
-        analysis.found = true;
-        PrintStartOperation macro_op;
-        macro_op.name = "BED_MESH_CALIBRATE";
-        macro_op.category = PrintStartOpCategory::BED_MESH;
-        macro_op.has_skip_param = true;
-        macro_op.skip_param_name = "SKIP_BED_MESH_MACRO";
-        macro_op.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis.operations.push_back(macro_op);
-        matrix.add_from_macro_analysis(analysis);
-
-        // Add DATABASE source (highest priority)
-        PrePrintOptionSet db_caps;
-        db_caps.macro_name = "START_PRINT";
-        {
-            PrePrintOption opt;
-            opt.id = "bed_mesh";
-            opt.strategy_kind = PrePrintStrategyKind::MacroParam;
-            opt.strategy = PrePrintStrategyMacroParam{"FORCE_LEVELING_DB", "true", "false", ""};
-            db_caps.options.push_back(opt);
-        }
-        matrix.add_from_database(db_caps);
-
-        // DATABASE should win
-        auto best = matrix.get_best_source(OperationCategory::BED_MESH);
-        REQUIRE(best.has_value());
-        REQUIRE(best->origin == CapabilityOrigin::DATABASE);
-        REQUIRE(best->param_name == "FORCE_LEVELING_DB");
-
-        // All three sources should be available when requested
-        auto all_sources = matrix.get_all_sources(OperationCategory::BED_MESH);
-        REQUIRE(all_sources.size() == 3);
-
-        // Sources should be sorted by priority (DATABASE first, FILE_SCAN last)
-        REQUIRE(all_sources[0].origin == CapabilityOrigin::DATABASE);
-        REQUIRE(all_sources[1].origin == CapabilityOrigin::MACRO_ANALYSIS);
-        REQUIRE(all_sources[2].origin == CapabilityOrigin::FILE_SCAN);
-    }
-
-    SECTION("Macro analysis takes priority over file scan when both present") {
-        CapabilityMatrix matrix;
-
-        // Add FILE_SCAN source
-        gcode::ScanResult scan;
-        gcode::DetectedOperation file_op;
-        file_op.type = gcode::OperationType::Z_TILT;
-        file_op.embedding = gcode::OperationEmbedding::DIRECT_COMMAND;
-        file_op.macro_name = "Z_TILT_ADJUST";
-        scan.operations.push_back(file_op);
-        matrix.add_from_file_scan(scan);
-
-        // Add MACRO_ANALYSIS source
-        PrintStartAnalysis analysis;
-        analysis.found = true;
-        PrintStartOperation macro_op;
-        macro_op.name = "Z_TILT_ADJUST";
-        macro_op.category = PrintStartOpCategory::Z_TILT;
-        macro_op.has_skip_param = true;
-        macro_op.skip_param_name = "SKIP_Z_TILT";
-        macro_op.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis.operations.push_back(macro_op);
-        matrix.add_from_macro_analysis(analysis);
-
-        // MACRO_ANALYSIS should win over FILE_SCAN
-        auto best = matrix.get_best_source(OperationCategory::Z_TILT);
-        REQUIRE(best.has_value());
-        REQUIRE(best->origin == CapabilityOrigin::MACRO_ANALYSIS);
-    }
-}
-
-TEST_CASE("PrepManager: Extension safety - semantic handling", "[print_preparation][p5]") {
-    SECTION("OPT_OUT params: SKIP_* with value 1 means skip") {
-        // OPT_OUT semantic: The parameter indicates "skip this operation"
-        // - SKIP_BED_MESH=1 -> skip bed mesh
-        // - SKIP_BED_MESH=0 -> do bed mesh (default)
-
-        CapabilityMatrix matrix;
-        PrintStartAnalysis analysis;
-        analysis.found = true;
-
-        PrintStartOperation op;
-        op.name = "BED_MESH_CALIBRATE";
-        op.category = PrintStartOpCategory::BED_MESH;
-        op.has_skip_param = true;
-        op.skip_param_name = "SKIP_BED_MESH";
-        op.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis.operations.push_back(op);
-
-        matrix.add_from_macro_analysis(analysis);
-
-        auto source = matrix.get_best_source(OperationCategory::BED_MESH);
-        REQUIRE(source.has_value());
-        REQUIRE(source->semantic == ParameterSemantic::OPT_OUT);
-        REQUIRE(source->skip_value == "1");   // SKIP=1 means skip
-        REQUIRE(source->enable_value == "0"); // SKIP=0 means do
-    }
-
-    SECTION("OPT_IN params: FORCE_*/PERFORM_* with value 0 means skip") {
-        // OPT_IN semantic: The parameter indicates "do this operation"
-        // - FORCE_LEVELING=1 or "true" -> do leveling
-        // - FORCE_LEVELING=0 or "false" -> skip leveling
-
-        CapabilityMatrix matrix;
-        PrePrintOptionSet db_caps;
-        db_caps.macro_name = "START_PRINT";
-        // AD5M-style: FORCE_LEVELING with OPT_IN semantic
-        {
-            PrePrintOption opt;
-            opt.id = "bed_mesh";
-            opt.strategy_kind = PrePrintStrategyKind::MacroParam;
-            opt.strategy = PrePrintStrategyMacroParam{"FORCE_LEVELING", "true", "false", ""};
-            db_caps.options.push_back(opt);
-        }
-        matrix.add_from_database(db_caps);
-
-        auto source = matrix.get_best_source(OperationCategory::BED_MESH);
-        REQUIRE(source.has_value());
-        // The semantic is inferred from the param name starting with FORCE_
-        REQUIRE(source->semantic == ParameterSemantic::OPT_IN);
-        REQUIRE(source->skip_value == "false");  // FORCE=false means skip
-        REQUIRE(source->enable_value == "true"); // FORCE=true means do
-    }
-
-    SECTION("Semantic is correctly inferred from parameter name") {
-        // The CapabilityMatrix::infer_semantic() function determines OPT_IN vs OPT_OUT
-        // based on the parameter name prefix.
-
-        // OPT_IN patterns: FORCE_*, PERFORM_*, DO_*, ENABLE_*
-        CapabilityMatrix matrix1;
-        PrintStartAnalysis analysis1;
-        analysis1.found = true;
-        PrintStartOperation op1;
-        op1.category = PrintStartOpCategory::BED_MESH;
-        op1.has_skip_param = true;
-
-        // Test FORCE_* prefix
-        op1.skip_param_name = "FORCE_LEVELING";
-        op1.param_semantic = ParameterSemantic::OPT_IN;
-        analysis1.operations.push_back(op1);
-        matrix1.add_from_macro_analysis(analysis1);
-
-        auto source1 = matrix1.get_best_source(OperationCategory::BED_MESH);
-        REQUIRE(source1.has_value());
-        REQUIRE(source1->semantic == ParameterSemantic::OPT_IN);
-
-        // Test PERFORM_* prefix
-        CapabilityMatrix matrix2;
-        PrintStartAnalysis analysis2;
-        analysis2.found = true;
-        PrintStartOperation op2;
-        op2.category = PrintStartOpCategory::QGL;
-        op2.has_skip_param = true;
-        op2.skip_param_name = "PERFORM_QGL";
-        op2.param_semantic = ParameterSemantic::OPT_IN;
-        analysis2.operations.push_back(op2);
-        matrix2.add_from_macro_analysis(analysis2);
-
-        auto source2 = matrix2.get_best_source(OperationCategory::QGL);
-        REQUIRE(source2.has_value());
-        REQUIRE(source2->semantic == ParameterSemantic::OPT_IN);
-
-        // Test SKIP_* prefix (OPT_OUT)
-        CapabilityMatrix matrix3;
-        PrintStartAnalysis analysis3;
-        analysis3.found = true;
-        PrintStartOperation op3;
-        op3.category = PrintStartOpCategory::Z_TILT;
-        op3.has_skip_param = true;
-        op3.skip_param_name = "SKIP_Z_TILT";
-        op3.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis3.operations.push_back(op3);
-        matrix3.add_from_macro_analysis(analysis3);
-
-        auto source3 = matrix3.get_best_source(OperationCategory::Z_TILT);
-        REQUIRE(source3.has_value());
-        REQUIRE(source3->semantic == ParameterSemantic::OPT_OUT);
-    }
-
-    SECTION("get_skip_param returns correct values based on semantic") {
-        // get_skip_param() returns the (param_name, skip_value) pair for disabling
-        // an operation. The skip_value depends on the semantic.
-
-        CapabilityMatrix matrix;
-
-        // Add OPT_OUT operation (SKIP_QGL)
-        PrintStartAnalysis analysis;
-        analysis.found = true;
-        PrintStartOperation op;
-        op.name = "QUAD_GANTRY_LEVEL";
-        op.category = PrintStartOpCategory::QGL;
-        op.has_skip_param = true;
-        op.skip_param_name = "SKIP_QGL";
-        op.param_semantic = ParameterSemantic::OPT_OUT;
-        analysis.operations.push_back(op);
-        matrix.add_from_macro_analysis(analysis);
-
-        auto skip_param = matrix.get_skip_param(OperationCategory::QGL);
-        REQUIRE(skip_param.has_value());
-        REQUIRE(skip_param->first == "SKIP_QGL");
-        REQUIRE(skip_param->second == "1"); // OPT_OUT: skip_value = 1
-    }
-}
-
-TEST_CASE("PrepManager: Extension safety - adding new operations", "[print_preparation][p5]") {
-    /**
-     * DOCUMENTATION: How to add a new controllable operation
-     *
-     * 1. Add enum value to OperationCategory in operation_patterns.h
-     * 2. Add entry to OperationRegistry::build_all() in operation_registry.h
-     * 3. Add keyword patterns to OPERATION_KEYWORDS in operation_patterns.h
-     * 4. Add skip/perform variations to SKIP_PARAM_VARIATIONS/PERFORM_PARAM_VARIATIONS
-     * 5. Update category_key() and category_name() in operation_patterns.h
-     * 6. Add UI subject handling in PrintPreparationManager
-     * 7. Add printer database entries if needed
-     *
-     * This test verifies the extension infrastructure is working correctly.
-     */
-
-    SECTION("Registry is the single extension point for controllable operations") {
-        // OperationRegistry::all() is the single source of truth for what operations
-        // can be shown in the pre-print UI.
-
-        auto all = OperationRegistry::all();
-
-        // Verify we have the expected minimum operations
-        REQUIRE(all.size() >= 5);
-
-        // Every operation in the registry must be controllable
-        for (const auto& info : all) {
-            // Can look it up by category
-            auto by_cat = OperationRegistry::get(info.category);
-            REQUIRE(by_cat.has_value());
-            REQUIRE(by_cat->capability_key == info.capability_key);
-
-            // Can look it up by key
+            INFO("Checking: " << info.capability_key);
+            listed.insert(info.category);
+            CHECK(info.category != OperationCategory::UNKNOWN);
             auto by_key = OperationRegistry::get_by_key(info.capability_key);
             REQUIRE(by_key.has_value());
-            REQUIRE(by_key->category == info.category);
+            CHECK(by_key->category == info.category);
+            CHECK(info.friendly_name == category_name(info.category));
+            CHECK(info.capability_key == category_key(info.category));
+            // Detection in macros needs a skip or perform spelling for it.
+            CHECK((!get_skip_variations(info.category).empty() ||
+                   !get_perform_variations(info.category).empty()));
+        }
+        for (auto cat : controllable) {
+            CHECK(listed.count(cat) == 1);
         }
     }
 
-    SECTION("Each registry entry has complete and consistent metadata") {
-        auto all = OperationRegistry::all();
-
-        for (const auto& info : all) {
-            INFO("Checking operation: " << info.capability_key);
-
-            // capability_key must be non-empty and match category_key()
-            REQUIRE_FALSE(info.capability_key.empty());
-            REQUIRE(info.capability_key == std::string(category_key(info.category)));
-
-            // friendly_name must be non-empty and match category_name()
-            REQUIRE_FALSE(info.friendly_name.empty());
-            REQUIRE(info.friendly_name == std::string(category_name(info.category)));
-
-            // category must not be UNKNOWN
-            REQUIRE(info.category != OperationCategory::UNKNOWN);
-        }
+    SECTION("lookup by key takes only the lowercase capability keys") {
+        CHECK_FALSE(OperationRegistry::get_by_key("nonexistent").has_value());
+        CHECK_FALSE(OperationRegistry::get_by_key("").has_value());
+        CHECK_FALSE(OperationRegistry::get_by_key("BED_MESH").has_value());
+        CHECK_FALSE(OperationRegistry::get_by_key("homing").has_value());
     }
 
-    SECTION("Operation categories have skip and perform variations defined") {
-        // Each controllable operation should have parameter variations defined
-        // for detection in macros.
-
-        auto all = OperationRegistry::all();
-
-        for (const auto& info : all) {
-            INFO("Checking variations for: " << info.capability_key);
-
-            // Should have at least one skip variation OR one perform variation
-            const auto& skip_vars = get_skip_variations(info.category);
-            const auto& perform_vars = get_perform_variations(info.category);
-
-            bool has_variations = !skip_vars.empty() || !perform_vars.empty();
-            REQUIRE(has_variations);
-        }
-    }
-
-    SECTION("CapabilityMatrix supports all registry operations") {
-        // The CapabilityMatrix should be able to hold capabilities for all
-        // operations in the registry.
-
-        CapabilityMatrix matrix;
-
-        // Add a mock capability for each registry operation
+    SECTION("the capability matrix accepts every registry operation from either source") {
+        CapabilityMatrix from_macro;
         PrintStartAnalysis analysis;
         analysis.found = true;
-
+        CapabilityMatrix from_database;
+        PrePrintOptionSet db_caps;
+        db_caps.macro_name = "START_PRINT";
         for (const auto& info : OperationRegistry::all()) {
             PrintStartOperation op;
             op.name = info.capability_key;
@@ -2758,81 +2256,27 @@ TEST_CASE("PrepManager: Extension safety - adding new operations", "[print_prepa
             op.skip_param_name = "SKIP_" + std::string(category_key(info.category));
             op.param_semantic = ParameterSemantic::OPT_OUT;
             analysis.operations.push_back(op);
-        }
 
-        matrix.add_from_macro_analysis(analysis);
-
-        // Verify all operations are controllable
-        for (const auto& info : OperationRegistry::all()) {
-            INFO("Verifying matrix support for: " << info.capability_key);
-            REQUIRE(matrix.is_controllable(info.category));
-        }
-    }
-}
-
-TEST_CASE("PrepManager: Extension safety - database key consistency", "[print_preparation][p5]") {
-    SECTION("Database capability keys match category_key() output") {
-        // This ensures that database lookups use the correct keys.
-        // The printer_database.json uses these keys for capability definitions.
-
-        REQUIRE(std::string(category_key(OperationCategory::BED_MESH)) == "bed_mesh");
-        REQUIRE(std::string(category_key(OperationCategory::QGL)) == "qgl");
-        REQUIRE(std::string(category_key(OperationCategory::Z_TILT)) == "z_tilt");
-        REQUIRE(std::string(category_key(OperationCategory::NOZZLE_CLEAN)) == "nozzle_clean");
-        REQUIRE(std::string(category_key(OperationCategory::PURGE_LINE)) == "purge_line");
-    }
-
-    SECTION("Known printer has expected option ids") {
-        // Verify that the database returns options with the correct ids
-        auto caps = PrinterDetector::get_pre_print_option_set("FlashForge Adventurer 5M Pro");
-
-        if (!caps.empty()) {
-            // Database should use "bed_mesh" id, not alternatives like "bed_leveling"
-            if (const PrePrintOption* bed_cap = caps.find("bed_mesh")) {
-                REQUIRE(caps.find("bed_leveling") == nullptr); // Wrong id doesn't exist
-                const auto* macro = std::get_if<PrePrintStrategyMacroParam>(&bed_cap->strategy);
-                REQUIRE(macro != nullptr);
-                REQUIRE_FALSE(macro->param_name.empty());
-            }
-        }
-    }
-
-    SECTION("CapabilityMatrix::category_from_key recognizes all registry keys") {
-        // The CapabilityMatrix uses category_from_key() to map option ids to
-        // OperationCategory. This must recognize all registry keys.
-
-        // Note: category_from_key is private, so we test indirectly through add_from_database
-
-        CapabilityMatrix matrix;
-
-        // Create database options for all registry operations
-        PrePrintOptionSet db_caps;
-        db_caps.macro_name = "START_PRINT";
-
-        for (const auto& info : OperationRegistry::all()) {
             PrePrintOption opt;
             opt.id = info.capability_key;
             opt.strategy_kind = PrePrintStrategyKind::MacroParam;
             opt.strategy = PrePrintStrategyMacroParam{"PARAM_" + info.capability_key, "1", "0", ""};
             db_caps.options.push_back(opt);
         }
-
-        matrix.add_from_database(db_caps);
-
-        // Verify all operations were recognized and added
+        from_macro.add_from_macro_analysis(analysis);
+        from_database.add_from_database(db_caps);
         for (const auto& info : OperationRegistry::all()) {
-            INFO("Checking key recognition for: " << info.capability_key);
-            REQUIRE(matrix.is_controllable(info.category));
+            INFO("Verifying matrix support for: " << info.capability_key);
+            CHECK(from_macro.is_controllable(info.category));
+            CHECK(from_database.is_controllable(info.category));
         }
     }
 }
 
-// ============================================================================
-// Tests: PreStartGcode strategy emission (Phase 4 — ai_detect proof)
-// ============================================================================
+// Tests: PreStartGcode strategy emission (ai_detect proof)
 
 /**
- * Phase 4 closes the loop on the new framework: a printer (K2 Plus) declares
+ * The framework's end-to-end proof: a printer (K2 Plus) declares
  * `ai_detect` as a `pre_start_gcode` strategy in printer_database.json with
  * `gcode_template = "LOAD_AI_RUN SWITCH={value}"`. When the user toggles the
  * switch, `collect_pre_start_gcode_lines()` must emit exactly the rendered
@@ -2921,6 +2365,10 @@ TEST_CASE_METHOD(
 
     PrintPreparationManager manager;
     manager.set_dependencies(nullptr, &printer_state);
+    const auto ai_line = [&]() {
+        return line_containing(
+            PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager), "LOAD_AI_RUN");
+    };
 
     SECTION("Provider says ENABLED -> SWITCH=1 emitted") {
         manager.set_option_state_provider([](const std::string& id) {
@@ -2929,8 +2377,7 @@ TEST_CASE_METHOD(
                 return 1;
             return -1;
         });
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN") == "LOAD_AI_RUN SWITCH=1");
+        REQUIRE(ai_line() == "LOAD_AI_RUN SWITCH=1");
     }
 
     SECTION("Provider says DISABLED -> SWITCH=0 emitted") {
@@ -2939,15 +2386,20 @@ TEST_CASE_METHOD(
                 return 0;
             return -1;
         });
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN") == "LOAD_AI_RUN SWITCH=0");
+        REQUIRE(ai_line() == "LOAD_AI_RUN SWITCH=0");
     }
 
     SECTION("No provider -> uses default_enabled (false) -> SWITCH=0") {
         // ai_detect default_enabled is false; with no UI binding it should still
         // emit SWITCH=0 because PreStartGcode emits regardless of state.
-        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager);
-        REQUIRE(line_containing(lines, "LOAD_AI_RUN") == "LOAD_AI_RUN SWITCH=0");
+        REQUIRE(ai_line() == "LOAD_AI_RUN SWITCH=0");
+    }
+
+    SECTION("skipped entirely when the LOAD_AI_RUN macro is absent, even when enabled") {
+        MacroParamCache::instance().clear();
+        manager.set_option_state_provider(
+            [](const std::string& id) { return id == "ai_detect" ? 1 : -1; });
+        REQUIRE(ai_line().empty());
     }
 }
 
@@ -2978,16 +2430,13 @@ TEST_CASE("PrintPreparationManager: collect_pre_start_gcode_lines empty when no 
     REQUIRE(lines.empty());
 }
 
-// ============================================================================
-// Post-Phase-3.5 framework tests (T1-T5 from review)
-// ============================================================================
+// Option framework tests
 
 TEST_CASE_METHOD(HelixTestFixture,
                  "PrintPreparationManager: collect_ops_to_disable returns ops user disabled",
                  "[print_preparation][gcode][framework]") {
-    // T1: Verifies the post-Phase-3.5 path where collect_ops_to_disable()
-    // resolves user intent through get_option_state() (provider-driven) for
-    // the embedded-op skip set.
+    // collect_ops_to_disable() resolves user intent through get_option_state()
+    // (provider-driven) for the embedded-op skip set.
     lv_init_safe();
     PrinterState& printer_state = get_printer_state();
     PrinterStateTestAccess::reset(printer_state);
@@ -3042,9 +2491,9 @@ TEST_CASE_METHOD(HelixTestFixture,
                  "PrintPreparationManager: K2 bed_mesh runs the mesh macro only when enabled",
                  "[print_preparation][framework][k2_plus]") {
     // The K2's mesh lives in BED_MESH_CALIBRATE_START_PRINT, which START_PRINT
-    // never calls. The option used to map to a PREPARE param that the pipeline
-    // deliberately never sends (it is only a visibility sentinel), so the
-    // toggle homed and wiped the nozzle and never produced a mesh at all.
+    // never calls. A PREPARE param would not do: the pipeline deliberately
+    // never sends it (it is only a visibility sentinel), so the toggle would
+    // home and wipe the nozzle and never produce a mesh.
     //
     // The macro has no "off" form, so disabled must emit nothing rather than a
     // zero — hence emit_when_disabled=false. GCODE_FILE keeps the sweep trimmed
@@ -3094,20 +2543,19 @@ TEST_CASE_METHOD(HelixTestFixture,
     SECTION("job temps come from the file's own START_PRINT call") {
         // The gcode file's START_PRINT line is the source of truth for temps
         // (Moonraker metadata lies on multi-material files). The scanner
-        // extracts them into print_start; the pre-start renderer must use
-        // them when the scanned file is the file being printed.
+        // extracts them into print_start, and the start hands the renderer
+        // its own file's call.
         gcode::ScanResult scan;
         scan.print_start.found = true;
         scan.print_start.macro_name = "START_PRINT";
         scan.print_start.raw_line = "START_PRINT EXTRUDER_TEMP=260 BED_TEMP=105";
         scan.print_start.extruder_temp = 260;
         scan.print_start.bed_temp = 105;
-        manager.set_cached_scan_result(scan, "part.gcode");
 
         manager.set_option_state_provider(
             [](const std::string& id) { return id == "bed_mesh" ? 1 : -1; });
-        auto lines =
-            PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(manager, "part.gcode");
+        auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(
+            manager, "part.gcode", &scan);
         bool found = false;
         for (const auto& l : lines) {
             if (l.find("BED_MESH_CALIBRATE_START_PRINT") != std::string::npos) {
@@ -3119,12 +2567,56 @@ TEST_CASE_METHOD(HelixTestFixture,
         REQUIRE(found);
     }
 
-    SECTION("temps render 0 when the scan cache is for a different file") {
+    SECTION("the file's own mesh call replaces the pre-start one") {
+        // A slicer start sequence that calls BED_MESH_CALIBRATE_START_PRINT
+        // meshes on its own; sending the macro ahead of the job meshes twice.
+        manager.set_option_state_provider(
+            [](const std::string& id) { return id == "bed_mesh" ? 1 : -1; });
+        const auto sends_mesh = [&](const std::string& start_gcode) {
+            const gcode::ScanResult scan = gcode::GCodeOpsDetector().scan_content(start_gcode);
+            for (const auto& l : PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(
+                     manager, "part.gcode", &scan)) {
+                if (l.find("BED_MESH_CALIBRATE_START_PRINT") != std::string::npos) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        CHECK_FALSE(sends_mesh("G28\n"
+                               "BED_MESH_CALIBRATE_START_PRINT EXTRUDER_TEMP=250 BED_TEMP=80\n"
+                               "START_PRINT EXTRUDER_TEMP=250 BED_TEMP=80\n"
+                               "G1 X10 Y10 E5\n"));
+        CHECK_FALSE(sends_mesh("  bed_mesh_calibrate_start_print\n"
+                               "G1 X10 Y10 E5\n"));
+        // Other mesh lines ahead of the call do not hide it.
+        CHECK_FALSE(sends_mesh("BED_MESH_CLEAR\n"
+                               "BED_MESH_CALIBRATE_START_PRINT EXTRUDER_TEMP=250 BED_TEMP=80\n"
+                               "G1 X10 Y10 E5\n"));
+        CHECK_FALSE(sends_mesh("BED_MESH_PROFILE LOAD=default\n"
+                               "G28\n"
+                               "BED_MESH_CALIBRATE_START_PRINT\n"
+                               "G1 X10 Y10 E5\n"));
+
+        // Lines that use a stored mesh or only ask for one do not mesh.
+        CHECK(sends_mesh("BED_MESH_PROFILE LOAD=default\n"
+                         "START_PRINT EXTRUDER_TEMP=250 BED_TEMP=80\n"
+                         "G1 X10 Y10 E5\n"));
+        CHECK(sends_mesh("BED_MESH_CLEAR\n"
+                         "G1 X10 Y10 E5\n"));
+        CHECK(sends_mesh("START_PRINT EXTRUDER_TEMP=250 BED_TEMP=80 FORCE_LEVELING=true\n"
+                         "G1 X10 Y10 E5\n"));
+        CHECK(sends_mesh("G28\n"
+                         "G1 X10 Y10 E5\n"));
+    }
+
+    SECTION("temps render 0 when the start has no START_PRINT call of its own") {
+        // The shown file's scan is not the started file's.
         gcode::ScanResult scan;
         scan.print_start.found = true;
         scan.print_start.bed_temp = 105;
         scan.print_start.extruder_temp = 260;
-        manager.set_cached_scan_result(scan, "other.gcode");
+        manager.set_cached_scan_result(scan, "part.gcode");
 
         manager.set_option_state_provider(
             [](const std::string& id) { return id == "bed_mesh" ? 1 : -1; });
@@ -3143,7 +2635,7 @@ TEST_CASE_METHOD(HelixTestFixture,
 TEST_CASE_METHOD(HelixTestFixture,
                  "PrintPreparationManager: collect_pre_start_gcode_lines skips NOT_APPLICABLE",
                  "[print_preparation][framework][ai_detect]") {
-    // T5: K2 Plus has ai_detect (PreStartGcode strategy). When the provider
+    // K2 Plus has ai_detect (PreStartGcode strategy). When the provider
     // returns -1 (not bound) AND the option's default_enabled is false, the
     // option resolves to DISABLED — emitting SWITCH=0. To get NOT_APPLICABLE,
     // we'd need an option that isn't in the DB at all, which means it can't
@@ -3170,7 +2662,6 @@ TEST_CASE_METHOD(HelixTestFixture,
     REQUIRE(lines.empty());
 }
 
-// ============================================================================
 // disabling_option_requires_plugin — pre-print toggle plugin-gating predicate
 //
 // A pre-print toggle is hidden (via the renderer's visibility subject) when
@@ -3185,8 +2676,7 @@ TEST_CASE_METHOD(HelixTestFixture,
 //
 // The K2 Plus PREPARE case (MacroParam bed_mesh + setup_gcode) MUST stay
 // visible: its native START_PRINT/PRINT_PREPARED handles the skip without the
-// plugin. That is the shipped regression these tests guard against.
-// ============================================================================
+// plugin; these tests pin that.
 
 namespace {
 
@@ -3414,11 +2904,9 @@ TEST_CASE_METHOD(HelixTestFixture,
     REQUIRE(fx.requires_plugin("bed_mesh") == false);
 }
 
-// ============================================================================
 // An option whose value a self-storing firmware holds strips no embedded op,
 // however it came to be off: that firmware skips the file's own command when
 // its setting is off.
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "collect_ops_to_disable: a firmware-held option strips nothing",
                  "[print_preparation][preprint][firmware_seeded]") {
@@ -3551,20 +3039,17 @@ TEST_CASE_METHOD(HelixTestFixture,
         fx.ps.profile_state().pre_print_option_set().find("bed_mesh")->default_from_firmware);
 }
 
-// ============================================================================
 // A start that dies inside the manager must retire the preparing job
 //
-// The modify and remap routes take NO completion callback — continue_print_start()
-// calls modify_and_print() and returns — so PrintStartController's
-// retire_preparing(Failed) is unreachable from them. Nothing else can retire the
-// job, and `print_in_progress` is now PUBLISHED from that job rather than set by
-// hand, so a leak latches the flag until the 1800s watchdog: can_start_new_print()
-// refuses every later print, job_holds_machine stays 1 (greying jog, levelling,
-// macros and the bypass tile), and the panel sits on "Preparing".
+// The modify and remap routes end without an error message, so
+// PrintStartController's retire_preparing(Failed) is unreachable from them.
+// Nothing else can retire the job, and `print_in_progress` is PUBLISHED from that
+// job rather than set by hand, so a leak latches the flag until the 1800s watchdog:
+// can_start_new_print() refuses every later print, job_holds_machine stays 1 (greying jog,
+// levelling, macros and the bypass tile), and the panel sits on "Preparing".
 //
 // Mutation check: delete the abandon_start() call from the exit this drives and
 // the REQUIRE_FALSE below fails.
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture,
                  "PrintPreparationManager: a start that dies inside the manager retires the "
@@ -3589,11 +3074,17 @@ TEST_CASE_METHOD(HelixTestFixture,
     // Mutation-verified: deleting abandon_start("modify_no_api") fails the
     // REQUIRE_FALSE below. (Deleting the OTHER guard's call does not, which is
     // the point of naming which exit this drives rather than guessing.)
-    PrintPreparationManagerTestAccess::modify_and_print(manager, "doomed.gcode");
+    std::optional<bool> completed;
+    PrintPreparationManagerTestAccess::modify_and_print(
+        manager, "doomed.gcode", nullptr,
+        [&completed](bool success, const std::string&) { completed = success; });
 
     REQUIRE_FALSE(state.print_state().has_preparing_job());
     REQUIRE(lv_subject_get_int(state.print_state().get_print_in_progress_subject()) == 0);
     REQUIRE(state.print_state().last_preparing_exit() == helix::PreparingExit::Failed);
+    // The caller waiting on the start learns it ended.
+    REQUIRE(completed.has_value());
+    CHECK_FALSE(*completed);
 
     // And the machine is released — this is the user-visible half of the latch.
     REQUIRE(lv_subject_get_int(state.print_state().get_job_holds_machine_subject()) == 0);
@@ -3621,23 +3112,19 @@ TEST_CASE_METHOD(HelixTestFixture,
     REQUIRE(state.print_state().last_preparing_exit() == helix::PreparingExit::Failed);
 }
 
-// ============================================================================
 // modify_and_print_with_remap(): download -> rewrite -> upload -> plugin start
 //
 // Every hop is asynchronous through the UpdateQueue, and each deferred stage
 // enqueues the next one, so a single drain() only advances the chain by one
 // step. The helpers below drive it to quiescence and read back what the mocks
 // were asked to do.
-// ============================================================================
 
 namespace {
 
 /// Run queued callbacks until nothing new is enqueued. Each drain() swaps out
 /// one batch, and these stages enqueue their successor from inside a batch.
 void drain_until_quiet() {
-    for (int i = 0; i < 16; ++i) {
-        UpdateQueue::instance().drain();
-    }
+    UpdateQueue::instance().drain_until_empty(16);
 }
 
 /// Number of lines equal to @p want once any trailing CR is stripped.
@@ -3681,6 +3168,8 @@ TEST_CASE_METHOD(HelixTestFixture,
     auto& api = mock_printer.api;
 
     PrintPreparationManager manager;
+    // An earlier start, refused before it sent anything, leaves its parameters.
+    manager.start_print(kRemapFixture, "", nullptr, nullptr, {}, {{"plateindex", "3"}});
     manager.set_dependencies(&api, &state);
     state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
 
@@ -3712,12 +3201,173 @@ TEST_CASE_METHOD(HelixTestFixture,
     CHECK(starts[0].original_filename == kRemapFixture);
     CHECK(starts[0].temp_file_path == uploads[0].dest_path);
     CHECK(starts[0].modifications == std::vector<std::string>{"remap_T1_to_T2"});
+    CHECK(starts[0].extra_params.count("plateindex") == 0);
 
     // Neither local copy outlives the flow.
     const auto& downloads = api.transfers_mock().download_destinations();
     REQUIRE(downloads.size() == 1);
     CHECK_FALSE(std::filesystem::exists(downloads[0]));
     CHECK_FALSE(std::filesystem::exists(uploads[0].local_path));
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a remap cancelled during the transfer never starts",
+                 "[print_preparation][remap][preparing_cancel]") {
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+
+    // T1 -> T2 rewrites and uploads a copy; T5 is not in the file, so the
+    // original starts unchanged.
+    const bool rewritten = GENERATE(true, false);
+    CAPTURE(rewritten);
+    const std::map<int, int> remap =
+        rewritten ? std::map<int, int>{{1, 2}} : std::map<int, int>{{5, 6}};
+    const bool withdraw = GENERATE(true, false);
+    CAPTURE(withdraw);
+
+    std::optional<bool> completed;
+    manager.modify_and_print_with_remap(
+        kRemapFixture, remap, nullptr,
+        [&completed](bool ok, const std::string&) { completed = ok; });
+    if (withdraw) {
+        // Stop while the copy is still on its way.
+        state.print_state().retire_preparing(helix::PreparingExit::Cancelled);
+    }
+    drain_until_quiet();
+
+    const size_t sent =
+        api.job_mock().started_prints().size() + api.job_mock().modified_prints().size();
+    CHECK(sent == (withdraw ? 0u : 1u));
+    if (withdraw) {
+        REQUIRE(completed.has_value());
+        CHECK_FALSE(*completed);
+        if (rewritten) {
+            // The uploaded copy goes with the start it was made for.
+            const auto& uploads = api.transfers_mock().path_uploads();
+            REQUIRE(uploads.size() == 1);
+            const auto& deleted = api.files_mock().deleted_files();
+            CHECK(std::find(deleted.begin(), deleted.end(), "gcodes/" + uploads[0].dest_path) !=
+                  deleted.end());
+        }
+    } else {
+        CHECK(state.print_state().preparing_start() == helix::PreparingStart::Accepted);
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a plugin fallback for a cancelled job never starts",
+                 "[print_preparation][remap][plugin_server_edits][preparing_cancel]") {
+    // The fallback rewrites on the screen, minutes after the job was armed. It
+    // must stay bound to that job rather than adopt "no job" and print.
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    state.set_helix_plugin_installed(true);
+    PluginFeatureEntry entry;
+    entry.version = gcode::kServerEditsMinVersion;
+    entry.available = true;
+    entry.enabled = true;
+    state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+    drain_until_quiet();
+    api.job_mock().mock_edited_print_error(MoonrakerError::from_json_rpc(
+        {{"code", 503}, {"message", "Feature unavailable"}}, "server.helix.print_edited"));
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+    manager.set_cached_file_size(123456);
+    std::optional<bool> completed;
+    manager.modify_and_print_with_remap(
+        kRemapFixture, {{1, 2}}, nullptr,
+        [&completed](bool ok, const std::string&) { completed = ok; });
+    REQUIRE(api.job_mock().edited_prints().size() == 1);
+    CHECK(state.print_state().preparing_start() == helix::PreparingStart::InFlight);
+    const bool withdraw = GENERATE(true, false);
+    CAPTURE(withdraw);
+    if (!withdraw) {
+        // The fallback runs first: the plugin refused, so nothing reached the
+        // printer and Stop must not cancel there while the copy is rewritten.
+        UpdateQueue::instance().drain();
+        CHECK(state.print_state().preparing_start() == helix::PreparingStart::None);
+        drain_until_quiet();
+        CHECK(api.job_mock().started_prints().size() + api.job_mock().modified_prints().size() ==
+              1);
+        return;
+    }
+    // Stop while the plugin's refusal is on its way back.
+    state.print_state().retire_preparing(helix::PreparingExit::Cancelled);
+    drain_until_quiet();
+
+    CHECK(api.transfers_mock().download_destinations().empty());
+    CHECK(api.job_mock().started_prints().empty());
+    CHECK(api.job_mock().modified_prints().empty());
+    REQUIRE(completed.has_value());
+    CHECK_FALSE(*completed);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a staged start that loses its answer stays preparing",
+                 "[print_preparation][remap][preparing_cancel][1898]") {
+    // A timeout means Klipper is busy running the start: the job stays
+    // preparing, Stop or no Stop, and the copy it is printing is not deleted.
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    // The plugin's print_edited path, or the upload path's print_modified.
+    const bool edited = GENERATE(true, false);
+    CAPTURE(edited);
+    const MoonrakerError lost = MoonrakerError::timeout("server.helix.print", 600000);
+    if (edited) {
+        state.set_helix_plugin_installed(true);
+        PluginFeatureEntry entry;
+        entry.version = gcode::kServerEditsMinVersion;
+        entry.available = true;
+        entry.enabled = true;
+        state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+        drain_until_quiet();
+        api.job_mock().mock_edited_print_error(lost);
+    } else {
+        api.job_mock().mock_modified_print_error(lost);
+    }
+
+    const bool stop_waiting = GENERATE(true, false);
+    CAPTURE(stop_waiting);
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+    if (stop_waiting) {
+        state.print_state().note_preparing_cancel_requested();
+    }
+    manager.set_cached_file_size(123456);
+    std::optional<bool> completed;
+    manager.modify_and_print_with_remap(
+        kRemapFixture, {{1, 2}}, nullptr,
+        [&completed](bool ok, const std::string&) { completed = ok; });
+    drain_until_quiet();
+
+    REQUIRE(api.job_mock().edited_prints().size() + api.job_mock().modified_prints().size() == 1);
+    CHECK(state.print_state().has_preparing_job());
+    CHECK(state.print_state().preparing_start() == helix::PreparingStart::Unanswered);
+    CHECK_FALSE(completed.has_value());
+    CHECK(api.files_mock().deleted_files().empty());
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -3743,6 +3393,179 @@ TEST_CASE_METHOD(HelixTestFixture,
     CHECK(api.job_mock().modified_prints().empty());
     CHECK_FALSE(state.print_state().has_preparing_job());
     CHECK(state.print_state().last_preparing_exit() == helix::PreparingExit::Failed);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a remap travels to the plugin as an edit list when "
+                 "server_edits is ready",
+                 "[print_preparation][remap][plugin_server_edits]") {
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    state.set_helix_plugin_installed(true);
+
+    const bool enabled = GENERATE(true, false);
+    CAPTURE(enabled);
+    PluginFeatureEntry entry;
+    entry.version = gcode::kServerEditsMinVersion;
+    entry.available = true;
+    entry.enabled = enabled;
+    state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+    drain_until_quiet();
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+
+    manager.set_cached_file_size(123456);
+    manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);
+    drain_until_quiet();
+
+    const auto& edited = api.job_mock().edited_prints();
+    if (enabled) {
+        // Nothing crosses the wire but the edit list.
+        CHECK(api.transfers_mock().download_destinations().empty());
+        CHECK(api.transfers_mock().path_uploads().empty());
+        CHECK(api.job_mock().modified_prints().empty());
+        REQUIRE(edited.size() == 1);
+        CHECK(edited[0].original_filename == kRemapFixture);
+        CHECK(gcode::is_uploaded_rewrite_path(edited[0].temp_file_path));
+        CHECK(gcode::resolve_gcode_filename(edited[0].temp_file_path) == kRemapFixture);
+        CHECK(edited[0].edits == *gcode::to_server_edits(gcode::EditList{{}, {{1, 2}}}));
+        CHECK(edited[0].modifications == std::vector<std::string>{"remap_T1_to_T2"});
+        CHECK(edited[0].file_size == 123456);
+    } else {
+        // Switched off, the screen rewrites the file as it always has.
+        CHECK(edited.empty());
+        CHECK(api.transfers_mock().path_uploads().size() == 1);
+        CHECK(api.job_mock().modified_prints().size() == 1);
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a print_edited refused for space says so",
+                 "[print_preparation][remap][plugin_server_edits][plugin_storage]") {
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    state.set_helix_plugin_installed(true);
+    PluginFeatureEntry entry;
+    entry.version = gcode::kServerEditsMinVersion;
+    entry.available = true;
+    entry.enabled = true;
+    state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+    drain_until_quiet();
+
+    const int code = GENERATE(storage::kNoSpaceRpcCode, 409);
+    CAPTURE(code);
+    api.job_mock().mock_edited_print_error(MoonrakerError::from_json_rpc(
+        {{"code", code}, {"message", "Refused"}}, "server.helix.print_edited"));
+    std::vector<std::string> errors;
+    helix::ui::set_test_notification_error_hook(
+        [&errors](const std::string& msg) { errors.push_back(msg); });
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+    manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);
+    drain_until_quiet();
+    helix::ui::set_test_notification_error_hook(nullptr);
+
+    REQUIRE(api.job_mock().edited_prints().size() == 1);
+    REQUIRE(errors.size() == 1);
+    if (code == storage::kNoSpaceRpcCode) {
+        CHECK(errors[0] == storage::kNoUploadSpaceMessage);
+    } else {
+        CHECK(errors[0].rfind("Failed to start print: ", 0) == 0);
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a failed print_edited falls back only when the "
+                 "plugin cannot do the edit",
+                 "[print_preparation][remap][plugin_server_edits]") {
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    state.set_helix_plugin_installed(true);
+    PluginFeatureEntry entry;
+    entry.version = gcode::kServerEditsMinVersion;
+    entry.available = true;
+    entry.enabled = true;
+    state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+    drain_until_quiet();
+
+    auto rpc = [](int code, const char* message) {
+        return MoonrakerError::from_json_rpc({{"code", code}, {"message", message}},
+                                             "server.helix.print_edited");
+    };
+    MoonrakerError lost;
+    lost.type = MoonrakerErrorType::CONNECTION_LOST;
+
+    struct Case {
+        const char* what;
+        MoonrakerError error;
+        bool falls_back;
+    };
+    const Case cases[] = {
+        {"timeout", MoonrakerError::timeout("server.helix.print_edited", 1000), false},
+        {"connection lost", lost, false},
+        {"file changed", rpc(409, "Refusing to edit: line 3 is not the line the scan found"),
+         false},
+        {"method not found", rpc(-32601, "Method not found"), true},
+        {"edit kind the plugin lacks", rpc(400, "Invalid edit list: edit 0: unknown action"), true},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.what);
+        api.job_mock().mock_edited_print_error(c.error);
+        const size_t edited_before = api.job_mock().edited_prints().size();
+        const size_t downloads_before = api.transfers_mock().download_destinations().size();
+        const size_t modified_before = api.job_mock().modified_prints().size();
+        const size_t deletes_before = api.files_mock().deleted_files().size();
+
+        PrintPreparationManager manager;
+        manager.set_dependencies(&api, &state);
+        state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+        std::optional<bool> completed;
+        manager.modify_and_print_with_remap(
+            kRemapFixture, {{1, 2}}, nullptr,
+            [&completed](bool ok, const std::string&) { completed = ok; });
+        drain_until_quiet();
+
+        CHECK(api.job_mock().edited_prints().size() == edited_before + 1);
+        // The plugin removes its own copy; nothing here deletes a file it may be printing.
+        CHECK(api.files_mock().deleted_files().size() == deletes_before);
+        if (c.falls_back) {
+            CHECK(api.transfers_mock().download_destinations().size() == downloads_before + 1);
+            CHECK(api.job_mock().modified_prints().size() == modified_before + 1);
+        } else {
+            // No second start: after a timeout the plugin may still start this one.
+            CHECK(api.transfers_mock().download_destinations().size() == downloads_before);
+            CHECK(api.job_mock().modified_prints().size() == modified_before);
+            CHECK(api.job_mock().started_prints().empty());
+            // A timeout leaves the job for the printer to settle; a dropped
+            // connection with no Stop waiting, like a refusal, fails it.
+            const bool lost_answer = c.error.command_may_still_run();
+            CHECK(state.print_state().has_preparing_job() == lost_answer);
+            CHECK(completed.has_value() == !lost_answer);
+            if (completed) {
+                CHECK_FALSE(*completed);
+            }
+        }
+        state.print_state().retire_preparing(helix::PreparingExit::Failed);
+    }
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -3775,6 +3598,42 @@ TEST_CASE_METHOD(HelixTestFixture,
     const auto& uploads = api.transfers_mock().path_uploads();
     REQUIRE(uploads.size() == 1);
     CHECK(gcode::resolve_gcode_filename(uploads[0].dest_path) == original);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a printer that cannot print from a dot-directory "
+                 "gets its copies staged in the visible directory",
+                 "[print_preparation][remap][staging]") {
+    lv_init_safe();
+    PrinterStateTestAccess::reset(get_printer_state());
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+
+    const bool forgex = GENERATE(true, false);
+    const std::string route = GENERATE(std::string("remap"), std::string("modify"));
+    CAPTURE(forgex, route);
+    REQUIRE(state.profile_state().set_printer_type(forgex ? "FlashForge Adventurer 5M (ForgeX)"
+                                                          : "FlashForge Adventurer 5M",
+                                                   true, false, false));
+    const std::string root = forgex ? "helix_staging/modified_" : ".helix_temp/modified_";
+    if (route == "remap") {
+        manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);
+    } else {
+        manager.set_cached_scan_result(gcode::ScanResult{}, kRemapFixture);
+        PrintPreparationManagerTestAccess::modify_and_print(manager, kRemapFixture);
+    }
+    drain_until_quiet();
+
+    const auto& uploads = api.transfers_mock().path_uploads();
+    REQUIRE(uploads.size() == 1);
+    CHECK(uploads[0].dest_path.rfind(root, 0) == 0);
+    CHECK(gcode::resolve_gcode_filename(uploads[0].dest_path) == kRemapFixture);
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -3826,6 +3685,34 @@ TEST_CASE_METHOD(HelixTestFixture,
     drain_until_quiet();
     CHECK_FALSE(BusyOverlay::is_pending());
     CHECK_FALSE(BusyOverlay::is_visible());
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a failed remap start answers its completion",
+                 "[print_preparation][remap]") {
+    // The completion is how the caller learns to re-enable Print: a remap that
+    // dies on the way must answer it, once, as a failure.
+    lv_init_safe();
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    state.print_state().begin_preparing(PrintJobRef{"no_such_file.gcode", "gcodes", ""});
+
+    int answers = 0;
+    bool answered_success = true;
+    manager.modify_and_print_with_remap("no_such_file.gcode", {{1, 2}}, nullptr,
+                                        [&](bool success, const std::string& /*error*/) {
+                                            ++answers;
+                                            answered_success = success;
+                                        });
+    drain_until_quiet();
+
+    CHECK(answers == 1);
+    CHECK_FALSE(answered_success);
+    CHECK_FALSE(state.print_state().has_preparing_job());
 }
 
 TEST_CASE_METHOD(HelixTestFixture,
@@ -3942,11 +3829,51 @@ TEST_CASE_METHOD(HelixTestFixture,
         CHECK(deleted[0] == "gcodes/" + api.transfers_mock().path_uploads()[0].dest_path);
         expect_job_retired();
     }
+
+    SECTION("the printer has no room for the rewritten copy") {
+        MoonrakerClientMockTestAccess::report_full_disk(mock_printer.client);
+        std::vector<std::string> errors;
+        helix::ui::set_test_notification_error_hook(
+            [&errors](const std::string& msg) { errors.push_back(msg); });
+        manager.set_dependencies(&api, &state);
+        state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+        REQUIRE(state.print_state().has_preparing_job());
+
+        manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);
+        drain_until_quiet();
+        helix::ui::set_test_notification_error_hook(nullptr);
+
+        // Nothing is sent that would fill the disk mid-upload.
+        CHECK(api.transfers_mock().path_uploads().empty());
+        CHECK(api.job_mock().modified_prints().empty());
+        CHECK(errors == std::vector<std::string>{storage::kNoUploadSpaceMessage});
+        expect_job_retired();
+    }
+
+    SECTION("the plugin refuses the start for space") {
+        std::vector<std::string> errors;
+        helix::ui::set_test_notification_error_hook(
+            [&errors](const std::string& msg) { errors.push_back(msg); });
+        manager.set_dependencies(&api, &state);
+        api.job_mock().mock_modified_print_error(MoonrakerError::from_json_rpc(
+            {{"code", storage::kNoSpaceRpcCode}, {"message", "Not enough free space"}},
+            "server.helix.print_modified"));
+        state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+        REQUIRE(state.print_state().has_preparing_job());
+
+        manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);
+        drain_until_quiet();
+        helix::ui::set_test_notification_error_hook(nullptr);
+        api.job_mock().mock_modified_print_error(std::nullopt);
+
+        REQUIRE(api.job_mock().modified_prints().size() == 1);
+        // The space message, which says where to free some, not a bare failure.
+        CHECK(errors == std::vector<std::string>{storage::kNoUploadSpaceMessage});
+        expect_job_retired();
+    }
 }
 
-// ============================================================================
 // STALE PRE-START ACK GUARD
-// ============================================================================
 
 TEST_CASE_METHOD(MacroAnalysisRetryFixture,
                  "PrintPreparationManager: stale pre-start ack does not relaunch a print",
@@ -3978,22 +3905,17 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
     REQUIRE(starts.load() == 0);
 }
 
-// ============================================================================
 // A SLOW pre-start that was never cancelled must still start the print
-// ============================================================================
 //
-// The staleness bound this replaces read elapsed time as a proxy for "the user
-// no longer wants this". On a K2 Plus (2026-08-25) that proxy was wrong in the
-// expensive direction: a pre-start block containing a bed mesh legitimately ran
-// 494s, the RPC returned SUCCESS, and the 180s bound threw the print away with
-// no error shown. The user had told it to print a 32-hour job and it silently
-// did nothing.
+// Elapsed time is no proxy for "the user no longer wants this". On a K2 Plus a
+// pre-start block containing a bed mesh legitimately runs 494s and the RPC
+// still returns SUCCESS; dropping that ack silently discards a print the user
+// asked for.
 //
-// A backed-up ack (the K1C case the bound was written for) and a slow-but-wanted
-// macro arrive through the same callback with the same signature, so no clock
-// can separate them. The preparing-job epoch can: PrinterPrintState bumps it on
-// begin_preparing and zeroes it on retire_preparing, so cancel, failure and
-// supersede all change it while a job that is simply taking its time does not.
+// A backed-up ack (the K1C case) and a slow-but-wanted macro arrive through
+// the same callback with the same signature, so no clock can separate them. The preparing-job epoch
+// can: PrinterPrintState bumps it on begin_preparing and zeroes it on retire_preparing, so cancel,
+// failure and supersede all change it while a job that is simply taking its time does not.
 
 TEST_CASE_METHOD(MacroAnalysisRetryFixture,
                  "PrintPreparationManager: a slow pre-start still starts when nothing retired it",
@@ -4013,7 +3935,7 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
     REQUIRE(epoch != 0);
     PrintPreparationManagerTestAccess::set_pre_start_epoch(manager_, epoch);
 
-    // Eight minutes of bed mesh — well past the old 180s bound.
+    // Eight minutes of bed mesh, far longer than any plausible clock bound.
     PrintPreparationManagerTestAccess::set_pre_start_sent_ago(manager_, std::chrono::minutes(8));
 
     // The SUCCESS path is asynchronous — it reaches the printer over the mock
@@ -4029,7 +3951,7 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
     };
     PrintPreparationManagerTestAccess::continue_print_start(manager_, "mesh_print.gcode", cb);
 
-    // THE REGRESSION: this was dropped, silently, after eight minutes of work.
+    // The slow ack must still start the print.
     REQUIRE(wait_for([&]() { return completed.load(); }, 5000));
     CHECK(success.load());
     CHECK(starts.load() == 1);
@@ -4038,9 +3960,8 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
 TEST_CASE_METHOD(MacroAnalysisRetryFixture,
                  "PrintPreparationManager: a retired job drops its pre-start ack however fresh",
                  "[preparation][stale][preprint]") {
-    // The other half of the same rule, and the one the old bound was protecting:
-    // intent is gone, so the ack must not start anything — and crucially this
-    // holds with NO time having passed, which a staleness bound could never see.
+    // The other half of the same rule: intent is gone, so the ack must not start anything, and
+    // crucially this holds with NO time having passed, which a staleness bound could never see.
     std::atomic<int> starts{0};
     server_->clear_handlers();
     server_->on_method("printer.print.start", [&](const json&) -> json {
@@ -4111,9 +4032,7 @@ TEST_CASE_METHOD(MacroAnalysisRetryFixture,
     CHECK_FALSE(success);
 }
 
-// ============================================================================
 // Detail-view rows from PRINT_START analysis
-// ============================================================================
 
 namespace {
 
@@ -4155,7 +4074,7 @@ TEST_CASE_METHOD(HelixTestFixture,
         const PrePrintOption& qgl = rows.options[0];
         REQUIRE(qgl.id == "qgl");
         REQUIRE(qgl.default_enabled);
-        REQUIRE(PrePrintOptionsRenderer::label_for(qgl) == "Quad Gantry Level");
+        REQUIRE(PrePrintOptionsRenderer::label_for(qgl) == "Quad gantry level");
         const auto* param = std::get_if<PrePrintStrategyMacroParam>(&qgl.strategy);
         REQUIRE(param);
         REQUIRE(param->param_name == "SKIP_QGL");
@@ -4201,7 +4120,7 @@ TEST_CASE_METHOD(HelixTestFixture,
         printer_state.set_printer_type_sync("Voron 2.4");
         printer_state.set_helix_plugin_installed(true);
         auto aggregate = [&] {
-            UpdateQueueTestAccess::drain(UpdateQueue::instance());
+            UpdateQueue::instance().drain();
             return lv_subject_get_int(
                 printer_state.composite_visibility_state().get_has_any_preprint_options_subject());
         };
@@ -4223,7 +4142,7 @@ TEST_CASE_METHOD(HelixTestFixture,
         printer_state.set_printer_type_sync("Voron 2.4");
         printer_state.set_helix_plugin_installed(true);
         auto aggregate = [&] {
-            UpdateQueueTestAccess::drain(UpdateQueue::instance());
+            UpdateQueue::instance().drain();
             return lv_subject_get_int(
                 printer_state.composite_visibility_state().get_has_any_preprint_options_subject());
         };
@@ -4266,7 +4185,7 @@ struct ObjectScanFixture : public LVGLTestFixture {
         manager.set_dependencies(&mock_printer.api, &mock_printer.state);
     }
     void settle() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 };
 } // namespace
@@ -4295,7 +4214,7 @@ TEST_CASE_METHOD(ObjectScanFixture,
 TEST_CASE_METHOD(ObjectScanFixture, "Definitions past the scan window are not in the scan",
                  "[print_preparation][pre_start_exclude]") {
     std::string content = "; HEADER\n";
-    content += std::string(helix::PRINTER_STOP_SCAN_BYTES, ';') + "\n";
+    content += std::string(helix::kPrinterStopScanBytes, ';') + "\n";
     content += "EXCLUDE_OBJECT_DEFINE NAME=Late_A CENTER=1,1\n";
     content += "EXCLUDE_OBJECT_DEFINE NAME=Late_B CENTER=9,9\n";
     helix::PlantedGcode file("late_defines.gcode", "", content);
@@ -4341,4 +4260,329 @@ TEST_CASE_METHOD(HelixTestFixture,
     CHECK(exclusions == std::vector<std::string>{"EXCLUDE_OBJECT NAME=Cube_id_1"});
     set_moonraker_api(nullptr);
     mock_printer.client.disconnect();
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: estimate reads the history window the start will run in",
+                 "[print_preparation][estimate]") {
+    // The pre-start line exists only once the extruder temperature is known,
+    // which for this file only its scanned START_PRINT call states. A start
+    // sends it, so the collector measures the host-pre-start window.
+    PrePrintOption ext_only = make_pre_start_gcode_opt("ai_detect");
+    ext_only.strategy = PrePrintStrategyPreStartGcode{"{?ext}AI_RUN T={extruder_temp}{/?}"};
+    PrePrintOptionSet set;
+    set.macro_name = "START_PRINT";
+    set.options.push_back(ext_only);
+    GateFixture fx(std::move(set));
+
+    PreprintConfigScope config;
+    for (const auto& [window, total] : {std::pair{helix::PreprintWindow::HostPreStart, 500},
+                                        std::pair{helix::PreprintWindow::PrinterEdge, 300}}) {
+        helix::PreprintEntry e;
+        e.total_seconds = total;
+        e.timestamp = 1000;
+        e.temp_bucket = 1;
+        e.window = window;
+        helix::PreprintPredictor::append_to_config(e);
+    }
+
+    gcode::ScanResult scan;
+    scan.print_start.found = true;
+    scan.print_start.macro_name = "START_PRINT";
+    scan.print_start.extruder_temp = 220;
+    scan.print_start.bed_temp = 60;
+    const FileMetadata file = file_at(60, 220);
+    PrintPreparationManagerTestAccess::keep_scan(fx.manager, file.filename, scan);
+
+    set_temps(fx.ps, 25, 25);
+    fx.manager.recalculate_estimate(&file, file.filename);
+    REQUIRE(lv_subject_get_int(fx.manager.get_preprint_estimate_subject()) == 500);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a start records the phases its toggles turned off",
+                 "[print_preparation][estimate]") {
+    lv_init_safe();
+    PrinterState& printer_state = get_printer_state();
+    PrinterStateTestAccess::reset(printer_state);
+    printer_state.init_subjects(false);
+    PrintPreparationManager manager;
+    manager.set_dependencies(nullptr, &printer_state);
+
+    // bed_mesh off, qgl on, the rest not shown.
+    manager.set_option_state_provider([](const std::string& id) {
+        return id == "bed_mesh" ? 0 : id == "qgl" ? 1 : -1;
+    });
+    const helix::PreprintPhaseOverrides overrides =
+        PrintPreparationManagerTestAccess::preprint_phase_overrides(manager);
+    CHECK(overrides ==
+          helix::PreprintPhaseOverrides{{static_cast<int>(helix::PrintStartPhase::BED_MESH), false},
+                                        {static_cast<int>(helix::PrintStartPhase::QGL), true}});
+    CHECK(helix::PreprintPredictor::phases_skipped_by(overrides) ==
+          std::set<int>{static_cast<int>(helix::PrintStartPhase::BED_MESH)});
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: starting a print hands its phase toggles to the "
+                 "collector",
+                 "[print_preparation][estimate]") {
+    lv_init_safe();
+    MoonrakerManager moonraker;
+    MoonrakerManagerTestAccess::install_client(
+        moonraker, std::make_unique<helix::test::FakeMoonrakerClient>());
+    moonraker.init_print_start_collector();
+    const auto collector = moonraker.print_start_collector();
+    REQUIRE(collector);
+    set_moonraker_manager(&moonraker);
+    struct Uninstall {
+        ~Uninstall() {
+            set_moonraker_manager(nullptr);
+        }
+    } uninstall;
+    REQUIRE_FALSE(PrintStartCollectorTestAccess::phase_overrides(*collector).has_value());
+
+    MockPrinter mock_printer;
+    PrintPreparationManager manager;
+    manager.set_dependencies(&mock_printer.api, &mock_printer.state);
+    // bed_mesh off, qgl on, the rest not shown.
+    manager.set_option_state_provider([](const std::string& id) {
+        return id == "bed_mesh" ? 0 : id == "qgl" ? 1 : -1;
+    });
+
+    // The file's own scan, so the start can act on the steps turned off.
+    PrintPreparationManagerTestAccess::keep_scan(manager, "part.gcode", gcode::ScanResult{});
+
+    manager.start_print("part.gcode", "", []() {}, [](bool, const std::string&) {});
+    helix::ui::UpdateQueue::instance().drain();
+
+    const auto told = PrintStartCollectorTestAccess::phase_overrides(*collector);
+    REQUIRE(told.has_value());
+    CHECK(*told ==
+          helix::PreprintPhaseOverrides{{static_cast<int>(helix::PrintStartPhase::BED_MESH), false},
+                                        {static_cast<int>(helix::PrintStartPhase::QGL), true}});
+    manager.set_dependencies(nullptr, nullptr);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "PrintPreparationManager: a macro analysis reaches the collector's checklist "
+                 "order when the file has no start block",
+                 "[print_preparation][collector]") {
+    lv_init_safe();
+    MoonrakerManager moonraker;
+    MoonrakerManagerTestAccess::install_client(
+        moonraker, std::make_unique<helix::test::FakeMoonrakerClient>());
+    moonraker.init_print_start_collector();
+    const auto collector = moonraker.print_start_collector();
+    REQUIRE(collector);
+    set_moonraker_manager(&moonraker);
+    struct Uninstall {
+        ~Uninstall() {
+            set_moonraker_manager(nullptr);
+        }
+    } uninstall;
+    REQUIRE(collector->checklist_input().expected_order.empty());
+
+    helix::PrintStartAnalysis analysis;
+    analysis.found = true;
+    analysis.macro_name = "PRINT_START";
+    helix::PrintStartOperation mesh;
+    mesh.name = "BED_MESH_CALIBRATE";
+    mesh.category = helix::OperationCategory::BED_MESH;
+    helix::PrintStartOperation purge;
+    purge.name = "LINE_PURGE";
+    purge.category = helix::OperationCategory::PURGE_LINE;
+    analysis.operations = {mesh, purge};
+
+    PrintPreparationManager manager;
+    manager.set_macro_analysis(analysis);
+
+    CHECK(collector->checklist_input().expected_order ==
+          std::vector<helix::PrintStartPhase>{helix::PrintStartPhase::BED_MESH,
+                                              helix::PrintStartPhase::PURGING});
+}
+
+TEST_CASE_METHOD(
+    HelixTestFixture,
+    "PrintPreparationManager: a start the plugin rewrites carries the print's tool map",
+    "[print_preparation][plugin_server_edits][2038]") {
+    lv_init_safe();
+    get_printer_state().init_subjects(false);
+
+    MockPrinter mock_printer;
+    auto& state = mock_printer.state;
+    auto& api = mock_printer.api;
+    state.set_helix_plugin_installed(true);
+
+    const std::string transport =
+        GENERATE(std::string("modified"), std::string("edited"), std::string("edit refused"));
+    CAPTURE(transport);
+    if (transport != "modified") {
+        PluginFeatureEntry entry;
+        entry.version = gcode::kServerEditsMinVersion;
+        entry.available = true;
+        entry.enabled = true;
+        state.plugin_status_state().set_features({{gcode::kServerEditsFeature, entry}});
+    }
+    if (transport == "edit refused") {
+        api.job_mock().mock_edited_print_error(MoonrakerError::from_json_rpc(
+            {{"code", 503}, {"message", "Feature unavailable"}}, "server.helix.print_edited"));
+    }
+    drain_until_quiet();
+
+    PrintPreparationManager manager;
+    manager.set_dependencies(&api, &state);
+    // The file meshes the bed itself; turning that off makes the start rewrite it.
+    const auto scan =
+        gcode::GCodeOpsDetector().scan_file(std::string("assets/test_gcodes/") + kRemapFixture);
+    REQUIRE(scan.has_operation(gcode::OperationType::BED_MESH));
+    manager.set_cached_scan_result(scan, kRemapFixture);
+    manager.set_option_state_provider(
+        [](const std::string& id) { return id == "bed_mesh" ? 0 : -1; });
+    state.print_state().begin_preparing(PrintJobRef{kRemapFixture, "gcodes", ""});
+
+    const helix::PrintStartParams tools{{"tools", "2,,1"}};
+    manager.start_print(kRemapFixture, "", []() {}, [](bool, const std::string&) {}, "", tools);
+    drain_until_quiet();
+
+    const auto& modified = api.job_mock().modified_prints();
+    const auto& edited = api.job_mock().edited_prints();
+    if (transport == "modified") {
+        REQUIRE(modified.size() == 1);
+        CHECK(edited.empty());
+        CHECK(modified[0].extra_params == tools);
+    } else if (transport == "edited") {
+        REQUIRE(edited.size() == 1);
+        CHECK(modified.empty());
+        CHECK(edited[0].extra_params == tools);
+    } else {
+        // Refused before anything ran: the screen's own rewrite starts it, map and all.
+        REQUIRE(edited.size() == 1);
+        CHECK(edited[0].extra_params == tools);
+        REQUIRE(modified.size() == 1);
+        CHECK(modified[0].extra_params == tools);
+    }
+    manager.set_dependencies(nullptr, nullptr);
+}
+
+// Heat soak: the printer's soak macro, run ahead of the start when switched on
+
+namespace {
+
+PrinterDiscovery hardware_with_objects(const std::vector<std::string>& names) {
+    PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json(names));
+    return hw;
+}
+
+const std::vector<std::string> kSoakPrinter = {"gcode_macro PRINT_START", "gcode_macro HEAT_SOAK"};
+
+helix::PrintStartAnalysis start_macro_with(helix::OperationCategory category) {
+    helix::PrintStartAnalysis analysis;
+    analysis.found = true;
+    analysis.macro_name = "PRINT_START";
+    helix::PrintStartOperation op;
+    op.name = "STEP";
+    op.category = category;
+    analysis.operations = {op};
+    return analysis;
+}
+
+int card_shown(PrinterState& ps) {
+    helix::ui::UpdateQueue::instance().drain();
+    return lv_subject_get_int(
+        ps.composite_visibility_state().get_has_any_preprint_options_subject());
+}
+
+} // namespace
+
+TEST_CASE_METHOD(HelixTestFixture, "Heat soak option: offered only on a printer with a soak macro",
+                 "[print_preparation][preprint][heat_soak]") {
+    SECTION("no soak macro, no row") {
+        GateFixture fx(PrePrintOptionSet{});
+        fx.ps.set_hardware(hardware_with_objects({"gcode_macro PRINT_START"}));
+        CHECK(fx.manager.get_option_state("heat_soak") == PrePrintOptionState::NOT_APPLICABLE);
+    }
+
+    SECTION("a detected soak macro gives a row that runs that macro") {
+        GateFixture fx(PrePrintOptionSet{});
+        fx.ps.set_hardware(hardware_with_objects({"gcode_macro SOAK"}));
+        const PrePrintOptionSet displayed = fx.manager.displayed_options();
+        const PrePrintOption* soak = displayed.find("heat_soak");
+        REQUIRE(soak != nullptr);
+        CHECK(render_pre_start_gcode(*soak, true) == "SOAK");
+        CHECK(PrePrintOptionsRenderer::label_for(*soak) == "Heat soak");
+        CHECK(helix::print_start_phase_of_option("heat_soak") == helix::PrintStartPhase::SOAKING);
+    }
+
+    SECTION("a database option for the capability wins") {
+        PrePrintOptionSet db;
+        db.options.push_back(make_macro_param_opt("chamber_soak"));
+        db.options.back().capability = "heat_soak";
+        GateFixture fx(std::move(db));
+        fx.ps.set_hardware(hardware_with_objects(kSoakPrinter));
+        CHECK(fx.ps.profile_state().pre_print_option_set().find("heat_soak") == nullptr);
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "Heat soak option: what reaches the start for on and off",
+                 "[print_preparation][preprint][heat_soak]") {
+    GateFixture fx(PrePrintOptionSet{});
+    fx.ps.set_hardware(hardware_with_objects(kSoakPrinter));
+    int state = -1;
+    fx.manager.set_option_state_provider(
+        [&](const std::string& id) { return id == "heat_soak" ? state : -1; });
+    const auto sends_soak = [&](const std::string& file_start = {}) {
+        const gcode::ScanResult scan = gcode::GCodeOpsDetector().scan_content(file_start);
+        const auto lines = PrintPreparationManagerTestAccess::get_pre_start_gcode_lines(
+            fx.manager, "part.gcode", &scan);
+        return std::find(lines.begin(), lines.end(), "HEAT_SOAK") != lines.end();
+    };
+
+    // Left at its default the macro is not run; switched on it is.
+    CHECK_FALSE(sends_soak());
+    state = 1;
+    CHECK(sends_soak());
+    // A file that soaks itself is not soaked twice.
+    CHECK_FALSE(sends_soak("HEAT_SOAK\nPRINT_START\n"));
+
+    SECTION("a queued job's saved choice reaches its start") {
+        state = -1;
+        fx.manager.set_start_option_override(
+            [](const std::string& id) { return id == "heat_soak" ? 1 : -1; });
+        CHECK(sends_soak());
+    }
+
+    SECTION("a PRINT_START that soaks on its own hides the row") {
+        fx.manager.set_macro_analysis(start_macro_with(helix::OperationCategory::CHAMBER_SOAK));
+        CHECK(fx.manager.get_option_state("heat_soak") == PrePrintOptionState::NOT_APPLICABLE);
+        CHECK(fx.manager.displayed_options().find("heat_soak") == nullptr);
+        CHECK_FALSE(sends_soak());
+    }
+
+    SECTION("a PRINT_START with other steps keeps the row") {
+        fx.manager.set_macro_analysis(start_macro_with(helix::OperationCategory::BED_MESH));
+        CHECK(fx.manager.displayed_options().find("heat_soak") != nullptr);
+        CHECK(sends_soak());
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "Print options card: hidden when none of the declared rows would render",
+                 "[print_preparation][preprint][heat_soak][composite_visibility]") {
+    SECTION("the soak row hidden by a PRINT_START that soaks leaves no row") {
+        GateFixture fx(PrePrintOptionSet{});
+        fx.ps.set_hardware(hardware_with_objects(kSoakPrinter));
+        REQUIRE(card_shown(fx.ps) == 1);
+        fx.manager.set_macro_analysis(start_macro_with(helix::OperationCategory::CHAMBER_SOAK));
+        CHECK(card_shown(fx.ps) == 0);
+    }
+
+    SECTION("a row whose required macro is missing is not a row") {
+        PrePrintOptionSet db;
+        db.options.push_back(make_pre_start_gcode_opt("ai_detect"));
+        db.options.back().requires_macro = "HELIX_TEST_NEVER_REGISTERED";
+        GateFixture fx(std::move(db));
+        fx.ps.set_hardware(hardware_with_objects({"gcode_macro PRINT_START"}));
+        CHECK(card_shown(fx.ps) == 0);
+    }
 }

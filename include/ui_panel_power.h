@@ -3,10 +3,13 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
 #include "ui_panel_base.h"
+#include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
+#include "helix/xml/indexed_subject_pool.h"
 #include "i_moonraker_api.h" // Need full definition for PowerDevice
 #include "subject_managed_panel.h"
 
@@ -28,7 +31,7 @@ struct PowerPanelTestAccess; // test-only friend (tests/test_helpers/)
  */
 class PowerPanel : public PanelBase {
   public:
-    PowerPanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    PowerPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~PowerPanel() override;
 
     void init_subjects() override;
@@ -74,18 +77,17 @@ class PowerPanel : public PanelBase {
     SubjectManager subjects_;
 
     // Subjects for reactive binding
-    lv_subject_t status_subject_{};
+    helix::Subject status_subject_{};
+    helix::Subject has_devices_subject_{}; ///< -1 not loaded, 0 none, 1 some: list or empty state
     char status_buf_[128] = "Loading devices...";
 
     // Widget references into a tree this panel does not own. forget_widget_tree()
     // drops them when that tree is deleted — see on_panel_deleted().
     lv_obj_t* device_list_container_ = nullptr;
-    lv_obj_t* empty_state_container_ = nullptr;
-    lv_obj_t* status_label_ = nullptr; ///< Write-only: cached by setup(), never read
 
     // Device state tracking
     struct DeviceRow {
-        lv_obj_t* container = nullptr;
+        helix::ui::WeakWidget container;
         lv_obj_t* toggle = nullptr;
         std::string device_name;
         bool locked = false;
@@ -111,6 +113,11 @@ class PowerPanel : public PanelBase {
     void populate_device_chips();
     void populate_device_chips_impl();
     void handle_chip_clicked(const std::string& device_name);
+    /// Publishes each chip's power_chip_selected_<i> from selected_devices_.
+    void sync_chip_selection();
+    /// power_chip_selected_<i>: 1 while discovered_devices_[i] is selected.
+    helix::xml::IndexedSubjectPool chip_selected_pool_{"power_chip_selected",
+                                                       helix::xml::IndexedSubjectPool::Type::Int};
     bool chips_rebuild_pending_ = false; ///< Coalesces chip rebuild requests
 
     // Setup helpers
@@ -133,3 +140,8 @@ class PowerPanel : public PanelBase {
  * @return Reference to the singleton power panel
  */
 PowerPanel& get_global_power_panel();
+
+/// Push the Power panel over @p parent_screen. False when it could not be built.
+namespace helix::ui {
+bool open_power_panel(lv_obj_t* parent_screen);
+} // namespace helix::ui

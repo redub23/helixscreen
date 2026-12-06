@@ -13,32 +13,32 @@
  *
  * Two things make that possible without a printer:
  *
- *  - MoonrakerClientTestAccess::force_connection_state(CONNECTED). The health
- *    monitor safe_multi_edit() runs after FIRMWARE_RESTART polls is_connected()
- *    every 500ms; a mock that never reports a disconnect makes Phase 1 run to
- *    the restart timeout and then take the "fast restart" success path.
- *  - A short restart timeout, injected through InputShaperPanelTestAccess. The
- *    panel's own 30s default would make every case a 30s wait.
+ *  - A mock at 1000x simulation speed. The health monitor safe_multi_edit()
+ *    runs after FIRMWARE_RESTART polls printer.info until Klippy is READY on
+ *    the restarted config, and the mock's 3s restart then takes 3ms.
+ *  - A 1ms poll interval and a 2s restart timeout, injected through
+ *    InputShaperPanelTestAccess: room for the restart on a loaded box, where
+ *    the panel's own 30s default would only lengthen a failing case.
  *
  * The health monitor runs on HttpExecutor::fast() and captures the panel's
  * config_editor_ and this fixture's MoonrakerAPIMock by reference, so no case
  * may return while it is still in flight. settle() is the join, and the fixture
  * destructor repeats it unconditionally.
  *
- * That poll costs each async case about 1.5s of real time. Deliberately NOT
+ * That one poll costs each async case 500ms of real time. Deliberately NOT
  * tagged [slow]: `make test-run` filters [slow] out, and a path that rewrites
  * the user's printer config should not be absent from the default run to save
- * a second and a half.
+ * half a second.
  */
 
 #include "ui_panel_input_shaper.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/input_shaper_panel_test_access.h"
 #include "../test_helpers/moonraker_client_test_access.h"
 #include "../ui_test_utils.h"
-#include "http_executor.h"
+#include "core/http_executor.h"
+#include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
@@ -150,17 +150,15 @@ class ToastRecorder {
 class SaveConfigFixture : public LVGLTestFixture {
   public:
     SaveConfigFixture() : api_(client_, state_), panel_(get_global_input_shaper_panel()) {
-        // The health monitor treats "still connected" as a fast restart, which
-        // is the success path. Without this the mock reads DISCONNECTED, Phase 2
-        // waits for a reconnect that never comes, and every case would exercise
-        // the revert branch instead.
         MoonrakerClientTestAccess::force_connection_state(client_, ConnectionState::CONNECTED);
+        client_.set_simulation_speedup(1000.0);
 
         seed_config({{kRootPath, kRootCfg}, {kOptionsPath, kOptionsCfg}});
 
         panel_.init_subjects();
         panel_.set_api(&client_, &api_);
         ::InputShaperPanelTestAccess::set_save_restart_timeout_ms(panel_, kRestartTimeoutMs);
+        ::InputShaperPanelTestAccess::set_restart_poll_interval(panel_, kRestartPollInterval);
         ::InputShaperPanelTestAccess::clear_results(panel_);
         UpdateQueue::instance().drain();
     }
@@ -187,6 +185,9 @@ class SaveConfigFixture : public LVGLTestFixture {
     /// budget, which every case asserts on rather than reading a half-written
     /// config.
     bool settle() {
+        // The config walk downloads from the main thread, so the queue runs it
+        // up to the write and the restart before there is a worker to join.
+        UpdateQueue::instance().drain_until_empty();
         bool joined = join_worker(kJoinTimeoutMs);
         UpdateQueue::instance().drain();
         return joined;
@@ -203,10 +204,9 @@ class SaveConfigFixture : public LVGLTestFixture {
     InputShaperPanel& panel_;
 
   private:
-    /// Phase 1 of the health monitor polls for kRestartTimeoutMs before it
-    /// concludes "fast restart", so the join budget has to clear that with room
-    /// for a loaded CI box.
-    static constexpr uint32_t kRestartTimeoutMs = 1200;
+    /// The join budget clears the restart timeout with room for a loaded CI box.
+    static constexpr uint32_t kRestartTimeoutMs = 2000;
+    static constexpr std::chrono::milliseconds kRestartPollInterval{1};
     static constexpr uint32_t kJoinTimeoutMs = 20000;
 
     bool join_worker(uint32_t timeout_ms) {
@@ -377,9 +377,9 @@ TEST_CASE_METHOD(SaveConfigFixture, "save_configuration never issues SAVE_CONFIG
 
 TEST_CASE_METHOD(SaveConfigFixture, "the auto-revert warning survives the panel closing",
                  "[input_shaper][save_config]") {
-    // Never reconnecting after FIRMWARE_RESTART is what drives safe_multi_edit()
+    // Klippy refusing the restarted config is what drives safe_multi_edit()
     // into its revert branch, which is the only path that produces this warning.
-    MoonrakerClientTestAccess::force_connection_state(client_, ConnectionState::DISCONNECTED);
+    client_.set_restart_outcome(MoonrakerClientMock::KlippyState::ERROR);
 
     ::InputShaperPanelTestAccess::seed_axis(panel_, 'X', make_x_result(), make_curves(), kMzvChip);
     ::InputShaperPanelTestAccess::seed_axis(panel_, 'Y', make_y_result(), make_curves(), kMzvChip);
@@ -400,7 +400,7 @@ TEST_CASE_METHOD(SaveConfigFixture, "the auto-revert warning survives the panel 
 }
 
 TEST_CASE_METHOD(SaveConfigFixture, "the success toast survives the panel closing",
-                 "[input_shaper][save_config]") {
+                 "[input_shaper][save_config][pa_mutation]") {
     ::InputShaperPanelTestAccess::seed_axis(panel_, 'X', make_x_result(), make_curves(), kMzvChip);
     ::InputShaperPanelTestAccess::seed_axis(panel_, 'Y', make_y_result(), make_curves(), kMzvChip);
 
@@ -412,6 +412,10 @@ TEST_CASE_METHOD(SaveConfigFixture, "the success toast survives the panel closin
     REQUIRE(settle());
 
     CHECK(toasts.saw("Input shaper settings applied!"));
+    // The restart is announced in the save's own words, not as a bare firmware
+    // restart.
+    CHECK(toasts.messages().size() >= 2);
+    CHECK_FALSE(toasts.saw("Firmware restarting"));
 
     // The write itself still happened - the toast is not standing in for it.
     CHECK(has_substr(uploaded(kOptionsPath), "shaper_type_x: mzv"));

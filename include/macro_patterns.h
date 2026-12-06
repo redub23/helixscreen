@@ -10,7 +10,7 @@
  * A capability that is recognised by macro name has exactly ONE list of names,
  * and it lives here. Both the discovery-time scan (PrinterDiscovery, which walks
  * the printer's object list once) and the slot resolver (StandardMacros, which
- * picks a macro per semantic slot) read the same table, so the two can no longer
+ * picks a macro per semantic slot) read the same table, so the two cannot
  * disagree about what counts as, say, a nozzle-clean macro.
  *
  * Names are stored UPPERCASE. Klipper macro names are case-insensitive and both
@@ -30,15 +30,43 @@ namespace helix::macro_patterns {
  *
  * Read by PrinterDiscovery's macro scan (which caches nozzle_clean_macro_, the
  * backing store for has_nozzle_clean_macro()) and by StandardMacros' CleanNozzle
- * slot detection. Historically these were two hand-maintained lists that drifted
- * apart — CLEAR_NOZZLE existed only in the slot resolver, PURGE_NOZZLE and
- * NOZZLE_CLEAN only in discovery — so a printer could drive the Controls-panel
- * button while the capability chip stayed hidden.
+ * slot detection. A name known to only one of them would let a printer drive
+ * the Controls-panel button while the capability chip stays hidden.
  */
 inline const std::vector<std::string>& clean_nozzle() {
     static const std::vector<std::string> kPatterns = {"CLEAN_NOZZLE", "NOZZLE_WIPE",
                                                        "WIPE_NOZZLE",  "CLEAR_NOZZLE",
                                                        "PURGE_NOZZLE", "NOZZLE_CLEAN"};
+    return kPatterns;
+}
+
+/**
+ * @brief Macro names that mean "purge or prime the nozzle"
+ *
+ * Read by PrinterDiscovery's macro scan (purge_line_macro_, the backing store
+ * for has_purge_line_macro()) and by StandardMacros' Purge slot detection.
+ * Bed purge lines (PURGE_LINE, PRIME_LINE, LINE_PURGE, and INTRO_LINE on
+ * Prusa-style configs) and in-place purges (PURGE, PURGE_FILAMENT) both answer
+ * "this printer can purge on command". INTRO_LINE ranks last so a printer that
+ * also defines a conventional name keeps it.
+ */
+inline const std::vector<std::string>& purge() {
+    static const std::vector<std::string> kPatterns = {
+        "PURGE", "PURGE_LINE", "PRIME_LINE", "PURGE_FILAMENT", "LINE_PURGE", "INTRO_LINE"};
+    return kPatterns;
+}
+
+/**
+ * @brief Macro names that mean "heat soak the chamber or bed"
+ *
+ * Read by PrinterDiscovery's macro scan (heat_soak_macro_, which backs the
+ * heat-soak capability and pre-print option) and by StandardMacros' HeatSoak
+ * slot detection. BED_SOAK ranks last: a bed-only soak is the weaker reading
+ * of the slot, taken only when nothing chamber-wide is defined.
+ */
+inline const std::vector<std::string>& heat_soak() {
+    static const std::vector<std::string> kPatterns = {"HEAT_SOAK", "CHAMBER_SOAK", "SOAK",
+                                                       "BED_SOAK"};
     return kPatterns;
 }
 

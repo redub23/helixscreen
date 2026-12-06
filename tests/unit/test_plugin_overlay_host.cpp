@@ -28,7 +28,7 @@ namespace {
 /// go_back close path runs inline, and panel_stack_[0] holding a stand-in base panel.
 class OverlayFx : public LVGLUITestFixture {
   public:
-    std::array<lv_obj_t*, UI_PANEL_COUNT> panels{};
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
 
     OverlayFx() {
         DisplaySettingsManager::instance().set_animations_enabled(false);
@@ -216,10 +216,10 @@ TEST_CASE_METHOD(OverlayFx, "an opened overlay stays hidden until the push shows
     REQUIRE(lv_obj_get_child_count(screen) > 0);
     lv_obj_t* root = lv_obj_get_child(screen, lv_obj_get_child_count(screen) - 1);
     REQUIRE(root);
-    CHECK(lv_obj_has_flag(root, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(root));
 
     drain();
-    CHECK_FALSE(lv_obj_has_flag(root, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(root));
     CHECK(NavigationManager::instance().has_open_overlays());
 }
 

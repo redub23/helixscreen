@@ -3,9 +3,8 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
 #include "clog_meter_geometry.h"
+#include "core/observer_guard.h"
 
 #include <functional>
 
@@ -26,7 +25,7 @@ namespace helix::ui {
  * without LVGL. Renderers are left with only the drawing.
  *
  * Main thread only, like the observers it wraps: AmsState publishes through
- * ui_queue_update(), so callbacks arrive on the UI thread and may touch
+ * queue_update(), so callbacks arrive on the UI thread and may touch
  * widgets directly.
  */
 class ClogMeterModel {

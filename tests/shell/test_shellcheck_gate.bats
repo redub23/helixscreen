@@ -36,7 +36,7 @@ gate_baseline() {
             # The sed range below cannot read this form: GNU sed starts
             # matching the end regex on the line AFTER the start match, so a
             # one-line value overruns into the next quote-terminated
-            # assignment (SHELL_FILES="").
+            # assignment (SHELLCHECK_CONFIG_SCRIPTS="").
             first=${first#SHELLCHECK_BASELINE=\"}
             printf '%s\n' "${first%\"}"
             ;;
@@ -52,8 +52,8 @@ gate_baseline() {
 # everything, which would turn every scope test below into a false pass.
 gate_filter() {
     local f
-    f=$(grep -F 'config/platform/.*\.sh' "$QC" | head -1 \
-        | sed "s/.*grep -E '//; s/' *|| true.*//")
+    f=$(grep '^SHELLCHECK_PATH_RE=' "$QC" | head -1 \
+        | sed "s/^SHELLCHECK_PATH_RE='//; s/'$//")
     [ -n "$f" ] || { echo "could not extract the gate's path filter from $QC" >&2; return 1; }
     printf '%s\n' "$f"
 }
@@ -63,6 +63,13 @@ filter_selects() {
     local filter
     filter=$(gate_filter) || return 2
     printf '%s\n' "$1" | grep -qE "$filter"
+}
+
+# Whether the gate's own filter, the shell's regular expression, selects $1.
+gate_filter_selects() {
+    local filter
+    filter=$(gate_filter) || return 2
+    bash -c '[[ "$1" =~ $2 ]]' _ "$1" "$filter"
 }
 
 # The exact invocation the gate uses for scripts/.
@@ -104,11 +111,26 @@ gate_scripts() {
 
 @test "non-shell files are not selected" {
     ! filter_selects docs/devel/BUILD_SYSTEM.md
-    ! filter_selects src/ui/ui_panel_macros.cpp
+    ! filter_selects src/ui/controls/ui_panel_macros.cpp
     ! filter_selects ui_xml/globals.xml
 }
 
 # ------------------------------------------------------------ ratchet honesty
+
+@test "the gate's filter selects by grep and by the shell alike" {
+    # The path filter is one regular expression, read by grep in these tests
+    # and by the gate with [[ =~ ]]. The two must agree on what it selects.
+    local p
+    for p in config/platform/hooks-x.sh config/x.init scripts/a.sh scripts/lib/installer/main.sh \
+        config/restore-user-config.sh config/platform/hooks/x.init docs/x.md src/a.sh \
+        scripts/a.bats config/platform/x.txt; do
+        if filter_selects "$p"; then
+            if ! gate_filter_selects "$p"; then fail "the shell's regex does not select $p, grep's does"; fi
+        elif gate_filter_selects "$p"; then
+            fail "the shell's regex selects $p, grep's does not"
+        fi
+    done
+}
 
 @test "every baselined path still exists" {
     local missing=""
@@ -140,26 +162,6 @@ gate_scripts() {
     if [ -n "$stale" ]; then
         echo "these files now pass shellcheck and must leave the baseline:$stale" >&2
         echo "Drop them from SHELLCHECK_BASELINE in $QC" >&2
-        return 1
-    fi
-}
-
-@test "every non-baselined script under scripts/ is clean" {
-    # This is the assertion CI enforces. If it fails, either fix the script or
-    # you are about to widen the baseline, which is not allowed to grow.
-    local baseline dirty=""
-    baseline=$(gate_baseline)
-
-    while IFS= read -r f; do
-        [ -z "$f" ] && continue
-        printf '%s\n' "$baseline" | grep -Fxq "$f" && continue
-        if ! check_as_gate_does "$f" >/dev/null; then
-            dirty="$dirty $f"
-        fi
-    done <<< "$(gate_scripts)"
-
-    if [ -n "$dirty" ]; then
-        echo "unbaselined scripts fail shellcheck:$dirty" >&2
         return 1
     fi
 }
@@ -240,4 +242,91 @@ EOF
     # Widening this list is how a gate quietly dies. Both codes are justified
     # in the comment above SHELLCHECK_SCRIPTS_EXCLUDE; a third needs the same.
     [ "$(gate_excludes)" = "SC3043,SC1091" ]
+}
+
+# make land-gate hands the gate its change (HELIX_QC_GATE_CHANGED): each script is
+# linted on its own, so the changed ones are the ones to lint.
+run_scoped() {
+    local tree="$BATS_TEST_TMPDIR/tree" repo="$PWD"
+    mkdir -p "$tree/scripts" "$tree/config/platform"
+    printf '%s\n' "$@" >"$BATS_TEST_TMPDIR/changed"
+    run bash -c 'cd "$1" && . "$2/scripts/qc/_lib.sh" && . "$2/scripts/qc/shellcheck.sh" &&
+        QC_TMP=$(mktemp -d) STAGED_ONLY=false HELIX_QC_GATE_CHANGED="$3" QC_COUNTS=/dev/null qc_shellcheck' \
+        _ "$tree" "$repo" "$BATS_TEST_TMPDIR/changed"
+}
+
+@test "at the land gate only the changed scripts are linted, and a dirty one fails" {
+    mkdir -p "$BATS_TEST_TMPDIR/tree/scripts"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$BATS_TEST_TMPDIR/tree/scripts/bad.sh"
+    printf '#!/bin/sh\necho ok\n' >"$BATS_TEST_TMPDIR/tree/scripts/clean.sh"
+    run_scoped scripts/clean.sh docs/x.md
+    echo "$output"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"(1 file(s) linted)"* ]] || return 1
+    run_scoped scripts/bad.sh scripts/deleted.sh
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"scripts/bad.sh"* ]]
+}
+
+@test "at the land gate a change to the gate itself lints every script, not just the changed paths" {
+    local tree="$BATS_TEST_TMPDIR/tree"
+    mkdir -p "$tree/assets/config/platform" "$tree/config"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$tree/assets/config/platform/hooks-x.sh"
+    printf '#!/bin/sh\necho ok\n' >"$tree/config/x.init"
+    run_scoped scripts/qc/shellcheck.sh
+    [ "$status" -ne 0 ] || { echo "a gate change linted nothing: $output"; false; }
+    [[ "$output" == *"assets/config/platform/hooks-x.sh"* ]] || { echo "$output"; false; }
+    run_scoped .shellcheckrc
+    [ "$status" -ne 0 ] || { echo "a config change linted nothing: $output"; false; }
+}
+
+@test "the full sweep lints the platform hooks under assets/config/platform" {
+    local tree="$BATS_TEST_TMPDIR/full" repo="$PWD"
+    mkdir -p "$tree/assets/config/platform"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$tree/assets/config/platform/hooks-x.sh"
+    run bash -c 'cd "$1" && . "$2/scripts/qc/_lib.sh" && . "$2/scripts/qc/shellcheck.sh" &&
+        QC_TMP=$(mktemp -d) STAGED_ONLY=false QC_COUNTS=/dev/null qc_shellcheck' _ "$tree" "$repo"
+    [ "$status" -ne 0 ] || { echo "the hooks were not linted: $output"; false; }
+    [[ "$output" == *"assets/config/platform/hooks-x.sh"* ]] || { echo "$output"; false; }
+}
+
+@test "at the land gate a script whose name holds a space is linted" {
+    mkdir -p "$BATS_TEST_TMPDIR/tree/scripts"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$BATS_TEST_TMPDIR/tree/scripts/a b.sh"
+    run_scoped "scripts/a b.sh" docs/x.md
+    [ "$status" -ne 0 ] || { echo "a dirty script with a space in its name passed: $output"; false; }
+    [[ "$output" == *"shellcheck found issues in 1 file(s)"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"Run: shellcheck scripts/a b.sh"* ]] || { echo "$output"; false; }
+}
+
+@test "the full sweep lints a script whose name holds a space" {
+    local tree="$BATS_TEST_TMPDIR/full" repo="$PWD"
+    mkdir -p "$tree/assets/config/platform"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$tree/assets/config/platform/hook x.sh"
+    run bash -c 'cd "$1" && . "$2/scripts/qc/_lib.sh" && . "$2/scripts/qc/shellcheck.sh" &&
+        QC_TMP=$(mktemp -d) STAGED_ONLY=false QC_COUNTS=/dev/null qc_shellcheck' _ "$tree" "$repo"
+    [ "$status" -ne 0 ] || { echo "the script was not linted: $output"; false; }
+    [[ "$output" == *"shellcheck found issues in 1 file(s)"* ]] || { echo "$output"; false; }
+    [[ "$output" == *"Run: shellcheck assets/config/platform/hook x.sh"* ]] || { echo "$output"; false; }
+}
+
+@test "the full sweep lints an init script at the top of config/" {
+    local tree="$BATS_TEST_TMPDIR/full" repo="$PWD"
+    mkdir -p "$tree/config"
+    printf '#!/bin/sh\nrm -rf $DIR/*\n' >"$tree/config/x.init"
+    run bash -c 'cd "$1" && . "$2/scripts/qc/_lib.sh" && . "$2/scripts/qc/shellcheck.sh" &&
+        QC_TMP=$(mktemp -d) STAGED_ONLY=false QC_COUNTS=/dev/null qc_shellcheck' _ "$tree" "$repo"
+    [ "$status" -ne 0 ] || { echo "the init script was not linted: $output"; false; }
+    [[ "$output" == *"config/x.init"* ]] || { echo "$output"; false; }
+}
+
+@test "the gate wakes on every path it lints and on its own script and config" {
+    local re
+    re="$(bash -c '. scripts/qc/shellcheck.sh; echo "$QC_TRIGGER_qc_shellcheck"')"
+    [ -n "$re" ] || { echo "no trigger"; false; }
+    for p in config/helixscreen.init assets/config/platform/hooks-ad5m-kmod.sh scripts/x.sh \
+        config/restore-user-config.sh scripts/qc/shellcheck.sh .shellcheckrc; do
+        [[ "$p" =~ $re ]] || { echo "$p does not wake the gate"; false; }
+    done
+    [[ ! "docs/devel/X.md" =~ $re ]] || { echo "a doc wakes the gate"; false; }
 }

@@ -3,16 +3,19 @@
 
 #pragma once
 
-#include "action_prompt_manager.h" // PromptData / PromptButton
-#include "action_prompt_modal.h"   // helix::ui::ActionPromptModal
+#include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
 #include "error_event.h"
 #include "lvgl.h"
+#include "recovery_fault_modal.h"
 
 #include <memory>
 #include <string>
 #include <vector>
 
+namespace helix {
 class IMoonrakerAPI;
+}
 
 // Forward declaration so the presenter can grant white-box test access.
 struct RecoveryModalPresenterTestAccess;
@@ -73,7 +76,20 @@ class RecoveryModalPresenter {
     /// dismiss() is the closing boundary and clears the same state.
     void forget_handled_fault();
 
+    /// A new fault episode opens (AmsErrorBridge, on the rising edge into
+    /// AmsAction::ERROR): forget_handled_fault(), and a watched load that has
+    /// already gone out has its answer, so the offer of Resume is withdrawn.
+    void begin_fault_episode();
+
     [[nodiscard]] bool is_visible() const;
+
+    /// The fault the dialog shows, nullptr when none is on screen.
+    [[nodiscard]] const helix::ErrorEvent* shown_fault() const;
+
+    /// Whether the fault on screen is the one the firmware prompt titled
+    /// @p title repeats (ErrorEvent::firmware_prompt), so that prompt is not
+    /// shown on top of it.
+    [[nodiscard]] bool stands_in_for_prompt(const std::string& title) const;
 
   private:
     friend struct ::RecoveryModalPresenterTestAccess;
@@ -81,6 +97,15 @@ class RecoveryModalPresenter {
     /// Body of the modal's gcode callback: runs on the main thread when the user
     /// taps a recovery button.
     void on_recovery_tapped(const std::string& gcode);
+
+    /// A tap on an action that names a guided flow: the flow opens once the
+    /// dialog has closed, and nothing is sent from here.
+    void on_guided_flow_tapped(const helix::RecoveryAction& action);
+
+    /// The tap's work once any confirm is answered: preheat first when
+    /// @p needs_hot_nozzle and the nozzle is cold, else send.
+    void continue_recovery(const std::string& gcode, const std::string& tag,
+                           const std::string& label, bool needs_hot_nozzle);
 
     /// Send @p gcode to the printer with the recovery error/toast handling.
     void dispatch_recovery(const std::string& gcode, const std::string& tag);
@@ -110,16 +135,30 @@ class RecoveryModalPresenter {
 
     static void preheat_timer_cb(lv_timer_t* timer);
 
+    /// After a tap on an action that loads a lane (RecoveryAction::resume_after_load_lane):
+    /// follow the filament system until that lane reads loaded, then offer Resume.
+    void watch_load(int lane, const std::string& gcode);
+    /// One check of the watched load; offers Resume once it has finished.
+    void check_load();
+    /// Stop following the load. No-op when none is watched.
+    void stop_load_watch();
+    /// Ask whether to resume the paused print now that @p lane has loaded.
+    void offer_resume(int lane);
+    /// Resume still makes sense: paused, @p lane still loaded, no fault on screen.
+    [[nodiscard]] bool resume_still_due(int lane) const;
+
     IMoonrakerAPI* api_;
-    std::unique_ptr<helix::ui::ActionPromptModal> modal_;
+    std::unique_ptr<helix::ui::RecoveryFaultModal> modal_;
     std::string shown_detail_;
     std::vector<helix::RecoveryAction> active_actions_;
+    /// The whole fault last presented, for shown_fault().
+    helix::ErrorEvent shown_fault_;
 
     // === The user's answer to the fault currently being shown ===
     //
-    // A dismiss-only event carries one {"OK", ""} action; ActionPromptModal
+    // A dismiss-only event carries one {"OK", ""} action; RecoveryFaultModal
     // treats an empty gcode as "close and send nothing", so the tap never
-    // reaches our gcode callback. Nothing else in this class can see that the
+    // reaches our action callback. Nothing else in this class can see that the
     // user said "I've read it", which is why the modal's dismiss callback
     // reports every close this class did not make, rather than the dedup below
     // inferring it from is_visible(): visibility is false for a hide we
@@ -139,6 +178,17 @@ class RecoveryModalPresenter {
     /// clock keeps the bound honest when the main loop stalls.
     int32_t polls_remaining_ = 0;
     uint32_t preheat_budget_ms_;
+
+    /// The lane a tapped load is filling, -1 when none is watched.
+    int load_watch_lane_ = -1;
+    /// The watched load's gcode, and whether it has gone to the printer yet (a
+    /// cold nozzle holds it back while it heats).
+    std::string load_watch_gcode_;
+    bool load_sent_ = false;
+    ObserverGuard load_watch_;
+
+    /// Gates a recovery confirm's callbacks; last, so it expires first.
+    helix::AsyncLifetimeGuard lifetime_;
 };
 
 } // namespace helix::ui

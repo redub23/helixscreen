@@ -5,6 +5,7 @@
 
 #include "filament_catalog.h"
 #include "lvgl.h"
+#include "widget_data_registry.h"
 
 #include <functional>
 #include <map>
@@ -28,6 +29,9 @@ class FilamentCatalogSelector {
     /// Fired whenever the highlighted product changes; nullptr = cleared.
     using SelectionChangedCallback =
         std::function<void(const helix::printer::EffectiveFilament* ef)>;
+
+    /// Fired when the user taps a product row, once the row is highlighted.
+    using RowTappedCallback = std::function<void(const helix::printer::EffectiveFilament& ef)>;
 
     FilamentCatalogSelector() = default;
     ~FilamentCatalogSelector();
@@ -104,6 +108,9 @@ class FilamentCatalogSelector {
     void set_preselect_on_change(bool enable);
 
     void set_selection_changed(SelectionChangedCallback cb);
+    /// A tap on a product row, the user's pick; a highlight that a dropdown
+    /// change or a preselect moves does not fire it.
+    void set_row_tapped(RowTappedCallback cb);
 
     /// Show the per-row edit pencil (standalone catalog picker opts in; the AMS
     /// slot-assignment selector leaves it off, where catalog editing is out of
@@ -118,9 +125,12 @@ class FilamentCatalogSelector {
     /// starred-products view that bypasses the Type dropdown). The sentinel
     /// string never matches a catalog or Spoolman brand.
     [[nodiscard]] static bool is_favorites_vendor(const std::string& vendor);
+    /// The Favorites pseudo-vendor, for configure()'s seed_vendor: the
+    /// selector then opens on the starred-products view.
+    [[nodiscard]] static const std::string& favorites_vendor();
     [[nodiscard]] std::string current_vendor() const;
-    /// Selected Type-dropdown text. Since grouping, this is a material FAMILY
-    /// heading ("PLA"), not necessarily a catalog type — a family collapses
+    /// Selected Type-dropdown text: a material FAMILY heading ("PLA"), not
+    /// necessarily a catalog type: a family collapses
     /// PLA / PLA-CF / PLA-GF / PLA-AERO / SILK under one entry. Hosts that need
     /// the material a user actually picked must read highlighted()->type; this
     /// is only a last-resort fallback for a heading with no products behind it
@@ -206,7 +216,7 @@ class FilamentCatalogSelector {
     lv_obj_t* find_child(const char* name) const;
 
     static FilamentCatalogSelector* from_event(lv_event_t* e);
-    static std::map<lv_obj_t*, FilamentCatalogSelector*>& registry();
+    static WidgetDataRegistry<FilamentCatalogSelector>& registry();
     static bool callbacks_registered_;
 
     // Declarative row event callbacks (registered in register_callbacks(),
@@ -229,6 +239,7 @@ class FilamentCatalogSelector {
     std::vector<std::string> vendor_order_;       // dropdown index -> brand
     std::vector<std::string> additional_vendors_; // host-supplied, merged into the vendor list
     SelectionChangedCallback on_selection_changed_;
+    RowTappedCallback on_row_tapped_;
 
     // Product add/edit modal, opened from the list affordances. Owned here so
     // its completion callback can refresh this selector in place.

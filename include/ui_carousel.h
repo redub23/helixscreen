@@ -19,10 +19,15 @@
  *   scrolls the carousel to its page
  *
  * Usage in XML:
- *   <ui_carousel wrap="true" auto_scroll_ms="5000" show_indicators="true">
+ *   <ui_carousel wrap="true" auto_scroll_ms="5000" show_indicators="true" bubble_events="false">
  *     <lv_obj>Page 1 content</lv_obj>
  *     <lv_obj>Page 2 content</lv_obj>
  *   </ui_carousel>
+ *
+ * Each object child is a page in a tile of its own, in document order, as
+ * ui_carousel_add_item would place it. A page built by an <if> or <repeat>
+ * that rebuilds leaves its old tile behind, so reactive pages go through
+ * add_item/remove_item instead. bubble_events is carousel_set_bubble_events.
  */
 
 namespace helix::ui {
@@ -38,8 +43,8 @@ enum class CarouselSwipe {
 } // namespace helix::ui
 
 struct CarouselState {
-    static constexpr uint32_t MAGIC = 0x43415231; // "CAR1"
-    uint32_t magic{MAGIC};
+    static constexpr uint32_t kMagic = 0x43415231; // "CAR1"
+    uint32_t magic{kMagic};
     lv_obj_t* scroll_container = nullptr;
     lv_obj_t* indicator_row = nullptr;
     std::vector<lv_obj_t*> real_tiles;
@@ -92,9 +97,9 @@ void ui_carousel_goto_page(lv_obj_t* carousel, int page, bool animate = true);
 int ui_carousel_get_current_page(lv_obj_t* carousel);
 
 /**
- * @brief Get the total number of pages (excluding clones)
+ * @brief Get the number of tiles (real_page_count does not change it)
  * @param carousel The carousel container object
- * @return Number of real pages, or 0 if not a valid carousel
+ * @return Number of tiles, or 0 if not a valid carousel
  */
 int ui_carousel_get_page_count(lv_obj_t* carousel);
 

@@ -10,34 +10,32 @@ HelixScreen uses class-based patterns for all new code. For architectural ration
 
 ### Panel Pattern
 
-**Canonical example:** `include/ui_panel_filament.h` + `src/ui/ui_panel_filament.cpp`
+**Canonical example:** `include/ui_panel_filament.h` + `src/ui/filament/ui_panel_filament.cpp`
 
 ```cpp
-class ExamplePanel : public PanelBase {  // Use SubjectManager subjects_; member for auto cleanup
-public:
-    explicit ExamplePanel(lv_obj_t* parent);
+class ExamplePanel : public PanelBase {
+  public:
+    ExamplePanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~ExamplePanel() override;
 
-    void show() override;
-    void hide() override;
-    lv_obj_t* get_root() const override { return root_; }
+    void init_subjects() override;                       // BEFORE the XML is created
+    void setup(lv_obj_t* panel, lv_obj_t* parent_screen) override;  // cache widgets, wire observers
+    const char* get_name() const override { return "Example"; }
+    const char* get_xml_component_name() const override { return "example_panel"; }
 
-private:
-    void init_subjects();  // Call BEFORE lv_xml_create()
-    void setup_observers();  // Wire reactive bindings
-
-    lv_obj_t* root_ = nullptr;
-    SubjectManager subjects_;  // Owns subjects + observers, auto-cleans on destruction
-    lv_subject_t my_subject_{};
-    char buf_[128]{};  // Static storage for string subjects
+  private:
+    SubjectManager subjects_;      // registers the subjects, resets them on destruction
+    helix::Subject my_subject_;    // include/core/subject.h
+    char buf_[128]{};              // backing storage for a string subject
+    ObserverGuard temp_observer_;  // one guard per observed subject
 };
 ```
 
-**Note:** Use `PanelBase` with a `SubjectManager subjects_;` member for automatic observer cleanup on destruction.
+**Note:** `PanelBase` (`include/ui_panel_base.h`) pairs `init_subjects()` / `setup()` with a `SubjectManager subjects_;` member for subject cleanup and `ObserverGuard` members for observer cleanup.
 
 ### Manager Pattern (Backend)
 
-**Canonical example:** `include/wifi_manager.h` + `src/api/wifi_manager.cpp`
+**Canonical example:** `include/wifi_manager.h` + `src/network/wifi_manager.cpp`
 
 ```cpp
 class WiFiManager {
@@ -62,19 +60,21 @@ private:
 
 ### Modal Pattern
 
-**Canonical example:** `src/ui/ui_wizard*.cpp`
+**Canonical example:** `include/ui_info_qr_modal.h` + `src/ui/components/ui_info_qr_modal.cpp`
 
 ```cpp
 class ConfirmDialog : public Modal {
-public:
-    void show(const std::string& title, ConfirmCallback on_confirm);
-    void dismiss() override;
+  public:
+    const char* get_name() const override { return "Confirm"; }
+    const char* component_name() const override { return "confirm_dialog"; }
 
-private:
-    lv_obj_t* backdrop_ = nullptr;
-    lv_obj_t* dialog_ = nullptr;
+  protected:
+    void on_ok() override;      // primary button
+    void on_cancel() override;  // secondary button, backdrop, ESC
 };
 ```
+
+See `docs/devel/MODAL_SYSTEM.md`; a plain component modal needs no subclass (`helix::ui::ComponentModal::show_owned("component_name")`).
 
 ### Domain State Pattern
 
@@ -92,12 +92,12 @@ public:
     void set_active_extruder(const std::string& name); // Update via helix::ui::queue_update
 
 private:
-    lv_subject_t nozzle_temp_{};
+    helix::Subject nozzle_temp_;
     bool initialized_ = false;
 };
 ```
 
-**Domain classes:** `printer_*_state.h` — Temperature, Motion, Fan, Print, Calibration, Capabilities, ExcludedObjects, Network, Versions, Led, HardwareValidation, PluginStatus, CompositeVisibility
+**Domain classes:** `printer_*_state.h` — Temperature, Motion, Fan, Print, Calibration, Capabilities, ExcludedObjects, Network, Versions, Profile, HardwareValidation, PluginStatus, CompositeVisibility
 
 **For architectural rationale, see [chapter 05 — Printer state & singletons](architecture/05-printer-state.md).**
 
@@ -105,7 +105,7 @@ private:
 
 ### Singleton Subject Cleanup Pattern
 
-**Canonical example:** `src/printer/ams_state.cpp`, `src/system/settings_manager.cpp`
+**Canonical example:** `src/printer/ams_state.cpp`, `src/settings/settings_manager.cpp`
 
 Singletons with LVGL subjects must register cleanup to avoid Static Destruction Order Fiasco:
 
@@ -113,7 +113,7 @@ Singletons with LVGL subjects must register cleanup to avoid Static Destruction 
 // In init_subjects():
 void MySingleton::init_subjects() {
     if (initialized_) return;
-    lv_subject_init_int(&my_subject_, 0);
+    my_subject_.init_int(0);
     initialized_ = true;
 }
 
@@ -121,13 +121,17 @@ void MySingleton::init_subjects() {
 void MySingleton::deinit_subjects() {
     if (!initialized_) return;
     spdlog::debug("[MySingleton] Deinitializing subjects");
-    lv_subject_deinit(&my_subject_);  // Disconnects all observers
+    my_subject_.reset();  // frees its observers, keeps its address for the next init
     initialized_ = false;
 }
 
 // Self-registration (last line of init_subjects()) — never from SubjectInitializer
 StaticSubjectRegistry::instance().register_deinit(
     "MySingleton", []() { MySingleton::instance().deinit_subjects(); });
+
+// Subjects created once at boot, whose init a printer switch does not re-run:
+StaticSubjectRegistry::instance().register_deinit(
+    "MyComponent", deinit_my_component_subjects, StaticSubjectRegistry::Lifetime::Process);
 ```
 
 **See [chapter 11 — Startup & shutdown](architecture/11-startup-shutdown.md) for full pattern.**
@@ -136,31 +140,30 @@ StaticSubjectRegistry::instance().register_deinit(
 
 ## Observer Factory (CRITICAL)
 
-Use `observer_factory.h` for type-safe, auto-cleaned observers. **Never use raw `lv_subject_add_observer_*` in panels.**
+Use `core/observer_factory.h` for type-safe, auto-cleaned observers. **Never use raw `lv_subject_add_observer_*` in panels.**
 
 ```cpp
-#include "observer_factory.h"
+#include "core/observer_factory.h"
 
-// In setup_observers():
+// Members: ObserverGuard temp_observer_, filename_observer_;
+// In setup():
 // Integer observer; the handler runs deferred on the UI thread
-add_observer(observe<int>(
+temp_observer_ = observe<int>(
     get_printer_state().temperature_state().get_active_extruder_temp_subject(),
     this,
     [](MyPanel* self, int32_t temp) {
         self->update_temp_display(temp);
     },
-    get_printer_state().get_subjects_lifetime()
-));
+    get_printer_state().get_subjects_lifetime());
 
 // String observer
-add_observer(observe<const char*>(
+filename_observer_ = observe<const char*>(
     get_printer_state().print_state().get_print_filename_subject(),
     this,
     [](MyPanel* self, const char* name) {
         lv_label_set_text(self->filename_label_, name);
     },
-    get_printer_state().get_subjects_lifetime()
-));
+    get_printer_state().get_subjects_lifetime());
 ```
 
 **Key patterns:**
@@ -302,7 +305,7 @@ The preset tier comes from the narrow axis, `min(width, height)`, not the height
 | `medium` | 40×20px | 48×24px | 80×40px | 112×48px |
 | `large` | 48×24px | 56×28px | 88×44px | 128×56px |
 
-Only four preset tiers exist for seven breakpoints, deliberately: Tiny and Small share one preset (switches are too small to benefit from separate tiers), and Large, XLarge and XXLarge all share the widest one. See `ui_switch_init_size_presets()` in `src/ui/ui_switch.cpp`.
+Only four preset tiers exist for seven breakpoints, deliberately: Tiny and Small share one preset (switches are too small to benefit from separate tiers), and Large, XLarge and XXLarge all share the widest one. See `ui_switch_init_size_presets()` in `src/ui/components/ui_switch.cpp`.
 
 ---
 
@@ -320,11 +323,25 @@ lv_obj_t* progress = ui_step_progress_create(parent, steps, 3, false);  // false
 ui_step_progress_set_current(progress, 2);  // Advance to step 3
 ```
 
+A horizontal row centres each step's dot in its share of the width, so the dots and their
+connectors stand centred in the row for any step count, and puts a label under every step. Where the row is too narrow for that,
+`ui_step_progress_set_current_label_only(progress, true)` hides the per-step labels and
+shows one caption centred under the row, naming the step `ui_step_progress_caption_step()`
+picks: the active one, else the last completed, else the first. The caption follows
+`set_current()`, `set_completed()` and `set_label()`. The AMS operation sidebar turns it on
+for its horizontal stepper (a narrow portrait screen).
+
+Each step's state is an int subject the bar owns (0 pending, 1 active, 2 done, 3 failed),
+and its label a string subject; the step components bind them, so the setters only write
+subjects. A list XML already drives, like the guided calibration run's
+(`calibration_run_step_row`), uses the same `step_progress_step_v` row and
+`step_progress_dot` with its own subjects: no number, no connector, a ring while pending.
+
 ---
 
 ## Sensor Framework
 
-One singleton manager per sensor category, called directly (`Manager::instance()`). Headers live flat in `include/` (`*_sensor_manager.h`).
+One singleton manager per sensor category, each deriving `SensorManager` (`include/sensor_manager.h`) and called directly (`Manager::instance()`). Headers live flat in `include/` (`*_sensor_manager.h`).
 
 **Available managers:**
 - `AccelSensorManager` - ADXL345, LIS2DW, LIS3DH, MPU9250, ICM20948
@@ -332,9 +349,10 @@ One singleton manager per sensor category, called directly (`Manager::instance()
 - `ProbeSensorManager` - Z-probe tracking
 - `WidthSensorManager` - Filament diameter
 - `HumiditySensorManager` - Chamber humidity
+- `InputSensorManager` - `gcode_button` on/off inputs (doors, buttons) with Door/Other roles
 - `TemperatureSensorManager` - `temperature_sensor` / `temperature_fan` objects
 
-**Wiring:** discovery calls each manager's `discover()` / `discover_from_config()` from `src/printer/printer_discovery.cpp#init_subsystems_from_hardware` and the configfile discovery step; status frames reach every manager from `dispatch_status_frame()` (`src/application/moonraker_manager.cpp`).
+**Wiring:** discovery calls each manager's `discover()` then `load_settings()` from `src/printer/printer_discovery.cpp#init_subsystems_from_hardware`, and `rediscover_from_config()` runs `discover()` again on the managers that read config sections once `configfile.config` arrives; status frames reach every manager from `dispatch_status_frame()` (`src/printer/status_dispatch.cpp#dispatch_status_frame`). Every walk goes through `sensor_managers()`, so a new manager is one registry line. A new Klipper object of an existing kind is one row in `src/printer/hardware_object_table.cpp`. Full guide: `SENSOR_MANAGEMENT.md`.
 
 **Accessing state:** Sensors expose LVGL subjects for reactive binding.
 
@@ -366,17 +384,23 @@ const lv_font_t* font = theme_manager_get_font("font_body");
 ### Initialization (BEFORE lv_xml_create!)
 
 ```cpp
-// String
+helix::Subject subj;   // a member; &subj is the lv_subject_t* LVGL calls take
+
+// String (the buffer must outlive the Subject)
 static char buf[128];
-lv_subject_init_string(&subj, buf, NULL, sizeof(buf), "init");
+subj.init_string(buf, "init");
 lv_xml_register_subject(nullptr, "my_text", &subj);
 
 // Integer
-lv_subject_init_int(&subj, 0);
+subj.init_int(0);
 
 // Color
-lv_subject_init_color(&subj, lv_color_hex(0xFF0000));
+subj.init_color(lv_color_hex(0xFF0000));
 ```
+
+In panel code use the managed macros instead (`UI_MANAGED_SUBJECT_INT` and friends,
+`include/subject_managed_panel.h`): they init, publish to XML and register for cleanup in one
+line. Ownership rules: `docs/devel/THREADING.md` § "Subject ownership".
 
 ### XML Bindings
 
@@ -396,7 +420,7 @@ Subjects must be initialized BEFORE creating XML to ensure bindings find initial
 lv_xml_register_font(...);                    // 1. Fonts
 lv_xml_register_image(...);                   // 2. Images
 lv_xml_register_component_from_file(...);     // 3. Components (globals first!)
-lv_subject_init_*(...);                       // 4. Init subjects
+subject.init_*(...);                          // 4. Init subjects (helix::Subject)
 lv_xml_register_subject(...);                 // 5. Register subjects
 lv_xml_create(...);                           // 6. Create UI
 ```
@@ -497,7 +521,7 @@ Theme-aware markdown viewer registered as an XML custom widget. Wraps `lv_markdo
 - Theme-aware: colors pulled from design tokens automatically.
 - Initialize with `ui_markdown_init()` after `lv_xml_init()` and theme init.
 
-**Header:** `include/ui_markdown.h` | **Source:** `src/ui/ui_markdown.cpp`
+**Header:** `include/ui_markdown.h` | **Source:** `src/ui/components/ui_markdown.cpp`
 
 ---
 
@@ -527,10 +551,7 @@ Auto-detects screen aspect ratio and loads alternative XML layouts. Themes contr
 auto& lm = helix::LayoutManager::instance();
 lm.init(display_width, display_height);      // Auto-detect
 lm.set_override("ultrawide");                // Force layout
-
-std::string path = lm.resolve_xml_path("home_panel.xml");
-// Returns "ui_xml/ultrawide/home_panel.xml" if override exists,
-// otherwise "ui_xml/home_panel.xml"
+bool portrait = helix::is_portrait_layout(lm.type());  // what ui_is_portrait publishes
 ```
 
 | Layout | Detection | Example Screens |
@@ -552,15 +573,15 @@ CLI: `--layout ultrawide` | Config: `display.layout` in settings.json
 Versioned migration system for upgrading existing user configs on update.
 
 **Adding a migration:**
-1. Bump `CURRENT_CONFIG_VERSION` in `include/config.h`
-2. Write `migrate_vN_to_vM(json& config, const std::string& config_path)` in `src/system/config_migrations.cpp` (anonymous namespace)
+1. Bump `kCurrentConfigVersion` in `include/config.h`
+2. Write `migrate_vN_to_vM(json& config, const std::string& config_path)` in `src/settings/config_migrations.cpp` (anonymous namespace)
 3. Add `{M, migrate_vN_to_vM},` to the end of `kMigrations`
 4. Update `get_default_config()` if the new key needs a default for fresh installs
 5. Write tests in `tests/unit/test_config.cpp` with tags `[config][migration][versioning]`
 
 **Rules:** Migrations are append-only, idempotent, never overwrite user data, and log what they do.
 
-**Full docs:** [CONFIG_MIGRATION.md](CONFIG_MIGRATION.md) | **Key files:** `include/config.h`, `src/system/config_migrations.cpp`
+**Full docs:** [CONFIG_MIGRATION.md](CONFIG_MIGRATION.md) | **Key files:** `include/config.h`, `src/settings/config_migrations.cpp`
 
 ---
 
@@ -570,7 +591,7 @@ Unified modal system with RAII lifecycle, backdrop, stacking, and animations.
 
 ```cpp
 // Simple modal (no subclass):
-lv_obj_t* dialog = Modal::show("print_cancel_confirm_modal");
+lv_obj_t* dialog = helix::ui::ComponentModal::show_owned("print_cancel_confirm_modal");
 Modal::hide(dialog);
 
 // Confirmation dialog helper (helix::ui):
@@ -614,7 +635,7 @@ lv_subject_t* target = pts.get_active_extruder_target_subject();
 lv_subject_t* t1_temp = pts.get_extruder_temp_subject("extruder1");
 if (t1_temp) {
     int deci = lv_subject_get_int(t1_temp);   // 2053 = 205.3C
-    float degrees = helix::ui::temperature::deci_to_degrees_f(deci);
+    float degrees = helix::temperature_rules::deci_to_degrees_f(deci);
 }
 
 // Enumerate all extruders
@@ -673,30 +694,23 @@ add_observer(observe<int>(
 // <bind_flag_if_eq subject="tool_count" flag="hidden" ref_value="1"/>
 ```
 
-### Multi-Backend AMS Access
+### AMS Backend Access
 
 ```cpp
 #include "ams_state.h"
 
 auto& ams = AmsState::instance();
 
-// Number of filament system backends
-int count = ams.backend_count();
+// The printer's filament system, or nullptr when it has none
+AmsBackend* backend = ams.get_backend();
 
-// Access specific backend
-AmsBackend* primary = ams.get_backend(0);
-AmsBackend* secondary = ams.get_backend(1);
-
-// Per-backend slot subjects (for UI binding)
-lv_subject_t* color = ams.get_slot_color_subject(/*backend=*/1, /*slot=*/0);
-lv_subject_t* status = ams.get_slot_status_subject(/*backend=*/1, /*slot=*/0);
-
-// Switch active backend (updates all system-level subjects)
-ams.set_active_backend(1);
-
-// Observe backend count changes
-// <bind_flag_if_gt subject="backend_count" flag="hidden" ref_value="1"/>
+// Per-slot subjects; the token'd form hands out the lifetime observers must hold
+lv_subject_t* color = ams.get_slot_color_subject(/*slot=*/0);
+SubjectLifetime lt;
+lv_subject_t* status = ams.get_slot_status_subject(/*slot=*/0, lt);
 ```
+
+A printer has one filament system (FILAMENT_MANAGEMENT.md § "One Filament System per Printer").
 
 **Full docs:** [TOOL_ABSTRACTION.md](TOOL_ABSTRACTION.md), [MULTI_EXTRUDER_TEMPERATURE.md](MULTI_EXTRUDER_TEMPERATURE.md), [FILAMENT_MANAGEMENT.md](FILAMENT_MANAGEMENT.md)
 

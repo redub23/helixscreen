@@ -11,7 +11,7 @@
 using helix::mock::PrinterType;
 
 namespace {
-constexpr PrinterType ALL_TYPES[] = {
+constexpr PrinterType kAllTypes[] = {
     PrinterType::VORON_24,
     PrinterType::VORON_TRIDENT,
     PrinterType::CREALITY_K1,
@@ -27,29 +27,30 @@ constexpr PrinterType ALL_TYPES[] = {
     PrinterType::FLASHFORGE_AD5X,
     PrinterType::CREALITY_K2_PLUS,
     PrinterType::SNAPMAKER_U1,
+    PrinterType::FLASHFORGE_CREATOR5_AFC,
 };
 } // namespace
 
 TEST_CASE("Persona ids are unique and every type has a persona", "[mock][persona]") {
     std::set<std::string_view> ids;
-    for (const auto& p : helix::mock::PERSONAS) {
+    for (const auto& p : helix::mock::kPersonas) {
         CHECK(ids.insert(p.id).second);
         CHECK_FALSE(p.display_name.empty());
     }
-    for (PrinterType t : ALL_TYPES) {
+    for (PrinterType t : kAllTypes) {
         bool named = false;
-        for (const auto& p : helix::mock::PERSONAS)
+        for (const auto& p : helix::mock::kPersonas)
             named = named || p.type == t;
         INFO("PrinterType " << static_cast<int>(t));
         CHECK(named);
     }
-    CHECK(helix::mock::PERSONAS[0].id == "voron_24");
+    CHECK(helix::mock::kPersonas[0].id == "voron_24");
 }
 
 TEST_CASE("personas_one_per_type lists every type exactly once", "[mock][persona]") {
     const auto personas = helix::test::personas_one_per_type();
-    CHECK(personas.size() == std::size(ALL_TYPES));
-    for (PrinterType t : ALL_TYPES) {
+    CHECK(personas.size() == std::size(kAllTypes));
+    for (PrinterType t : kAllTypes) {
         INFO("PrinterType " << static_cast<int>(t));
         CHECK(std::count_if(personas.begin(), personas.end(),
                             [t](const auto* p) { return p->type == t; }) == 1);
@@ -77,7 +78,7 @@ TEST_CASE("resolve_persona: exact, case-sensitive match", "[mock][persona]") {
 TEST_CASE("persona_ids lists the table in order", "[mock][persona]") {
     const std::string ids = helix::mock::persona_ids();
     CHECK(ids.rfind("voron_24, voron_trident, ", 0) == 0);
-    for (const auto& p : helix::mock::PERSONAS) {
+    for (const auto& p : helix::mock::kPersonas) {
         CHECK(ids.find(std::string(p.id)) != std::string::npos);
     }
     CHECK(ids.find(", ,") == std::string::npos);
@@ -98,8 +99,23 @@ TEST_CASE("effective_mock_ams: explicit wins, else the persona default", "[mock]
     CHECK(effective_mock_ams(nullptr, "snapmaker_u1") == "snapmaker");
 }
 
+TEST_CASE("mock_real_lane_count: a product's mock builds the lanes it is sold with",
+          "[mock][persona][ams]") {
+    using helix::mock::mock_real_lane_count;
+    CHECK(mock_real_lane_count("quattro_box", 6) == 4);
+    CHECK(mock_real_lane_count("hh_night_owl", 4) == 2);
+    CHECK(mock_real_lane_count("afc_cfs", 8) == 4);
+    // One Box Turtle is built with two to eight lanes.
+    CHECK(mock_real_lane_count("afc", 1) == 2);
+    CHECK(mock_real_lane_count("afc", 6) == 6);
+    CHECK(mock_real_lane_count("hh_box_turtle", 12) == 8);
+    // A count the product leaves free passes through.
+    CHECK(mock_real_lane_count("ercf", 9) == 9);
+    CHECK(mock_real_lane_count("kms", 6) == 6);
+}
+
 TEST_CASE("A persona's own probe stands in for the default cartographer", "[mock][persona]") {
-    for (const auto& p : helix::mock::PERSONAS) {
+    for (const auto& p : helix::mock::kPersonas) {
         const auto d = helix::mock::descriptor(p.type);
         INFO(p.id);
         if (!d.probe.empty())

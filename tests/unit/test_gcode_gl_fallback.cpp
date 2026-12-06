@@ -20,44 +20,27 @@
 #include "../catch_amalgamated.hpp"
 
 using helix::gcode::gl_draw_error_is_fatal;
-using helix::gcode::GL_ERR_INVALID_OPERATION;
-using helix::gcode::GL_ERR_OUT_OF_MEMORY;
 using helix::gcode::gl_renderer_is_denylisted;
+using helix::gcode::kGlErrInvalidOperation;
+using helix::gcode::kGlErrOutOfMemory;
 
-TEST_CASE("gl_draw_error_is_fatal triggers fallback on out-of-memory", "[gcode][gl_fallback]") {
-    // GL_OUT_OF_MEMORY is the primary CB1/Mali fault signature — must fall back.
-    REQUIRE(gl_draw_error_is_fatal(GL_ERR_OUT_OF_MEMORY));
-    REQUIRE(gl_draw_error_is_fatal(0x0505)); // literal value guards against renumbering
-}
-
-TEST_CASE("gl_draw_error_is_fatal triggers fallback on invalid-operation", "[gcode][gl_fallback]") {
-    // GL_INVALID_OPERATION means the command stream is in a driver-rejected
-    // state; continuing to draw is unsafe.
-    REQUIRE(gl_draw_error_is_fatal(GL_ERR_INVALID_OPERATION));
+TEST_CASE("gl_draw_error_is_fatal falls back only on errors that leave the driver unsafe",
+          "[gcode][gl_fallback]") {
+    // GL_OUT_OF_MEMORY is the primary CB1/Mali fault signature, and
+    // GL_INVALID_OPERATION means a driver-rejected command stream: drawing on is
+    // unsafe. The literal GL ES values guard the header-only constants.
+    REQUIRE(kGlErrOutOfMemory == 0x0505u);
+    REQUIRE(kGlErrInvalidOperation == 0x0502u);
+    REQUIRE(gl_draw_error_is_fatal(0x0505));
     REQUIRE(gl_draw_error_is_fatal(0x0502));
-}
 
-TEST_CASE("gl_draw_error_is_fatal does NOT fall back on GL_NO_ERROR", "[gcode][gl_fallback]") {
-    // The common case — a healthy frame — must keep rendering in 3D. If this
-    // returned true the viewer would thrash to 2D on every frame.
-    REQUIRE_FALSE(gl_draw_error_is_fatal(0x0000)); // GL_NO_ERROR
-}
-
-TEST_CASE("gl_draw_error_is_fatal ignores non-fatal recoverable errors", "[gcode][gl_fallback]") {
-    // These errors indicate a programming mistake in the call, but the driver
-    // stays in a defined state and the next frame can recover — they must NOT
-    // permanently disable GPU rendering.
-    REQUIRE_FALSE(gl_draw_error_is_fatal(0x0500)); // GL_INVALID_ENUM
-    REQUIRE_FALSE(gl_draw_error_is_fatal(0x0501)); // GL_INVALID_VALUE
-    REQUIRE_FALSE(gl_draw_error_is_fatal(0x0506)); // GL_INVALID_FRAMEBUFFER_OPERATION
-}
-
-TEST_CASE("gl_draw_error_is_fatal constants match OpenGL ES values", "[gcode][gl_fallback]") {
-    // The predicate is header-only (no GL dependency) so it is testable on
-    // builds without ENABLE_GLES_3D. Pin the constants to the real GL ES
-    // numbers so a typo can never silently disable the guard.
-    REQUIRE(GL_ERR_OUT_OF_MEMORY == 0x0505u);
-    REQUIRE(GL_ERR_INVALID_OPERATION == 0x0502u);
+    // A healthy frame (GL_NO_ERROR) keeps 3D, or the viewer thrashes to 2D every
+    // frame; INVALID_ENUM, INVALID_VALUE and INVALID_FRAMEBUFFER_OPERATION leave the
+    // driver defined and the next frame recovers.
+    for (unsigned int err : {0x0000u, 0x0500u, 0x0501u, 0x0506u}) {
+        CAPTURE(err);
+        REQUIRE_FALSE(gl_draw_error_is_fatal(err));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -74,21 +57,15 @@ TEST_CASE("gl_renderer_is_denylisted matches known-bad Panfrost GPUs", "[gcode][
     // The exact GL_RENDERER strings from the crash reports.
     REQUIRE(gl_renderer_is_denylisted("Mali-G52 (Panfrost)"));
     REQUIRE(gl_renderer_is_denylisted("Mali-G31 (Panfrost)"));
-}
-
-TEST_CASE("gl_renderer_is_denylisted is case-insensitive", "[gcode][gl_fallback]") {
     // Driver casing varies across Mesa versions — the match must not depend on it.
     REQUIRE(gl_renderer_is_denylisted("PANFROST"));
     REQUIRE(gl_renderer_is_denylisted("panfrost"));
 }
 
-TEST_CASE("gl_renderer_is_denylisted rejects null and empty", "[gcode][gl_fallback]") {
+TEST_CASE("gl_renderer_is_denylisted allows known-good GPUs", "[gcode][gl_fallback]") {
     // glGetString(GL_RENDERER) can return nullptr on a broken context.
     REQUIRE_FALSE(gl_renderer_is_denylisted(nullptr));
     REQUIRE_FALSE(gl_renderer_is_denylisted(""));
-}
-
-TEST_CASE("gl_renderer_is_denylisted allows known-good GPUs", "[gcode][gl_fallback]") {
     // Software rasterizer and desktop GPUs render the 3D preview fine.
     REQUIRE_FALSE(gl_renderer_is_denylisted("llvmpipe (LLVM 15.0.0, 128 bits)"));
     REQUIRE_FALSE(gl_renderer_is_denylisted("Mesa Intel(R) UHD Graphics (ADL GT2)"));
@@ -177,13 +154,13 @@ TEST_CASE("Software refusal and the 3D draw denylist are independent",
 
 TEST_CASE("gpu_triangle_budget caps vc4 render drivers", "[gcode][gl_fallback]") {
     using helix::gcode::gpu_triangle_budget;
-    using helix::gcode::VC4_TRIANGLE_BUDGET;
+    using helix::gcode::kVc4TriangleBudget;
 
     // "vc4-drm" is the kernel driver symlink target on a Pi 3B render node.
-    REQUIRE(gpu_triangle_budget("vc4-drm") == VC4_TRIANGLE_BUDGET);
-    REQUIRE(gpu_triangle_budget("VC4-DRM") == VC4_TRIANGLE_BUDGET);
-    REQUIRE(gpu_triangle_budget("vc4") == VC4_TRIANGLE_BUDGET);
-    REQUIRE(VC4_TRIANGLE_BUDGET == 1'000'000);
+    REQUIRE(gpu_triangle_budget("vc4-drm") == kVc4TriangleBudget);
+    REQUIRE(gpu_triangle_budget("VC4-DRM") == kVc4TriangleBudget);
+    REQUIRE(gpu_triangle_budget("vc4") == kVc4TriangleBudget);
+    REQUIRE(kVc4TriangleBudget == 1'000'000);
 }
 
 TEST_CASE("gpu_triangle_budget leaves every other driver uncapped", "[gcode][gl_fallback]") {
@@ -194,6 +171,20 @@ TEST_CASE("gpu_triangle_budget leaves every other driver uncapped", "[gcode][gl_
     REQUIRE(gpu_triangle_budget("panfrost") == 0);
     REQUIRE(gpu_triangle_budget("") == 0);
     REQUIRE(gpu_triangle_budget(nullptr) == 0);
+}
+
+TEST_CASE("A measured render rate caps the build, whatever the driver", "[gcode][gl_fallback]") {
+    using helix::gcode::build_triangle_cap;
+    using helix::gcode::kVc4TriangleBudget;
+
+    // llvmpipe on a 4-core A76 measured ~1,500 triangles/ms behind a v3d render
+    // node: capped by the rate, though the driver rule leaves v3d uncapped.
+    CHECK(build_triangle_cap(1500.0f, "v3d") == 375'000);
+    // VC4's rate gives the cap the driver rule gives it.
+    CHECK(build_triangle_cap(4000.0f, "vc4-drm") == kVc4TriangleBudget);
+    // Nothing measured yet: the driver rule decides.
+    CHECK(build_triangle_cap(0.0f, "vc4-drm") == kVc4TriangleBudget);
+    CHECK(build_triangle_cap(0.0f, "v3d") == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -222,9 +213,12 @@ TEST_CASE("gpu_triangle_budget leaves every other driver uncapped", "[gcode][gl_
 #include "gcode_gles_renderer.h"
 #include "gcode_parser.h"
 
+#include <SDL.h>
+
 TEST_CASE("GLES init failure surfaces through render_failed", "[gcode][gl_fallback][1555]") {
+    const Uint32 video_before = SDL_WasInit(SDL_INIT_VIDEO);
     helix::gcode::GCodeGLESRenderer renderer;
-    const helix::gcode::ParsedGCodeFile empty_gcode;
+    const auto empty_gcode = std::make_shared<const helix::gcode::ParsedGCodeFile>();
     const helix::gcode::GCodeCamera camera;
 
     // render() attempts GL init first and returns before touching the layer
@@ -232,6 +226,8 @@ TEST_CASE("GLES init failure surfaces through render_failed", "[gcode][gl_fallba
     renderer.render(nullptr, empty_gcode, camera, nullptr);
 
     REQUIRE(renderer.render_failed());
+    // A failed init leaves SDL video as it found it, or later tests get an OS clipboard.
+    CHECK(SDL_WasInit(SDL_INIT_VIDEO) == video_before);
 }
 
 #endif // ENABLE_GLES_3D

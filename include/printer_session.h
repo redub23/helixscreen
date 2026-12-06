@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "ui_widget_ref.h"
+
 #include "async_lifetime_guard.h"
 #include "gcode_response_routing.h"
 #include "hardware_fingerprint.h"
@@ -34,6 +36,7 @@ struct SyncResult;
 
 namespace helix {
 struct CliArgs;
+class BedOccupancyState;
 class Config;
 class PanelFactory;
 class UpgradeBanner;
@@ -162,6 +165,7 @@ class PrinterSession {
     std::unique_ptr<MoonrakerManager> m_moonraker;
     std::unique_ptr<JobQueueState> m_job_queue_state;
     std::unique_ptr<PrintHistoryManager> m_history_manager;
+    std::unique_ptr<BedOccupancyState> m_bed_occupancy_state;
     std::unique_ptr<TemperatureHistoryManager> m_temp_history_manager;
     std::unique_ptr<PanelFactory> m_panels;
     std::unique_ptr<SubjectInitializer> m_subjects;
@@ -182,7 +186,7 @@ class PrinterSession {
     GcodeResponseRouting m_routing;
 
     lv_obj_t*& m_screen;
-    lv_obj_t* m_app_layout = nullptr;
+    helix::ui::WidgetRef m_app_layout;
     struct OverlayPanels {
         lv_obj_t* motion = nullptr;
         lv_obj_t* nozzle_temp = nullptr;
@@ -194,8 +198,7 @@ class PrinterSession {
 
     HardwareSetupPrompter m_prompter;
     /// This printer session's discoveries: a reconnect with the same hardware shape skips
-    /// the user-facing side effects (hardware validation toasts, targeted reconfig wizard,
-    /// telemetry snapshots).
+    /// the user-facing side effects (hardware prompts, telemetry snapshots).
     helix::HardwareChangeTracker m_hw_changes;
 };
 

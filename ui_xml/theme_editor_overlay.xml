@@ -4,281 +4,74 @@
 <!-- Theme Colors Editor Overlay - Secondary panel for detailed color editing -->
 <!-- Navigation: Settings → Appearance → Theme Colors → Edit Colors → (this) -->
 <component>
-  <view name="theme_editor_overlay" extends="overlay_panel" title="Edit Theme Colors" bg_color="#screen_bg">
+  <consts>
+    <px name="theme_roles_w_micro" value="190"/>
+    <px name="theme_roles_w_tiny" value="170"/>
+    <px name="theme_roles_w_small" value="180"/>
+    <px name="theme_roles_w_medium" value="190"/>
+    <px name="theme_roles_w_large" value="230"/>
+  </consts>
+  <styles>
+    <!-- Bound, never inline: an inline flex_flow would outrank both. -->
+    <style name="colors_stacked" layout="flex" flex_flow="column"/>
+    <style name="colors_beside" layout="flex" flex_flow="row"/>
+    <style name="roles_row" width="100%" height="content" layout="flex" flex_flow="row"/>
+    <style name="roles_column" width="#theme_roles_w" height="100%" layout="flex" flex_flow="column"/>
+    <style name="picker_below" width="100%" height="0"/>
+    <style name="picker_beside" width="0" height="100%"/>
+    <!-- 480x272 tightens every inset one step so the swatch grid and the
+         pinned action row share the 272px; the other tiers keep the standard
+         spacing. -->
+    <style name="editor_content" pad_left="#space_lg" pad_right="#space_lg" pad_bottom="#space_lg"/>
+    <style name="editor_content_micro" pad_left="#space_sm" pad_right="#space_sm" pad_bottom="#space_xs"/>
+    <style name="editor_swatches"
+           pad_left="#space_md" pad_right="#space_md" pad_top="#space_xs" pad_bottom="#space_sm" pad_gap="#space_xs"/>
+    <style name="editor_swatches_micro"
+           pad_left="#space_xs" pad_right="#space_xs" pad_top="0" pad_bottom="#space_xs" pad_gap="#space_xxs"/>
+  </styles>
+  <view name="theme_editor_overlay"
+        extends="overlay_panel" title="Edit Theme Colors" title_subject="theme_editor_title" bg_color="#screen_bg"
+        back_button_callback="on_theme_back_clicked">
+    <!-- The picker's Grid | Sliders switch. The selected role bar is the
+         readout (name, hex and color), so the picker shows none. Save is the
+         header's action; Reset and Save As New are behind the more button. -->
+    <overlay_panel-actions>
+      <header_action name="btn_theme_more" icon="dots_vertical" callback="on_theme_more_clicked"/>
+      <header_action name="btn_theme_save" text="Save" role="primary" callback="on_theme_save_clicked">
+        <bind_state_if_eq subject="theme_editor_dirty" state="disabled" ref_value="0"/>
+      </header_action>
+    </overlay_panel-actions>
+    <header_bar-header_content style_pad_gap="#space_sm">
+      <color_picker_tabs/>
+    </header_bar-header_content>
     <!-- Content Area - no padding, rows handle their own -->
-    <lv_obj name="overlay_content"
-            width="100%" flex_grow="1" style_pad_top="0" style_pad_left="#space_lg" style_pad_right="#space_lg"
-            style_pad_bottom="#space_lg" scrollable="true" flex_flow="column">
-      <!-- ================================================================== -->
-      <!-- THEME COLORS -->
-      <!-- ================================================================== -->
-      <setting_section_header title="THEME COLORS" icon="tune"/>
-      <lv_obj name="theme_swatch_list"
-              width="100%" height="content" scrollable="false" style_pad_left="#space_md" style_pad_right="#space_md"
-              style_pad_top="#space_xs" style_pad_bottom="#space_sm" flex_flow="column" style_pad_gap="#space_xs">
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_0"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#screen_bg" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_0_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_1"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#overlay_bg" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_1_desc"/>
-            </lv_obj>
-          </ui_card>
+    <overlay_panel-overlay_content style_pad_top="0" scrollable="true" flex_flow="column">
+      <bind_style_if_eq name="editor_content_micro" subject="ui_breakpoint" ref_value="0"/>
+      <bind_style_if_ge name="editor_content" subject="ui_breakpoint" ref_value="1"/>
+      <!-- The theme's 16 roles as color bars beside the picker (a column from the
+           small class up; a sideways row above it at 480x272). It fills the
+           view; the style properties follow below it. Tapping a bar edits that
+           role; the picker repaints it and the theme previews it live. -->
+      <lv_obj name="theme_colors"
+              width="100%" height="100%" style_bg_opa="0" style_border_width="0" scrollable="false" clickable="false">
+        <bind_style_if_eq name="colors_stacked" subject="ui_breakpoint" ref_value="0"/>
+        <bind_style_if_ge name="colors_beside" subject="ui_breakpoint" ref_value="1"/>
+        <bind_style_if_eq name="editor_swatches_micro" subject="ui_breakpoint" ref_value="0"/>
+        <bind_style_if_ge name="editor_swatches" subject="ui_breakpoint" ref_value="1"/>
+        <lv_obj name="theme_role_list"
+                style_pad_all="#space_xxs" style_pad_gap="#space_xs" style_bg_opa="0" style_border_width="0"
+                scrollable="true" scrollbar_mode="off" clickable="false">
+          <bind_style_if_eq name="roles_row" subject="ui_breakpoint" ref_value="0"/>
+          <bind_style_if_ge name="roles_column" subject="ui_breakpoint" ref_value="1"/>
+          <repeat count="16">
+            <theme_role_bar name="role_${i}" index="${i}"/>
+          </repeat>
         </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_2"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#card_bg" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_2_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_3"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#elevated_bg" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_3_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_4"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#border" style_bg_opa="255" style_border_width="1" style_border_color="#elevated_bg"
-                    style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_4_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_5"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#text" style_bg_opa="255" style_border_width="1" style_border_color="#elevated_bg"
-                    style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_5_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_6"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#text_muted" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_6_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_7"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#text_subtle" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_7_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_8"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#primary" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_8_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_9"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#secondary" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_9_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_10"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#tertiary" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_10_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_11"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#info" style_bg_opa="255" style_border_width="1" style_border_color="#elevated_bg"
-                    style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_11_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_12"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#success" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_12_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_13"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#warning" style_bg_opa="255" style_border_width="1"
-                    style_border_color="#elevated_bg" style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_13_desc"/>
-            </lv_obj>
-          </ui_card>
-        </lv_obj>
-        <lv_obj width="100%"
-                height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_14"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#danger" style_bg_opa="255" style_border_width="1" style_border_color="#elevated_bg"
-                    style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_14_desc"/>
-            </lv_obj>
-          </ui_card>
-          <ui_card width="0"
-                   height="content" flex_grow="1" flex_flow="row" style_pad_all="#space_xs" style_pad_gap="#space_xs"
-                   style_radius="#border_radius_small" style_flex_cross_place="center">
-            <lv_obj name="swatch_15"
-                    width="#theme_swatch_size" height="#theme_swatch_size" style_radius="#border_radius_small"
-                    style_bg_color="#focus" style_bg_opa="255" style_border_width="1" style_border_color="#elevated_bg"
-                    style_border_opa="80" scrollable="false" clickable="true">
-              <event_cb trigger="clicked" callback="on_theme_swatch_clicked"/>
-            </lv_obj>
-            <lv_obj width="0"
-                    height="content" flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
-                    scrollable="false">
-              <text_small bind_text="swatch_15_desc"/>
-            </lv_obj>
-          </ui_card>
+        <lv_obj name="theme_picker"
+                flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false"
+                clickable="false">
+          <bind_style_if_eq name="picker_below" subject="ui_breakpoint" ref_value="0"/>
+          <bind_style_if_ge name="picker_beside" subject="ui_breakpoint" ref_value="1"/>
         </lv_obj>
       </lv_obj>
       <!-- ================================================================== -->
@@ -288,46 +81,26 @@
 
       <setting_slider_row name="row_border_radius"
                           label="Border Radius" icon="cube" description="Corner roundness" min="0" max="7" value="3"
-                          min_icon="minus" max_icon="plus" callback="on_theme_property_changed"
-                          user_data="border_radius"/>
+                          value_subject="theme_editor_radius_name" value_format="%s" min_icon="minus" max_icon="plus"
+                          callback="on_theme_property_changed" user_data="border_radius"/>
 
       <setting_slider_row name="row_border_width"
                           label="Border Width" icon="ruler" description="Default border thickness" min="0" max="6"
-                          value="1" min_icon="minus" max_icon="plus" callback="on_theme_property_changed"
-                          user_data="border_width"/>
+                          value="1" value_subject="theme_editor_border_width" min_icon="minus" max_icon="plus"
+                          callback="on_theme_property_changed" user_data="border_width"/>
 
       <setting_slider_row name="row_border_opacity"
                           label="Border Opacity" icon="layers"
                           description="Border transparency (0 = invisible, 255 = solid)" min="0" max="255" value="128"
-                          min_icon="minus" max_icon="plus" callback="on_theme_property_changed"
-                          user_data="border_opacity"/>
+                          value_subject="theme_editor_border_opacity" min_icon="minus" max_icon="plus"
+                          callback="on_theme_property_changed" user_data="border_opacity"/>
 
       <setting_slider_row name="row_shadow_intensity"
                           label="Shadow Intensity" icon="animation" description="Drop shadow strength (0 = disabled)"
-                          min="0" max="50" value="0" min_icon="minus" max_icon="plus"
-                          callback="on_theme_property_changed" user_data="shadow"/>
+                          min="0" max="50" value="0" value_subject="theme_editor_shadow" min_icon="minus"
+                          max_icon="plus" callback="on_theme_property_changed" user_data="shadow"/>
 
-      <!-- ================================================================== -->
-      <!-- ACTION BUTTONS -->
-      <!-- ================================================================== -->
-      <lv_obj name="action_buttons"
-              width="100%" height="content" style_pad_left="#space_lg" style_pad_right="#space_lg"
-              style_pad_top="#space_lg" style_pad_bottom="#space_lg" flex_flow="row" style_pad_gap="#space_md"
-              scrollable="false">
+    </overlay_panel-overlay_content>
 
-        <ui_button name="btn_reset" height="#button_height" text="Reset" variant="secondary" flex_grow="1">
-          <event_cb trigger="clicked" callback="on_theme_reset_clicked"/>
-        </ui_button>
-
-        <ui_button name="btn_save_as" height="#button_height" text="Save As New" variant="secondary" flex_grow="1">
-          <event_cb trigger="clicked" callback="on_theme_save_as_clicked"/>
-        </ui_button>
-
-        <ui_button name="btn_save" height="#button_height" text="Save" variant="primary" flex_grow="1" disabled="true">
-          <event_cb trigger="clicked" callback="on_theme_save_clicked"/>
-        </ui_button>
-      </lv_obj>
-
-    </lv_obj>
   </view>
 </component>

@@ -9,12 +9,12 @@
  * - Download files from test assets regardless of working directory
  * - Upload files (mock always succeeds)
  * - Handle missing files with proper error callbacks
- *
- * TDD: These tests are written BEFORE the implementation is complete.
  */
 
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "moonraker_client_mock_spoolman.h"
+#include "moonraker_performance_source.h"
 #include "printer_state.h"
 
 #include <atomic>
@@ -28,9 +28,7 @@
 #include "../catch_amalgamated.hpp"
 
 using namespace helix;
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
 class MoonrakerAPIMockTestFixture {
   public:
@@ -45,9 +43,7 @@ class MoonrakerAPIMockTestFixture {
     std::unique_ptr<MoonrakerAPIMock> api_;
 };
 
-// ============================================================================
 // download_file Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerAPIMock download_file finds existing test file",
@@ -67,7 +63,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     REQUIRE(success_called.load());
     REQUIRE_FALSE(error_called.load());
     REQUIRE(downloaded_content.size() > 100); // Should have substantial content
-    // Verify it looks like G-code
     REQUIRE(downloaded_content.find("G") != std::string::npos);
 }
 
@@ -103,7 +98,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
         "gcodes", "some/nested/path/3DBenchy.gcode",
         [&](const std::string& content) {
             success_called.store(true);
-            // Verify we got actual content
             REQUIRE(content.size() > 100);
         },
         [&](const MoonrakerError&) { error_called.store(true); });
@@ -125,18 +119,13 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
 
     api_->transfers().download_file(
         "gcodes", "3DBenchy.gcode", [&](const std::string&) { success_called.store(true); },
-        [&](const MoonrakerError& err) {
-            // Log the error for debugging if this fails
-            INFO("download_file error: " << err.message);
-        });
+        [&](const MoonrakerError& err) { INFO("download_file error: " << err.message); });
 
     // Should succeed from project root or build/bin/
     REQUIRE(success_called.load());
 }
 
-// ============================================================================
 // download_file_partial Tests (Partial/Range Download)
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerAPIMock download_file_partial returns limited content",
@@ -144,10 +133,10 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     std::atomic<bool> success_called{false};
     std::atomic<bool> error_called{false};
     std::string downloaded_content;
-    constexpr size_t MAX_BYTES = 1000; // Only first 1KB
+    constexpr size_t kMaxBytes = 1000; // Only first 1KB
 
     api_->transfers().download_file_partial(
-        "gcodes", "3DBenchy.gcode", MAX_BYTES,
+        "gcodes", "3DBenchy.gcode", kMaxBytes,
         [&](const std::string& content) {
             downloaded_content = content;
             success_called.store(true);
@@ -157,7 +146,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     REQUIRE(success_called.load());
     REQUIRE_FALSE(error_called.load());
     // Content should be limited to max_bytes
-    REQUIRE(downloaded_content.size() <= MAX_BYTES);
+    REQUIRE(downloaded_content.size() <= kMaxBytes);
     // And should have some content
     REQUIRE(downloaded_content.size() > 0);
 }
@@ -167,9 +156,8 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "[mock][api][download][partial]") {
     std::atomic<bool> success_called{false};
     std::string downloaded_content;
-    constexpr size_t MAX_BYTES = 10 * 1024 * 1024; // 10MB limit (larger than file)
+    constexpr size_t kMaxBytes = 10 * 1024 * 1024; // 10MB limit (larger than file)
 
-    // First get full file size
     std::string full_content;
     api_->transfers().download_file(
         "gcodes", "3DBenchy.gcode", [&](const std::string& content) { full_content = content; },
@@ -179,7 +167,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
 
     // Now get with large limit - should return full content
     api_->transfers().download_file_partial(
-        "gcodes", "3DBenchy.gcode", MAX_BYTES,
+        "gcodes", "3DBenchy.gcode", kMaxBytes,
         [&](const std::string& content) {
             downloaded_content = content;
             success_called.store(true);
@@ -188,7 +176,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
 
     REQUIRE(success_called.load());
     // If file is smaller than limit, we get the whole thing
-    if (full_content.size() < MAX_BYTES) {
+    if (full_content.size() < kMaxBytes) {
         REQUIRE(downloaded_content == full_content);
     }
 }
@@ -219,29 +207,25 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "[mock][api][download][partial]") {
     std::string full_content;
     std::string partial_content;
-    constexpr size_t PARTIAL_SIZE = 500;
+    constexpr size_t kPartialSize = 500;
 
-    // Get full file
     api_->transfers().download_file(
         "gcodes", "3DBenchy.gcode", [&](const std::string& content) { full_content = content; },
         [](const MoonrakerError&) {});
 
-    REQUIRE(full_content.size() > PARTIAL_SIZE);
+    REQUIRE(full_content.size() > kPartialSize);
 
-    // Get partial file
     api_->transfers().download_file_partial(
-        "gcodes", "3DBenchy.gcode", PARTIAL_SIZE,
+        "gcodes", "3DBenchy.gcode", kPartialSize,
         [&](const std::string& content) { partial_content = content; },
         [](const MoonrakerError&) {});
 
     // Partial should match the beginning of full content
-    REQUIRE(partial_content.size() == PARTIAL_SIZE);
-    REQUIRE(full_content.substr(0, PARTIAL_SIZE) == partial_content);
+    REQUIRE(partial_content.size() == kPartialSize);
+    REQUIRE(full_content.substr(0, kPartialSize) == partial_content);
 }
 
-// ============================================================================
 // upload_file Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture, "MoonrakerAPIMock upload_file always succeeds",
                  "[mock][api][upload]") {
@@ -290,9 +274,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture, "MoonrakerAPIMock upload_file hand
     REQUIRE(success_called.load());
 }
 
-// ============================================================================
 // download_file_to_path Tests (Streaming Download)
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerAPIMock download_file_to_path creates file at destination",
@@ -307,7 +289,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     // file_size that races a std::remove.
     std::string dest_path = "/tmp/helix_test_download_" + std::to_string(getpid()) + ".gcode";
 
-    // Clean up any existing file
     std::remove(dest_path.c_str());
 
     api_->transfers().download_file_to_path(
@@ -322,11 +303,9 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     REQUIRE_FALSE(error_called.load());
     REQUIRE(received_path == dest_path);
 
-    // Verify file exists and has content
     REQUIRE(std::filesystem::exists(dest_path));
     REQUIRE(std::filesystem::file_size(dest_path) > 100);
 
-    // Clean up
     std::remove(dest_path.c_str());
 }
 
@@ -337,7 +316,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     std::string dest_path =
         "/tmp/helix_test_download_content_" + std::to_string(getpid()) + ".gcode";
 
-    // Clean up
     std::remove(dest_path.c_str());
 
     // First, get content via regular download_file
@@ -364,7 +342,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
 
     REQUIRE(content.str() == original_content);
 
-    // Clean up
     std::remove(dest_path.c_str());
 }
 
@@ -401,7 +378,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     std::string dest_path =
         "/tmp/helix_test_download_nested_" + std::to_string(getpid()) + ".gcode";
 
-    // Clean up
     std::remove(dest_path.c_str());
 
     // Path with nested directories should still find the file
@@ -413,13 +389,10 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     REQUIRE(std::filesystem::exists(dest_path));
     REQUIRE(std::filesystem::file_size(dest_path) > 100);
 
-    // Clean up
     std::remove(dest_path.c_str());
 }
 
-// ============================================================================
 // Edge Cases
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerAPIMock download_file handles null success callback",
@@ -431,7 +404,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
         api_->transfers().download_file("gcodes", "3DBenchy.gcode", nullptr,
                                         [&](const MoonrakerError&) { error_called.store(true); }));
 
-    // Verify no error occurred (file exists)
     REQUIRE_FALSE(error_called.load());
 }
 
@@ -445,7 +417,6 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
         "gcodes", "nonexistent.gcode", [&](const std::string&) { success_called.store(true); },
         nullptr));
 
-    // Verify success was not called (file doesn't exist)
     REQUIRE_FALSE(success_called.load());
 }
 
@@ -459,13 +430,10 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
         api_->transfers().upload_file("gcodes", "test.gcode", "G28", nullptr,
                                       [&](const MoonrakerError&) { error_called.store(true); }));
 
-    // Verify no error occurred (upload succeeds in mock)
     REQUIRE_FALSE(error_called.load());
 }
 
-// ============================================================================
 // JSON-RPC Handler Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerClientMock handles server.files.get_directory", "[mock][api][files]") {
@@ -482,8 +450,48 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
 
     REQUIRE(success_called.load());
     REQUIRE(received_response.contains("result"));
-    // Result should be an array of files
-    REQUIRE(received_response["result"].is_array());
+    // Moonraker's own shape: entries beside the disk's usage in bytes
+    const json& result = received_response["result"];
+    REQUIRE(result.is_object());
+    REQUIRE(result["files"].is_array());
+    REQUIRE(result["dirs"].is_array());
+    REQUIRE(result["disk_usage"]["total"].get<uint64_t>() > 0);
+    REQUIRE(result["disk_usage"]["free"].get<uint64_t>() <=
+            result["disk_usage"]["total"].get<uint64_t>());
+}
+
+TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
+                 "MoonrakerClientMock disk usage follows HELIX_MOCK_DISK_FREE_MB and parses",
+                 "[mock][api][files][performance]") {
+    setenv("HELIX_MOCK_DISK_FREE_MB", "300", 1);
+    json response;
+    client_.send_jsonrpc(
+        "server.files.get_directory", {{"path", "gcodes"}}, [&](json r) { response = r; },
+        [](const MoonrakerError&) {});
+    unsetenv("HELIX_MOCK_DISK_FREE_MB");
+
+    const auto usage = helix::perf::MoonrakerPerformanceSource::parse_disk_usage(response);
+    REQUIRE(usage.has_value());
+    CHECK(usage->free_mb == 300);
+    CHECK(usage->total_mb == 29 * 1024);
+}
+
+TEST_CASE_METHOD(MoonrakerAPIMockTestFixture, "MoonrakerClientMock file list keeps its entries",
+                 "[mock][api][files]") {
+    // The gcodes listing the file browser reads must survive the object shape.
+    std::vector<FileInfo> files;
+    bool done = false;
+    api_->files().get_directory(
+        "gcodes", "",
+        [&](const std::vector<FileInfo>& f) {
+            files = f;
+            done = true;
+        },
+        [](const MoonrakerError&) {});
+    REQUIRE(done);
+    for (const auto& f : files) {
+        CHECK_FALSE(f.filename.empty());
+    }
 }
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
@@ -499,9 +507,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     CHECK(reported == 2);
 }
 
-// ============================================================================
 // Simulation Frames as Method Callbacks
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerClientMock simulation delivers status frames to method callbacks",
@@ -535,9 +541,7 @@ TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
     CHECK(frames >= 2);
 }
 
-// ============================================================================
 // Config-Root Downloads
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerAPIMockTestFixture,
                  "MoonrakerAPIMock download_file_to_path serves the injected config root",

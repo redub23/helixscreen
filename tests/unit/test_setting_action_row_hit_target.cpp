@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "ui_update_queue.h"
-
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/sample_checks.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 
 #include "../catch_amalgamated.hpp"
@@ -37,7 +37,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     REQUIRE(info != nullptr);
     bool info_shown = true;
     for (lv_obj_t* o = info; o && o != row; o = lv_obj_get_parent(o))
-        info_shown = info_shown && !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+        info_shown = info_shown && !lv_obj_is_hidden(o);
     REQUIRE(info_shown == (breakpoint == 0));
     lv_area_t info_area;
     lv_obj_get_coords(info, &info_area);
@@ -45,22 +45,26 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     lv_area_t a;
     lv_obj_get_coords(row, &a);
     bool hit_info = false;
+    helix::test::SampleChecks samples;
+    std::size_t probed = 0;
     for (int32_t x = a.x1 + 1; x < a.x2; x += 4) {
         for (int32_t y = a.y1 + 1; y < a.y2; y += 4) {
             lv_point_t p{x, y};
             lv_obj_t* hit = lv_indev_search_obj(row, &p);
             const bool over_info = info_shown && x >= info_area.x1 && x <= info_area.x2 &&
                                    y >= info_area.y1 && y <= info_area.y2;
-            CAPTURE(x, y);
+            const std::string at = std::to_string(x) + "," + std::to_string(y);
+            ++probed;
             if (over_info) {
                 // The info button's own icon passes its press up to the button.
-                REQUIRE((hit == info || lv_obj_get_parent(hit) == info));
+                SAMPLE_REQUIRE(samples, (hit == info || lv_obj_get_parent(hit) == info), at);
                 hit_info = true;
             } else {
-                REQUIRE(hit == row);
+                SAMPLE_REQUIRE(samples, hit == row, at);
             }
         }
     }
+    samples.done(probed);
     CHECK(hit_info == info_shown);
 
     lv_obj_delete(row);

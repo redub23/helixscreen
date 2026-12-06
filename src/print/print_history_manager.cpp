@@ -3,10 +3,9 @@
 
 #include "print_history_manager.h"
 
-#include "ui_filename_utils.h"
-#include "ui_update_queue.h"
-
 #include "connection_staleness.h"
+#include "core/gcode_filename.h"
+#include "core/update_queue.h"
 #include "i_moonraker_api.h"
 #include "i_moonraker_client.h"
 #include "json_utils.h"
@@ -34,7 +33,6 @@ PrintHistoryManager::PrintHistoryManager(IMoonrakerAPI* api, IMoonrakerClient* c
 PrintHistoryManager::~PrintHistoryManager() {
     connection_observer_.reset();
 
-    // Unregister notification callbacks
     if (client_) {
         client_->unregister_method_callback("notify_history_changed", "PrintHistoryManager");
         client_->unregister_method_callback("notify_filelist_changed", "PrintHistoryManager");
@@ -384,6 +382,19 @@ void PrintHistoryManager::forget_printer() {
     notify_observers();
 }
 
+void PrintHistoryManager::forget_job(const std::string& job_id) {
+    auto it = std::find_if(cached_jobs_.begin(), cached_jobs_.end(),
+                           [&job_id](const PrintHistoryJob& j) { return j.job_id == job_id; });
+    if (it == cached_jobs_.end()) {
+        return;
+    }
+    cached_jobs_.erase(it);
+    spdlog::debug("[HistoryManager] Forgot deleted job {} ({} cached)", job_id,
+                  cached_jobs_.size());
+    build_filename_stats();
+    notify_observers();
+}
+
 // ============================================================================
 // Observer Pattern
 // ============================================================================
@@ -504,6 +515,7 @@ void PrintHistoryManager::adopt_original(PrintHistoryJob& job) {
     if (!original) {
         return;
     }
+    job.archive_plate = helix::gcode::rewritten_archive_plate(job.filename);
     job.filename = std::move(*original);
     job.from_rewrite = true;
 
@@ -533,10 +545,68 @@ void PrintHistoryManager::adopt_original(PrintHistoryJob& job) {
         },
         [this, token, filename, generation](const MoonrakerError&) {
             token.defer("PrintHistoryManager::original_missing", [this, filename, generation]() {
+                if (helix::gcode::is_3mf(filename) && api_) {
+                    // A printer that cannot read a .3mf has no metadata for
+                    // one; whether it is still there is the listing's answer.
+                    look_for_archive(filename, generation);
+                    return;
+                }
                 on_original_answered(filename, generation, OriginalFile{});
             });
         },
         /*silent=*/true);
+}
+
+void PrintHistoryManager::look_for_archive(const std::string& filename, uint64_t generation) {
+    const std::string dir = helix::gcode_dir_of(filename);
+    auto& waiting = archive_listings_[{generation, dir}];
+    waiting.push_back(filename);
+    if (waiting.size() > 1) {
+        return; // the listing under way answers it too
+    }
+    auto token = lifetime_.token();
+    api_->files().get_directory(
+        "gcodes", dir,
+        [this, token, dir, generation](const std::vector<FileInfo>& files) {
+            std::unordered_map<std::string, double> listed;
+            for (const auto& f : files) {
+                if (!f.is_dir) {
+                    listed[f.filename] = f.modified;
+                    listed[f.path] = f.modified;
+                }
+            }
+            token.defer("PrintHistoryManager::archive_listed",
+                        [this, dir, generation, listed = std::move(listed)]() {
+                            answer_archive_listing(dir, generation, &listed);
+                        });
+        },
+        [this, token, dir, generation](const MoonrakerError&) {
+            token.defer("PrintHistoryManager::archive_unlisted", [this, dir, generation]() {
+                answer_archive_listing(dir, generation, nullptr);
+            });
+        });
+}
+
+void PrintHistoryManager::answer_archive_listing(
+    const std::string& dir, uint64_t generation,
+    const std::unordered_map<std::string, double>* listed) {
+    const auto it = archive_listings_.find({generation, dir});
+    if (it == archive_listings_.end()) {
+        return;
+    }
+    const std::vector<std::string> waiting = std::move(it->second);
+    archive_listings_.erase(it);
+    for (const auto& filename : waiting) {
+        OriginalFile answer;
+        if (listed) {
+            const auto f = listed->find(helix::gcode::get_filename_basename(filename));
+            if (f != listed->end()) {
+                answer.exists = true;
+                answer.modified = f->second;
+            }
+        }
+        on_original_answered(filename, generation, std::move(answer));
+    }
 }
 
 void PrintHistoryManager::on_original_answered(const std::string& filename, uint64_t generation,
@@ -588,7 +658,6 @@ void PrintHistoryManager::build_filename_stats() {
 
         auto& stats = filename_stats_[basename];
 
-        // Count successes and failures
         if (job.status == PrintJobStatus::COMPLETED) {
             stats.success_count++;
         } else if (job.status == PrintJobStatus::CANCELLED || job.status == PrintJobStatus::ERROR) {
@@ -628,8 +697,7 @@ void PrintHistoryManager::notify_observers() {
     // itself via remove_observer() from its destructor. Re-check each pointer
     // against the live set before calling — a pointer no longer in observers_
     // has been removed and may now dangle, so calling through it is a
-    // use-after-free (debug bundle S52DJB5W: SIGSEGV at ~0x800020c during
-    // nav-away + reconnect).
+    // use-after-free.
     auto observers_copy = observers_;
     for (auto* cb : observers_copy) {
         if (std::find(observers_.begin(), observers_.end(), cb) == observers_.end()) {
@@ -675,10 +743,11 @@ void PrintHistoryManager::subscribe_to_notifications() {
 
     auto token = lifetime_.token();
 
-    // Bare expired() check on the bg thread is the L081 Mechanism C anti-pattern
-    // (detector hit on v0.99.60/ad5x telemetry). token.defer() runs its own
-    // expiration check atomically on the main thread, so the bg-side short-circuit
-    // gains nothing and trips the watchdog. Let defer handle it.
+    // No bare expired() check on the bg thread (the L081 Mechanism C
+    // anti-pattern): token.defer() runs its own expiration check atomically on
+    // the main thread, so a bg-side short-circuit gains nothing and trips the
+    // watchdog.
+    //
     // The notification carries the whole job it is announcing, so the common
     // case folds one record into the cache instead of re-pulling the list. The
     // refetch below is the fallback for a payload we cannot use: a foreign
@@ -693,8 +762,8 @@ void PrintHistoryManager::subscribe_to_notifications() {
             nlohmann::json job_json;
             if (const auto* payload = helix::json_util::notification_payload(data)) {
                 action = helix::json_util::safe_string(*payload, "action");
-                const auto job_it = payload->find("job");
-                if (job_it != payload->end() && job_it->is_object()) {
+                auto* job_it = helix::json_util::find_object(*payload, "job");
+                if (job_it != nullptr) {
                     job_json = *job_it;
                 }
             }
@@ -739,12 +808,12 @@ void PrintHistoryManager::subscribe_to_notifications() {
             std::string source_root;
             if (const auto* payload = helix::json_util::notification_payload(data)) {
                 action = helix::json_util::safe_string(*payload, "action");
-                const auto item_it = payload->find("item");
-                if (item_it != payload->end() && item_it->is_object()) {
+                auto* item_it = helix::json_util::find_object(*payload, "item");
+                if (item_it != nullptr) {
                     item_root = helix::json_util::safe_string(*item_it, "root");
                 }
-                const auto source_it = payload->find("source_item");
-                if (source_it != payload->end() && source_it->is_object()) {
+                auto* source_it = helix::json_util::find_object(*payload, "source_item");
+                if (source_it != nullptr) {
                     source_root = helix::json_util::safe_string(*source_it, "root");
                 }
             }

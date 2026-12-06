@@ -20,9 +20,7 @@
 #   - GCC/G++ and SDL2-dev (for native Linux builds)
 #   - rsync and SSH access
 
-# =============================================================================
 # Remote Build Configuration
-# =============================================================================
 
 # The build-hosts file has one parser, scripts/lib/build_hosts.sh, and make
 # asks it rather than reading the file itself. Each variable is read on first
@@ -40,23 +38,22 @@ REMOTE_SSH_TARGET = $(if $(REMOTE_USER),$(REMOTE_USER)@)$(REMOTE_HOST)
 
 # A remote target with no host stops before anything runs, in one line naming
 # the file. REMOTE_DIR is checked for every target that uses it: rsync --delete
-# to "$(REMOTE_HOST):/" is what an empty one would mean. remote-native and
-# remote-test go through scripts/remote-build.sh, which keeps its own clone.
+# to "$(REMOTE_HOST):/" is what an empty one would mean. A host given as a
+# candidate list is resolved by that first read, and a list where no candidate
+# answers reads as empty. remote-native and remote-test go through
+# scripts/remote-build.sh, which keeps its own clone and resolves the host
+# itself, so make never reads it for them.
 build_hosts_missing = $(error $(1) is not set: add $(1)=<value> to $(BUILD_HOSTS_FILE) (or export it))
-ifneq ($(filter remote-%,$(MAKECMDGOALS)),)
+ifneq ($(filter-out remote-native remote-test,$(filter remote-%,$(MAKECMDGOALS))),)
 ifeq ($(strip $(REMOTE_HOST)),)
 $(call build_hosts_missing,REMOTE_HOST)
 endif
-ifneq ($(filter-out remote-native remote-test,$(filter remote-%,$(MAKECMDGOALS))),)
 ifeq ($(strip $(REMOTE_DIR)),)
 $(call build_hosts_missing,REMOTE_DIR)
 endif
 endif
-endif
 
-# =============================================================================
 # Remote Sync Targets
-# =============================================================================
 
 .PHONY: remote-native remote-test remote-sync remote-fetch remote-fetch-full remote-clean remote-fetch-pi remote-fetch-ad5m remote-fetch-native remote-fetch-pi-full remote-fetch-ad5m-full
 
@@ -96,7 +93,7 @@ remote-sync:
 # Retrieves only final binaries (not object files) - use remote-fetch-full for everything
 remote-fetch:
 	@echo "$(CYAN)$(BOLD)Fetching binaries from $(REMOTE_SSH_TARGET):$(REMOTE_DIR)/build/...$(RESET)"
-	@mkdir -p build/pi/bin build/ad5m/bin build/bin
+	@mkdir -p build/pi/bin build/armv7/bin build/bin
 	rsync -avz --progress \
 		--exclude='*.o' \
 		--exclude='*.d' \
@@ -127,10 +124,10 @@ remote-fetch-pi:
 
 remote-fetch-ad5m:
 	@echo "$(CYAN)Fetching AD5M binaries from $(REMOTE_HOST)...$(RESET)"
-	@mkdir -p build/ad5m/bin
+	@mkdir -p build/armv7/bin
 	rsync -az \
-		$(REMOTE_SSH_TARGET):$(REMOTE_DIR)/build/ad5m/bin/ \
-		./build/ad5m/bin/
+		$(REMOTE_SSH_TARGET):$(REMOTE_DIR)/build/armv7/bin/ \
+		./build/armv7/bin/
 	@echo "$(GREEN)✓ AD5M binaries retrieved$(RESET)"
 
 remote-fetch-native:
@@ -154,8 +151,8 @@ remote-fetch-ad5m-full:
 	@echo "$(CYAN)Fetching full AD5M build from $(REMOTE_HOST)...$(RESET)"
 	@mkdir -p build/ad5m
 	rsync -az --info=progress2 \
-		$(REMOTE_SSH_TARGET):$(REMOTE_DIR)/build/ad5m/ \
-		./build/ad5m/
+		$(REMOTE_SSH_TARGET):$(REMOTE_DIR)/build/armv7/ \
+		./build/armv7/
 	@echo "$(GREEN)✓ Full AD5M build retrieved$(RESET)"
 
 # Clean remote build directory
@@ -164,9 +161,7 @@ remote-clean:
 	ssh $(REMOTE_SSH_TARGET) "cd $(REMOTE_DIR) && make clean"
 	@echo "$(GREEN)✓ Remote build cleaned$(RESET)"
 
-# =============================================================================
 # Remote Build Targets
-# =============================================================================
 
 # remote-sync deliberately excludes .git (submodule .gitignore files would drop
 # files the cross build needs), so NOTHING on the build host can resolve HEAD and
@@ -200,7 +195,7 @@ remote-ad5m: remote-sync
 	ELAPSED=$$((END_TIME - START_TIME)); \
 	echo "$(GREEN)✓ Remote build completed in $${ELAPSED}s$(RESET)"
 	@$(MAKE) --no-print-directory remote-fetch-ad5m
-	@echo "$(GREEN)$(BOLD)✓ AD5M build complete - binaries in build/ad5m/$(RESET)"
+	@echo "$(GREEN)$(BOLD)✓ AD5M build complete - binaries in build/armv7/$(RESET)"
 
 # Build native Linux on the remote host.
 #
@@ -229,9 +224,7 @@ remote-all: remote-sync
 	@$(MAKE) --no-print-directory remote-fetch
 	@echo "$(GREEN)$(BOLD)✓ All builds complete$(RESET)"
 
-# =============================================================================
 # Remote Status & Diagnostics
-# =============================================================================
 
 .PHONY: remote-status remote-ssh remote-linux-run
 
@@ -252,12 +245,12 @@ remote-status:
 	@echo "Docker status:"
 	@ssh $(REMOTE_SSH_TARGET) "docker info >/dev/null 2>&1 && echo '  ✓ Docker is running' || echo '  $(YELLOW)⚠ Docker not available$(RESET)'"
 	@ssh $(REMOTE_SSH_TARGET) "docker image inspect helixscreen/toolchain-pi >/dev/null 2>&1 && echo '  ✓ Pi toolchain image exists' || echo '  ○ Pi toolchain not built yet'"
-	@ssh $(REMOTE_SSH_TARGET) "docker image inspect helixscreen/toolchain-ad5m >/dev/null 2>&1 && echo '  ✓ AD5M toolchain image exists' || echo '  ○ AD5M toolchain not built yet'"
+	@ssh $(REMOTE_SSH_TARGET) "docker image inspect helixscreen/toolchain-armv7 >/dev/null 2>&1 && echo '  ✓ armv7 (AD5M + CC1) toolchain image exists' || echo '  ○ armv7 toolchain not built yet'"
 	@echo ""
 	@echo "Project directory:"
 	@ssh $(REMOTE_SSH_TARGET) "test -d $(REMOTE_DIR) && echo '  ✓ $(REMOTE_DIR) exists' || echo '  ○ $(REMOTE_DIR) not created yet'"
 	@ssh $(REMOTE_SSH_TARGET) "test -d $(REMOTE_DIR)/build/pi/bin && ls -la $(REMOTE_DIR)/build/pi/bin/*.screen 2>/dev/null | head -1 | awk '{print \"  Pi binary: \" \$$9 \" (\" \$$5 \" bytes)\"}' || echo '  ○ No Pi binaries'"
-	@ssh $(REMOTE_SSH_TARGET) "test -d $(REMOTE_DIR)/build/ad5m/bin && ls -la $(REMOTE_DIR)/build/ad5m/bin/*.screen 2>/dev/null | head -1 | awk '{print \"  AD5M binary: \" \$$9 \" (\" \$$5 \" bytes)\"}' || echo '  ○ No AD5M binaries'"
+	@ssh $(REMOTE_SSH_TARGET) "test -d $(REMOTE_DIR)/build/armv7/bin && ls -la $(REMOTE_DIR)/build/armv7/bin/*.screen 2>/dev/null | head -1 | awk '{print \"  AD5M binary: \" \$$9 \" (\" \$$5 \" bytes)\"}' || echo '  ○ No AD5M binaries'"
 
 # SSH into remote build host
 remote-ssh:
@@ -279,9 +272,7 @@ remote-linux-run:
 		wmctrl -r "LVGL" -e 0,100,100,-1,-1 2>/dev/null || true; \
 		wait $$SSH_PID
 
-# =============================================================================
 # Help
-# =============================================================================
 
 .PHONY: help-remote
 

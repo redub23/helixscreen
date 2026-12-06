@@ -24,22 +24,6 @@ struct Provider {
     nlohmann::json (*decision_params)(const PendingRequest& req, bool approve);
 };
 
-/// The notification's payload object, or nullptr.
-///
-/// Moonraker wraps every notification's event args in an array, so the object
-/// is params[0] and not params itself.
-const nlohmann::json* notification_payload(const nlohmann::json& msg) {
-    if (!msg.is_object()) {
-        return nullptr;
-    }
-    auto params = msg.find("params");
-    if (params == msg.end() || !params->is_array() || params->empty()) {
-        return nullptr;
-    }
-    const nlohmann::json& payload = (*params)[0];
-    return payload.is_object() ? &payload : nullptr;
-}
-
 /// Read a string member, tolerating the number a firmware may send instead.
 ///
 /// Snapmaker's own screen formats the request id back into the answer with
@@ -108,13 +92,13 @@ nlohmann::json snapmaker_decision_params(const PendingRequest& req, bool approve
     return params;
 }
 
-const Provider PROVIDERS[] = {
+const Provider kProviders[] = {
     {"Snapmaker", "notify_client_access", "server.client_manager.approve", parse_snapmaker,
      snapmaker_decision_params},
 };
 
 const Provider* provider_for_notification(const std::string& method) {
-    for (const Provider& p : PROVIDERS) {
+    for (const Provider& p : kProviders) {
         if (method == p.notification) {
             return &p;
         }
@@ -123,7 +107,7 @@ const Provider* provider_for_notification(const std::string& method) {
 }
 
 const Provider* provider_by_name(const std::string& name) {
-    for (const Provider& p : PROVIDERS) {
+    for (const Provider& p : kProviders) {
         if (name == p.name) {
             return &p;
         }
@@ -136,8 +120,8 @@ const Provider* provider_by_name(const std::string& name) {
 const std::vector<std::string>& notification_methods() {
     static const std::vector<std::string> methods = [] {
         std::vector<std::string> m;
-        m.reserve(std::size(PROVIDERS));
-        for (const Provider& p : PROVIDERS) {
+        m.reserve(std::size(kProviders));
+        for (const Provider& p : kProviders) {
             m.emplace_back(p.notification);
         }
         return m;
@@ -150,7 +134,7 @@ std::optional<PendingRequest> parse_request(const std::string& method, const nlo
     if (!provider) {
         return std::nullopt;
     }
-    const nlohmann::json* payload = notification_payload(msg);
+    const nlohmann::json* payload = json_util::notification_payload(msg);
     if (!payload) {
         spdlog::warn("[LanAuth] {} notification carried no payload object", provider->name);
         return std::nullopt;

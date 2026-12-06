@@ -18,11 +18,12 @@
 #include "ui_fan_control_overlay.h"
 #include "ui_nav_manager.h"
 #include "ui_panel_motion.h"
-#include "ui_update_queue.h"
 #include "ui_utils.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/widget_in_tree.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "led/ui_led_control_overlay.h"
 #include "printer_state.h"
 
@@ -45,7 +46,7 @@ namespace {
 /// Seed NavigationManager the way the app does: panel_stack_[0] holds the
 /// active root panel, which push_overlay() reads beneath each overlay.
 void seed_nav_panels(lv_obj_t* screen) {
-    std::array<lv_obj_t*, UI_PANEL_COUNT> panels{};
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
     for (auto& p : panels)
         p = lv_obj_create(screen);
     NavigationManager::instance().set_panels(panels.data());
@@ -119,8 +120,10 @@ TEST_CASE_METHOD(LVGLUITestFixture, "two callers opening the LED overlay share o
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "a fan overlay tree deleted out from under the singleton is rebuilt on next open",
+                 "a fan overlay tree closed or deleted under the singleton is rebuilt on next open",
                  "[overlays][fan_control][overlay-root-reuse]") {
+    const bool by_back = GENERATE(false, true);
+    CAPTURE(by_back);
     FreshOverlays fresh;
     state().fan_state().init_fans({"fan", "fan_generic chamber"});
     seed_nav_panels(test_screen());
@@ -131,8 +134,14 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     const size_t dials = FanControlOverlayTestAccess::dial_count(overlay);
     REQUIRE(dials > 0);
 
-    close_all();
-    lv_obj_delete(first);
+    if (by_back) {
+        NavigationManager::instance().go_back();
+        process_lvgl(600);
+        helix::ui::UpdateQueue::instance().drain();
+    } else {
+        close_all();
+        lv_obj_delete(first);
+    }
 
     // The dials point into the deleted tree; they must be gone before anything
     // (the next open's repopulate included) touches them.
@@ -142,7 +151,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     seed_nav_panels(test_screen());
     lv_obj_t* reopened = helix::open_fan_control_overlay(test_screen());
     REQUIRE(reopened != nullptr);
-    CHECK(lv_obj_is_valid(reopened));
+    CHECK(helix::test::widget_in_tree(reopened));
     CHECK(overlay.get_root() == reopened);
     lv_obj_t* container = FanControlOverlayTestAccess::fans_container(overlay);
     REQUIRE(container != nullptr);
@@ -168,7 +177,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     seed_nav_panels(test_screen());
     lv_obj_t* reopened = helix::open_led_control_overlay(test_screen());
     REQUIRE(reopened != nullptr);
-    CHECK(lv_obj_is_valid(reopened));
+    CHECK(helix::test::widget_in_tree(reopened));
     CHECK(get_led_control_overlay().get_root() == reopened);
     CHECK(lv_obj_find_by_name(reopened, "led_tab_row") != nullptr);
 }
@@ -308,4 +317,22 @@ TEST_CASE_METHOD(LVGLUITestFixture, "OverlayBase::show does not adopt the destro
     close_all();
     process_lvgl(100);
     CHECK(old_deletes == 1);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "fan overlay cleanup runs no queued callback",
+                 "[overlays][fan_control][drain_reentrancy]") {
+    FreshOverlays fresh;
+    state().fan_state().init_fans({"fan", "fan_generic chamber"});
+    seed_nav_panels(test_screen());
+    auto& overlay = get_fan_control_overlay();
+    REQUIRE(helix::open_fan_control_overlay(test_screen()) != nullptr);
+    REQUIRE(FanControlOverlayTestAccess::dial_count(overlay) > 0);
+
+    bool ran = false;
+    helix::ui::UpdateQueue::instance().queue("test::drain_canary", [&ran]() { ran = true; });
+    overlay.cleanup();
+    CHECK_FALSE(ran);
+    CHECK(FanControlOverlayTestAccess::dial_count(overlay) == 0);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(ran);
 }

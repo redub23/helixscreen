@@ -8,7 +8,8 @@
  * @brief Reusable multi-select list widget with checkboxes
  *
  * Provides a vertical list of clickable rows, each with a label and
- * right-aligned checkbox. Items are set imperatively. The widget itself
+ * right-aligned checkbox bound to the row's own int subject
+ * (multiselect_checked_<i>). Items are set imperatively. The widget itself
  * doesn't scroll — consumers wrap it in a scrollable container.
  *
  * Usage:
@@ -20,6 +21,7 @@
  *   multiselect.set_on_change([](const std::string& key, bool selected) { ... });
  */
 
+#include "helix/xml/indexed_subject_pool.h"
 #include "lvgl/lvgl.h"
 
 #include <functional>
@@ -36,6 +38,7 @@ struct MultiSelectItem {
     std::string key;       ///< Programmatic key (defaults to label if empty)
     std::string label;     ///< Display text
     bool selected = false; ///< Initial selection state
+    bool enabled = true;   ///< A disabled row shows dimmed and ignores taps
 };
 
 /**
@@ -60,7 +63,6 @@ class UiMultiselect {
     UiMultiselect(const UiMultiselect&) = delete;
     UiMultiselect& operator=(const UiMultiselect&) = delete;
 
-    // Movable
     UiMultiselect(UiMultiselect&& other) noexcept;
     UiMultiselect& operator=(UiMultiselect&& other) noexcept;
 
@@ -91,13 +93,9 @@ class UiMultiselect {
     /// Get keys of all selected items
     std::vector<std::string> get_selected_keys() const;
 
-    /// Get count of selected items
     size_t get_selected_count() const;
 
-    /// Select all items
     void select_all();
-
-    /// Deselect all items
     void deselect_all();
 
     /**
@@ -114,6 +112,28 @@ class UiMultiselect {
      */
     void set_on_change(MultiSelectCallback cb);
 
+    /**
+     * @brief Cap how many rows may be selected at once (0 = no cap)
+     *
+     * A tap past a cap of one moves the selection to the tapped row; past a
+     * larger cap it is ignored.
+     */
+    void set_max_selected(size_t max) {
+        max_selected_ = max;
+    }
+
+    /**
+     * @brief Head the list with a row that toggles every enabled row
+     *
+     * Takes effect at the next set_items(). Empty (the default) means no such
+     * row. The row is named "item_all", is not an item (item_count() and the
+     * selected keys never include it), and reads checked while every enabled
+     * row is selected.
+     */
+    void set_select_all_label(std::string label) {
+        select_all_label_ = std::move(label);
+    }
+
     /// Whether the widget is attached to a container
     bool is_attached() const {
         return container_ != nullptr;
@@ -129,18 +149,32 @@ class UiMultiselect {
         std::string key;
         std::string label;
         bool selected = false;
+        bool enabled = true;
         lv_obj_t* row = nullptr;
-        lv_obj_t* checkbox = nullptr;
+        size_t slot = 0;                // This row's multiselect_checked_<slot>
         UiMultiselect* owner = nullptr; // Back-pointer for static callback
     };
 
     lv_obj_t* container_ = nullptr;
     std::vector<std::unique_ptr<RowData>> rows_;
     MultiSelectCallback on_change_;
+    size_t max_selected_ = 0;
+    std::string select_all_label_;
 
-    lv_obj_t* create_row(const MultiSelectItem& item);
+    std::unique_ptr<RowData> all_row_;
+    /// multiselect_checked_<slot>: 1 while that row is selected. Held by pointer so the
+    /// widget stays movable.
+    std::unique_ptr<helix::xml::IndexedSubjectPool> checked_pool_ =
+        std::make_unique<helix::xml::IndexedSubjectPool>("multiselect_checked",
+                                                         helix::xml::IndexedSubjectPool::Type::Int);
+    size_t next_slot_ = 0;
+
+    /// A row for @p item, with a hairline under it when @p divider.
+    std::unique_ptr<RowData> build_row(const MultiSelectItem& item, bool divider);
+    void sync_all_row();
     void clear_rows();
-    void update_checkbox_visual(RowData* data);
+    /// Publishes @p data's selection to its checkbox's subject.
+    void publish_selected(RowData* data);
 
     static void on_row_clicked(lv_event_t* e);
 };

@@ -3,8 +3,9 @@
 
 #pragma once
 
+#include "core/text_io.h"
+#include "json_utils.h"
 #include "standard_macros.h"
-#include "text_io.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "hv/json.hpp"
+#include "hv/json.hpp" // JSON_HPP_OK: inline reader of the json
 
 namespace helix {
 namespace bed_mesh {
@@ -20,7 +21,7 @@ namespace bed_mesh {
 /// The profile Klipper stores a mesh in when BED_MESH_CALIBRATE names none.
 /// Klipper refuses `BED_MESH_PROFILE SAVE=default`, so a mesh only gets there by
 /// being probed there.
-inline constexpr const char* DEFAULT_PROFILE = "default";
+inline constexpr const char* kDefaultProfile = "default";
 
 /// What to send for a calibration the user named before probing, and where the
 /// finished mesh ends up.
@@ -78,12 +79,12 @@ struct CalibrationPlan {
 /// ` PROFILE=<name>` for a named profile, empty for the default one, which is
 /// what BED_MESH_CALIBRATE writes when given no profile.
 [[nodiscard]] inline std::string profile_arg(const std::string& name) {
-    return name == DEFAULT_PROFILE ? std::string() : " PROFILE=" + gcode_param_value(name);
+    return name == kDefaultProfile ? std::string() : " PROFILE=" + gcode_param_value(name);
 }
 
 /// Does Klipper refuse a `BED_MESH_PROFILE SAVE` under @p name?
 [[nodiscard]] inline bool save_is_refused_for(const std::string& name) {
-    return name == DEFAULT_PROFILE;
+    return name == kDefaultProfile;
 }
 
 /// Is @p line Klipper declining a `BED_MESH_PROFILE SAVE`? It says so on the
@@ -192,7 +193,7 @@ inline std::string named_profile(const std::string& command) {
         }
         plan.writes_profile = already;
     } else {
-        plan.writes_profile = DEFAULT_PROFILE;
+        plan.writes_profile = kDefaultProfile;
     }
 
     if (plan.writes_profile != name && !save_is_refused_for(name)) {
@@ -208,13 +209,13 @@ using StoredMeshes = std::map<std::string, nlohmann::json>;
 /// The stored profiles in a `bed_mesh` status object.
 [[nodiscard]] inline StoredMeshes stored_meshes_from_status(const nlohmann::json& bed_mesh) {
     StoredMeshes meshes;
-    if (!bed_mesh.is_object() || !bed_mesh.contains("profiles") ||
-        !bed_mesh["profiles"].is_object()) {
+    const nlohmann::json* profiles = json_util::find_object(bed_mesh, "profiles");
+    if (!profiles) {
         return meshes;
     }
-    for (const auto& [name, profile] : bed_mesh["profiles"].items()) {
-        meshes[name] = profile.is_object() && profile.contains("points") ? profile["points"]
-                                                                         : nlohmann::json();
+    for (const auto& [name, profile] : profiles->items()) {
+        const nlohmann::json* points = json_util::find_member(profile, "points");
+        meshes[name] = points ? *points : nlohmann::json();
     }
     return meshes;
 }
@@ -258,11 +259,11 @@ struct CalibrationCheck {
         }
         return {CalibrationOutcome::Copy, plan.writes_profile, plan.copy_to};
     }
-    if (plan.writes_profile != DEFAULT_PROFILE && changed(DEFAULT_PROFILE)) {
+    if (plan.writes_profile != kDefaultProfile && changed(kDefaultProfile)) {
         if (save_is_refused_for(plan.name)) {
-            return {CalibrationOutcome::Stored, {}, DEFAULT_PROFILE};
+            return {CalibrationOutcome::Stored, {}, kDefaultProfile};
         }
-        return {CalibrationOutcome::Copy, DEFAULT_PROFILE, plan.name};
+        return {CalibrationOutcome::Copy, kDefaultProfile, plan.name};
     }
     return {CalibrationOutcome::NotStored, {}, {}};
 }
@@ -279,7 +280,7 @@ profiles_replaced_by(const CalibrationPlan& plan, const std::vector<std::string>
         return std::find(stored.begin(), stored.end(), profile) != stored.end();
     };
     std::vector<std::string> replaced;
-    if (plan.name != DEFAULT_PROFILE && is_stored(plan.name)) {
+    if (plan.name != kDefaultProfile && is_stored(plan.name)) {
         replaced.push_back(plan.name);
     }
     if (plan.writes_profile != plan.name && is_stored(plan.writes_profile)) {

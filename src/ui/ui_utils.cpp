@@ -19,25 +19,23 @@
 #include <string>
 #include <unordered_set>
 
-// ============================================================================
 // Responsive Layout
-// ============================================================================
 
-lv_coord_t ui_get_header_content_padding() {
+int32_t ui_get_header_content_padding() {
     // Use unified space_* system - values are already responsive based on breakpoint
     // set during theme initialization (space_lg = 12/16/20px at small/medium/large)
     int32_t spacing = theme_manager_get_spacing("space_lg");
 
     // Fallback if theme not initialized (e.g., in unit tests)
-    constexpr int32_t DEFAULT_SPACE_LG = 16; // Medium breakpoint value
+    constexpr int32_t kDefaultSpaceLg = 16; // Medium breakpoint value
     if (spacing == 0) {
-        spacing = DEFAULT_SPACE_LG;
+        spacing = kDefaultSpaceLg;
     }
 
     return spacing;
 }
 
-lv_coord_t ui_get_responsive_header_height(lv_coord_t screen_height) {
+int32_t ui_get_responsive_header_height(int32_t screen_height) {
     // Responsive header heights for space efficiency:
     // Large/Medium (≥600px): 60px (comfortable)
     // Small (480-599px): 48px (compact)
@@ -52,9 +50,7 @@ lv_coord_t ui_get_responsive_header_height(lv_coord_t screen_height) {
     }
 }
 
-// ============================================================================
 // LED Icon Utilities
-// ============================================================================
 
 const char* ui_brightness_to_lightbulb_icon(int brightness) {
     // Clamp to valid range
@@ -91,9 +87,7 @@ const char* ui_brightness_to_lightbulb_icon(int brightness) {
     return "lightbulb_on"; // 100%
 }
 
-// ============================================================================
 // Owned user_data strings
-// ============================================================================
 
 namespace helix::ui {
 
@@ -180,9 +174,7 @@ const char* get_owned_user_string(lv_obj_t* obj) {
     return static_cast<const char*>(lv_obj_get_user_data(obj));
 }
 
-// ============================================================================
 // Input reset scoped to a subtree
-// ============================================================================
 
 namespace {
 
@@ -213,31 +205,7 @@ void reset_input_within(lv_obj_t* subtree) {
     }
 }
 
-// ============================================================================
 // Required widget lookups
-// ============================================================================
-
-namespace {
-std::atomic<bool> g_strict_ui_checks{false};
-} // namespace
-
-void set_strict_ui_checks(bool enabled) noexcept {
-    g_strict_ui_checks.store(enabled, std::memory_order_release);
-}
-
-bool strict_ui_checks() noexcept {
-    return g_strict_ui_checks.load(std::memory_order_acquire);
-}
-
-void report_ui_contract_breach(const char* message) {
-    spdlog::error("{}", message);
-#ifndef HELIX_RELEASE_BUILD
-    if (g_strict_ui_checks.load(std::memory_order_acquire)) {
-        std::fprintf(stderr, "\n[UI contract] STRICT MODE: %s\n", message);
-        std::abort();
-    }
-#endif
-}
 
 lv_obj_t* find_required(lv_obj_t* root, const char* name, const char* owner) {
     if (!root) {
@@ -262,22 +230,38 @@ static void child_overhang_cb(lv_event_t* e) {
     int32_t s = 0;
     for (uint32_t i = 0; i < lv_obj_get_child_count(obj); i++) {
         lv_obj_t* child = lv_obj_get_child(obj, i);
-        if (!lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN))
+        if (!lv_obj_is_hidden(child))
             s = std::max<int32_t>(s, lv_obj_get_ext_draw_size(child));
     }
     lv_event_set_ext_draw_size(e, s);
 }
 
 void pass_child_overhang(lv_obj_t* obj) {
-    lv_obj_add_flag(obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+    lv_obj_set_overflow_visible(obj, true);
     lv_obj_add_event_cb(obj, child_overhang_cb, LV_EVENT_REFR_EXT_DRAW_SIZE, nullptr);
 }
 
 void refresh_overhang_chain(lv_obj_t* child) {
     lv_obj_refresh_ext_draw_size(child);
-    for (lv_obj_t* p = lv_obj_get_parent(child);
-         p && lv_obj_has_flag(p, LV_OBJ_FLAG_OVERFLOW_VISIBLE); p = lv_obj_get_parent(p))
+    for (lv_obj_t* p = lv_obj_get_parent(child); p && lv_obj_is_overflow_visible(p);
+         p = lv_obj_get_parent(p))
         lv_obj_refresh_ext_draw_size(p);
+}
+
+static void clear_slot_cb(lv_event_t* e) {
+    auto* slot = static_cast<lv_obj_t**>(lv_event_get_user_data(e));
+    if (slot && *slot == lv_event_get_target_obj(e)) {
+        *slot = nullptr;
+    }
+}
+
+void store_until_deleted(lv_obj_t** slot, lv_obj_t* obj) {
+    *slot = obj;
+    if (obj) {
+        lv_obj_remove_event_cb_with_user_data(obj, clear_slot_cb, slot);
+        // DECLARATIVE_OK: LV_EVENT_DELETE cleanup has no declarative equivalent.
+        lv_obj_add_event_cb(obj, clear_slot_cb, LV_EVENT_DELETE, slot);
+    }
 }
 
 } // namespace helix::ui

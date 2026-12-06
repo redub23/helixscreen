@@ -5,13 +5,18 @@
 <!-- Quick Actions, system info, and progressive disclosure sections -->
 <component>
   <view name="ams_device_operations"
-        extends="overlay_panel" title="Multi-Filament System Management" bg_color="#screen_bg">
+        extends="overlay_panel" z_offset_save_subject="" title="Multi-Filament System Management" bg_color="#screen_bg">
     <!-- Content Area (scrollable) -->
-    <lv_obj name="overlay_content"
-            width="100%" flex_grow="1" style_pad_all="#space_md" scrollable="true" flex_flow="column"
-            style_pad_gap="#space_md">
+    <overlay_panel-overlay_content style_pad_all="#space_md"
+                                   scrollable="true" flex_flow="column" style_pad_gap="#space_md">
       <!-- System info line (e.g. "System: AFC · v1.2.3") -->
       <text_muted name="system_info_label" width="100%" bind_text="ams_device_ops_system_info"/>
+      <!-- The nozzle size of each head lives with the machine's other toolhead settings -->
+      <setting_group name="toolhead_settings_group">
+        <setting_action_row name="row_toolhead_settings"
+                            label="Toolhead settings" icon="nozzle" bind_description="toolhead_settings_summary"
+                            description_min_bp="0" callback="on_ams_device_ops_toolhead_settings"/>
+      </setting_group>
       <!-- ================================================================== -->
       <!-- Card 1: Quick Actions & Behavior                                    -->
       <!-- ================================================================== -->
@@ -29,16 +34,18 @@
         <lv_obj name="action_buttons_row"
                 width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_sm"
                 scrollable="false">
-          <!-- Home Button. SIZE_OK: 44 is this row's button height; no button_height ladder has 44 at medium. -->
-          <ui_button name="btn_home" height="44" icon="home" text="Home" flex_grow="1">
+          <!-- Home Button -->
+          <ui_button name="btn_home" icon="home" text="Home" flex_grow="1">
+            <bind_state_if_eq subject="ams_device_ops_can_home" state="disabled" ref_value="0"/>
             <event_cb trigger="clicked" callback="on_ams_device_ops_home"/>
           </ui_button>
           <!-- Recover Button -->
-          <ui_button name="btn_recover" height="44" icon="refresh" text="Recover" flex_grow="1">
+          <ui_button name="btn_recover" icon="refresh" text="Recover" flex_grow="1">
+            <bind_state_if_eq subject="ams_device_ops_can_recover" state="disabled" ref_value="0"/>
             <event_cb trigger="clicked" callback="on_ams_device_ops_recover"/>
           </ui_button>
-          <!-- Abort Button. SIZE_OK: same 44px action-row height. -->
-          <ui_button name="btn_abort" height="44" icon="stop" text="Abort" flex_grow="1">
+          <!-- Abort Button -->
+          <ui_button name="btn_abort" icon="stop" text="Abort" flex_grow="1">
             <bind_state_if_eq subject="ams_device_ops_can_abort" state="disabled" ref_value="0"/>
             <event_cb trigger="clicked" callback="on_ams_device_ops_abort"/>
           </ui_button>
@@ -50,32 +57,20 @@
                 width="100%" height="content" style_pad_all="0" style_layout="flex" style_flex_flow="column"
                 scrollable="false">
           <bind_flag_if_eq subject="ams_device_ops_supports_bypass" flag="hidden" ref_value="0"/>
-          <!-- Virtual toggle (no hardware sensor) -->
-          <lv_obj name="bypass_virtual_row"
-                  width="100%" height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="space_between"
-                  style_flex_cross_place="center">
+          <!-- Virtual toggle (no hardware sensor). Checked state follows the
+               live ams_bypass_active subject (the one AmsState publishes from the
+               backends), not an overlay-local snapshot: the enable can complete
+               asynchronously behind an unload-first chain, and a snapshot written
+               optimistically on "success" reports a fire-and-forget gcode as done.
+               Dims while a job owns the toolhead, same binding as
+               panel_widget_bypass.xml; the shared controller still enforces that
+               guard on every tap. -->
+          <setting_toggle_row name="bypass_virtual_row"
+                              label="Bypass Mode" icon="arrow_left_right"
+                              description="Feed filament directly to extruder" subject="ams_bypass_active"
+                              callback="on_ams_device_ops_bypass_toggled" moves_machine="true">
             <bind_flag_if_eq subject="ams_device_ops_hw_bypass_sensor" flag="hidden" ref_value="1"/>
-            <lv_obj height="content"
-                    style_pad_all="0" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
-                    scrollable="false" flex_grow="1">
-              <icon src="arrow_left_right" size="sm" variant="secondary"/>
-              <lv_obj height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-                <text_body text="Bypass Mode"/>
-                <text_small text="Feed filament directly to extruder"/>
-              </lv_obj>
-            </lv_obj>
-            <!-- Checked state follows the live ams_bypass_active subject (the
-                 one AmsState publishes from the backends), not an overlay-local
-                 snapshot: the enable can complete asynchronously behind an
-                 unload-first chain, and a snapshot written optimistically on
-                 "success" reports a fire-and-forget gcode as done. Dims while a
-                 job owns the toolhead, same binding as panel_widget_bypass.xml;
-                 the shared controller still enforces that guard on every tap. -->
-            <ui_switch name="bypass_toggle" size="small" moves_machine="true">
-              <bind_state_if_eq subject="ams_bypass_active" state="checked" ref_value="1"/>
-              <event_cb trigger="value_changed" callback="on_ams_device_ops_bypass_toggled"/>
-            </ui_switch>
-          </lv_obj>
+          </setting_toggle_row>
           <!-- Hardware sensor indicator (read-only) -->
           <lv_obj name="bypass_hw_row"
                   width="100%" height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="space_between"
@@ -90,32 +85,18 @@
                 <text_small text="Controlled by hardware sensor"/>
               </lv_obj>
             </lv_obj>
-            <status_pill name="bypass_status_pill" text="Inactive" variant="muted"/>
+            <status_pill name="bypass_active_pill" text="Active" variant="success">
+              <bind_flag_if_eq subject="ams_bypass_active" flag="hidden" ref_value="0"/>
+            </status_pill>
+            <status_pill name="bypass_inactive_pill" text="Inactive" variant="muted">
+              <bind_flag_if_eq subject="ams_bypass_active" flag="hidden" ref_value="1"/>
+            </status_pill>
           </lv_obj>
         </lv_obj>
         <!-- Auto-Heat Info Row (shown when supported) -->
-        <lv_obj name="auto_heat_row"
-                width="100%" height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="start"
-                style_flex_cross_place="center" style_pad_gap="#space_sm">
+        <setting_info_row name="auto_heat_row" label="Auto-Heat on Load" icon="fire" value="On">
           <bind_flag_if_eq subject="ams_device_ops_supports_auto_heat" flag="hidden" ref_value="0"/>
-          <!-- Left side: Icon -->
-          <icon src="fire" size="sm" variant="secondary"/>
-          <!-- Middle: Label/Description -->
-          <lv_obj height="content"
-                  style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false" flex_grow="1">
-            <text_body text="Auto-Heat on Load"/>
-            <text_small text="Extruder heats automatically based on material"/>
-          </lv_obj>
-          <!-- Right side: Status indicator -->
-          <icon src="check_circle" size="sm" variant="primary"/>
-        </lv_obj>
-        <!-- AFC Unload-After-Print toggle (AFC backends only) -->
-        <setting_toggle_row name="row_afc_unload_after_print"
-                            label="Unloads After Print" icon="filament"
-                            description="AFC retracts filament from the toolhead at end of print"
-                            subject="afc_unload_after_print" callback="on_ams_afc_unload_after_print_toggled">
-          <bind_flag_if_eq subject="ams_device_ops_unload_after_print_configurable" flag="hidden" ref_value="0"/>
-        </setting_toggle_row>
+        </setting_info_row>
         <!-- Keep the bypass spool on the Multi-Filament panel even when bypass
              is disengaged. AFC publishes a virtual bypass whether or not one is
              wired, so the node is hidden by default (AFC backends only). -->
@@ -125,32 +106,36 @@
                             subject="ams_always_show_bypass_spool" callback="on_ams_always_show_bypass_spool_toggled">
           <bind_flag_if_eq subject="ams_device_ops_bypass_is_virtual" flag="hidden" ref_value="0"/>
         </setting_toggle_row>
-        <!-- Retention across eject: keep the previously assigned spool details
-             so reloading the same spool after maintenance needs no re-selection
-             (default on). Turn off to start fresh whenever a lane empties.
-             Meaningful on systems whose firmware reports spool ids per lane
-             (AFC, Happy Hare); other systems clear on a detected spool swap
-             regardless of this toggle. When the firmware retains spools itself
-             (AFC's per-lane remember_spool = true everywhere) it keeps
-             reporting the spool id across ejects, so this toggle has no
-             observable effect — it is shown disabled with the note below
-             instead of silently lying. -->
+        <!-- Retention across eject: whether the lane record keeps the spool's
+             details when the lane empties. HelixScreen's setting (default on)
+             applies only where its lane record is a lane's only identity. Firmware
+             with its own per-lane setting owns it instead: that switch shows and
+             writes the firmware's setting, so every client of the printer agrees. -->
         <setting_toggle_row name="row_ams_keep_spool_info_on_eject"
                             label="Keep Spool Info on Eject" icon="filament"
                             description="Remember slot spool details across an eject"
-                            subject="ams_keep_spool_info_on_eject" callback="on_ams_keep_spool_info_toggled"
-                            disabled="ams_device_ops_printer_retains_spool_info">
-          <bind_flag_if_eq subject="ams_device_ops_reports_spool_ids" flag="hidden" ref_value="0"/>
+                            subject="ams_keep_spool_info_on_eject" callback="on_ams_keep_spool_info_toggled">
+          <bind_flag_if_eq subject="ams_device_ops_record_only_identity" flag="hidden" ref_value="0"/>
         </setting_toggle_row>
-        <text_small name="label_printer_retains_note"
-                    text="AFC's remember_spool is retaining spool info in firmware; that takes precedence over this toggle"
-                    style_text_color="#text_subtle">
-          <bind_flag_if_eq subject="ams_device_ops_printer_retains_spool_info" flag="hidden" ref_value="0"/>
-          <bind_flag_if_eq subject="ams_device_ops_reports_spool_ids" flag="hidden" ref_value="0"/>
-        </text_small>
+        <setting_toggle_row name="row_ams_firmware_keeps_spool_info"
+                            label="Keep Spool Info on Eject" icon="filament"
+                            description="Remember slot spool details across an eject"
+                            subject="ams_device_ops_printer_retains_spool_info"
+                            callback="on_ams_firmware_keep_spool_info_toggled">
+          <bind_flag_if_eq subject="ams_device_ops_firmware_owns_spool_retention" flag="hidden" ref_value="0"/>
+        </setting_toggle_row>
+        <!-- Link a lane to the Spoolman spool its tag names when the spool is
+             seated (default on). Shown where a tag can name a spool and
+             Spoolman is configured. -->
+        <setting_toggle_row name="row_ams_tag_links_spoolman"
+                            label="Link Spools from Tags" icon="filament"
+                            description="Link a slot to the Spoolman spool its tag names"
+                            subject="ams_tag_links_spoolman" callback="on_ams_tag_links_spoolman_toggled">
+          <bind_flag_if cond="ams_device_ops_tags_name_spools and printer_has_spoolman" flag="hidden" invert="true"/>
+        </setting_toggle_row>
         <!-- Offer the bypass controls on a machine whose firmware reports none.
-             Shown only while the firmware says no, so it stays available for the
-             user to switch back off. Happy Hare defaults [mmu_machine] has_bypass
+             Shown only while the firmware says no and the system could act on
+             a yes, so it stays available for the user to switch back off. Happy Hare defaults [mmu_machine] has_bypass
              to 0 for mmu_vendor "Other" (a Qidi Box reports exactly that), yet
              its select_bypass() never checks the flag — MMU_SELECT_BYPASS
              deselects the gear steppers and reports gate -2 either way. -->
@@ -158,89 +143,30 @@
                             label="Enable Bypass Controls" icon="source_branch"
                             description="Firmware reports no bypass. Enable if you feed filament straight to the extruder"
                             subject="ams_force_bypass_controls" callback="on_ams_force_bypass_controls_toggled">
-          <bind_flag_if_eq subject="ams_device_ops_fw_supports_bypass" flag="hidden" ref_value="1"/>
+          <bind_flag_if_eq subject="ams_device_ops_bypass_override_offered" flag="hidden" ref_value="0"/>
         </setting_toggle_row>
-        <!-- QIDI Box eject distance (QIDI backends only) -->
-        <lv_obj name="row_qidi_eject_distance"
-                width="100%" height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm"
-                scrollable="false">
-          <bind_flag_if_eq subject="ams_device_ops_is_qidi" flag="hidden" ref_value="0"/>
-          <!-- Header: icon + label/description + current value -->
-          <lv_obj width="100%"
-                  height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="space_between"
-                  style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false">
-            <lv_obj height="content"
-                    style_pad_all="0" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
-                    scrollable="false" flex_grow="1">
-              <icon src="filament" size="sm" variant="secondary"/>
-              <lv_obj height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-                <text_body text="Eject Distance"/>
-                <text_small text="How far filament is pushed back into the box on eject (mm)"/>
-              </lv_obj>
-            </lv_obj>
-            <text_body name="qidi_eject_distance_label" bind_text="ams_device_ops_qidi_eject_distance_display"/>
-          </lv_obj>
-          <!-- Slider -->
-          <lv_obj width="100%"
-                  height="#input_height" style_pad_left="#space_md" style_pad_right="#space_md" scrollable="false"
-                  flex_flow="row" style_flex_cross_place="center">
-            <text_small width="40" text="100"/>
-            <lv_slider name="qidi_eject_distance_slider"
-                       flex_grow="1" min_value="100" max_value="2000" value="878" style_margin_left="#space_sm"
-                       style_margin_right="#space_sm">
-              <event_cb trigger="released" callback="on_ams_qidi_eject_distance_changed"/>
-            </lv_slider>
-            <text_small width="40" text="2000"/>
-          </lv_obj>
-        </lv_obj>
-        <!-- QIDI Box eject velocity (QIDI backends only) -->
-        <lv_obj name="row_qidi_eject_velocity"
-                width="100%" height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm"
-                scrollable="false">
-          <bind_flag_if_eq subject="ams_device_ops_is_qidi" flag="hidden" ref_value="0"/>
-          <!-- Header: icon + label/description + current value -->
-          <lv_obj width="100%"
-                  height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="space_between"
-                  style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false">
-            <lv_obj height="content"
-                    style_pad_all="0" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
-                    scrollable="false" flex_grow="1">
-              <icon src="filament" size="sm" variant="secondary"/>
-              <lv_obj height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-                <text_body text="Eject Velocity"/>
-                <text_small text="Speed used to push filament out of the box (mm/s)"/>
-              </lv_obj>
-            </lv_obj>
-            <text_body name="qidi_eject_velocity_label" bind_text="ams_device_ops_qidi_eject_velocity_display"/>
-          </lv_obj>
-          <!-- Slider -->
-          <lv_obj width="100%"
-                  height="#input_height" style_pad_left="#space_md" style_pad_right="#space_md" scrollable="false"
-                  flex_flow="row" style_flex_cross_place="center">
-            <text_small width="40" text="10"/>
-            <lv_slider name="qidi_eject_velocity_slider"
-                       flex_grow="1" min_value="10" max_value="300" value="100" style_margin_left="#space_sm"
-                       style_margin_right="#space_sm">
-              <event_cb trigger="released" callback="on_ams_qidi_eject_velocity_changed"/>
-            </lv_slider>
-            <text_small width="40" text="300"/>
-          </lv_obj>
-        </lv_obj>
+        <!-- Endless Spool on/off, for every backend whose firmware takes the
+             switch. Checked follows the backend's reported state, not the tap. -->
+        <setting_toggle_row name="row_endless_spool"
+                            label="Endless Spool" icon="infinity"
+                            description="Switch to a matching spool when one runs out" subject="ams_endless_spool_on"
+                            callback="on_ams_endless_spool_toggled">
+          <bind_flag_if_eq subject="ams_endless_spool_switchable" flag="hidden" ref_value="0"/>
+        </setting_toggle_row>
         <!-- Reset Endless Spool failover (shown only on backends whose
              endless-spool mapping the UI may write — AFC per-slot edges,
              single-unit Happy Hare groups, and the mock. Read-only systems
              like CFS and AD5X IFS hide the row). The base reset_endless_spool()
              loops set_endless_spool_backup(slot, -1) over every slot; Happy
-             Hare overrides it with MMU_ENDLESS_SPOOL RESET=1. Wipes ALL failover
+             Hare overrides it with MMU_ENDLESS_SPOOL RESET=1. Wipes ALL endless-spool
              config, so the tap opens a confirmation modal rather than firing
              immediately. -->
         <setting_action_row name="row_reset_endless_spool"
-                            label="Reset Endless Spool" icon="restart"
-                            description="Clear all spool failover assignments"
+                            label="Reset Endless Spool" icon="restart" description="Clear every Endless Spool backup"
                             callback="on_ams_reset_endless_spool_clicked">
           <bind_flag_if_eq subject="ams_device_ops_can_reset_endless_spool" flag="hidden" ref_value="0"/>
         </setting_action_row>
-        <!-- Status Row -->
+        <!-- Status Row: the live AMS narration, the same line the AMS panel shows -->
         <lv_obj name="status_row"
                 width="100%" height="content" style_pad_all="0" flex_flow="row" style_flex_main_place="start"
                 style_flex_cross_place="center" style_pad_gap="#space_sm">
@@ -248,7 +174,7 @@
           <lv_obj height="content"
                   style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false" flex_grow="1">
             <text_body text="Status"/>
-            <text_small name="status_label" bind_text="ams_device_ops_status"/>
+            <text_small name="status_label" bind_text="ams_action_detail"/>
           </lv_obj>
         </lv_obj>
         <!-- Read-only facts the system publishes (firmware, serial, purge volume,
@@ -263,6 +189,65 @@
             <text_body text="Details"/>
             <text_small name="details_label" width="100%" bind_text="ams_device_ops_details" long_mode="wrap"/>
           </lv_obj>
+        </lv_obj>
+      </ui_card>
+      <!-- ================================================================== -->
+      <!-- Unit Type: the drawing a unit is shown as, for units that report   -->
+      <!-- nothing that identifies them. Automatic keeps detection; the pick   -->
+      <!-- changes only the drawing, never how the system is driven. Hidden   -->
+      <!-- when no unit has a drawing to pick (builds without unit art).       -->
+      <!-- ================================================================== -->
+      <ui_card name="unit_type_card"
+               width="100%" height="content" style_radius="#border_radius" style_pad_all="#space_sm" flex_flow="column"
+               style_pad_gap="0">
+        <bind_flag_if_eq subject="ams_unit_type_available" flag="hidden" ref_value="0"/>
+        <setting_row name="row_unit_type_unit" label="Unit" icon="view_grid" description="The unit whose drawing to set">
+          <bind_flag_if_eq subject="ams_unit_type_many_units" flag="hidden" ref_value="0"/>
+          <lv_dropdown name="unit_dropdown"
+                       width="40%" height="content" style_min_height="#touch_target_min" style_radius="#border_radius"
+                       bind_options="ams_unit_type_units" bind_value="ams_unit_type_unit">
+            <event_cb trigger="value_changed" callback="on_ams_unit_type_unit_changed"/>
+          </lv_dropdown>
+        </setting_row>
+        <setting_row name="row_unit_type"
+                     label="Unit Type" icon="image_area"
+                     description="The drawing shown for this unit. Automatic uses what the system reports">
+          <lv_dropdown name="unit_type_dropdown"
+                       width="40%" height="content" style_min_height="#touch_target_min" style_radius="#border_radius"
+                       bind_options="ams_unit_type_options" bind_value="ams_unit_type_selected">
+            <event_cb trigger="value_changed" callback="on_ams_unit_type_changed"/>
+          </lv_dropdown>
+        </setting_row>
+        <!-- Colors: the colors a printed unit was printed in. Shown only when the unit's
+             drawing bakes color regions; Original keeps the drawing's own colors. -->
+        <lv_obj name="unit_colors_rows"
+                width="100%" height="content" style_pad_all="0" style_pad_gap="0" style_bg_opa="0"
+                style_border_width="0" flex_flow="column" scrollable="false">
+          <bind_flag_if_eq subject="ams_unit_colors_available" flag="hidden" ref_value="0"/>
+          <setting_row name="row_unit_colors"
+                       label="Colors" icon="palette" description="The colors this unit was printed in">
+            <lv_dropdown name="unit_colors_dropdown"
+                         width="40%" height="content" style_min_height="#touch_target_min" style_radius="#border_radius"
+                         bind_options="ams_unit_colors_options" bind_value="ams_unit_colors_option">
+              <event_cb trigger="value_changed" callback="on_ams_unit_colors_changed"/>
+            </lv_dropdown>
+          </setting_row>
+          <setting_row name="row_unit_color_main" label="Frame" description="The frame, posts and rails">
+            <bind_flag_if_eq subject="ams_unit_color_main_drawn" flag="hidden" ref_value="0"/>
+            <color_swatch name="unit_color_main_swatch"
+                          index="0" color_subject="ams_unit_color_main" callback="on_ams_unit_color_clicked"/>
+          </setting_row>
+          <setting_row name="row_unit_color_accent" label="Accents" description="Drive blocks and trim">
+            <bind_flag_if_eq subject="ams_unit_color_accent_drawn" flag="hidden" ref_value="0"/>
+            <color_swatch name="unit_color_accent_swatch"
+                          index="1" color_subject="ams_unit_color_accent" callback="on_ams_unit_color_clicked"/>
+          </setting_row>
+          <setting_row name="row_unit_color_panels"
+                       label="Panels and Corners" description="Honeycomb panels, corner blocks and trays">
+            <bind_flag_if_eq subject="ams_unit_color_panels_drawn" flag="hidden" ref_value="0"/>
+            <color_swatch name="unit_color_panels_swatch"
+                          index="2" color_subject="ams_unit_color_panels" callback="on_ams_unit_color_clicked"/>
+          </setting_row>
         </lv_obj>
       </ui_card>
       <!-- ================================================================== -->
@@ -289,6 +274,6 @@
         <text_muted name="no_backend_text"
                     width="100%" text="No Multi-Filament System connected." style_text_align="center"/>
       </ui_card>
-    </lv_obj>
+    </overlay_panel-overlay_content>
   </view>
 </component>

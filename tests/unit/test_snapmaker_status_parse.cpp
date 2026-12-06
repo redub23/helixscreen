@@ -187,6 +187,21 @@ TEST_CASE("Snapmaker status parse reads print_task_config without inventing what
                     .print_task_config->extruder_map_table);
 }
 
+TEST_CASE("Snapmaker color_from_rgba_hex keeps the alpha as translucency",
+          "[snapmaker][status_parse][translucent]") {
+    const auto clear = snapmaker::color_from_rgba_hex("E8E8FF80");
+    REQUIRE(clear);
+    CHECK(clear->rgb == 0xE8E8FFu);
+    CHECK(clear->translucent);
+    const auto opaque = snapmaker::color_from_rgba_hex("E8E8FFFF");
+    REQUIRE(opaque);
+    CHECK_FALSE(opaque->translucent);
+    const auto six = snapmaker::color_from_rgba_hex("AABBCC");
+    REQUIRE(six);
+    CHECK_FALSE(six->translucent);
+    CHECK_FALSE(snapmaker::color_from_rgba_hex("112233ZZ"));
+}
+
 TEST_CASE("Snapmaker rgb_from_rgba_hex reads the colour the lane grammar names",
           "[snapmaker][status_parse]") {
     CHECK(snapmaker::rgb_from_rgba_hex("112233FF") == 0x112233u);
@@ -200,4 +215,40 @@ TEST_CASE("Snapmaker rgb_from_rgba_hex reads the colour the lane grammar names",
     CHECK_FALSE(snapmaker::rgb_from_rgba_hex("12G456"));
     CHECK_FALSE(snapmaker::rgb_from_rgba_hex(""));
     CHECK_FALSE(snapmaker::rgb_from_rgba_hex("#"));
+}
+
+TEST_CASE("Snapmaker status parse reads the fitted nozzle a head reports",
+          "[snapmaker][status_parse][nozzle]") {
+    const auto d = snapmaker::parse_extruder_delta(
+        json{{"nozzle_diameter", 0.6}, {"nozzle_volume_type", "high_flow"}});
+    REQUIRE(d.nozzle_diameter);
+    CHECK(*d.nozzle_diameter == 0.6);
+    REQUIRE(d.nozzle_volume_type);
+    CHECK(*d.nozzle_volume_type == "high_flow");
+
+    const auto absent = snapmaker::parse_extruder_delta(json{{"temperature", 200}});
+    CHECK_FALSE(absent.nozzle_diameter);
+    CHECK_FALSE(absent.nozzle_volume_type);
+}
+
+TEST_CASE("Snapmaker status parse ignores a nozzle reading that names no nozzle",
+          "[snapmaker][status_parse][nozzle]") {
+    for (const json& bad : {json(0.0), json(-0.4), json("0.4"), json(nullptr)}) {
+        CHECK_FALSE(
+            snapmaker::parse_extruder_delta(json{{"nozzle_diameter", bad}}).nozzle_diameter);
+    }
+    CHECK_FALSE(
+        snapmaker::parse_extruder_delta(json{{"nozzle_volume_type", 1}}).nozzle_volume_type);
+}
+
+TEST_CASE("Snapmaker tool state keeps a nozzle field a later frame omits",
+          "[snapmaker][status_parse][nozzle]") {
+    ExtruderToolState s;
+    s.apply(snapmaker::parse_extruder_delta(
+        json{{"nozzle_diameter", 0.4}, {"nozzle_volume_type", "standard"}}));
+    s.apply(snapmaker::parse_extruder_delta(json{{"nozzle_diameter", 0.2}}));
+    REQUIRE(s.nozzle_diameter);
+    CHECK(*s.nozzle_diameter == 0.2);
+    REQUIRE(s.nozzle_volume_type);
+    CHECK(*s.nozzle_volume_type == "standard");
 }

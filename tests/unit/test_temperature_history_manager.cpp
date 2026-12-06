@@ -16,14 +16,17 @@
  */
 
 // Include the real implementation header
+#include "../../include/core/update_queue.h"
 #include "../../include/printer_state.h"
 #include "../../include/temperature_history_manager.h"
 #include "../../include/temperature_sensor_manager.h"
-#include "../../include/ui_update_queue.h"
 #include "../../lvgl/lvgl.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/discovery_of_objects.h"
+#include "../test_helpers/sample_checks.h"
 #include "../test_helpers/temperature_history_manager_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
+#include "core/update_queue.h"
 
 #include <atomic>
 #include <chrono>
@@ -34,35 +37,15 @@
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using namespace helix;
 using namespace helix::ui;
 // ============================================================================
-// Global LVGL Initialization
-// ============================================================================
-
-namespace {
-struct LVGLInitializerTempHistory {
-    LVGLInitializerTempHistory() {
-        static bool initialized = false;
-        if (!initialized) {
-            lv_init_safe();
-            lv_display_t* disp = lv_display_create(800, 480);
-            alignas(64) static lv_color_t buf[800 * 10];
-            lv_display_set_buffers(disp, buf, NULL, sizeof(buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
-            initialized = true;
-        }
-    }
-};
-
-static LVGLInitializerTempHistory lvgl_init;
-} // namespace
-
-// ============================================================================
 // Test Fixture
 // ============================================================================
 
-class TemperatureHistoryManagerTestFixture {
+class TemperatureHistoryManagerTestFixture : public LVGLTestFixture {
     static bool queue_initialized;
 
   public:
@@ -82,7 +65,7 @@ class TemperatureHistoryManagerTestFixture {
         manager_.reset();
 
         // Drain pending callbacks
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
 
         // Shutdown queue
         helix::ui::update_queue_shutdown();
@@ -105,7 +88,7 @@ class TemperatureHistoryManagerTestFixture {
     void set_extruder_temp(int decidegrees) {
         lv_subject_set_int(printer_state_.temperature_state().get_active_extruder_temp_subject(),
                            decidegrees);
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
     }
 
     /**
@@ -114,7 +97,7 @@ class TemperatureHistoryManagerTestFixture {
     void set_extruder_target(int decidegrees) {
         lv_subject_set_int(printer_state_.temperature_state().get_active_extruder_target_subject(),
                            decidegrees);
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
     }
 
     /**
@@ -122,7 +105,7 @@ class TemperatureHistoryManagerTestFixture {
      */
     void set_bed_temp(int decidegrees) {
         lv_subject_set_int(printer_state_.temperature_state().get_bed_temp_subject(), decidegrees);
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
     }
 
     /**
@@ -131,7 +114,7 @@ class TemperatureHistoryManagerTestFixture {
     void set_bed_target(int decidegrees) {
         lv_subject_set_int(printer_state_.temperature_state().get_bed_target_subject(),
                            decidegrees);
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
     }
 
     // ========================================================================
@@ -148,7 +131,7 @@ class TemperatureHistoryManagerTestFixture {
      */
     bool wait_for_sample_count(const std::string& heater, int count, int timeout_ms = 500) {
         for (int i = 0; i < timeout_ms / 10; ++i) {
-            UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+            helix::ui::UpdateQueue::instance().drain();
             if (manager_->get_sample_count(heater) >= count) {
                 return true;
             }
@@ -275,21 +258,23 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
 TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
                  "TemperatureHistoryManager evicts oldest samples at HISTORY_SIZE",
                  "[temperature_history]") {
-    // Given: we fill the buffer with HISTORY_SIZE samples
+    // Given: we fill the buffer with kHistorySize samples
     int64_t base_ts = now_ms();
 
-    for (int i = 0; i < TemperatureHistoryManager::HISTORY_SIZE; ++i) {
-        int64_t ts = base_ts + (i * TemperatureHistoryManager::SAMPLE_INTERVAL_MS);
+    helix::test::SampleChecks fill;
+    for (int i = 0; i < TemperatureHistoryManager::kHistorySize; ++i) {
+        int64_t ts = base_ts + (i * TemperatureHistoryManager::kSampleIntervalMs);
         bool stored = TemperatureHistoryManagerTestAccess::add_sample(*manager_, "extruder",
                                                                       2000 + i, 2100, ts);
-        REQUIRE(stored);
+        SAMPLE_REQUIRE(fill, stored, i);
     }
+    fill.done(TemperatureHistoryManager::kHistorySize);
 
-    REQUIRE(manager_->get_sample_count("extruder") == TemperatureHistoryManager::HISTORY_SIZE);
+    REQUIRE(manager_->get_sample_count("extruder") == TemperatureHistoryManager::kHistorySize);
 
     // When: we add one more sample
-    int64_t overflow_ts = base_ts + (TemperatureHistoryManager::HISTORY_SIZE *
-                                     TemperatureHistoryManager::SAMPLE_INTERVAL_MS);
+    int64_t overflow_ts = base_ts + (TemperatureHistoryManager::kHistorySize *
+                                     TemperatureHistoryManager::kSampleIntervalMs);
     // 3999 deci (399.9°C): a distinct in-range sentinel. NOT 9999 — the history
     // recorder now rejects temp_deci > 4000 (bogus/disconnect spike, the upper
     // analog of the drop-to-0 floor reject), so an out-of-range value would be
@@ -298,8 +283,8 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
                                                                            3999, 2100, overflow_ts);
     REQUIRE(overflow_stored);
 
-    // Then: count stays at HISTORY_SIZE (oldest evicted)
-    REQUIRE(manager_->get_sample_count("extruder") == TemperatureHistoryManager::HISTORY_SIZE);
+    // Then: count stays at kHistorySize (oldest evicted)
+    REQUIRE(manager_->get_sample_count("extruder") == TemperatureHistoryManager::kHistorySize);
 
     // And: newest sample is present
     auto samples = manager_->get_samples("extruder");
@@ -466,7 +451,7 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
         for (int i = 0; i < 100 && !stop; ++i) {
             TemperatureHistoryManagerTestAccess::add_sample(
                 *manager_, "extruder", 2000 + i, 2100,
-                ts + (i * TemperatureHistoryManager::SAMPLE_INTERVAL_MS));
+                ts + (i * TemperatureHistoryManager::kSampleIntervalMs));
             writes_completed++;
             std::this_thread::sleep_for(std::chrono::microseconds(100));
         }
@@ -577,7 +562,7 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     // (the real ordering — the manager is built at startup, discovery lands
     // once the WebSocket connects)
     printer_state_.temperature_state().init_extruders({"extruder", "extruder1", "extruder2"});
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // When: each extruder reports its own temperature
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_temp_subject("extruder"),
@@ -586,7 +571,7 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
                        419);
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_temp_subject("extruder2"),
                        2295);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // Then: each lands in its own bucket, unmixed
     REQUIRE(manager_->get_sample_count("extruder") == 1);
@@ -600,15 +585,15 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
 TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
                  "TemperatureHistoryManager keeps the active tool out of the extruder bucket",
                  "[temperature_history][multi_tool]") {
-    // Given: a 5-tool changer printing on T4 (bundle 5ZVLLHK2 — T4 at 229.5C
+    // Given: a 5-tool changer printing on T4 (a field report: T4 at 229.5C
     // while extruder itself sits cold at 43.8C)
     printer_state_.temperature_state().init_extruders(
         {"extruder", "extruder1", "extruder2", "extruder3", "extruder4"});
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // When: the ACTIVE-extruder subject carries T4's hot reading
     lv_subject_set_int(printer_state_.temperature_state().get_active_extruder_temp_subject(), 2295);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // Then: it does NOT get filed under "extruder" — that bucket belongs to
     // extruder's own sensor, and backfilling it into Nozzle 1 is what pinned
@@ -620,7 +605,7 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     // And: extruder4's own subject is what feeds extruder4's bucket
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_temp_subject("extruder4"),
                        2295);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
     REQUIRE(manager_->get_sample_count("extruder4") == 1);
     REQUIRE(manager_->get_samples("extruder4").back().temp_deci == 2295);
 }
@@ -629,21 +614,21 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
                  "TemperatureHistoryManager tracks per-extruder targets independently",
                  "[temperature_history][multi_tool]") {
     printer_state_.temperature_state().init_extruders({"extruder", "extruder1"});
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // Given: two tools with different setpoints
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_target_subject("extruder"),
                        0);
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_target_subject("extruder1"),
                        2300);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // When: both report a temperature
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_temp_subject("extruder"),
                        438);
     lv_subject_set_int(printer_state_.temperature_state().get_extruder_temp_subject("extruder1"),
                        2295);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // Then: each sample carries its OWN tool's target, not a shared cache
     REQUIRE(manager_->get_samples("extruder").back().target_deci == 0);
@@ -657,16 +642,16 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     // subject is the only source — keep recording it so a graph opened during
     // startup still has a trace.
     lv_subject_set_int(printer_state_.temperature_state().get_active_extruder_temp_subject(), 2000);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
     REQUIRE(manager_->get_sample_count("extruder") == 1);
 
     // Once discovery lands, the per-extruder subjects take over and the
     // fallback must go away, or a tool change reintroduces the mixing bug.
     printer_state_.temperature_state().init_extruders({"extruder", "extruder1"});
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     lv_subject_set_int(printer_state_.temperature_state().get_active_extruder_temp_subject(), 2295);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     for (const auto& sample : manager_->get_samples("extruder")) {
         REQUIRE(sample.temp_deci != 2295);
@@ -683,13 +668,13 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     // An unmounted tool on a MedusaHC reads ~-70C forever, and the user sets
     // min_temp: -100 so Klipper tolerates it. Every sample is rejected, which
     // used to mean every sample was logged: 19,098 of 20,000 crash-ring lines
-    // in bundle 6QWNVZY5 were this one message.
-    constexpr int64_t SAMPLES = 600; // ten minutes at 1 Hz
+    // in one debug bundle were this one message.
+    constexpr int64_t kSamples = 600; // ten minutes at 1 Hz
     const int64_t base = now_ms();
     const int64_t lines_before =
         TemperatureHistoryManagerTestAccess::reject_log(*manager_).log_events();
 
-    for (int64_t i = 0; i < SAMPLES; ++i) {
+    for (int64_t i = 0; i < kSamples; ++i) {
         const bool stored = TemperatureHistoryManagerTestAccess::add_sample(
             *manager_, "extruder4", -700, 0, base + i * 1000);
         // Rejection behaviour itself is unchanged.
@@ -700,7 +685,7 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     const auto& policy = TemperatureHistoryManagerTestAccess::reject_log(*manager_);
 
     // Every drop is still accounted for...
-    CHECK(policy.dropped_in_run("extruder4") == SAMPLES);
+    CHECK(policy.dropped_in_run("extruder4") == kSamples);
     // ...but the recorder asked for only a handful of lines, not 600.
     const int64_t lines = policy.log_events() - lines_before;
     CHECK(lines > 0);
@@ -742,11 +727,11 @@ TEST_CASE_METHOD(TemperatureHistoryManagerTestFixture,
     auto& tsm = helix::sensors::TemperatureSensorManager::instance();
     tsm.init_subjects();
     tsm.set_sync_mode(true);
-    tsm.discover({"heater_generic filament_dryer"});
+    tsm.discover(helix::test::discovery_of({"heater_generic filament_dryer"}));
     // A manager built after discovery subscribes to what discovery found. (The
     // fixture's was built before the sensor manager's subjects existed here.)
     manager_ = std::make_unique<TemperatureHistoryManager>(printer_state_);
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     tsm.update_from_status({{"heater_generic filament_dryer", {{"target", 55.0}}}});
     tsm.update_from_status({{"heater_generic filament_dryer", {{"temperature", 48.5}}}});

@@ -56,7 +56,7 @@ struct AccelBatch {
  * there is no bare std::thread here (which would be EAGAIN -> std::terminate on
  * AD5M and CC1). start() and stop() are main-thread calls. **on_batch and
  * on_error fire on the loop thread and must not touch LVGL** - the consumer
- * marshals with ui_queue_update() or an AsyncLifetimeGuard.
+ * marshals with queue_update() or an AsyncLifetimeGuard.
  *
  * @par Why the fd dance
  * libhv has no UDS client helper: hloop.h exposes only host:port constructors
@@ -77,15 +77,15 @@ class BeltStreamClient {
     /// No batch within this long means the stream died. Klipper emits roughly
     /// ten batches a second, so two seconds is twenty missed batches - long
     /// enough that scheduling jitter on a loaded printer board cannot trip it.
-    static constexpr uint32_t STALL_TIMEOUT_MS = 2000;
+    static constexpr uint32_t kStallTimeoutMs = 2000;
 
     /// Read buffer handed to libhv. Its 8 KB default is smaller than one
     /// 13-15 KB batch frame, so every frame would span at least two reads.
-    static constexpr size_t READ_BUFFER_BYTES = 32 * 1024;
+    static constexpr size_t kReadBufferBytes = 32 * 1024;
 
     /// The `method` we ask klippy to stamp on every batch. Chosen to be
     /// distinctive so a batch cannot be confused with any other traffic.
-    static constexpr const char* BATCH_METHOD = "helix_belt_batch";
+    static constexpr const char* kBatchMethod = "helix_belt_batch";
 
     BeltStreamClient();
     ~BeltStreamClient();
@@ -126,11 +126,6 @@ class BeltStreamClient {
     /// Can we open this socket at all? The co-location probe, and cheap enough
     /// to call on panel entry. Connects and immediately closes.
     static bool socket_reachable(const std::string& socket_path);
-
-    /// Moonraker's klippy_uds_address may be written "~/printer_data/...", which
-    /// Moonraker expands itself but connect() does not. Returns @p path with a
-    /// leading "~/" replaced by @p home, or unchanged when @p home is empty.
-    [[nodiscard]] static std::string expand_home(const std::string& path, const std::string& home);
 
     /**
      * @brief Webhooks endpoint for a Klipper accelerometer section name

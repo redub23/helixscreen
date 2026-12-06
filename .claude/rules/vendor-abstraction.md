@@ -33,7 +33,21 @@ how to enable it).
 when the call site looks clean.
 
 Existing vendor dispatch that already lives behind an interface is the pattern working:
-`AmsBackend*` (one class per filament system, `AmsState` never names one),
-`ZOffsetCalibrationStrategy`, `PrinterDetector` capability lookups. Follow those.
+`helix::board` (`include/board_identity.h`: one enum and one row per printer board; generic code
+asks `board::current_info()`), `AmsBackend*` (one class per filament system, `AmsState` never names one),
+`ZOffsetCalibrationStrategy`, `PrinterDetector` capability lookups. Provider tables in the
+`zoffset` shape, one row per firmware: `kMacroProfiles` (`src/printer/filament_macro_profiles.cpp`:
+what stock load/unload macros do, guided-load wizards), `plr_backend` (power-loss recovery) and
+`pause_descriptor` (structured pause cause), `nozzle_size` (`src/printer/nozzle_size.cpp`: per-head nozzle capability, one row per way a size changes), `calibration_routines` (`src/printer/calibration_routines.cpp`: one provider per firmware, one row per calibration routine it runs, as data ScriptedStep runs), `helix::faultpath` (`include/fault_path_position.h`), `helix::motion_envelope` (`src/api/motion_envelope.cpp`: one row per firmware that guards a service zone past the print area and reports the print-area limit), `helix::fwupdate` (`src/update/firmware_update.cpp`: one row per firmware's update mechanism, image rule, apply plan and check source), `helix::lane_writer` (`src/printer/firmware_lane_writer.cpp`: one row per firmware that writes `lane_data` itself from some version, and its edit command's identity parameters),
+`detection_source_table` (detection sources), `kAmsTypeTraits` (`include/ams_types.h`: per-`AmsType`
+names, telemetry slug, expected-hardware entry, buffer rows), `kBackendRows`
+(`src/printer/ams_backend.cpp`: one row per filament backend's construction, status objects and classification), `klipper_error_table` rows (per-code
+severity and recovery), `helix::faultcodes` (`src/printer/firmware_fault_codes.cpp`: one row per
+firmware that reports coded faults), `error_wording` row sets (`src/printer/error_wording.cpp`: one
+row set per firmware that adds its own prose errors), and the `register_builtin_guided_device_flows()` registrar table.
+Follow those.
 
 Genuinely unavoidable vendor branch in generic code? Annotate it: `// VENDOR_OK: <reason>`.
+`scripts/check_vendor_branches.py --list` shows every site; the vendor-branches design ratchet
+(`scripts/design_ratchets.py`) names each new one at commit and at the gate. A warning is not
+permission: ask the owning module instead.

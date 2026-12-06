@@ -17,10 +17,11 @@
 
 #include "moonraker_rest_api.h"
 
-#include "http_executor.h"
+#include "core/http_executor.h"
 #include "hv/requests.h"
 #include "json_utils.h"
 #include "moonraker_error.h"
+#include "rest_response.h"
 #include "spdlog/spdlog.h"
 
 namespace {
@@ -154,11 +155,12 @@ void MoonrakerRestAPI::call_rest_get(const std::string& endpoint, RestCallback o
             if (!resp->body.empty()) {
                 try {
                     auto error_json = json::parse(resp->body);
-                    if (error_json.contains("error") && error_json["error"].is_string()) {
-                        result.error = error_json["error"].get<std::string>();
-                    } else if (error_json.contains("message") &&
-                               error_json["message"].is_string()) {
-                        result.error = error_json["message"].get<std::string>();
+                    if (auto error =
+                            helix::json_util::read_field<std::string>(error_json, "error")) {
+                        result.error = std::move(*error);
+                    } else if (auto message = helix::json_util::read_field<std::string>(
+                                   error_json, "message")) {
+                        result.error = std::move(*message);
                     }
                 } catch (const std::exception& e) {
                     spdlog::trace("[MoonrakerRestAPI] Error response parsing failed: {}", e.what());
@@ -268,11 +270,12 @@ void MoonrakerRestAPI::call_rest_post(const std::string& endpoint, const json& p
             if (!resp->body.empty()) {
                 try {
                     auto error_json = json::parse(resp->body);
-                    if (error_json.contains("error") && error_json["error"].is_string()) {
-                        result.error = error_json["error"].get<std::string>();
-                    } else if (error_json.contains("message") &&
-                               error_json["message"].is_string()) {
-                        result.error = error_json["message"].get<std::string>();
+                    if (auto error =
+                            helix::json_util::read_field<std::string>(error_json, "error")) {
+                        result.error = std::move(*error);
+                    } else if (auto message = helix::json_util::read_field<std::string>(
+                                   error_json, "message")) {
+                        result.error = std::move(*message);
                     }
                 } catch (const std::exception& e) {
                     spdlog::trace("[MoonrakerRestAPI] Error response parsing failed: {}", e.what());
@@ -306,23 +309,6 @@ void MoonrakerRestAPI::wled_get_strips(RestCallback on_success, ErrorCallback on
             }
         } else {
             spdlog::debug("[MoonrakerRestAPI] WLED get_strips failed: {}", resp.error);
-            if (on_error) {
-                on_error(MoonrakerError::unknown(resp.error, "wled"));
-            }
-        }
-    });
-}
-
-void MoonrakerRestAPI::wled_get_status(RestCallback on_success, ErrorCallback on_error) {
-    spdlog::debug("[MoonrakerRestAPI] Fetching WLED status");
-
-    call_rest_get("/machine/wled/strips", [on_success, on_error](const RestResponse& resp) {
-        if (resp.success) {
-            if (on_success) {
-                on_success(resp);
-            }
-        } else {
-            spdlog::debug("[MoonrakerRestAPI] WLED get_status failed: {}", resp.error);
             if (on_error) {
                 on_error(MoonrakerError::unknown(resp.error, "wled"));
             }

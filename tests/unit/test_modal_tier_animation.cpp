@@ -5,9 +5,10 @@
 // remove the modal in its final state instead.
 
 #include "ui_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/process_async_timers.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lib/lvgl/src/misc/lv_timer_private.h"
@@ -18,7 +19,7 @@
 using helix::PlatformTier;
 
 namespace {
-constexpr const char* TEST_COMPONENT = "print_cancel_confirm_modal";
+constexpr const char* kTestComponent = "print_cancel_confirm_modal";
 
 /// An owned modal records whether its widget tree was already deleted when its
 /// destructor ran; a destructor that touches its widgets needs them alive.
@@ -36,7 +37,7 @@ class TreeOrderModal : public Modal {
         return "TreeOrderModal";
     }
     const char* component_name() const override {
-        return TEST_COMPONENT;
+        return kTestComponent;
     }
     void on_show() override {
         lv_obj_add_event_cb(
@@ -51,12 +52,11 @@ class TreeOrderModal : public Modal {
 void fire_one_shots_before_queue() {
     for (int safety = 0; safety < 100; ++safety) {
         lv_timer_t* t = lv_timer_get_next(nullptr);
-        while (t && !(t->repeat_count > 0 && t->period == 0 && t->timer_cb))
+        while (t && !(t->repeat_count > 0 && t->period == 0 && t->timer_cb && !t->paused))
             t = lv_timer_get_next(t);
         if (!t)
             return;
-        t->repeat_count--;
-        t->timer_cb(t);
+        helix::test::fire_timer_once(t);
     }
 }
 
@@ -85,7 +85,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "modal: limited tiers show and hide without 
                  "[modal][modal_tier][platform_tier]") {
     for (PlatformTier t : {PlatformTier::BASIC, PlatformTier::EMBEDDED}) {
         TierScope scope(t);
-        lv_obj_t* dialog = Modal::show(TEST_COMPONENT);
+        lv_obj_t* dialog = Modal::show(kTestComponent);
         REQUIRE(dialog != nullptr);
         lv_obj_t* backdrop = ModalStack::instance().backdrop_for(dialog);
         REQUIRE(backdrop != nullptr);
@@ -99,7 +99,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "modal: limited tiers show and hide without 
 
         Modal::hide(dialog);
         CHECK(lv_anim_get(backdrop, nullptr) == nullptr);
-        CHECK(lv_obj_has_flag(backdrop, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_hidden(backdrop));
         helix::ui::UpdateQueue::instance().drain();
         CHECK(ModalStack::instance().stack_empty());
         process_lvgl(50);
@@ -109,7 +109,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "modal: limited tiers show and hide without 
 TEST_CASE_METHOD(LVGLUITestFixture, "modal: the capable tier still animates entrance and exit",
                  "[modal][modal_tier][platform_tier]") {
     TierScope scope(PlatformTier::STANDARD);
-    lv_obj_t* dialog = Modal::show(TEST_COMPONENT);
+    lv_obj_t* dialog = Modal::show(kTestComponent);
     REQUIRE(dialog != nullptr);
     lv_obj_t* backdrop = ModalStack::instance().backdrop_for(dialog);
     REQUIRE(backdrop != nullptr);

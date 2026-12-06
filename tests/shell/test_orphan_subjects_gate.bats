@@ -162,6 +162,21 @@ EOF
     contains "0 of 1 registered" "$output"
 }
 
+@test "a subject a layout file requires is not an orphan" {
+    cat > "$ROOT/src/demo.cpp" <<'EOF'
+void init_subjects() {
+    lv_xml_register_subject(nullptr, "gate_subject", &gate_);
+    lv_xml_register_subject(nullptr, "dead_subject", &dead_);
+}
+EOF
+    mkdir -p "$ROOT/assets/config"
+    printf '{"cells": [{"id": "w", "requires": ["gate_subject"], "note": "dead_subject"}]}\n' \
+        > "$ROOT/assets/config/default_layout.json"
+    run_gate
+    contains "dead_subject" "$output"
+    contains "1 of 2 registered" "$output"
+}
+
 @test "a SUBJECT_OK opt-out on the call is honoured" {
     # The annotation rides the call or its continuation lines, not the line
     # above it: clang-format wraps these calls, and honouring the preceding
@@ -548,7 +563,7 @@ EOF
     contains "replacement_orphan" "$output"
 }
 
-@test "a baseline entry that stopped being an orphan asks to be dropped" {
+@test "a baseline entry that stopped being an orphan asks to be dropped, and fails at a push" {
     cat > "$ROOT/src/demo.cpp" <<'EOF'
 void init_subjects() {
     lv_xml_register_subject(nullptr, "was_debt_subject", &was_member_);
@@ -560,7 +575,7 @@ void Panel::attach() {
 EOF
     printf 'was_debt_subject  # src/demo.cpp:2\n' > "$ROOT/base.txt"
     run python3 "$GATE" --repo-root "$ROOT" --baseline "$ROOT/base.txt"
-    [ "$status" -eq 0 ]
+    [ "$status" -eq 0 ] || fail "a stale baseline entry failed: $output"
     contains "--write-baseline" "$output"
     contains "was_debt_subject" "$output"
 }

@@ -13,8 +13,8 @@
 namespace helix {
 class IMoonrakerClient;
 class TemperatureController;
-} // namespace helix
 class IMoonrakerAPI;
+} // namespace helix
 class MoonrakerManager;
 #ifdef HELIX_ENABLE_MOCKS
 class MoonrakerClientMock;
@@ -64,13 +64,13 @@ void set_moonraker_client_mock(MoonrakerClientMock* client);
  * @brief Get global IMoonrakerAPI instance
  * @return Pointer to global IMoonrakerAPI (may be nullptr if not initialized)
  */
-IMoonrakerAPI* get_moonraker_api();
+helix::IMoonrakerAPI* get_moonraker_api();
 
 /**
  * @brief Set global IMoonrakerAPI instance (called by main.cpp during init)
  * @param api Pointer to IMoonrakerAPI instance
  */
-void set_moonraker_api(IMoonrakerAPI* api);
+void set_moonraker_api(helix::IMoonrakerAPI* api);
 
 /**
  * @brief Get the global TemperatureController (shared resource registered by SubjectInitializer)
@@ -159,7 +159,7 @@ helix::PrinterState& get_printer_state();
  *
  * @return Reference to the global notification subject
  */
-lv_subject_t& get_notification_subject();
+helix::Subject& get_notification_subject();
 
 /**
  * @brief Get the global home edit mode subject
@@ -169,7 +169,18 @@ lv_subject_t& get_notification_subject();
  *
  * @return Reference to the home edit mode subject
  */
-lv_subject_t& get_home_edit_mode_subject();
+helix::Subject& get_home_edit_mode_subject();
+
+/**
+ * @brief Get the global home edit page deletable subject
+ *
+ * Controls the navbar delete-page button during grid edit mode.
+ * Value 1 = the edit session's page may be deleted, 0 = it may not.
+ *
+ * @return Reference to the home edit page deletable subject
+ */
+// NAMESPACE_OK: sits with get_home_edit_mode_subject(), this header's file-scope API
+helix::Subject& get_home_edit_page_deletable_subject();
 
 /**
  * @brief Death signal for the file-static app_globals subjects
@@ -194,7 +205,7 @@ SubjectLifetime get_app_globals_subjects_lifetime(); // NAMESPACE_OK: sits with 
  *
  * @return Reference to the wizard-active subject
  */
-lv_subject_t& get_wizard_active_subject();
+helix::Subject& get_wizard_active_subject();
 
 /**
  * @brief Initialize all global subjects
@@ -203,6 +214,16 @@ lv_subject_t& get_wizard_active_subject();
  * Initializes reactive subjects used throughout the application.
  */
 void app_globals_init_subjects();
+
+/**
+ * @brief Return the mutable global subjects to their startup values
+ *
+ * Initializes them first when they are down. Unlike a deinit/init cycle it keeps
+ * every bound observer, so a binding made while the subjects were up stays valid.
+ */
+namespace helix {
+void reset_app_globals_subject_values_for_test();
+} // namespace helix
 
 /**
  * @brief Deinitialize global subjects
@@ -373,11 +394,17 @@ std::function<void()> get_wizard_cancel_callback();
  * Determines best location for cache/temp files with priority:
  * 1. HELIX_CACHE_DIR env var + /<subdir>
  * 2. Config /cache/base_directory + /<subdir>
- * 3. Platform-specific (compile-time):
- *    - AD5M:  /data/.helixscreen/cache/<subdir>
- *    - K1:    /usr/data/helixscreen-state/cache/<subdir>
- *    - K2:    /mnt/UDISK/helixscreen-state/cache/<subdir>, then /usr/data
+ * 3. Platform-specific (compile-time): the board's state roots, each with
+ *    /cache/<subdir> appended (board_state_roots(),
+ *    `src/settings/helix_cache_dir.cpp#board_state_roots`):
+ *    - AD5M:  /data/.helixscreen
+ *    - CC1:   /user-resource/helixscreen-state
+ *    - K1:    /usr/data/helixscreen-state
+ *    - K2:    /mnt/UDISK/helixscreen-state, then /usr/data/helixscreen-state
  *             (/usr/data is the small root overlay on the K2, not user storage)
+ *    - AD5X, Creator 5, Creator 5 Pro: /srv/helixscreen-state, or
+ *             /opt/config/mod_data/helixscreen-state under Forge-X
+ *    - Snapmaker U1: /userdata/helixscreen-state
  * 4. XDG_CACHE_HOME/helix/<subdir>
  * 5. $HOME/.cache/helix/<subdir>
  * 6. /var/tmp/helix_<subdir>
@@ -409,11 +436,10 @@ std::string get_helix_cache_dir(const std::string& subdir);
  *
  * @param subdir Subdirectory name (e.g., "gcode_temp", "thumbs")
  * @param tier_out When non-null, receives a static label naming the rung that
- *        won ("HELIX_CACHE_DIR", "config", "AD5M", "CC1", "K2", "MIPS",
- *        "Android"), or nullptr for a fall-through rung (XDG, $HOME, /var/tmp,
- *        /tmp) and when nothing is usable. Which rung answered is what a
- *        diagnostic needs: the path alone cannot say whether an override, a
- *        config setting or the platform default produced it.
+ *        won ("HELIX_CACHE_DIR", "config", a board key such as "ad5m",
+ *        "k1" or "creator5-pro", "Android"), or nullptr for a fall-through rung (XDG, $HOME,
+ * /var/tmp, /tmp) and when nothing is usable. Which rung answered is what a diagnostic needs: the
+ * path alone cannot say whether an override, a config setting or the platform default produced it.
  * @return Full path the cascade resolves to, or empty string if no candidate
  *         is usable. A non-empty result may not exist yet.
  */
@@ -471,12 +497,41 @@ void migrate_legacy_state_roots();
  */
 std::string app_get_install_root();
 
+/**
+ * @brief app_get_install_root() for a caller that writes into it
+ *
+ * Empty when the firmware owns the running install
+ * (helix::platform_defaults_to_external_updates()): the app never writes into a
+ * firmware's package directory, whose next package update replaces it anyway.
+ */
+// NAMESPACE_OK: app_get_* path accessor, alongside its siblings
+std::string app_get_writable_install_root();
+
+namespace helix {
+/// The rule behind app_get_writable_install_root(), for any @p install_root: it, or
+/// empty when the firmware owns the running install.
+std::string writable_install_root(const std::string& install_root);
+} // namespace helix
+
 // Returns the cache directory (thumbnails, update tarballs, transient
 // assets). Resolved via the same platform-specific hierarchy as
 // get_helix_cache_dir(""), with any trailing slash stripped for display.
 // Never returns empty — falls back to /tmp/helix_ or similar.
 // Result is cached after first call.
 std::string app_get_cache_dir();
+
+/**
+ * @brief Directory for per-device state that has to outlive an update and stay
+ * out of the Klipper config tree, such as the telemetry identity.
+ *
+ * The board's state root beside the payload (see platforms.json
+ * storage.state_root), else the systemd state dir, else $HOME/.helixscreen;
+ * the first that can be created and written. Empty when none can, and always
+ * on Android, whose state dir is in the device backup set. Creates the
+ * directory it returns.
+ */
+// NAMESPACE_OK: app_get_* path accessor, alongside its siblings
+std::string app_get_state_root();
 
 // Returns a writable base dir for SHORT-LIVED runtime files (nmcli stderr
 // capture, screenshots, timelapse temp downloads). Prefers a fast tmpfs
@@ -529,8 +584,15 @@ bool updates_externally_managed();
 // (network-backed sudoers) cannot stall the caller.
 bool root_escalation_available();
 
+// Replaces the passwordless-sudo probe root_escalation_available() runs when the
+// process is not already root; nullptr restores the real one. The test binary
+// installs a probe that answers without forking sudo. Only a call made before
+// the first root_escalation_available() matters, since that answer is cached.
+// NAMESPACE_OK: joins root_escalation_available(), this header's file-scope API
+void set_root_escalation_probe(bool (*probe)());
+
 // Pure predicate: can an in-app self-update PHYSICALLY be applied to this install
-// tree? It must recognise BOTH of the routes install.sh implements, since hiding
+// tree? It must recognize BOTH of the routes install.sh implements, since hiding
 // the updater is permanent — the fix for a false negative can only ship inside an
 // update the user is being prevented from installing:
 //
@@ -543,11 +605,11 @@ bool root_escalation_available();
 //                      parent is not writable.
 //   can_escalate     → neither is open, but the steps can run as root anyway.
 //
-// The root-writable term is what covers the standalone-display Pi: no local
-// Klipper, so the installer falls through to /opt/helixscreen, whose parent is
-// root-owned while the root itself is chowned to the service user. Escalation is
-// NOT a substitute there — the shipped unit sets NoNewPrivileges=true, so sudo
-// cannot succeed from the app or from the install.sh it forks.
+// The root-writable term is what covers an unprivileged install at
+// /opt/helixscreen, one that is already on disk: its parent is root-owned while
+// the root itself is chowned to the service user. Escalation is NOT a substitute
+// there: the shipped unit sets NoNewPrivileges=true, so sudo cannot succeed from
+// the app or from the install.sh it forks.
 //
 // An empty install_root (unresolvable/bind-mounted layout) or an empty parent
 // returns TRUE conservatively, deferring to the installer fallbacks and the

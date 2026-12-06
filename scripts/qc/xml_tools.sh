@@ -18,7 +18,8 @@
 #
 # validate-xml-constants is not built here: it links the whole app, which on
 # a cold CI runner is a full build that cannot finish inside the step's time
-# limit. Its check runs in the unit suite instead (see qc_xml_const).
+# limit. The unit test "ui_xml has no incomplete constant sets" ([ui_theme][validation])
+# checks the constant sets, and qc_xml_linter rejects an undefined #constant.
 qc_xml_tools() {
   local EXIT_CODE=0
   # Same bounded -j the build-verification phase uses (qc_build_jobs).
@@ -26,7 +27,7 @@ qc_xml_tools() {
   TOOL_JOBS=$(qc_build_jobs)
 echo "🔧 Building XML validator tools..."
 
-if make SKIP_COMPILE_COMMANDS=1 -j"$TOOL_JOBS" validate-xml-attrs >/tmp/qc_xml_tools.out 2>&1; then
+if "$(qc_make)" SKIP_COMPILE_COMMANDS=1 -j"$TOOL_JOBS" validate-xml-attrs >/tmp/qc_xml_tools.out 2>&1; then
   echo "✅ XML validator tools ready"
 else
   echo ""
@@ -39,6 +40,7 @@ echo ""
   return $EXIT_CODE
 }
 
-# Builds the validator binaries the XML gates run; also wakes on the
+# Builds the validator binary the XML attribute gate runs. A commit runs that gate
+# on staged XML only, so a staged .cpp has no use for the tool; wakes on the
 # validators' own sources so an edit to a tool rebuilds it.
-QC_TRIGGER_qc_xml_tools='\.xml$|^src/ui/|^tools/validate_xml|^tools/xml-linter/'
+QC_TRIGGER_qc_xml_tools='\.xml$|^tools/validate_xml|^tools/xml-linter/'

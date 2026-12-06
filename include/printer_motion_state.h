@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "core/subject.h"
+#include "json_fwd.h"
 #include "subject_managed_panel.h"
 
 #include <lvgl.h>
-
-#include "hv/json.hpp"
+#include <optional>
 
 namespace helix {
 
@@ -24,19 +25,16 @@ struct AxisBounds {
     bool has_z = false;
 };
 
-/// Shift machine-space bounds into G-code space. machine = gcode + homing_origin
-/// (SET_GCODE_OFFSET, saved Z offset, toolchanger tool offsets), so the valid
-/// G-code range per axis is [min - origin, max - origin]. Has-bits are untouched.
 /// Resolution of the stored gcode_position subjects: centimillimetres,
 /// truncated, so a reading sits up to this far below the real position.
-inline constexpr double POSITION_RESOLUTION_MM = 0.01;
+inline constexpr double kPositionResolutionMm = 0.01;
 
 /// Clamps stop this far inside the G-code envelope. Klipper adds the offset to
 /// a target in doubles and range-checks the sum, so a target exactly at a
 /// shifted edge can land a hair past the machine limit and be refused (Z
 /// 274.94 + 0.06 on a Snapmaker U1); and a relative jog computed from a
-/// truncated reading can overshoot by up to POSITION_RESOLUTION_MM.
-inline constexpr double GCODE_EDGE_MARGIN_MM = 2 * POSITION_RESOLUTION_MM;
+/// truncated reading can overshoot by up to kPositionResolutionMm.
+inline constexpr double kGcodeEdgeMarginMm = 2 * kPositionResolutionMm;
 
 /// Shrink each axis's range by `margin` from both ends. Has-bits are untouched.
 inline AxisBounds inset_bounds(const AxisBounds& b, double margin) {
@@ -50,6 +48,9 @@ inline AxisBounds inset_bounds(const AxisBounds& b, double margin) {
     return r;
 }
 
+/// Shift machine-space bounds into G-code space. machine = gcode + homing_origin
+/// (SET_GCODE_OFFSET, saved Z offset, toolchanger tool offsets), so the valid
+/// G-code range per axis is [min - origin, max - origin]. Has-bits are untouched.
 inline AxisBounds to_gcode_space(const AxisBounds& machine, double ox, double oy, double oz) {
     AxisBounds g = machine;
     g.x_min = static_cast<float>(machine.x_min - ox);
@@ -64,7 +65,7 @@ inline AxisBounds to_gcode_space(const AxisBounds& machine, double ox, double oy
 /**
  * @brief Manages motion-related subjects for printer state
  *
- * Extracted from PrinterState as part of god class decomposition.
+ * One of PrinterState's domain sub-states.
  *
  * Position storage (all in centimillimeters, use from_centimm() for mm):
  * - position_x/y/z: toolhead.position - actual physical position (includes mesh compensation)
@@ -77,7 +78,6 @@ class PrinterMotionState {
     PrinterMotionState() = default;
     ~PrinterMotionState() = default;
 
-    // Non-copyable
     PrinterMotionState(const PrinterMotionState&) = delete;
     PrinterMotionState& operator=(const PrinterMotionState&) = delete;
 
@@ -91,6 +91,13 @@ class PrinterMotionState {
      * @brief Deinitialize subjects (called by SubjectManager automatically)
      */
     void deinit_subjects();
+
+    /// Forget the printer this state described: the plain members that
+    /// deinit_subjects() leaves alone. PrinterState::clear_printer_data() runs it.
+    void clear_data() {
+        axis_bounds_ = AxisBounds{};
+        motion_y_max_.reset();
+    }
 
     /**
      * @brief Update motion state from Moonraker status JSON
@@ -176,9 +183,23 @@ class PrinterMotionState {
     bool has_pending_z_offset_adjustment() const;
     void clear_pending_z_offset_delta();
 
-    /// Kinematic envelope (mm) from toolhead.axis_minimum/axis_maximum.
-    /// has_x/y/z is false until the first subscription update arrives.
+    /// Envelope (mm) that motion planned anywhere on the bed may use:
+    /// toolhead.axis_minimum/axis_maximum, with Y capped at the print area on
+    /// firmware that widens axis_maximum for a service zone past it
+    /// (include/motion_envelope.h). has_x/y/z is false until the first
+    /// subscription update arrives.
     [[nodiscard]] AxisBounds get_axis_bounds() const {
+        AxisBounds b = axis_bounds_;
+        if (motion_y_max_ && b.has_y && b.y_max > *motion_y_max_) {
+            b.y_max = *motion_y_max_;
+        }
+        return b;
+    }
+
+    /// toolhead.axis_minimum/axis_maximum as Klipper reports them, service zone
+    /// included. Only moves that deliberately enter the service zone (the
+    /// filament chute calibration) may plan against these.
+    [[nodiscard]] AxisBounds get_kinematic_axis_bounds() const {
         return axis_bounds_;
     }
 
@@ -187,53 +208,54 @@ class PrinterMotionState {
     /// against gcode_move.gcode_position (jog clamps, keypad limits, Z-button
     /// blocking) must use these, not the machine bounds.
     [[nodiscard]] AxisBounds get_gcode_axis_bounds() const {
-        return to_gcode_space(axis_bounds_, homing_origin_x_, homing_origin_y_, homing_origin_z_);
+        return to_gcode_space(get_axis_bounds(), homing_origin_x_, homing_origin_y_,
+                              homing_origin_z_);
     }
 
   private:
-    friend class PrinterMotionStateTestAccess;
-
     SubjectManager subjects_;
     bool subjects_initialized_ = false;
 
     // Toolhead position subjects (actual physical position)
-    lv_subject_t position_x_{};
-    lv_subject_t position_y_{};
-    lv_subject_t position_z_{};
+    helix::Subject position_x_{};
+    helix::Subject position_y_{};
+    helix::Subject position_z_{};
 
     // Gcode position subjects (commanded position)
-    lv_subject_t gcode_position_x_{};
-    lv_subject_t gcode_position_y_{};
-    lv_subject_t gcode_position_z_{};
+    helix::Subject gcode_position_x_{};
+    helix::Subject gcode_position_y_{};
+    helix::Subject gcode_position_z_{};
 
     // Live position subjects (physical position mid-move, motion_report)
-    lv_subject_t live_position_x_{};
-    lv_subject_t live_position_y_{};
-    lv_subject_t live_position_z_{};
+    helix::Subject live_position_x_{};
+    helix::Subject live_position_y_{};
+    helix::Subject live_position_z_{};
 
-    lv_subject_t homed_axes_{};
+    helix::Subject homed_axes_{};
     char homed_axes_buf_[8]{};
 
     // Speed/flow subjects
-    lv_subject_t speed_factor_{};
-    lv_subject_t flow_factor_{};
+    helix::Subject speed_factor_{};
+    helix::Subject flow_factor_{};
 
     // Actual speed/velocity subjects
-    lv_subject_t max_velocity_{};           // mm/s (from toolhead.max_velocity)
-    lv_subject_t live_extruder_velocity_{}; // centimm/s (from motion_report, ×100 for precision)
-    lv_subject_t live_velocity_{};          // mm/s, measured toolhead speed (from motion_report)
+    helix::Subject max_velocity_{};           // mm/s (from toolhead.max_velocity)
+    helix::Subject live_extruder_velocity_{}; // centimm/s (from motion_report, ×100 for precision)
+    helix::Subject live_velocity_{};          // mm/s, measured toolhead speed (from motion_report)
 
     // Z-offset subjects
-    lv_subject_t gcode_z_offset_{};
-    lv_subject_t pending_z_offset_delta_{};
+    helix::Subject gcode_z_offset_{};
+    helix::Subject pending_z_offset_delta_{};
     // Firmware-persisted z-offset (ZMOD save_variables.gcode_offsets.z). Valid
     // flag is separate because 0 is a legitimate stored offset, so it cannot
     // double as "nothing stored".
-    lv_subject_t persisted_z_offset_{};
-    lv_subject_t persisted_z_offset_valid_{};
+    helix::Subject persisted_z_offset_{};
+    helix::Subject persisted_z_offset_valid_{};
 
     // Kinematic envelope (not subjects — read on demand by jog clamping etc.)
     AxisBounds axis_bounds_{};
+    /// Print-area Y limit from the firmware's service-zone guard, if it has one
+    std::optional<float> motion_y_max_;
 
     // gcode_move.homing_origin per axis (mm): machine = gcode + origin
     double homing_origin_x_ = 0.0;

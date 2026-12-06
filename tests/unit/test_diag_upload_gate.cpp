@@ -15,9 +15,8 @@
  * issue. Do not remove the guards.
  */
 
-#include "ui_update_queue.h"
-
 #include "../helix_test_fixture.h"
+#include "core/update_queue.h"
 #include "netd_test_server.h"
 #include "remote_control_server.h"
 #include "system/crash_history.h"
@@ -39,6 +38,7 @@
 #include <unistd.h>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
@@ -66,13 +66,6 @@ class CountingWorkerStub {
         socklen_t len = sizeof(bound);
         REQUIRE(getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&bound), &len) == 0);
         url_ = "http://127.0.0.1:" + std::to_string(ntohs(bound.sin_port)) + "/";
-
-        // Bound receive timeout so the accept loop re-checks stop_ instead of
-        // blocking forever.
-        struct timeval tv {};
-        tv.tv_sec = 0;
-        tv.tv_usec = 50 * 1000;
-        setsockopt(listen_fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
         thread_ = std::thread([this] { serve(); });
     }
@@ -105,9 +98,16 @@ class CountingWorkerStub {
   private:
     void serve() {
         while (!stopped_) {
+            // Wait for a connection with a bounded poll so the loop re-checks
+            // stopped_. SO_RCVTIMEO cannot do this: macOS accept() ignores it
+            // and would block until a client connected, hanging stop().
+            pollfd pfd{listen_fd_, POLLIN, 0};
+            if (poll(&pfd, 1, 50) <= 0) {
+                continue;
+            }
             int fd = accept(listen_fd_, nullptr, nullptr);
             if (fd < 0) {
-                continue; // SO_RCVTIMEO expiry or a spurious wakeup
+                continue; // spurious wakeup
             }
 
             // Accepted sockets do not inherit SO_RCVTIMEO on Linux; without
@@ -256,6 +256,14 @@ TEST_CASE_METHOD(DiagUploadGateFixture,
                  "upload_async: opted-in build uploads through the worker URL",
                  "[diag-uploads][debug-bundle]") {
     opt_in_.set("1");
+    // The app's ui_perf provider is read on the submitting thread, into the options.
+    std::string collected_ui_perf;
+    helix::DebugBundleCollector::set_ui_perf_provider([] { return std::string("{\"x\":1}"); });
+    helix::DebugBundleCollector::set_collect_override_for_test(
+        [&collected_ui_perf](const helix::BundleOptions& o) {
+            collected_ui_perf = o.ui_perf_json;
+            return json{{"diag_upload_marked", false}};
+        });
 
     std::atomic<bool> done{false};
     helix::BundleResult got;
@@ -267,9 +275,11 @@ TEST_CASE_METHOD(DiagUploadGateFixture,
                                               });
 
     REQUIRE(settle_done(done));
+    helix::DebugBundleCollector::set_ui_perf_provider(nullptr);
     CHECK(got.success);
     CHECK(got.share_code == "TESTCODE");
     CHECK(bundle_stub_.request_count() == 1);
+    CHECK(collected_ui_perf == "{\"x\":1}");
 }
 
 TEST_CASE_METHOD(DiagUploadGateFixture,
@@ -428,4 +438,13 @@ TEST_CASE_METHOD(DiagUploadGateFixture,
 
     close(fd);
     server.stop();
+}
+
+TEST_CASE("DebugBundleCollector: the UI perf report rides along only when it parses",
+          "[debug-bundle]") {
+    helix::BundleOptions opts;
+    opts.ui_perf_json = R"({"frames": {"drawn": 12}})";
+    CHECK(helix::DebugBundleCollector::collect(opts)["ui_perf"]["frames"]["drawn"] == 12);
+    opts.ui_perf_json = "{not json";
+    CHECK_FALSE(helix::DebugBundleCollector::collect(opts).contains("ui_perf"));
 }

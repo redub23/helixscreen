@@ -93,11 +93,40 @@ TEST_CASE_METHOD(LVGLUITestFixture, "buffer_status_modal hides the bar with no d
     lv_obj_t* bar_root = lv_obj_find_by_name(dialog, "clog_bar");
     REQUIRE(bar_root != nullptr); // built, but not shown
     lv_obj_update_layout(dialog);
-    CHECK(lv_obj_has_flag(bar_root, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(bar_root));
 
     // And it comes back when a source appears, so the gate is live rather than
     // decided once at build time.
     publish(static_cast<int>(ui::ClogMeterMode::Encoder), 40, 75, 40);
     lv_obj_update_layout(dialog);
-    CHECK_FALSE(lv_obj_has_flag(bar_root, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(bar_root));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "clog bar: one status glyph per severity, Off included",
+                 "[modals][buffer_status][clog][motion][1823]") {
+    auto& ams = AmsState::instance();
+    ams.init_subjects(true);
+    publish(static_cast<int>(ui::ClogMeterMode::Motion), ui::kMotionDisarmedValue, 0, 0);
+
+    lv_obj_t* dialog = build_modal(test_screen());
+    REQUIRE(dialog != nullptr);
+    struct Glyph {
+        const char* name;
+        ui::ClogMeterStatus status;
+    };
+    const Glyph glyphs[] = {{"clog_bar_status_off", ui::ClogMeterStatus::Off},
+                            {"clog_bar_status_ok", ui::ClogMeterStatus::Ok},
+                            {"clog_bar_status_warning", ui::ClogMeterStatus::Warning},
+                            {"clog_bar_status_fault", ui::ClogMeterStatus::Fault}};
+    for (const auto& shown : glyphs) {
+        lv_subject_set_int(ams.get_clog_meter_status_subject(), static_cast<int>(shown.status));
+        for (const auto& g : glyphs) {
+            lv_obj_t* obj = lv_obj_find_by_name(dialog, g.name);
+            REQUIRE(obj != nullptr);
+            INFO("status " << static_cast<int>(shown.status) << ", glyph " << g.name);
+            CHECK(lv_obj_is_hidden(obj) == (g.status != shown.status));
+        }
+    }
+    lv_subject_set_int(ams.get_clog_meter_status_subject(), 0);
+    publish(static_cast<int>(ui::ClogMeterMode::None), 0, 0, 0);
 }

@@ -2,19 +2,20 @@
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "printer_state.h" // ZOffsetCalibrationStrategy
 
 #include <cstddef>
 #include <functional>
+#include <iterator>
 #include <lvgl.h>
 #include <optional>
 #include <string>
 
-class IMoonrakerAPI;
-
 namespace helix {
+class IMoonrakerAPI;
 class PrinterDiscovery;
-}
+} // namespace helix
 
 namespace helix::ui {
 class SaveConfigWatch;
@@ -25,10 +26,6 @@ class PrinterState;
 } // namespace helix
 
 namespace helix::zoffset {
-
-/// Returns true and shows toast if strategy auto-persists (FIRMWARE_MANAGED).
-/// Callers should return early when this returns true.
-bool is_auto_saved(ZOffsetCalibrationStrategy strategy);
 
 /// Format microns as "+0.050mm" or "-0.025mm". Empty string if microns == 0.
 void format_delta(int microns, char* buf, size_t buf_size);
@@ -53,8 +50,13 @@ void format_offset_compact(int microns, char* buf, size_t buf_size);
 ///                           (every non-ZMOD printer, and ZMOD before its
 ///                           save_variables frame has arrived)
 /// @param print_active       a print is currently running
+/// @param per_head           the firmware applies each head's own Z offset at
+///                           pickup (PrinterProfileState::
+///                           z_offset_reapplied_per_head()): the live offset is
+///                           the mounted head's own, and a stored machine-wide
+///                           value is never shown
 int displayed_z_offset_microns(int live_microns, std::optional<int> persisted_microns,
-                               bool print_active);
+                               bool print_active, bool per_head = false);
 
 /// Convenience overload resolving all three inputs from PrinterState. Use this
 /// at UI call sites so the selection rule lives in exactly one place.
@@ -73,9 +75,15 @@ int displayed_z_offset_microns(helix::PrinterState& state);
 /// @param base_microns  offset the UI displayed and is adjusting from
 /// @param live_microns  Klipper's current gcode_move.homing_origin[2]
 /// @param delta_microns signed baby-step
+/// A firmware that applies each head's own Z offset at pickup (@p per_head)
+/// always gets the relative form: an absolute Z= would put a value that
+/// belongs to no head on the mounted one, and a firmware that saves per head
+/// saves only a relative adjustment.
+///
 /// @param all_homed     x, y and z are all homed (MOVE=1 errors otherwise)
+/// @param per_head      PrinterProfileState::z_offset_reapplied_per_head()
 std::string build_z_adjust_gcode(int base_microns, int live_microns, int delta_microns,
-                                 bool all_homed);
+                                 bool all_homed, bool per_head = false);
 
 /// How far one tuning session may travel from the offset it opened on, in
 /// either direction, in millimetres. The guard bounds the *travel*, not the
@@ -88,9 +96,30 @@ inline constexpr double kZOffsetMaxSessionTravelMm = 2.0;
 inline constexpr double kZStepAmountsMm[] = {0.05, 0.025, 0.01, 0.005};
 inline constexpr int kZStepDefaultIndex = 2;
 
+/// Microns of the baby-step at @p idx; an index out of range is the default.
+constexpr int step_microns(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(std::size(kZStepAmountsMm))) {
+        idx = kZStepDefaultIndex;
+    }
+    return static_cast<int>(kZStepAmountsMm[idx] * 1000.0 + 0.5);
+}
+
 /// Read the user's last-chosen step index from Config, clamped to a valid
 /// index. Out-of-range or unset returns kZStepDefaultIndex.
 int persisted_step_index();
+
+/// The persisted step index as a subject, so every surface showing the step (the
+/// home tile, Print Tune) follows a change made on another.
+/// set_persisted_step_index() publishes to it. C++ observes it; no XML binds it,
+/// so it is not registered by name.
+void init_step_index_subject();
+/// Drop the subject. Idempotent.
+void deinit_step_index_subject();
+/// The published subject, or nullptr before init_step_index_subject().
+lv_subject_t* get_step_index_subject();
+/// The lifetime token an observer of get_step_index_subject() must carry. Empty
+/// (expired) before init_step_index_subject().
+[[nodiscard]] SubjectLifetime get_step_index_lifetime();
 
 /// Persist the chosen step index (per-printer). Out-of-range values are
 /// rejected outright — the previously persisted value is left untouched and
@@ -143,10 +172,21 @@ struct AdjustResult {
 AdjustResult adjust(IMoonrakerAPI* api, PrinterState* ps, double session_base_mm,
                     double current_offset_mm, double delta_mm);
 
+/// Baby-step the Z offset of the head @p tool prints through by @p delta_mm
+/// (ToolState::offset_tool_for()): the absolute per-tool command the firmware
+/// takes, applied locally so Save sees it at once.
+/// Returns false, sending nothing, when there is no api, no reported offset to
+/// adjust from, or no command for this firmware.
+bool adjust_tool_offset(IMoonrakerAPI* api, PrinterState* ps, int tool, double delta_mm);
+
 /// Execute strategy-aware save sequence:
 ///   PROBE_CALIBRATE -> Z_OFFSET_APPLY_PROBE -> SAVE_CONFIG
 ///   ENDSTOP -> Z_OFFSET_APPLY_ENDSTOP -> SAVE_CONFIG
 ///   FIRMWARE_MANAGED -> no-op (firmware/macros auto-persist)
+///
+/// The apply command is sent only where printer.gcode.help lists it, or where
+/// the list cannot be read. A firmware that never registered it gets
+/// @p on_error and no SAVE_CONFIG, since a save then keeps nothing.
 ///
 /// SAVE_CONFIG's rpc is dropped by the restart it triggers, so @p save_watch -
 /// not the rpc - decides the outcome: it absorbs the dropped reply and reports
@@ -163,9 +203,25 @@ AdjustResult adjust(IMoonrakerAPI* api, PrinterState* ps, double session_base_mm
 /// @param ps            When non-null, cleared via clear_pending_z_offset_delta()
 ///                      once the save actually succeeds (either success path).
 void apply_and_save(IMoonrakerAPI* api, helix::ui::SaveConfigWatch& save_watch,
-                    ZOffsetCalibrationStrategy strategy, std::function<void()> on_success,
-                    std::function<void(const std::string& error)> on_error,
+                    ZOffsetCalibrationStrategy strategy, helix::SharedCallback<void()> on_success,
+                    helix::SharedCallback<void(const std::string& error)> on_error,
                     PrinterState* ps = nullptr);
+
+/// Save a calibration that ACCEPT has just staged in the printer config.
+///
+/// PROBE_CALIBRATE, Z_ENDSTOP_CALIBRATE and the scan-probe calibrations write
+/// their result into configfile on ACCEPT, so the save is SAVE_CONFIG alone.
+/// Z_OFFSET_APPLY_* is for baby-step saves: it writes the value Klipper loaded
+/// at start minus the live gcode Z offset, which here would replace the fresh
+/// result whenever an offset is set (#1994). FIRMWARE_MANAGED forwards to
+/// apply_and_save().
+///
+/// Parameters and callbacks are apply_and_save()'s.
+void save_accepted_calibration(IMoonrakerAPI* api, helix::ui::SaveConfigWatch& save_watch,
+                               ZOffsetCalibrationStrategy strategy,
+                               helix::SharedCallback<void()> on_success,
+                               helix::SharedCallback<void(const std::string& error)> on_error,
+                               PrinterState* ps = nullptr);
 
 /// The facts the "is there an offset worth saving" decision is made from.
 struct SaveAvailability {
@@ -178,6 +234,9 @@ struct SaveAvailability {
     /// per-tool offsets to another axis widens this one read, and every surface
     /// that asks the question follows.
     bool tools_dirty = false;
+    /// This printer offers Z-offset saves at all: save_enabled() asked of the
+    /// per-printer setting and the toolchanger default.
+    bool save_enabled = true;
 };
 
 /// Is there an offset worth saving?
@@ -187,8 +246,135 @@ struct SaveAvailability {
 /// its own answer can offer a save the save path says is unnecessary, or hide
 /// one the user needs.
 constexpr bool save_available(const SaveAvailability& facts) {
-    return facts.manual_save_supported && (facts.global_dirty || facts.tools_dirty);
+    return facts.manual_save_supported && facts.save_enabled &&
+           (facts.global_dirty || facts.tools_dirty);
 }
+
+/// Where a Save goes.
+enum class SaveRoute {
+    None,            ///< Nothing to save
+    PerMaterial,     ///< One material's entry: no motion, no SAVE_CONFIG, fine during a print
+    MachineWide,     ///< Z_OFFSET_APPLY_* and SAVE_CONFIG, which restarts Klipper
+    Refused,         ///< Machine-wide while a job holds the machine
+    MacroOwnsOffset, ///< The start macro applies per-material offsets: no fold, ever
+};
+
+/// The one decision for a Save: the per-material save writes a value and
+/// restarts nothing, so a print never withholds it; the machine-wide save
+/// restarts Klipper, so a job holding the machine refuses it; and while the
+/// start macro applies a per-material offset on its own, folding the live
+/// offset into the probe would double it at the next print
+/// (prestonbrown/helixscreen#1401), so that is refused whatever the setting.
+///
+/// @param available save_available()
+/// @param per_material Z offset by material is on and names the print's material
+/// @param macro_applies the start macro applies per-material offsets regardless
+/// @param motion_blocked machine_motion_blocked: a job holds the machine
+constexpr SaveRoute save_route(bool available, bool per_material, bool macro_applies,
+                               bool motion_blocked) {
+    if (!available) {
+        return SaveRoute::None;
+    }
+    if (per_material) {
+        return SaveRoute::PerMaterial;
+    }
+    if (macro_applies) {
+        return SaveRoute::MacroOwnsOffset;
+    }
+    return motion_blocked ? SaveRoute::Refused : SaveRoute::MachineWide;
+}
+
+/// Whether a save may fold the machine-wide offset into the probe or endstop:
+/// saves_global(facts), and neither Z offset by material nor a start macro that
+/// applies per-material offsets owns the gcode offset. Every caller that can
+/// fold asks this, never saves_global() alone.
+[[nodiscard]] bool folds_global(const SaveAvailability& facts);
+
+/// Whether a save may write the machine-wide offset. A surface that saves
+/// per-tool offsets on their own (the tool-offset calibration panel) still
+/// runs with saving off, and must leave the machine-wide offset alone.
+constexpr bool saves_global(const SaveAvailability& facts) {
+    return facts.save_enabled && facts.global_dirty;
+}
+
+/// The per-printer "offer Z-offset saves" setting, stored by SettingsManager as
+/// its int value (prestonbrown/helixscreen#1766).
+enum class SaveMode : int {
+    Auto = 0, ///< On, unless each tool keeps its own Z offset
+    Show = 1,
+    Hide = 2,
+};
+
+/// Does this printer offer to persist the Z offset?
+///
+/// Auto withholds it where each tool keeps its own Z offset: a machine-wide
+/// save folds the live offset into the probe or endstop, underneath every
+/// tool's offset at once, and one stray tap is enough to do it. An explicit
+/// choice wins either way. Baby-stepping is unaffected; only the save goes.
+constexpr bool save_enabled(SaveMode mode, bool per_tool_z_offsets) {
+    switch (mode) {
+    case SaveMode::Show:
+        return true;
+    case SaveMode::Hide:
+        return false;
+    case SaveMode::Auto:
+    default:
+        return !per_tool_z_offsets;
+    }
+}
+
+/// save_enabled() asked of the live setting and ToolState.
+[[nodiscard]] bool save_enabled();
+
+/// The offset saved in the printer config, shown beside the session adjustment
+/// (prestonbrown/helixscreen#1998).
+struct SavedOffsetLine {
+    /// What Klipper loaded: the probe's z_offset, or stepper_z's position_endstop.
+    int saved_microns = 0;
+    /// What a save writes. Z_OFFSET_APPLY_PROBE and Z_OFFSET_APPLY_ENDSTOP both
+    /// store the saved value minus the gcode offset, so it moves opposite to the
+    /// buttons.
+    int after_save_microns = 0;
+};
+
+/// Whether to show the saved offset, and what it is.
+///
+/// nullopt where the line would mislead: the firmware persists the offset itself
+/// (no manual save), saving is turned off, each tool or head keeps its own Z
+/// offset (@p per_tool_z: a machine-wide value says nothing about the mounted
+/// one), or the saved value has not been read.
+///
+/// @param live_microns gcode_move.homing_origin[2], the session adjustment
+[[nodiscard]] std::optional<SavedOffsetLine> saved_offset_line(const SaveAvailability& facts,
+                                                               bool per_tool_z,
+                                                               std::optional<int> saved_microns,
+                                                               int live_microns);
+
+/// What the Tune readout leads with. A firmware that re-applies each head's own
+/// offset at pickup mixes the mounted head's calibration into the live offset,
+/// so there the readout leads with the session's babystep, which is also what a
+/// save folds in; elsewhere it leads with the live offset.
+[[nodiscard]] constexpr int headline_offset_microns(bool reapplied_per_head, int live_microns,
+                                                    int pending_microns) {
+    return reapplied_per_head ? pending_microns : live_microns;
+}
+
+/// headline_offset_microns() asked of live state.
+[[nodiscard]] int headline_offset_microns(int live_microns);
+
+/// Whether the Tune readout leads with the babystep (signed) rather than the
+/// live offset.
+[[nodiscard]] bool headline_is_babystep();
+
+/// saved_offset_line() asked of live state.
+[[nodiscard]] std::optional<SavedOffsetLine> saved_offset_line();
+
+/// "Saved 1.250 mm", or "Saved 1.250 mm, 1.230 mm after Save" while an adjustment is
+/// unsaved. Translated.
+[[nodiscard]] std::string format_saved_offset_line(const SavedOffsetLine& line);
+
+/// Record an explicit choice for the active printer, overriding Auto.
+void set_save_enabled(bool enabled);
 
 /// Read the three facts from the live PrinterState and ToolState.
 [[nodiscard]] SaveAvailability current_save_availability();
@@ -198,7 +384,9 @@ constexpr bool save_available(const SaveAvailability& facts) {
 [[nodiscard]] bool save_available();
 
 /// Publish `z_offset_save_available` (0/1) and keep it in step with the machine-
-/// wide offset, the per-tool dirty flag and the calibration strategy.
+/// wide offset, the per-tool dirty flag, the calibration strategy and the
+/// save setting. Also publishes `z_offset_save_enabled` (0/1), save_enabled()
+/// on its own, for surfaces that word themselves around whether a save exists.
 ///
 /// Call after BOTH PrinterState and ToolState have registered their subjects and
 /// before any panel XML is created: the observers attach to subjects those two
@@ -211,6 +399,16 @@ void deinit_save_available_subject();
 /// The published subject, or nullptr before init_save_available_subject().
 lv_subject_t* get_save_available_subject();
 
+/// `z_offset_save_motion_blocked` (0/1): the Save buttons' toolhead guard. 1
+/// while a job holds the machine and the save would be the machine-wide one;
+/// a per-material save is never blocked. nullptr before init.
+lv_subject_t* get_save_motion_blocked_subject();
+
+/// The lifetime token an observer of get_save_available_subject() must carry, so a
+/// deinit of the subject cannot leave it pointing at freed memory. Empty (expired)
+/// before init_save_available_subject().
+[[nodiscard]] SubjectLifetime get_save_available_lifetime();
+
 /// Persist EVERY unsaved z-offset: the machine-wide one and each tool's.
 ///
 /// One entry point because two surfaces offer the save (the header button and
@@ -222,7 +420,9 @@ lv_subject_t* get_save_available_subject();
 /// ordering them the other way would strand them until the next save. When only
 /// tools are dirty and the firmware still needs a SAVE_CONFIG, this issues one;
 /// when the firmware persists immediately (a save-variables store) it does not,
-/// and the caller is told not to expect a restart.
+/// and the caller is told not to expect a restart. A firmware without the
+/// machine-wide apply command still gets the SAVE_CONFIG that commits staged
+/// tool offsets; on_error then says the machine-wide offset was not saved.
 ///
 /// @param api        Moonraker API (must not be null)
 /// @param save_watch Restart watch, shared with apply_and_save()
@@ -252,18 +452,18 @@ void reset_shared_save();
 
 void save_dirty_offsets(IMoonrakerAPI* api, helix::ui::SaveConfigWatch& save_watch,
                         ZOffsetCalibrationStrategy strategy, const PrinterDiscovery& hw,
-                        bool global_dirty, std::function<void()> on_success,
-                        std::function<void(const std::string& error)> on_error,
+                        bool global_dirty, helix::SharedCallback<void()> on_success,
+                        helix::SharedCallback<void(const std::string& error)> on_error,
                         PrinterState* ps = nullptr);
 
-/// Tracks Klipper restart activity observed while a SAVE_CONFIG is in flight.
-///
-/// Sampling "is a restart expected right now" at the moment a save timeout fires
-/// is useless: the recovery-suppression window (RecoverySuppression::LONG, 15s)
-/// closes long before a 30s save guard first fires, so the instantaneous check
-/// is always false by then. This latches the restart instead — "was a restart
-/// seen at any point since this save began" — which is the question the timeout
-/// actually needs answered.
-///
-/// It also detects the restart *completing*. SAVE_CONFIG restarts Klipper, and
+/// The command that sets a firmware-managed Z offset to @p z_mm, which the
+/// firmware then persists itself. Outside a print it first clears the probe
+/// delta the last print left (stale_probe_delta_clear_gcode()), and then stores
+/// the offset where firmware that saves only at print end needs it
+/// (idle_store_gcode()), but only when @p stored_value_known: a printer that has
+/// reported no stored value may not have the store at all (a config that merely
+/// shares the macro names).
+[[nodiscard]] std::string firmware_managed_offset_gcode(double z_mm, const PrinterDiscovery& hw,
+                                                        bool print_active, bool stored_value_known);
+
 } // namespace helix::zoffset

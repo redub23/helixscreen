@@ -18,12 +18,8 @@ namespace {
 /// Anything at or below 0 is Klipper's "no data" / disconnect / inactive-tool
 /// placeholder. Shared by the live recorder and the store seed so a sample can
 /// never enter the history through one door that the other would have rejected.
-constexpr int MAX_VALID_TEMP_DECI = 4000;
+constexpr int kMaxValidTempDeci = 4000;
 } // namespace
-
-// ============================================================================
-// Construction / Destruction
-// ============================================================================
 
 TemperatureHistoryManager::TemperatureHistoryManager(PrinterState& printer_state)
     : printer_state_(printer_state) {
@@ -41,10 +37,6 @@ TemperatureHistoryManager::~TemperatureHistoryManager() {
     unsubscribe_from_subjects();
     spdlog::debug("TemperatureHistoryManager: destroyed");
 }
-
-// ============================================================================
-// Data Access (thread-safe reads)
-// ============================================================================
 
 std::vector<TempSample>
 TemperatureHistoryManager::get_samples(const std::string& heater_name) const {
@@ -69,19 +61,19 @@ TemperatureHistoryManager::get_samples(const std::string& heater_name) const {
     int oldest_index;
     int num_samples;
 
-    if (history.count < HISTORY_SIZE) {
+    if (history.count < kHistorySize) {
         // Buffer not full yet - samples start at 0
         oldest_index = 0;
         num_samples = history.count;
     } else {
         // Buffer full - oldest is at current write position
         oldest_index = history.write_index;
-        num_samples = HISTORY_SIZE;
+        num_samples = kHistorySize;
     }
 
     // Copy samples in chronological order (oldest first)
     for (int i = 0; i < num_samples; ++i) {
-        int idx = (oldest_index + i) % HISTORY_SIZE;
+        int idx = (oldest_index + i) % kHistorySize;
         result.push_back(history.samples[static_cast<size_t>(idx)]);
     }
 
@@ -106,12 +98,12 @@ std::vector<TempSample> TemperatureHistoryManager::get_samples_since(const std::
     int oldest_index;
     int num_samples;
 
-    if (history.count < HISTORY_SIZE) {
+    if (history.count < kHistorySize) {
         oldest_index = 0;
         num_samples = history.count;
     } else {
         oldest_index = history.write_index;
-        num_samples = HISTORY_SIZE;
+        num_samples = kHistorySize;
     }
 
     // Filter samples in chronological order, collecting only those after since_ms
@@ -119,7 +111,7 @@ std::vector<TempSample> TemperatureHistoryManager::get_samples_since(const std::
     result.reserve(static_cast<size_t>(num_samples));
 
     for (int i = 0; i < num_samples; ++i) {
-        int idx = (oldest_index + i) % HISTORY_SIZE;
+        int idx = (oldest_index + i) % kHistorySize;
         const TempSample& sample = history.samples[static_cast<size_t>(idx)];
         if (sample.timestamp_ms > since_ms) {
             result.push_back(sample);
@@ -150,12 +142,8 @@ int TemperatureHistoryManager::get_sample_count(const std::string& heater_name) 
         return 0;
     }
 
-    return std::min(it->second.count, HISTORY_SIZE);
+    return std::min(it->second.count, kHistorySize);
 }
-
-// ============================================================================
-// Observer Pattern
-// ============================================================================
 
 void TemperatureHistoryManager::add_observer(HistoryCallback* cb) {
     if (cb == nullptr) {
@@ -164,7 +152,6 @@ void TemperatureHistoryManager::add_observer(HistoryCallback* cb) {
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Check if already registered
     auto it = std::find(observers_.begin(), observers_.end(), cb);
     if (it == observers_.end()) {
         observers_.push_back(cb);
@@ -195,10 +182,6 @@ void TemperatureHistoryManager::notify_observers(const std::string& heater_name)
     }
 }
 
-// ============================================================================
-// Internal Methods
-// ============================================================================
-
 void TemperatureHistoryManager::log_sample_verdict(const std::string& heater_name, bool valid,
                                                    int temp_deci, int64_t timestamp_ms) {
     const helix::InvalidSampleReport report =
@@ -212,7 +195,7 @@ void TemperatureHistoryManager::log_sample_verdict(const std::string& heater_nam
     case helix::InvalidSampleLog::Entered:
         spdlog::debug("[TempHistory] '{}' reading out of range ({} deci-°C) - dropping samples; "
                       "further reports back off to one per {} min",
-                      heater_name, temp_deci, helix::InvalidSampleTracker::MAX_REPEAT_MS / 60000);
+                      heater_name, temp_deci, helix::InvalidSampleTracker::kMaxRepeatMs / 60000);
         break;
     case helix::InvalidSampleLog::StillInvalid:
         spdlog::debug("[TempHistory] '{}' still out of range ({} deci-°C): {} samples dropped "
@@ -236,7 +219,7 @@ bool TemperatureHistoryManager::add_sample_internal(const std::string& heater_na
     // status updates, and for an idle extruder on a multi-tool printer (the U1).
     // Storing a 0 makes the history backfill/replay path draw a real data point
     // at the chart's 0°C floor — a solid vertical line dropping to the baseline
-    // at the replayed live edge (the reported U1 artifact). The live-push filter
+    // at the replayed live edge. The live-push filter
     // in TempGraphController only guards new pushes; the 0 enters here, via the
     // recorder, and is replayed later, so it must be rejected at this boundary —
     // the single source feeding every consumer (overlay, mini graph, panel).
@@ -244,26 +227,23 @@ bool TemperatureHistoryManager::add_sample_internal(const std::string& heater_na
     //
     // Logging is per state transition, not per sample (#1348). The predicate is
     // permanent for an open or unmounted thermistor, so a line per rejection is
-    // a line per second per heater forever — one field bundle was 95.5% this
-    // single message, which evicted the whole crash ring. InvalidSampleTracker
+    // a line per second per heater forever, enough to evict the whole crash
+    // ring. InvalidSampleTracker
     // collapses a run into: one line when it opens, a heartbeat on a doubling
     // interval while it lasts, one line when it closes.
-    const bool valid = (temp_deci > 0 && temp_deci <= MAX_VALID_TEMP_DECI);
+    const bool valid = (temp_deci > 0 && temp_deci <= kMaxValidTempDeci);
     log_sample_verdict(heater_name, valid, temp_deci, timestamp_ms);
     if (!valid) {
         return false;
     }
 
-    // Get or create heater history
     HeaterHistory& history = heaters_[heater_name];
 
-    // Throttle: reject if within SAMPLE_INTERVAL_MS of last sample
-    if (history.last_sample_ms > 0 &&
-        (timestamp_ms - history.last_sample_ms) < SAMPLE_INTERVAL_MS) {
+    // Throttle: reject if within kSampleIntervalMs of last sample
+    if (history.last_sample_ms > 0 && (timestamp_ms - history.last_sample_ms) < kSampleIntervalMs) {
         return false;
     }
 
-    // Store sample in circular buffer
     TempSample sample;
     sample.temp_deci = temp_deci;
     sample.target_deci = target_deci;
@@ -271,23 +251,18 @@ bool TemperatureHistoryManager::add_sample_internal(const std::string& heater_na
 
     history.samples[static_cast<size_t>(history.write_index)] = sample;
 
-    // Advance write index (circular)
-    history.write_index = (history.write_index + 1) % HISTORY_SIZE;
+    history.write_index = (history.write_index + 1) % kHistorySize;
 
-    // Update count (capped at HISTORY_SIZE)
-    if (history.count < HISTORY_SIZE) {
+    if (history.count < kHistorySize) {
         history.count++;
     }
 
-    // Update last sample time for throttling
     history.last_sample_ms = timestamp_ms;
 
     return true;
 }
 
-// ============================================================================
 // Bulk Seeding
-// ============================================================================
 
 void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, int64_t now_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -302,7 +277,7 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
 
         // Moonraker's store is a bare array with no timestamps, so it is
         // reconstructed as an even 1 Hz run ending at now_ms.
-        const int64_t store_oldest_ms = now_ms - static_cast<int64_t>(n - 1) * SAMPLE_INTERVAL_MS;
+        const int64_t store_oldest_ms = now_ms - static_cast<int64_t>(n - 1) * kSampleIntervalMs;
 
         HeaterHistory& hh = heaters_[key];
 
@@ -316,8 +291,8 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
         //    dropped — inside its own window the store is authoritative.
         //  - No loss of history the store does not have. Seeding re-runs on
         //    every discovery, and a restarted Klipper returns only a few
-        //    seconds of store data; a blanket replace collapsed a 20-minute
-        //    graph to seconds. Local samples strictly OLDER than the store
+        //    seconds of store data, so a blanket replace would collapse a
+        //    20-minute graph to seconds. Local samples strictly OLDER than the store
         //    window survive and are kept as the prefix.
         //
         // Both halves are chronological, so the merged result is strictly
@@ -325,11 +300,11 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
         std::vector<TempSample> merged;
         merged.reserve(static_cast<size_t>(hh.count) + n);
 
-        const int existing = std::min(hh.count, HISTORY_SIZE);
-        const int oldest_index = (hh.count < HISTORY_SIZE) ? 0 : hh.write_index;
+        const int existing = std::min(hh.count, kHistorySize);
+        const int oldest_index = (hh.count < kHistorySize) ? 0 : hh.write_index;
         for (int i = 0; i < existing; ++i) {
             const TempSample& s =
-                hh.samples[static_cast<size_t>((oldest_index + i) % HISTORY_SIZE)];
+                hh.samples[static_cast<size_t>((oldest_index + i) % kHistorySize)];
             if (s.timestamp_ms < store_oldest_ms) {
                 merged.push_back(s);
             }
@@ -342,7 +317,7 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
             // reporting, and a seeded 0 draws a solid vertical drop to the
             // chart's 0°C floor exactly like a live one would.
             const int temp_deci = static_cast<int>(std::lround(series.temperatures[i] * 10.0f));
-            if (temp_deci <= 0 || temp_deci > MAX_VALID_TEMP_DECI) {
+            if (temp_deci <= 0 || temp_deci > kMaxValidTempDeci) {
                 continue;
             }
             TempSample s;
@@ -350,7 +325,7 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
             s.target_deci = (i < series.targets.size())
                                 ? static_cast<int>(std::lround(series.targets[i] * 10.0f))
                                 : 0;
-            s.timestamp_ms = now_ms - static_cast<int64_t>(n - 1 - i) * SAMPLE_INTERVAL_MS;
+            s.timestamp_ms = now_ms - static_cast<int64_t>(n - 1 - i) * kSampleIntervalMs;
             merged.push_back(s);
         }
         const size_t store_added = merged.size() - local_kept;
@@ -364,14 +339,14 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
             continue;
         }
 
-        // Keep the newest HISTORY_SIZE.
-        const size_t keep = std::min(merged.size(), static_cast<size_t>(HISTORY_SIZE));
+        // Keep the newest kHistorySize.
+        const size_t keep = std::min(merged.size(), static_cast<size_t>(kHistorySize));
         const size_t start = merged.size() - keep;
         for (size_t i = 0; i < keep; ++i) {
             hh.samples[i] = merged[start + i];
         }
         hh.count = static_cast<int>(keep);
-        hh.write_index = static_cast<int>(keep) % HISTORY_SIZE;
+        hh.write_index = static_cast<int>(keep) % kHistorySize;
         hh.last_sample_ms = hh.samples[keep - 1].timestamp_ms;
 
         spdlog::debug("[TempHistory] seeded '{}': {} samples ({} local kept + {} from store, "
@@ -388,15 +363,10 @@ void TemperatureHistoryManager::seed_from_store(const TemperatureStore& store, i
                   store.size());
 }
 
-// ============================================================================
 // Subject Subscription
-// ============================================================================
 
 namespace {
 
-/**
- * @brief Get current Unix timestamp in milliseconds
- */
 int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -468,7 +438,7 @@ void TemperatureHistoryManager::subscribe_to_subjects() {
     }
 
     auto& sensor_mgr = helix::sensors::TemperatureSensorManager::instance();
-    if (lv_subject_t* sensor_count = sensor_mgr.get_sensor_count_subject()) {
+    if (lv_subject_t* sensor_count = sensor_mgr.count_subject()) {
         sensor_count_observer_ = ObserverGuard(
             sensor_count,
             [](lv_observer_t* observer, lv_subject_t*) {
@@ -479,7 +449,7 @@ void TemperatureHistoryManager::subscribe_to_subjects() {
                 }
             },
             this);
-        sensor_count_observer_.set_alive_token(sensor_mgr.get_subjects_lifetime());
+        sensor_count_observer_.set_alive_token(sensor_mgr.subjects_lifetime());
     }
 
     resubscribe();
@@ -510,8 +480,8 @@ void TemperatureHistoryManager::subscribe_one(const std::string& key, lv_subject
     sub->temp_lifetime = temp_lifetime;
     sub->temp_observer = ObserverGuard(temp_subject, temp_observer_callback, sub->temp_ctx.get());
     // Only for genuinely dynamic subjects. Handing over an EMPTY token reads as
-    // "subject already dead", which makes reset() skip lv_observer_remove() and
-    // strand a live observer on a freed context (#816's guard, inverted).
+    // "subject already dead", which makes reset() skip lv_observer_delete() and
+    // strand a live observer on a freed context (#816).
     if (temp_lifetime) {
         sub->temp_observer.set_alive_token(temp_lifetime);
     }
@@ -615,9 +585,7 @@ void TemperatureHistoryManager::unsubscribe_from_subjects() {
     subscriptions_.clear();
 }
 
-// ============================================================================
 // Cached Target Methods
-// ============================================================================
 
 int TemperatureHistoryManager::get_cached_target(const std::string& heater_name) const {
     auto it = cached_targets_.find(heater_name);
@@ -639,11 +607,10 @@ void TemperatureHistoryManager::update_recent_sample_target(const std::string& h
 
     HeaterHistory& history = it->second;
 
-    // Find the most recent sample
-    int recent_idx = (history.write_index - 1 + HISTORY_SIZE) % HISTORY_SIZE;
+    int recent_idx = (history.write_index - 1 + kHistorySize) % kHistorySize;
     TempSample& recent = history.samples[static_cast<size_t>(recent_idx)];
 
-    // Check if it was stored recently (within RECENT_SAMPLE_WINDOW_MS)
+    // Check if it was stored recently (within kRecentSampleWindowMs)
     using namespace std::chrono;
     int64_t current_ms =
         duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -651,7 +618,7 @@ void TemperatureHistoryManager::update_recent_sample_target(const std::string& h
 
     // Always update if sample was stored very recently
     // Use a generous window since temp and target are typically set together
-    if (age_ms <= RECENT_SAMPLE_WINDOW_MS) {
+    if (age_ms <= kRecentSampleWindowMs) {
         recent.target_deci = target_deci;
     }
 }

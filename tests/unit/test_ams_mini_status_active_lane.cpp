@@ -14,7 +14,6 @@
  */
 
 #include "ui_ams_mini_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/backend_user_edit.h"
@@ -22,7 +21,10 @@
 #include "../ui_test_utils.h"
 #include "ams_backend_cfs.h"
 #include "ams_backend_mock.h"
+#include "ams_mini_test_helpers.h"
 #include "ams_state.h"
+#include "core/update_queue.h"
+#include "test_helpers/backend_harness.h"
 #include "theme_manager.h"
 #include "ui/ams_drawing_utils.h"
 
@@ -63,7 +65,7 @@ namespace {
  */
 class ActiveLaneMock : public AmsBackendMock {
   public:
-    static constexpr int MAX_SLOTS = 16;
+    static constexpr int kMaxSlots = 16;
 
     explicit ActiveLaneMock(int slot_count) : AmsBackendMock(slot_count) {}
 
@@ -73,7 +75,7 @@ class ActiveLaneMock : public AmsBackendMock {
 
     /// Force a lane's status (the field apply_user_edit() drops).
     void set_status(int slot_index, SlotStatus status) {
-        if (slot_index >= 0 && slot_index < MAX_SLOTS) {
+        if (slot_index >= 0 && slot_index < kMaxSlots) {
             status_override_[slot_index] = status;
         }
     }
@@ -108,12 +110,12 @@ class ActiveLaneMock : public AmsBackendMock {
 
   private:
     void apply_status_override(int slot_index, SlotInfo& slot) const {
-        if (slot_index >= 0 && slot_index < MAX_SLOTS && status_override_[slot_index]) {
+        if (slot_index >= 0 && slot_index < kMaxSlots && status_override_[slot_index]) {
             slot.status = *status_override_[slot_index];
         }
     }
 
-    std::array<std::optional<SlotStatus>, MAX_SLOTS> status_override_{};
+    std::array<std::optional<SlotStatus>, kMaxSlots> status_override_{};
 };
 
 ActiveLaneMock* install_mock(int slot_count) {
@@ -157,12 +159,9 @@ bool badge_is_active(lv_obj_t* widget, int lane) {
                        theme_manager_get_color("success"));
 }
 
-/** bars_container -> slot column `lane` -> bar_bg (the outlined element). */
+/** The lane's bar -> bar_bg (the outlined element). */
 lv_obj_t* bar_bg_for(lv_obj_t* widget, int lane) {
-    lv_obj_t* bars = UITest::find_by_name(widget, "ams_bars_container");
-    REQUIRE(bars != nullptr);
-    REQUIRE(static_cast<int>(lv_obj_get_child_count(bars)) > lane);
-    lv_obj_t* column = lv_obj_get_child(bars, lane);
+    lv_obj_t* column = ams_mini_test::lane_bar_for_slot(widget, lane);
     REQUIRE(column != nullptr);
     REQUIRE(lv_obj_get_child_count(column) > 0);
     return lv_obj_get_child(column, 0);
@@ -187,7 +186,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: idle unload clears the lane highl
     set_slot(mock, 1, SlotStatus::AVAILABLE, "ABS");
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260); // spool mode
     helix::ui::UpdateQueue::instance().drain();
 
@@ -202,7 +201,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: idle unload clears the lane highl
     AmsState::instance().sync_from_backend();
     helix::ui::UpdateQueue::instance().drain();
 
-    // current_slot still points at lane 0 — the stale signal the strip used to read.
+    // current_slot still points at lane 0 — the stale signal the strip must not read.
     REQUIRE(lv_subject_get_int(AmsState::instance().get_current_slot_subject()) == 0);
     REQUIRE(lv_subject_get_int(AmsState::instance().get_slot_active_loaded_subject(0)) == 0);
     CHECK_FALSE(badge_is_active(w, 0));
@@ -222,7 +221,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: idle unload clears the bar-view o
     set_slot(mock, 1, SlotStatus::AVAILABLE, "ABS");
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 130); // bar mode
     helix::ui::UpdateQueue::instance().drain();
 
@@ -263,7 +262,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: per-slot authority beats a stale 
     REQUIRE(mock->get_slot_info(1).status == SlotStatus::LOADED);
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260);
     helix::ui::UpdateQueue::instance().drain();
 
@@ -304,7 +303,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     REQUIRE(mock->get_slot_info(1).spool_name.empty());
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260);
     helix::ui::UpdateQueue::instance().drain();
 
@@ -318,11 +317,18 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     // Assigned lane: material kept, and dimmed in lockstep with the spool visual.
     CHECK(std::string(lv_label_get_text(mat0)) == "PETG");
-    CHECK(lv_obj_get_style_text_opa(mat0, LV_PART_MAIN) == LV_OPA_30);
+    CHECK(lv_obj_get_style_text_opa(mat0, LV_PART_MAIN) == ams_draw::kGhostOpa);
+    // The percent line dims with it, so the lane's text reads as one group.
+    lv_obj_t* pct0 = UITest::find_by_name(w, "spool_pct_0");
+    REQUIRE(pct0 != nullptr);
+    CHECK(lv_obj_get_style_text_opa(pct0, LV_PART_MAIN) == ams_draw::kGhostOpa);
 
     // Unassigned lane: names its purpose, at full strength (nothing to ghost).
     CHECK(std::string(lv_label_get_text(mat1)) == std::string(lv_tr("Empty")));
     CHECK(lv_obj_get_style_text_opa(mat1, LV_PART_MAIN) == LV_OPA_COVER);
+    lv_obj_t* pct1 = UITest::find_by_name(w, "spool_pct_1");
+    REQUIRE(pct1 != nullptr);
+    CHECK(lv_obj_get_style_text_opa(pct1, LV_PART_MAIN) == LV_OPA_COVER);
 
     lv_obj_delete(w);
     teardown_ams();
@@ -347,7 +353,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: spent lane keeps the shared fill 
     REQUIRE(shared_floor > 0);
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 130); // bar mode exposes the fill element
     helix::ui::UpdateQueue::instance().drain();
 
@@ -359,7 +365,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: spent lane keeps the shared fill 
     lv_obj_t* bar_fill = lv_obj_get_child(bar_bg, 0);
     REQUIRE(bar_fill != nullptr);
     // min_pct 0 hid the fill entirely; the shared default keeps the sliver.
-    CHECK_FALSE(lv_obj_has_flag(bar_fill, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(bar_fill));
     CHECK(lv_obj_get_style_height(bar_fill, LV_PART_MAIN) == LV_PCT(shared_floor));
 
     lv_obj_delete(w);
@@ -372,9 +378,10 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: an absent unit's bays draw no cel
                  "[ams][mini_status][1464]") {
     auto& ams = AmsState::instance();
     ams.init_subjects(false);
-    auto owned = std::make_unique<helix::printer::AmsBackendCfs>(nullptr, nullptr);
+    auto owned = std::make_unique<helix::test::WiredBackend<helix::printer::AmsBackendCfs>>();
     auto* cfs = owned.get();
     ams.set_backend(std::move(owned));
+    REQUIRE(cfs->start().success());
 
     nlohmann::json box = {{"state", "connect"}, {"filament", 0}, {"map", nlohmann::json::object()}};
     for (const char* unit : {"T1", "T3"}) {
@@ -386,12 +393,12 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: an absent unit's bays draw no cel
                      {"material_type", {"-1", "-1", "-1", "-1"}}};
     }
     box["T2"] = {{"state", "None"}};
-    helix::CfsTestAccess::handle_status(
-        *cfs, nlohmann::json{{"params", nlohmann::json::array({nlohmann::json{{"box", box}}, 0})}});
+    cfs->fire_status(
+        nlohmann::json{{"params", nlohmann::json::array({nlohmann::json{{"box", box}}, 0})}});
     REQUIRE(cfs->get_system_info().slot_absent(5));
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 600); // spool mode
     helix::ui::UpdateQueue::instance().drain();
     ams.sync_from_backend();

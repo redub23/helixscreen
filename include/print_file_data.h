@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "print_3mf.h"
+
 #include <atomic>
 #include <cstdint>
 #include <ctime>
@@ -19,6 +21,9 @@
 // Forward declarations for factory methods (avoid header coupling)
 struct FileInfo;
 struct UsbGcodeFile;
+namespace helix::three_mf {
+struct ArchiveSummary;
+} // namespace helix::three_mf
 
 /**
  * @brief Print history status for file list display
@@ -52,8 +57,9 @@ struct PrintFileData {
     size_t file_size_bytes;             ///< File size in bytes
     std::string uuid;                   ///< Slicer UUID from metadata (empty if not available)
     time_t modified_timestamp;          ///< Last modified timestamp
-    int print_time_minutes;             ///< Print time in minutes
-    float filament_grams;               ///< Filament weight in grams
+    double modified = 0;       ///< Last modified time as listed, to the fraction of a second
+    int print_time_minutes;    ///< Print time in minutes
+    float filament_grams;      ///< Filament weight in grams
     std::string filament_type; ///< Filament type (e.g., "PLA", "PETG", "ABS") — first tool only
     std::string
         filament_name; ///< Full filament name (e.g., "PolyMaker PolyLite ABS") — first tool only
@@ -71,27 +77,52 @@ struct PrintFileData {
     std::vector<std::string>
         filament_colors; ///< Hex colors per tool (e.g., ["#ED1C24", "#00C1AE"])
 
-    // Formatted strings (cached for performance)
+    // Formatted strings (cached for performance). Entries are built on the WebSocket
+    // thread, so nothing here reads the language or the time format: a view formats
+    // modified_timestamp where it draws it, and the panel fills print_time_str.
     std::string size_str;
-    std::string modified_str;
     std::string print_time_str;
     std::string filament_str;
-    std::string layer_count_str;  ///< Formatted layer count string
     std::string print_height_str; ///< Formatted print height string
-    std::string layer_height_str; ///< Formatted layer height string (e.g., "0.24 mm")
 
     // Metadata loading state (travels with file during sorting)
     bool metadata_fetched = false; ///< True if metadata has been loaded
+
+    // A sliced .3mf, read from its archive (null for anything else, and for a
+    // .3mf not read yet)
+    std::shared_ptr<const helix::three_mf::ArchiveSummary> archive;
+    /// The printer has no metadata for this .3mf: it prints as an extracted plate.
+    bool archive_extract = false;
+    /// The printer starts the plate a start names (print_3mf::PrinterReads::Plates).
+    bool archive_native = false;
+    /// The plate the printer's metadata describes, which a start naming no plate prints.
+    int archive_native_plate = 0;
+    /// The plates the printer lists for this .3mf (`sliced_plates`); only these start by number.
+    std::vector<int> printer_plates;
+    /// Its archive read has been started; it is not started again for this entry.
+    bool archive_requested = false;
+    /// The plate the card and the detail view show and Print prints (0 = the first).
+    int archive_plate = 0;
+    /// Plates the printer-side converter has already turned into a current,
+    /// listed G-code, with that output: those print from it, not by extraction.
+    std::map<int, std::string> archive_outputs;
+
+    /// What the printer reads of this .3mf (Archive for any other file).
+    [[nodiscard]] helix::print_3mf::PrinterReads printer_reads() const {
+        return archive_extract  ? helix::print_3mf::PrinterReads::Nothing
+               : archive_native ? helix::print_3mf::PrinterReads::Plates
+                                : helix::print_3mf::PrinterReads::Archive;
+    }
 
     // Print history status (from PrintHistoryManager)
     FileHistoryStatus history_status = FileHistoryStatus::NEVER_PRINTED;
     int success_count = 0; ///< Number of successful prints (shown as "N ✓")
 
 #if defined(HELIX_PLATFORM_ESP32)
-    // PSRAM-resident thumbnail (Task 11 R2). ESP32 has no disk thumbnail
-    // cache (Task 10 R6), so a fetched thumbnail lives here instead of at
-    // thumbnail_path. shared_ptr so list sort/merge copies share one PSRAM
-    // allocation rather than re-copying image bytes.
+    // PSRAM-resident thumbnail. ESP32 has no disk thumbnail cache, so a
+    // fetched thumbnail lives here instead of at thumbnail_path. shared_ptr so
+    // list sort/merge copies share one PSRAM allocation rather than re-copying
+    // image bytes.
     std::shared_ptr<helix::ui::EspPsramThumbnail> esp_thumbnail;
     /// A fetch was started for this file while its card has been on screen:
     /// in flight, done, or failed. Cleared when the card leaves the screen
@@ -168,6 +199,11 @@ struct UsbCopyTarget {
  *
  * @param existing Filenames already in the copy folder, with their sizes
  */
+/// Gives each file still waiting for its metadata the print time it shows meanwhile.
+/// This translates, so it runs on the main thread; the factories above leave the
+/// string empty because the file provider calls them on the WebSocket thread.
+void format_unfetched_print_times(std::vector<PrintFileData>& files);
+
 UsbCopyTarget choose_usb_copy_target(const std::string& filename, uint64_t size,
                                      const std::map<std::string, uint64_t>& existing);
 
@@ -251,6 +287,7 @@ inline void carry_forward_print_file_metadata(std::vector<PrintFileData>& files,
             continue;
         }
         const time_t modified = f.modified_timestamp;
+        const double modified_exact = f.modified;
         const size_t size = f.file_size_bytes;
         if (should_carry_forward_print_file_metadata(it->second, size, retry_missing_thumbnails,
                                                      keeps_local_copies)) {
@@ -268,6 +305,7 @@ inline void carry_forward_print_file_metadata(std::vector<PrintFileData>& files,
 #endif
             f = std::move(it->second);
             f.modified_timestamp = modified;
+            f.modified = modified_exact;
             f.file_size_bytes = size;
         } else {
             // The provider may have kept metadata_fetched / thumbnail_path on the
@@ -282,7 +320,7 @@ inline void carry_forward_print_file_metadata(std::vector<PrintFileData>& files,
 
 /**
  * @brief Truncate a sorted print-file list to the newest max_files entries
- *        (ESP32 print-select cap, Task 11 R1).
+ *        (the ESP32 print-select cap).
  *
  * Assumes the list has already been sorted directories-first with newest
  * files first (see PrintSelectFileSorter::apply_sort — the is_dir tiebreak

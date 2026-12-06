@@ -3,15 +3,16 @@
 #include "preprint_skip_wrappers.h"
 
 #include "bed_mesh_presence.h"
-#include "text_io.h"
+#include "core/text_io.h"
+#include "json_utils.h"
 
 namespace helix::skip_wrappers {
 
 namespace {
 
-constexpr const char* BASE_PREFIX = "_HELIX_BASE_";
+constexpr const char* kBasePrefix = "_HELIX_BASE_";
 
-constexpr Op ALL_OPS[] = {Op::BedMesh, Op::Qgl, Op::ZTilt};
+constexpr Op kAllOps[] = {Op::BedMesh, Op::Qgl, Op::ZTilt};
 
 /// One gcode_macro section an Op writes. A consuming wrapper skips its command
 /// when the flag is 0 and restores the flag; a guarding one only skips.
@@ -47,18 +48,18 @@ const char* label_for(Op op) {
 }
 
 std::string set_flag_line(Op op, const std::string& value) {
-    return std::string("SET_GCODE_VARIABLE MACRO=") + PREP_MACRO + " VARIABLE=" + flag_for(op) +
+    return std::string("SET_GCODE_VARIABLE MACRO=") + kPrepMacro + " VARIABLE=" + flag_for(op) +
            " VALUE=" + value;
 }
 
 std::string flag_expr(Op op) {
-    return std::string("printer[\"gcode_macro ") + PREP_MACRO + "\"]." + flag_for(op) + "|int";
+    return std::string("printer[\"gcode_macro ") + kPrepMacro + "\"]." + flag_for(op) + "|int";
 }
 
 /// The gcode body lines, unindented. Each command on its own line: `;` starts
 /// a comment in a config value.
 std::vector<std::string> wrapper_body(Op op, const Wrapper& w) {
-    const std::string base = std::string(BASE_PREFIX) + w.command + " {rawparams}";
+    const std::string base = std::string(kBasePrefix) + w.command + " {rawparams}";
     if (!w.consumes) {
         return {"{% if " + flag_expr(op) + " == 1 %}", base, "{% endif %}"};
     }
@@ -91,11 +92,7 @@ std::vector<std::string> normalized_lines(const std::string& text) {
 }
 
 const nlohmann::json* section(const nlohmann::json& settings, const std::string& name) {
-    if (!settings.is_object()) {
-        return nullptr;
-    }
-    auto it = settings.find(helix::text_io::to_lower(name));
-    return it != settings.end() && it->is_object() ? &*it : nullptr;
+    return helix::json_util::find_object(settings, helix::text_io::to_lower(name));
 }
 
 const nlohmann::json* macro_section(const nlohmann::json& settings, const char* command) {
@@ -107,14 +104,13 @@ bool wrapper_intact(const nlohmann::json& settings, Op op, const Wrapper& w) {
     if (s == nullptr) {
         return false;
     }
-    auto rename = s->find("rename_existing");
-    auto gcode = s->find("gcode");
-    if (rename == s->end() || !rename->is_string() || gcode == s->end() || !gcode->is_string()) {
+    const auto rename = helix::json_util::read_field<std::string>(*s, "rename_existing");
+    const auto gcode = helix::json_util::read_field<std::string>(*s, "gcode");
+    if (!rename || !gcode) {
         return false;
     }
-    return helix::text_io::to_upper(rename->get<std::string>()) ==
-               std::string(BASE_PREFIX) + w.command &&
-           normalized_lines(gcode->get<std::string>()) == wrapper_body(op, w);
+    return helix::text_io::to_upper(*rename) == std::string(kBasePrefix) + w.command &&
+           normalized_lines(*gcode) == wrapper_body(op, w);
 }
 
 bool has_builtin(const nlohmann::json& settings, Op op) {
@@ -168,10 +164,10 @@ bool ours_intact(const nlohmann::json& configfile_settings, Op op) {
 
 std::vector<Op> active(const nlohmann::json& configfile_settings) {
     std::vector<Op> ops;
-    if (macro_section(configfile_settings, PREP_MACRO) == nullptr) {
+    if (macro_section(configfile_settings, kPrepMacro) == nullptr) {
         return ops;
     }
-    for (Op op : ALL_OPS) {
+    for (Op op : kAllOps) {
         if (ours_intact(configfile_settings, op)) {
             ops.push_back(op);
         }
@@ -189,12 +185,12 @@ bool fold_bool(bool& slot, bool value) {
 
 /// `<object>.applied` from a frame, when the frame carries it.
 const nlohmann::json* applied_field(const nlohmann::json& status, const char* object) {
-    auto obj = status.find(object);
-    if (obj == status.end() || !obj->is_object()) {
+    auto* obj = helix::json_util::find_object(status, object);
+    if (obj == nullptr) {
         return nullptr;
     }
-    auto it = obj->find("applied");
-    return it != obj->end() && it->is_boolean() ? &*it : nullptr;
+    const auto* applied = helix::json_util::find_member(*obj, "applied");
+    return applied != nullptr && applied->is_boolean() ? applied : nullptr;
 }
 
 const char* option_id(Op op) {
@@ -216,7 +212,7 @@ bool update_gates(Gates& gates, const nlohmann::json& status) {
         return false;
     }
     bool changed = false;
-    if (auto mesh = status.find("bed_mesh"); mesh != status.end() && mesh->is_object()) {
+    if (auto* mesh = helix::json_util::find_object(status, "bed_mesh")) {
         if (auto m = mesh->find("probed_matrix"); m != mesh->end()) {
             changed |= fold_bool(gates.mesh_loaded, probed_matrix_has_mesh(*m));
         }
@@ -229,13 +225,11 @@ bool update_gates(Gates& gates, const nlohmann::json& status) {
             changed |= fold_bool(gates.z_tilt_applied, a->get<bool>());
         }
     }
-    auto prep = status.find(std::string("gcode_macro ") + PREP_MACRO);
+    auto prep = status.find(std::string("gcode_macro ") + kPrepMacro);
     if (prep != status.end() && prep->is_object()) {
-        for (Op op : ALL_OPS) {
-            auto v = prep->find(flag_for(op));
-            if (v != prep->end() && v->is_number()) {
-                changed |=
-                    fold_bool(gates.skip_pending[static_cast<size_t>(op)], v->get<int>() == 0);
+        for (Op op : kAllOps) {
+            if (const auto v = helix::json_util::read_field<int>(*prep, flag_for(op))) {
+                changed |= fold_bool(gates.skip_pending[static_cast<size_t>(op)], *v == 0);
             }
         }
     }
@@ -273,12 +267,13 @@ nlohmann::json status_fields(const std::vector<Op>& active, bool has_z_tilt) {
     for (Op op : active) {
         flags.push_back(flag_for(op));
         if (op == Op::Qgl) {
-            fields["quad_gantry_level"] = nlohmann::json::array({"applied"});
+            fields["quad_gantry_level"] = helix::json_util::string_array({"applied"});
         } else if (op == Op::ZTilt) {
-            fields[has_z_tilt ? "z_tilt" : "z_tilt_ng"] = nlohmann::json::array({"applied"});
+            fields[has_z_tilt ? "z_tilt" : "z_tilt_ng"] =
+                helix::json_util::string_array({"applied"});
         }
     }
-    fields[std::string("gcode_macro ") + PREP_MACRO] = std::move(flags);
+    fields[std::string("gcode_macro ") + kPrepMacro] = std::move(flags);
     return fields;
 }
 
@@ -288,7 +283,7 @@ PrePrintOption option_for(Op op) {
     opt.category = PrePrintCategory::Mechanical;
     opt.order = static_cast<int>(op);
     opt.default_enabled = true; // PRINT_START runs the step unless told to skip it
-    opt.requires_macro = PREP_MACRO;
+    opt.requires_macro = kPrepMacro;
     opt.strategy_kind = PrePrintStrategyKind::PreStartGcode;
     PrePrintStrategyPreStartGcode line;
     line.gcode_template = set_flag_line(op, "{value}");
@@ -298,7 +293,7 @@ PrePrintOption option_for(Op op) {
 }
 
 bool is_wrapper_option(const PrePrintOption& opt) {
-    return opt.requires_macro == PREP_MACRO;
+    return opt.requires_macro == kPrepMacro;
 }
 
 LoadWatch::Verdict LoadWatch::feed(bool ready, bool error) {
@@ -314,7 +309,7 @@ LoadWatch::Verdict LoadWatch::feed(bool ready, bool error) {
 
 std::vector<Op> wrappable(const nlohmann::json& configfile_settings) {
     std::vector<Op> ops;
-    for (Op op : ALL_OPS) {
+    for (Op op : kAllOps) {
         if (!has_builtin(configfile_settings, op)) {
             continue;
         }
@@ -341,7 +336,7 @@ std::string generate(const std::vector<Op>& ops) {
         "# Lets the print details panel skip a leveling step for one print\n"
         "# without editing PRINT_START. Uninstall the helper macros to remove it.\n\n";
 
-    out += std::string("[gcode_macro ") + PREP_MACRO + "]\n";
+    out += std::string("[gcode_macro ") + kPrepMacro + "]\n";
     out += "description: Reset the HelixScreen per-print skips\n";
     for (Op op : ops) {
         out += std::string("variable_") + flag_for(op) + ": 1\n";
@@ -354,7 +349,7 @@ std::string generate(const std::vector<Op>& ops) {
     for (Op op : ops) {
         for (const auto& w : wrappers_for(op)) {
             out += std::string("\n[gcode_macro ") + w.command + "]\n";
-            out += std::string("rename_existing: ") + BASE_PREFIX + w.command + "\n";
+            out += std::string("rename_existing: ") + kBasePrefix + w.command + "\n";
             out += "description: Wrapped by HelixScreen for per-print skips\n";
             out += "gcode:\n";
             for (const auto& line : wrapper_body(op, w)) {

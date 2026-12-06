@@ -13,7 +13,7 @@
  * fell through to the software overlay — a black LVGL rect over a fully lit,
  * battery-draining panel.
  *
- * The fix maps our Display Sleep setting onto Android's own sleep: at idle we
+ * HelixScreen maps our Display Sleep setting onto Android's own sleep: at idle we
  * clear keep-screen-on and let the OS power the panel off; on wake we re-assert
  * it. Display Sleep = "Never" must NEVER clear the flag (wall-mounted tablets).
  *
@@ -142,8 +142,8 @@ SleepMechanism legacy_mechanism(bool use_hardware_blank, bool can_power_off) {
 TEST_CASE("Android idle sleep hands the panel to the OS instead of painting an overlay",
           "[application][display][sleep][android][1245]") {
     // The shipping Android configuration: SDL backend, no backlight backend, so
-    // neither hardware blank nor panel power-off is available. Before the fix this
-    // landed on SoftwareOverlay (black rect over a lit panel).
+    // neither hardware blank nor panel power-off is available. It must not
+    // land on SoftwareOverlay (black rect over a lit panel).
     REQUIRE(helix::select_sleep_mechanism(/*is_android=*/true,
                                           /*use_hardware_blank=*/false,
                                           /*can_power_off=*/false,
@@ -178,6 +178,41 @@ TEST_CASE("host sleep is the last resort — real panel control still wins",
             SleepMechanism::HardwareBlank);
     REQUIRE(helix::select_sleep_mechanism(true, false, /*power_off=*/true, 60) ==
             SleepMechanism::PanelPowerOff);
+}
+
+TEST_CASE("an Android kiosk tablet sleeps behind the overlay, never by host sleep",
+          "[application][display][sleep][android][kiosk]") {
+    // A kiosk keeps Android awake on purpose, so host sleep would freeze the last frame
+    // on a lit panel. Every finite timeout takes the overlay.
+    for (int timeout : {1, 60, 3600}) {
+        CAPTURE(timeout);
+        REQUIRE(helix::select_sleep_mechanism(true, false, false, timeout, true) ==
+                SleepMechanism::SoftwareOverlay);
+    }
+    REQUIRE(helix::select_sleep_mechanism(true, false, false, 0, true) ==
+            SleepMechanism::SoftwareOverlay);
+
+    // Real panel control still wins over the overlay.
+    REQUIRE(helix::select_sleep_mechanism(true, true, false, 60, true) ==
+            SleepMechanism::HardwareBlank);
+    REQUIRE(helix::select_sleep_mechanism(true, false, true, 60, true) ==
+            SleepMechanism::PanelPowerOff);
+
+    // A non-kiosk Android device keeps host sleep.
+    REQUIRE(helix::select_sleep_mechanism(true, false, false, 60, false) ==
+            SleepMechanism::HostSleep);
+}
+
+TEST_CASE("the kiosk input changes nothing off Android", "[application][display][sleep][kiosk]") {
+    for (bool hw_blank : {false, true}) {
+        for (bool power_off : {false, true}) {
+            for (int timeout : {-1, 0, 60}) {
+                CAPTURE(hw_blank, power_off, timeout);
+                REQUIRE(helix::select_sleep_mechanism(false, hw_blank, power_off, timeout, true) ==
+                        legacy_mechanism(hw_blank, power_off));
+            }
+        }
+    }
 }
 
 TEST_CASE("non-Android sleep selection is bit-for-bit the pre-#1245 behaviour",

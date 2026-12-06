@@ -24,6 +24,8 @@ namespace helix::ui {
  */
 class FilamentMappingModal : public Modal {
   public:
+    HELIX_KIND_TAG(FilamentMappingModal)
+
     FilamentMappingModal();
 
     const char* get_name() const override {
@@ -54,13 +56,18 @@ class FilamentMappingModal : public Modal {
     void on_show() override;
     void on_ok() override;
     void on_cancel() override;
+    /// A close no button answered reverts like Cancel.
+    void on_dismissed() override;
 
   private:
     friend class ::FilamentMappingModalTestAccess;
 
+    /// Undo the picks and the auto-color-map preference flipped while open.
+    void revert();
     void rebuild_rows();
     lv_obj_t* create_tool_row(int tool_index);
     void on_row_tapped(int tool_index);
+    static void row_clicked_cb(lv_event_t* e);
     void on_slot_selected(int tool_index, const FilamentSlotPicker::Selection& sel);
     std::string get_slot_display_text(const helix::ToolMapping& mapping) const;
 
@@ -68,7 +75,7 @@ class FilamentMappingModal : public Modal {
     /// Returns nullptr if the mapping is auto or the slot is not found.
     const helix::AvailableSlot* find_mapped_slot(const helix::ToolMapping& mapping) const;
 
-    void create_toggle_row();
+    static void auto_toggle_cb(lv_event_t* e);
     void on_toggle_changed(bool auto_color);
     void recalculate_mappings();
 
@@ -91,7 +98,6 @@ class FilamentMappingModal : public Modal {
 
     // UI
     lv_obj_t* tool_list_ = nullptr;
-    lv_obj_t* toggle_switch_ = nullptr;
     FilamentSlotPicker slot_picker_;
 
     // Per-row dropdown trigger widgets (indexed by tool_index)

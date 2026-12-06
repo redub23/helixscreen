@@ -28,6 +28,7 @@
  */
 
 #include "../lvgl_ui_test_fixture.h"
+#include "core/subject.h"
 #include "lvgl.h"
 
 #include "../catch_amalgamated.hpp"
@@ -38,13 +39,13 @@ void no_op_cb(lv_event_t*) {}
 
 /// Longest description actually shipped on a setting_toggle_row
 /// (ui_xml/settings_safety_overlay.xml, row_allow_cold_extrude).
-constexpr const char* LONG_TOGGLE_DESC =
+constexpr const char* kLongToggleDesc =
     "Run filament load/unload even when the nozzle is cold (for macros that heat the nozzle "
     "themselves)";
 
 /// Longest description shipped on a setting_slider_row
 /// (ui_xml/settings_touch_overlay.xml, long-press duration).
-constexpr const char* LONG_SLIDER_DESC =
+constexpr const char* kLongSliderDesc =
     "How long to hold before a press counts as a long-press, in ms (raise if edit mode or other "
     "long-press actions trigger by accident)";
 
@@ -52,35 +53,35 @@ constexpr const char* LONG_SLIDER_DESC =
 /// under `<lv_obj width="100%" flex_flow="column" flex_grow="1" scrollable="true">`,
 /// so a fixed-width column is a faithful stand-in. 380px is roughly what a
 /// 480px-wide panel leaves after the setting_group margins.
-constexpr int32_t COLUMN_W = 380;
+constexpr int32_t kColumnW = 380;
 
 class SettingRowWrapFixture : public LVGLUITestFixture {
   public:
-    lv_subject_t val_subject;
-    lv_subject_t dis_subject;
+    helix::Subject val_subject;
+    helix::Subject dis_subject;
 
     SettingRowWrapFixture() {
         lv_xml_register_event_cb(nullptr, "test_row_wrap_noop", no_op_cb);
-        lv_subject_init_int(&val_subject, 0);
+        val_subject.init_int(0);
         lv_xml_register_subject(nullptr, "test_row_wrap_val", &val_subject);
-        lv_subject_init_int(&dis_subject, 0);
+        dis_subject.init_int(0);
         lv_xml_register_subject(nullptr, "test_row_wrap_dis", &dis_subject);
     }
 
     ~SettingRowWrapFixture() override {
-        lv_subject_deinit(&val_subject);
-        lv_subject_deinit(&dis_subject);
+        val_subject.reset();
+        dis_subject.reset();
     }
 
     /// A fixed-width, content-height column standing in for a settings list.
     lv_obj_t* make_column() {
         lv_obj_t* col = lv_obj_create(lv_screen_active());
-        lv_obj_set_width(col, COLUMN_W);
+        lv_obj_set_width(col, kColumnW);
         lv_obj_set_height(col, LV_SIZE_CONTENT);
         lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_style_pad_all(col, 0, LV_PART_MAIN);
         lv_obj_set_style_border_width(col, 0, LV_PART_MAIN);
-        lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scrollable(col, false);
         return col;
     }
 
@@ -124,14 +125,14 @@ TEST_CASE_METHOD(SettingRowWrapFixture, "setting_toggle_row wraps a long descrip
         "name",        "row_under_test",     "label",    "Allow cold load/unload",
         "subject",     "test_row_wrap_val",  "disabled", "test_row_wrap_dis",
         "callback",    "test_row_wrap_noop", "icon",     "flash",
-        "description", LONG_TOGGLE_DESC,     nullptr};
+        "description", kLongToggleDesc,      nullptr};
     lv_obj_t* row = static_cast<lv_obj_t*>(lv_xml_create(col, "setting_toggle_row", attrs));
     REQUIRE(row != nullptr);
     lv_obj_update_layout(col);
 
     lv_obj_t* desc = lv_obj_find_by_name(row, "description");
     REQUIRE(desc != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(desc, LV_OBJ_FLAG_HIDDEN)); // 800x480 -> Medium, description on
+    REQUIRE_FALSE(lv_obj_is_hidden(desc)); // 800x480 -> Medium, description on
 
     check_wrapped_inside(desc, row, line_height(desc), "toggle row description");
 
@@ -176,7 +177,7 @@ TEST_CASE_METHOD(SettingRowWrapFixture, "setting_action_row wraps a long descrip
 
     const char* attrs[] = {"name",        "row_action",         "label", "Automatic Heater Control",
                            "callback",    "test_row_wrap_noop", "icon",  "flash",
-                           "description", LONG_TOGGLE_DESC,     nullptr};
+                           "description", kLongToggleDesc,      nullptr};
     lv_obj_t* row = static_cast<lv_obj_t*>(lv_xml_create(col, "setting_action_row", attrs));
     REQUIRE(row != nullptr);
     lv_obj_update_layout(col);
@@ -192,7 +193,7 @@ TEST_CASE_METHOD(SettingRowWrapFixture, "setting_slider_row wraps its longest de
     lv_obj_t* col = make_column();
 
     const char* attrs[] = {"name",     "row_slider",         "label",       "Long-Press Duration",
-                           "callback", "test_row_wrap_noop", "description", LONG_SLIDER_DESC,
+                           "callback", "test_row_wrap_noop", "description", kLongSliderDesc,
                            nullptr};
     lv_obj_t* row = static_cast<lv_obj_t*>(lv_xml_create(col, "setting_slider_row", attrs));
     REQUIRE(row != nullptr);
@@ -230,4 +231,45 @@ TEST_CASE_METHOD(SettingRowWrapFixture, "setting_toggle_row wraps a long label",
     lv_obj_t* label = lv_obj_find_by_name(row, "label");
     REQUIRE(label != nullptr);
     check_wrapped_inside(label, row, line_height(label), "toggle row label");
+}
+
+TEST_CASE_METHOD(SettingRowWrapFixture,
+                 "setting_toggle_row (i) reveals the hidden description at a small breakpoint",
+                 "[xml][settings][layout]") {
+    lv_subject_t* bp = lv_xml_get_subject(nullptr, "ui_breakpoint");
+    REQUIRE(bp != nullptr);
+    const int32_t saved_bp = lv_subject_get_int(bp);
+    lv_subject_set_int(bp, 1); // small: description hidden, (i) shown
+
+    lv_obj_t* col = make_column();
+    const char* attrs[] = {"name",     "row_info",           "label",       "Switch spools",
+                           "subject",  "test_row_wrap_val",  "disabled",    "test_row_wrap_dis",
+                           "callback", "test_row_wrap_noop", "description", kLongToggleDesc,
+                           nullptr};
+    lv_obj_t* row = static_cast<lv_obj_t*>(lv_xml_create(col, "setting_toggle_row", attrs));
+    REQUIRE(row != nullptr);
+    lv_obj_update_layout(col);
+
+    lv_obj_t* desc = lv_obj_find_by_name(row, "description");
+    lv_obj_t* info_btn = lv_obj_find_by_name(row, "info_btn");
+    REQUIRE(desc != nullptr);
+    REQUIRE(info_btn != nullptr);
+    REQUIRE(lv_obj_is_hidden(desc));
+    REQUIRE_FALSE(lv_obj_is_hidden(info_btn));
+    const int32_t closed_h = lv_obj_get_height(row);
+
+    lv_obj_send_event(info_btn, LV_EVENT_CLICKED, nullptr);
+    lv_obj_update_layout(col);
+
+    CHECK_FALSE(lv_obj_is_hidden(desc));
+    CHECK(lv_obj_get_height(lv_obj_get_parent(desc)) >= lv_obj_get_height(desc));
+    CHECK(lv_obj_get_height(row) > closed_h);
+    CHECK(coords_of(desc).y2 <= coords_of(row).y2);
+
+    lv_obj_send_event(info_btn, LV_EVENT_CLICKED, nullptr);
+    lv_obj_update_layout(col);
+    CHECK(lv_obj_is_hidden(desc));
+    CHECK(lv_obj_get_height(row) == closed_h);
+
+    lv_subject_set_int(bp, saved_bp);
 }

@@ -11,6 +11,7 @@
 #ifdef HELIX_DISPLAY_DRM
 
 #include "display_backend.h"
+#include "input_wake_source_list.h"
 #include "pointer_frame_hook.h"
 #include "touch_calibration_wrapper.h"
 
@@ -29,22 +30,36 @@
  * - Modern display pipeline
  *
  * Features:
- * - Direct DRM/KMS access via /dev/dri/card0
+ * - Direct DRM/KMS access to a /dev/dri/card* device
  * - Touch input via libinput (preferred) or evdev
  * - Automatic display mode detection
  *
  * Requirements:
- * - /dev/dri/card0 must exist and be accessible
+ * - A /dev/dri/card* device must exist and be accessible
  * - User must be in 'video' and 'input' groups
  * - libdrm and libinput libraries
+ *
+ * Which of LVGL's two DRM drivers the class presents through is fixed when it
+ * compiles: dumb buffers, or EGL/OpenGL ES when LV_LINUX_DRM_USE_EGL. A Pi
+ * build compiles it once each way into the same binary, so each compile puts
+ * the class in its own inline namespace. Code that names DisplayBackendDRM gets
+ * the dumb-buffer one; the EGL one is reached only through
+ * make_drm_egl_backend().
  */
+#if LV_LINUX_DRM_USE_EGL
+#define HELIX_DRM_PRESENT_NS drm_present_egl
+#else
+#define HELIX_DRM_PRESENT_NS drm_present_dumb
+#endif
+inline namespace HELIX_DRM_PRESENT_NS {
 class DisplayBackendDRM : public DisplayBackend {
   public:
     /**
      * @brief Construct DRM backend with default settings
      *
      * Defaults:
-     * - DRM device: /dev/dri/card0
+     * - DRM device: HELIX_DRM_DEVICE, else /display/drm_device, else the first
+     *   /dev/dri/card* with dumb buffers and a connected display
      * - Connector: auto-detect first connected
      */
     DisplayBackendDRM();
@@ -63,9 +78,21 @@ class DisplayBackendDRM : public DisplayBackend {
 
     // Input device creation
     lv_indev_t* create_input_pointer() override;
+    lv_indev_t* reopen_input_pointer() override;
+    bool can_reopen_input_pointer() const override {
+        return true;
+    }
     lv_indev_t* create_input_keyboard() override;
     bool has_hardware_keyboard() const override {
         return keyboard_ != nullptr;
+    }
+    /// The evdev devices this backend opened, with their fds. A device libinput
+    /// opened keeps its read timer: its fd is libinput's own.
+    std::vector<helix::InputWakeSource> input_wake_sources() const override {
+        return input_wake_sources_.sources();
+    }
+    void add_input_wake_source(lv_indev_t* indev, int fd) override {
+        input_wake_sources_.add(indev, fd);
     }
 
     // Display rotation via DRM plane property
@@ -172,7 +199,7 @@ class DisplayBackendDRM : public DisplayBackend {
     /// calibration updates never re-probe the indev's user_data (which can be
     /// stale/corrupted — bundle LG9X482B) to decide whether to install.
     bool calibration_wrapper_installed_ = false;
-    /// pointer_ was created by lv_evdev_create, so the lv_evdev_* setters may be
+    /// pointer_ was opened by LVGL's evdev driver, so the lv_evdev_* setters may be
     /// called on it. Auto-discovery falls back to libinput when evdev cannot open
     /// the device, and lv_evdev_set_calibration() on a libinput indev would
     /// reinterpret that driver's private data as an lv_evdev_t and write through
@@ -197,16 +224,44 @@ class DisplayBackendDRM : public DisplayBackend {
     std::string pointer_path_;
     std::string mouse_path_;
 
+    /// Every evdev device this backend opened, for input_wake_sources().
+    helix::InputWakeSourceList input_wake_sources_;
+
     /// Opens the touch pointer and the mouse on whichever path finds them. Only
     /// create_input_pointer() calls it, so every device it opens gets the hook.
     void open_pointer_devices();
+    /// Opens pointer_ on the touch panel. A reopen tries only an explicit
+    /// override or a discovered touch panel, never the blind fallbacks, and logs
+    /// its misses at debug. Returns true when an explicit override decided the
+    /// device, which skips mouse detection.
+    bool open_touch_device(bool reopening);
+    void open_mouse_device();
+    /// Installs the calibration wrapper and the pointer frame hook on whichever
+    /// devices lack them, and returns pointer_. Every path that opens a device
+    /// ends here; a reopen keeps the calibration the dropped device had live.
+    lv_indev_t* hook_pointer_devices(bool reopening);
     /// Auto-fire the first-run wizard (resistive controllers, broken ABS ranges)
     bool needs_calibration_ = false;
     /// Offer the manual Settings entry point (any real touch panel)
     bool supports_calibration_ = false;
+    /// The mode's size: the unit a digitizer's declared range is compared against.
     int screen_width_ = 0;
     int screen_height_ = 0;
+    /// The display LVGL lays out on, unrotated: the mode divided by the render scale.
+    /// lv_evdev scales touch into it, so the calibration wrapper works in it.
+    int panel_width_ = 0;
+    int panel_height_ = 0;
     bool size_was_explicit_ = false;
+    /// Shrinks the display to the mode divided by requested_render_scale().
+    void apply_render_scale();
 };
+} // namespace HELIX_DRM_PRESENT_NS
+
+namespace helix {
+/// A DRM backend presenting through EGL/OpenGL ES, from the compile of
+/// display_backend_drm.cpp that carries LVGL's EGL driver. Weak, so a binary
+/// linked without that compile sees a null function and offers no EGL path.
+std::unique_ptr<DisplayBackend> make_drm_egl_backend() __attribute__((weak));
+} // namespace helix
 
 #endif // HELIX_DISPLAY_DRM

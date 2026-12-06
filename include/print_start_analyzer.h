@@ -27,12 +27,13 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Forward declarations
-class IMoonrakerAPI;
 
 namespace helix {
+class IMoonrakerAPI;
 
 // ============================================================================
 // Utility Functions
@@ -59,12 +60,9 @@ namespace helix {
 /**
  * @brief Alias for OperationCategory
  *
- * PrintStartOpCategory is now an alias to the shared OperationCategory enum
- * in operation_patterns.h. This provides a single source of truth for
- * operation categories across the codebase.
- *
- * Note: OperationCategory::PURGE_LINE corresponds to what was previously
- * PrintStartOpCategory::PRIMING.
+ * The shared OperationCategory enum in operation_patterns.h is the single
+ * source of truth for operation categories across the codebase. Priming
+ * operations are OperationCategory::PURGE_LINE.
  */
 using PrintStartOpCategory = OperationCategory;
 
@@ -73,8 +71,8 @@ using PrintStartOpCategory = OperationCategory;
  */
 [[nodiscard]] const char* category_to_string(PrintStartOpCategory category);
 
-// ParameterSemantic is now defined in operation_patterns.h (LT3 unification)
-// Use helix::ParameterSemantic from that header
+// ParameterSemantic is defined in operation_patterns.h; use helix::ParameterSemantic
+// from that header
 
 /**
  * @brief An operation detected within a PRINT_START macro
@@ -93,12 +91,16 @@ struct PrintStartOperation {
  */
 struct PrintStartAnalysis {
     // === Macro Discovery ===
-    bool found = false;      ///< A print start macro was found
-    std::string macro_name;  ///< Actual name found (e.g., "PRINT_START", "START_PRINT")
-    std::string source_file; ///< Config file containing the macro (e.g., "macros.cfg")
+    bool found = false;     ///< A print start macro was found
+    std::string macro_name; ///< Actual name found (e.g., "PRINT_START", "START_PRINT")
+    /// Config file containing the macro (e.g., "macros.cfg"); empty when it was
+    /// read from Klipper's configfile object, which does not name files.
+    std::string source_file;
     /// Every macro whose body was analyzed, in call order: a wrapper's chain is
     /// {"PRINT_START", "START_PRINT"}. Operations from all of them are merged.
     std::vector<std::string> macro_chain;
+    /// Some macro in the chain calls _HELIX_PLAN, so a plan is about to arrive.
+    bool declares_plan = false;
 
     // === Detected Operations ===
     std::vector<PrintStartOperation> operations;
@@ -122,6 +124,10 @@ struct PrintStartAnalysis {
      * @brief Get operation by category (or nullptr if not found)
      */
     [[nodiscard]] const PrintStartOperation* get_operation(PrintStartOpCategory category) const;
+
+    /// Some macro the print start macro runs, itself included, is @p name
+    /// (case-insensitive). Only macros the printer defines are followed.
+    [[nodiscard]] bool calls_macro(std::string_view name) const;
 
     /**
      * @brief Generate a summary string for logging/debugging
@@ -168,19 +174,22 @@ class PrintStartAnalyzer {
     /**
      * @brief Analyze PRINT_START macro from connected printer
      *
-     * Fetches printer config via Moonraker, finds the print start macro,
-     * and parses it to detect operations and their controllability.
+     * Reads the macros from Klipper's configfile object, which carries every
+     * macro Klipper loaded whether or not Moonraker serves its file. When the
+     * object has no print start macro, falls back to downloading printer.cfg and
+     * its includes: a file Moonraker refuses (403) or lacks (404) is read past.
      *
      * @param api IMoonrakerAPI instance (must be connected)
      * @param on_complete Callback with analysis result
-     * @param on_error Error callback (connection failed, parse error, etc.)
+     * @param on_error Error callback, with the failure's own type: a dropped
+     *        connection is CONNECTION_LOST, a refused login PERMISSION_DENIED
      */
     void analyze(IMoonrakerAPI* api, AnalysisCallback on_complete, ErrorCallback on_error);
 
     /**
      * @brief Analyze PRINT_START macro from pre-downloaded config content
      *
-     * Reads the config from ROOT_CONFIG_FILE through its includes, in Klipper's
+     * Reads the config from kRootConfigFile through its includes, in Klipper's
      * read order, and analyzes the macro definitions Klipper would run.
      * No HTTP requests are made -- this is a synchronous operation.
      *
@@ -191,7 +200,7 @@ class PrintStartAnalyzer {
                  AnalysisCallback on_complete);
 
     /// The config file Klipper starts reading from.
-    static constexpr const char* ROOT_CONFIG_FILE = "printer.cfg";
+    static constexpr const char* kRootConfigFile = "printer.cfg";
 
     // === Static Parsing Methods (for unit testing) ===
 
@@ -216,12 +225,15 @@ class PrintStartAnalyzer {
     [[nodiscard]] static PrintStartOpCategory categorize_operation(const std::string& command);
 
     /// How many macro calls deep analyze() follows from the print start macro.
-    static constexpr int MAX_FOLLOW_DEPTH = 8;
+    static constexpr int kMaxFollowDepth = 8;
 
     // === Macro Name Candidates (public for helper functions) ===
-    static constexpr const char* MACRO_NAMES[] = {"PRINT_START", "START_PRINT", "_PRINT_START",
+    static constexpr const char* kMacroNames[] = {"PRINT_START", "START_PRINT", "_PRINT_START",
                                                   "_START_PRINT"};
-    static constexpr size_t MACRO_NAMES_COUNT = 4;
+    static constexpr size_t kMacroNamesCount = 4;
+    /// The end-of-print counterparts, searched in the same order.
+    static constexpr const char* kEndMacroNames[] = {"PRINT_END", "END_PRINT", "_PRINT_END",
+                                                     "_END_PRINT"};
 
   private:
     // === Parsing Helpers ===

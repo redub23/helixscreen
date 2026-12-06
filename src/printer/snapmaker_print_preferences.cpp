@@ -3,6 +3,10 @@
 
 #include "snapmaker_print_preferences.h"
 
+#include "json_utils.h"
+
+#include "hv/json.hpp"
+
 namespace helix::snapmaker {
 namespace {
 
@@ -21,6 +25,21 @@ std::optional<bool> read_flag(const nlohmann::json& obj, const char* key) {
         return it->get<int>() != 0;
     }
     return std::nullopt;
+}
+
+/// A per-toolhead list of flags, in either spelling; empty when absent.
+std::vector<bool> read_flag_list(const nlohmann::json& ptc, const char* key) {
+    std::vector<bool> out;
+    if (auto* it = helix::json_util::find_array(ptc, key)) {
+        for (const auto& v : *it) {
+            if (v.is_boolean()) {
+                out.push_back(v.get<bool>());
+            } else if (v.is_number_integer()) {
+                out.push_back(v.get<int>() != 0);
+            }
+        }
+    }
+    return out;
 }
 
 void append(std::string& out, const char* name, const std::string& value) {
@@ -56,6 +75,9 @@ void PrintPreferences::merge(const PrintPreferences& incoming) {
     if (!incoming.end_unload_filament.empty()) {
         end_unload_filament = incoming.end_unload_filament;
     }
+    if (!incoming.filament_soft.empty()) {
+        filament_soft = incoming.filament_soft;
+    }
 }
 
 PrintPreferences read_print_preferences(const nlohmann::json& status) {
@@ -63,8 +85,8 @@ PrintPreferences read_print_preferences(const nlohmann::json& status) {
     if (!status.is_object()) {
         return p;
     }
-    auto ptc = status.find("print_task_config");
-    if (ptc == status.end() || !ptc->is_object()) {
+    auto* ptc = helix::json_util::find_object(status, "print_task_config");
+    if (ptc == nullptr) {
         return p;
     }
     p.auto_replenish = read_flag(*ptc, "auto_replenish_filament");
@@ -72,18 +94,11 @@ PrintPreferences read_print_preferences(const nlohmann::json& status) {
     p.filament_entangle_detect = read_flag(*ptc, "filament_entangle_detect");
     p.end_led_turn_off = read_flag(*ptc, "end_led_turn_off");
 
-    if (auto it = ptc->find("filament_entangle_sen"); it != ptc->end() && it->is_string()) {
-        p.filament_entangle_sen = it->get<std::string>();
+    if (const auto it = helix::json_util::read_field<std::string>(*ptc, "filament_entangle_sen")) {
+        p.filament_entangle_sen = *it;
     }
-    if (auto it = ptc->find("end_unload_filament"); it != ptc->end() && it->is_array()) {
-        for (const auto& v : *it) {
-            if (v.is_boolean()) {
-                p.end_unload_filament.push_back(v.get<bool>());
-            } else if (v.is_number_integer()) {
-                p.end_unload_filament.push_back(v.get<int>() != 0);
-            }
-        }
-    }
+    p.end_unload_filament = read_flag_list(*ptc, "end_unload_filament");
+    p.filament_soft = read_flag_list(*ptc, "filament_soft");
     return p;
 }
 
@@ -116,6 +131,9 @@ std::string write_print_preferences_gcode(const PrintPreferences& changes) {
         }
         list_literal += "]";
         append(out, "END_UNLOAD_FILAMENT", list_literal);
+    }
+    if (changes.force && !out.empty()) {
+        append(out, "FORCE", "1");
     }
     return out;
 }

@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
 #include "ui_temperature_utils.h"
 
+#include "core/observer_guard.h"
 #include "lvgl/lvgl.h"
 #include "printer_temperature_state.h" // helix::ChamberMode
 
@@ -110,16 +110,21 @@ class HeatingIconAnimator {
         return icon_ != nullptr;
     }
 
+    /// The attached icon, or nullptr once detached or deleted.
+    lv_obj_t* icon() const {
+        return icon_;
+    }
+
   private:
     /// Temperature tolerance for "at target" detection in decidegrees (2°C = 20)
-    static constexpr int TEMP_TOLERANCE = 20;
+    static constexpr int kTempTolerance = 20;
 
     /// Pulse animation opacity range (80% to 100%)
-    static constexpr lv_opa_t PULSE_OPA_MIN = 204; // ~80%
-    static constexpr lv_opa_t PULSE_OPA_MAX = 255; // 100%
+    static constexpr lv_opa_t kPulseOpaMin = 204; // ~80%
+    static constexpr lv_opa_t kPulseOpaMax = 255; // 100%
 
     /// Pulse animation duration (one direction)
-    static constexpr uint32_t PULSE_DURATION_MS = 400;
+    static constexpr uint32_t kPulseDurationMs = 400;
 
     lv_obj_t* icon_ = nullptr;
     State state_ = State::Off;

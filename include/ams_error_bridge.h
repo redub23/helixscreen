@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "ams_standing_fault.h"
 #include "async_lifetime_guard.h"
-#include "observer_factory.h"
+#include "core/observer_factory.h"
 #include "recovery_modal_presenter.h"
 
 #include <string>
@@ -28,6 +29,21 @@ class AmsErrorBridge {
     /// on screen. Outside ERROR it is a no-op.
     void on_detail_changed(const char* detail);
 
+    /// Raises the backend's fault while the print is paused, once per fault,
+    /// whichever of the two came first (StandingFaultTrigger). Runs on every
+    /// action, pause and stop-reason change.
+    void evaluate_current_error_with_cause();
+
+    /// Keeps the actions of the dialog on screen current: it withdraws one the
+    /// standing copy of the same fault (same source and code) no longer offers,
+    /// adds a lane-bound one (RecoveryAction::acts_on_lane) it now offers on the
+    /// lane the shown text names, and withdraws a requires_paused one once the
+    /// print is no longer paused. A dialog the user closed stays closed. Runs
+    /// on every backend data sync and print-state change.
+    void refresh_shown_lane_actions();
+    /// Whether the fault on screen still stands as shown: same source, code and text.
+    [[nodiscard]] bool shown_fault_still_stands() const;
+
     /// Runs one queue tick after the ERROR edge. Toasts only if the fault is
     /// still current and no dialog anywhere ended up describing it.
     void surface_unhandled_error();
@@ -40,14 +56,26 @@ class AmsErrorBridge {
     /// Watches ams_action_detail so a fault whose content changes while
     /// AmsAction stays ERROR re-presents instead of going stale.
     ObserverGuard detail_observer_;
+    ObserverGuard print_state_observer_;
+    /// The stop reason can land after the pause, read from gcode_store.
+    ObserverGuard stop_reason_observer_;
+    /// Ticks on every backend data sync: refresh_shown_lane_actions().
+    ObserverGuard data_revision_observer_;
+    StandingFaultTrigger fault_trigger_;
     /// Expires the deferred fallback if Application drops the bridge between
     /// the ERROR edge and the tick the check runs on.
     AsyncLifetimeGuard lifetime_;
     int prev_action_ = -1;   ///< sentinel; no AmsAction maps to -1, so the first tick never edges
     bool presented_ = false; ///< true if we showed the modal for the current ERROR episode
-    /// Backend operation_detail captured at the ERROR edge, for the fallback
-    /// toast. Captured rather than re-read: the backend can be swapped between
-    /// the edge and the deferred check.
+    /// The action left ERROR while the fault it showed still stood (a lane move
+    /// passes through Moving and back to Idle, and the firmware keeps the fault),
+    /// so the dialog stayed up. It goes once that fault stops standing.
+    bool held_past_edge_ = false;
+    /// AmsState::fault_cause() when this bridge last presented the fault.
+    std::string presented_cause_;
+    /// AmsState::fault_cause(), else the backend operation_detail, captured at
+    /// the ERROR edge for the fallback toast. Captured rather than re-read: the backend can be
+    /// swapped between the edge and the deferred check.
     std::string error_detail_;
 };
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fail if the ESP32 app image exceeds its budget, if its internal-DRAM static
 data outgrows its ceiling, or if the link pulled in libstdc++'s std::locale
-machinery or any exception-handling support. Usage:
+machinery, any exception-handling support or IDF's TLS transport. Usage:
    check_esp32_size.py build/helixscreen_esp32.bin firmware/helixscreen-esp32/size_budget.json \\
        [build/helixscreen_esp32.map]"""
 import json
@@ -22,6 +22,14 @@ LOCALE_MEMBER = "locale_init.o"
 # exceptions, and IDF emits an .eh_frame output section only when they are on.
 EH_MEMBER = "eh_personality.o"
 EH_FRAME_SECTION = re.compile(r"^\.eh_frame\s+0x[0-9a-f]+\s+0x([0-9a-f]+)", re.M)
+
+# IDF's transport_ssl.c holds its esp-tls based TCP transport and the TLS one,
+# so linking it links mbedtls ssl, x509 and pk (~68K). The firmware speaks no
+# TLS: components/plain_tcp_transport defines the TCP transport functions, and
+# this member is extracted only when something references the TLS transport
+# (wss in the websocket client, CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS) or the
+# link searched tcp_transport before plain_tcp_transport.
+TLS_MEMBER = "transport_ssl.c.obj"
 
 
 def inclusion_chain(map_text: str, member: str) -> list[str]:
@@ -70,7 +78,10 @@ def largest_inputs(map_text: str, name: str, count: int) -> list[tuple[int, str,
     end = re.compile(r"^\.\S", re.M).search(map_text, start.end())
     body = map_text[start.end():end.start() if end else len(map_text)]
     found = []
-    for m in re.finditer(r"^ (\S+)\s*\n?\s+0x[0-9a-f]+\s+0x([0-9a-f]+)\s+(\S+)", body, re.M):
+    # Horizontal whitespace only after the name's own line: a *fill* line has no object, and
+    # \s there would take the next input's name for one, hiding that input.
+    for m in re.finditer(r"^ (\S+)[ \t]*\n?[ \t]+0x[0-9a-f]+[ \t]+0x([0-9a-f]+)[ \t]+(\S+)",
+                         body, re.M):
         size = int(m.group(2), 16)
         if size:
             obj = re.search(r"\(([^)]+)\)$", m.group(3))
@@ -119,10 +130,21 @@ def main() -> int:
             for step in chain:
                 print(f"        {step}", file=sys.stderr)
             print("      Replace the stream, <regex> or std::filesystem use at the end of the "
-                  "chain with text_io.h, helix_regex.h or helix_fs.h.", file=sys.stderr)
+                  "chain with core/file_io.h, core/text_io.h, helix_regex.h or helix_fs.h.",
+                  file=sys.stderr)
             failed = True
         map_text = open(sys.argv[3], errors="replace").read()
         if not check_dram(map_text, budgets):
+            failed = True
+        tls_chain = inclusion_chain(map_text, TLS_MEMBER)
+        if tls_chain:
+            print("FAIL: the image links IDF's TLS transport and with it the TLS stack (~68K). "
+                  "Inclusion chain, innermost first:", file=sys.stderr)
+            for step in tls_chain:
+                print(f"        {step}", file=sys.stderr)
+            print("      The firmware speaks no TLS: the TCP transport is "
+                  "components/plain_tcp_transport. Remove the TLS reference on the first line.",
+                  file=sys.stderr)
             failed = True
         eh_chain = inclusion_chain(map_text, EH_MEMBER)
         eh_frame = EH_FRAME_SECTION.search(map_text)

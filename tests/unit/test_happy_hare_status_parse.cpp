@@ -5,6 +5,7 @@
 #include "happy_hare_status_parse.h"
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using json = nlohmann::json;
 using namespace helix;
@@ -52,6 +53,17 @@ TEST_CASE("Happy Hare status parse core fields", "[happy_hare][status_parse]") {
     CHECK(happy_hare::parse_core(json{{"filament", "Loaded"}}).filament_loaded == true);
     CHECK(happy_hare::parse_core(json{{"bowden_progress", -9}}).bowden_progress == -1);
     CHECK_FALSE(happy_hare::parse_core(json{{"has_bypass", "yes"}}).has_bypass);
+}
+
+TEST_CASE("Happy Hare status parse reads pause_hint when the frame carries it",
+          "[happy_hare][status_parse]") {
+    // v4.2 publishes pause_hint beside reason_for_pause; earlier versions never do.
+    const auto c = happy_hare::parse_core(
+        json{{"reason_for_pause", "Gate 2 is empty!"}, {"pause_hint", "Load gate 2, then RESUME"}});
+    CHECK(c.reason_for_pause == "Gate 2 is empty!");
+    CHECK(c.pause_hint == "Load gate 2, then RESUME");
+    CHECK(happy_hare::parse_core(json{{"pause_hint", ""}}).pause_hint == "");
+    CHECK_FALSE(happy_hare::parse_core(json{{"reason_for_pause", "x"}}).pause_hint);
 }
 
 TEST_CASE("Happy Hare status parse topology reads each gate-count spelling",
@@ -256,6 +268,40 @@ TEST_CASE("Happy Hare layout: v3 publishes per-unit fields but no version",
     CHECK(layout.unit_params_section.empty());
 }
 
+TEST_CASE("Happy Hare machine units read the vendor where each version keeps it",
+          "[happy_hare][status_parse][hh_v4]") {
+    const json live = {{"unit_0", {{"vendor", "Tradrack"}, {"num_gates", 8}}}, {"num_units", 1}};
+    CHECK(happy_hare::read_machine_units(json::object(), live)[0].vendor == "Tradrack");
+    const json v3_settings = {{"mmu_machine", {{"mmu_vendor", "ERCF"}, {"num_gates", 9}}}};
+    CHECK(happy_hare::read_machine_units(v3_settings, json::object())[0].vendor == "ERCF");
+}
+
+TEST_CASE("Happy Hare: a vendor-Other unit is named by the hardware its config defines",
+          "[happy_hare][status_parse][hh_v4]") {
+    // Bunny Box runs a QIDI Box under Happy Hare as `mmu_vendor: Other`, with no display_name;
+    // its config defines a red and white LED per slot as `[led qidi_slot_<n>]`.
+    json settings = {{"mmu_machine", {{"mmu_vendor", "Other"}, {"num_gates", 4}}},
+                     {"temperature_sensor box1_env", json::object()}};
+    for (int i = 0; i < 4; ++i)
+        settings["led qidi_slot_" + std::to_string(i)] = json::object();
+    const auto units = happy_hare::read_machine_units(settings, json::object());
+    REQUIRE(units.size() == 1);
+    CHECK(units[0].vendor == "Other");
+    CHECK(units[0].family == "QIDI");
+    // Happy Hare runs it as "Other": nothing that drives it changes.
+    CHECK_FALSE(units[0].gear_rotates_spool);
+
+    // Without those objects an "Other" unit stays unnamed, and a named vendor is its own.
+    settings.erase("led qidi_slot_0");
+    settings.erase("led qidi_slot_1");
+    settings.erase("led qidi_slot_2");
+    settings.erase("led qidi_slot_3");
+    CHECK(happy_hare::read_machine_units(settings, json::object())[0].family.empty());
+    const json ercf = {{"mmu_machine", {{"mmu_vendor", "ERCF"}}},
+                       {"led qidi_slot_0", json::object()}};
+    CHECK(happy_hare::read_machine_units(ercf, json::object())[0].family.empty());
+}
+
 TEST_CASE("Happy Hare layout: each tunable is read from its v4 section",
           "[happy_hare][status_parse][hh_v4]") {
     const json fx = test::load_happy_hare_fixture("happy_hare_v4_single_unit.json");
@@ -275,6 +321,7 @@ TEST_CASE("Happy Hare layout: each tunable is read from its v4 section",
     CHECK(number("gear_unload_speed") == 120.0f);
     CHECK(number("sync_to_extruder") == 1.0f);
     CHECK(number("heater_max_temp") == 65.0f);
+    CHECK(number("heater_default_dry_humidity") == 25.0f);
     CHECK(number("toolhead_extruder_to_nozzle") == 87.0f);
     CHECK(number("toolhead_sensor_to_nozzle") == 1.0f);
     CHECK(number("toolhead_entry_to_extruder") == 6.0f);
@@ -290,7 +337,9 @@ TEST_CASE("Happy Hare layout: v3 reads every tunable from [mmu]",
                             {{"form_tip_macro", "_MMU_FORM_TIP"},
                              {"gear_from_spool_speed", "60"},
                              {"toolhead_ooze_reduction", 2.5},
-                             {"enable_clog_detection", 2}}},
+                             {"enable_clog_detection", 2},
+                             {"heater_default_dry_humidity", 30},
+                             {"default_extruder_temp", 205}}},
                            {"mmu_parameters", {{"gear_from_spool_speed", 99}}}};
     const auto layout = happy_hare::read_machine_layout(settings, json::object());
     REQUIRE_FALSE(layout.v4);
@@ -301,6 +350,10 @@ TEST_CASE("Happy Hare layout: v3 reads every tunable from [mmu]",
               happy_hare::find_config_param(settings, layout, "toolhead_ooze_reduction")) == 2.5f);
     CHECK(happy_hare::read_config_number(
               happy_hare::find_config_param(settings, layout, "clog_detection")) == 2.0f);
+    CHECK(happy_hare::read_config_number(
+              happy_hare::find_config_param(settings, layout, "default_extruder_temp")) == 205.0f);
+    // v3 takes no HUMIDITY=, so a stray key of that name is not read.
+    CHECK_FALSE(happy_hare::find_config_param(settings, layout, "heater_default_dry_humidity"));
 }
 
 TEST_CASE("Happy Hare layout: each version's parameter names",
@@ -479,4 +532,195 @@ TEST_CASE("Happy Hare v4 status parse reads gate_vendor", "[happy_hare][status_p
 
     const auto none = happy_hare::parse_mmu_status(json::object());
     CHECK_FALSE(none.identity.vendor);
+}
+
+TEST_CASE("path_segment_from_happy_hare_pos maps every filament_pos and rejects the rest",
+          "[ams][happy_hare][v4][edge]") {
+    const std::pair<int, PathSegment> rows[] = {
+        {-100, PathSegment::NONE}, {-1, PathSegment::NONE},  {0, PathSegment::SPOOL},
+        {1, PathSegment::PREP},    {2, PathSegment::PREP},   {3, PathSegment::LANE},
+        {4, PathSegment::HUB},     {5, PathSegment::OUTPUT}, {6, PathSegment::TOOLHEAD},
+        {7, PathSegment::NOZZLE},  {8, PathSegment::NOZZLE}, {9, PathSegment::NOZZLE},
+        {10, PathSegment::NOZZLE}, {11, PathSegment::NONE},  {255, PathSegment::NONE},
+    };
+    for (const auto& [pos, segment] : rows) {
+        INFO("filament_pos " << pos);
+        CHECK(path_segment_from_happy_hare_pos(pos) == segment);
+    }
+}
+
+TEST_CASE("ams_action_from_string maps every Happy Hare action, unknown to IDLE",
+          "[ams][happy_hare][v4][edge]") {
+    const std::pair<const char*, AmsAction> rows[] = {
+        {"Idle", AmsAction::IDLE},
+        {"Loading", AmsAction::LOADING},
+        {"Loading Ext", AmsAction::LOADING},
+        {"Unloading", AmsAction::UNLOADING},
+        {"Exiting Ext", AmsAction::UNLOADING},
+        {"Selecting", AmsAction::SELECTING},
+        {"Homing", AmsAction::RESETTING},
+        {"Resetting", AmsAction::RESETTING},
+        {"Cutting", AmsAction::CUTTING},
+        {"Cutting Tip", AmsAction::CUTTING},
+        {"Cutting Filament", AmsAction::CUTTING},
+        {"Forming Tip", AmsAction::FORMING_TIP},
+        {"Heating", AmsAction::HEATING},
+        {"Checking", AmsAction::CHECKING},
+        {"Purging", AmsAction::PURGING},
+        {"Paused (user)", AmsAction::PAUSED},
+        {"Error: filament jam", AmsAction::ERROR},
+        {"SomeNewV5Action", AmsAction::IDLE},
+        {"", AmsAction::IDLE},
+    };
+    for (const auto& [text, action] : rows) {
+        INFO("action \"" << text << "\"");
+        CHECK(ams_action_from_string(text) == action);
+    }
+}
+
+// MMU_HEATER's console report: the only place released Happy Hare states a cycle's time
+// and settings. Each string below is Happy Hare's own wording, framed the way Klipper's
+// respond_info sends it (one string, every line behind "// "):
+//   4.x report:
+//   https://github.com/moggieuk/Happy-Hare/blob/8ca59877131cca1ff9be1c3d36676241ff629784/extras/mmu/commands/mmu_heater.py#L230-L321
+//   4.x end lines:
+//   https://github.com/moggieuk/Happy-Hare/blob/8ca59877131cca1ff9be1c3d36676241ff629784/extras/mmu/unit/mmu_environment_manager.py#L255-L285
+//     and #L572-L604, #L864
+//   3.x report and end lines:
+//   https://github.com/moggieuk/Happy-Hare/blob/883a01198a3ff3bff8fbacfdcdc638e4621a6061/extras/mmu/mmu_environment_manager.py#L307-L330
+//     and #L469-L557, #L689-L715, #L865
+//   _format_minutes:
+//   https://github.com/moggieuk/Happy-Hare/blob/8ca59877131cca1ff9be1c3d36676241ff629784/extras/mmu/commands/mmu_heater.py#L84-L93
+
+namespace {
+std::optional<happy_hare::DryingReport> status_report(const std::string& cycle_line) {
+    return happy_hare::parse_drying_report("// MMU is in filament drying cycle:\n// " + cycle_line);
+}
+} // namespace
+
+TEST_CASE("Happy Hare drying report reads a shared heater's cycle",
+          "[happy_hare][status_parse][drying_report]") {
+    // A start from the console, as a 4.x printer printed it.
+    const auto r =
+        happy_hare::parse_drying_report("// MMU filament drying cycle started:\n"
+                                        "// Drying filaments in gates: 0,1,2,3\n"
+                                        "// Cycle time: 5 hours (remaining: 4 hours 59 minutes)\n"
+                                        "// Target humidity: 15.0% (current: 17.0%)\n"
+                                        "// Drying temp: 35.0\xC2\xB0"
+                                        "C (current: 28.5\xC2\xB0"
+                                        "C)\n"
+                                        "// Venting not operational (heater_vent_interval is 0)");
+    REQUIRE(r);
+    CHECK(r->gates == std::vector<int>{0, 1, 2, 3});
+    CHECK(r->time_min == 300);
+    CHECK(r->remaining_min == 299);
+    CHECK(r->humidity_target == 15.0f);
+    CHECK(r->temp_c == 35.0f);
+}
+
+TEST_CASE("Happy Hare drying report reads every duration _format_minutes prints",
+          "[happy_hare][status_parse][drying_report]") {
+    CHECK(status_report("Cycle time: 1 hour (remaining: 1 minute)")->time_min == 60);
+    CHECK(status_report("Cycle time: 1 hour (remaining: 1 minute)")->remaining_min == 1);
+    CHECK(status_report("Cycle time: 45 minutes (remaining: <1 minute)")->remaining_min == 0);
+    CHECK(status_report("Cycle time: 2 hours 30 minutes (remaining: 2 hours)")->time_min == 150);
+    CHECK(status_report("Cycle time: 2 hours 30 minutes (remaining: 2 hours)")->remaining_min ==
+          120);
+}
+
+TEST_CASE("Happy Hare drying report reads per-gate heaters in both versions' wording",
+          "[happy_hare][status_parse][drying_report]") {
+    // 3.x spells the humidity target "Humidty".
+    const char* humidity = GENERATE("Humidity", "Humidty");
+    const auto r = happy_hare::parse_drying_report(
+        std::string("// MMU filament drying cycle started:\n"
+                    "// Drying filaments in gates: 0,2,3\n"
+                    "// Per-gate dryer mode (max concurrent heaters: 2). ") +
+        humidity +
+        " target 20.0%\n"
+        "// Gate 0: Drying PLA 41.0\xC2\xB0"
+        "C (target 50.0\xC2\xB0"
+        "C), humidity 30.0%, 1 hour 10 minutes remaining\n"
+        "// Gate 2: Drying PETG 52.0\xC2\xB0"
+        "C (target 65.0\xC2\xB0"
+        "C), 3 hours remaining\n"
+        "// Gate 3: (complete, final humidity: 12.0%)");
+    REQUIRE(r);
+    CHECK(r->gates == std::vector<int>{0, 2, 3});
+    CHECK(r->humidity_target == 20.0f);
+    // The cycle runs until its last gate is done, at the hottest gate's target.
+    CHECK(r->remaining_min == 180);
+    CHECK(r->temp_c == 65.0f);
+    CHECK_FALSE(r->time_min);
+}
+
+TEST_CASE("Happy Hare drying report leaves unknown what it cannot read exactly",
+          "[happy_hare][status_parse][drying_report]") {
+    SECTION("a duration in other words") {
+        CHECK_FALSE(status_report("Cycle time: 2 days (remaining: 1 day)")->remaining_min);
+        CHECK_FALSE(status_report("Cycle time: 5 hours (remaining: 4.5 hours)")->remaining_min);
+        CHECK_FALSE(
+            status_report("Cycle time: 5 hours (remaining: 30 minutes 4 hours)")->remaining_min);
+        CHECK_FALSE(status_report("Cycle time: 5 hours")->remaining_min);
+        CHECK_FALSE(status_report("Cycle time: 5 hours")->time_min);
+        // _format_minutes never prints 60 minutes or more beside the hours.
+        CHECK_FALSE(status_report("Cycle time: 5 hours (remaining: 75 minutes)")->remaining_min);
+        // A count no cycle runs for is not read, nor allowed to overflow.
+        CHECK_FALSE(status_report("Cycle time: 99999999999 hours (remaining: 1 hour)")->time_min);
+        CHECK_FALSE(status_report("Cycle time: 100000 hours (remaining: 1 hour)")->time_min);
+    }
+    SECTION("a temperature or humidity in another unit") {
+        CHECK_FALSE(status_report("Drying temp: 95.0F (current: 80.0F)")->temp_c);
+        CHECK_FALSE(status_report("Target humidity: 15.0 RH")->humidity_target);
+    }
+    SECTION("no environment sensor: no humidity target") {
+        CHECK_FALSE(
+            status_report("Environment sensor not available / misconfigured")->humidity_target);
+    }
+    SECTION("a per-gate cycle with a queued gate has no known end") {
+        const auto r =
+            happy_hare::parse_drying_report("// MMU filament drying cycle started:\n"
+                                            "// Gate 0: Drying PLA 41.0\xC2\xB0"
+                                            "C (target 50.0\xC2\xB0"
+                                            "C), 1 hour remaining\n"
+                                            "// Gate 1: (queued waiting for heater slot, "
+                                            "target 65.0\xC2\xB0"
+                                            "C)");
+        REQUIRE(r);
+        CHECK_FALSE(r->remaining_min);
+        CHECK(r->temp_c == 65.0f);
+    }
+    SECTION("a drying gate whose time left is not printed") {
+        const auto r = happy_hare::parse_drying_report("// MMU is in filament drying cycle:\n"
+                                                       "// Gate 0: , 2 hours remaining\n"
+                                                       "// Gate 1: , humidity 30.0%");
+        REQUIRE(r);
+        CHECK_FALSE(r->remaining_min);
+        CHECK_FALSE(r->temp_c);
+    }
+}
+
+TEST_CASE("Happy Hare drying report ignores every other console line",
+          "[happy_hare][status_parse][drying_report]") {
+    CHECK_FALSE(happy_hare::parse_drying_report("// Not in drying cycle and heater is off"));
+    // A report's lines without its opening line are not taken as one.
+    CHECK_FALSE(happy_hare::parse_drying_report("// Cycle time: 5 hours (remaining: 1 hour)"));
+    CHECK_FALSE(happy_hare::parse_drying_report("// Drying cycle terminated because humidity "
+                                                "goal 25.0% reached"));
+}
+
+TEST_CASE("Happy Hare drying end lines end the whole cycle, a per-gate cancel does not",
+          "[happy_hare][status_parse][drying_report]") {
+    for (const char* line : {"// Drying cycle terminated because humidity goal 25.0% reached",
+                             "// Cancelled drying cycle", "// Filament drying stopped",
+                             "// Drying cycle complete. Final humidity: 12.0%",
+                             "// Drying cycle complete. Final humidity: unknown",
+                             "// Drying cycle complete (all gates)",
+                             "// Drying cycle stopped (all selected gates cancelled)"}) {
+        CAPTURE(line);
+        CHECK(happy_hare::parse_drying_cycle_ended(line));
+    }
+    CHECK_FALSE(happy_hare::parse_drying_cycle_ended("// Cancelled drying for gates: 0,2"));
+    CHECK_FALSE(happy_hare::parse_drying_cycle_ended("// MMU filament drying cycle started:"));
+    CHECK_FALSE(happy_hare::parse_drying_cycle_ended("// Heater turned off"));
 }

@@ -3,14 +3,16 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
 #include "ui_panel_base.h"
 
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "grid_edit_mode.h"
 #include "panel_widget.h"
 #include "subject_managed_panel.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,7 +32,7 @@ struct HomePanelTestAccess; // test-only friend (tests/test_helpers/)
 
 class HomePanel : public PanelBase {
   public:
-    HomePanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    HomePanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~HomePanel() override;
 
     void init_subjects() override;
@@ -48,6 +50,18 @@ class HomePanel : public PanelBase {
         return subjects_.get_subjects_lifetime();
     }
     void setup(lv_obj_t* panel, lv_obj_t* parent_screen) override;
+    /// True while a built home widget has an overlay of its own open
+    /// (PanelWidget::has_overlay_open), which a rebuild would tear down.
+    bool widget_overlay_open() const;
+    /// True while rebuilding home would close something the user has open: a
+    /// modal, a context menu or picker, or a home widget's own overlay. A home
+    /// widget closes what it opened in detach(), so a layout applied from outside
+    /// the screen waits for this to clear rather than shutting a dialog under the
+    /// user.
+    bool rebuild_would_close_ui() const;
+    /// The shown page's widget grid content box, in screen pixels; false with
+    /// no page built.
+    bool grid_content_area(lv_area_t& out) const;
     /// Complete the parts of setup that depend on the widget config / AMS
     /// detection state. Called after the first-run wizard finishes (so Moonraker
     /// has had a chance to report ams_slot_count), or immediately after setup
@@ -61,6 +75,11 @@ class HomePanel : public PanelBase {
     void on_deactivating(DeactivateReason reason) override;
     const char* get_name() const override {
         return "Home Panel";
+    }
+
+    /// The widget grid fills the width by design: more width is more columns.
+    [[nodiscard]] bool uses_full_content_width() const override {
+        return true;
     }
     const char* get_xml_component_name() const override {
         return "home_panel";
@@ -84,6 +103,10 @@ class HomePanel : public PanelBase {
     /// Navigate the carousel to page 0 (main page) if not already there
     void go_to_main_page();
 
+    /// Move the carousel to config page @p page, animated. False, moving nothing,
+    /// for a page the carousel does not have or while edit mode holds the pages.
+    bool show_page(int page);
+
     /// Leave grid edit mode: the one exit, used by the navbar Done button,
     /// deactivation and page deletion. A live gesture ends uncommitted first,
     /// so a drag over the next-page slot returns to its page before the
@@ -92,6 +115,10 @@ class HomePanel : public PanelBase {
 
     /// Open widget catalog overlay (called by navbar + button)
     void open_widget_catalog();
+
+    /// Ask to delete the edit session's page (called by the navbar delete-page
+    /// button)
+    void request_delete_edit_page();
 
     /// Track counts page @p page is laid out with; {0, 0} for a page with no
     /// grid container.
@@ -117,6 +144,11 @@ class HomePanel : public PanelBase {
     // requires to be stationary, and in edit mode it is not a click either.
     lv_point_t press_start_point_{};
     bool press_point_valid_ = false;
+    /// This press has logged that an edit-mode PRESSING was kept from the grid.
+    bool grid_drop_logged_ = false;
+    /// Log, once per press for PRESSING and once for the release, what kept an
+    /// edit-mode @p what ("press" or "release") from the grid.
+    void log_grid_input_dropped(const char* what, bool once_per_press);
     /// True if the active pointer lies beyond the edit-mode cancel threshold
     /// from where the latest press landed. False when no press point is
     /// recorded.
@@ -156,7 +188,7 @@ class HomePanel : public PanelBase {
     /// One per config page, in page order.
     std::vector<CarouselPage> pages_;
     int active_page_index_ = 0;
-    lv_subject_t page_subject_{};
+    helix::Subject page_subject_{};
     ObserverGuard page_observer_;
 
     // Panel-lifetime subjects, construction-registered in the global XML scope
@@ -166,9 +198,9 @@ class HomePanel : public PanelBase {
     // rebuild_carousel() calls subjects_.deinit_all(), and these outlive
     // carousel rebuilds (the badge label sits outside carousel_host).
     SubjectManager panel_subjects_;
-    lv_subject_t page_badge_subject_{};
+    helix::Subject page_badge_subject_{};
     char page_badge_buf_[16]{};
-    lv_subject_t populated_pages_subject_{};
+    helix::Subject populated_pages_subject_{};
     void init_panel_subjects();
     void update_page_badge();
     void update_populated_pages_subject();
@@ -194,21 +226,40 @@ class HomePanel : public PanelBase {
     /// the config pages. A live edit session forgets its scope first, since the
     /// teardown deletes it.
     void rebuild_carousel(int shown);
+    /// Rebuild the carousel when the config's page count no longer matches it
+    /// (a layout applied, reset or copied from outside edit mode), keeping the
+    /// shown page when it still exists. True when it rebuilt; the rebuild
+    /// populates every page.
+    bool rebuild_carousel_for_page_count();
     /// Release everything build_carousel() created: the page widgets and page
     /// lists, the page observer, the carousel_host children (async-deleted),
     /// the object pointers into them and the page subject. carousel_host_ stays.
     void teardown_carousel();
+    /// Deactivate and detach every page's widgets, drop the pages and the page
+    /// observer. The LVGL objects are left to the caller.
+    void release_pages();
+    /// Run every queued update, as a page population or teardown must before it
+    /// deletes objects that queued work may still point at. False when that
+    /// work rebuilt the carousel: the caller's page pointers are stale.
+    [[nodiscard]] bool drain_keeps_carousel();
     void on_page_changed(int new_page);
-    /// The page-deletion confirmation's action: remove the edit session's page,
-    /// leave edit mode, and rebuild the carousel on the next tick through
+    /// The page-deletion confirmation's action, made when the confirmation
+    /// opens: delete_edit_page() on the edit session's page as it is then.
+    std::function<void()> delete_page_action();
+    /// Remove the page named @p page_id (nothing when no page has it), leave
+    /// edit mode, and rebuild the carousel on the next tick through
     /// on_edit_pages_changed(), on the deleted page's index.
-    void delete_edit_page();
+    void delete_edit_page(const std::string& page_id);
     /// The + on the next-page slot's action: append a page through the same
     /// PanelWidgetConfig::add_page() a drag's drop creates with, and land on it
     /// through the same on_edit_pages_changed() rebuild, on the next tick.
     void add_page_from_slot();
     void update_arrow_visibility(int page);
-    void populate_page(int page_index, bool force);
+    /// Build page @p page_index's widgets. False when queued work run by its
+    /// drain rebuilt the carousel (every page is refilled on the next tick) or
+    /// freed the panel: the caller's page list is stale, and it must return
+    /// without touching the panel.
+    [[nodiscard]] bool populate_page(int page_index, bool force);
     /// Re-seats every page in place when the new config holds the same widgets with the
     /// same config and only placement differs (a printer switch between printers whose
     /// layouts differ in placement only). False, having changed nothing, when any page
@@ -224,8 +275,9 @@ class HomePanel : public PanelBase {
                             const std::string& resized_id);
 
     /// Apply the carousel swipe policy for the edit session: Disabled while an
-    /// edit gesture owns the pointer or the widget catalog is open, Auto (swipe
-    /// by page count) otherwise, in edit mode or out of it. The next-page slot
+    /// edit gesture owns the pointer or the widget catalog is open, and outside
+    /// edit mode while the paging arrows page several pages
+    /// (prestonbrown/helixscreen#1978); Auto (swipe by page count) otherwise. The next-page slot
     /// carries the + that adds a page and a drag's drop target, so its tile is
     /// within reach whenever the slot exists, drag or no drag
     /// (prestonbrown/helixscreen#1638). Flags only, so it is safe inside input
@@ -237,11 +289,13 @@ class HomePanel : public PanelBase {
     /// nullptr for any other page.
     lv_obj_t* edit_container(int page) const;
 
-    /// Show @p page, animated, and re-scope a live edit session to it: the one
-    /// way edit mode shows a page, for drag flips, a drag returned to its
-    /// origin, the widget catalog closing and the focus of a rebuilt page set.
-    /// No-op for a page with no container.
+    /// Show @p page, animated, and re-scope a live edit session to it: for drag
+    /// flips, a drag returned to its origin, the widget catalog closing and the
+    /// focus of a rebuilt page set. No-op for a page with no container.
     void show_edit_page(int page);
+    /// Turn the carousel one tile along from the one shown, as a swipe does, for
+    /// a flick begun on a widget. The session follows the page it lands on.
+    void turn_edit_page(int direction);
 
     /// Re-scope a live edit session to edit_container(@p page), letting
     /// switch_page() decide what travels. No-op when edit mode is off or the
@@ -278,6 +332,10 @@ class HomePanel : public PanelBase {
     static void on_home_grid_released(lv_event_t* e);
     /// PRESS_LOST and INDEV_RESET: LVGL took a press away without a RELEASED.
     static void on_home_grid_press_cancelled(lv_event_t* e);
+
+    /// Expires whenever the carousel is built or torn down, so a token taken
+    /// before a drain tells whether queued work replaced the pages under it.
+    helix::AsyncLifetimeGuard carousel_lifetime_;
 
     /// Guards the carousel rebuilds this panel runs on the next tick. Declared
     /// last, so it expires before any other member is destroyed.

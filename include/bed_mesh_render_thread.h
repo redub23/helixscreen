@@ -16,7 +16,7 @@
  *   BedMeshRenderThread rt;
  *   rt.set_renderer(renderer);
  *   rt.set_colors(colors);
- *   rt.set_frame_ready_callback([widget]() {
+ *   rt.set_frame_ready_callback([widget = helix::ui::WeakWidget(widget)]() {
  *       helix::ui::queue_widget_update(widget, [](lv_obj_t* w) {
  *           lv_obj_invalidate(w);
  *       });
@@ -47,7 +47,6 @@ class BedMeshRenderThread {
     BedMeshRenderThread();
     ~BedMeshRenderThread();
 
-    // Non-copyable, non-movable
     BedMeshRenderThread(const BedMeshRenderThread&) = delete;
     BedMeshRenderThread& operator=(const BedMeshRenderThread&) = delete;
     BedMeshRenderThread(BedMeshRenderThread&&) = delete;
@@ -164,7 +163,6 @@ class BedMeshRenderThread {
     bed_mesh_render_colors_t colors_{};
     std::mutex colors_mutex_;
 
-    // Callback when frame is ready
     std::function<void()> frame_ready_callback_;
     std::mutex callback_mutex_;
 
@@ -172,10 +170,10 @@ class BedMeshRenderThread {
     std::atomic<float> last_render_time_ms_{0.0f};
 
     // Adaptive quality degradation
-    static constexpr int FRAME_HISTORY_SIZE = 5;
-    static constexpr float DEGRADE_THRESHOLD_MS = 200.0f; // Switch to solid at ~5 FPS
-    static constexpr float RESTORE_THRESHOLD_MS = 100.0f; // Restore gradient at ~10 FPS
-    std::array<float, FRAME_HISTORY_SIZE> recent_frame_times_{};
+    static constexpr int kFrameHistorySize = 5;
+    static constexpr float kDegradeThresholdMs = 200.0f; // Switch to solid at ~5 FPS
+    static constexpr float kRestoreThresholdMs = 100.0f; // Restore gradient at ~10 FPS
+    std::array<float, kFrameHistorySize> recent_frame_times_{};
     int frame_count_{0};
     bool degraded_mode_{false};
 };

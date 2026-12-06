@@ -18,11 +18,11 @@
  * threaded mock backend.
  */
 
-#include "ui_update_queue.h"
-
+#include "../lvgl_test_fixture.h"
 #include "../test_helpers/scoped_runtime_config.h"
 #include "../test_helpers/wifi_manager_test_access.h"
 #include "../ui_test_utils.h"
+#include "core/update_queue.h"
 #include "runtime_config.h"
 #include "wifi_manager.h"
 
@@ -40,16 +40,13 @@ namespace {
 
 // Enables test mode (→ idle mock WiFi backend, no wpa_supplicant probing) and a
 // headless LVGL display for the duration of the test. Restores test_mode on exit.
-struct WifiDebounceFixture {
+struct WifiDebounceFixture : LVGLTestFixture {
     ScopedRuntimeConfig scoped_config;
 
     WifiDebounceFixture() {
         auto* rc = get_runtime_config();
         rc->test_mode = true;      // should_mock_wifi() → true
         rc->use_real_wifi = false; // pick the idle mock backend
-        lv_init_safe();
-        ensure_headless_display();
-        helix::ui::UpdateQueue::instance().init();
     }
 
     std::shared_ptr<WiFiManager> make_manager() {
@@ -124,4 +121,45 @@ TEST_CASE("WiFiManager: AUTH_FAILED with no CONNECTED surfaces failure after gra
     REQUIRE(last_success == false);
     REQUIRE(last_error == "WRONG_KEY");
     REQUIRE_FALSE(WiFiManagerTestAccess::grace_pending(*wm));
+}
+
+// A rejected key can be followed by the link settling on another saved network.
+// That CONNECTED is not the join's success: the rejection stands.
+TEST_CASE("WiFiManager: a CONNECTED for another network does not answer the join",
+          "[wifi][unit][1050][wifi_saved]") {
+    WifiDebounceFixture fx;
+    auto wm = fx.make_manager();
+
+    int calls = 0;
+    bool last_success = true;
+    WiFiManagerTestAccess::begin_connect(
+        *wm,
+        [&](bool ok, const std::string&, WiFiResult) {
+            calls++;
+            last_success = ok;
+        },
+        "Hotspot");
+
+    WiFiManagerTestAccess::fire_auth_failed(*wm, "WRONG_KEY");
+    lv_timer_handler_safe();
+    REQUIRE(WiFiManagerTestAccess::grace_pending(*wm));
+
+    SECTION("the fallback network's CONNECTED leaves the failure to the grace window") {
+        WiFiManagerTestAccess::fire_connected(*wm, helix::wifi::wifi_connected_event_data("Home"));
+        lv_timer_handler_safe();
+        REQUIRE(calls == 0);
+        REQUIRE(WiFiManagerTestAccess::grace_pending(*wm));
+        lv_tick_inc(4500);
+        lv_timer_handler_safe();
+        REQUIRE(calls == 1);
+        CHECK_FALSE(last_success);
+    }
+
+    SECTION("the requested network's CONNECTED is the success") {
+        WiFiManagerTestAccess::fire_connected(*wm,
+                                              helix::wifi::wifi_connected_event_data("Hotspot"));
+        lv_timer_handler_safe();
+        REQUIRE(calls == 1);
+        CHECK(last_success);
+    }
 }

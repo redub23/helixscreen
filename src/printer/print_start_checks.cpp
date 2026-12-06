@@ -4,7 +4,7 @@
  * @brief Pure core of the print-start gate pipeline: rules + gate fns.
  *
  * Rule bodies are ports of the imperative checks in
- * src/ui/ui_print_start_controller.cpp (unresolved_tools_for, the initiate()
+ * src/ui/print/ui_print_start_controller.cpp (unresolved_tools_for, the initiate()
  * spool-weight math, find_material_mismatches); the gate evaluate-functions
  * port the dialog message builders (build_empty_lane_message,
  * show_*_warning) verbatim. Behavior is ported as-is; the only deltas are the
@@ -15,15 +15,15 @@
 
 #include "print_start_checks.h"
 
-#include "ui_filament_mapping_card.h"
-
 #include "color_utils.h"
+#include "core/temperature_units.h"
 #include "display_numbering.h"
 #include "filament_database.h"
+#include "filament_mapping_plan.h"
 #include "filament_variants.h"
 #include "gcode_ops_detector.h"
-#include "lvgl/src/others/translation/lv_translation.h"
 #include "macro_param_cache.h"
+#include "motor_ripple_analysis.h"
 #include "operation_patterns.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -205,7 +205,11 @@ CheckResult gate_bypass_engaged_lane_print(const PrintStartContext& ctx) {
     // size (see print_lane_requirement). Multi-tool means the file needs AMS
     // lanes, and firmware (AFC _check_bypass, verified) refuses a lane load
     // while bypass filament is in the toolhead.
-    if (!ctx.any_bypass_active || print_lane_requirement(ctx) <= 1) {
+    //
+    // With no filament system presented the external spool is the printer's
+    // only path: there is no bypass to turn off, and the fit check answers a
+    // file that wants more tools than the printer has.
+    if (!ctx.any_bypass_active || !ctx.ams_available || print_lane_requirement(ctx) <= 1) {
         return pass_result();
     }
     return warn_result(
@@ -263,7 +267,10 @@ CheckResult gate_required_filament_present(const PrintStartContext& ctx) {
     // lane — the lanes it happens to map to are irrelevant, and an empty one
     // must not block the print. Bypass engage itself proved filament at the
     // toolhead. (Multi-tool bypass keeps the check; gate 2 already warned.)
-    if (ctx.any_bypass_active && print_lane_requirement(ctx) <= 1) {
+    //
+    // A backend presenting no filament system has no lanes to consult and an
+    // always-active bypass that proves nothing, so it takes the sensor check.
+    if (ctx.ams_available && ctx.any_bypass_active && print_lane_requirement(ctx) <= 1) {
         return pass_result();
     }
     if (ctx.ams_manages_filament && ctx.has_active_backend) {
@@ -305,7 +312,7 @@ CheckResult gate_unresolved_tools(const PrintStartContext& ctx) {
     for (int tool_idx : unresolved) {
         // Look up by real tool_index — tool_info may be used-filtered
         // (compacted), so its vector position no longer equals the tool number.
-        const auto* tool = ui::FilamentMappingCard::find_by_tool_index(ctx.tool_info, tool_idx);
+        const auto* tool = helix::filament_mapping::find_by_tool_index(ctx.tool_info, tool_idx);
         if (tool) {
             std::string color_name = describe_color(tool->color_rgb);
             message += "  " + std::string(LV_SYMBOL_BULLET) + " " +
@@ -386,16 +393,19 @@ CheckResult gate_material_compatibility(const PrintStartContext& ctx) {
         message = fmt::format(lv_tr("This file was sliced for {} but {} is loaded."),
                               m.expected_material, m.loaded_material);
 
-        // Add temperature details if available
         if (m.expected_nozzle_min > 0 && m.loaded_nozzle_min > 0) {
+            using units::to_display_temp_whole;
+            const char* unit = units::display_temp_symbol();
             message += "\n\n";
-            message +=
-                fmt::format("  {} {}: {}\u2013{}°C {}, {}°C {}\n"
-                            "  {} {}: {}\u2013{}°C {}, {}°C {}",
-                            LV_SYMBOL_BULLET, m.expected_material, m.expected_nozzle_min,
-                            m.expected_nozzle_max, lv_tr("nozzle"), m.expected_bed_temp,
-                            lv_tr("bed"), LV_SYMBOL_BULLET, m.loaded_material, m.loaded_nozzle_min,
-                            m.loaded_nozzle_max, lv_tr("nozzle"), m.loaded_bed_temp, lv_tr("bed"));
+            message += fmt::format(
+                "  {} {}: {}\u2013{}{} {}, {}{} {}\n"
+                "  {} {}: {}\u2013{}{} {}, {}{} {}",
+                LV_SYMBOL_BULLET, m.expected_material, to_display_temp_whole(m.expected_nozzle_min),
+                to_display_temp_whole(m.expected_nozzle_max), unit, lv_tr("nozzle"),
+                to_display_temp_whole(m.expected_bed_temp), unit, lv_tr("bed"), LV_SYMBOL_BULLET,
+                m.loaded_material, to_display_temp_whole(m.loaded_nozzle_min),
+                to_display_temp_whole(m.loaded_nozzle_max), unit, lv_tr("nozzle"),
+                to_display_temp_whole(m.loaded_bed_temp), unit, lv_tr("bed"));
         }
     } else {
         // Multi-tool format: list each mismatched tool
@@ -404,17 +414,19 @@ CheckResult gate_material_compatibility(const PrintStartContext& ctx) {
         for (const auto& m : mismatches) {
             std::string expected_temps;
             if (m.expected_nozzle_min > 0) {
-                expected_temps =
-                    fmt::format(" ({}\u2013{}°C)", m.expected_nozzle_min, m.expected_nozzle_max);
+                expected_temps = fmt::format(" ({}\u2013{})",
+                                             units::to_display_temp_whole(m.expected_nozzle_min),
+                                             units::format_display_temp(m.expected_nozzle_max));
             }
             std::string loaded_temps;
             if (m.loaded_nozzle_min > 0) {
                 loaded_temps =
-                    fmt::format(" ({}\u2013{}°C)", m.loaded_nozzle_min, m.loaded_nozzle_max);
+                    fmt::format(" ({}\u2013{})", units::to_display_temp_whole(m.loaded_nozzle_min),
+                                units::format_display_temp(m.loaded_nozzle_max));
             }
-            // "needs X (range): You have Y (range)" — clearer than the old
-            // "X -> Y" form, which read as a transformation rather than a
-            // comparison. Two short clauses joined by a colon scan well.
+            // "needs X (range): You have Y (range)" — a colon reads as a
+            // comparison where "X -> Y" would read as a transformation. Two
+            // short clauses joined by a colon scan well.
             message += fmt::format("  {} {}: {} {}{}: {} {}{}\n", LV_SYMBOL_BULLET,
                                    helix::ui::tool_label(m.tool_index), lv_tr("needs"),
                                    m.expected_material, expected_temps, lv_tr("you have"),
@@ -458,7 +470,145 @@ MaterialMismatchDetail external_spool_mismatch(const SlotInfo& spool, int tool_i
     return detail;
 }
 
+/// The database row for a slicer's material name: the name itself, else its
+/// base polymer ("PLA Matte Basic" reads as PLA).
+std::optional<filament::MaterialInfo> resolve_material_info(std::string_view name) {
+    if (name.empty()) {
+        return std::nullopt;
+    }
+    if (auto info = filament::find_material(name)) {
+        return info;
+    }
+    return filament::find_material(filament::extract_base_material(name));
+}
+
+/// The material the file assigns to @p tool: the mapping card's tool info,
+/// else the slicer palette. Empty when neither names one.
+std::string file_material_for_tool(const PrintStartContext& ctx, int tool) {
+    if (const auto* t = helix::filament_mapping::find_by_tool_index(ctx.tool_info, tool)) {
+        if (!t->material.empty()) {
+            return t->material;
+        }
+    }
+    if (tool >= 0 && tool < static_cast<int>(ctx.filament_materials.size())) {
+        return ctx.filament_materials[tool];
+    }
+    return {};
+}
+
+CheckResult gate_mixed_temperature_materials(const PrintStartContext& ctx) {
+    const auto pair = mixed_temperature_materials_in(ctx);
+    if (!pair) {
+        return pass_result();
+    }
+
+    // The risk depends on where the two meet: separate nozzles share only the
+    // bed and chamber, one nozzle runs both through the same hot end.
+    std::string message;
+    if (ctx.multiple_toolheads) {
+        message = fmt::format(lv_tr("This file prints {0} and {1} together. The chamber and bed "
+                                    "heat {1} needs can soften {0} and jam its nozzle."),
+                              pair->cooler, pair->hotter);
+    } else {
+        message = fmt::format(lv_tr("This file prints {0} and {1} through one nozzle. {0} can "
+                                    "burn and clog the nozzle at {1} temperatures."),
+                              pair->cooler, pair->hotter);
+    }
+    message += "\n\n";
+    message += lv_tr("Start print anyway?");
+
+    return warn_result(lv_tr("Mixed-Temperature Materials"), std::move(message),
+                       lv_tr("Start Anyway"));
+}
+
 } // namespace
+
+/// "a", "a and b", "a, b and c": the list read as one phrase. Both joins are
+/// translated patterns, so a locale uses its own separator and final pair.
+static std::string spoken_list(const std::vector<std::string>& names) {
+    if (names.empty()) {
+        return {};
+    }
+    std::string head = names.front();
+    for (size_t i = 1; i + 1 < names.size(); ++i) {
+        head = fmt::format(fmt::runtime(lv_tr("{}, {}")), head, names[i]);
+    }
+    if (names.size() == 1) {
+        return head;
+    }
+    return fmt::format(fmt::runtime(lv_tr("{} and {}")), head, names.back());
+}
+
+CheckResult gate_door_open(const PrintStartContext& ctx) {
+    const auto material = door_warning_material(ctx.door_check_enabled, !ctx.open_doors.empty(),
+                                                materials_in_print(ctx));
+    if (!material) {
+        return pass_result();
+    }
+    const std::string names = spoken_list(ctx.open_doors);
+    spdlog::info("[PrintStartController] Door open ({}) on a {} print - showing pre-print warning",
+                 names, *material);
+    const char* body =
+        ctx.open_doors.size() == 1
+            ? lv_tr("{0} is open. {1} prints best in a warm, closed enclosure; an open door "
+                    "cools the chamber and can cause warping or layer splits. Close it, or "
+                    "start anyway.")
+            : lv_tr("{0} are open. {1} prints best in a warm, closed enclosure; an open door "
+                    "cools the chamber and can cause warping or layer splits. Close them, or "
+                    "start anyway.");
+    return warn_result(lv_tr("Door Open"), fmt::format(fmt::runtime(body), names, *material),
+                       lv_tr("Start Anyway"));
+}
+
+CheckResult gate_timelapse_frames(const PrintStartContext& ctx) {
+    if (!ctx.timelapse_on || !ctx.timelapse_layer_mode ||
+        ctx.timelapse_frames != timelapse::FrameCalls::Missing) {
+        return pass_result();
+    }
+    spdlog::info("[PrintStartController] Layer mode timelapse on a file with no frame calls - "
+                 "showing pre-print warning");
+    CheckResult r = warn_result(
+        lv_tr("No Timelapse Frames"),
+        // The macro name sits on a line of its own so wrapping never splits it.
+        lv_tr("This file won't capture timelapse frames. Layer mode takes a frame only when the "
+              "file runs this line at each layer change, and your slicer did not add it:\n"
+              "TIMELAPSE_TAKE_FRAME\nHyperlapse takes frames on a timer instead."),
+        lv_tr("Print Anyway"));
+    r.alternatives = {{lv_tr("Use Hyperlapse"), GateChoice::TimelapseHyperlapse},
+                      {lv_tr("Off for This Print"), GateChoice::TimelapseOff}};
+    return r;
+}
+
+CheckResult gate_outer_wall_speed(const PrintStartContext& ctx) {
+    namespace ripple = calibration::ripple;
+    if (!ctx.outer_wall_speed_mm_s || ctx.ripple_bands.empty()) {
+        return pass_result();
+    }
+    const float speed = *ctx.outer_wall_speed_mm_s;
+    const auto bands = ripple::merge_bands(ctx.ripple_bands);
+    const ripple::RippleBand* band = ripple::band_containing(bands, speed);
+    if (!band) {
+        return pass_result();
+    }
+    const auto below = ripple::nearest_clear_speed(bands, speed, true);
+    const auto above = ripple::nearest_clear_speed(bands, speed, false);
+    spdlog::info("[PrintStartController] Outer walls at {:.0f} mm/s fall in the {:.0f}-{:.0f} mm/s "
+                 "ripple band - showing pre-print warning",
+                 speed, band->lo_mm_s, band->hi_mm_s);
+    std::string advice;
+    if (below && above) {
+        advice = fmt::format(fmt::runtime(lv_tr("Try {0} or {1} mm/s")), *below, *above);
+    } else if (below || above) {
+        advice = fmt::format(fmt::runtime(lv_tr("Try {0} mm/s")), below ? *below : *above);
+    }
+    const std::string body = fmt::format(
+        fmt::runtime(lv_tr("Your file asks for outer walls at {0:.0f} mm/s. This printer shook "
+                           "hardest at {1:.0f}-{2:.0f} mm/s in its last Vertical Artifact Check, "
+                           "which can print fine vertical lines on walls along X or Y. {3} "
+                           "(Orca: Outer wall speed; PrusaSlicer: External perimeters).")),
+        speed, band->lo_mm_s, band->hi_mm_s, advice);
+    return warn_result(lv_tr("Wall Speed Shakes This Printer"), body, lv_tr("Start Anyway"));
+}
 
 CheckResult gate_printer_stopping_command(const PrintStartContext& ctx) {
     const PrinterStopCheck& stop = ctx.printer_stop;
@@ -478,6 +628,29 @@ CheckResult gate_printer_stopping_command(const PrintStartContext& ctx) {
         r.body += fmt::format(fmt::runtime(lv_tr("Printer message: {}")), stop.stop_message);
     }
     return r;
+}
+
+CheckResult gate_fit_check(const PrintStartContext& ctx) {
+    if (!ctx.fit_machine) {
+        return pass_result();
+    }
+    const std::vector<FitFinding> findings = check_fit(*ctx.fit_machine, ctx.fit_file);
+    // A note (another printer model) shows in the file details only.
+    const bool blocks = fit_blocks(findings);
+    if (!blocks && !fit_warns(findings)) {
+        return pass_result();
+    }
+    const std::string lines =
+        fit_findings_text(findings, blocks ? FitSeverity::Block : FitSeverity::Warn);
+    if (blocks) {
+        CheckResult r;
+        r.verdict = CheckResult::Verdict::Block;
+        r.severity = GateSeverity::Error;
+        r.title = lv_tr("File Does Not Fit This Printer");
+        r.body = lines + "\n\n" + lv_tr("Re-slice the file with a profile made for this printer.");
+        return r;
+    }
+    return warn_result(lv_tr("Sliced for a Different Setup"), lines, lv_tr("Start Anyway"));
 }
 
 PrinterStopCheck printer_stop_check_in(const std::string& content, size_t limit) {
@@ -542,6 +715,12 @@ std::vector<int> unresolved_tools_in(const PrintStartContext& ctx) {
         return {};
     }
 
+    // The firmware picks every lane when the print starts, so a tool with no
+    // lane yet is the expected answer, not a gap.
+    if (ctx.lanes_picked_at_print) {
+        return {};
+    }
+
     if (ctx.mappings.empty()) {
         // No mappings = AMS not available or card not shown
         spdlog::debug("[PrintStartController] No filament mappings available");
@@ -558,16 +737,15 @@ std::vector<int> unresolved_tools_in(const PrintStartContext& ctx) {
 
 std::optional<std::pair<float, float>> insufficient_spool_weight_in(const PrintStartContext& ctx) {
     // The external spool is the ONE spool this rule can weigh, and a lane-fed
-    // print does not draw from it. Every sibling rule here already scopes itself
-    // on bypass; this one never did, because it predates bypass existing (it is
-    // from the single-extruder era, 39a576ddc).
+    // print does not draw from it, so like every sibling rule here it scopes
+    // itself on bypass.
     //
-    // The consequence is not a merely-inaccurate warning, it is an unanswerable
-    // one: the rule compares the file's WHOLE-FILE total against that spool, so
-    // no lane assignment or tool remap can change either input. On a K2 Plus the
-    // user mapped a print from T1 to T2 and kept getting "needs about 1900g but
+    // Unscoped, the warning would be not merely inaccurate but unanswerable:
+    // the rule compares the file's WHOLE-FILE total against that spool, so
+    // no lane assignment or tool remap can change either input. On a K2 Plus a
+    // print mapped from T1 to T2 would keep reading "needs about 1900g but
     // the spool has about 386g" - 386g being the bypass spool, which the print
-    // was never going to touch. Worse, assigning a spool to a LANE calls
+    // never touches. Worse, assigning a spool to a LANE calls
     // set_active_spool(), and Moonraker's active spool is what populates
     // external_spool - so editing a lane silently re-aims this comparison.
     //
@@ -587,16 +765,10 @@ std::optional<std::pair<float, float>> insufficient_spool_weight_in(const PrintS
         return std::nullopt;
     }
 
-    float needed_g = static_cast<float>(ctx.metadata->filament_weight_total);
-    if (needed_g <= 0.0f && ctx.metadata->filament_total > 0.0) {
-        // Fall back to length-based estimate using the spool's material.
-        auto mat = filament::find_material(spool->material);
-        if (mat.has_value() && mat->density_g_cm3 > 0.0f) {
-            needed_g =
-                filament::length_to_weight_g(static_cast<float>(ctx.metadata->filament_total),
-                                             mat->density_g_cm3, ctx.filament_diameter_mm);
-        }
-    }
+    // A file stating no weight is weighed from its length at the spool's material.
+    const float needed_g =
+        filament::file_weight_g(ctx.metadata->filament_weight_total, ctx.metadata->filament_total,
+                                spool->material, ctx.filament_diameter_mm);
     if (needed_g > 0.0f && needed_g > spool->remaining_weight_g) {
         spdlog::info("[PrintStartController] Pre-print warning: needs {} g, spool has {} g",
                      needed_g, spool->remaining_weight_g);
@@ -687,7 +859,7 @@ std::vector<LaneWeightShortfall> insufficient_lane_weights_in(const PrintStartCo
 std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartContext& ctx) {
     std::vector<MaterialMismatchDetail> mismatches;
 
-    if (!ctx.has_detail_view) {
+    if (!ctx.has_file_facts) {
         return mismatches;
     }
 
@@ -695,15 +867,14 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
     // slicer assigned a material to but that never actually extrude (common
     // when a multi-tool profile prints a single-tool file: T0..T2 inherit the
     // profile's defaults but only T3 is used). Empty vector means the slicer
-    // didn't emit per-tool data — in that case we keep the old behavior and
-    // check every tool. Graceful fallback, no false-negatives possible.
+    // didn't emit per-tool data — in that case every tool is checked.
     std::vector<double> filament_weights;
     if (ctx.metadata.has_value()) {
         filament_weights = ctx.metadata->filament_weights;
     }
     auto tool_is_used = [&filament_weights](int tool_index) -> bool {
         if (filament_weights.empty()) {
-            return true; // No data → check everything (old behavior).
+            return true; // No data → check everything.
         }
         if (tool_index < 0 || tool_index >= static_cast<int>(filament_weights.size())) {
             return true; // Out-of-range → can't prove unused, be safe.
@@ -719,7 +890,7 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
         // The mapped lanes describe filament that is not being printed with.
         std::string expected;
         const int tool = bypass_print_tool(ctx);
-        if (const auto* t = ui::FilamentMappingCard::find_by_tool_index(ctx.tool_info, tool)) {
+        if (const auto* t = helix::filament_mapping::find_by_tool_index(ctx.tool_info, tool)) {
             expected = t->material;
         } else if (tool < static_cast<int>(ctx.filament_materials.size())) {
             expected = ctx.filament_materials[tool];
@@ -753,11 +924,10 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
             // tool_index — tool_info may be used-filtered (compacted), so its
             // vector position no longer equals the tool number.
             if (const auto* tool =
-                    ui::FilamentMappingCard::find_by_tool_index(tool_info, m.tool_index)) {
+                    helix::filament_mapping::find_by_tool_index(tool_info, m.tool_index)) {
                 detail.expected_material = tool->material;
             }
 
-            // Get loaded material from the mapped AMS slot
             for (const auto& slot : slots) {
                 if (slot.slot_index == m.mapped_slot && slot.backend_index == m.mapped_backend) {
                     detail.loaded_material = slot.material;
@@ -790,7 +960,6 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
                 continue;
             }
 
-            // Look up temperature ranges from the filament database
             auto expected_info = filament::find_material(detail.expected_material);
             if (expected_info) {
                 detail.expected_nozzle_min = expected_info->nozzle_min;
@@ -824,7 +993,6 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
             return mismatches;
         }
 
-        // Check the first tool (single extruder)
         const auto& expected = gcode_materials[0];
         if (expected.empty()) {
             return mismatches;
@@ -844,12 +1012,104 @@ std::vector<MaterialMismatchDetail> material_mismatches_in(const PrintStartConte
     return mismatches;
 }
 
+bool materials_conflict_in_temperature(std::string_view a, std::string_view b) {
+    const auto info_a = resolve_material_info(a);
+    const auto info_b = resolve_material_info(b);
+    if (!info_a || !info_b) {
+        return false;
+    }
+    const bool a_hotter = info_a->nozzle_recommended() > info_b->nozzle_recommended();
+    const auto& hotter = a_hotter ? *info_a : *info_b;
+    const auto& cooler = a_hotter ? *info_b : *info_a;
+    // A hotter material printed without a heated chamber leaves the cooler one
+    // in room air, and two ranges that overlap have a nozzle temperature both
+    // print at.
+    return hotter.needs_enclosure() && cooler.nozzle_max < hotter.nozzle_min;
+}
+
+std::vector<std::string> materials_in_print(const PrintStartContext& ctx) {
+    if (!ctx.has_file_facts) {
+        return {};
+    }
+
+    std::set<int> used = ctx.tools_used;
+    if (used.empty() && ctx.metadata.has_value()) {
+        const auto& weights = ctx.metadata->filament_weights;
+        for (size_t i = 0; i < weights.size(); ++i) {
+            if (weights[i] > 0.0) {
+                used.insert(static_cast<int>(i));
+            }
+        }
+    }
+    // A single-material file needs no usage data to say what it prints. With
+    // several materials and none, which ones print is unknown.
+    if (used.empty() && ctx.filament_materials.size() == 1) {
+        used.insert(0);
+    }
+
+    std::vector<std::string> materials;
+    for (int tool : used) {
+        auto material = file_material_for_tool(ctx, tool);
+        if (!material.empty() &&
+            std::find(materials.begin(), materials.end(), material) == materials.end()) {
+            materials.push_back(std::move(material));
+        }
+    }
+    return materials;
+}
+
+std::optional<std::string> enclosure_material_in(const std::vector<std::string>& materials) {
+    std::optional<std::string> warmest;
+    int warmest_chamber_c = 0;
+    for (const auto& material : materials) {
+        const auto info = resolve_material_info(material);
+        if (info && info->needs_enclosure() && info->chamber_temp_c > warmest_chamber_c) {
+            warmest = material;
+            warmest_chamber_c = info->chamber_temp_c;
+        }
+    }
+    return warmest;
+}
+
+std::optional<std::string> door_warning_material(bool door_check_enabled, bool any_door_open,
+                                                 const std::vector<std::string>& materials) {
+    if (!door_check_enabled || !any_door_open) {
+        return std::nullopt;
+    }
+    return enclosure_material_in(materials);
+}
+
+std::optional<MixedTemperatureMaterials>
+mixed_temperature_materials_in(const PrintStartContext& ctx) {
+    const std::vector<std::string> materials = materials_in_print(ctx);
+    for (size_t i = 0; i < materials.size(); ++i) {
+        for (size_t j = i + 1; j < materials.size(); ++j) {
+            if (!materials_conflict_in_temperature(materials[i], materials[j])) {
+                continue;
+            }
+            const auto info_i = resolve_material_info(materials[i]);
+            const auto info_j = resolve_material_info(materials[j]);
+            const bool i_cooler = info_i->nozzle_recommended() < info_j->nozzle_recommended();
+            MixedTemperatureMaterials pair{i_cooler ? materials[i] : materials[j],
+                                           i_cooler ? materials[j] : materials[i]};
+            spdlog::info("[PrintStartController] Mixed-temperature materials: {} with {}",
+                         pair.cooler, pair.hotter);
+            return pair;
+        }
+    }
+    return std::nullopt;
+}
+
 const std::vector<PrintStartGate>& default_print_start_gates() {
     // Order is the order the questions are asked in: the file itself first, then
     // filament supply, then what is at the toolhead, then the mapping.
     static const std::vector<PrintStartGate> gates = {
         // A file that shuts the printer down outranks every filament question.
         {"printer_stopping_command", gate_printer_stopping_command},
+        // Then a file the printer cannot run as sliced.
+        {"fit_check", gate_fit_check},
+        // Then a file whose materials cannot share one print.
+        {"mixed_temperature_materials", gate_mixed_temperature_materials},
         {"insufficient_spool_weight", gate_insufficient_spool_weight},
         // The lane-fed counterpart. Mutually exclusive with the spool check by
         // construction: that one returns early on a lane-fed AMS print, this
@@ -860,6 +1120,13 @@ const std::vector<PrintStartGate>& default_print_start_gates() {
         {"required_filament_present", gate_required_filament_present},
         {"unresolved_tools", gate_unresolved_tools},
         {"material_compatibility", gate_material_compatibility},
+        // Last: a door is closed in a second, so it is asked after anything
+        // that needs the user to think about the file or the filament.
+        {"door_open", gate_door_open},
+        // After the door: a wall speed only costs print quality.
+        {"outer_wall_speed", gate_outer_wall_speed},
+        // Last: a timelapse only costs the video.
+        {"timelapse_frames", gate_timelapse_frames},
     };
     return gates;
 }

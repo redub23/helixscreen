@@ -16,22 +16,30 @@
 #include "../test_helpers/active_print_media_manager_test_access.h"
 #include "../test_helpers/moonraker_client_test_access.h"
 #include "../test_helpers/printer_state_test_access.h"
+#include "../test_helpers/thumbnail_test_png.h"
 #include "../ui_test_utils.h"
 #include "active_print_media_manager.h"
 #include "async_lifetime_guard.h"
+#include "core/gcode_filename.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_file_api.h"
 #include "moonraker_file_transfer_api.h"
-#include "printer_state.h"
+#include "test_helpers/update_queue_test_access.h"
+#include "three_mf_reader.h"
 #include "thumbnail_cache.h"
 #include "thumbnail_processor.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <map>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
@@ -50,7 +58,7 @@ using namespace helix::ui;
 // on first call, and this runs before any test body — so tests that temporarily
 // set_asset_root() (test_asset_root.cpp) can never be the first caller and pin
 // a non-default root into the cache. Do not inline it into the fixture.
-static const std::string NO_THUMB = helix::ActivePrintMediaManager::no_thumbnail_placeholder();
+static const std::string kNoThumb = helix::ActivePrintMediaManager::no_thumbnail_placeholder();
 
 // ============================================================================
 // Test Fixture for ActivePrintMediaManager tests
@@ -101,7 +109,7 @@ class ActivePrintMediaManagerTestFixture {
         manager_.reset();
 
         // Drain any pending updates before shutdown to ensure clean state
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
 
         // Shutdown update queue - also clears any remaining pending callbacks
         helix::ui::update_queue_shutdown();
@@ -133,7 +141,7 @@ class ActivePrintMediaManagerTestFixture {
         state_.update_from_status(status);
         // Drain all queued UI updates, including nested queue_update calls from
         // deferred observers (observer → handler → display filename setter)
-        UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     // Get current print_filename (raw)
@@ -168,50 +176,41 @@ bool ActivePrintMediaManagerTestFixture::queue_initialized = false;
 // ============================================================================
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: simple filename produces correct display name",
+                 "ActivePrintMediaManager: the display name is the file's base name, the "
+                 "original's for a HelixScreen temp file",
                  "[ActivePrintMediaManager]") {
-    set_print_filename("benchy.gcode");
-
-    REQUIRE(get_print_filename() == "benchy.gcode");
-    REQUIRE(get_display_filename() == "benchy");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: filename with path produces correct display name",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("my_models/benchy.gcode");
-
-    REQUIRE(get_print_filename() == "my_models/benchy.gcode");
-    REQUIRE(get_display_filename() == "benchy");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: helix_temp filename resolves to original",
-                 "[ActivePrintMediaManager]") {
-    // When HelixScreen modifies G-code, it creates temp files like:
-    // .helix_temp/modified_1234567890_Original_Model.gcode
-    // The display name should show "Original_Model", not the temp filename
-    set_print_filename(".helix_temp/modified_1234567890_Body1.gcode");
-
-    REQUIRE(get_print_filename() == ".helix_temp/modified_1234567890_Body1.gcode");
-    REQUIRE(get_display_filename() == "Body1");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: complex helix_temp path resolves correctly",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename(".helix_temp/modified_9876543210_My_Cool_Print.gcode");
-
-    REQUIRE(get_display_filename() == "My_Cool_Print");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: deeply nested path produces correct display name",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("projects/2025/january/test_models/benchy_0.2mm_PLA.gcode");
-
-    REQUIRE(get_print_filename() == "projects/2025/january/test_models/benchy_0.2mm_PLA.gcode");
-    REQUIRE(get_display_filename() == "benchy_0.2mm_PLA");
+    struct Row {
+        std::vector<std::string> filenames; // set in order; the last one is shown
+        std::string display;                // exact, or the start of it when prefix is set
+        bool prefix = false;                // a long name may be truncated
+    };
+    const Row rows[] = {
+        {{"benchy.gcode"}, "benchy"},
+        {{"my_models/benchy.gcode"}, "benchy"},
+        {{"projects/2025/january/test_models/benchy_0.2mm_PLA.gcode"}, "benchy_0.2mm_PLA"},
+        // A modified print runs from .helix_temp/modified_<stamp>_<original>.
+        {{".helix_temp/modified_1234567890_Body1.gcode"}, "Body1"},
+        {{".helix_temp/modified_9876543210_My_Cool_Print.gcode"}, "My_Cool_Print"},
+        {{"My Model (v2) - Final.gcode"}, "My Model (v2) - Final"},
+        {{"Model.GCODE"}, "Model"},
+        {{"Model.GCode"}, "Model"},
+        {{std::string(100, 'x') + ".gcode"}, "xxxx", true},
+        // Rapid changes leave the last; a repeat of the same name changes nothing.
+        {{"print1.gcode", "print2.gcode", "print3.gcode"}, "print3"},
+        {{"same_file.gcode", "same_file.gcode"}, "same_file"},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.filenames.back());
+        for (const auto& f : row.filenames) {
+            set_print_filename(f);
+        }
+        CHECK(get_print_filename() == row.filenames.back());
+        if (row.prefix) {
+            CHECK(get_display_filename().rfind(row.display, 0) == 0);
+        } else {
+            CHECK(get_display_filename() == row.display);
+        }
+    }
 }
 
 // ============================================================================
@@ -221,37 +220,18 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 // Clearing happens naturally when a NEW print starts with a different filename.
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: empty filename preserves display name",
+                 "ActivePrintMediaManager: an empty filename keeps the display name and thumbnail",
                  "[ActivePrintMediaManager]") {
-    // First set a filename
+    // Users still see what was printing after cancel -> firmware_restart.
     set_print_filename("test.gcode");
-    REQUIRE(get_print_filename() == "test.gcode");
     REQUIRE(get_display_filename() == "test");
-
-    // When printer goes to standby (empty filename), display name is preserved
-    // so users can see what was printing after cancel→firmware_restart
-    set_print_filename("");
-    REQUIRE(get_print_filename() == "");
-
-    // Display filename should be PRESERVED (not cleared)
-    REQUIRE(get_display_filename() == "test");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: empty filename preserves thumbnail path",
-                 "[ActivePrintMediaManager]") {
-    // Set a filename first (to trigger the manager to process)
-    set_print_filename("test.gcode");
-
-    // Manually set a thumbnail path (simulating a loaded thumbnail)
     state().print_state().set_print_thumbnail("test.gcode", "A:/tmp/thumbnail_abc123.bin");
     REQUIRE(get_thumbnail_path() == "A:/tmp/thumbnail_abc123.bin");
 
-    // When filename is cleared, thumbnail is PRESERVED (not cleared)
-    // This allows users to see the print info after abort→firmware_restart
     set_print_filename("");
-
-    REQUIRE(get_thumbnail_path() == "A:/tmp/thumbnail_abc123.bin");
+    REQUIRE(get_print_filename() == "");
+    CHECK(get_display_filename() == "test");
+    CHECK(get_thumbnail_path() == "A:/tmp/thumbnail_abc123.bin");
 }
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
@@ -281,11 +261,11 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
                  "ActivePrintMediaManager: manual thumbnail source takes precedence",
                  "[ActivePrintMediaManager]") {
-    // When PrintPreparationManager starts a modified print, it knows the original filename
-    // and can provide it via set_thumbnail_source() for proper resolution
+    // A print started from a modified temp file is named by the original
+    // filename the print start controller hands PrinterPrintState.
 
     // Set the thumbnail source BEFORE the filename arrives
-    manager().set_thumbnail_source("original_model.gcode");
+    state().print_state().set_print_identity_override("original_model.gcode");
 
     // Now when a temp filename arrives, the source override should be used
     set_print_filename(".helix_temp/modified_12345_original_model.gcode");
@@ -295,17 +275,15 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 }
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: clear_thumbnail_source resets state",
+                 "ActivePrintMediaManager: a cleared identity override stops naming the print",
                  "[ActivePrintMediaManager]") {
     // Set up initial state
     set_print_filename("first.gcode");
     REQUIRE(get_display_filename() == "first");
 
-    // Set an override
-    manager().set_thumbnail_source("override.gcode");
-
-    // Clear the override
-    manager().clear_thumbnail_source();
+    // Set an override, then clear it as a finished print does
+    state().print_state().set_print_identity_override("override.gcode");
+    state().print_state().clear_print_identity_override();
 
     // Next filename should be processed normally (no override)
     set_print_filename("second.gcode");
@@ -316,44 +294,9 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 // Generation Counter / Stale Callback Detection Tests
 // ============================================================================
 
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: rapid filename changes use latest generation",
-                 "[ActivePrintMediaManager]") {
-    // When filename changes rapidly (user quickly switches prints),
-    // only the last one should be reflected
-
-    set_print_filename("print1.gcode");
-    set_print_filename("print2.gcode");
-    set_print_filename("print3.gcode");
-
-    // Only print3 should be reflected in the display name
-    REQUIRE(get_print_filename() == "print3.gcode");
-    REQUIRE(get_display_filename() == "print3");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: idempotent on repeated same filename",
-                 "[ActivePrintMediaManager]") {
-    // Setting the same filename multiple times should not trigger redundant processing
-    set_print_filename("same_file.gcode");
-    REQUIRE(get_display_filename() == "same_file");
-
-    // Set again - should be idempotent
-    set_print_filename("same_file.gcode");
-    REQUIRE(get_display_filename() == "same_file");
-}
-
 // ============================================================================
 // Integration with PrinterState Subjects
 // ============================================================================
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: updates print_display_filename subject",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("test_model.gcode");
-
-    REQUIRE(get_display_filename() == "test_model");
-}
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
                  "ActivePrintMediaManager: observer fires on display_filename change",
@@ -376,34 +319,12 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     // Observer should have fired again
     REQUIRE(observer_count == 2);
 
-    lv_observer_remove(observer);
+    lv_observer_delete(observer);
 }
 
 // ============================================================================
 // Edge Cases and Error Handling
 // ============================================================================
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: handles filename with special characters",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("My Model (v2) - Final.gcode");
-
-    REQUIRE(get_print_filename() == "My Model (v2) - Final.gcode");
-    REQUIRE(get_display_filename() == "My Model (v2) - Final");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: handles very long filename",
-                 "[ActivePrintMediaManager]") {
-    // Test handling of very long filenames (within buffer limits)
-    std::string long_name(100, 'x');
-    long_name += ".gcode";
-
-    set_print_filename(long_name);
-
-    // Should handle gracefully (may be truncated to buffer size)
-    REQUIRE_FALSE(get_display_filename().empty());
-}
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
                  "ActivePrintMediaManager: no API means no thumbnail load",
@@ -415,57 +336,21 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     REQUIRE(get_display_filename() == "model");
 
     // No API to load from, so the file has no thumbnail of its own.
-    REQUIRE(get_thumbnail_path() == NO_THUMB);
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: uppercase extension handled",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("Model.GCODE");
-
-    REQUIRE(get_display_filename() == "Model");
-}
-
-TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-                 "ActivePrintMediaManager: mixed case extension handled",
-                 "[ActivePrintMediaManager]") {
-    set_print_filename("Model.GCode");
-
-    REQUIRE(get_display_filename() == "Model");
+    REQUIRE(get_thumbnail_path() == kNoThumb);
 }
 
 // ============================================================================
 // Direct Thumbnail Path Tests (Pre-extracted from USB/G-code)
 // ============================================================================
 
-// NOTE: This test intentionally fails to compile because set_thumbnail_path()
-// doesn't exist yet. This is TDD-style - implement the method to make it compile.
-//
-// TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
-//                  "ActivePrintMediaManager: set_thumbnail_path sets thumbnail directly",
-//                  "[media][thumbnail][direct]")
-//
-// When PrintStartController starts a print with a pre-extracted thumbnail
-// (e.g., from USB drive or embedded G-code), it should be able to set the
-// thumbnail path directly without going through Moonraker thumbnail API.
-//
-// Required new method signature:
-//   void set_thumbnail_path(const std::string& path);
-//
-// Test cases that need to pass once implemented:
-// 1. Direct path sets thumbnail_path subject
-// 2. Direct path works alongside filename
-// 3. Direct path not overwritten by filename change if already set
-// 4. Empty path clears thumbnail
-//
-// Uncomment below and add set_thumbnail_path() to ActivePrintMediaManager
-
-#if 1 // Enable when set_thumbnail_path() is implemented
+// A print started from a pre-extracted thumbnail (a USB drive, embedded G-code)
+// sets the path directly, without the Moonraker thumbnail API.
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
                  "ActivePrintMediaManager: set_thumbnail_path sets thumbnail directly",
                  "[ActivePrintMediaManager]") {
     SECTION("direct path sets thumbnail_path subject") {
         // Pre-extracted thumbnail from USB or G-code
+        // FIXED_TMP_OK: read-only input: the path is stored and read back, nothing is at it
         std::string extracted_path = "/tmp/helix/thumbnails/extracted_12345.png";
 
         // Set the thumbnail path directly via new method
@@ -491,6 +376,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 
     SECTION("direct path not overwritten by filename change if set") {
         // Set thumbnail path first (from PrintStartController)
+        // FIXED_TMP_OK: read-only input: the path is stored and read back, nothing is at it
         std::string preextracted = "/tmp/helix/embedded_thumbnail.png";
         manager().set_thumbnail_path("some_file.gcode", preextracted);
         REQUIRE(get_thumbnail_path() == preextracted);
@@ -504,11 +390,11 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     }
 
     SECTION("pre-set thumbnail does not block layer count from metadata") {
-        // Regression: #526 - when thumbnail was pre-set, the metadata fetch was
-        // skipped entirely, so layer_count and estimated_time were never loaded.
-        // The fix ensures metadata is always fetched; only thumbnail download is skipped.
+        // A pre-set thumbnail skips only the download, never the metadata fetch
+        // that loads layer_count and estimated_time (#526).
 
         // Set thumbnail path first (simulating PrintStartController pre-extraction)
+        // FIXED_TMP_OK: read-only input: the path is stored and read back, nothing is at it
         manager().set_thumbnail_path("model_with_layers.gcode", "/tmp/helix/preextracted.png");
         REQUIRE(get_thumbnail_path() == "/tmp/helix/preextracted.png");
 
@@ -521,9 +407,6 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
         // The key assertion: load_thumbnail_for_file should NOT early-return
         // when thumbnail is set. It should proceed to the API check and only
         // skip after that (because no API is configured in this test).
-        // This is implicitly tested: if the old early-return was still there,
-        // the "Thumbnail already set, skipping API lookup" log would fire,
-        // and we'd never reach the API check at all.
         set_print_filename("model_with_layers.gcode");
 
         // Display name should still work (metadata fetch path is entered)
@@ -532,6 +415,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 
     SECTION("empty path clears thumbnail") {
         // Set a thumbnail first
+        // FIXED_TMP_OK: read-only input: the path is stored and read back, nothing is at it
         manager().set_thumbnail_path("cleared.gcode", "/tmp/some_thumbnail.png");
         REQUIRE(get_thumbnail_path() == "/tmp/some_thumbnail.png");
 
@@ -539,16 +423,9 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
         // never "".
         manager().set_thumbnail_path("cleared.gcode", "");
 
-        REQUIRE(get_thumbnail_path() == NO_THUMB);
+        REQUIRE(get_thumbnail_path() == kNoThumb);
     }
 }
-#endif
-
-// ============================================================================
-// Stale Thumbnail Invalidation Tests
-// ============================================================================
-// Regression: Starting a new print via Mainsail showed the PREVIOUS print's
-// thumbnail because print_thumbnail_path_ was never cleared between prints.
 
 // ============================================================================
 // Thumbnail Path Subject Observer Integration Tests
@@ -576,7 +453,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
 
     // Observer fires on registration with the initial (placeholder) value
     REQUIRE(observer_fire_count == 1);
-    REQUIRE(last_observed_path == NO_THUMB);
+    REQUIRE(last_observed_path == kNoThumb);
 
     // Setting a thumbnail path should fire the observer
     state().print_state().set_print_thumbnail("model.gcode", "A:/cache/thumb.bin");
@@ -592,7 +469,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     REQUIRE(observer_fire_count == 3);
     REQUIRE(last_observed_path.empty());
 
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
 }
 
 TEST_CASE_METHOD(
@@ -613,7 +490,7 @@ TEST_CASE_METHOD(
 
     // Initial fire
     REQUIRE(observed_values.size() == 1);
-    REQUIRE(observed_values[0] == NO_THUMB);
+    REQUIRE(observed_values[0] == kNoThumb);
 
     // Rapid updates - observer should see each distinct value
     state().print_state().set_print_thumbnail("first.gcode", "A:/cache/first.bin");
@@ -625,7 +502,7 @@ TEST_CASE_METHOD(
     REQUIRE(observed_values[2] == "A:/cache/second.bin");
     REQUIRE(observed_values[3] == "A:/cache/third.bin");
 
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
 }
 
 TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
@@ -646,7 +523,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
         set_print_filename("print_b.gcode");
         REQUIRE(get_display_filename() == "print_b");
         // The old thumbnail path should be cleared so the new one can be fetched
-        REQUIRE(get_thumbnail_path() == NO_THUMB);
+        REQUIRE(get_thumbnail_path() == kNoThumb);
     }
 
     SECTION("direct switch between prints clears old thumbnail") {
@@ -658,7 +535,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
         // Print B starts immediately (no empty filename in between)
         set_print_filename("second.gcode");
         REQUIRE(get_display_filename() == "second");
-        REQUIRE(get_thumbnail_path() == NO_THUMB);
+        REQUIRE(get_thumbnail_path() == kNoThumb);
     }
 
     SECTION("same filename reprint preserves thumbnail") {
@@ -690,7 +567,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     REQUIRE(get_display_filename() == "brand_new");
     // The leftover must be dropped, and the identity must describe the file we
     // are now loading for — not the finished print.
-    CHECK(get_thumbnail_path() == NO_THUMB);
+    CHECK(get_thumbnail_path() == kNoThumb);
     CHECK(state().print_state().get_print_thumbnail_file() != "previous.gcode");
 }
 
@@ -824,6 +701,39 @@ class StubTransferAPI : public MoonrakerFileTransferAPI {
     [[nodiscard]] size_t partial_count() const {
         return partial_errors_.size();
     }
+
+    /// Serve @p bytes as the file @p path to the ranged and tail reads a .3mf
+    /// archive is read with, synchronously; offsets read are recorded.
+    void serve_archive(const std::string& path, std::string bytes) {
+        archives_[path] = std::move(bytes);
+    }
+    void download_file_tail(const std::string& root, const std::string& path, size_t max_bytes,
+                            StringCallback on_success, ErrorCallback on_error) override {
+        (void)root;
+        auto it = archives_.find(path);
+        if (it == archives_.end()) {
+            on_error(MoonrakerError::file_not_found("download_file_tail", path));
+            return;
+        }
+        const std::string& f = it->second;
+        on_success(f.substr(f.size() - std::min(max_bytes, f.size())));
+    }
+    void download_file_range(const std::string& root, const std::string& path, uint64_t offset,
+                             size_t len, StringCallback on_success, ErrorCallback on_error,
+                             CancelFlag = nullptr) override {
+        (void)root;
+        auto it = archives_.find(path);
+        if (it == archives_.end()) {
+            on_error(MoonrakerError::file_not_found("download_file_range", path));
+            return;
+        }
+        range_offsets_.push_back(offset);
+        const std::string& f = it->second;
+        on_success(offset < f.size() ? f.substr(static_cast<size_t>(offset), len) : "");
+    }
+    [[nodiscard]] const std::vector<uint64_t>& range_offsets() const {
+        return range_offsets_;
+    }
     void fire_partial_error_last(const MoonrakerError& err) {
         REQUIRE(!partial_errors_.empty());
         auto cb = partial_errors_.back();
@@ -876,6 +786,8 @@ class StubTransferAPI : public MoonrakerFileTransferAPI {
     std::string last_thumbnail_path_;
     std::vector<Captured> captured_;
     std::vector<ErrorCallback> partial_errors_;
+    std::map<std::string, std::string> archives_;
+    std::vector<uint64_t> range_offsets_;
 };
 
 /// MoonrakerAPI that installs the CapturingFileAPI in place of the real file API
@@ -935,7 +847,7 @@ class ActivePrintMediaAsyncFixture {
     ~ActivePrintMediaAsyncFixture() {
         manager_.reset();
         api_.reset();
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
         helix::ui::update_queue_shutdown();
         queue_initialized_ = false;
         if (display_created_ && display_) {
@@ -982,7 +894,7 @@ class ActivePrintMediaAsyncFixture {
     /// since a drained callback can commit further pool work.
     ///
     /// Test the settled condition BEFORE draining, never after. It is
-    /// drain_all() that commits the pool task (the metadata callback it runs
+    /// drain_until_empty() that commits the pool task (the metadata callback it runs
     /// reaches process_file_async), and pending_tasks() is HThreadPool::taskNum()
     /// — queue depth only. A worker that has already dequeued that task reports
     /// zero while still running it, so a post-drain check reads "settled" and
@@ -996,7 +908,7 @@ class ActivePrintMediaAsyncFixture {
             if (processor.pending_tasks() == 0 && UpdateQueueTestAccess::queue_empty(queue)) {
                 break;
             }
-            UpdateQueueTestAccess::drain_all(queue);
+            queue.drain_until_empty();
         }
     }
 
@@ -1135,26 +1047,11 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     REQUIRE(get_layer_total() == 222);
 
     // A's (stale) metadata arrives LATE — its generation was superseded by B.
-    // It MUST NOT clobber B's value. On the buggy code (no generation re-check on
-    // the apply side / non-atomic gen race) this would overwrite with 111.
+    // It must not clobber B's value: the apply side re-checks the generation.
     files().fire_index(0, make_metadata(/*layer_count=*/111));
     drain();
 
     REQUIRE(get_layer_total() == 222);
-}
-
-TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
-                 "ActivePrintMediaManager: live metadata callback applies layer total",
-                 "[ActivePrintMediaManager][async][lifetime]") {
-    // Positive control: with no superseding event, the layer total is applied.
-    set_print_filename_no_drain("live.gcode");
-    drain();
-    REQUIRE(files().has_pending());
-
-    files().fire_last(make_metadata(/*layer_count=*/99));
-    drain();
-
-    REQUIRE(get_layer_total() == 99);
 }
 
 TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
@@ -1175,7 +1072,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     files().fire_last(make_metadata_with_thumb(10, unique_thumb_path("superseded_publish")));
     drain();
     REQUIRE(transfers_stub().captured_downloads() == 1);
-    REQUIRE(get_thumbnail_path() == NO_THUMB);
+    REQUIRE(get_thumbnail_path() == kNoThumb);
 
     // Print B starts. process_filename() runs synchronously off the filename
     // subject write, so the load generation is bumped here — before A's
@@ -1184,14 +1081,14 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     set_print_filename_no_drain("print_b.gcode");
     drain();
     REQUIRE(files().pending_count() == 2);
-    REQUIRE(get_thumbnail_path() == NO_THUMB);
+    REQUIRE(get_thumbnail_path() == kNoThumb);
 
     // A's download finally lands and its PNG is pre-scaled. The result belongs
     // to a superseded load: publishing it would put print A's image on print B.
     transfers_stub().fire_captured_download(0);
     drain();
 
-    CHECK(get_thumbnail_path() == NO_THUMB);
+    CHECK(get_thumbnail_path() == kNoThumb);
     // Publishing also disarms recovery, so a leaked publish would additionally
     // stop B's own thumbnail from ever being retried.
     CHECK_FALSE(helix::ActivePrintMediaManagerTestAccess::thumbnail_loaded(manager()));
@@ -1210,19 +1107,6 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
 // print-select cards feed their own requests.
 
 namespace {
-
-/// Smallest PNG both the cache and the processor accept: a 10x10 solid square.
-/// Same bytes as tests/unit/test_thumbnail_cache_request.cpp.
-// clang-format off
-const std::vector<uint8_t> FRESHNESS_PNG = {
-    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
-    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x0A,
-    0x08, 0x02, 0x00, 0x00, 0x00, 0x02, 0x50, 0x58, 0xEA, 0x00, 0x00, 0x00,
-    0x12, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x68, 0x70, 0x50, 0xC0,
-    0x83, 0x18, 0x46, 0xA5, 0xB1, 0x21, 0x00, 0x24, 0x51, 0x57, 0x81, 0xF7,
-    0xEC, 0xA3, 0x23, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
-    0x42, 0x60, 0x82};
-// clang-format on
 
 /// The target ActivePrintMediaManager builds its request from. Planting under
 /// any other target would produce a .bin the manager never looks for, and the
@@ -1252,8 +1136,8 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
                  "ActivePrintMediaManager: a cached thumbnail older than the source is served",
                  "[ActivePrintMediaManager][async][thumbnail]") {
     const std::string key = unique_thumb_path("freshness_control");
-    const auto planted = helix::ThumbnailProcessor::instance().process_sync(FRESHNESS_PNG, key,
-                                                                            active_print_target());
+    const auto planted =
+        helix::ThumbnailProcessor::instance().process_sync(kTinyPng, key, active_print_target());
     REQUIRE(planted.success);
     REQUIRE(ThumbnailCache::is_lvgl_path(planted.output_path));
 
@@ -1277,8 +1161,8 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
                  "from cache",
                  "[ActivePrintMediaManager][async][thumbnail]") {
     const std::string key = unique_thumb_path("freshness_stale");
-    const auto planted = helix::ThumbnailProcessor::instance().process_sync(FRESHNESS_PNG, key,
-                                                                            active_print_target());
+    const auto planted =
+        helix::ThumbnailProcessor::instance().process_sync(kTinyPng, key, active_print_target());
     REQUIRE(planted.success);
     REQUIRE(ThumbnailCache::is_lvgl_path(planted.output_path));
 
@@ -1364,7 +1248,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     files().fire_last(make_metadata_with_thumb(42, unique_thumb_path("retry_success")));
     drain();
 
-    REQUIRE(get_thumbnail_path() != NO_THUMB);
+    REQUIRE(get_thumbnail_path() != kNoThumb);
     REQUIRE(TestAccess::thumbnail_loaded(manager()));
     REQUIRE(TestAccess::retry_count(manager()) == 0);
     REQUIRE_FALSE(TestAccess::has_pending_retry(manager()));
@@ -1400,7 +1284,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     files().fire_last(make_metadata_with_thumb(3, unique_thumb_path("dl_fail")));
     drain();
 
-    REQUIRE(get_thumbnail_path() == NO_THUMB);
+    REQUIRE(get_thumbnail_path() == kNoThumb);
     REQUIRE(TestAccess::has_pending_retry(manager()));
     REQUIRE(TestAccess::retry_count(manager()) == 1);
 
@@ -1411,7 +1295,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     files().fire_last(make_metadata_with_thumb(3, unique_thumb_path("dl_recover")));
     drain();
 
-    REQUIRE(get_thumbnail_path() != NO_THUMB);
+    REQUIRE(get_thumbnail_path() != kNoThumb);
     REQUIRE(TestAccess::thumbnail_loaded(manager()));
 }
 
@@ -1464,12 +1348,13 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
 
     files().fire_last(make_metadata_with_thumb(11, unique_thumb_path("filelist_reload")));
     drain();
-    REQUIRE(get_thumbnail_path() != NO_THUMB);
+    REQUIRE(get_thumbnail_path() != kNoThumb);
     REQUIRE(TestAccess::thumbnail_loaded(manager()));
 }
 
 TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
-                 "ActivePrintMediaManager: filelist_changed for unrelated file does not reload",
+                 "ActivePrintMediaManager: filelist_changed for another file, or with null fields, "
+                 "does not reload",
                  "[ActivePrintMediaManager][retry]") {
     set_print_filename_no_drain("benchy.gcode");
     drain();
@@ -1479,39 +1364,28 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     drain();
     REQUIRE(TestAccess::has_pending_retry(manager()));
 
-    json msg = {
-        {"jsonrpc", "2.0"},
-        {"method", "notify_filelist_changed"},
-        {"params", json::array({{{"action", "create_file"},
-                                 {"item", {{"path", "unrelated.gcode"}, {"root", "gcodes"}}}}})}};
-    fire_notification("notify_filelist_changed", msg);
-    drain();
-
-    // No new request; the scheduled backoff retry is untouched.
-    REQUIRE(files().pending_count() == 1);
-    REQUIRE(TestAccess::has_pending_retry(manager()));
-    REQUIRE(TestAccess::retry_count(manager()) == 1);
-}
-
-TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
-                 "ActivePrintMediaManager: filelist_changed with null/missing fields is ignored "
-                 "safely",
-                 "[ActivePrintMediaManager][retry]") {
-    set_print_filename_no_drain("benchy.gcode");
-    drain();
-    files().fire_error_last(make_error("Metadata not available"));
-    drain();
-    REQUIRE(TestAccess::has_pending_retry(manager()));
-
-    // Moonraker notifications can carry null/missing fields — must not throw.
-    json null_item = {{"method", "notify_filelist_changed"},
-                      {"params", json::array({{{"action", nullptr}, {"item", nullptr}}})}};
-    REQUIRE_NOTHROW(fire_notification("notify_filelist_changed", null_item));
-    json no_params = {{"method", "notify_filelist_changed"}};
-    REQUIRE_NOTHROW(fire_notification("notify_filelist_changed", no_params));
-    drain();
-
-    REQUIRE(files().pending_count() == 1); // no reload triggered
+    SECTION("an unrelated file") {
+        json msg = {{"jsonrpc", "2.0"},
+                    {"method", "notify_filelist_changed"},
+                    {"params",
+                     json::array({{{"action", "create_file"},
+                                   {"item", {{"path", "unrelated.gcode"}, {"root", "gcodes"}}}}})}};
+        fire_notification("notify_filelist_changed", msg);
+        drain();
+        // The scheduled backoff retry is untouched.
+        REQUIRE(TestAccess::has_pending_retry(manager()));
+        REQUIRE(TestAccess::retry_count(manager()) == 1);
+    }
+    SECTION("null or missing fields") {
+        // Moonraker notifications can carry null/missing fields — must not throw.
+        json null_item = {{"method", "notify_filelist_changed"},
+                          {"params", json::array({{{"action", nullptr}, {"item", nullptr}}})}};
+        REQUIRE_NOTHROW(fire_notification("notify_filelist_changed", null_item));
+        json no_params = {{"method", "notify_filelist_changed"}};
+        REQUIRE_NOTHROW(fire_notification("notify_filelist_changed", no_params));
+        drain();
+    }
+    REQUIRE(files().pending_count() == 1); // no reload
 }
 
 TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
@@ -1550,6 +1424,128 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     drain();
 
     REQUIRE(files().pending_count() == 1); // no redundant reload
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a job with no file behind it fetches no metadata",
+                 "[ActivePrintMediaManager][retry]") {
+    // Kalico's PRINT_PA_TOWER runs as a print named "PA tower": Moonraker has no
+    // file of that name, so every fetch fails and the retry ladder ran its ten
+    // attempts for nothing.
+    set_print_filename_no_drain("PA tower");
+    drain();
+    CHECK(files().pending_count() == 0);
+    CHECK_FALSE(TestAccess::has_pending_retry(manager()));
+    CHECK(get_thumbnail_path() == kNoThumb);
+
+    fire_notification("notify_klippy_ready", json{{"method", "notify_klippy_ready"}});
+    drain();
+    CHECK(files().pending_count() == 0);
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a job with no file drops the last file's media",
+                 "[ActivePrintMediaManager][retry][door]") {
+    set_print_filename_no_drain("abs_part.gcode");
+    drain();
+    FileMetadata abs = make_metadata(/*layer_count=*/10);
+    abs.filament_type = "ABS";
+    files().fire_last(abs);
+    drain();
+    REQUIRE(state().print_state().print_materials() == std::vector<std::string>{"ABS"});
+
+    // The next file's fetch is still out when the tower starts.
+    set_print_filename_no_drain("next_part.gcode");
+    drain();
+    REQUIRE(files().pending_count() == 2);
+
+    set_print_filename_no_drain("PA tower");
+    drain();
+    CHECK(state().print_state().print_materials().empty());
+
+    FileMetadata late = make_metadata_with_thumb(42, unique_thumb_path("late_reply"));
+    late.filament_type = "PETG";
+    files().fire_last(late);
+    drain();
+    CHECK(get_thumbnail_path() == kNoThumb);
+    CHECK(get_layer_total() != 42);
+    CHECK(state().print_state().print_materials().empty());
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a file named with spaces still fetches its metadata",
+                 "[ActivePrintMediaManager][retry]") {
+    set_print_filename_no_drain("PA tower test v2.gcode");
+    drain();
+    REQUIRE(files().pending_count() == 1);
+    CHECK(files().last_filename() == "PA tower test v2.gcode");
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a same-name re-upload of the loaded file reloads its "
+                 "media",
+                 "[ActivePrintMediaManager][retry]") {
+    // Moonraker rewrites the file's thumbnails on a re-upload and the thumbnail
+    // cache drops the copy the loaded path points at, so the published path is
+    // a file that no longer exists until the media is fetched again.
+    set_print_filename_no_drain("reupload.gcode");
+    drain();
+    files().fire_last(make_metadata_with_thumb(5, unique_thumb_path("reupload_old")));
+    drain();
+    REQUIRE(TestAccess::thumbnail_loaded(manager()));
+    const std::string old_path = get_thumbnail_path();
+    REQUIRE(files().pending_count() == 1);
+
+    SECTION("moved into place") {
+        json msg = {{"method", "notify_filelist_changed"},
+                    {"params", json::array({{{"action", "move_file"},
+                                             {"source_item", {{"path", ".helix_temp/x.partial"}}},
+                                             {"item", {{"path", "reupload.gcode"}}}}})}};
+        fire_notification("notify_filelist_changed", msg);
+    }
+    SECTION("written in place") {
+        json msg = {{"method", "notify_filelist_changed"},
+                    {"params", json::array({{{"action", "create_file"},
+                                             {"item", {{"path", "reupload.gcode"}}}}})}};
+        fire_notification("notify_filelist_changed", msg);
+    }
+    drain();
+
+    CHECK(get_thumbnail_path() == kNoThumb);
+    CHECK_FALSE(TestAccess::thumbnail_loaded(manager()));
+    REQUIRE(files().pending_count() == 2);
+    CHECK(files().last_filename() == "reupload.gcode");
+
+    files().fire_last(make_metadata_with_thumb(6, unique_thumb_path("reupload_new")));
+    drain();
+    CHECK(get_thumbnail_path() != kNoThumb);
+    CHECK(get_thumbnail_path() != old_path);
+    CHECK(get_layer_total() == 6);
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a loaded file's own delete or another file's upload "
+                 "keeps its media",
+                 "[ActivePrintMediaManager][retry]") {
+    set_print_filename_no_drain("kept.gcode");
+    drain();
+    files().fire_last(make_metadata_with_thumb(5, unique_thumb_path("kept")));
+    drain();
+    REQUIRE(TestAccess::thumbnail_loaded(manager()));
+    const std::string path = get_thumbnail_path();
+
+    for (const char* action : {"create_file", "delete_file"}) {
+        const std::string item =
+            std::string(action) == "create_file" ? "other.gcode" : "kept.gcode";
+        json msg = {{"method", "notify_filelist_changed"},
+                    {"params", json::array({{{"action", action}, {"item", {{"path", item}}}}})}};
+        fire_notification("notify_filelist_changed", msg);
+        drain();
+    }
+
+    CHECK(files().pending_count() == 1);
+    CHECK(get_thumbnail_path() == path);
+    CHECK(TestAccess::thumbnail_loaded(manager()));
 }
 
 TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
@@ -1664,7 +1660,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     files().fire_last(make_metadata_with_thumb(21, unique_thumb_path("first_try")));
     drain();
 
-    REQUIRE(get_thumbnail_path() != NO_THUMB);
+    REQUIRE(get_thumbnail_path() != kNoThumb);
     REQUIRE(TestAccess::thumbnail_loaded(manager()));
     REQUIRE_FALSE(TestAccess::has_pending_retry(manager()));
     REQUIRE(TestAccess::retry_count(manager()) == 0);
@@ -1763,7 +1759,7 @@ TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
     // Destination metadata resolves -> thumbnail loads.
     files().fire_last(make_metadata_with_thumb(8, unique_thumb_path("moved_dest")));
     drain();
-    REQUIRE(get_thumbnail_path() != NO_THUMB);
+    REQUIRE(get_thumbnail_path() != kNoThumb);
     REQUIRE(TestAccess::thumbnail_loaded(manager()));
 }
 
@@ -1830,7 +1826,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     REQUIRE(get_display_filename() == "previous");
 
     state().print_state().begin_preparing(helix::PrintJobRef{"next.gcode", "", ""});
-    UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     REQUIRE(get_display_filename() == "next");
 }
@@ -1842,7 +1838,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     // must go, including thumbnail_origin_ - a stale PreSet skips the thumbnail
     // fetch, which is the mechanism behind #526.
     state().print_state().begin_preparing(helix::PrintJobRef{"mine.gcode", "", ""});
-    UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     REQUIRE(get_display_filename() == "mine");
 
     state().print_state().retire_preparing(helix::PreparingExit::Superseded);
@@ -1858,7 +1854,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     // because the printer may report a rewritten temp file standing in for the
     // file the user actually chose.
     state().print_state().begin_preparing(helix::PrintJobRef{"mine.gcode", "", ""});
-    UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     state().print_state().retire_preparing(helix::PreparingExit::Confirmed);
     set_print_filename(".helix_temp/modified_mine.gcode");
@@ -1950,7 +1946,7 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     // on the source being empty - so the panel showed `modified_1748_orig`.
     state().print_state().begin_preparing(
         helix::PrintJobRef{".helix_temp/modified_1748_orig.gcode", "", ""});
-    UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     REQUIRE(get_display_filename() == "orig");
 }
@@ -2046,10 +2042,230 @@ TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
     set_print_filename("previous.gcode");
 
     state().print_state().begin_preparing(helix::PrintJobRef{"committed.gcode", "", ""});
-    UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     // Moonraker is still reporting the finished print while ours prepares.
     set_print_filename("previous.gcode");
 
     REQUIRE(get_display_filename() == "committed");
+}
+
+namespace {
+
+std::string three_mf_fixture(const char* name) {
+    std::string dir = __FILE__;
+    const auto pos = dir.rfind("/tests/unit/");
+    dir = pos != std::string::npos ? dir.substr(0, pos) + "/tests/fixtures/three_mf/"
+                                   : "tests/fixtures/three_mf/";
+    std::ifstream in(dir + name, std::ios::binary);
+    std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    REQUIRE(!bytes.empty());
+    return bytes;
+}
+
+/// Where @p entry_name's local header sits in @p archive.
+uint64_t entry_offset(const std::string& archive, const std::string& entry_name) {
+    std::vector<helix::zip::ZipEntry> entries;
+    helix::zip::ZipError err = helix::zip::ZipError::None;
+    REQUIRE(helix::zip::parse_central_directory(reinterpret_cast<const uint8_t*>(archive.data()),
+                                                archive.size(), archive.size(), entries, err));
+    const auto* e = helix::three_mf::find_archive_entry(entries, entry_name);
+    REQUIRE(e != nullptr);
+    return e->lh_offset;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a .3mf print's thumbnail comes out of its archive",
+                 "[ActivePrintMediaManager][async][three_mf]") {
+    const std::string bytes = three_mf_fixture("multi_plate.gcode.3mf");
+    const std::string archive = "Set_" + std::to_string(::getpid()) + ".gcode.3mf";
+    transfers_stub().serve_archive(archive, bytes);
+
+    std::string expect_entry;
+    SECTION("the plate a staged extract names, without asking the printer") {
+        set_print_filename_no_drain(helix::gcode::make_extracted_plate_path(archive, 5));
+        expect_entry = "Metadata/plate_5.png";
+        drain();
+        CHECK_FALSE(files().has_pending());
+    }
+    SECTION("a .3mf the printer runs itself: its first plate") {
+        set_print_filename_no_drain(archive);
+        expect_entry = "Metadata/plate_2.png";
+        drain();
+        REQUIRE(files().has_pending());
+        MoonrakerError metadata_err;
+        metadata_err.message = "Metadata not available";
+        files().fire_error_last(metadata_err);
+    }
+    drain();
+
+    // No G-code header read: the render is an entry of the archive.
+    CHECK(transfers_stub().partial_count() == 0);
+    const auto& offsets = transfers_stub().range_offsets();
+    CHECK(std::find(offsets.begin(), offsets.end(), entry_offset(bytes, expect_entry)) !=
+          offsets.end());
+    const std::string thumb = get_thumbnail_path();
+    INFO(thumb);
+    CHECK(thumb.find(".bin") != std::string::npos);
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a plate this screen started natively is described "
+                 "from the archive",
+                 "[ActivePrintMediaManager][async][three_mf][2063]") {
+    const std::string bytes = three_mf_fixture("multi_plate.gcode.3mf");
+    const std::string archive = "Native_" + std::to_string(::getpid()) + ".gcode.3mf";
+    transfers_stub().serve_archive(archive, bytes);
+    const std::string printer_id = PrinterPrintState::start_record_printer_id();
+
+    // The commit-time load runs before the start names its plate.
+    state().print_state().begin_preparing(PrintJobRef{archive, "", ""});
+    drain();
+    REQUIRE(files().has_pending());
+    state().print_state().note_start_plate(printer_id, archive, 5);
+    state().update_from_status(
+        json{{"print_stats", {{"state", "printing"}, {"filename", archive}}}});
+    drain();
+    REQUIRE(state().print_state().confirmed_start_plate(printer_id, archive) == 5);
+    CHECK(files().pending_count() == 1); // the archive answers, not a second metadata ask
+
+    // The printer's metadata describes its default plate, 2, and arrives late.
+    FileMetadata default_plate = make_metadata_with_thumb(200, unique_thumb_path("default"));
+    default_plate.estimated_time = 5238;
+    default_plate.filament_type = "ABS";
+    files().fire_index(0, default_plate);
+    drain();
+
+    const auto& offsets = transfers_stub().range_offsets();
+    CHECK(std::find(offsets.begin(), offsets.end(), entry_offset(bytes, "Metadata/plate_5.png")) !=
+          offsets.end());
+    CHECK(get_thumbnail_path().find(".bin") != std::string::npos);
+    CHECK(state().print_state().get_estimated_print_time() == 1800);
+    CHECK(state().print_state().print_materials() == std::vector<std::string>{"ABS", "PLA"});
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a .3mf started elsewhere is described by its metadata",
+                 "[ActivePrintMediaManager][async][three_mf][2063]") {
+    const std::string bytes = three_mf_fixture("multi_plate.gcode.3mf");
+    const std::string archive = "Elsewhere_" + std::to_string(::getpid()) + ".gcode.3mf";
+    transfers_stub().serve_archive(archive, bytes);
+
+    state().update_from_status(
+        json{{"print_stats", {{"state", "printing"}, {"filename", archive}}}});
+    drain();
+    REQUIRE(files().has_pending());
+    const std::string thumb = unique_thumb_path("elsewhere");
+    FileMetadata default_plate = make_metadata_with_thumb(200, thumb);
+    default_plate.estimated_time = 5238;
+    default_plate.filament_type = "ABS";
+    files().fire_last(default_plate);
+    drain();
+
+    CHECK(transfers_stub().range_offsets().empty());
+    CHECK(transfers_stub().last_thumbnail_path() == thumb);
+    CHECK(state().print_state().get_estimated_print_time() == 5238);
+    CHECK(state().print_state().print_materials() == std::vector<std::string>{"ABS"});
+}
+
+TEST_CASE_METHOD(
+    ActivePrintMediaAsyncFixture,
+    "ActivePrintMediaManager: the job's materials come from its metadata and reset per file",
+    "[ActivePrintMediaManager][active_print_media][door]") {
+    set_print_filename_no_drain("abs_part.gcode");
+    drain();
+    REQUIRE(files().has_pending());
+
+    FileMetadata abs = make_metadata(/*layer_count=*/10);
+    abs.filament_type = "ABS";
+    files().fire_last(abs);
+    drain();
+    CHECK(state().print_state().print_materials() == std::vector<std::string>{"ABS"});
+
+    // A different file: its materials are unknown until its own metadata says.
+    set_print_filename_no_drain("next_job.gcode");
+    drain();
+    REQUIRE(files().has_pending());
+    CHECK(state().print_state().print_materials().empty());
+}
+
+TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
+                 "ActivePrintMediaManager: a printer-announced start names no file until the "
+                 "printer does",
+                 "[ActivePrintMediaManager][2054]") {
+    // print_stats still names the previous job while another app's start runs,
+    // and the new file has no name anywhere before it opens.
+    state().update_from_status(
+        json{{"print_stats", {{"state", "cancelled"}, {"filename", "benchy.gcode"}}}});
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(get_display_filename() == "benchy");
+
+    state().print_state().set_printer_side_pre_start(true);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(get_display_filename().empty());
+    CHECK(get_thumbnail_path() == kNoThumb);
+
+    SECTION("a reprint of the same file is named once it opens") {
+        state().update_from_status(json{{"print_stats", {{"state", "printing"}}}});
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        CHECK(get_display_filename() == "benchy");
+    }
+    SECTION("an abandoned start gives the previous job its name back") {
+        state().print_state().set_printer_side_pre_start(false);
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        CHECK(get_display_filename() == "benchy");
+    }
+}
+
+TEST_CASE_METHOD(ActivePrintMediaManagerTestFixture,
+                 "ActivePrintMediaManager: a printer-announced start after a restart drops the "
+                 "kept name",
+                 "[ActivePrintMediaManager][2054]") {
+    // A Klipper restart reports an empty filename, and the last job's name and
+    // picture are kept on purpose; a new start must still replace them.
+    set_print_filename("benchy.gcode");
+    REQUIRE(get_display_filename() == "benchy");
+    set_print_filename("");
+    REQUIRE(get_display_filename() == "benchy");
+
+    state().print_state().set_printer_side_pre_start(true);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(get_display_filename().empty());
+    CHECK(get_thumbnail_path() == kNoThumb);
+    state().print_state().set_printer_side_pre_start(false);
+}
+
+TEST_CASE_METHOD(ActivePrintMediaAsyncFixture,
+                 "ActivePrintMediaManager: a plate named after the commit-time load reloads it",
+                 "[ActivePrintMediaManager][async][three_mf][2063]") {
+    const std::string bytes = three_mf_fixture("multi_plate.gcode.3mf");
+    const std::string archive = "Late_" + std::to_string(::getpid()) + ".gcode.3mf";
+    transfers_stub().serve_archive(archive, bytes);
+    const std::string printer_id = PrinterPrintState::start_record_printer_id();
+
+    // The commit-time load finishes on the printer's default plate first.
+    state().print_state().begin_preparing(PrintJobRef{archive, "", ""});
+    drain();
+    REQUIRE(files().has_pending());
+    FileMetadata default_plate = make_metadata_with_thumb(200, unique_thumb_path("late"));
+    default_plate.estimated_time = 5238;
+    default_plate.filament_type = "ABS";
+    files().fire_index(0, default_plate);
+    drain();
+    const auto& offsets = transfers_stub().range_offsets();
+    REQUIRE(std::find(offsets.begin(), offsets.end(),
+                      entry_offset(bytes, "Metadata/plate_5.png")) == offsets.end());
+
+    // The start names plate 5, and the printer confirms it.
+    state().print_state().note_start_plate(printer_id, archive, 5);
+    state().update_from_status(
+        json{{"print_stats", {{"state", "printing"}, {"filename", archive}}}});
+    drain();
+    INFO("metadata asks: " << files().pending_count());
+    files().fire_last(default_plate);
+    drain();
+    CHECK(std::find(offsets.begin(), offsets.end(), entry_offset(bytes, "Metadata/plate_5.png")) !=
+          offsets.end());
 }

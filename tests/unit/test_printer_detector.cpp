@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../test_helpers/config_test_access.h"
+#include "../test_helpers/log_capture.h"
 #include "../test_helpers/printer_capture.h"
+#include "../test_helpers/sample_checks.h"
+#include "../test_helpers/scoped_env.h"
 #include "app_globals.h"
 #include "config.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
 #include "klipper_extruder_naming.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
@@ -14,11 +17,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
+#include <thread>
 #include <unistd.h>
 
 #include "../catch_amalgamated.hpp"
@@ -40,7 +46,7 @@ using namespace helix::test;
 namespace {
 
 // Heuristic-class scores stay under this test-chosen bar, below the
-// production autosave bar AUTOSAVE_MIN_CONFIDENCE = 85 (#1284).
+// production autosave bar kAutosaveMinConfidence = 85 (#1284).
 constexpr int kHeuristicClassCeiling = 70;
 
 /// The hardware -> expected model rows in tests/fixtures/printers/detection_cases.json,
@@ -62,66 +68,6 @@ const nlohmann::json& load_detection_corpus() {
  */
 class PrinterDetectorFixture {
   protected:
-    // Create empty hardware data
-    PrinterHardwareData empty_hardware() {
-        return PrinterHardwareData{};
-    }
-
-    // Real machine captures, loaded from tests/fixtures/printers/
-    PrinterHardwareData flashforge_ad5m_pro_hardware() {
-        return printer_capture("flashforge_ad5m_pro");
-    }
-
-    // Create Voron V2 fingerprint with bed fans and chamber
-    PrinterHardwareData voron_v2_hardware() {
-        return PrinterHardwareData{.heaters = {"extruder", "heater_bed"},
-                                   .sensors = {"temperature_sensor chamber"},
-                                   .fans = {"controller_fan", "exhaust_fan", "bed_fans"},
-                                   .leds = {}, // No LEDs to avoid AD5M Pro LED pattern match
-                                   .hostname = "voron-v2"};
-    }
-
-    // Create generic printer without distinctive features
-    PrinterHardwareData generic_hardware() {
-        return PrinterHardwareData{.heaters = {"extruder", "heater_bed"},
-                                   .sensors = {},
-                                   .fans = {"fan", "heater_fan hotend_fan"},
-                                   .leds = {},
-                                   .hostname = "mainsailos"};
-    }
-
-    // Create hardware with mixed signals (FlashForge sensor + Voron hostname)
-    PrinterHardwareData conflicting_hardware() {
-        return PrinterHardwareData{.heaters = {"extruder", "heater_bed"},
-                                   .sensors = {"tvocValue"},
-                                   .fans = {"bed_fans"},
-                                   .leds = {},
-                                   .hostname = "voron-v2"};
-    }
-
-    // Create Creality K1 fingerprint
-    PrinterHardwareData creality_k1_hardware() {
-        return PrinterHardwareData{.heaters = {"extruder", "heater_bed"},
-                                   .sensors = {},
-                                   .fans = {"fan", "chamber_fan"},
-                                   .leds = {},
-                                   .hostname = "k1-max"};
-    }
-
-    // Snapmaker U1 (multi-extruder, RFID reader)
-    PrinterHardwareData snapmaker_u1_hardware() {
-        return printer_capture("snapmaker_u1");
-    }
-
-    // Create Creality Ender 3 fingerprint
-    PrinterHardwareData creality_ender3_hardware() {
-        return PrinterHardwareData{.heaters = {"extruder", "heater_bed"},
-                                   .sensors = {},
-                                   .fans = {"fan", "heater_fan hotend_fan"},
-                                   .leds = {},
-                                   .hostname = "ender3-v2"};
-    }
-
     // A real Qidi Q2 as its owner's machine reports itself (debug bundle
     // NPN3LYBJ). The capture file records why its hostname and build volume
     // look wrong for a spec sheet and must not be "fixed".
@@ -138,17 +84,28 @@ class PrinterDetectorFixture {
 };
 
 // ============================================================================
-// Basic Detection Tests
-// ============================================================================
-
-// ============================================================================
 // Detection corpus: hardware -> expected model
 // ============================================================================
 //
 // One row of tests/fixtures/printers/detection_cases.json per printer shape:
-// the hardware a machine reports and the model it must be detected as. A new
-// printer is a row there, not a test case. Scoring rules whose assertions are
-// not "this hardware is that model" stay as cases below.
+// the hardware a machine reports and what detection must make of it. A new
+// printer is a row there, not a test case. Each key a row carries is one
+// assertion on the result:
+//
+//   expect          identified outright as this model (detected, margin >= kDetectMinMargin)
+//   detected, none  detected() is true / false
+//   type_name       the winner's name, exactly (no detection implied)
+//   confidence, confidence_below, margin_above   numeric bounds
+//   family, runner_family   winner / runner-up is SOME model with this name prefix
+//   runner_up       the runner-up, exactly
+//   tie, tied       margin() == 0 / tied_count > 1: nothing separates the leaders
+//   autosave        meets_autosave_threshold() is this value
+//   not, contains, not_contains, runner_not_contains, contains_any   name checks
+//   reason_any      the reason text names at least one of these
+//   preset          the result's preset field
+//
+// Scoring rules whose assertions compare two detections or reach beyond the
+// result stay as cases below.
 
 TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: corpus rows detect their expected model",
                  "[printer][detector][corpus][1284][ad5m][ad5x][anycubic][artillery][board_match]["
@@ -157,206 +114,195 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: corpus rows detect th
                  "macros][mcu][negative][non_printer][objects][prusa][qidi][ratos][ratrig][real_"
                  "world][regression][sensor_match][sovol][steppers][tool_count]") {
     const nlohmann::json& corpus = load_detection_corpus();
+    auto strings = [](const nlohmann::json& row, const char* key) {
+        std::vector<std::string> out;
+        if (row.contains(key)) {
+            for (const auto& item : row.at(key)) {
+                out.push_back(item.get<std::string>());
+            }
+        }
+        return out;
+    };
+    auto starts_with = [](const std::string& s, const std::string& prefix) {
+        return s.rfind(prefix, 0) == 0;
+    };
+    auto has = [](const std::string& s, const std::string& part) {
+        return s.find(part) != std::string::npos;
+    };
+    REQUIRE_FALSE(corpus.empty());
     for (const auto& row : corpus) {
         const std::string name = row.at("name").get<std::string>();
+        // One section per row: a bad row reports on its own and the rows after it still run.
         DYNAMIC_SECTION(name) {
+            helix::test::SampleChecks samples;
+            std::size_t expected_checks = 0;
             const PrinterHardwareData hardware = row.contains("capture")
                                                      ? printer_capture(row.at("capture"))
                                                      : hardware_from_json(row.at("hardware"), name);
             auto result = PrinterDetector::detect(hardware);
-            CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-                    result.runner_up_confidence, result.margin(), result.tied_count);
+            const std::string label =
+                "row '" + name + "' detected " + result.type_name + " confidence " +
+                std::to_string(result.confidence) + " runner-up " + result.runner_up_type_name +
+                " " + std::to_string(result.runner_up_confidence) + " margin " +
+                std::to_string(result.margin()) + " tied " + std::to_string(result.tied_count) +
+                " reason: " + result.reason;
 
-            REQUIRE(result.detected());
-            REQUIRE(result.type_name == row.at("expect").get<std::string>());
-            REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-            if (row.value("autosave", false)) {
-                REQUIRE(PrinterDetector::meets_autosave_threshold(result));
+            // "expect": identified outright as this model.
+            if (row.contains("expect")) {
+                expected_checks += 3;
+                SAMPLE_CHECK(samples, result.detected(), label);
+                SAMPLE_CHECK(samples, result.type_name == row.at("expect").get<std::string>(),
+                             label);
+                SAMPLE_CHECK(samples, result.margin() >= PrinterDetector::kDetectMinMargin, label);
             }
+            if (row.value("detected", false)) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.detected(), label);
+            }
+            if (row.value("none", false)) {
+                ++expected_checks;
+                SAMPLE_CHECK_FALSE(samples, result.detected(), label);
+            }
+            if (row.contains("type_name")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.type_name == row.at("type_name").get<std::string>(),
+                             label);
+            }
+            if (row.contains("confidence")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.confidence == row.at("confidence").get<int>(), label);
+            }
+            if (row.contains("confidence_below")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.confidence < row.at("confidence_below").get<int>(),
+                             label);
+            }
+            // "family" / "runner_family": the winner or runner-up is SOME model
+            // of that family; "tie": nothing separates it from the runner-up.
+            if (row.contains("family")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples,
+                             starts_with(result.type_name, row.at("family").get<std::string>()),
+                             label);
+            }
+            if (row.contains("runner_family")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples,
+                             starts_with(result.runner_up_type_name,
+                                         row.at("runner_family").get<std::string>()),
+                             label);
+            }
+            if (row.contains("runner_up")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples,
+                             result.runner_up_type_name == row.at("runner_up").get<std::string>(),
+                             label);
+            }
+            if (row.value("tie", false)) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.margin() == 0, label);
+            }
+            if (row.value("tied", false)) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.tied_count > 1, label);
+            }
+            if (row.contains("margin_above")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.margin() > row.at("margin_above").get<int>(), label);
+            }
+            if (row.contains("autosave")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples,
+                             PrinterDetector::meets_autosave_threshold(result) ==
+                                 row.at("autosave").get<bool>(),
+                             label);
+            }
+            for (const auto& other : strings(row, "not")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.type_name != other, label);
+            }
+            for (const auto& part : strings(row, "contains")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, has(result.type_name, part), label);
+            }
+            for (const auto& part : strings(row, "not_contains")) {
+                ++expected_checks;
+                SAMPLE_CHECK_FALSE(samples, has(result.type_name, part), label);
+            }
+            for (const auto& part : strings(row, "runner_not_contains")) {
+                ++expected_checks;
+                SAMPLE_CHECK_FALSE(samples, has(result.runner_up_type_name, part), label);
+            }
+            if (row.contains("contains_any")) {
+                ++expected_checks;
+                const auto parts = strings(row, "contains_any");
+                SAMPLE_CHECK(
+                    samples,
+                    std::any_of(parts.begin(), parts.end(),
+                                [&](const std::string& p) { return has(result.type_name, p); }),
+                    label);
+            }
+            if (row.contains("reason_any")) {
+                ++expected_checks;
+                const auto parts = strings(row, "reason_any");
+                SAMPLE_CHECK(
+                    samples,
+                    std::any_of(parts.begin(), parts.end(),
+                                [&](const std::string& p) { return has(result.reason, p); }),
+                    label);
+            }
+            if (row.contains("preset")) {
+                ++expected_checks;
+                SAMPLE_CHECK(samples, result.preset == row.at("preset").get<std::string>(), label);
+            }
+            samples.done(expected_checks);
         }
     }
 }
 
-TEST_CASE("PrinterDetector: corpus rows are unique, so no section is silently skipped",
+TEST_CASE("PrinterDetector: corpus rows are unique and use only known keys",
           "[printer][detector][corpus]") {
     const nlohmann::json& corpus = load_detection_corpus();
+    // A misspelled key would be an assertion the corpus case never makes.
+    static const std::set<std::string> kRowKeys = {"name",
+                                                   "note",
+                                                   "capture",
+                                                   "hardware",
+                                                   "expect",
+                                                   "detected",
+                                                   "none",
+                                                   "type_name",
+                                                   "confidence",
+                                                   "confidence_below",
+                                                   "margin_above",
+                                                   "family",
+                                                   "runner_family",
+                                                   "runner_up",
+                                                   "tie",
+                                                   "tied",
+                                                   "autosave",
+                                                   "not",
+                                                   "contains",
+                                                   "not_contains",
+                                                   "runner_not_contains",
+                                                   "contains_any",
+                                                   "reason_any",
+                                                   "preset"};
     std::set<std::string> names;
     for (const auto& row : corpus) {
         names.insert(row.at("name").get<std::string>());
+        for (const auto& item : row.items()) {
+            INFO("row '" << row.at("name").get<std::string>() << "' key " << item.key());
+            CHECK(kRowKeys.count(item.key()) == 1);
+        }
     }
     REQUIRE(!corpus.empty());
     REQUIRE(names.size() == corpus.size());
 }
 
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Detect Voron V2 by bed_fans",
-                 "[printer][fan_match]") {
-    auto hardware = voron_v2_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // bed_fans + exhaust fan combo is Voron evidence the other families lack
-    REQUIRE(result.type_name == "Voron 2.4");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    // Reason should mention fans or Voron enclosed signature
-    bool has_voron_reason = (result.reason.find("fan") != std::string::npos ||
-                             result.reason.find("Voron") != std::string::npos);
-    REQUIRE(has_voron_reason);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Detect by hostname - FlashForge",
-                 "[printer][hostname_match]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "flashforge-model"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // Every FlashForge model carries the "flashforge" hostname pattern, so the
-    // family is named and the model is not: the siblings tie and the recorded
-    // winner is a tiebreak, not an identification.
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name.rfind("FlashForge", 0) == 0);
-    REQUIRE(result.runner_up_type_name.rfind("FlashForge", 0) == 0);
-    REQUIRE(result.margin() == 0);
-    REQUIRE(result.tied_count > 1);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-    REQUIRE(result.reason.find("Hostname") != std::string::npos);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Detect by hostname - Voron V2",
-                 "[printer][hostname_match]") {
-    // Use "voron" in hostname to trigger Voron detection
-    // "v2" alone is too generic and doesn't match any database entry
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "voron-printer"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // "voron" names the family; nothing on this rig separates the models.
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name.rfind("Voron", 0) == 0);
-    REQUIRE(result.runner_up_type_name.rfind("Voron", 0) == 0);
-    REQUIRE(result.margin() == 0);
-    REQUIRE(result.tied_count > 1);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-    REQUIRE(result.reason.find("voron") != std::string::npos);
-}
-
-// ============================================================================
-// Edge Cases
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Empty hardware returns no detection",
-                 "[printer][edge_case]") {
-    auto hardware = empty_hardware();
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE_FALSE(result.detected());
-    REQUIRE(result.type_name.empty());
-    REQUIRE(result.confidence == 0);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Generic printer returns no detection",
-                 "[printer][edge_case]") {
-    auto hardware = generic_hardware();
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE_FALSE(result.detected());
-    REQUIRE(result.confidence == 0);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Multiple matches return highest confidence",
-                 "[printer][edge_case]") {
-    // Conflicting hardware: FlashForge sensor (95%) vs Voron hostname (85%)
-    auto hardware = conflicting_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // The tvocValue sensor outranks the voron-v2 hostname: the FlashForge
-    // family takes the lead, even though the FlashForge siblings tie among
-    // themselves and neither model is identified.
-    REQUIRE(result.type_name.rfind("FlashForge", 0) == 0);
-    REQUIRE(result.runner_up_type_name.rfind("FlashForge", 0) == 0);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Unknown hostname with no distinctive features",
-                 "[printer][edge_case]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "my-custom-printer-123"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE_FALSE(result.detected());
-    REQUIRE(result.confidence == 0);
-}
-
-// ============================================================================
-// Case Sensitivity Tests
-// ============================================================================
-
 // ============================================================================
 // Heuristic Type Tests
 // ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: sensor_match heuristic - weightValue",
-                 "[printer][heuristics]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder"},
-        .sensors = {"weightValue"}, // Medium confidence
-        .fans = {},
-        .leds = {"led chamber_light"}, // LED distinguishes AD5M Pro from Adventurer 5M
-        .hostname = "test"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // weightValue is FlashForge-family evidence; the family leads and the
-    // models tie, so the recorded winner is a tiebreak.
-    REQUIRE(result.type_name.rfind("FlashForge", 0) == 0);
-    REQUIRE(result.margin() == 0);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: fan_match heuristic - single pattern",
-                 "[printer][heuristics]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {"bed_fans"}, // Medium confidence alone
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {},
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"}; // Add kinematics to boost confidence
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // One Voron fan pattern is family evidence only: dozens of entries tie.
-    REQUIRE(result.type_name.rfind("Voron", 0) == 0);
-    REQUIRE(result.margin() == 0);
-}
 
 TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: fan_combo missing one pattern fails",
                  "[printer][heuristics]") {
@@ -388,70 +334,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: fan_combo missing one
     const auto full = PrinterDetector::detect(with_full_combo);
     REQUIRE(full.type_name == "Voron 2.4");
     REQUIRE(result.confidence < full.confidence);
-}
-
-// ============================================================================
-// Real-World Printer Fingerprints
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Real FlashForge AD5M Pro fingerprint",
-                 "[printer][real_world]") {
-    auto hardware = printer_capture("flashforge_ad5m_pro_extended");
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Adventurer 5M Pro");
-    // tvocValue + LED + hostname separate the Pro from every other machine
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// Confidence Scoring Tests
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: High-confidence detection meets the autosave bar",
-                 "[printer][confidence]") {
-    auto hardware = flashforge_ad5m_pro_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Single-fan detection stays off the autosave path",
-                 "[printer][confidence]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {"bed_fans"}, // 50% confidence
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {},
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"}; // Add kinematics to boost confidence
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name.rfind("Voron", 0) == 0);
-    REQUIRE(result.margin() == 0);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Zero confidence (no match)",
-                 "[printer][confidence]") {
-    auto hardware = generic_hardware();
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE(result.confidence == 0);
 }
 
 // ============================================================================
@@ -488,46 +370,33 @@ TEST_CASE("PrinterDetector: Subsequent calls use cached database", "[printer][da
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: detection works after database compaction (second printer add)",
+                 "PrinterDetector: detection matches while the resident database holds no "
+                 "heuristics",
                  "[printer][database][regression]") {
-    // Regression for the second-printer "Unknown" bug. Adding a second printer in
-    // the same process session failed to auto-detect because the first printer's
-    // detection (or startup auto-detect) ran compact_database(), which strips the
-    // heuristics arrays from the shared in-memory database to reclaim memory. A
-    // later detect() then found no heuristics on any printer and matched nothing,
-    // returning confidence 0 -> "Unknown".
-    //
-    // Real-world repro: Voron 2.4 + Creality K2 Plus on one Sonic Pad. The K2's
-    // Moonraker reported hostname "K2Plus-50C1", 141 objects (incl. box and
-    // motor_control), and corexy kinematics, yet detection returned confidence 0.
-
-    // Realistic Creality K2 Plus fingerprint (from on-device Moonraker discovery).
+    // Adding a second printer in one session runs detect() again after the
+    // first printer's detection and lookups have loaded the shared database.
+    // Real-world repro: Voron 2.4 + Creality K2 Plus on one Sonic Pad, where the
+    // K2 came back "Unknown".
     PrinterHardwareData k2_plus = printer_capture("creality_k2_plus");
 
-    // First detection (e.g. the first printer's auto-detect) succeeds. The
-    // K2Plus-50C1 hostname carries the model: the capture's own name-guard.
+    // A name lookup loads the resident database, which drops the heuristics.
+    REQUIRE_FALSE(PrinterDetector::get_preset_for_name("Creality K2 Plus").empty());
+    REQUIRE(PrinterDetector::get_load_status().loaded);
+    REQUIRE_FALSE(PrinterDetector::resident_holds_heuristics());
+
     auto first = PrinterDetector::detect(k2_plus);
     CAPTURE(first.type_name, first.confidence, first.runner_up_type_name,
             first.runner_up_confidence, first.margin(), first.tied_count);
     REQUIRE(first.detected());
     REQUIRE(first.type_name == "Creality K2 Plus");
-    REQUIRE(first.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    REQUIRE(first.margin() >= PrinterDetector::kDetectMinMargin);
 
-    // Simulate what auto_detect_and_save() does after every detection: compact the
-    // shared database. This is the event that broke detection of the next printer.
-    PrinterDetector::compact_database();
-
-    // Adding a SECOND printer runs detect() again against the same global database.
-    // Before the fix this returned confidence 0 (heuristics stripped) -> "Unknown".
+    // Detection leaves nothing of its heuristics copy resident, and a second
+    // detection gives the same answer.
+    CHECK_FALSE(PrinterDetector::resident_holds_heuristics());
     auto second = PrinterDetector::detect(k2_plus);
-    REQUIRE(second.detected());
-    // The contract is equality with the pre-compaction answer, whatever that
-    // answer was - the specific winner is other tests' business.
     REQUIRE(second.type_name == first.type_name);
     REQUIRE(second.confidence == first.confidence);
-
-    // Restore the shared database so compaction does not leak into other tests.
-    PrinterDetector::reload();
 }
 
 // ============================================================================
@@ -546,60 +415,6 @@ TEST_CASE("PrinterDetector: detected() helper returns false for no match", "[pri
 
     REQUIRE_FALSE(result.detected());
 }
-
-// ============================================================================
-// Enhanced Detection Tests - Kinematics
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: kinematics_match heuristic - CoreXY",
-                 "[printer][kinematics]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test-printer",
-                                 .printer_objects = {},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // CoreXY alone matches many printers at low confidence: it may point at
-    // an entry, but never one the product would act on.
-    REQUIRE(result.detected());
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: kinematics_match heuristic - Delta",
-                 "[printer][kinematics]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {"delta_calibrate"},
-                                 .steppers = {"stepper_a", "stepper_b", "stepper_c"},
-
-                                 .kinematics = "delta"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // Delta + delta_calibrate names the delta CLASS, not a vendor: the delta
-    // entries tie on it and the winner is a tiebreak.
-    REQUIRE(result.margin() == 0);
-    REQUIRE(result.tied_count > 1);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// Enhanced Detection Tests - Stepper Count
-// ============================================================================
 
 // ============================================================================
 // Enhanced Detection Tests - Build Volume
@@ -636,7 +451,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Creality K2 Plus");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
     }
 
     SECTION("K2 Pro (~300mm, k2pro hostname)") {
@@ -648,8 +463,357 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Creality K2 Pro");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
     }
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: a K2 on k2-improvements is named by its bed",
+                 "[printer][build_volume][k2][k2improvements]") {
+    // _START_PRINT_VARS excludes every stock K2 entry, so the mod entries are the
+    // only candidates on a modded K2; the declared bed picks the model among them.
+    // A neutral hostname leaves the bed as the only model evidence.
+    PrinterHardwareData hardware{
+        .heaters = {"extruder", "heater_bed", "heater_generic chamber_heater"},
+        .sensors = {"chamber_temp"},
+        .fans = {"chamber_fan"},
+        .leds = {},
+        .hostname = "creality-k2",
+        .printer_objects = {"box", "motor_control", "fan_feedback", "load_ai", "filament_rack",
+                            "heater_generic chamber_heater", "prtouch_v3",
+                            "gcode_macro _START_PRINT_VARS", "gcode_macro START_PRINT"},
+        .steppers = {},
+        .kinematics = "corexy",
+        .build_volume = {}};
+
+    auto detect_on_bed = [&hardware](float size) {
+        hardware.build_volume = {.declared_bed_x = size, .declared_bed_y = size};
+        return PrinterDetector::detect(hardware);
+    };
+
+    SECTION("a 300mm bed is the K2 Pro") {
+        const auto result = detect_on_bed(300);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin());
+        CHECK(result.type_name == "Creality K2 Pro (k2-improvements)");
+        CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+        CHECK(PrinterDetector::meets_autosave_threshold(result));
+    }
+    SECTION("a 350mm bed is the K2 Plus") {
+        const auto result = detect_on_bed(350);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin());
+        CHECK(result.type_name == "Creality K2 Plus (k2-improvements)");
+        CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+        CHECK(PrinterDetector::meets_autosave_threshold(result));
+    }
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: a stock K2 without the mod's macros is its stock entry",
+                 "[printer][build_volume][k2][k2improvements]") {
+    // The mod entries score every other heuristic a stock K2 matches, so only
+    // their missing-_START_PRINT_VARS exclusion keeps them out of the tie, which
+    // database order would otherwise settle. Absence counts only once the
+    // objects list has been reported.
+    PrinterHardwareData hardware{
+        .heaters = {"extruder", "heater_bed", "heater_generic chamber_heater"},
+        .sensors = {"chamber_temp"},
+        .fans = {"chamber_fan"},
+        .leds = {},
+        .hostname = "creality-k2",
+        .printer_objects = {"box", "motor_control", "fan_feedback", "load_ai", "filament_rack",
+                            "heater_generic chamber_heater", "prtouch_v3"},
+        .steppers = {},
+        .kinematics = "corexy",
+        .build_volume = {}};
+
+    hardware.objects_reported = true;
+
+    auto detect_on_bed = [&hardware](float size) {
+        hardware.build_volume = {.declared_bed_x = size, .declared_bed_y = size};
+        return PrinterDetector::detect(hardware);
+    };
+
+    SECTION("a 300mm bed is the stock K2 Pro") {
+        const auto result = detect_on_bed(300);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+        CHECK(result.type_name == "Creality K2 Pro");
+        CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+        // The three stock K2 entries, and neither k2-improvements entry.
+        CHECK(result.tied_count == 3);
+    }
+    SECTION("a 350mm bed is the stock K2 Plus") {
+        const auto result = detect_on_bed(350);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+        CHECK(result.type_name == "Creality K2 Plus");
+        CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+        // The three stock K2 entries, and neither k2-improvements entry.
+        CHECK(result.tied_count == 3);
+    }
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: a saved model settles a tie between that model's firmware "
+                 "variant and another model's",
+                 "[printer][detector][mismatch][k2][k2improvements]") {
+    // A K2 Plus on k2-improvements that declares no bed: the mod's definitive
+    // macro is the base score of both mod entries, the bonus caps, and the
+    // hostname that names the Plus is lost in the ceiling. Detection ties the
+    // Plus and the Pro mod entries while excluding the stock K2 Plus the user
+    // saved. The tie is about which model; both candidates agree on the
+    // firmware, and the saved type already answers the model.
+    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
+                                 .sensors = {},
+                                 .fans = {},
+                                 .leds = {},
+                                 .hostname = "k2plus",
+                                 .printer_objects = {"motor_control", "fan_feedback", "load_ai",
+                                                     "gcode_macro _START_PRINT_VARS",
+                                                     "gcode_macro START_PRINT"},
+                                 .steppers = {},
+                                 .kinematics = "corexy",
+                                 .build_volume = {}};
+
+    const auto result = PrinterDetector::detect(hardware);
+    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+            result.runner_up_confidence, result.margin(), result.tied_count);
+    REQUIRE(result.confidence == 100);
+    REQUIRE(result.ambiguous());
+    REQUIRE(result.contenders.size() == 2);
+
+    using PD = PrinterDetector;
+    SECTION("the saved stock model is offered its own variant") {
+        CHECK(PD::mismatch_subject("Creality K2 Plus", result) ==
+              "Creality K2 Plus (k2-improvements)");
+        CHECK(PD::classify_type_mismatch("Creality K2 Plus", result, {}) ==
+              PD::MismatchDecision::Warn);
+    }
+    SECTION("the other saved model is offered ITS variant, whichever entry won") {
+        CHECK(PD::mismatch_subject("Creality K2 Pro", result) ==
+              "Creality K2 Pro (k2-improvements)");
+        CHECK(PD::classify_type_mismatch("Creality K2 Pro", result, {}) ==
+              PD::MismatchDecision::Warn);
+    }
+    SECTION("a saved type that is one of the tied candidates is confirmed") {
+        CHECK(PD::classify_type_mismatch("Creality K2 Pro (k2-improvements)", result, {}) ==
+              PD::MismatchDecision::MatchesSavedType);
+    }
+    SECTION("a saved model outside the tie leaves it ambiguous") {
+        CHECK(PD::mismatch_subject("Creality K2", result) == result.type_name);
+        CHECK(PD::classify_type_mismatch("Creality K2", result, {}) ==
+              PD::MismatchDecision::Ambiguous);
+        CHECK(PD::classify_type_mismatch("Voron 2.4", result, {}) ==
+              PD::MismatchDecision::Ambiguous);
+    }
+    SECTION("a dismissal for the saved type still holds") {
+        CHECK(PD::classify_type_mismatch(
+                  "Creality K2 Plus", result,
+                  {"Creality K2 Plus", "Creality K2 Plus (k2-improvements)"}) ==
+              PD::MismatchDecision::AlreadyDismissed);
+    }
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: a saved k2-improvements K2 Plus is never told it is stock",
+                 "[printer][detector][mismatch][k2][k2improvements][2087]") {
+    // Both mod entries score the definitive macro; whether the declared bed
+    // separates them or not, the saved mod entry is the answer, and the "set up
+    // as stock" wording needs a saved BASE entry, which this is not.
+    PrinterHardwareData hardware{
+        .heaters = {"extruder", "heater_bed", "heater_generic chamber_heater"},
+        .sensors = {"chamber_temp"},
+        .fans = {"chamber_fan"},
+        .leds = {},
+        .hostname = "K2Plus-50C1",
+        .printer_objects = {"box", "motor_control", "fan_feedback", "load_ai", "filament_rack",
+                            "heater_generic chamber_heater", "prtouch_v3",
+                            "gcode_macro _START_PRINT_VARS", "gcode_macro START_PRINT"},
+        .steppers = {},
+        .kinematics = "corexy",
+        .build_volume = {}};
+    hardware.objects_reported = true;
+
+    const float bed = GENERATE(0.0f, 350.0f);
+    if (bed > 0) {
+        hardware.build_volume = {.declared_bed_x = bed, .declared_bed_y = bed};
+    }
+    const auto result = PrinterDetector::detect(hardware);
+    CAPTURE(bed, result.type_name, result.confidence, result.runner_up_type_name,
+            result.runner_up_confidence, result.margin(), result.tied_count);
+
+    using PD = PrinterDetector;
+    const std::string saved = "Creality K2 Plus (k2-improvements)";
+    CHECK(PD::classify_type_mismatch(saved, result, {}) == PD::MismatchDecision::MatchesSavedType);
+    CHECK(PD::relate_types(saved, PD::mismatch_subject(saved, result)).relation !=
+          PD::TypeRelation::DetectedVariant);
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: Jacobean's firmware states a nominal build volume",
+                 "[printer][detector][k2][2264]") {
+    // Stepper travel on a 350 mm machine reads 352.5 mm: the firmware declares no bed.
+    BuildVolume plus;
+    plus.x_max = 352.5f;
+    plus.y_max = 352.0f;
+    plus.z_max = 352.5f;
+    PrinterDetector::apply_nominal_build_volume("Creality K2 Plus (Jacobean firmware)", plus);
+    CHECK(plus.printable_x() == 350.0f);
+    CHECK(plus.printable_y() == 350.0f);
+    CHECK(plus.printable_z() == 350.0f);
+    // The raw travel the detection heuristics read is untouched.
+    CHECK(plus.x_max == 352.5f);
+    CHECK(plus.z_max == 352.5f);
+
+    BuildVolume pro;
+    pro.x_max = 307.0f;
+    pro.y_max = 307.0f;
+    pro.z_max = 307.0f;
+    PrinterDetector::apply_nominal_build_volume("Creality K2 Pro (Jacobean firmware)", pro);
+    CHECK(pro.printable_x() == 300.0f);
+    CHECK(pro.printable_z() == 300.0f);
+
+    // A printer without the block keeps its travel.
+    BuildVolume stock;
+    stock.x_max = 353.0f;
+    stock.z_max = 353.0f;
+    PrinterDetector::apply_nominal_build_volume("Creality K2 Plus", stock);
+    CHECK(stock.nominal_x == 0.0f);
+    CHECK(stock.printable_z() == 353.0f);
+}
+
+TEST_CASE_METHOD(
+    PrinterDetectorFixture,
+    "PrinterDetector: Jacobean's K2 Plus firmware is its own entry, not k2-improvements",
+    "[printer][detector][mismatch][k2][k2improvements][2087]") {
+    // The replacement firmware ships a _START_PRINT_VARS of its own, the macro
+    // the k2-improvements entries read as definitive, and declares no bed
+    // through product_param. Its extended_zone_transform extra is what tells
+    // it apart. Two real units, two firmware builds, both saved as the stock
+    // K2 Plus.
+    const std::string capture = GENERATE(as<std::string>{}, "creality_k2_plus_jacobean",
+                                         "creality_k2_plus_jacobean_cartographer");
+    PrinterHardwareData hardware = printer_capture(capture);
+    REQUIRE(std::find(hardware.printer_objects.begin(), hardware.printer_objects.end(),
+                      "gcode_macro _START_PRINT_VARS") != hardware.printer_objects.end());
+    const bool reported = GENERATE(false, true);
+    hardware.objects_reported = reported;
+
+    const auto result = PrinterDetector::detect(hardware);
+    CAPTURE(capture, reported, result.type_name, result.confidence, result.runner_up_type_name,
+            result.runner_up_confidence, result.margin(), result.tied_count);
+
+    REQUIRE(result.type_name == "Creality K2 Plus (Jacobean firmware)");
+    CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+    CHECK(PrinterDetector::meets_autosave_threshold(result));
+    CHECK(result.runner_up_type_name.find("k2-improvements") == std::string::npos);
+    for (const auto& contender : result.contenders) {
+        CHECK(contender.find("k2-improvements") == std::string::npos);
+    }
+
+    using PD = PrinterDetector;
+    SECTION("saved as the stock K2 Plus, it is offered the firmware by name") {
+        CHECK(PD::classify_type_mismatch("Creality K2 Plus", result, {}) ==
+              PD::MismatchDecision::Warn);
+        const auto rel = PD::relate_types("Creality K2 Plus", result.type_name);
+        CHECK(rel.relation == PD::TypeRelation::DetectedVariant);
+        CHECK(rel.detected_label == "Jacobean firmware");
+    }
+    SECTION("saved as k2-improvements, it is worded as the other firmware, not as stock") {
+        const auto rel = PD::relate_types("Creality K2 Plus (k2-improvements)", result.type_name);
+        CHECK(rel.relation == PD::TypeRelation::SiblingVariants);
+        CHECK(rel.saved_label == "k2-improvements");
+        CHECK(rel.detected_label == "Jacobean firmware");
+    }
+    SECTION("saved as itself, there is nothing to ask") {
+        CHECK(PD::classify_type_mismatch(result.type_name, result, {}) ==
+              PD::MismatchDecision::MatchesSavedType);
+    }
+}
+
+// Jacobean's firmware runs on the K2 Plus and the K2 Pro alike, and declares no
+// product_param bed on either, so stepper travel is what names the model. No K2
+// Pro on this firmware has been captured: its machine here is the real K2 Plus
+// capture with the K2 Pro config's travel (config/k2-pro/printer.cfg: X -4 to
+// 302, Y -6.5 to 302) and without the Plus's second Z stepper and z_tilt.
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: Jacobean's firmware on a K2 Pro is named by its travel",
+                 "[printer][detector][build_volume][k2][2148]") {
+    auto jacobean_pro = [] {
+        PrinterHardwareData hardware = printer_capture("creality_k2_plus_jacobean");
+        auto& objects = hardware.printer_objects;
+        objects.erase(
+            std::remove_if(objects.begin(), objects.end(),
+                           [](const std::string& o) { return o == "stepper_z1" || o == "z_tilt"; }),
+            objects.end());
+        hardware.build_volume.x_min = -4.0f;
+        hardware.build_volume.x_max = 302.0f;
+        hardware.build_volume.y_min = -6.5f;
+        hardware.build_volume.y_max = 302.0f;
+        return hardware;
+    };
+    using PD = PrinterDetector;
+
+    SECTION("K2 Pro travel names the K2 Pro entry") {
+        const auto result = PD::detect(jacobean_pro());
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+        REQUIRE(result.type_name == "Creality K2 Pro (Jacobean firmware)");
+        CHECK(result.runner_up_type_name == "Creality K2 Plus (Jacobean firmware)");
+        CHECK(result.margin() >= PD::kDetectMinMargin);
+        CHECK(PD::meets_autosave_threshold(result));
+
+        const auto rel = PD::relate_types("Creality K2 Pro", result.type_name);
+        CHECK(rel.relation == PD::TypeRelation::DetectedVariant);
+        CHECK(rel.detected_label == "Jacobean firmware");
+    }
+
+    SECTION("K2 Plus travel names the K2 Plus entry over its Pro sibling") {
+        const auto result = PD::detect(printer_capture("creality_k2_plus_jacobean"));
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+        REQUIRE(result.type_name == "Creality K2 Plus (Jacobean firmware)");
+        CHECK(result.runner_up_type_name == "Creality K2 Pro (Jacobean firmware)");
+        CHECK(result.margin() >= PD::kDetectMinMargin);
+    }
+
+    SECTION("Without travel the two stay a tie nothing may save") {
+        PrinterHardwareData hardware = jacobean_pro();
+        hardware.build_volume = {};
+        const auto result = PD::detect(hardware);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+        REQUIRE(result.type_name.find("(Jacobean firmware)") != std::string::npos);
+        REQUIRE(result.runner_up_type_name.find("(Jacobean firmware)") != std::string::npos);
+        CHECK(result.margin() == 0);
+        CHECK_FALSE(PD::meets_autosave_threshold(result));
+    }
+
+    SECTION("A stock K2 Pro never names a Jacobean entry") {
+        const auto result = PD::detect(printer_capture("creality_k2_pro"));
+        CAPTURE(result.type_name, result.runner_up_type_name);
+        REQUIRE(result.type_name == "Creality K2 Pro");
+        for (const auto& contender : result.contenders) {
+            CHECK(contender.find("Jacobean") == std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("PrinterDetector: a tied model sharing the saved model's picture does not settle the tie",
+          "[printer][detector][mismatch]") {
+    // The Neptune 4 line shares one image across four sizes. A Max tied with
+    // another machine is no evidence that a saved Pro is really a Max.
+    PrinterDetectionResult tied{"Elegoo Neptune 4 Max", 95, "tied"};
+    tied.runner_up_type_name = "Voron 2.4";
+    tied.runner_up_confidence = 95;
+    tied.contenders = {"Elegoo Neptune 4 Max", "Voron 2.4"};
+    REQUIRE(tied.ambiguous());
+
+    CHECK(PrinterDetector::mismatch_subject("Elegoo Neptune 4 Pro", tied) == tied.type_name);
+    CHECK(PrinterDetector::classify_type_mismatch("Elegoo Neptune 4 Pro", tied, {}) ==
+          PrinterDetector::MismatchDecision::Ambiguous);
 }
 
 // A corexy printer with the Qidi Max 4 footprint detects as Qidi Max 4, but the
@@ -676,7 +840,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Qidi Max 4");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
     }
 
     SECTION("cartesian machine with same footprint is never a Qidi Max 4") {
@@ -723,176 +887,8 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 }
 
 // ============================================================================
-// Enhanced Detection Tests - Macro Match
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: macro_match heuristic - KAMP macros",
-                 "[printer][macros]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {"gcode_macro ADAPTIVE_BED_MESH",
-                                                     "gcode_macro LINE_PURGE",
-                                                     "gcode_macro PRINT_START"},
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // Non-printer addons (show_in_list: false) should never win detection
-    REQUIRE_FALSE(result.type_name == "KAMP (Adaptive Meshing)");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: macro_match heuristic - Klippain Shake&Tune",
-                 "[printer][macros]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {"gcode_macro AXES_SHAPER_CALIBRATION",
-                                                     "gcode_macro BELTS_SHAPER_CALIBRATION",
-                                                     "gcode_macro PRINT_START"},
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE_FALSE(result.type_name == "Klippain Shake&Tune");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: macro_match heuristic - Klicky Probe",
-                 "[printer][macros]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects = {"gcode_macro ATTACH_PROBE",
-                                                     "gcode_macro DOCK_PROBE",
-                                                     "gcode_macro PRINT_START"},
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE_FALSE(result.type_name == "Klicky Probe User");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: macro_match heuristic - Happy Hare MMU",
-                 "[printer][macros]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {},
-        .leds = {},
-        .hostname = "test",
-        .printer_objects = {"mmu", "gcode_macro MMU_CHANGE_TOOL", "gcode_macro _MMU_LOAD"},
-        .steppers = {},
-
-        .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE_FALSE(result.type_name == "ERCF/Happy Hare MMU");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: macro_match heuristic - Case insensitive", "[printer][macros]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "test",
-                                 .printer_objects =
-                                     {
-                                         "gcode_macro adaptive_bed_mesh", // lowercase
-                                         "gcode_macro LINE_purge"         // mixed case
-                                     },
-                                 .steppers = {},
-
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE_FALSE(result.type_name == "KAMP (Adaptive Meshing)");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Only addon macros yields no detection or real printer",
-                 "[printer][macros][non_printer]") {
-    // Only non-printer addon macros, no distinctive real printer hardware
-    PrinterHardwareData hardware{
-        .heaters = {"extruder"},
-        .sensors = {},
-        .fans = {},
-        .leds = {},
-        .hostname = "test-printer",
-        .printer_objects = {"gcode_macro ADAPTIVE_BED_MESH", "gcode_macro LINE_PURGE",
-                            "gcode_macro AXES_SHAPER_CALIBRATION", "gcode_macro ATTACH_PROBE",
-                            "gcode_macro DOCK_PROBE"},
-        .steppers = {},
-        .kinematics = ""};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Non-printer addons should never be the winning detection
-    if (result.detected()) {
-        // If something was detected, it must be a real printer, not an addon
-        REQUIRE_FALSE(result.type_name == "KAMP (Adaptive Meshing)");
-        REQUIRE_FALSE(result.type_name == "Klippain Shake&Tune");
-        REQUIRE_FALSE(result.type_name == "Klicky Probe User");
-    }
-}
-
-// ============================================================================
-// Enhanced Detection Tests - Object Exists
-// ============================================================================
-
-// ============================================================================
 // Enhanced Detection Tests - Combined Heuristics
 // ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Combined heuristics - Delta printer",
-                 "[printer][combined]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "flsun-v400",
-        .printer_objects = {"delta_calibrate"},
-        .steppers = {"stepper_a", "stepper_b", "stepper_c"},
-
-        .kinematics = "delta",
-        .build_volume = {.x_min = -100, .x_max = 100, .y_min = -100, .y_max = 100, .z_max = 400}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // Delta kinematics + delta_calibrate + a flsun hostname is still class
-    // evidence: the delta entries tie on it and the winner is a tiebreak. Only
-    // corroborating hardware (the MCU, see below) separates the vendors.
-    REQUIRE(result.margin() == 0);
-    REQUIRE(result.tied_count > 1);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
 
 // A delta rig's class evidence - delta kinematics, delta_calibrate, the
 // stepper_a/b/c naming - is carried by every delta vendor in the database, so
@@ -959,7 +955,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "FLSUN V400");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 }
@@ -997,7 +993,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: FLSUN S1 / S1 Pro",
         CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.type_name == "FLSUN S1 / S1 Pro");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     };
 
@@ -1100,33 +1096,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 // LED-Based Detection Tests (AD5M Pro vs AD5M)
 // ============================================================================
 
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Regular AD5M without LED",
-                 "[printer][led_match]") {
-    // Regular Adventurer 5M does NOT have LED chamber light
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue"}, // Has TVOC but no LED
-                                 .fans = {"fan"},
-                                 .leds = {}, // No LEDs - regular AD5M
-                                 .hostname = "flashforge",
-                                 .printer_objects = {},
-                                 .steppers = {},
-
-                                 .kinematics = "cartesian"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // The rig never reported an object list, so the absent chamber light is
-    // "not yet", not "none": the Pro entry still matches everything the plain
-    // 5M matches and the siblings tie.
-    REQUIRE(result.type_name.rfind("FlashForge Adventurer 5M", 0) == 0);
-    REQUIRE(result.runner_up_type_name == "FlashForge Adventurer 5M Pro");
-    REQUIRE(result.margin() == 0);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
 // ----------------------------------------------------------------------------
 // led_required: absence as evidence (prestonbrown/helixscreen#1498)
 //
@@ -1139,13 +1108,14 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Regular AD5M without 
 
 namespace {
 PrinterHardwareData plain_ad5m_reporting(bool objects_reported) {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue", "weightValue"},
-                                 .fans = {"fan", "fan_generic exhaust_fan"},
-                                 .leds = {},
-                                 .hostname = "flashforge-ad5m",
-                                 .printer_objects = {"extruder", "heater_bed"},
-                                 .kinematics = "corexy"};
+    PrinterHardwareData hardware{
+        .heaters = {"extruder", "heater_bed"},
+        .sensors = {"tvocValue"},
+        .fans = {"fan", "fan_generic exhaust_fan"},
+        .leds = {},
+        .hostname = "flashforge-ad5m",
+        .printer_objects = {"extruder", "heater_bed", "temperature_sensor weightValue"},
+        .kinematics = "corexy"};
     hardware.objects_reported = objects_reported;
     return hardware;
 }
@@ -1180,7 +1150,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     CAPTURE(early.type_name, early.confidence, early.runner_up_type_name,
             early.runner_up_confidence, early.margin(), early.tied_count);
     CHECK(early.type_name == "FlashForge Adventurer 5M Pro");
-    CHECK(early.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    CHECK(early.margin() >= PrinterDetector::kDetectMinMargin);
 
     // The same machine once the list has been reported and really has no
     // light is a plain 5M with a Pro-shaped hostname.
@@ -1190,7 +1160,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     CAPTURE(late.type_name, late.confidence, late.runner_up_type_name, late.runner_up_confidence,
             late.margin(), late.tied_count);
     CHECK(late.type_name == "FlashForge Adventurer 5M");
-    CHECK(late.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    CHECK(late.margin() >= PrinterDetector::kDetectMinMargin);
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
@@ -1315,6 +1285,31 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     }
 }
 
+TEST_CASE("PrinterDetector: auto_detect counts a parsed temperature_sensor weightValue",
+          "[printer][detector][1981]") {
+    // weightValue is a spool-weight reading, not a temperature: parse_objects keeps it out of
+    // sensors(), so the FlashForge heuristics must read it from printer_objects. On this
+    // otherwise anonymous machine it is the only FlashForge evidence.
+    auto detect = [](bool with_weight) {
+        nlohmann::json objects = {"extruder", "heater_bed"};
+        if (with_weight) {
+            objects.push_back("temperature_sensor weightValue");
+        }
+        helix::PrinterDiscovery parsed;
+        parsed.parse_objects(objects);
+        parsed.set_hostname("test");
+        REQUIRE(parsed.sensors().empty());
+        return PrinterDetector::auto_detect(parsed);
+    };
+
+    const auto with_weight = detect(true);
+    const auto without_weight = detect(false);
+    CAPTURE(with_weight.type_name, with_weight.confidence, without_weight.type_name,
+            without_weight.confidence);
+    CHECK(with_weight.type_name.rfind("FlashForge", 0) == 0);
+    CHECK(with_weight.confidence > without_weight.confidence);
+}
+
 TEST_CASE("PrinterDetector: auto_detect carries the reported flag from discovery",
           "[printer][led_required][1498]") {
     // The flag is set by parsing an object list, never by hand: a discovery
@@ -1336,458 +1331,6 @@ TEST_CASE("PrinterDetector: auto_detect carries the reported flag from discovery
 
     parsed.clear();
     CHECK_FALSE(parsed.objects_reported());
-}
-
-// ============================================================================
-// Top Printer Fingerprints - Comprehensive Real-World Tests
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: V-Core 4 host (3Z) not misdetected as V-Core 3",
-                 "[printer][ratrig][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .hostname = "ratrig-vcore4",
-        .printer_objects = {"gcode_macro RatOS", "z_tilt"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1", "stepper_z2"},
-        .kinematics = "corexy",
-        .build_volume = {.x_min = 0, .x_max = 300, .y_min = 0, .y_max = 300, .z_max = 300}};
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-    REQUIRE(result.type_name != "RatRig V-Core 3");
-    REQUIRE(result.type_name == "RatRig V-Core 4");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-// ============================================================================
-// Hostname-free Sovol regression tests
-//
-// These prove the Sovol lineup can be detected from Moonraker object signals
-// alone (no hostname). Every case sets `.hostname = ""` so a passing result
-// must come from printer_objects / steppers / build_volume / kinematics, not
-// from a hostname token. They guard against the ACE keying on a (now-removed)
-// `load_cell` object, the SV08 fork's unverified `probe_pressure` object, and
-// the specialized models being swallowed by their plain-SV06 siblings.
-// ============================================================================
-
-TEST_CASE_METHOD(
-    PrinterDetectorFixture,
-    "PrinterDetector: Sovol SV06 Plus ACE detected hostname-free (300mm load-cell stack)",
-    "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"smart_effector", "hx711", "lis2dw hotend", "lis2dw bed", "probe",
-                            "z_tilt"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1"},
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 300, .y_min = 0, .y_max = 300, .z_max = 350}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "Sovol SV06 Plus ACE");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Sovol SV08 detected hostname-free (probe_pressure keystone)",
-                 "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"quad_gantry_level", "probe_pressure", "z_offset_calibration",
-                            "adxl345", "probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1", "stepper_z2",
-                     "stepper_z3"},
-        .kinematics = "corexy",
-        .build_volume = {.x_min = 0, .x_max = 355, .y_min = 0, .y_max = 364, .z_max = 347}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // probe_pressure is the required hostname-free discriminator vs a Voron 2.4
-    // (both are QGL/4-Z corexy). Without it, an SV08 correctly stays ambiguous
-    // with the Voron 2.4. What it cannot do is tell the base SV08 from the Max:
-    // only the bed size separates those, and a volume corroborates without
-    // identifying, so the family is pinned and the siblings tie.
-    REQUIRE(result.type_name.rfind("Sovol SV08", 0) == 0);
-    REQUIRE(result.runner_up_type_name.rfind("Sovol SV08", 0) == 0);
-    REQUIRE(result.runner_up_confidence == result.confidence);
-}
-
-// The SV08 family is identified by probe_pressure - the load-cell endstop that
-// separates a Sovol fork from the Voron 2.4 it derives from. What separates the
-// base SV08 from the Max is ONLY the bed size, and a build volume corroborates
-// an identification without ever making one. So a hostname-free rig resolves to
-// the SV08 family confidently and then stops: the two siblings tie, and which of
-// them is named is arbitrary. Pinning the family, and pinning that the sibling is
-// the runner-up at equal confidence, is the honest contract.
-//
-// Worth recording: sovol_sv08 carries an `adxl345` heuristic that sovol_sv08_max
-// does not, which equalises the two entries' match counts and is what makes the
-// tie exact. Whether the Max ships that accelerometer is unverified - we own no
-// Sovol hardware - so the asymmetry is noted here rather than guessed at in the
-// database.
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: hostname-free 500mm SV08 resolves to the family, not a sibling",
-                 "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"quad_gantry_level", "probe_pressure", "z_offset_calibration",
-                            "adxl345", "probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1", "stepper_z2",
-                     "stepper_z3"},
-        .kinematics = "corexy",
-        .build_volume = {.x_min = 0, .x_max = 500, .y_min = 0, .y_max = 500, .z_max = 500}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence);
-    REQUIRE(result.detected());
-    // The family is identified from the load cell, not from the bed size.
-    REQUIRE(result.type_name.rfind("Sovol SV08", 0) == 0);
-    // Base and Max are indistinguishable here, so they tie and the sibling is
-    // the runner-up. If one ever pulled ahead it would be on evidence other than
-    // the volume, and this assertion is the place that would tell us.
-    REQUIRE(result.runner_up_type_name.rfind("Sovol SV08", 0) == 0);
-    REQUIRE(result.runner_up_confidence == result.confidence);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Sovol SV07 detected hostname-free and NOT swallowed by SV06 ACE",
-                 "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"adxl345", "z_tilt", "probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1"},
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 225, .y_min = 0, .y_max = 225, .z_max = 253}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "Sovol SV07");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(result.type_name != "Sovol SV06 ACE");
-}
-
-// A bare cartesian bedslinger - one Z, a probe, a bed size, no hostname - carries
-// nothing that names a manufacturer. A Sovol SV06 and a Creality Ender 3 are the
-// same machine to the detector at 220mm, and the only thing that ever separated
-// them was which entry had guessed the higher build_volume_range confidence. Bed
-// size corroborates and never identifies, so the honest verdict here is
-// "ambiguous", and the contract to pin is that the score stays under the bars the
-// product acts on: 70 for a saved-vs-detected mismatch warning, 85 for auto-save.
-// Declining to guess is the same principle as the auto-save threshold itself -
-// guessing between look-alikes is what produced the misdetections this scoring
-// rule exists to prevent.
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: a bare 220mm cartesian rig is ambiguous, not a Sovol SV06",
-                 "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 220, .y_min = 0, .y_max = 220, .z_max = 250}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence);
-    // Nothing in the product acts on a score this low - it neither warns nor saves.
-    REQUIRE(result.confidence < kHeuristicClassCeiling);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-    // The SV06 has not been ruled out, it simply has no more claim than its
-    // look-alikes: it ties for the lead rather than winning.
-    REQUIRE(result.runner_up_confidence == result.confidence);
-}
-
-// Same contract one bed size up: at 300mm the look-alike is a Creality CR-10.
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: a bare 300mm cartesian rig is ambiguous, not a Sovol SV06 Plus",
-                 "[printer][sovol][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "",
-        .printer_objects = {"probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 300, .y_min = 0, .y_max = 300, .z_max = 350}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence);
-    REQUIRE(result.confidence < kHeuristicClassCeiling);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-    REQUIRE(result.runner_up_confidence == result.confidence);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: BIQU B1 fingerprint",
-                 "[printer][real_world][biqu]") {
-    // BIQU B1 is not in the printer database, so we test that the detector
-    // matches something reasonable based on the build volume and kinematics.
-    // With cartesian kinematics and ~235mm build volume, Qidi Q2 matches best
-    // at 50% confidence via build volume heuristic.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "bigtreetech-b1", // Use "bigtreetech" instead of "biqu"
-        .printer_objects = {},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 235, .y_min = 0, .y_max = 235, .z_max = 270}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // Not in the database: whatever the look-alike scoring suggests, it must
-    // stay below the bar the product acts on.
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Two Trees Sapphire Pro fingerprint",
-                 "[printer][real_world][twotrees]") {
-    // Two Trees Sapphire Pro is not in the printer database, so we test that
-    // the detector matches something reasonable based on the build volume and
-    // kinematics. With CoreXY kinematics and ~235mm build volume, Qidi Q2 matches
-    // best at 50% via build volume heuristic.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "twotrees-sapphire-pro", // Add "twotrees" to hostname
-        .printer_objects = {},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-        .kinematics = "corexy",
-        .build_volume = {.x_min = 0, .x_max = 235, .y_min = 0, .y_max = 235, .z_max = 235}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // Not in the database: whatever the look-alike scoring suggests, it must
-    // stay below the bar the product acts on.
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// MCU-Based Detection Tests (Future Feature)
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: MCU match - STM32F103 (FlashForge stock)", "[printer][mcu]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue"},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "flashforge",
-                                 .printer_objects = {},
-                                 .steppers = {},
-
-                                 .kinematics = "cartesian",
-                                 .mcu = "stm32f103xe", // FlashForge stock MCU
-                                 .mcu_list = {"stm32f103xe"}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // tvocValue + hostname name the family; the chamber light the Pro needs
-    // to separate itself was never reported, so the siblings tie.
-    REQUIRE(result.type_name.rfind("FlashForge Adventurer 5M", 0) == 0);
-    REQUIRE(result.margin() == 0);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// Negative Tests - Ensure No False Positives
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: No false positive on random hostname",
-                 "[printer][negative]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "raspberrypi-4b-2022",
-                                 .printer_objects = {},
-                                 .steppers = {},
-
-                                 .kinematics = ""}; // Empty kinematics to avoid matching
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Should NOT detect a specific printer from generic Pi hostname
-    REQUIRE_FALSE(result.detected());
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: No false positive on minimal config",
-                 "[printer][negative]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder"},
-        .sensors = {},
-        .fans = {},
-        .leds = {},
-        .hostname = "localhost",
-        .printer_objects = {},
-        .steppers = {}, // No steppers to avoid matching
-
-        .kinematics = "" // Unknown kinematics
-    };
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Minimal config should not match any specific printer
-    REQUIRE_FALSE(result.detected());
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: No false positive on v2 without Voron features",
-                 "[printer][negative]") {
-    // "v2" in hostname should NOT match Voron if no other Voron features
-    PrinterHardwareData hardware{
-        .heaters = {"extruder"},
-        .sensors = {},
-        .fans = {"fan"},
-        .leds = {},
-        .hostname = "printer-v2-test", // Contains "v2" but not a Voron
-        .printer_objects = {},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-        .kinematics = "cartesian" // Not corexy
-    };
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // "v2" alone shouldn't trigger Voron detection without corexy/QGL
-    if (result.detected()) {
-        REQUIRE(result.type_name != "Voron 2.4");
-    }
-}
-
-// ============================================================================
-// MCU-Based Detection Tests - HC32F460 (Anycubic Huada Signature)
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: MCU alone - HC32F460 provides supporting evidence",
-                 "[printer][mcu][anycubic]") {
-    // MCU alone without hostname should still provide some confidence
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "test-printer", // Generic hostname
-                                 .printer_objects = {},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-                                 .kinematics = "cartesian",
-                                 .mcu = "HC32F460",
-                                 .mcu_list = {"HC32F460"}};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // HC32F460 alone - should detect as some Anycubic
-    REQUIRE(result.detected());
-    // Should match one of the Anycubic printers
-    bool is_anycubic = result.type_name.find("Anycubic") != std::string::npos ||
-                       result.type_name.find("Kobra") != std::string::npos;
-    REQUIRE(is_anycubic);
-    // The chip names the vendor, not the model: the Kobra siblings tie on it.
-    REQUIRE(result.margin() == 0);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// MCU-Based Detection Tests - GD32F303 (FLSUN MKS Robin Nano)
-// ============================================================================
-
-// ============================================================================
-// MCU-Based Detection Tests - STM32H723 (Creality K1 Series)
-// ============================================================================
-
-// ============================================================================
-// MCU-Based Detection Tests - STM32F401 (Elegoo Neptune 4)
-// ============================================================================
-
-// ============================================================================
-// MCU-Based Detection Tests - STM32F402 (Qidi Plus 4)
-// ============================================================================
-
-// ============================================================================
-// Regression: stock Qidi Q2 ships the generic `linaro-alip` Linaro rootfs
-// hostname. That string must NOT drag detection to the Artillery M1 Pro — the
-// M1 Pro had a hostname_match heuristic on `linaro-alip` (confidence 85) that
-// collided with every linaro-based SBC, including the (CoreXY) Q2. The M1 Pro
-// keeps unique 95% object signals (probe_air / hall_fila_*), so the hostname
-// heuristic was pure redundancy for it and a false magnet for the Q2.
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: stock Q2 (linaro-alip host) is not misdetected as Artillery",
-                 "[printer][qidi][regression]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed", "heater_generic chamber"},
-        .sensors = {"temperature_sensor chamber"},
-        .fans = {"fan", "chamber_fan"},
-        .leds = {},
-        .hostname = "linaro-alip", // generic Linaro rootfs name QIDI ships on the Q2
-        .printer_objects = {"heater_generic chamber"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-        .kinematics = "corexy",
-        .mcu = "STM32F407",
-        .mcu_list = {"STM32F407"},
-        .build_volume = {.x_min = 0, .x_max = 245, .y_min = 0, .y_max = 245, .z_max = 245},
-    };
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // The bug: linaro-alip pulled this to Artillery M1 Pro. It must not.
-    REQUIRE(result.type_name != "Artillery M1 Pro");
-    REQUIRE(result.type_name != "Qidi Max 4");
 }
 
 // ============================================================================
@@ -1883,7 +1426,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     // several equally-matched candidates sends the owner to correct a setting
     // that was already right (prestonbrown/helixscreen#1431).
     CHECK(PrinterDetector::classify_type_mismatch("Qidi Q2", result.type_name, result.confidence,
-                                                  "", result.margin()) ==
+                                                  {}, result.margin()) ==
           PrinterDetector::MismatchDecision::Ambiguous);
 }
 
@@ -1898,7 +1441,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     const auto tied = PrinterDetector::detect(qidi_q2_hardware());
     REQUIRE(tied.detected());
     REQUIRE(tied.margin() == 0);
-    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", tied, "") ==
+    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", tied, {}) ==
           PrinterDetector::MismatchDecision::Ambiguous);
 
     // The counterpart, so declining a tie does not become declining everything:
@@ -1906,13 +1449,13 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     auto identified_hw = qidi_q2_hardware();
     identified_hw.hostname = "QIDI@Q2";
     const auto identified = PrinterDetector::detect(identified_hw);
-    REQUIRE(identified.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", identified, "") ==
+    REQUIRE(identified.margin() >= PrinterDetector::kDetectMinMargin);
+    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", identified, {}) ==
           PrinterDetector::MismatchDecision::Warn);
 
     // A pass that identified nothing is not a contradiction of anything.
     PrinterDetectionResult undetected;
-    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", undetected, "") ==
+    CHECK(PrinterDetector::classify_type_mismatch("Qidi Max 4", undetected, {}) ==
           PrinterDetector::MismatchDecision::NoDetection);
 }
 
@@ -1928,6 +1471,86 @@ TEST_CASE("PrinterDetector: every decline reason names itself in a bundle",
         CHECK_FALSE(name.empty());
         CHECK(name != "unknown");
     }
+}
+
+TEST_CASE("PrinterDetector: relate_types names the variant between two entries for one machine",
+          "[detector][mismatch][type-mismatch]") {
+    using Relation = PrinterDetector::TypeRelation;
+    const std::vector<PrinterDetector::VariantEntry> entries = {
+        {"k2", "K2 Plus", "", ""},
+        {"k2_mod", "K2 Plus (mod)", "k2", "mod"},
+        {"k2_cfs", "K2 Plus (CFS)", "k2", "CFS"},
+        {"voron", "Voron 2.4", "", ""},
+        {"orphan", "Orphan (mod)", "no_such_id", "mod"},
+        {"unlabeled", "K2 Plus (unlabeled)", "k2", ""},
+    };
+
+    SECTION("detected is a variant of the saved base") {
+        const auto r = PrinterDetector::relate_types(entries, "K2 Plus", "K2 Plus (mod)");
+        CHECK(r.relation == Relation::DetectedVariant);
+        CHECK(r.base == "K2 Plus");
+        CHECK(r.detected_label == "mod");
+        CHECK(r.saved_label.empty());
+    }
+    SECTION("saved is a variant and the hardware looks like its base") {
+        const auto r = PrinterDetector::relate_types(entries, "K2 Plus (CFS)", "K2 Plus");
+        CHECK(r.relation == Relation::SavedVariant);
+        CHECK(r.base == "K2 Plus");
+        CHECK(r.saved_label == "CFS");
+        CHECK(r.detected_label.empty());
+    }
+    SECTION("both are variants of one base") {
+        const auto r = PrinterDetector::relate_types(entries, "K2 Plus (CFS)", "K2 Plus (mod)");
+        CHECK(r.relation == Relation::SiblingVariants);
+        CHECK(r.base == "K2 Plus");
+        CHECK(r.saved_label == "CFS");
+        CHECK(r.detected_label == "mod");
+    }
+    SECTION("unrelated models, either way round") {
+        for (const auto& [saved, detected] :
+             {std::pair{"Voron 2.4", "K2 Plus (mod)"}, std::pair{"K2 Plus", "Voron 2.4"},
+              std::pair{"K2 Plus (mod)", "Voron 2.4"}}) {
+            INFO(saved << " vs " << detected);
+            const auto r = PrinterDetector::relate_types(entries, saved, detected);
+            CHECK(r.relation == Relation::DifferentModel);
+            CHECK(r.base.empty());
+            CHECK(r.saved_label.empty());
+            CHECK(r.detected_label.empty());
+        }
+    }
+    SECTION("a variant_of naming no entry is a model of its own") {
+        CHECK(PrinterDetector::relate_types(entries, "K2 Plus", "Orphan (mod)").relation ==
+              Relation::DifferentModel);
+        CHECK(PrinterDetector::relate_types(entries, "Orphan (mod)", "K2 Plus (mod)").relation ==
+              Relation::DifferentModel);
+    }
+    SECTION("a variant without a label is a model of its own") {
+        CHECK(PrinterDetector::relate_types(entries, "K2 Plus", "K2 Plus (unlabeled)").relation ==
+              Relation::DifferentModel);
+    }
+    SECTION("a name outside the entries relates to nothing") {
+        CHECK(PrinterDetector::relate_types(entries, "My Custom Rig", "K2 Plus").relation ==
+              Relation::DifferentModel);
+    }
+}
+
+TEST_CASE("PrinterDetector: the bundled database relates its firmware and add-on variants",
+          "[detector][mismatch][type-mismatch]") {
+    using Relation = PrinterDetector::TypeRelation;
+    const auto mod =
+        PrinterDetector::relate_types("Creality K2 Plus", "Creality K2 Plus (k2-improvements)");
+    CHECK(mod.relation == Relation::DetectedVariant);
+    CHECK(mod.base == "Creality K2 Plus");
+    CHECK(mod.detected_label == "k2-improvements");
+
+    const auto stock = PrinterDetector::relate_types("FlashForge Adventurer 5M Pro (ForgeX)",
+                                                     "FlashForge Adventurer 5M Pro");
+    CHECK(stock.relation == Relation::SavedVariant);
+    CHECK(stock.base == "FlashForge Adventurer 5M Pro");
+    CHECK(stock.saved_label == "ForgeX");
+
+    CHECK(PrinterDetector::relate_types("Creality K1 (with CFS)", "Creality K1 Max").relation ==
+          Relation::DifferentModel);
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
@@ -1951,7 +1574,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     // while the Q2 takes a higher one.
     CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence,
             result.margin());
-    CHECK(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
     CHECK(PrinterDetector::meets_autosave_threshold(result));
 }
 
@@ -1993,7 +1616,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
             result.runner_up_confidence, result.margin());
     CHECK(result.type_name == "Elegoo Centauri Carbon");
-    CHECK(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
     CHECK(PrinterDetector::meets_autosave_threshold(result));
 }
 
@@ -2020,6 +1643,60 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 
     CAPTURE(full.confidence, without.confidence, without.type_name);
     CHECK(full.confidence > without.confidence);
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: a Centauri Carbon 2 hostname identifies that model",
+                 "[printer][real_world][elegoo][cc2]") {
+    PrinterHardwareData hw;
+    hw.objects_reported = true;
+    hw.hostname = GENERATE(as<std::string>{}, "centauri-carbon-2", "elegoo_centauri_carbon_2",
+                           "CentauriCarbon2");
+
+    const auto result = PrinterDetector::detect(hw);
+
+    CAPTURE(hw.hostname, result.type_name, result.confidence, result.runner_up_type_name);
+    CHECK(result.type_name == "Elegoo Centauri Carbon 2");
+    CHECK(result.margin() >= PrinterDetector::kDetectMinMargin);
+}
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: an original Centauri Carbon is never scored as a CC2",
+                 "[printer][real_world][elegoo][cc2]") {
+    // The hostname is user-editable: the second CC1 on a farm can be named this.
+    auto hw = elegoo_centauri_carbon_hardware();
+    hw.hostname = "centauri-carbon-2";
+
+    const auto result = PrinterDetector::detect(hw);
+
+    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+            result.runner_up_confidence);
+    CHECK(result.type_name == "Elegoo Centauri Carbon");
+    CHECK(result.runner_up_type_name != "Elegoo Centauri Carbon 2");
+}
+
+// ============================================================================
+// A real FLSUN T1 Pro on stock FLSUN OS
+// ============================================================================
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: _START_PRINT_VARS off corexy is not a k2-improvements K2",
+                 "[printer][real_world][flsun][k2][macros]") {
+    // The T1 Pro's macros.cfg carries a user _START_PRINT_VARS, the macro the
+    // k2-improvements entry reads as definitive. A neutral hostname leaves only the
+    // macro and the hardware to decide.
+    auto hardware = printer_capture("flsun_t1_pro");
+    hardware.hostname = "mainsailos";
+    REQUIRE(std::find(hardware.printer_objects.begin(), hardware.printer_objects.end(),
+                      "gcode_macro _START_PRINT_VARS") != hardware.printer_objects.end());
+
+    for (const char* kinematics : {"delta", "cartesian"}) {
+        hardware.kinematics = kinematics;
+        auto result = PrinterDetector::detect(hardware);
+        CAPTURE(kinematics, result.type_name, result.confidence, result.runner_up_type_name);
+        CHECK(result.type_name.find("k2-improvements") == std::string::npos);
+        CHECK(result.runner_up_type_name.find("k2-improvements") == std::string::npos);
+    }
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
@@ -2234,141 +1911,52 @@ TEST_CASE("PrinterDetector: telling a user their saved type is wrong needs at le
 
     // A saved printer type is a statement the user made. Overriding it is a
     // stronger claim than filling in a blank, so it cannot be the cheaper one.
-    CHECK(PrinterDetector::MISMATCH_MIN_CONFIDENCE >= PrinterDetector::AUTOSAVE_MIN_CONFIDENCE);
+    CHECK(PrinterDetector::kMismatchMinConfidence >= PrinterDetector::kAutosaveMinConfidence);
 
-    for (int confidence = PrinterDetector::MISMATCH_MIN_CONFIDENCE;
-         confidence < PrinterDetector::AUTOSAVE_MIN_CONFIDENCE; ++confidence) {
+    for (int confidence = PrinterDetector::kMismatchMinConfidence;
+         confidence < PrinterDetector::kAutosaveMinConfidence; ++confidence) {
         INFO("confidence " << confidence);
         // Too weak to be written into an empty config, so too weak to tell
         // someone the type they chose is wrong.
-        CHECK(PrinterDetector::classify_type_mismatch("Voron 2.4", "Qidi Plus 4", confidence, "",
-                                                      PrinterDetector::DETECT_MIN_MARGIN) ==
+        CHECK(PrinterDetector::classify_type_mismatch("Voron 2.4", "Qidi Plus 4", confidence, {},
+                                                      PrinterDetector::kDetectMinMargin) ==
               MD::ConfidenceTooLow);
     }
 
     // The bar moving up must not silence the warning altogether: a detection
     // strong enough to be persisted is strong enough to be raised.
     CHECK(PrinterDetector::classify_type_mismatch("Voron 2.4", "Qidi Plus 4",
-                                                  PrinterDetector::AUTOSAVE_MIN_CONFIDENCE, "",
-                                                  PrinterDetector::DETECT_MIN_MARGIN) == MD::Warn);
-    CHECK(PrinterDetector::classify_type_mismatch("Voron 2.4", "Qidi Plus 4", 100, "",
-                                                  PrinterDetector::DETECT_MIN_MARGIN) == MD::Warn);
+                                                  PrinterDetector::kAutosaveMinConfidence, {},
+                                                  PrinterDetector::kDetectMinMargin) == MD::Warn);
+    CHECK(PrinterDetector::classify_type_mismatch("Voron 2.4", "Qidi Plus 4", 100, {},
+                                                  PrinterDetector::kDetectMinMargin) == MD::Warn);
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: stock Max 4 fingerprint stays in the Qidi family",
-                 "[printer][qidi][max4]") {
-    auto hardware = printer_capture("qidi_max4");
+                 "PrinterDetector: nameless corexy at the Plus 5 bed size is not saved as a Plus 5",
+                 "[printer][qidi][plus5][regression]") {
+    // A bare corexy carrying the Plus 5's ~333x345 stepper travel but none of
+    // the QIDI family hardware (no chamber thermal protection sensor) must not
+    // be saved as a Plus 5: the entry's sensor_required excludes it, so bed
+    // size never identifies a machine on its own.
+    PrinterHardwareData hardware{
+        .heaters = {"extruder", "heater_bed"},
+        .sensors = {},
+        .fans = {},
+        .leds = {},
+        .hostname = "",
+        .printer_objects = {},
+        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1"},
+        .kinematics = "corexy",
+        .build_volume = {.x_min = -7, .x_max = 326, .y_min = -5, .y_max = 340, .z_max = 300}};
+    hardware.objects_reported = true;
 
     auto result = PrinterDetector::detect(hardware);
     CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
             result.runner_up_confidence, result.margin(), result.tied_count);
 
-    REQUIRE(result.detected());
-    // The capture carries Max 4-only hardware alongside the shared QIDI stock
-    // firmware - multi_color_controller and the second auxiliary fan - so the
-    // Max 4 leads its family on identifying evidence. The pinned regression is
-    // that the shared objects do not drag the machine to the Artillery M1 Pro.
-    REQUIRE(result.type_name == "Qidi Max 4");
-    REQUIRE(result.type_name != "Artillery M1 Pro");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-// ============================================================================
-// MCU-Based Detection Tests - STM32F103 (Sovol SV08)
-// ============================================================================
-
-// ============================================================================
-// Build Volume Detection Tests - Anycubic Series
-// ============================================================================
-
-// ============================================================================
-// Anycubic Kobra 2/3 Series - Extended Coverage (cartesian bedslingers + ACE)
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Anycubic Kobra 3 Max by dual-Y + ACE (beats Kobra 2 Max)",
-                 "[printer][real_world][anycubic]") {
-    // Kobra 3 Max: large cartesian bedslinger with dual-Y steppers (stepper_y1),
-    // ACE, and a GPIO filament_tracker. Its build volume (~420mm) overlaps the
-    // Kobra 2 Max, so stepper_y1 + ACE + filament_tracker are the discriminators
-    // that must let it out-score the Kobra 2 Max with NO hostname hint.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan", "heater_fan hotend_fan"},
-        .leds = {},
-        .hostname = "mainsailos", // generic - force hardware discrimination
-        .printer_objects = {"stepper_y1", "filament_hub", "filament_tracker", "probe"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_y1", "stepper_z"},
-        .kinematics = "cartesian",
-        .build_volume = {.x_min = 0, .x_max = 420, .y_min = 0, .y_max = 420, .z_max = 500}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence);
-    REQUIRE(result.detected());
-    // Must beat the Kobra 2 Max (also cartesian + ~420mm) via dual-Y + ACE.
-    REQUIRE(result.type_name == "Anycubic Kobra 3 Max");
-    // The base score comes from stepper_y1 - the dual-Y stepper that actually
-    // distinguishes this machine - plus the extra-match bonus. It does NOT come
-    // from the ~420mm bed, which the Kobra 2 Max shares and which therefore
-    // corroborates without identifying. That is why the floor here sits lower
-    // than the bed size alone would have scored: the discriminator is worth less
-    // on its own than the shared measurement was, and it is the honest number.
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    // The point of the test: it out-scores the look-alike rather than tying it.
-    REQUIRE(result.confidence > result.runner_up_confidence);
-}
-
-// ============================================================================
-// Case Sensitivity Tests - MCU Matching
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: MCU match case insensitive - hc32f460",
-                 "[printer][mcu][case_sensitivity]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "kobra2",
-                                 .printer_objects = {},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-
-                                 .kinematics = "cartesian",
-                                 .mcu = "hc32f460", // lowercase
-                                 .mcu_list = {"hc32f460"}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE(result.detected());
-    // Should still match Anycubic despite lowercase MCU
-    bool is_anycubic = result.type_name.find("Anycubic") != std::string::npos ||
-                       result.type_name.find("Kobra") != std::string::npos;
-    REQUIRE(is_anycubic);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: MCU match case insensitive - gd32f303",
-                 "[printer][mcu][case_sensitivity]") {
-    PrinterHardwareData hardware{.heaters = {"extruder"},
-                                 .sensors = {},
-                                 .fans = {"fan"},
-                                 .leds = {},
-                                 .hostname = "flsun",
-                                 .printer_objects = {"delta_calibrate"},
-                                 .steppers = {"stepper_a", "stepper_b", "stepper_c"},
-
-                                 .kinematics = "delta",
-                                 .mcu = "gd32f303xx", // lowercase with suffix
-                                 .mcu_list = {"gd32f303xx"}};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE(result.detected());
-    // Should match FLSUN despite lowercase/suffix
-    bool is_flsun = result.type_name.find("FLSUN") != std::string::npos;
-    REQUIRE(is_flsun);
+    REQUIRE(result.type_name != "Qidi Plus 5");
+    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
 }
 
 // ============================================================================
@@ -2424,7 +2012,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     // A common MCU alone must never reach a score the product would act on
     if (result.detected()) {
         REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-        REQUIRE(PrinterDetector::classify_type_mismatch("Voron 2.4", result, "") !=
+        REQUIRE(PrinterDetector::classify_type_mismatch("Voron 2.4", result, {}) !=
                 PrinterDetector::MismatchDecision::Warn);
     }
 }
@@ -2676,7 +2264,7 @@ TEST_CASE("PrinterDetector: Combined scoring rewards multiple matches",
 
     REQUIRE(result.detected());
     REQUIRE(result.type_name == "Doron Velta");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
     // Should have multiple matches: kinematics, delta_calibrate, stepper_a, hostname doron,
     // hostname velta
     REQUIRE(result.match_count >= 4);
@@ -2716,7 +2304,7 @@ TEST_CASE("PrinterDetector: Specific printer wins over generic with same confide
 
     // Doron Velta should match itself with hostname bonus
     REQUIRE(doron_result.type_name == "Doron Velta");
-    REQUIRE(doron_result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    REQUIRE(doron_result.margin() >= PrinterDetector::kDetectMinMargin);
 
     // Doron Velta has more matching heuristics (hostname matches)
     REQUIRE(doron_result.match_count > generic_result.match_count);
@@ -2774,63 +2362,41 @@ TEST_CASE("PrinterDetector: match_count in result reflects actual matches",
 // Kinematics Filtering Tests
 // ============================================================================
 
-TEST_CASE("PrinterDetector: Delta filter shows only delta printers",
+TEST_CASE("PrinterDetector: a kinematics filter keeps its own class and drops the others",
           "[printer][kinematics_filter]") {
     PrinterDetector::reload();
 
-    const auto& names = PrinterDetector::get_list_names("delta");
-
-    // Should have delta printers + Custom/Other + Unknown
-    // Delta printers in database: FLSUN V400, FLSUN Super Racer, FLSUN QQ-S Pro, Doron Velta
-    // Plus printers with NO kinematics heuristic (always included)
-    REQUIRE(names.size() >= 4); // At minimum: some delta printers + Custom/Other + Unknown
-
-    // Custom/Other and Unknown always present
-    REQUIRE(names[names.size() - 2] == "Custom/Other");
-    REQUIRE(names.back() == "Unknown");
-
-    // Should NOT contain corexy printers
-    bool has_voron = false;
-    for (const auto& name : names) {
-        if (name == "Voron 2.4")
-            has_voron = true;
+    // Kalico's limited_* and hybrid_* kinematics filter as the class they name.
+    struct Row {
+        const char* filter;
+        std::vector<std::string> includes;
+        std::vector<std::string> excludes;
+    };
+    const Row rows[] = {
+        {"delta", {"FLSUN V400", "Doron Velta"}, {"Voron 2.4"}},
+        {"corexy", {"Voron 2.4"}, {"FLSUN V400"}},
+        {"limited_corexy", {"Voron 2.4", "Voron Trident"}, {"FLSUN V400"}},
+        {"hybrid_corexy", {"Voron 2.4"}, {"FLSUN V400"}},
+        {"limited_cartesian", {"Creality Ender 3"}, {"Voron 2.4"}},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.filter) {
+            const auto& names = PrinterDetector::get_list_names(row.filter);
+            auto listed = [&names](const std::string& name) {
+                return std::find(names.begin(), names.end(), name) != names.end();
+            };
+            for (const auto& name : row.includes) {
+                CHECK(listed(name));
+            }
+            for (const auto& name : row.excludes) {
+                CHECK_FALSE(listed(name));
+            }
+            // Custom/Other and Unknown close every filtered list.
+            REQUIRE(names.size() >= 2);
+            CHECK(names[names.size() - 2] == "Custom/Other");
+            CHECK(names.back() == "Unknown");
+        }
     }
-    REQUIRE_FALSE(has_voron);
-
-    // Should contain delta printers
-    bool has_flsun = false;
-    bool has_doron = false;
-    for (const auto& name : names) {
-        if (name == "FLSUN V400")
-            has_flsun = true;
-        if (name == "Doron Velta")
-            has_doron = true;
-    }
-    REQUIRE(has_flsun);
-    REQUIRE(has_doron);
-}
-
-TEST_CASE("PrinterDetector: Corexy filter includes Voron, excludes FLSUN",
-          "[printer][kinematics_filter]") {
-    PrinterDetector::reload();
-
-    const auto& names = PrinterDetector::get_list_names("corexy");
-
-    // Should contain corexy printers
-    bool has_voron24 = false;
-    for (const auto& name : names) {
-        if (name == "Voron 2.4")
-            has_voron24 = true;
-    }
-    REQUIRE(has_voron24);
-
-    // Should NOT contain delta printers
-    bool has_flsun_v400 = false;
-    for (const auto& name : names) {
-        if (name == "FLSUN V400")
-            has_flsun_v400 = true;
-    }
-    REQUIRE_FALSE(has_flsun_v400);
 }
 
 TEST_CASE("PrinterDetector: Empty filter returns same as unfiltered",
@@ -2869,103 +2435,9 @@ TEST_CASE("PrinterDetector: Filtered list is smaller than unfiltered",
     REQUIRE(corexy.size() < all.size());
 }
 
-TEST_CASE("PrinterDetector: Kalico limited_corexy filter includes corexy printers",
-          "[printer][kinematics_filter]") {
-    PrinterDetector::reload();
-
-    const auto& names = PrinterDetector::get_list_names("limited_corexy");
-
-    // limited_corexy should match corexy printers (contains "corexy")
-    bool has_voron24 = false;
-    bool has_voron_trident = false;
-    for (const auto& name : names) {
-        if (name == "Voron 2.4")
-            has_voron24 = true;
-        if (name == "Voron Trident")
-            has_voron_trident = true;
-    }
-    REQUIRE(has_voron24);
-    REQUIRE(has_voron_trident);
-
-    // Should NOT contain delta printers
-    bool has_flsun_v400 = false;
-    for (const auto& name : names) {
-        if (name == "FLSUN V400")
-            has_flsun_v400 = true;
-    }
-    REQUIRE_FALSE(has_flsun_v400);
-}
-
-TEST_CASE("PrinterDetector: hybrid_corexy filter includes corexy printers",
-          "[printer][kinematics_filter]") {
-    PrinterDetector::reload();
-
-    const auto& names = PrinterDetector::get_list_names("hybrid_corexy");
-
-    // hybrid_corexy should match corexy printers (contains "corexy")
-    bool has_voron24 = false;
-    for (const auto& name : names) {
-        if (name == "Voron 2.4")
-            has_voron24 = true;
-    }
-    REQUIRE(has_voron24);
-
-    // Should NOT contain delta printers
-    bool has_flsun_v400 = false;
-    for (const auto& name : names) {
-        if (name == "FLSUN V400")
-            has_flsun_v400 = true;
-    }
-    REQUIRE_FALSE(has_flsun_v400);
-}
-
-TEST_CASE("PrinterDetector: Kalico limited_cartesian filter includes cartesian printers",
-          "[printer][kinematics_filter]") {
-    PrinterDetector::reload();
-
-    const auto& names = PrinterDetector::get_list_names("limited_cartesian");
-
-    // limited_cartesian should match cartesian printers (contains "cartesian")
-    bool has_ender3 = false;
-    for (const auto& name : names) {
-        if (name == "Creality Ender 3")
-            has_ender3 = true;
-    }
-    REQUIRE(has_ender3);
-
-    // Should NOT contain corexy printers
-    bool has_voron24 = false;
-    for (const auto& name : names) {
-        if (name == "Voron 2.4")
-            has_voron24 = true;
-    }
-    REQUIRE_FALSE(has_voron24);
-}
-
 // ============================================================================
 // tool_count Heuristic Tests
 // ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: tool_count heuristic does not match wrong extruder count",
-                 "[printer][heuristics][tool_count]") {
-    // Only 1 extruder - should NOT match tool_count_4
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "generic-printer",
-                                 .printer_objects = {},
-                                 .steppers = {},
-                                 .kinematics = "cartesian"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Should not detect as AD5X (no tool_count match, no hostname match)
-    if (result.detected()) {
-        REQUIRE(result.type_name != "FlashForge Adventurer 5X");
-    }
-}
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
                  "PrinterDetector: tool_count counts only strict extruder names",
@@ -3003,111 +2475,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 }
 
 // ============================================================================
-// cpu_arch_match Heuristic Tests
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: cpu_arch_match does not match wrong architecture",
-                 "[printer][heuristics][cpu_arch_match]") {
-    // ARM architecture should NOT match "mips" pattern
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "generic-printer",
-                                 .printer_objects = {},
-                                 .steppers = {},
-                                 .kinematics = "cartesian",
-                                 .cpu_arch = "ARMv7 Processor rev 5 (v7l)"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Should not detect as AD5X (ARM doesn't match MIPS pattern)
-    if (result.detected()) {
-        REQUIRE(result.type_name != "FlashForge Adventurer 5X");
-    }
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: cpu_arch_match with empty cpu_arch does not match",
-                 "[printer][heuristics][cpu_arch_match]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "generic-printer",
-                                 .printer_objects = {},
-                                 .steppers = {},
-                                 .kinematics = "cartesian",
-                                 .cpu_arch = ""}; // Empty
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Empty cpu_arch should not trigger any cpu_arch_match
-    if (result.detected()) {
-        REQUIRE(result.type_name != "FlashForge Adventurer 5X");
-    }
-}
-
-// ============================================================================
-// AD5X vs AD5M Detection Regression Tests (GitHub #375)
-// ============================================================================
-
-TEST_CASE_METHOD(
-    PrinterDetectorFixture,
-    "PrinterDetector: AD5X with IFS objects detected correctly even without ad5x hostname",
-    "[printer][heuristics][regression][ad5x]") {
-    // Regression test for #375: AD5X was incorrectly detected as AD5M because
-    // the hostname on many AD5X devices is "flashforge" (not "ad5x"), and
-    // the AD5M had stronger heuristics winning the scoring.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {"weightValue", "weight"},
-        .fans = {},
-        .leds = {},
-        .hostname = "flashforge", // Generic hostname — does NOT contain "ad5x"
-        .printer_objects = {"zmod_ifs_switch_sensor _ifs_port_sensor_1",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_2",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_3",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_4",
-                            "gcode_macro SET_EXTRUDER_SLOT", "gcode_macro IFS_STATUS",
-                            "gcode_macro START_PRINT"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2600"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Adventurer 5X");
-    // The IFS objects are AD5X-exclusive hardware
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: AD5M not detected when hostname contains ad5x",
-                 "[printer][heuristics][regression][ad5x]") {
-    // hostname_exclude should prevent AD5M from matching when hostname has "ad5x"
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue", "tvoc", "weightValue", "weight"},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "ad5x-flashforge",
-                                 .printer_objects = {"mod_params", "gcode_macro SUPPORT_FORGE_X"},
-                                 .steppers = {},
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    // Should NOT detect as any AD5M variant (hostname_exclude blocks it)
-    if (result.detected()) {
-        REQUIRE(result.type_name.find("Adventurer 5M") == std::string::npos);
-    }
-}
-
-// ============================================================================
 // Creator 5 Pro Detection Tests (two firmwares, one machine)
 // ============================================================================
 // The same hardware runs either the FlashForge fork (K4C5: ff_* printer
@@ -3116,168 +2483,140 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
 // too - so the directional pairs below pin all three ways the entries can
 // steal each other's machine.
 
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Creator 5 Pro on FlashForge firmware (ff_* objects)",
-                 "[printer][heuristics][creator5]") {
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {},
-        .fans = {"heater_fan heat_fan", "fan_generic fanM106", "fan_generic chamber_fan"},
-        .leds = {"led chamber_led"},
-        .hostname = "flashforge",
-        .printer_objects = {"ff_toolchange", "ff_tool_offset", "ff_tool 0", "ff_tool 1",
-                            "ff_tool 2", "ff_tool 3", "gcode_button extruder_grab0",
-                            "gcode_button extruder_grab1", "gcode_button extruder_grab2",
-                            "gcode_button extruder_grab3", "filament_switch_sensor fd_ex0",
-                            "filament_switch_sensor fd_ex1", "filament_switch_sensor fd_ex2",
-                            "filament_switch_sensor fd_ex3", "heater_generic chamber_heater",
-                            "gcode_macro TOOLCHANGE_PARK", "gcode_macro BED_MESH_CALIBRATE"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2000",
-        .objects_reported = true};
+namespace {
 
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Creator 5 Pro");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Creator 5 Pro on Z-Mod firmware (no ff_* objects)",
-                 "[printer][heuristics][creator5]") {
-    // z_c5pro ships none of the ff_* extras; the grab buttons carry the
-    // identification and zmod_color may only corroborate it. The chamber heater
-    // and its fan suite are the Pro's hardware and separate it from the
-    // heater-free Creator 5.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {},
-        .fans = {"fan_generic chamber_fan", "fan_generic chamber_heat_fan",
-                 "fan_generic chamber_loop_fan", "fan_generic chamber_cool_fan"},
-        .leds = {},
-        .hostname = "flashforge",
-        .printer_objects = {"zmod", "zmod_color", "heater_generic chamber_heater",
-                            "gcode_button extruder_grab1", "gcode_button extruder_grab2",
-                            "gcode_button extruder_grab3", "gcode_button extruder_grab4",
-                            "filament_switch_sensor fd_ex0", "filament_switch_sensor fd_ex1",
-                            "filament_switch_sensor fd_ex2", "filament_switch_sensor fd_ex3",
-                            "filament_motion_sensor fm_ex0", "filament_motion_sensor fm_ex1",
-                            "filament_motion_sensor fm_ex2", "filament_motion_sensor fm_ex3"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2000",
-        .objects_reported = true};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Creator 5 Pro");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Creator 5 on Z-Mod firmware (no chamber heater)",
-                 "[printer][heuristics][creator5]") {
-    // The Creator 5 is the heater-free model: same Z-Mod objects as the Pro
-    // above, minus the chamber heater and its fan suite.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {},
-        .fans = {},
-        .leds = {},
-        .hostname = "flashforge",
-        .printer_objects = {"zmod", "zmod_color", "gcode_button extruder_grab1",
-                            "gcode_button extruder_grab2", "gcode_button extruder_grab3",
-                            "gcode_button extruder_grab4", "filament_switch_sensor fd_ex0",
-                            "filament_switch_sensor fd_ex1", "filament_switch_sensor fd_ex2",
-                            "filament_switch_sensor fd_ex3", "filament_motion_sensor fm_ex0",
-                            "filament_motion_sensor fm_ex1", "filament_motion_sensor fm_ex2",
-                            "filament_motion_sensor fm_ex3"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2000",
-        .objects_reported = true};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Creator 5");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: Creator 5 on FlashForge firmware (no chamber heater)",
-                 "[printer][heuristics][creator5]") {
-    // The Reforge fingerprint above, minus the Pro's chamber heater and
-    // chamber fan. The LED stays: both models carry it.
+/// A Creator 5 on OpenCreator, from opencreator-fs fs/usr/data/config:
+/// creator5_toolchanger (printer.creator5.cfg), AFC standalone with its
+/// tool_start runout switches (printer.afc-standalone.cfg), the wheel motion
+/// sensors (printer.filament.cfg) and the stock dock/grab buttons
+/// (printer.base.cfg). @p pro adds printer.pro.cfg's chamber hardware.
+PrinterHardwareData opencreator_c5_hardware(bool pro) {
     PrinterHardwareData hardware{
         .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
         .sensors = {},
         .fans = {"heater_fan heat_fan", "fan_generic fanM106"},
         .leds = {"led chamber_led"},
-        .hostname = "flashforge",
-        .printer_objects = {"ff_toolchange", "ff_tool_offset", "ff_tool 0", "ff_tool 1",
-                            "ff_tool 2", "ff_tool 3", "gcode_button extruder_grab0",
-                            "gcode_button extruder_grab1", "gcode_button extruder_grab2",
-                            "gcode_button extruder_grab3", "filament_switch_sensor fd_ex0",
-                            "filament_switch_sensor fd_ex1", "filament_switch_sensor fd_ex2",
-                            "filament_switch_sensor fd_ex3", "gcode_macro TOOLCHANGE_PARK",
-                            "gcode_macro BED_MESH_CALIBRATE"},
+        .hostname = "creator5",
+        .printer_objects = {"creator5_toolchanger", "AFC", "AFC_Toolchanger Tools"},
         .steppers = {},
         .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2000",
+        .cpu_arch = "mips",
         .objects_reported = true};
+    for (int i = 0; i < 4; ++i) {
+        const std::string n = std::to_string(i);
+        hardware.printer_objects.push_back("AFC_extruder extruder" + n);
+        hardware.printer_objects.push_back("AFC_lane extruder" + n);
+        hardware.printer_objects.push_back("filament_switch_sensor extruder" + n + "_tool_start");
+        hardware.printer_objects.push_back("filament_motion_sensor fm_ex" + n);
+    }
+    for (int i = 1; i <= 4; ++i) {
+        hardware.printer_objects.push_back("gcode_button extruder_pos" + std::to_string(i));
+        hardware.printer_objects.push_back("gcode_button extruder_grab" + std::to_string(i));
+    }
+    if (pro) {
+        hardware.heaters.push_back("heater_generic chamber_heater");
+        hardware.fans.insert(hardware.fans.end(),
+                             {"fan_generic chamber_fan", "fan_generic chamber_loop_fan",
+                              "fan_generic chamber_cool_fan"});
+        hardware.printer_objects.insert(
+            hardware.printer_objects.end(),
+            {"heater_generic chamber_heater", "heater_fan_throttled chamber_heat_fan"});
+    }
+    return hardware;
+}
 
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+} // namespace
+
+TEST_CASE_METHOD(PrinterDetectorFixture,
+                 "PrinterDetector: OpenCreator's creator5_toolchanger establishes both models",
+                 "[printer][heuristics][creator5]") {
+    const bool pro = GENERATE(false, true);
+    CAPTURE(pro);
+    auto result = PrinterDetector::detect(opencreator_c5_hardware(pro));
+    CAPTURE(result.type_name, result.confidence, result.reason, result.runner_up_type_name,
             result.runner_up_confidence, result.margin(), result.tied_count);
 
     REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Creator 5");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+    REQUIRE(result.type_name == (pro ? "FlashForge Creator 5 Pro" : "FlashForge Creator 5"));
+    REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
+    // The changer extra itself identifies the machine, not the grab buttons.
+    CHECK(result.best_single_confidence == 99);
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: AD5X Z-Mod (zmod_color, IFS) is not a Creator 5",
+                 "PrinterDetector: fingerprint-less 4-extruder FlashForge is a Creator 5",
                  "[printer][heuristics][creator5][ad5x]") {
-    // zmod_color exists on AD5X Z-Mod too; with the grab buttons absent it
-    // must never pull the machine toward either Creator 5 entry, and the
-    // IFS objects must exclude both outright.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {"weightValue", "weight"},
-        .fans = {},
-        .leds = {},
-        .hostname = "flashforge",
-        .printer_objects = {"zmod", "zmod_color", "zmod_ifs",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_1",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_2",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_3",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_4",
-                            "gcode_macro SET_EXTRUDER_SLOT", "gcode_macro _IFS_AUTOINSERT"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2600"};
+    // The Creator 5's two Klipper firmwares (Reforge's ff_* extras, Z-Mod's
+    // grab buttons) each publish a fingerprint this database keys on at 95+.
+    // A third-party or trimmed config publishes neither, leaving four
+    // extruders as the machine's only model-specific fact. A bare AD5X has
+    // ONE extruder - four heaters exist on that platform only through the
+    // IFS, whose own objects (zmod_ifs, ifs_materials, SET_EXTRUDER_SLOT)
+    // carry a stronger identification than any tool count - so the 4-extruder
+    // signal must name the head-changer, and the FlashForge family generics
+    // (flashforge hostname, spool weight sensors) must not outvote it.
+    SECTION("FlashForge family generics, no firmware fingerprint") {
+        PrinterHardwareData hardware{
+            .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
+            .sensors = {},
+            .fans = {},
+            .leds = {},
+            .hostname = "flashforge",
+            .printer_objects = {"temperature_sensor weightValue", "temperature_sensor weight"},
+            .steppers = {},
+            .kinematics = "corexy",
+            .cpu_arch = "MIPS Ingenic X2600",
+            .objects_reported = true};
 
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
+        auto result = PrinterDetector::detect(hardware);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
 
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Adventurer 5X");
-    // "Creator 5" is a substring of "Creator 5 Pro", so one check covers both
-    // entries as winner and as runner-up.
-    REQUIRE(result.type_name.find("Creator 5") == std::string::npos);
-    REQUIRE(result.runner_up_type_name.find("Creator 5") == std::string::npos);
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.detected());
+        REQUIRE(result.type_name == "FlashForge Creator 5");
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
+    }
+
+    SECTION("Generic hostname, no FlashForge signals at all") {
+        PrinterHardwareData hardware{
+            .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
+            .sensors = {},
+            .fans = {},
+            .leds = {},
+            .hostname = "workbench",
+            .printer_objects = {},
+            .steppers = {},
+            .kinematics = "corexy",
+            .objects_reported = true};
+
+        auto result = PrinterDetector::detect(hardware);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+
+        REQUIRE(result.detected());
+        REQUIRE(result.type_name == "FlashForge Creator 5");
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
+    }
+
+    SECTION("One extruder keeps FlashForge generics off the Creator 5") {
+        PrinterHardwareData hardware{
+            .heaters = {"extruder", "heater_bed"},
+            .sensors = {},
+            .fans = {},
+            .leds = {},
+            .hostname = "flashforge",
+            .printer_objects = {"temperature_sensor weightValue", "temperature_sensor weight"},
+            .steppers = {},
+            .kinematics = "corexy"};
+
+        auto result = PrinterDetector::detect(hardware);
+        CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
+                result.runner_up_confidence, result.margin(), result.tied_count);
+
+        // Four extruders are the only signal that names a Creator 5 here;
+        // family generics on a single-extruder machine must never.
+        REQUIRE(result.type_name.find("Creator 5") == std::string::npos);
+    }
 }
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
@@ -3317,127 +2656,33 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     }
 }
 
-TEST_CASE_METHOD(
-    PrinterDetectorFixture,
-    "PrinterDetector: AD5X with chamber LED and generic hostname detects as AD5X, not AD5M Pro",
-    "[printer][heuristics][regression][ad5x]") {
-    // The AD5X is an enclosed printer and exposes `led chamber_light` just like the AD5M Pro.
-    // If the user has not renamed their Moonraker host and the hostname therefore lacks
-    // "ad5x", the AD5M Pro's hostname_exclude never fires. AD5M Pro's chamber-LED match
-    // (confidence 100) then ties AD5X's combined score at 100 but wins the
-    // best_single_confidence tiebreaker over AD5X's 98-confidence IFS object.
-    // The fix: AD5M variants now macro_exclude on SET_EXTRUDER_SLOT (IFS control macro),
-    // which is exclusive to the AD5X.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {"tvocValue", "weightValue"},
-        .fans = {},
-        .leds = {"led chamber_light"}, // Real AD5X hardware has a chamber LED
-        .hostname = "flashforge",      // Generic hostname without "ad5x"
-        .printer_objects = {"zmod_ifs_switch_sensor _ifs_port_sensor_1",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_2",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_3",
-                            "zmod_ifs_switch_sensor _ifs_port_sensor_4",
-                            "gcode_macro SET_EXTRUDER_SLOT", "gcode_macro START_PRINT"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2600"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Adventurer 5X");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: AD5X with ZMOD firmware detected via [zmod_ifs] section + "
-                 "private _IFS_ macros",
-                 "[printer][heuristics][regression][ad5x]") {
-    // Regression for bundle Q8PJP63J: AD5X running ZMOD firmware does NOT publish
-    // the `zmod_ifs_switch_sensor` object or a public `SET_EXTRUDER_SLOT` macro.
-    // Instead it has a `[zmod_ifs]` section and private `_IFS_*` macros
-    // (_IFS_AUTOINSERT, _IFS_ON/OFF, _IFS_REMOVE_*, _PRINT_IFS_MOTION).
-    // Combined with the chamber LED that the AD5X shares with the AD5M Pro, the
-    // detector previously misclassified this hardware as "Adventurer 5M Pro".
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "extruder1", "extruder2", "extruder3", "heater_bed"},
-        .sensors = {"weightValue"},
-        .fans = {},
-        .leds = {"led chamber_led"}, // AD5X shares chamber LED with 5M Pro
-        .hostname = "flashforge",    // Generic — no "ad5x" token
-        .printer_objects = {"zmod_ifs", "zmod_ifs_motion_sensor ifs_motion_sensor",
-                            "filament_motion_sensor ifs_motion_sensor",
-                            "filament_switch_sensor head_switch_sensor",
-                            "gcode_macro _IFS_AUTOINSERT", "gcode_macro _IFS_ON",
-                            "gcode_macro _IFS_OFF", "gcode_macro _IFS_REMOVE_PRUTOK",
-                            "gcode_macro _PRINT_IFS_MOTION", "gcode_macro IFS_UNLOCK",
-                            "gcode_macro END_CHANGE_FILAMENT", "gcode_macro START_PRINT"},
-        .steppers = {},
-        .kinematics = "corexy",
-        .cpu_arch = "MIPS Ingenic X2600"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "FlashForge Adventurer 5X");
-    // The [zmod_ifs] section and private _IFS_* macros are AD5X-exclusive
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
 // ============================================================================
-// ForgeX vs Stock Detection Tests
+// Creality Nebula Pad host
 // ============================================================================
 
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: AD5M with ForgeX macros detects as ForgeX variant",
-                 "[printer][heuristics][ad5m]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue", "weightValue"},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "flashforge-ad5m",
-                                 .printer_objects = {"mod_params", "gcode_macro SUPPORT_FORGE_X"},
-                                 .steppers = {},
-                                 .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-    REQUIRE(result.detected());
-    // SUPPORT_FORGE_X rules out the stock entries; which ForgeX variant (5M
-    // vs 5M Pro) needs the chamber light this rig never reported, so the two
-    // ForgeX entries tie.
-    REQUIRE(result.type_name.find("(ForgeX)") != std::string::npos);
-    REQUIRE(result.margin() == 0);
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
+namespace {
+bool names_flashforge(const std::string& type_name) {
+    return type_name.rfind("FlashForge", 0) == 0;
 }
+} // namespace
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: AD5M without ForgeX macros detects as stock variant",
-                 "[printer][heuristics][ad5m]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"tvocValue", "weightValue"},
-                                 .fans = {},
-                                 .leds = {},
-                                 .hostname = "flashforge-ad5m",
-                                 .printer_objects = {},
-                                 .steppers = {},
-                                 .kinematics = "corexy"};
-
+                 "PrinterDetector: Nebula Pad retrofit lands on the Ender family, never an AD5X",
+                 "[printer][detector][nebula][cpu_arch_match][creality]") {
+    // A MIPS Ingenic host is shared by FlashForge and the Creality Nebula Pad;
+    // the pad's own evidence must outvote the bare-cartesian field without
+    // naming which Ender it drives, since it ships on several.
+    const PrinterHardwareData hardware = printer_capture("creality_ender3_pro_nebula_pad");
     auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
+    CAPTURE(result.type_name, result.confidence, result.uncapped_confidence,
+            result.runner_up_type_name, result.runner_up_confidence, result.margin(),
+            result.tied_count, result.contenders);
+
     REQUIRE(result.detected());
-    // No ForgeX macros: a stock 5M-family entry wins (the siblings tie on
-    // the silent chamber light, as in Regular AD5M without LED).
-    REQUIRE(result.type_name.rfind("FlashForge Adventurer 5M", 0) == 0);
-    REQUIRE(result.type_name.find("(ForgeX)") == std::string::npos);
-    REQUIRE(result.margin() == 0);
+    REQUIRE_FALSE(names_flashforge(result.type_name));
+    REQUIRE_FALSE(names_flashforge(result.runner_up_type_name));
+    REQUIRE(result.type_name.rfind("Creality Ender", 0) == 0);
+    REQUIRE(result.runner_up_type_name.rfind("Creality Ender", 0) == 0);
     REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
 }
 
@@ -3452,10 +2697,10 @@ TEST_CASE("Z-offset calibration strategy lookup", "[printer_detector]") {
         REQUIRE(strategy == "firmware_managed");
     }
 
-    SECTION("FlashForge AD5M stock has no firmware_managed strategy") {
+    SECTION("FlashForge AD5M stock calibrates on its probe") {
         std::string strategy =
             PrinterDetector::get_z_offset_calibration_strategy("FlashForge Adventurer 5M");
-        REQUIRE(strategy.empty());
+        REQUIRE(strategy == "probe_calibrate");
     }
 
     SECTION("FlashForge AD5M Pro ForgeX returns firmware_managed strategy") {
@@ -3464,10 +2709,15 @@ TEST_CASE("Z-offset calibration strategy lookup", "[printer_detector]") {
         REQUIRE(strategy == "firmware_managed");
     }
 
-    SECTION("FlashForge AD5M Pro stock has no firmware_managed strategy") {
+    SECTION("FlashForge AD5M Pro stock calibrates on its probe") {
         std::string strategy =
             PrinterDetector::get_z_offset_calibration_strategy("FlashForge Adventurer 5M Pro");
-        REQUIRE(strategy.empty());
+        REQUIRE(strategy == "probe_calibrate");
+    }
+
+    SECTION("Elegoo Centauri Carbon calibrates on its Z switch") {
+        CHECK(PrinterDetector::get_z_offset_calibration_strategy("Elegoo Centauri Carbon") ==
+              "endstop");
     }
 
     SECTION("Unknown printer returns empty string") {
@@ -3480,6 +2730,26 @@ TEST_CASE("Z-offset calibration strategy lookup", "[printer_detector]") {
         std::string strategy =
             PrinterDetector::get_z_offset_calibration_strategy("flashforge adventurer 5m (forgex)");
         REQUIRE(strategy == "firmware_managed");
+    }
+}
+
+TEST_CASE("Z-offset persistence flags lookup", "[printer_detector][zoffset]") {
+    SECTION("Snapmaker U1 keeps a babystep only until a tool change, and saves to its probe") {
+        CHECK_FALSE(PrinterDetector::z_offset_persists("Snapmaker U1"));
+        CHECK(PrinterDetector::tool_change_resets_z_offset("Snapmaker U1"));
+        CHECK(PrinterDetector::z_offset_save("Snapmaker U1") == "probe");
+    }
+
+    SECTION("an entry that says nothing persists and keeps its offset across tool changes") {
+        CHECK(PrinterDetector::z_offset_persists("FlashForge Adventurer 5X"));
+        CHECK_FALSE(PrinterDetector::tool_change_resets_z_offset("FlashForge Adventurer 5X"));
+        CHECK(PrinterDetector::z_offset_save("FlashForge Adventurer 5X").empty());
+    }
+
+    SECTION("an unknown printer takes the same defaults") {
+        CHECK(PrinterDetector::z_offset_persists("Some Random Printer"));
+        CHECK_FALSE(PrinterDetector::tool_change_resets_z_offset("Some Random Printer"));
+        CHECK(PrinterDetector::z_offset_save("Some Random Printer").empty());
     }
 }
 
@@ -3523,6 +2793,24 @@ TEST_CASE("Bed mesh calibration gcode override", "[printer_detector]") {
     SECTION("Case insensitive lookup") {
         std::string gcode = PrinterDetector::get_bed_mesh_calibrate_gcode("elegoo centauri carbon");
         REQUIRE(gcode.find("BED_TEMP={bed_temp}") != std::string::npos);
+    }
+}
+
+TEST_CASE("Screws tilt shipped sequence", "[printer_detector][screws_tilt]") {
+    PrinterDetector::reload();
+
+    SECTION("the Centauri Carbon bypasses COSMOS's wrapper and prepares itself") {
+        const std::string gcode = PrinterDetector::get_screws_tilt_gcode("elegoo centauri carbon");
+        CHECK(gcode.find("{screws_tilt_builtin}") != std::string::npos);
+        CHECK(gcode.find("LOAD_CELL_CALIBRATE TARE=TRUE") != std::string::npos);
+        CHECK(PrinterDetector::get_screws_tilt_self_prepares("Elegoo Centauri Carbon"));
+    }
+
+    SECTION("an entry without a sequence, or no entry, ships nothing") {
+        CHECK(PrinterDetector::get_screws_tilt_gcode("FlashForge Adventurer 5M").empty());
+        CHECK(PrinterDetector::get_screws_tilt_gcode("Some Random Printer").empty());
+        CHECK_FALSE(PrinterDetector::get_screws_tilt_self_prepares("FlashForge Adventurer 5M"));
+        CHECK_FALSE(PrinterDetector::get_screws_tilt_self_prepares(""));
     }
 }
 
@@ -3576,30 +2864,26 @@ TEST_CASE("Centauri Carbon preset buttons name only commands COSMOS defines",
 }
 
 // ============================================================================
-// Database Compact Tests
+// Resident Database Tests
 // ============================================================================
 
-TEST_CASE("PrinterDetector: compact_database strips heuristics, preserves lookups",
+TEST_CASE("PrinterDetector: resident database strips heuristics, preserves lookups",
           "[printer_detector][memory]") {
-    // Ensure database is loaded, then compact
     PrinterDetector::reload();
-    PrinterHardwareData hw;
-    hw.hostname = "some-random-printer-xyz";
-    PrinterDetector::detect(hw);
-    PrinterDetector::compact_database();
+    REQUIRE(PrinterDetector::get_load_status().loaded);
+    REQUIRE_FALSE(PrinterDetector::resident_holds_heuristics());
 
-    // After compact, image lookup and list building still work
-    SECTION("Image lookup works after compact") {
+    SECTION("Image lookup works") {
         std::string image = PrinterDetector::get_image_for_printer("FlashForge Adventurer 5M Pro");
         REQUIRE(!image.empty());
     }
 
-    SECTION("List building works after compact") {
+    SECTION("List building works") {
         const auto& names = PrinterDetector::get_list_names();
         REQUIRE(names.size() > 2); // More than just Custom/Other + Unknown
     }
 
-    SECTION("Filtered list (kinematics) works after compact") {
+    SECTION("Filtered list (kinematics) works") {
         const auto& delta_names = PrinterDetector::get_list_names("delta");
         const auto& all_names = PrinterDetector::get_list_names();
         // Delta-filtered list should be smaller than full list
@@ -3607,7 +2891,7 @@ TEST_CASE("PrinterDetector: compact_database strips heuristics, preserves lookup
         REQUIRE(delta_names.size() >= 2); // At least Custom/Other + Unknown
     }
 
-    SECTION("Pre-print options lookup works after compact") {
+    SECTION("Pre-print options lookup works") {
         auto set = PrinterDetector::get_pre_print_option_set("FlashForge Adventurer 5M Pro");
         // AD5M Pro has options in the database
         REQUIRE(!set.macro_name.empty());
@@ -3694,45 +2978,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     REQUIRE(result.type_name == "Venture Delta");
 }
 
-TEST_CASE("PrinterDetector::screws_tilt_direction_override reads DB field",
-          "[printer_detector][screws_tilt]") {
-    auto* config = Config::get_instance();
-    std::string type_path = config->df() + "type";
-
-    SECTION("FlashForge Adventurer 5M reports ccw override") {
-        config->set<std::string>(type_path, "FlashForge Adventurer 5M");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override() == "ccw");
-    }
-
-    SECTION("FlashForge Adventurer 5M Pro reports ccw override") {
-        config->set<std::string>(type_path, "FlashForge Adventurer 5M Pro");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override() == "ccw");
-    }
-
-    SECTION("FlashForge Adventurer 5M (ForgeX) reports ccw override") {
-        config->set<std::string>(type_path, "FlashForge Adventurer 5M (ForgeX)");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override() == "ccw");
-    }
-
-    SECTION("Printers without the field return empty string") {
-        config->set<std::string>(type_path, "Creality K1");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override().empty());
-    }
-
-    SECTION("Unknown printer name returns empty string") {
-        config->set<std::string>(type_path, "Nonexistent Printer Model 9000");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override().empty());
-    }
-
-    SECTION("Empty printer type returns empty string") {
-        config->set<std::string>(type_path, "");
-        REQUIRE(PrinterDetector::screws_tilt_direction_override().empty());
-    }
-
-    // Clean up
-    config->set<std::string>(type_path, "");
-}
-
 TEST_CASE("Creality K1 printer detection", "[printer_detector]") {
     auto* config = Config::get_instance();
     // printer_type_contains() uses config->df() + wizard::PRINTER_TYPE which
@@ -3793,76 +3038,10 @@ TEST_CASE("Creality K1 printer detection", "[printer_detector]") {
 }
 
 // ============================================================================
-// Preset Field Tests
-// ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Detect Snapmaker U1 with preset field",
-                 "[printer][snapmaker][preset]") {
-    auto hardware = snapmaker_u1_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "Snapmaker U1");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(result.preset == "snapmaker_u1");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Detect Creality K1 with preset field",
-                 "[printer][preset]") {
-    auto hardware = creality_k1_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    // K1 Max matches due to hostname "k1-max"
-    REQUIRE(result.type_name == "Creality K1 Max");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(result.preset == "k1");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: Generic printer has empty preset field",
-                 "[printer][preset]") {
-    auto hardware = voron_v2_hardware();
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    REQUIRE(result.detected());
-    REQUIRE(result.type_name == "Voron 2.4");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    // Voron has no preset in the database
-    REQUIRE(result.preset.empty());
-}
-
-// ============================================================================
 // Seed-config resolution: HELIX_DATA_DIR fallback
 // ============================================================================
 
 namespace {
-
-/// RAII guard that restores an env var on destruction.
-struct EnvGuard {
-    std::string name;
-    std::string original;
-    bool was_set;
-
-    explicit EnvGuard(const char* n) : name(n) {
-        const char* v = std::getenv(n);
-        was_set = (v != nullptr);
-        if (was_set)
-            original = v;
-        unsetenv(n);
-    }
-    ~EnvGuard() {
-        if (was_set)
-            setenv(name.c_str(), original.c_str(), 1);
-        else
-            unsetenv(name.c_str());
-    }
-};
 
 /// Restores cwd on destruction so failed/early-exiting tests don't pollute.
 struct CwdGuard {
@@ -3890,8 +3069,8 @@ TEST_CASE("PrinterDetector: loads printer_database.json from HELIX_DATA_DIR/asse
     // Use a nested scope so guards (cwd + env) restore BEFORE the final
     // reload that puts the singleton back to its real-database state.
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -3942,7 +3121,7 @@ TEST_CASE("PrinterDetector: loads printer_database.json from HELIX_DATA_DIR/asse
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Seed Test Printer");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
     }
 
     // Guards restored: env unset, cwd back at project root. Reload puts
@@ -3953,6 +3132,71 @@ TEST_CASE("PrinterDetector: loads printer_database.json from HELIX_DATA_DIR/asse
     fs::remove_all(temp_root);
 }
 
+TEST_CASE("PrinterDetector: lookups resolve names, ids and former names in database order",
+          "[printer][seed_resolution]") {
+    namespace fs = std::filesystem;
+    auto temp_root =
+        fs::temp_directory_path() / ("test_printer_detector_lookup_" + std::to_string(getpid()));
+
+    {
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
+        CwdGuard cwd_g;
+
+        fs::remove_all(temp_root);
+        fs::create_directories(temp_root / "assets" / "config");
+        fs::create_directories(temp_root / "config_dir");
+
+        // "shared" is entry 0's id and entry 1's name; "first" is entry 0's
+        // name and entry 2's id.
+        std::ofstream(temp_root / "assets" / "config" / "printer_database.json") << R"({
+                "printers": [
+                    { "id": "shared", "name": "First", "preset": "p0",
+                      "console_filter_patterns": ["zero"] },
+                    { "id": "one", "name": "Shared", "preset": "p1",
+                      "console_filter_patterns": ["one"], "aliases": ["Old One"] },
+                    { "id": "first", "name": "Two", "preset": "p2",
+                      "console_filter_patterns": ["two"] },
+                    { "id": "three", "name": "Three", "preset": "p3" },
+                    { "id": "four", "name": "Four", "preset": "p4" },
+                    { "id": "five", "name": "Five", "preset": "p5" }
+                ]
+            })";
+        setenv("HELIX_DATA_DIR", temp_root.c_str(), 1);
+        setenv("HELIX_CONFIG_DIR", (temp_root / "config_dir").c_str(), 1);
+        REQUIRE(chdir(temp_root.c_str()) == 0);
+        PrinterDetector::reload();
+        REQUIRE(PrinterDetector::get_load_status().total_printers == 6);
+
+        // Names match case-insensitively; an id never answers a name lookup.
+        CHECK(PrinterDetector::get_preset_for_name("SHARED") == "p1");
+        CHECK(PrinterDetector::get_preset_for_name("first") == "p0");
+        CHECK(PrinterDetector::get_preset_for_name("old one") == "p1");
+        CHECK(PrinterDetector::get_preset_for_name("five") == "p5");
+        CHECK(PrinterDetector::get_preset_for_name("one").empty());
+
+        // Where an id may answer, the earlier entry wins between id and name.
+        CHECK(PrinterDetector::get_console_filter_patterns("Shared") ==
+              std::vector<std::string>{"zero"});
+        CHECK(PrinterDetector::get_console_filter_patterns("First") ==
+              std::vector<std::string>{"zero"});
+        CHECK(PrinterDetector::get_console_filter_patterns("ONE") ==
+              std::vector<std::string>{"one"});
+
+        // More printers than lookups keep decoded, then the first again.
+        for (const char* name : {"Three", "Four", "Five", "Two", "Shared", "First"}) {
+            CHECK_FALSE(PrinterDetector::get_preset_for_name(name).empty());
+        }
+        CHECK(PrinterDetector::get_preset_for_name("Three") == "p3");
+
+        CHECK(PrinterDetector::get_name_for_preset("p2") == "Two");
+        CHECK(PrinterDetector::canonical_type_name("Old One") == "Shared");
+    }
+
+    PrinterDetector::reload();
+    fs::remove_all(temp_root);
+}
+
 TEST_CASE("PrinterDetector: preset_default survives database array order, not just position",
           "[printer][seed_resolution][preset]") {
     namespace fs = std::filesystem;
@@ -3960,8 +3204,8 @@ TEST_CASE("PrinterDetector: preset_default survives database array order, not ju
         fs::temp_directory_path() / ("test_printer_detector_order_" + std::to_string(getpid()));
 
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4008,9 +3252,9 @@ TEST_CASE("PrinterDetector: preset_default survives database array order, not ju
 
 TEST_CASE("PrinterDetector: hide_manual_z_calibration defaults to false",
           "[printer_detector][tool_offset_cal]") {
-    // No bundled printer opts in: a stock klipper-toolchanger's example macro
-    // writes nothing for T0, so the paper test must stay unless a database
-    // entry says the routine covers the reference tool.
+    // A stock klipper-toolchanger's example macro writes nothing for T0, so the
+    // paper test stays unless a database entry says the routine covers the
+    // reference tool.
     REQUIRE_FALSE(PrinterDetector::hide_manual_z_calibration("Snapmaker U1"));
     REQUIRE_FALSE(PrinterDetector::hide_manual_z_calibration("Some Random Printer"));
 }
@@ -4022,8 +3266,8 @@ TEST_CASE("PrinterDetector: hide_manual_z_calibration reads the database field",
         fs::temp_directory_path() / ("test_printer_detector_toolcal_" + std::to_string(getpid()));
 
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4067,19 +3311,42 @@ TEST_CASE("PrinterDetector: hide_manual_z_calibration reads the database field",
 // print_start_default_phases — per-printer first-print ETA defaults
 // ============================================================================
 
-TEST_CASE("PrinterDetector: print_start_default_phases returns CC1 override",
+TEST_CASE("PrinterDetector: print_start_default_phases returns each printer's measured durations",
           "[printer][preprint]") {
-    // Measured COSMOS PRINT_START: G28 ~23s, the default 1-minute heat soak,
-    // stored mesh load under 1s, KAMP purge ~13s. No QGL, Z tilt or wipe;
-    // heating belongs to the thermal model.
-    auto phases = PrinterDetector::get_print_start_default_phases("Elegoo Centauri Carbon");
-    REQUIRE(phases.size() == 4);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::HOMING)] == 25);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::SOAKING)] == 60);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::BED_MESH)] == 2);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::PURGING)] == 15);
-    REQUIRE(phases.count(static_cast<int>(helix::PrintStartPhase::QGL)) == 0);
-    REQUIRE(phases.count(static_cast<int>(helix::PrintStartPhase::Z_TILT)) == 0);
+    using Phase = helix::PrintStartPhase;
+    auto at = [](Phase p) { return static_cast<int>(p); };
+    // Heating phases stay absent everywhere: the thermal model owns them.
+    struct Row {
+        const char* printer;
+        std::map<int, int> phases;
+    };
+    const Row rows[] = {
+        // COSMOS PRINT_START: G28 ~23s, the default 1-minute heat soak, stored
+        // mesh load under 1s, KAMP purge ~13s. No QGL, Z tilt or wipe.
+        {"Elegoo Centauri Carbon",
+         {{at(Phase::HOMING), 25},
+          {at(Phase::SOAKING), 60},
+          {at(Phase::BED_MESH), 2},
+          {at(Phase::PURGING), 15}}},
+        // Measured on hardware: the generic 30s homing and 20s cleaning
+        // under-predict the K1C prep chain several times over.
+        {"Creality K1C",
+         {{at(Phase::HOMING), 60}, {at(Phase::CLEANING), 85}, {at(Phase::BED_MESH), 125}}},
+        // Three homing rail rounds ~15s; nozzle wipe plus both BOX_NOZZLE_CLEAN
+        // passes ~60s; the optional bed-mesh check ~6s when it passes.
+        {"Creality K2 Plus",
+         {{at(Phase::HOMING), 15}, {at(Phase::CLEANING), 60}, {at(Phase::BED_MESH), 10}}},
+        {"Creality K2 Pro",
+         {{at(Phase::HOMING), 15}, {at(Phase::CLEANING), 60}, {at(Phase::BED_MESH), 10}}},
+        // No print_start_default_phases field: the generic defaults apply.
+        {"Creality Ender 3", {}},
+        {"Not A Real Printer", {}},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.printer) {
+            CHECK(PrinterDetector::get_print_start_default_phases(row.printer) == row.phases);
+        }
+    }
 }
 
 TEST_CASE("PrinterDetector: Centauri Carbon uses the COSMOS pre-print profile",
@@ -4102,8 +3369,8 @@ TEST_CASE("PrinterDetector: pre-print lookups share one entry, and rates name kn
         }
     } restore{temp_root};
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4186,8 +3453,8 @@ TEST_CASE("PrinterDetector: a malformed database degrades without throwing",
     }
 
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4220,8 +3487,8 @@ TEST_CASE("PrinterDetector: an unchanged broken database is read once, not once 
         }
     } restore{temp_root};
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4262,8 +3529,8 @@ TEST_CASE("PrinterDetector: wrong-typed entry fields read as absent", "[printer]
         }
     } restore{temp_root};
     {
-        EnvGuard data_g("HELIX_DATA_DIR");
-        EnvGuard config_g("HELIX_CONFIG_DIR");
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
         CwdGuard cwd_g;
 
         fs::remove_all(temp_root);
@@ -4279,23 +3546,26 @@ TEST_CASE("PrinterDetector: wrong-typed entry fields read as absent", "[printer]
                         "calibration": "none", "thermal_rates": [1],
                         "print_start_default_phases": { "HOMING": "slow" },
                         "console_filters": "noise", "console_filter_patterns": [3],
-                        "aliases": 9
-                    }
+                        "aliases": 9, "belt_tensioner": 3,
+                        "variant_of": 4, "variant_label": ["x"]
+                    },
+                    { "id": "4", "name": "Base Printer" }
                 ]
             })";
         setenv("HELIX_DATA_DIR", temp_root.c_str(), 1);
         setenv("HELIX_CONFIG_DIR", (temp_root / "config_dir").c_str(), 1);
         REQUIRE(chdir(temp_root.c_str()) == 0);
         REQUIRE_NOTHROW(PrinterDetector::reload());
-        REQUIRE_NOTHROW(PrinterDetector::compact_database());
 
         const std::string name = "Typed Printer";
         REQUIRE(PrinterDetector::get_print_start_profile(name).empty());
         REQUIRE(PrinterDetector::get_probe_type(name).empty());
-        REQUIRE(PrinterDetector::get_image_for_printer(name).empty());
+        REQUIRE(PrinterDetector::get_toolhead_style(name).empty());
         REQUIRE(PrinterDetector::get_toolhead_style(name).empty());
         REQUIRE(PrinterDetector::get_preset_for_name(name).empty());
         REQUIRE_FALSE(PrinterDetector::is_enclosed(name));
+        REQUIRE(PrinterDetector::get_belt_tensioner(name) ==
+                helix::calibration::BeltTensionerKind::UNKNOWN);
         REQUIRE(PrinterDetector::get_bed_mesh_calibrate_gcode(name).empty());
         REQUIRE_FALSE(PrinterDetector::get_bed_mesh_self_prepares(name));
         REQUIRE(PrinterDetector::get_thermal_rates(name).empty());
@@ -4303,49 +3573,65 @@ TEST_CASE("PrinterDetector: wrong-typed entry fields read as absent", "[printer]
         REQUIRE(PrinterDetector::get_console_filter_patterns(name).empty());
         REQUIRE(PrinterDetector::canonical_type_name("Old Name") == "Old Name");
         REQUIRE(PrinterDetector::get_name_for_preset("5").empty());
+        REQUIRE(PrinterDetector::relate_types(name, "Base Printer").relation ==
+                PrinterDetector::TypeRelation::DifferentModel);
     }
 }
 
-TEST_CASE("PrinterDetector: print_start_default_phases empty for unknown printer",
-          "[printer][preprint]") {
-    auto phases = PrinterDetector::get_print_start_default_phases("Not A Real Printer");
-    REQUIRE(phases.empty());
-}
+TEST_CASE("PrinterDetector: belt_tensioner maps the database string to a kind",
+          "[printer][belt_tension]") {
+    using helix::calibration::BeltTensionerKind;
 
-TEST_CASE("PrinterDetector: print_start_default_phases returns K1C measured durations",
-          "[printer][preprint]") {
-    // Measured on hardware 2026-08-19: the generic defaults (30s homing, 20s
-    // cleaning) under-predicted the K1C prep chain by 100-800%. Heating phases
-    // stay absent — the thermal model owns those.
-    auto phases = PrinterDetector::get_print_start_default_phases("Creality K1C");
-    REQUIRE(phases.size() == 3);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::HOMING)] == 60);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::CLEANING)] == 85);
-    REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::BED_MESH)] == 125);
-}
-
-TEST_CASE("PrinterDetector: print_start_default_phases returns K2 measured durations",
-          "[printer][preprint]") {
-    // Measured on a K2 Plus 2026-08-18 (three captured prints): three homing
-    // rail rounds ~15s; nozzle wipe plus both BOX_NOZZLE_CLEAN passes ~60s;
-    // the bed-mesh toggle is OPTIONAL (emit_when_disabled: false) and when on
-    // runs a check-passed validation of ~6s — a failed check re-meshes (67-pt
-    // adaptive) and the prediction history learns that longer duration after
-    // the first such print. Heating stays absent: thermal model owns it.
-    for (const char* name : {"Creality K2 Plus", "Creality K2 Pro"}) {
-        auto phases = PrinterDetector::get_print_start_default_phases(name);
-        REQUIRE(phases.size() == 3);
-        REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::HOMING)] == 15);
-        REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::CLEANING)] == 60);
-        REQUIRE(phases[static_cast<int>(helix::PrintStartPhase::BED_MESH)] == 10);
+    SECTION("Voron 2.4 and Trident are screw-tensioned") {
+        REQUIRE(PrinterDetector::get_belt_tensioner("Voron 2.4") == BeltTensionerKind::SCREW);
+        REQUIRE(PrinterDetector::get_belt_tensioner("Voron Trident") == BeltTensionerKind::SCREW);
     }
-}
 
-TEST_CASE("PrinterDetector: print_start_default_phases empty for printer without override",
-          "[printer][preprint]") {
-    // The Ender 3 has no print_start_default_phases field — generic defaults apply.
-    auto phases = PrinterDetector::get_print_start_default_phases("Creality Ender 3");
-    REQUIRE(phases.empty());
+    SECTION("a printer with no belt_tensioner entry is UNKNOWN") {
+        REQUIRE(PrinterDetector::get_belt_tensioner("Creality K1C") == BeltTensionerKind::UNKNOWN);
+    }
+
+    SECTION("an unknown printer name is UNKNOWN") {
+        REQUIRE(PrinterDetector::get_belt_tensioner("Not A Real Printer") ==
+                BeltTensionerKind::UNKNOWN);
+    }
+
+    SECTION("screw, spring, empty and unrecognised strings") {
+        namespace fs = std::filesystem;
+        auto temp_root =
+            fs::temp_directory_path() / ("test_printer_detector_belt_" + std::to_string(getpid()));
+        struct RestoreDatabase {
+            fs::path root;
+            ~RestoreDatabase() {
+                PrinterDetector::reload();
+                fs::remove_all(root);
+            }
+        } restore{temp_root};
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
+        CwdGuard cwd_g;
+
+        fs::remove_all(temp_root);
+        fs::create_directories(temp_root / "assets" / "config");
+        fs::create_directories(temp_root / "config_dir");
+        std::ofstream(temp_root / "assets" / "config" / "printer_database.json") << R"({
+                "printers": [
+                    { "id": "a", "name": "Screw Printer", "belt_tensioner": "screw" },
+                    { "id": "b", "name": "Spring Printer", "belt_tensioner": "spring" },
+                    { "id": "c", "name": "Empty Printer", "belt_tensioner": "" },
+                    { "id": "d", "name": "Odd Printer", "belt_tensioner": "cam" }
+                ]
+            })";
+        setenv("HELIX_DATA_DIR", temp_root.c_str(), 1);
+        setenv("HELIX_CONFIG_DIR", (temp_root / "config_dir").c_str(), 1);
+        REQUIRE(chdir(temp_root.c_str()) == 0);
+        PrinterDetector::reload();
+
+        REQUIRE(PrinterDetector::get_belt_tensioner("Screw Printer") == BeltTensionerKind::SCREW);
+        REQUIRE(PrinterDetector::get_belt_tensioner("Spring Printer") == BeltTensionerKind::SPRING);
+        REQUIRE(PrinterDetector::get_belt_tensioner("Empty Printer") == BeltTensionerKind::UNKNOWN);
+        REQUIRE(PrinterDetector::get_belt_tensioner("Odd Printer") == BeltTensionerKind::UNKNOWN);
+    }
 }
 
 TEST_CASE("PrinterDetector: print_start_default_phases give each Voron only its own leveling",
@@ -4458,6 +3744,7 @@ class VariantPresetFixture {
     }
 
     void TearDown() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
         std::filesystem::remove_all(temp_dir);
         if (had_config_dir_)
             setenv("HELIX_CONFIG_DIR", saved_config_dir_.c_str(), 1);
@@ -4557,6 +3844,26 @@ TEST_CASE_METHOD(helix::VariantPresetFixture,
     TearDown();
 }
 
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "apply_preset_with_variants: OpenCreator picks _opencreator via its changer extra",
+                 "[printer_detector][variant]") {
+    SetUp();
+    const std::string base = GENERATE(std::string("creator5"), std::string("creator5_pro"));
+    CAPTURE(base);
+    write_seed_preset(base, "fan_generic fanM106");
+    write_seed_preset(base + "_opencreator", "fan_generic fanM106");
+    write_seed_preset(base + "_zmod", "WRONG_SHOULD_NOT_BE_PICKED");
+
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"creator5_toolchanger", "AFC", "AFC_Toolchanger Tools",
+                            "fan_generic fanM106", "heater_fan heat_fan", "extruder"});
+
+    REQUIRE(PrinterDetector::apply_preset_with_variants(&config, base, hw) ==
+            base + "_opencreator");
+
+    TearDown();
+}
+
 TEST_CASE_METHOD(
     helix::VariantPresetFixture,
     "apply_preset_with_variants: substring _forgex without suffix does not suppress _zmod",
@@ -4588,16 +3895,16 @@ namespace {
 /// The scalar decision for a detection that separated its rivals: what a
 /// caller holding a bare confidence and no candidate field passes.
 bool warns_when_separated(const std::string& saved, const std::string& detected, int confidence,
-                          const std::string& flag) {
-    return PrinterDetector::classify_type_mismatch(saved, detected, confidence, flag,
-                                                   PrinterDetector::DETECT_MIN_MARGIN) ==
+                          const PrinterDetector::MismatchAnswer& answered) {
+    return PrinterDetector::classify_type_mismatch(saved, detected, confidence, answered,
+                                                   PrinterDetector::kDetectMinMargin) ==
            PrinterDetector::MismatchDecision::Warn;
 }
 } // namespace
 
 TEST_CASE("classify_type_mismatch warn table", "[detector][mismatch]") {
     using PD = PrinterDetector;
-    const std::string none; // "" — flag never shown
+    const PD::MismatchAnswer none; // never answered
     const std::string ad5m = "FlashForge Adventurer 5M Pro";
     const std::string trident = "Voron Trident";
 
@@ -4608,8 +3915,8 @@ TEST_CASE("classify_type_mismatch warn table", "[detector][mismatch]") {
         // Read from the constant, not spelled out: the warning bar is derived
         // from the auto-save bar so the two cannot land in an order where
         // contradicting a user costs less evidence than filling a blank.
-        REQUIRE(warns_when_separated(ad5m, trident, PD::MISMATCH_MIN_CONFIDENCE, none));
-        REQUIRE_FALSE(warns_when_separated(ad5m, trident, PD::MISMATCH_MIN_CONFIDENCE - 1, none));
+        REQUIRE(warns_when_separated(ad5m, trident, PD::kMismatchMinConfidence, none));
+        REQUIRE_FALSE(warns_when_separated(ad5m, trident, PD::kMismatchMinConfidence - 1, none));
     }
     SECTION("same type never warns") {
         REQUIRE_FALSE(warns_when_separated(ad5m, ad5m, 95, none));
@@ -4619,11 +3926,51 @@ TEST_CASE("classify_type_mismatch warn table", "[detector][mismatch]") {
         REQUIRE_FALSE(warns_when_separated("Unknown", trident, 95, none));
         REQUIRE_FALSE(warns_when_separated("", trident, 95, none));
     }
-    SECTION("flag suppresses until the saved type changes") {
-        REQUIRE_FALSE(warns_when_separated(ad5m, trident, 85, ad5m));
+    SECTION("an answer suppresses until the saved or the detected type changes") {
+        REQUIRE_FALSE(warns_when_separated(ad5m, trident, 85, {ad5m, trident}));
         // User re-ran wizard and picked ANOTHER wrong type: re-arm once.
         const std::string k1max = "Creality K1 Max (with CFS)";
-        REQUIRE(warns_when_separated(k1max, trident, 85, ad5m));
+        REQUIRE(warns_when_separated(k1max, trident, 85, {ad5m, trident}));
+        // A later database detects a different machine: a new question.
+        REQUIRE(warns_when_separated(ad5m, k1max, 85, {ad5m, trident}));
+        // An answer recorded without its detected type covers no pair.
+        REQUIRE(warns_when_separated(ad5m, trident, 85, {ad5m, ""}));
+    }
+}
+
+// A Kobra X set up before the database knew it was saved as the Kobra 3 V2 it
+// shares a platform with. Connecting after an update that added the Kobra X
+// entry offers the switch, and only an answer for that exact pair silences it
+// (prestonbrown/helixscreen#2075).
+TEST_CASE("Type mismatch: a saved type is offered a stronger later database match",
+          "[detector][mismatch][2075]") {
+    using PD = PrinterDetector;
+    using MD = PD::MismatchDecision;
+    const std::string saved = "Anycubic Kobra 3 V2";
+    const std::string kobra_x = "Anycubic Kobra X";
+    const auto result = PD::detect(printer_capture("anycubic_kobra_x_kobrian"));
+    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name, result.margin());
+    REQUIRE(result.type_name == kobra_x);
+
+    SECTION("a strong match is offered") {
+        CHECK(PD::classify_type_mismatch(saved, result, {}) == MD::Warn);
+        CHECK(PD::mismatch_subject(saved, result) == kobra_x);
+    }
+    SECTION("a decline for an earlier detection does not cover the new one") {
+        CHECK(PD::classify_type_mismatch(saved, result, {saved, "Anycubic Kobra 3"}) == MD::Warn);
+    }
+    SECTION("a decline for this pair is never offered again") {
+        CHECK(PD::classify_type_mismatch(saved, result, {saved, kobra_x}) == MD::AlreadyDismissed);
+    }
+    SECTION("a decline for another saved type does not cover this one") {
+        CHECK(PD::classify_type_mismatch(saved, result, {"Anycubic Kobra 3", kobra_x}) == MD::Warn);
+    }
+    SECTION("a weak match is not offered") {
+        CHECK(PD::classify_type_mismatch(saved, kobra_x, PD::kMismatchMinConfidence - 1, {},
+                                         result.margin()) == MD::ConfidenceTooLow);
+    }
+    SECTION("the same type is not offered") {
+        CHECK(PD::classify_type_mismatch(kobra_x, result, {}) == MD::MatchesSavedType);
     }
 }
 
@@ -4643,6 +3990,19 @@ TEST_CASE("canonical_type_name resolves former database names", "[detector][mism
         REQUIRE(PD::canonical_type_name("FlashForge AD5M Pro") == "FlashForge Adventurer 5M Pro");
         REQUIRE(PD::canonical_type_name("Zero G Nebula 255") == "Zero G Mercury One.1 Nebula");
         REQUIRE(PD::canonical_type_name("Zero G Nebula 370") == "Zero G Mercury One.1 Plus Nebula");
+        REQUIRE(PD::canonical_type_name("ZeroG Mercury Hydra 255") == "Zero G Mercury One.1 Hydra");
+        for (const char* ke : {"Ender 3 V3 KE", "Ender-3 V3 KE", "creality_ender_3_v3_ke"}) {
+            REQUIRE(PD::canonical_type_name(ke) == "Creality Ender-3 V3 KE");
+        }
+    }
+    SECTION("a saved former name finds its entry's picture and head") {
+        REQUIRE(PD::get_image_for_printer("ZeroG Mercury Hydra 255") ==
+                PD::get_image_for_printer("Zero G Mercury One.1 Hydra"));
+        REQUIRE_FALSE(PD::get_image_for_printer("ZeroG Mercury Hydra 255").empty());
+        REQUIRE(PD::get_image_for_printer("Ender 3 V3 KE") ==
+                PD::get_image_for_printer("Creality Ender-3 V3 KE"));
+        REQUIRE_FALSE(PD::get_image_for_printer("Ender 3 V3 KE").empty());
+        REQUIRE(PD::get_toolhead_style("Ender 3 V3 KE") == "ender3");
     }
     SECTION("unknown and empty names pass through unchanged") {
         REQUIRE(PD::canonical_type_name("") == "");
@@ -4657,7 +4017,7 @@ TEST_CASE("canonical_type_name resolves former database names", "[detector][mism
 TEST_CASE("a renamed entry does not warn once the saved name is canonicalised",
           "[detector][mismatch]") {
     using PD = PrinterDetector;
-    const std::string none;
+    const PD::MismatchAnswer none;
     const std::string legacy = "Voron 0.1";
     const std::string current = "Voron 0.2";
 
@@ -4677,43 +4037,6 @@ TEST_CASE("a renamed entry does not warn once the saved name is canonicalised",
 // LED Heuristic Exclusivity (#1284)
 // ============================================================================
 
-TEST_CASE_METHOD(
-    PrinterDetectorFixture,
-    "PrinterDetector: led_effect rig with chamber_light must not detect AD5M Pro at >=70",
-    "[printer][1284]") {
-    // A Voron-class rig running the klipper-led_effect mod. The mod's configs
-    // target an underlying 'neopixel chamber_light' strip — the most natural
-    // chamber-light name on custom builds — and 'chamber_light' contains the
-    // AD5M Pro DB pattern 'chamber_l'. That name is generic, so the LED alone
-    // must never carry detection to the >=70 high-confidence threshold (where
-    // the saved type is overridden / the mismatch warning fires).
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed", "heater_generic chamber"},
-        .sensors = {"extruder", "heater_bed", "temperature_sensor chamber",
-                    "temperature_sensor raspberry_pi", "temperature_sensor mcu_temp"},
-        .fans = {"heater_fan hotend_fan", "fan", "fan_generic nevermore",
-                 "controller_fan controller_fan"},
-        .leds = {"neopixel chamber_light", "neopixel status_led", "led caselight",
-                 "output_pin Enclosure_LEDs"},
-        .hostname = "voron",
-        .printer_objects = {"quad_gantry_level", "neopixel chamber_light", "neopixel status_led",
-                            "led caselight", "led_effect breathing", "led_effect fire_comet",
-                            "led_effect rainbow", "led_effect static_white"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1", "stepper_z2",
-                     "stepper_z3"},
-        .kinematics = "corexy",
-        .mcu = "rp2040"};
-
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
-            result.runner_up_confidence, result.margin(), result.tied_count);
-
-    // The unambiguous Voron hardware (QGL + 4x Z steppers) must win, not the
-    // LED-name substring match.
-    REQUIRE(result.type_name == "Voron 2.4");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
 TEST_CASE_METHOD(PrinterDetectorFixture,
                  "PrinterDetector: chamber_light LED alone stays below high-confidence threshold",
                  "[printer][1284]") {
@@ -4730,7 +4053,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     // May still be suggested (corroborating signal), but never >=70 where it
     // would override the saved type or arm the mismatch warning.
     REQUIRE(result.confidence < kHeuristicClassCeiling);
-    REQUIRE(PrinterDetector::classify_type_mismatch("Voron 2.4", result, "") !=
+    REQUIRE(PrinterDetector::classify_type_mismatch("Voron 2.4", result, {}) !=
             PrinterDetector::MismatchDecision::Warn);
 }
 
@@ -4766,13 +4089,13 @@ TEST_CASE("meets_autosave_threshold table", "[detector][autosave]") {
         // The runner-up is the best candidate offering a DIFFERENT outcome, so
         // a gap here is a gap between two answers the user would tell apart.
         REQUIRE(PD::meets_autosave_threshold(res(100, 91)));
-        REQUIRE(PD::meets_autosave_threshold(res(100, 100 - PD::DETECT_MIN_MARGIN)));
+        REQUIRE(PD::meets_autosave_threshold(res(100, 100 - PD::kDetectMinMargin)));
     }
     SECTION("a rival outcome inside the margin blocks the save") {
         // Writing either name into the config makes a coin flip permanent: a
         // non-empty printer type short-circuits every later detection attempt.
         REQUIRE_FALSE(PD::meets_autosave_threshold(res(100, 100)));
-        REQUIRE_FALSE(PD::meets_autosave_threshold(res(100, 101 - PD::DETECT_MIN_MARGIN)));
+        REQUIRE_FALSE(PD::meets_autosave_threshold(res(100, 101 - PD::kDetectMinMargin)));
     }
     SECTION("undetected never saves") {
         REQUIRE_FALSE(PD::meets_autosave_threshold(res(0, 0)));
@@ -4786,84 +4109,9 @@ TEST_CASE("meets_autosave_threshold table", "[detector][autosave]") {
     }
 }
 
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: chamber_light-only rig is never auto-saved",
-                 "[printer][1284][autosave]") {
-    // Same minimal rig as the #1284 exclusivity test above. #1284 kept it under
-    // the 70 warning bar and its comment says it "may still be suggested" -
-    // but nothing downstream only-suggested. auto_detect_and_save took the
-    // ~55% guess and made it the permanent printer type.
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {},
-                                 .fans = {"fan", "heater_fan hotend_fan"},
-                                 .leds = {"led chamber_light"},
-                                 .hostname = "mainsailos"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: genuine AD5M Pro shape is auto-saved",
-                 "[printer][autosave]") {
-    // The gate must not cost us the printers we genuinely recognise. AD5M Pro
-    // earns its score from the stock TVOC/weight sensors and the hostname.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .sensors = {"tvocValue", "weightValue", "temperature_sensor chamber_temp"},
-        .fans = {"fan", "fan_generic exhaust_fan"},
-        .leds = {"led chamber_light"},
-        .hostname = "flashforge-ad5m-pro",
-        .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE(result.type_name == "FlashForge Adventurer 5M Pro");
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence);
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: unambiguous Voron 2.4 is auto-saved",
-                 "[printer][autosave]") {
-    // QGL + 4 independent Z steppers is the signature that should have won on
-    // the reported rig. Guards the gate against being so strict that a clearly
-    // identified printer still falls through to the picker.
-    PrinterHardwareData hardware{
-        .heaters = {"extruder", "heater_bed"},
-        .fans = {"fan", "fan_generic exhaust_fan", "fan_generic nevermore"},
-        .hostname = "voron",
-        .printer_objects = {"quad_gantry_level"},
-        .steppers = {"stepper_x", "stepper_y", "stepper_z", "stepper_z1", "stepper_z2",
-                     "stepper_z3"},
-        .kinematics = "corexy"};
-
-    auto result = PrinterDetector::detect(hardware);
-
-    REQUIRE(result.type_name == "Voron 2.4");
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence);
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
 // ============================================================================
 // Reported Voron 2.4 misdetection (debug bundle QS846GMM)
 // ============================================================================
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: reported Voron 2.4 rig outscores FlashForge",
-                 "[printer][autosave][1284]") {
-    // Fingerprint taken from a user's debug bundle: a Voron 2.4 that shipped
-    // labelled "FlashForge Adventurer 5M Pro". The capture file records the
-    // two things that make it hostile: a hostname that names nothing Voron,
-    // and LED section names that contain the AD5M Pro 'chamber_l' pattern.
-    auto hardware = printer_capture("voron_2_4_qs846gmm");
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence,
-            result.reason);
-    REQUIRE(result.type_name == "Voron 2.4");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
 
 TEST_CASE_METHOD(PrinterDetectorFixture,
                  "PrinterDetector: a genuine FlashForge survives having its saved type cleared",
@@ -4875,10 +4123,11 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
     SECTION("with its chamber light, a real AD5M Pro comes back as the Pro") {
         // Host renamed, which is the realistic worst case - users rename hosts.
         PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                     .sensors = {"tvocValue", "weightValue"},
+                                     .sensors = {"tvocValue"},
                                      .fans = {"fan", "heater_fan hotend_fan"},
                                      .leds = {"led chamber_light"},
                                      .hostname = "my-printer",
+                                     .printer_objects = {"temperature_sensor weightValue"},
                                      .kinematics = "corexy"};
         auto result = PrinterDetector::detect(hardware);
         CAPTURE(result.type_name, result.confidence);
@@ -4892,10 +4141,11 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         // migration's downside is bounded at the adjacent sibling - one row
         // away in the picker - and never at a foreign brand.
         PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                     .sensors = {"tvocValue", "weightValue"},
+                                     .sensors = {"tvocValue"},
                                      .fans = {"fan", "heater_fan hotend_fan"},
                                      .leds = {},
                                      .hostname = "my-printer",
+                                     .printer_objects = {"temperature_sensor weightValue"},
                                      .kinematics = "corexy"};
         auto result = PrinterDetector::detect(hardware);
         CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
@@ -4993,7 +4243,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         // leads its sibling by a margin, and the detection may persist.
         REQUIRE(result.type_name == "Creality K2 Pro");
         REQUIRE(result.runner_up_type_name == "Creality K2 Plus");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5013,7 +4263,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Creality K2");
         REQUIRE(result.runner_up_type_name == "Creality K2 Plus");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5032,7 +4282,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         REQUIRE(result.detected());
         REQUIRE(result.type_name == "Creality K2 Plus");
         REQUIRE(result.runner_up_type_name == "Creality K2 Pro");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
         // A separated detection leaves nothing to choose between.
         CHECK(result.contenders == std::vector<std::string>{"Creality K2 Plus"});
@@ -5115,7 +4365,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         // separator opt-in does not fire. The detection stays under the
         // autosave bar a real match would clear.
         REQUIRE(result.margin() == 0);
-        REQUIRE(result.confidence < PrinterDetector::AUTOSAVE_MIN_CONFIDENCE);
+        REQUIRE(result.confidence < PrinterDetector::kAutosaveMinConfidence);
         REQUIRE_FALSE(PrinterDetector::meets_autosave_threshold(result));
     }
 }
@@ -5135,7 +4385,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.type_name == "Creality K2 Plus");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5152,7 +4402,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.type_name == "Creality K2 Plus");
         REQUIRE(result.runner_up_type_name == "Creality K2 Pro");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5163,7 +4413,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
         CAPTURE(result.type_name, result.confidence, result.runner_up_type_name,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.type_name == "Creality K2 Pro");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5179,7 +4429,7 @@ TEST_CASE_METHOD(PrinterDetectorFixture,
                 result.runner_up_confidence, result.margin(), result.tied_count);
         REQUIRE(result.type_name == "Creality K2 Pro");
         REQUIRE(result.runner_up_type_name == "Creality K2 Plus");
-        REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
+        REQUIRE(result.margin() >= PrinterDetector::kDetectMinMargin);
         REQUIRE(PrinterDetector::meets_autosave_threshold(result));
     }
 
@@ -5256,24 +4506,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: a build volume alone 
     }
 }
 
-// The SV08 Max window (480-520mm) overlaps the Geralkom X500 HT's bed exactly.
-// With the volume scored as identifying evidence at confidence 97, it cleared
-// the 85-point auto-save bar on its own and no hostname could outrank it, so a
-// Geralkom auto-saved under a Sovol nameplate.
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: a 500mm Geralkom keeps its own identity",
-                 "[printer][build_volume][detector]") {
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .hostname = "geralkom-x500",
-                                 .printer_objects = {"bed_mesh"},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-                                 .kinematics = "corexy",
-                                 .build_volume = BuildVolume{0, 500, 0, 500, 0}};
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence);
-    REQUIRE(result.type_name == "Geralkom X500 HT");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-}
-
 // ============================================================================
 // Class evidence vs model evidence
 // ============================================================================
@@ -5283,30 +4515,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: a 500mm Geralkom keep
 // a Voron 0.2 with a chamber probe and an SKR Pico was reported as a Qidi X-Max 3
 // at 78%, because "chamber sensor" (70) and "rp2040" (45) both beat the Voron's
 // best evidence, plain CoreXY at 40.
-
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: a chamber sensor does not make a Voron a Qidi",
-                 "[printer][build_volume][detector]") {
-    // The reporter's rig: enclosed V0.2 on an RP2040 board, chamber thermistor,
-    // no hostname that names anything.
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"chamber_temp", "MCU_temp"},
-                                 .hostname = "printer",
-                                 .printer_objects = {"neopixel bed_light", "bed_mesh"},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-                                 .kinematics = "corexy",
-                                 .mcu = "rp2040",
-                                 .build_volume = BuildVolume{0, 120, 0, 120, 0}};
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence, result.reason);
-
-    REQUIRE(result.type_name == "Voron 0.2");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    // The Qidi entries can still corroborate, but none of them may lead.
-    REQUIRE(result.type_name.find("Qidi") == std::string::npos);
-    // Well clear of the runner-up rather than a coin toss.
-    REQUIRE(result.confidence > result.runner_up_confidence + 20);
-}
 
 TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: class evidence alone identifies nothing",
                  "[printer][detector]") {
@@ -5341,43 +4549,6 @@ TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: class evidence alone 
     }
 }
 
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: an identifying volume still needs corroboration",
-                 "[printer][build_volume][detector]") {
-    // The Voron 0 window is the one volume distinctive enough to lead. It must
-    // still not identify on its own, or a 120mm cartesian rig becomes a Voron 0
-    // the same way a 500mm Geralkom became a Sovol.
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .hostname = "printer",
-                                 .printer_objects = {},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-                                 .kinematics = "cartesian",
-                                 .build_volume = BuildVolume{0, 120, 0, 120, 0}};
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence);
-    REQUIRE(result.type_name != "Voron 0.2");
-}
-
-TEST_CASE_METHOD(PrinterDetectorFixture, "PrinterDetector: a real Qidi X-Max 3 is still identified",
-                 "[printer][detector]") {
-    // The demotion must cost the Qidi nothing when its own evidence is present:
-    // the chamber HEATER, the M141/M191 macros and the hostname all name it.
-    PrinterHardwareData hardware{.heaters = {"extruder", "heater_bed"},
-                                 .sensors = {"chamber"},
-                                 .hostname = "qidi-x-max-3",
-                                 .printer_objects = {"heater_generic chamber", "bed_mesh",
-                                                     "gcode_macro M141", "gcode_macro M191"},
-                                 .steppers = {"stepper_x", "stepper_y", "stepper_z"},
-                                 .kinematics = "corexy",
-                                 .mcu = "rp2040",
-                                 .build_volume = BuildVolume{0, 325, 0, 250, 0}};
-    auto result = PrinterDetector::detect(hardware);
-    CAPTURE(result.type_name, result.confidence);
-    REQUIRE(result.type_name == "Qidi X-Max 3");
-    REQUIRE(result.margin() >= PrinterDetector::DETECT_MIN_MARGIN);
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
 // ============================================================================
 // Saved-vs-detected type mismatch: the decline reason
 // ============================================================================
@@ -5391,52 +4562,52 @@ TEST_CASE("PrinterDetector: type mismatch decline reasons are distinguishable", 
 
     SECTION("A high-confidence contradiction warns") {
         REQUIRE(PrinterDetector::classify_type_mismatch(
-                    "Voron Trident", "FlashForge Adventurer 5M Pro", 90, "",
-                    PrinterDetector::DETECT_MIN_MARGIN) == MD::Warn);
+                    "Voron Trident", "FlashForge Adventurer 5M Pro", 90, {},
+                    PrinterDetector::kDetectMinMargin) == MD::Warn);
     }
 
     SECTION("No detected type reports NoDetection, not a low score") {
-        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "", 0, "",
-                                                        PrinterDetector::DETECT_MIN_MARGIN) ==
+        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "", 0, {},
+                                                        PrinterDetector::kDetectMinMargin) ==
                 MD::NoDetection);
     }
 
     SECTION("A near-miss reports ConfidenceTooLow and names the gap it missed") {
-        REQUIRE(PrinterDetector::classify_type_mismatch(
-                    "Voron Trident", "Creality K2 Plus",
-                    PrinterDetector::MISMATCH_MIN_CONFIDENCE - 1, "",
-                    PrinterDetector::DETECT_MIN_MARGIN) == MD::ConfidenceTooLow);
+        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "Creality K2 Plus",
+                                                        PrinterDetector::kMismatchMinConfidence - 1,
+                                                        {}, PrinterDetector::kDetectMinMargin) ==
+                MD::ConfidenceTooLow);
     }
 
     SECTION("A model that only tied its rivals reports Ambiguous, not a low score") {
         // Scoring well and scoring uniquely are different claims, and a bundle
         // has to say which one failed.
-        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "Qidi Plus 4", 92, "",
+        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "Qidi Plus 4", 92, {},
                                                         /*detected_margin=*/0) == MD::Ambiguous);
     }
 
     SECTION("Agreement reports MatchesSavedType") {
-        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "Voron Trident", 95, "",
-                                                        PrinterDetector::DETECT_MIN_MARGIN) ==
+        REQUIRE(PrinterDetector::classify_type_mismatch("Voron Trident", "Voron Trident", 95, {},
+                                                        PrinterDetector::kDetectMinMargin) ==
                 MD::MatchesSavedType);
     }
 
     SECTION("An unset or deliberately generic saved type reports SavedTypeNotSpecific") {
-        REQUIRE(PrinterDetector::classify_type_mismatch("", "Creality K2 Plus", 95, "",
-                                                        PrinterDetector::DETECT_MIN_MARGIN) ==
+        REQUIRE(PrinterDetector::classify_type_mismatch("", "Creality K2 Plus", 95, {},
+                                                        PrinterDetector::kDetectMinMargin) ==
                 MD::SavedTypeNotSpecific);
-        REQUIRE(PrinterDetector::classify_type_mismatch("Custom/Other", "Creality K2 Plus", 95, "",
-                                                        PrinterDetector::DETECT_MIN_MARGIN) ==
+        REQUIRE(PrinterDetector::classify_type_mismatch("Custom/Other", "Creality K2 Plus", 95, {},
+                                                        PrinterDetector::kDetectMinMargin) ==
                 MD::SavedTypeNotSpecific);
-        REQUIRE(PrinterDetector::classify_type_mismatch("Unknown", "Creality K2 Plus", 95, "",
-                                                        PrinterDetector::DETECT_MIN_MARGIN) ==
+        REQUIRE(PrinterDetector::classify_type_mismatch("Unknown", "Creality K2 Plus", 95, {},
+                                                        PrinterDetector::kDetectMinMargin) ==
                 MD::SavedTypeNotSpecific);
     }
 
     SECTION("A previously answered prompt reports AlreadyDismissed") {
         REQUIRE(PrinterDetector::classify_type_mismatch(
-                    "Voron Trident", "Creality K2 Plus", 95, "Voron Trident",
-                    PrinterDetector::DETECT_MIN_MARGIN) == MD::AlreadyDismissed);
+                    "Voron Trident", "Creality K2 Plus", 95, {"Voron Trident", "Creality K2 Plus"},
+                    PrinterDetector::kDetectMinMargin) == MD::AlreadyDismissed);
     }
 
     SECTION("Every decision has its own log tag") {
@@ -5463,24 +4634,6 @@ TEST_CASE("PrinterDetector: type mismatch decline reasons are distinguishable", 
 // Reported Voron Trident misdetection (debug bundle TZT85MQ3)
 // ============================================================================
 
-TEST_CASE_METHOD(PrinterDetectorFixture,
-                 "PrinterDetector: reported Voron Trident rig outscores FlashForge",
-                 "[printer][autosave][1284]") {
-    // Second reporter, different rig, same wrong label: a Voron Trident that
-    // shipped as "FlashForge Adventurer 5M Pro". Same hostname blind spot as
-    // the QS846GMM rig above, but a different false-positive vector: no
-    // led_effect config, just a plain 'output_pin Chamber_Light'. The capture
-    // file records the details.
-    auto hardware = printer_capture("voron_trident_tzt85mq3");
-
-    auto result = PrinterDetector::detect(hardware);
-
-    CAPTURE(result.confidence, result.runner_up_type_name, result.runner_up_confidence,
-            result.reason);
-    REQUIRE(result.type_name == "Voron Trident");
-    REQUIRE(PrinterDetector::meets_autosave_threshold(result));
-}
-
 // A saved printer type must still reach PrinterState. The type resolves the
 // pre-print option set, the z-offset calibration strategy, the purge-line
 // capability and the probe-type override, and the only other startup caller of
@@ -5505,6 +4658,237 @@ TEST_CASE_METHOD(helix::VariantPresetFixture,
     CHECK_FALSE(detected);
 
     CHECK(get_printer_state().profile_state().printer_type() == "Voron 2.4");
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A Z-Mod AD5M Pro is typed as the stock 5M Pro, but was set up from
+// ad5m_pro_zmod. The boot migration has to read the preset that was installed,
+// or it seeds the stock machine's fan roles onto a printer that has none of
+// them (prestonbrown/helixscreen#2064).
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "auto_detect_and_save migrates a saved type from its installed variant preset",
+                 "[printer_detector][preset]") {
+    SetUp();
+    namespace fs = std::filesystem;
+    for (const char* name : {"ad5m_pro", "ad5m_pro_zmod"}) {
+        fs::copy_file(fs::current_path() / "assets/config/presets" / (std::string(name) + ".json"),
+                      temp_dir + "/assets/config/presets/" + name + ".json");
+    }
+
+    const std::string df = config.df();
+    config.set<std::string>(df + helix::wizard::PRINTER_TYPE, "FlashForge Adventurer 5M Pro");
+    config.set<bool>(df + "wizard_completed", true);
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan_generic fanM106"});
+
+    // The role keys the migration seeds tell the two presets apart.
+    auto role = [&](const char* key) { return config.get<std::string>(df + key, ""); };
+
+    SECTION("The installed Z-Mod preset is the one migrated") {
+        config.set_preset("ad5m_pro_zmod");
+        PrinterDetector::auto_detect_and_save(hw, &config);
+
+        CHECK(role("fans/hotend") == "heater_fan heat_fan");
+        CHECK_FALSE(config.exists(df + "fans/exhaust"));
+    }
+
+    SECTION("With no recorded preset the base preset is migrated") {
+        PrinterDetector::auto_detect_and_save(hw, &config);
+
+        CHECK(role("fans/exhaust") == "fan_generic external_fan");
+    }
+
+    SECTION("An installed preset from another family falls back to the base") {
+        config.set_preset("ad5x");
+        PrinterDetector::auto_detect_and_save(hw, &config);
+
+        CHECK(role("fans/exhaust") == "fan_generic external_fan");
+    }
+
+    SECTION("An installed variant whose file is gone falls back to the base") {
+        fs::remove(temp_dir + "/assets/config/presets/ad5m_pro_zmod.json");
+        config.set_preset("ad5m_pro_zmod");
+        PrinterDetector::auto_detect_and_save(hw, &config);
+
+        CHECK(role("fans/exhaust") == "fan_generic external_fan");
+    }
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A printer migrated with its type as the applied mark (no preset name was saved) takes
+// the provisioned path for the preset its type resolves to.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "a printer marked by its type keeps a user's choice on the next connect",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    std::filesystem::copy_file(std::filesystem::current_path() / "assets/config/presets/cc1.json",
+                               temp_dir + "/assets/config/presets/cc1.json");
+    const std::string df = config.df();
+    config.set<std::string>(df + helix::wizard::PRINTER_TYPE, "Elegoo Centauri Carbon");
+    config.set<std::string>(df + helix::wizard::kPresetApplied,
+                            std::string(helix::wizard::kPresetAppliedForType) +
+                                "Elegoo Centauri Carbon");
+    config.set<std::string>(df + "fans/part", "fan_generic aux_fan");
+
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan", "fan_generic aux_fan"});
+    PrinterDetector::auto_detect_and_save(hw, &config);
+
+    CHECK(config.get<std::string>(df + "fans/part", "") == "fan_generic aux_fan");
+    // The roles it never held are still filled in from the preset.
+    CHECK(config.get<std::string>(df + "heaters/bed", "") == "heater_bed");
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// The mark records the type it was made for. A type picked since then is another
+// printer, and its preset merges whole once.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "a printer marked by its type takes a newly picked type's preset whole",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    for (const char* name : {"cc1", "ad5m_pro"}) {
+        std::filesystem::copy_file(std::filesystem::current_path() / "assets/config/presets" /
+                                       (std::string(name) + ".json"),
+                                   temp_dir + "/assets/config/presets/" + name + ".json");
+    }
+    const std::string df = config.df();
+    config.set<std::string>(df + helix::wizard::PRINTER_TYPE, "Elegoo Centauri Carbon");
+    config.set<std::string>(df + helix::wizard::kPresetApplied,
+                            std::string(helix::wizard::kPresetAppliedForType) +
+                                "Elegoo Centauri Carbon");
+    config.set<std::string>(df + "fans/hotend", "heater_fan extruder");
+
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan", "heater_fan hotend_fan"});
+    PrinterDetector::apply_type_choice(&config, "FlashForge Adventurer 5M Pro", hw);
+
+    CHECK(config.get<std::string>(df + "fans/hotend", "") == "heater_fan hotend_fan");
+    CHECK(config.get<std::string>(df + helix::wizard::kPresetApplied, "") == "ad5m_pro");
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A Z-Mod printer's preset is its base preset's _zmod variant, which a mark recorded for
+// its type covers: the variant fills in, and the mark takes the variant's name.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "a printer marked by its type takes its firmware variant without a full merge",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    for (const char* name : {"ad5m_pro", "ad5m_pro_zmod"}) {
+        std::filesystem::copy_file(std::filesystem::current_path() / "assets/config/presets" /
+                                       (std::string(name) + ".json"),
+                                   temp_dir + "/assets/config/presets/" + name + ".json");
+    }
+    const std::string df = config.df();
+    const std::string type = "FlashForge Adventurer 5M Pro";
+    config.set<std::string>(df + helix::wizard::PRINTER_TYPE, type);
+    config.set<std::string>(df + helix::wizard::kPresetApplied,
+                            std::string(helix::wizard::kPresetAppliedForType) + type);
+    config.set<std::string>(df + "fans/part", "fan_generic mine");
+
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan_generic fanM106", "zmod"});
+    REQUIRE(PrinterDetector::apply_type_choice(&config, type, hw) == "ad5m_pro_zmod");
+
+    CHECK(config.get<std::string>(df + "fans/part", "") == "fan_generic mine");
+    CHECK(config.get<std::string>(df + helix::wizard::kPresetApplied, "") == "ad5m_pro_zmod");
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A Z-Mod printer already holding its variant has nothing for a second pick of its type to
+// fill. That must not read as a missing variant file and merge the stock base over it.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "picking a Z-Mod printer's type again leaves the user's choices alone",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    for (const char* name : {"ad5m_pro", "ad5m_pro_zmod"}) {
+        std::filesystem::copy_file(std::filesystem::current_path() / "assets/config/presets" /
+                                       (std::string(name) + ".json"),
+                                   temp_dir + "/assets/config/presets/" + name + ".json");
+    }
+    const std::string df = config.df();
+    const std::string type = "FlashForge Adventurer 5M Pro";
+    config.set<std::string>(df + helix::wizard::PRINTER_TYPE, type);
+    config.set<std::string>(df + helix::wizard::kPresetApplied, "ad5m_pro_zmod");
+    config.set<std::string>(df + "fans/part", "fan_generic mine");
+
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan_generic fanM106", "zmod"});
+    for (int pick = 0; pick < 2; ++pick) {
+        CAPTURE(pick);
+        PrinterDetector::apply_type_choice(&config, type, hw);
+        CHECK(config.get<std::string>(df + "fans/part", "") == "fan_generic mine");
+        // The stock base names an exhaust fan the Z-Mod preset does not.
+        CHECK_FALSE(config.exists(df + "fans/exhaust"));
+        CHECK(config.get<std::string>(df + helix::wizard::kPresetApplied, "") == "ad5m_pro_zmod");
+    }
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A resumed first wizard picks the type it picked before. The preset is already merged,
+// so nothing is filled, yet the pick still names the preset in force: that is what lets
+// the wizard collapse the hardware steps the preset answers.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "picking the type whose preset is already merged still reports that preset",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    std::filesystem::copy_file(std::filesystem::current_path() /
+                                   "assets/config/presets/ad5m_pro.json",
+                               temp_dir + "/assets/config/presets/ad5m_pro.json");
+    const std::string df = config.df();
+    const std::string type = "FlashForge Adventurer 5M Pro";
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan"});
+    REQUIRE(PrinterDetector::apply_type_choice(&config, type, hw) == "ad5m_pro");
+    config.set<std::string>(df + "fans/part", "fan_generic mine");
+
+    CHECK(PrinterDetector::apply_type_choice(&config, type, hw) == "ad5m_pro");
+    CHECK(config.get<std::string>(df + "fans/part", "") == "fan_generic mine");
+
+    get_printer_state().set_printer_type_sync("");
+    TearDown();
+}
+
+// A printer added from the printer list (PrinterSwitchFlow::add_printer) gets an entry
+// with only its host, so it never records wizard_completed. Every reconnect to it, a
+// printer switch included, runs discovery's preset migration for its saved type, and a
+// choice the user made on that printer has to survive it.
+TEST_CASE_METHOD(helix::VariantPresetFixture,
+                 "a user's choice on a printer added without the wizard survives switching back",
+                 "[printer_detector][preset][1888]") {
+    SetUp();
+    std::filesystem::copy_file(std::filesystem::current_path() / "assets/config/presets/cc1.json",
+                               temp_dir + "/assets/config/presets/cc1.json");
+    config.set<bool>(config.df() + "wizard_completed", true);
+
+    config.add_printer("printer-2", {{"moonraker_host", "192.0.2.10"}, {"moonraker_port", 80}});
+    REQUIRE(config.set_active_printer("printer-2"));
+    helix::PrinterDiscovery hw;
+    hw.set_printer_objects({"extruder", "heater_bed", "fan", "fan_generic aux_fan"});
+
+    // First connection: the type is known and the preset seeds the printer's roles.
+    config.set<std::string>(config.df() + helix::wizard::PRINTER_TYPE, "Elegoo Centauri Carbon");
+    PrinterDetector::auto_detect_and_save(hw, &config);
+    REQUIRE(config.get<std::string>(config.df() + "fans/part", "") == "fan");
+
+    // The user assigns the part fan to another output, then switches away and back.
+    config.set<std::string>(config.df() + "fans/part", "fan_generic aux_fan");
+    REQUIRE(config.set_active_printer("default"));
+    REQUIRE(config.set_active_printer("printer-2"));
+    PrinterDetector::auto_detect_and_save(hw, &config);
+
+    CHECK(config.get<std::string>(config.df() + "fans/part", "") == "fan_generic aux_fan");
 
     get_printer_state().set_printer_type_sync("");
     TearDown();
@@ -5725,4 +5109,97 @@ TEST_CASE_METHOD(
 
     get_printer_state().set_printer_type_sync("");
     TearDown();
+}
+
+TEST_CASE("PrinterDetector: maintenance defaults come from the database row",
+          "[printer_detector][maintenance]") {
+    const auto belt = static_cast<size_t>(helix::maintenance::MeterId::BeltTension);
+    SECTION("a Voron row turns the belt meter on") {
+        CHECK(PrinterDetector::get_maintenance_defaults("Voron 2.4")[belt].hours == 300);
+        CHECK(PrinterDetector::get_maintenance_defaults("Voron Trident")[belt].hours == 300);
+    }
+    SECTION("a printer without the field has no overrides") {
+        for (const auto& d : PrinterDetector::get_maintenance_defaults("Creality K1C"))
+            CHECK_FALSE(d.hours.has_value());
+    }
+    SECTION("an unknown printer has no overrides") {
+        for (const auto& d : PrinterDetector::get_maintenance_defaults("Not A Real Printer"))
+            CHECK_FALSE(d.hours.has_value());
+    }
+}
+
+TEST_CASE("PrinterDetector: a broken extension file is reported once, not once per detection",
+          "[printer][extensions]") {
+    namespace fs = std::filesystem;
+    auto temp_root =
+        fs::temp_directory_path() / ("test_printer_detector_once_" + std::to_string(getpid()));
+    {
+        helix::ScopedEnv data_g("HELIX_DATA_DIR", nullptr);
+        helix::ScopedEnv config_g("HELIX_CONFIG_DIR", nullptr);
+        CwdGuard cwd_g;
+
+        fs::remove_all(temp_root);
+        fs::create_directories(temp_root / "assets" / "config");
+        fs::create_directories(temp_root / "config_dir" / "printer_database.d");
+        std::ofstream(temp_root / "assets" / "config" / "printer_database.json") << R"({
+                "printers": [ { "id": "a", "name": "Alpha",
+                                "heuristics": [ { "type": "hostname_match", "field": "hostname",
+                                                  "pattern": "alpha", "confidence": 90,
+                                                  "reason": "host" } ] } ]
+            })";
+        std::ofstream(temp_root / "config_dir" / "printer_database.d" / "broken.json")
+            << "{ not json";
+        setenv("HELIX_DATA_DIR", temp_root.c_str(), 1);
+        setenv("HELIX_CONFIG_DIR", (temp_root / "config_dir").c_str(), 1);
+        REQUIRE(chdir(temp_root.c_str()) == 0);
+
+        LogCapture log;
+        PrinterDetector::reload();
+        PrinterHardwareData hw;
+        hw.hostname = "alpha-1";
+        REQUIRE(PrinterDetector::detect(hw).type_name == "Alpha");
+        REQUIRE(PrinterDetector::detect(hw).type_name == "Alpha");
+        CHECK(log.count_containing("broken.json: JSON parse error") == 1);
+
+        // An explicit reload is the user's retry, so it reports again.
+        PrinterDetector::reload();
+        CHECK(log.count_containing("broken.json: JSON parse error") == 2);
+    }
+    PrinterDetector::reload();
+    fs::remove_all(temp_root);
+}
+
+TEST_CASE("PrinterDetector: lookups from two threads at once agree with one thread",
+          "[printer][database]") {
+    PrinterDetector::reload();
+    // More names than the decoded-entry cache holds, so the threads evict
+    // each other's entries throughout.
+    const std::vector<std::string> names = {
+        "Voron 2.4",        "Creality K1", "FlashForge Adventurer 5M Pro",
+        "Creality K2 Plus", "Qidi Q2",     "Elegoo Centauri Carbon",
+        "Snapmaker U1",     "Prusa MK4"};
+    std::vector<std::string> want;
+    for (const auto& name : names) {
+        want.push_back(PrinterDetector::get_preset_for_name(name) + "|" +
+                       PrinterDetector::get_toolhead_style(name));
+    }
+    REQUIRE(std::count_if(want.begin(), want.end(),
+                          [](const std::string& w) { return w != "|"; }) >= 6);
+
+    std::atomic<int> mismatches{0};
+    auto hammer = [&](size_t offset) {
+        for (size_t i = 0; i < 2000; ++i) {
+            const size_t k = (i + offset) % names.size();
+            const std::string got = PrinterDetector::get_preset_for_name(names[k]) + "|" +
+                                    PrinterDetector::get_toolhead_style(names[k]);
+            if (got != want[k]) {
+                ++mismatches;
+            }
+        }
+    };
+    std::thread a(hammer, 0);
+    std::thread b(hammer, 3);
+    a.join();
+    b.join();
+    CHECK(mismatches == 0);
 }

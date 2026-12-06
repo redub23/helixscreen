@@ -3,16 +3,21 @@
 
 #pragma once
 
-#include "text_io.h"
+#include "core/text_io.h"
 
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <limits>
+#include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
-#include "hv/json.hpp"
+#include "hv/json.hpp" // JSON_HPP_OK: the json helpers are inline and templated
 
 namespace helix::json_util {
 
@@ -127,15 +132,67 @@ inline bool to_u64(const nlohmann::json& v, std::uint64_t& out) {
     return false;
 }
 
+/// An object key given as a literal or a std::string, so find_* callers need no
+/// `.c_str()`. Only valid for the duration of the call it is passed to.
+struct KeyRef {
+    const char* c_str;
+    KeyRef(const char* key) : c_str(key) {}
+    KeyRef(const std::string& key) : c_str(key.c_str()) {}
+};
+
 } // namespace detail
 
 /// The value under @p key, or nullptr when @p j is not an object or lacks it.
-inline const nlohmann::json* find_member(const nlohmann::json& j, const char* key) {
-    if (!j.is_object()) {
-        return nullptr;
+///
+/// Defined out of line: `find` and `end` inline a tree walk and two iterator
+/// constructions into every caller, and every parser calls it.
+const nlohmann::json* find_member(const nlohmann::json& j, detail::KeyRef key);
+
+/// Whether @p j is an object holding @p key, whatever its value.
+inline bool has_member(const nlohmann::json& j, detail::KeyRef key) {
+    return find_member(j, key) != nullptr;
+}
+
+/// The value under @p key when it is a JSON object, else nullptr.
+inline const nlohmann::json* find_object(const nlohmann::json& j, detail::KeyRef key) {
+    const auto* v = find_member(j, key);
+    return v && v->is_object() ? v : nullptr;
+}
+
+/// The value under @p key when it is a JSON array, else nullptr.
+inline const nlohmann::json* find_array(const nlohmann::json& j, detail::KeyRef key) {
+    const auto* v = find_member(j, key);
+    return v && v->is_array() ? v : nullptr;
+}
+
+/// Mutable forms of find_member / find_object / find_array, for code that edits
+/// the value it finds (config migrations). Same guards: nullptr when @p j is
+/// not an object, lacks the key, or holds another type.
+nlohmann::json* find_member(nlohmann::json& j, detail::KeyRef key);
+
+inline nlohmann::json* find_object(nlohmann::json& j, detail::KeyRef key) {
+    auto* v = find_member(j, key);
+    return v && v->is_object() ? v : nullptr;
+}
+
+inline nlohmann::json* find_array(nlohmann::json& j, detail::KeyRef key) {
+    auto* v = find_member(j, key);
+    return v && v->is_array() ? v : nullptr;
+}
+
+/// The value reached by walking @p key then each of @p rest through nested
+/// objects, or nullptr when any step is missing or not an object. A Moonraker
+/// reply nests what a caller wants two or three levels down
+/// (`find_path(reply, "result", "status")`), and every level needs the same
+/// guard.
+template <typename... Rest>
+const nlohmann::json* find_path(const nlohmann::json& j, const char* key, Rest... rest) {
+    const auto* v = find_member(j, key);
+    if constexpr (sizeof...(rest) == 0) {
+        return v;
+    } else {
+        return v ? find_path(*v, rest...) : nullptr;
     }
-    const auto it = j.find(key);
-    return it == j.end() ? nullptr : &*it;
 }
 
 /// A string value. @p accept_number also takes a JSON integer, returned as its
@@ -311,6 +368,56 @@ inline std::size_t safe_size_t(const nlohmann::json& j, const char* key, std::si
     return v ? as_size_t(*v, def) : def;
 }
 
+// The read_* forms below are strict where the as_*/safe_* forms coerce: a value
+// of another type is nullopt rather than a default, so a caller can skip a field
+// it cannot read instead of showing a made-up value for it. Numbers are not
+// range-checked: get<T>() narrows them exactly as a hand-written
+// `is_number() && get<T>()` guard does.
+
+/// The value of @p v as a T, or nullopt when it is not one. Numbers read as any
+/// arithmetic T except bool, which only a JSON boolean satisfies; a float read
+/// as an integral T truncates toward zero. Strings are never parsed as numbers.
+template <typename T> [[nodiscard]] std::optional<T> read_scalar(const nlohmann::json& v) {
+    if constexpr (std::is_same_v<T, bool>) {
+        if (v.is_boolean()) {
+            return v.get<bool>();
+        }
+    } else if constexpr (std::is_same_v<T, std::string>) {
+        if (v.is_string()) {
+            return v.get<std::string>();
+        }
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        if (v.is_number()) {
+            return v.get<T>();
+        }
+    }
+    return std::nullopt;
+}
+
+/// A JSON integer (not a float) as an int; nullopt for anything else.
+[[nodiscard]] inline std::optional<int> read_integer(const nlohmann::json& v) {
+    if (v.is_number_integer()) {
+        return v.get<int>();
+    }
+    return std::nullopt;
+}
+
+/// The member @p key of @p obj as a T, or nullopt when @p obj is not an object,
+/// lacks the key, or holds a null or another type there. A delta frame omits
+/// what did not change, so absent is "no change" and never a default.
+template <typename T>
+[[nodiscard]] std::optional<T> read_field(const nlohmann::json& obj, detail::KeyRef key) {
+    const auto* v = find_member(obj, key);
+    return v ? read_scalar<T>(*v) : std::nullopt;
+}
+
+/// The member @p key of @p obj as an integer (floats refused), or nullopt.
+[[nodiscard]] inline std::optional<int> read_integer_field(const nlohmann::json& obj,
+                                                           detail::KeyRef key) {
+    const auto* v = find_member(obj, key);
+    return v ? read_integer(*v) : std::nullopt;
+}
+
 /// The payload object of a Moonraker notification frame, or nullptr.
 ///
 /// Notifications carry their payload as the single element of a `params` array
@@ -366,5 +473,119 @@ inline bool filelist_change_affects_gcodes(const std::string& item_root,
                                            const std::string& source_root) {
     return item_root.empty() || item_root == "gcodes" || source_root == "gcodes";
 }
+
+namespace detail {
+
+/// A non-owning reference to a callable, for passing a lambda to an out-of-line
+/// function without instantiating std::function's copy and manager thunks. Valid
+/// only while the callable it was built from is alive: pass it down, never store it.
+template <typename Sig> class FunctionRef;
+
+template <typename R, typename... Args> class FunctionRef<R(Args...)> {
+  public:
+    template <typename F,
+              typename = std::enable_if_t<!std::is_same_v<std::decay_t<F>, FunctionRef> &&
+                                          std::is_invocable_r_v<R, F&, Args...>>>
+    FunctionRef(F&& f) // NOLINT(google-explicit-constructor): implicit so a lambda binds directly
+        : obj_(const_cast<void*>(static_cast<const void*>(&f))),
+          call_([](void* o, Args... args) -> R {
+              return (*static_cast<std::remove_reference_t<F>*>(o))(std::forward<Args>(args)...);
+          }) {}
+
+    R operator()(Args... args) const {
+        return call_(obj_, std::forward<Args>(args)...);
+    }
+
+  private:
+    void* obj_;
+    R (*call_)(void*, Args...);
+};
+
+} // namespace detail
+
+/**
+ * Calls @p fn(key, value) for each member of @p j, in key order. Does nothing
+ * when @p j is not an object.
+ *
+ * A `for (auto it = j.begin(); it != j.end(); ++it)` loop inlines the iterator
+ * construction, comparison and increment at every call site; this is the same
+ * walk compiled once, out of line. A `continue` in the loop body is a `return`
+ * from @p fn.
+ */
+void for_each_member(const nlohmann::json& j,
+                     detail::FunctionRef<void(const std::string&, const nlohmann::json&)> fn);
+
+/// Calls @p fn(element) for each element of @p j when it is an array; does
+/// nothing otherwise. The out-of-line counterpart of a range-for over an array.
+void for_each_element(const nlohmann::json& j, detail::FunctionRef<void(const nlohmann::json&)> fn);
+
+/**
+ * A JSON array of the given strings, in order.
+ *
+ * `json::array({"a", "b"})` builds one `json_ref` per element at the call site,
+ * and the compiler inlines that construction into every caller. This builds the
+ * same array from a table of pointers in one out-of-line function, so a
+ * subscription field list or any other constant string list costs a call
+ * instead of a per-element constructor sequence. The result compares equal to
+ * the `json::array` form.
+ */
+nlohmann::json string_array(std::initializer_list<const char*> items);
+
+/**
+ * Builds a JSON object one member at a time through out-of-line adds.
+ *
+ * `json{{"k", v}, ...}` constructs a `json_ref` per member at the call site and
+ * the compiler inlines every one; each add() here is a call into one shared
+ * function. Overloads exist for the member types the status and persistence
+ * code stores, and any other type does not compile (nullptr stores JSON null), so a new one is
+ * added here once rather than converted at each call site.
+ */
+class ObjectBuilder {
+  public:
+    ObjectBuilder();
+    ~ObjectBuilder();
+    ObjectBuilder(const ObjectBuilder&) = delete;
+    ObjectBuilder& operator=(const ObjectBuilder&) = delete;
+
+    /// A null @p value stores JSON null, as does the nullptr overload below, so an
+    /// absent C string reads the same as an explicit null.
+    ObjectBuilder& add(const char* key, const char* value);
+    ObjectBuilder& add(const char* key, std::nullptr_t);
+    ObjectBuilder& add(const char* key, const std::string& value);
+    ObjectBuilder& add(const char* key, bool value);
+    ObjectBuilder& add(const char* key, int value);
+    ObjectBuilder& add(const char* key, double value);
+    ObjectBuilder& add(const char* key, nlohmann::json value);
+    /// An array of the strings in @p values, in order.
+    ObjectBuilder& add_strings(const char* key, const std::vector<std::string>& values);
+
+    /// The finished object. The builder is left empty.
+    nlohmann::json build();
+
+  private:
+    nlohmann::json object_;
+};
+
+/**
+ * An object whose members are the given names, each null: the shape of a
+ * Moonraker `objects` map that asks for every field of every named object.
+ *
+ * `json{{"a", nullptr}, {"b", nullptr}}` builds one `json_ref` pair per name at
+ * the call site; this builds the same object in one out-of-line function. The
+ * result compares equal to the brace-init form.
+ */
+nlohmann::json null_object(std::initializer_list<const char*> names);
+
+/// null_object over names that are only known at run time.
+nlohmann::json null_object(const std::vector<std::string>& names);
+
+/// `{"objects": objects}`, the params of `printer.objects.query` and
+/// `printer.objects.subscribe`, built out of line.
+nlohmann::json objects_params(nlohmann::json objects);
+
+/// `{"objects": {"configfile": [fields...]}}`: a `printer.objects.query` for the
+/// given configfile sections (`"settings"`, `"config"`). Moonraker has no
+/// finer selector, so each call returns the whole resolved config.
+nlohmann::json configfile_params(std::initializer_list<const char*> fields);
 
 } // namespace helix::json_util

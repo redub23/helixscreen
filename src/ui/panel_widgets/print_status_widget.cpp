@@ -6,24 +6,28 @@
 #include "ui_callback_helpers.h"
 #include "ui_error_reporting.h"
 #include "ui_event_safety.h"
-#include "ui_filename_utils.h"
-#include "ui_format_utils.h"
 #include "ui_nav.h"
-#include "ui_next_tick.h"
 #include "ui_overlay_temp_graph.h"
 #include "ui_panel_print_select.h"
 #include "ui_panel_print_status.h"
 #include "ui_pause_markers.h"
+#include "ui_picker_option_row.h"
 #include "ui_progress_arc.h"
 #include "ui_temperature_utils.h"
-#include "ui_update_queue.h"
 #include "ui_utils.h"
 
 #include "ams_backend.h"
 #include "ams_state.h"
 #include "app_constants.h"
 #include "app_globals.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
+#include "core/gcode_filename.h"
+#include "core/observer_factory.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
+#include "core/temp_unit_subject.h"
+#include "core/update_queue.h"
+#include "display_format.h"
 #include "display_numbering.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_execute.h"
@@ -33,37 +37,44 @@
 #include "helix_fs.h"
 #include "i_moonraker_client.h"
 #include "job_queue_state.h"
+#include "json_utils.h"
 #include "klipper_extruder_naming.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "moonraker_api.h"
 #include "observe_language.h"
-#include "observer_factory.h"
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
 #include "panel_widget_size.h"
 #include "print_history_manager.h"
+#include "printer_event_journal.h"
 #include "printer_state.h"
 #include "runtime_config.h"
+#include "sort_small.h"
+#include "src/ui/panel_widgets/content_chrome.h"
+#include "src/ui/panel_widgets/print_status_library_layout.h"
 #include "standard_macros.h"
-#include "static_subject_registry.h"
 #include "subject_managed_panel.h"
+#include "text_measure.h"
 #include "theme_manager.h"
 #include "thumbnail_cache.h"
 #include "thumbnail_load_context.h"
 #include "thumbnail_processor.h"
 #include "tool_state.h"
+#include "tune_controller.h"
+#include "widget_subjects.h"
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <string_view>
 #include <unordered_set>
 
 namespace {
 /// Owns the XML-published static subjects shared by every PrintStatusWidget.
-SubjectManager s_static_subjects;
+helix::WidgetSubjects s_static_subjects{"PrintStatusWidgetSubjects"};
 
 // The idle hero thumbnail is the same benchy image the print-thumbnail subject
 // publishes when a file has no thumbnail of its own, so both come from one
@@ -90,6 +101,7 @@ void register_print_status_widget() {
         {"library_queue_cb", PrintStatusWidget::library_queue_cb},
         {"print_status_nozzle_chevron_cb", PrintStatusWidget::print_status_nozzle_chevron_cb},
         {"print_status_layout_library_cb", PrintStatusWidget::print_status_layout_library_cb},
+        {"print_status_option_cb", PrintStatusWidget::print_status_option_cb},
         {"print_status_layout_detailed_cb", PrintStatusWidget::print_status_layout_detailed_cb},
         {"on_print_status_nozzle_temp_clicked",
          [](lv_event_t* e) { open_temp_graph_for(e, TempGraphOverlay::Mode::Nozzle); }},
@@ -109,79 +121,96 @@ std::unordered_set<PrintStatusWidget*>& PrintStatusWidget::live_instances() {
 }
 
 void PrintStatusWidget::init_static_subjects() {
-    // Register subjects before XML parsing so bind_flag_if_eq / bind_style can find them.
-    // Idempotent — guarded by column_mode_subject_initialized_.
-    if (column_mode_subject_initialized_)
-        return;
+    // Registered before XML parsing so bind_flag_if_eq / bind_style can find them.
+    s_static_subjects.ensure_init([] {
+        column_mode_subject_.init_int(0);
+        s_static_subjects.publish("print_status_column_mode", &column_mode_subject_);
+        width_band_subject_.init_int(1); // 1 = normal
+        s_static_subjects.publish("print_status_width_band", &width_band_subject_);
 
-    lv_subject_init_int(&column_mode_subject_, 0);
-    s_static_subjects.publish("print_status_column_mode", &column_mode_subject_);
-    column_mode_subject_initialized_ = true;
-    lv_subject_init_int(&width_band_subject_, 1); // 1 = normal, matches the old colspan=2 default
-    s_static_subjects.publish("print_status_width_band", &width_band_subject_);
-    width_band_subject_initialized_ = true;
+        title_hidden_subject_.init_int(0);
+        s_static_subjects.publish("print_status_title_hidden", &title_hidden_subject_);
+        files_hidden_subject_.init_int(0);
+        s_static_subjects.publish("print_status_files_hidden", &files_hidden_subject_);
+        last_hidden_subject_.init_int(0);
+        s_static_subjects.publish("print_status_last_hidden", &last_hidden_subject_);
+        recent_hidden_subject_.init_int(0);
+        s_static_subjects.publish("print_status_recent_hidden", &recent_hidden_subject_);
+        queue_hidden_subject_.init_int(1); // queue starts hidden until jobs arrive
+        s_static_subjects.publish("print_status_queue_hidden", &queue_hidden_subject_);
+        actions_hidden_subject_.init_int(0);
+        s_static_subjects.publish("print_status_actions_hidden", &actions_hidden_subject_);
+        library_icon_only_subject_.init_int(0);
+        s_static_subjects.publish("print_status_library_icon_only", &library_icon_only_subject_);
+        library_grid_subject_.init_int(0);
+        s_static_subjects.publish("print_status_library_grid", &library_grid_subject_);
+        library_wrap_at_subject_.init_int(-1);
+        s_static_subjects.publish("print_status_library_wrap_at", &library_wrap_at_subject_);
 
-    lv_subject_init_int(&title_hidden_subject_, 0);
-    s_static_subjects.publish("print_status_title_hidden", &title_hidden_subject_);
-    lv_subject_init_int(&files_hidden_subject_, 0);
-    s_static_subjects.publish("print_status_files_hidden", &files_hidden_subject_);
-    lv_subject_init_int(&last_hidden_subject_, 0);
-    s_static_subjects.publish("print_status_last_hidden", &last_hidden_subject_);
-    lv_subject_init_int(&recent_hidden_subject_, 0);
-    s_static_subjects.publish("print_status_recent_hidden", &recent_hidden_subject_);
-    lv_subject_init_int(&queue_hidden_subject_, 1); // queue starts hidden until jobs arrive
-    s_static_subjects.publish("print_status_queue_hidden", &queue_hidden_subject_);
-    lv_subject_init_int(&actions_hidden_subject_, 0);
-    s_static_subjects.publish("print_status_actions_hidden", &actions_hidden_subject_);
-    visibility_subjects_initialized_ = true;
-
-    // Detailed-layout subjects
-    lv_subject_init_int(&layout_effective_subject_, 0);
-    // Observed through layout_effective_subject_for_test() by
-    // tests/unit/test_print_status_widget_layout_gate.cpp, the width-gating guard.
-    s_static_subjects.publish(
-        "print_status_layout_effective",
-        &layout_effective_subject_); // SUBJECT_OK: read by the layout-gate test
-    lv_subject_init_int(&show_filament_active_subject_, 0);
-    s_static_subjects.publish("print_status_show_filament_active", &show_filament_active_subject_);
-    lv_subject_init_int(&multi_tool_subject_, 0);
-    s_static_subjects.publish("print_status_multi_tool", &multi_tool_subject_);
-    // Initial value 0 = idle_library_full — matches the default ref_value=0
-    // on print_card_idle's bind_flag_if_not_eq so it shows by default
-    // before any state events fire.
-    lv_subject_init_int(&view_subject_, 0);
-    s_static_subjects.publish("print_status_view", &view_subject_);
-    // Default to benchy; reset_print_card_to_idle replaces with last-print
-    // thumbnail when history loads.
-    // Resolve the benchy default to its bundle-absolute path before the subject
-    // captures it (a raw "A:assets/images/..." literal misses the /assets mount
-    // on firmware and lv_image_set_src can't open it).
-    snprintf(idle_thumb_path_buf_, sizeof(idle_thumb_path_buf_), "%s", benchy_thumb_path());
-    lv_subject_init_string(&idle_thumb_path_subject_, idle_thumb_path_buf_, nullptr,
-                           sizeof(idle_thumb_path_buf_), idle_thumb_path_buf_);
-    s_static_subjects.publish("print_status_idle_thumb_path", &idle_thumb_path_subject_);
-    // Default to tier 2 (8px) — matches the previous hardcoded medium thickness
-    // until the arc lays out and C++ publishes the diameter-derived tier.
-    lv_subject_init_int(&arc_thickness_tier_subject_, 2);
-    s_static_subjects.publish( // SUBJECT_OK: attach_progress_arc() publishes into this by
-                               // pointer and helix_progress_arc.xml bind_styles read it
-        "print_status_arc_thickness_tier", &arc_thickness_tier_subject_);
-    detailed_subjects_initialized_ = true;
-
-    StaticSubjectRegistry::instance().register_deinit("PrintStatusWidgetSubjects", []() {
-        s_static_subjects.deinit_all();
-        detailed_subjects_initialized_ = false;
-        visibility_subjects_initialized_ = false;
-        width_band_subject_initialized_ = false;
-        column_mode_subject_initialized_ = false;
+        // Detailed-layout subjects
+        layout_effective_subject_.init_int(0);
+        // Observed through layout_effective_subject_for_test(), the width-gating guard.
+        s_static_subjects.publish(
+            "print_status_layout_effective",
+            &layout_effective_subject_); // SUBJECT_OK: read by test_widget_size_print_status
+        show_filament_active_subject_.init_int(0);
+        s_static_subjects.publish("print_status_show_filament_active",
+                                  &show_filament_active_subject_);
+        multi_tool_subject_.init_int(0);
+        s_static_subjects.publish("print_status_multi_tool", &multi_tool_subject_);
+        nozzle_pickable_subject_.init_int(0);
+        s_static_subjects.publish("print_status_nozzle_pickable", &nozzle_pickable_subject_);
+        nozzle_picker_fits_subject_.init_int(1);
+        s_static_subjects.publish("print_status_nozzle_picker_fits", &nozzle_picker_fits_subject_);
+        layer_z_fits_subject_.init_int(1);
+        s_static_subjects.publish("print_status_layer_z_fits", &layer_z_fits_subject_);
+        elapsed_fits_subject_.init_int(1);
+        s_static_subjects.publish("print_status_elapsed_fits", &elapsed_fits_subject_);
+        speed_fits_subject_.init_int(1);
+        s_static_subjects.publish("print_status_speed_fits", &speed_fits_subject_);
+        flow_fits_subject_.init_int(1);
+        s_static_subjects.publish("print_status_flow_fits", &flow_fits_subject_);
+        // Initial value 0 = idle_library_full — matches the default ref_value=0
+        // on print_card_idle's bind_flag_if_not_eq so it shows by default
+        // before any state events fire.
+        view_subject_.init_int(0);
+        s_static_subjects.publish("print_status_view", &view_subject_);
+        // Default to benchy; reset_print_card_to_idle replaces with last-print
+        // thumbnail when history loads.
+        // Resolve the benchy default to its bundle-absolute path before the subject
+        // captures it (a raw "A:assets/images/..." literal misses the /assets mount
+        // on firmware and lv_image_set_src can't open it).
+        snprintf(idle_thumb_path_buf_, sizeof(idle_thumb_path_buf_), "%s", benchy_thumb_path());
+        idle_thumb_path_subject_.init_string(idle_thumb_path_buf_, nullptr,
+                                             sizeof(idle_thumb_path_buf_), idle_thumb_path_buf_);
+        s_static_subjects.publish("print_status_idle_thumb_path", &idle_thumb_path_subject_);
+        // Default to tier 2 (8px) until the arc lays out and C++ publishes the
+        // diameter-derived tier.
+        arc_thickness_tier_subject_.init_int(2);
+        s_static_subjects.publish( // SUBJECT_OK: attach_progress_arc() publishes into this by
+                                   // pointer and helix_progress_arc.xml bind_styles read it
+            "print_status_arc_thickness_tier", &arc_thickness_tier_subject_);
+        picker_detailed_subject_.init_int(0);
+        s_static_subjects.publish("print_status_picker_detailed", &picker_detailed_subject_);
+        static constexpr const char* kOptNames[] = {
+            "print_status_picker_opt_0", "print_status_picker_opt_1", "print_status_picker_opt_2",
+            "print_status_picker_opt_3", "print_status_picker_opt_4"};
+        for (size_t i = 0; i < picker_opt_subjects_.size(); ++i) {
+            picker_opt_subjects_[i].init_int(1);
+            s_static_subjects.publish(kOptNames[i], &picker_opt_subjects_[i]);
+        }
     });
+}
+
+bool PrintStatusWidget::static_subjects_initialized() {
+    return s_static_subjects.initialized();
 }
 
 PrintStatusWidget::PrintStatusWidget() : printer_state_(get_printer_state()) {
     init_static_subjects();
 
     // Eager DetailedFormatter creation — its subjects (print_status_layer_text,
-    // print_status_bed_text, etc.) MUST be registered BEFORE lv_xml_create
+    // print_status_elapsed_text, etc.) MUST be registered BEFORE lv_xml_create
     // parses the widget XML. helix-xml's bind_text/bind_flag_if_eq parser
     // permanently skips bindings whose subject doesn't exist at parse time.
     // Constructing the formatter here (before the ctor returns, and well
@@ -191,29 +220,20 @@ PrintStatusWidget::PrintStatusWidget() : printer_state_(get_printer_state()) {
 }
 
 void PrintStatusWidget::acquire_formatter() {
-    if (s_formatter_refcount_++ != 0) {
+    if (s_formatter_) {
         return;
     }
-    // Release the parked predecessor BEFORE building the replacement. Both
-    // formatters publish the same thirteen names into helix-xml's process-wide
-    // scope, and ~DetailedFormatter withdraws them by name — so constructing
-    // first would have the outgoing formatter's teardown delete the scope
-    // records that now point at the incoming one's subjects, leaving every
-    // bind_text on the Detailed card resolving to nothing for the rest of the
-    // session. Reached whenever the last print-status widget leaves the
-    // dashboard and one is added back.
-    s_formatter_.reset();
     s_formatter_ = std::make_unique<DetailedFormatter>();
+    // The formatter lives until StaticSubjectRegistry tears it down: after the
+    // panels are destroyed and before lv_deinit() or a printer rebuild, while
+    // spdlog, PrintHistoryManager and the observed subjects are still alive.
+    // The next widget constructed after that builds a fresh one.
+    StaticSubjectRegistry::instance().register_deinit("PrintStatusWidgetDetailedFormatter",
+                                                      []() { s_formatter_.reset(); });
 }
 
 PrintStatusWidget::~PrintStatusWidget() {
     detach();
-    // Pair the eager ctor refcount bump, but leave s_formatter_ standing at
-    // refcount==0: destroying it here would dangle the helix-xml scope's subject
-    // pointers for any XML still bound to them. It is released in
-    // acquire_formatter(), where a replacement is about to take over the names.
-    if (s_formatter_refcount_ > 0)
-        --s_formatter_refcount_;
 }
 
 void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
@@ -235,10 +255,8 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         save_widget_config(config_);
     }
 
-    // Cache widget references from XML
     print_card_thumb_ = lv_obj_find_by_name(widget_obj_, "print_card_thumb");
 
-    // Library idle state widgets
     print_card_thumb_compact_ = lv_obj_find_by_name(widget_obj_, "print_card_thumb_compact");
     library_row_last_ = lv_obj_find_by_name(widget_obj_, "library_row_last");
     compact_row_last_ = lv_obj_find_by_name(widget_obj_, "compact_row_last");
@@ -255,10 +273,11 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         },
         printer_state_.get_subjects_lifetime());
 
-    // Use Dispatch::Immediate: the thumbnail handler only calls lv_image_set_src
-    // (no observer lifecycle changes), and set_print_thumbnail is always called
-    // from the UI thread via queue_update. Immediate avoids the double-deferral that
-    // caused stale reads when the subject changed between notification and handler.
+    // Use Dispatch::Immediate: the thumbnail handler only schedules the
+    // next-tick apply (no observer lifecycle changes), and set_print_thumbnail
+    // is always called from the UI thread via queue_update. Immediate avoids the
+    // double-deferral that caused stale reads when the subject changed between
+    // notification and handler.
     print_thumbnail_path_observer_ = observe<const char*>(
         printer_state_.print_state().get_print_thumbnail_path_subject(), this,
         [](PrintStatusWidget* self, const char* /*path*/) {
@@ -299,10 +318,15 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
                 self->check_and_show_idle_runout_modal();
             } else {
                 self->runout_modal_shown_ = false;
-                self->saw_filament_present_ = true;
+                // Zero also means no reading yet (a printer still being
+                // discovered, the startup grace); only a sensor that reported
+                // filament makes a later empty one an edge this widget watched.
+                if (helix::FilamentSensorManager::instance().runout_sensor_reports_filament()) {
+                    self->saw_filament_present_ = true;
+                }
             }
         },
-        fsm.get_subjects_lifetime());
+        fsm.subjects_lifetime());
 
     // Observe job queue count to show/hide queue row
     auto* jq_count_subj = lv_xml_get_subject(nullptr, "job_queue_count");
@@ -359,7 +383,8 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         },
         printer_state_.get_subjects_lifetime());
 
-    spdlog::debug("[PrintStatusWidget] Subscribed to print state/progress/time/thumbnail/runout");
+    spdlog::debug(
+        "[PrintStatusWidget] Subscribed to print state/thumbnail/runout/job_queue/connection");
 
     // Check initial print state. The active widgets exist only while a print holds the
     // machine, so the idle thumbnail is what proves the tree is this widget's.
@@ -380,7 +405,6 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         spdlog::warn("[PrintStatusWidget] Could not find the print card thumbnail");
     }
 
-    // Apply section visibility from config (drives all print_status_*_hidden subjects)
     apply_visibility_config();
 
     // The view subject is shared: one card's change rebuilds every card's active views,
@@ -397,6 +421,10 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         },
         subject_never_freed());
 
+    // XML re-translates the labels; their new widths may no longer fit.
+    language_observer_ = helix::ui::observe_language_change(
+        this, [](PrintStatusWidget* self) { self->schedule_library_fit(); });
+
     // Re-run visibility when the breakpoint changes so the 'Print Library' header
     // hides on shrink-to-micro and returns on grow-past-micro.
     if (auto* bp_subj = theme_manager_get_breakpoint_subject()) {
@@ -411,39 +439,37 @@ void PrintStatusWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
 
     // Explicit visibility pass — observer fires may be deferred; ensure correct
     // Library/Detailed sibling is shown immediately on attach.
-    update_idle_compact_mode();
-    update_active_layout_mode();
+    update_view_subject();
 
     // Sync the imperative print-card flex layout to the persisted is_column_.
     // Instances are recycled across rebuilds onto a fresh component whose default
-    // flow is column; without this a recycled row-layout card whose colspan
-    // matches is_column_ would keep the default column layout (see #1109 pattern).
+    // flow is column; without this a recycled row-layout card whose size leaves
+    // is_column_ unchanged would keep the default column layout (see #1109 pattern).
     apply_card_layout();
 
     spdlog::debug("[PrintStatusWidget] Attached (layout_style={})", layout_style_);
 }
 
 void PrintStatusWidget::detach() {
-    // Dismiss any open pickers
     configure_picker_.hide();
     nozzle_picker_.hide();
 
     // Invalidate lifetime guard FIRST to abort in-flight async fetches
     lifetime_.invalidate();
     live_instances().erase(this);
-    idle_reset_pending_ = false;
-    active_apply_pending_ = false;
+    idle_reset_timer_.cancel();
+    active_apply_timer_.cancel();
+    library_fit_timer_.cancel();
     // The next attach may bring fresh XML thumbs that show nothing of this.
     shown_idle_thumb_ = {};
 
-    // Unregister history observer
     if (auto* hm = get_print_history_manager()) {
         hm->remove_observer(&history_changed_cb_);
     }
 
-    // Release observers
     print_state_observer_.reset();
     view_observer_.reset();
+    language_observer_.reset();
     print_thumbnail_path_observer_.reset();
 #if defined(HELIX_PLATFORM_ESP32)
     print_psram_thumb_observer_.reset();
@@ -468,9 +494,9 @@ void PrintStatusWidget::detach() {
     bed_icon_binder_.unbind();
     chamber_icon_binder_.unbind();
 
-    // Clear widget references
     print_card_thumb_ = nullptr;
     print_card_active_thumb_ = nullptr;
+    detailed_thumb_ = nullptr;
     print_card_layout_ = nullptr;
     print_card_thumb_wrap_ = nullptr;
     print_card_info_ = nullptr;
@@ -485,17 +511,9 @@ void PrintStatusWidget::detach() {
     parent_screen_ = nullptr;
 
     spdlog::debug("[PrintStatusWidget] Detached");
-
-    // NOTE: s_formatter_refcount_ is decremented in ~PrintStatusWidget, not
-    // here, because the dtor ALSO calls detach(). Double-decrement would
-    // corrupt the count with multiple PrintStatusWidget instances live (panel
-    // manager may keep up to 4 — one per breakpoint variant). detach() is
-    // safely idempotent — re-entry resets observers that are already null.
 }
 
-// ============================================================================
 // Size-Dependent Layout
-// ============================================================================
 
 void PrintStatusWidget::on_activate() {
     // Each return to the dashboard re-resolves the idle thumbnail. That is the
@@ -507,6 +525,47 @@ void PrintStatusWidget::on_activate() {
         !job_holds_machine(printer_state_.print_state().get_print_lifecycle())) {
         defer_reset_print_card_to_idle();
     }
+    // The detailed rows are measured only while they show, so a view change
+    // made while the dashboard was hidden gets its measurement here.
+    schedule_library_fit();
+}
+
+namespace helix {
+
+IdleCardNeeds measure_idle_card_needs() {
+    IdleCardNeeds n;
+    // ui_card pads by #space_md; a pixel per side covers its border.
+    const int card_pad = theme_manager_get_spacing("space_md") + 1;
+    n.chrome_w = 2 * card_pad;
+    n.chrome_h = 2 * card_pad;
+    const lv_font_t* title_font = theme_manager_get_font("font_body");
+    const lv_font_t* line_font = theme_manager_get_font("font_small");
+    n.gap = theme_manager_get_spacing("space_xs");
+    n.title_h = title_font ? lv_font_get_line_height(title_font) : 0;
+    // The "when" and "meta" lines, stacked with the column's gap.
+    n.detail_h = line_font ? 2 * lv_font_get_line_height(line_font) + n.gap : 0;
+    n.button_h = theme_manager_get_spacing("button_height_sm");
+    // A caption measured in font_body, the larger face a button label takes.
+    const int button_chrome = helix::button_label_chrome_w();
+    n.reprint_w = ui::measure_text_px(lv_tr("Reprint Last"), title_font) + button_chrome;
+    n.queue_w = ui::measure_text_px(lv_tr("Job Queue"), title_font) + button_chrome;
+    return n;
+}
+
+bool idle_card_fits(const IdleCardNeeds& n, int width_px, int height_px) {
+    const int avail_w = width_px - n.chrome_w;
+    if (avail_w < std::max(n.reprint_w, n.queue_w)) {
+        return false;
+    }
+    const bool side_by_side = avail_w >= n.reprint_w + n.gap + n.queue_w;
+    const int buttons_h = side_by_side ? n.button_h : 2 * n.button_h + n.gap;
+    return height_px - n.chrome_h >= n.title_h + n.gap + n.detail_h + n.gap + buttons_h;
+}
+
+} // namespace helix
+
+bool PrintStatusWidget::fits_at(int width_px, int height_px) const {
+    return idle_card_fits(measure_idle_card_needs(), width_px, height_px);
 }
 
 void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int width_px,
@@ -515,8 +574,7 @@ void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int wi
     last_height_px_ = height_px;
 
     // Width band from physical pixels, not colspan — see panel_widget_size.h. Three
-    // bands (0=compact, 1=normal, 2=wide) mirror the old colspan<=1 / ==2 / >=3
-    // taxonomy closely enough to drive the same predicates below. Published to XML:
+    // bands (0=compact, 1=normal, 2=wide). Published to XML:
     // library_body's two bind_style entries (panel_widget_print_status.xml) key off
     // this band, not the raw pixel count, which wouldn't mean anything to a ref_value
     // comparison.
@@ -529,6 +587,7 @@ void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int wi
         width_band = 2; // wide
     }
     lv_subject_set_int(&width_band_subject_, width_band);
+    schedule_library_fit();
 
     // Derive layout_effective: detailed only when user opted in AND width clears the normal floor
     int user_pref = (layout_style_ == "detailed") ? 1 : 0;
@@ -545,8 +604,7 @@ void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int wi
     bool compact = (width_band == 0);
     if (compact != is_compact_) {
         is_compact_ = compact;
-        update_idle_compact_mode();
-        update_active_layout_mode();
+        update_view_subject();
     }
 
     if (!print_card_layout_ || !print_card_thumb_wrap_) {
@@ -554,7 +612,7 @@ void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int wi
     }
 
     // Normal band + tall enough: column layout (thumbnail on top, info below)
-    // Compact or wide band: row layout (thumbnail left, info right)
+    // Compact or wide band, or not tall enough: row layout (thumbnail left, info right)
     bool use_column = (width_band == 1 && height_px >= widget_size::h_tall());
     if (use_column == is_column_) {
         return;
@@ -567,12 +625,12 @@ void PrintStatusWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int wi
 }
 
 // Apply the imperative print-card flex layout (thumbnail row vs column) for the
-// current is_column_ state. Split out of on_size_changed so attach() can re-apply
-// it: widget instances are recycled across rebuilds, but a fresh XML component
+// current is_column_ state. Called from attach() as well as on_size_changed():
+// widget instances are recycled across rebuilds, but a fresh XML component
 // starts at the default flow (column). Without an attach()-time apply, a card
-// whose new colspan matches the persisted is_column_ makes on_size_changed
+// whose new size leaves is_column_ unchanged makes on_size_changed
 // early-return (use_column == is_column_) and the imperative layout is never
-// established on the fresh component — leaving a row-layout card (1x2/3x2) stuck
+// established on the fresh component, leaving a row-layout card stuck
 // in the default column arrangement. Same recycled-instance class as #1109.
 void PrintStatusWidget::apply_card_layout() {
     if (!print_card_layout_ || !print_card_thumb_wrap_)
@@ -610,10 +668,11 @@ void PrintStatusWidget::apply_card_layout() {
     apply_info_layout(print_card_preparing_info_);
     apply_info_layout(print_card_info_);
 
-    // Re-fit the Detailed-layout progress arc to a square sized from its
-    // (now-known) parent column dimensions.
-    if (s_formatter_) {
-        s_formatter_->resize_arc();
+    // Re-fit this card's Detailed-layout progress arc to a square sized from its
+    // (now-known) parent column dimensions. Outer grid relayouts may not
+    // propagate SIZE_CHANGED to the arc's direct parent immediately.
+    if (wired_arc_) {
+        helix::ui::refresh_progress_arc(wired_arc_);
     }
 }
 
@@ -633,8 +692,8 @@ void PrintStatusWidget::update_view_subject() {
             return;
         }
     } else {
-        // The XML rebuilds the active branch synchronously on every change of this
-        // subject, so its widgets are new once this returns.
+        // The XML builds the active branch synchronously when this change crosses
+        // view 3, so its widgets are current once this returns; 3 and 4 share one.
         lv_subject_set_int(&view_subject_, v);
     }
     bind_active_branch();
@@ -646,6 +705,7 @@ void PrintStatusWidget::update_view_subject() {
 
 void PrintStatusWidget::bind_active_branch() {
     print_card_active_thumb_ = nullptr;
+    detailed_thumb_ = nullptr;
     print_card_layout_ = nullptr;
     print_card_thumb_wrap_ = nullptr;
     print_card_info_ = nullptr;
@@ -658,29 +718,38 @@ void PrintStatusWidget::bind_active_branch() {
     }
     // Present only while the active branch is built (print_status_view 3 or 4).
     print_card_active_thumb_ = lv_obj_find_by_name(widget_obj_, "print_card_active_thumb");
+    detailed_thumb_ = lv_obj_find_by_name(widget_obj_, "detailed_thumb");
     print_card_layout_ = lv_obj_find_by_name(widget_obj_, "print_card_layout");
     print_card_thumb_wrap_ = lv_obj_find_by_name(widget_obj_, "print_card_thumb_wrap");
     print_card_info_ = lv_obj_find_by_name(widget_obj_, "print_card_info");
     print_card_preparing_info_ = lv_obj_find_by_name(widget_obj_, "print_card_preparing_info");
+    schedule_library_fit();
 
+    // A view change that keeps the active branch built keeps its widgets, so
+    // the arc and the bar are wired once per widget: each attach adds its own
+    // hooks and observers.
     lv_obj_t* detailed_arc = lv_obj_find_by_name(widget_obj_, "detailed_progress_arc");
-    if (s_formatter_) {
-        s_formatter_->attach_arc(detailed_arc);
+    if (detailed_arc != wired_arc_.get()) {
+        wired_arc_ = detailed_arc;
+        if (s_formatter_) {
+            s_formatter_->attach_arc(detailed_arc);
+        }
+        // Scheduled-pause ticks on both progress surfaces of this card: the arc in
+        // the detailed active view and the linear bar in the library active view.
+        // The fill itself stays on the XML bind_value to print_progress_display.
+        helix::ui::attach_arc_pause_markers(detailed_arc, printer_state_);
     }
-
-    // Scheduled-pause ticks on both progress surfaces of this card: the arc in
-    // the detailed active view and the linear bar in the library active view.
-    // The fill itself stays on the XML bind_value to print_progress_display.
-    helix::ui::attach_arc_pause_markers(detailed_arc, printer_state_);
-    helix::ui::attach_bar_pause_markers(lv_obj_find_by_name(widget_obj_, "print_progress_bar"),
-                                        printer_state_);
+    lv_obj_t* progress_bar = lv_obj_find_by_name(widget_obj_, "print_progress_bar");
+    if (progress_bar != wired_bar_.get()) {
+        wired_bar_ = progress_bar;
+        helix::ui::attach_bar_pause_markers(progress_bar, printer_state_);
+    }
 
     // Nozzle reads the tool-pin-aware proxy subjects rather than the raw
     // active-extruder ones, so the icon tracks whichever tool the card is
     // showing. Bed and chamber use the PrinterState defaults. The proxy
-    // subjects live on s_formatter_, which is only ever replaced from
-    // acquire_formatter() — i.e. while no widget is attached — so they genuinely
-    // outlive this binder.
+    // subjects live on s_formatter_, which only its StaticSubjectRegistry entry
+    // destroys, after every panel and widget is gone, so they outlive this binder.
     nozzle_icon_binder_.bind_subjects(widget_obj_, "nozzle_icon_glyph",
                                       lv_xml_get_subject(nullptr, "print_status_nozzle_current"),
                                       lv_xml_get_subject(nullptr, "print_status_nozzle_target"));
@@ -688,28 +757,16 @@ void PrintStatusWidget::bind_active_branch() {
     chamber_icon_binder_.bind(widget_obj_, printer_state_, helix::HeaterType::Chamber);
 }
 
-// Kept as thin wrappers so existing call sites (on_size_changed,
-// set_config, picker layout-button cbs, on_print_state_changed) remain
-// readable. All three roads now lead through update_view_subject().
-void PrintStatusWidget::update_idle_compact_mode() {
-    update_view_subject();
-}
-void PrintStatusWidget::update_active_layout_mode() {
-    update_view_subject();
-}
-
-// ============================================================================
 // Print Card Click Handler
-// ============================================================================
 
 void PrintStatusWidget::handle_print_card_clicked() {
     // Startup grace period: reject phantom clicks during early boot
-    auto elapsed = std::chrono::steady_clock::now() - AppConstants::Startup::PROCESS_START_TIME;
-    if (elapsed < AppConstants::Startup::PRINT_START_GRACE_PERIOD) {
+    auto elapsed = std::chrono::steady_clock::now() - app_constants::startup::kProcessStartTime;
+    if (elapsed < app_constants::startup::kPrintStartGracePeriod) {
         auto secs = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
         spdlog::warn("[PrintStatusWidget] Rejected print card click during startup grace period "
                      "({}s < {}s)",
-                     secs, AppConstants::Startup::PRINT_START_GRACE_PERIOD.count());
+                     secs, app_constants::startup::kPrintStartGracePeriod.count());
         return;
     }
 
@@ -727,9 +784,7 @@ void PrintStatusWidget::handle_print_card_clicked() {
     }
 }
 
-// ============================================================================
 // Library Action Handlers
-// ============================================================================
 
 void PrintStatusWidget::handle_library_files() {
     spdlog::info("[PrintStatusWidget] Library: Print Files");
@@ -755,7 +810,6 @@ void PrintStatusWidget::handle_library_last() {
 
     spdlog::info("[PrintStatusWidget] Library: Print Last -> {}", last_job->filename);
 
-    // Navigate to PrintSelectPanel, select the file, and return to home on back
     helix::nav::set_active(PanelId::PrintSelect);
 
     auto* panel = get_print_select_panel(printer_state_, get_moonraker_api());
@@ -801,9 +855,7 @@ void PrintStatusWidget::update_job_queue_row_visibility() {
     recompute_actions_visibility();
 }
 
-// ============================================================================
 // Observer Callbacks
-// ============================================================================
 
 void PrintStatusWidget::on_print_state_changed(PrintState state) {
     if (!widget_obj_ || !print_card_thumb_) {
@@ -850,14 +902,18 @@ void PrintStatusWidget::apply_esp_psram_thumbnail() {
         unpoint_thumbs_from(previous->dsc());
     }
     lv_image_set_src(print_card_active_thumb_, esp_thumbnail_->dsc());
+    // The detailed layout binds the path, which here is always the placeholder.
+    if (detailed_thumb_) {
+        lv_image_set_src(detailed_thumb_, esp_thumbnail_->dsc());
+    }
     spdlog::info("[PrintStatusWidget] Active print PSRAM thumbnail applied");
 }
 
 void PrintStatusWidget::unpoint_thumbs_from(const void* dsc) {
-    lv_obj_t* thumbs[] = {print_card_active_thumb_, print_card_thumb_, print_card_thumb_compact_,
-                          idle_hero_thumb()};
+    lv_obj_t* thumbs[] = {print_card_active_thumb_, detailed_thumb_, print_card_thumb_,
+                          print_card_thumb_compact_, idle_hero_thumb()};
     for (auto* img : thumbs) {
-        if (img && lv_obj_is_valid(img) && lv_image_get_src(img) == dsc) {
+        if (img && lv_image_get_src(img) == dsc) {
             lv_image_set_src(img, helix::PrinterPrintState::no_thumbnail_placeholder());
         }
     }
@@ -893,7 +949,7 @@ bool PrintStatusWidget::show_finished_print_image() {
     shown_idle_thumb_ = {};
     lv_obj_t* thumbs[] = {print_card_thumb_, print_card_thumb_compact_, idle_hero_thumb()};
     for (auto* img : thumbs) {
-        if (img && lv_obj_is_valid(img)) {
+        if (img) {
             lv_image_set_src(img, esp_thumbnail_->dsc());
         }
     }
@@ -902,9 +958,7 @@ bool PrintStatusWidget::show_finished_print_image() {
 }
 
 lv_obj_t* PrintStatusWidget::idle_hero_thumb() const {
-    return widget_obj_ && lv_obj_is_valid(widget_obj_)
-               ? lv_obj_find_by_name(widget_obj_, "idle_thumb")
-               : nullptr;
+    return widget_obj_ ? lv_obj_find_by_name(widget_obj_, "idle_thumb") : nullptr;
 }
 #endif
 
@@ -943,7 +997,7 @@ std::string PrintStatusWidget::get_last_print_thumbnail_path() const {
     const auto& job = *newest;
 
     // Sized for the widget as rendered; unmeasured, that is the largest.
-    const bool measured = print_card_thumb_ && lv_obj_is_valid(print_card_thumb_);
+    const bool measured = print_card_thumb_;
     const int target_w = measured ? lv_obj_get_width(print_card_thumb_) : 0;
     const int target_h = measured ? lv_obj_get_height(print_card_thumb_) : 0;
     std::string path = helix::select_and_resolve_thumbnail(
@@ -966,44 +1020,29 @@ time_t PrintStatusWidget::get_last_print_source_modified() const {
 }
 
 void PrintStatusWidget::defer_reset_print_card_to_idle() {
-    if (idle_reset_pending_) {
-        return;
-    }
-    idle_reset_pending_ = true;
-    // run_next_tick escapes the UpdateQueue::process_pending() batch (see
-    // CLAUDE.md "Safe escape routes"). detach() invalidates lifetime_, so a
-    // callback queued before it is skipped and the next attach queues its own.
-    helix::ui::run_next_tick(lifetime_.token(), [this]() {
-        if (widget_obj_ && idle_reset_pending_) {
-            idle_reset_pending_ = false;
+    // A zero-period timer fires on the next LVGL tick, outside the
+    // UpdateQueue::process_pending() batch the callers run in. detach() cancels
+    // it, so a recycled instance never sees a tick queued by its previous
+    // attach.
+    idle_reset_timer_.schedule_once([this]() {
+        if (widget_obj_) {
             reset_print_card_to_idle();
         }
     });
 }
 
 void PrintStatusWidget::defer_apply_active_thumbnail() {
-    if (active_apply_pending_) {
-        return;
-    }
-    active_apply_pending_ = true;
-    // run_next_tick escapes the UpdateQueue::process_pending() batch the
-    // observers run in, the same escape defer_reset_print_card_to_idle() makes
-    // for the idle sibling. detach() invalidates lifetime_, so a callback queued
-    // before it is skipped and the next attach queues its own.
-    helix::ui::run_next_tick(lifetime_.token(), [this]() {
-        if (!active_apply_pending_) {
-            return;
-        }
-        active_apply_pending_ = false;
+    // Same next-tick escape as defer_reset_print_card_to_idle().
+    active_apply_timer_.schedule_once([this]() {
         if (!widget_obj_ || !print_card_active_thumb_) {
             return;
         }
         // Trigger hardening (#1001), matching reset_print_card_to_idle(): by the
         // time the tick fires, populate_page's safe_clean_children() may have
         // reparented this subtree onto lv_layer_top() to await deletion.
-        // lv_image_set_src → update_align → lv_obj_update_layout would then walk
+        // lv_image_set_src -> update_align -> lv_obj_update_layout would then walk
         // the whole layer and recurse into sibling condemned grid subtrees whose
-        // children may already be freed → SIGSEGV in grid calc().
+        // children may already be freed -> SIGSEGV in grid calc().
         if (!helix::ui::is_on_active_screen(print_card_active_thumb_)) {
             spdlog::debug("[PrintStatusWidget] Skip active thumbnail: off active screen "
                           "(mid-teardown)");
@@ -1038,10 +1077,9 @@ void PrintStatusWidget::apply_active_thumbnail() {
 }
 
 void PrintStatusWidget::reset_print_card_to_idle() {
-    // Update "Print Last" row availability
     update_last_print_availability();
 
-    if (!print_card_thumb_ || !lv_obj_is_valid(print_card_thumb_)) {
+    if (!print_card_thumb_) {
         return;
     }
 
@@ -1096,7 +1134,6 @@ void PrintStatusWidget::reset_print_card_to_idle() {
     req.target = target;
     req.source_modified = get_last_print_source_modified();
 
-    // Check if we already have a fresh pre-scaled BIN version
     auto cached = get_thumbnail_cache().get_if_cached(req);
     if (!cached.empty()) {
         publish_idle_render(req.key, req.source_modified, cached);
@@ -1128,22 +1165,14 @@ void PrintStatusWidget::reset_print_card_to_idle() {
     // before it ever reaches this callback.
     req.api = api;
 
-    auto token = lifetime_.token();
-
+    // fetch() delivers on the main thread and only while ctx is still current,
+    // so the callback may touch members directly.
     get_thumbnail_cache().fetch(
         req, ctx,
-        [this, token, ctx, key = req.key, stamp = req.source_modified](const std::string& lvgl_path,
-                                                                       bool /*degraded*/) {
-            // Marshal first, then touch members — a bare expired() check
-            // followed by a `this` dereference is L081 Mechanism C.
-            token.defer(
-                "PrintStatusWidget::apply_idle_thumb", [this, ctx, key, stamp, lvgl_path]() {
-                    // A later resolve can land in the hop this defer adds.
-                    if (!ctx.is_valid())
-                        return;
-                    publish_idle_render(key, stamp, lvgl_path);
-                    spdlog::info("[PrintStatusWidget] Idle thumbnail loaded: {}", lvgl_path);
-                });
+        [this, key = req.key, stamp = req.source_modified](const std::string& lvgl_path,
+                                                           bool /*degraded*/) {
+            publish_idle_render(key, stamp, lvgl_path);
+            spdlog::info("[PrintStatusWidget] Idle thumbnail loaded: {}", lvgl_path);
         },
         [](const std::string& error) {
             spdlog::debug("[PrintStatusWidget] Idle thumbnail fetch failed: {}", error);
@@ -1160,20 +1189,20 @@ void PrintStatusWidget::set_thumb_on_widgets(const char* src) {
     // Library-mode thumbs are imperative (they don't bind_src); the subject is
     // what drives the detailed-idle hero. All three must move together or the
     // hero shows a different image from the thumbs next to it.
-    if (print_card_thumb_ && lv_obj_is_valid(print_card_thumb_)) {
+    if (print_card_thumb_) {
         lv_image_set_src(print_card_thumb_, src);
     }
-    if (print_card_thumb_compact_ && lv_obj_is_valid(print_card_thumb_compact_)) {
+    if (print_card_thumb_compact_) {
         lv_image_set_src(print_card_thumb_compact_, src);
     }
 #if defined(HELIX_PLATFORM_ESP32)
     // The subject only notifies on a change, and the hero may have been
     // written directly (show_finished_print_image) while it held this value.
-    if (lv_obj_t* hero = idle_hero_thumb(); hero && lv_obj_is_valid(hero)) {
+    if (lv_obj_t* hero = idle_hero_thumb()) {
         lv_image_set_src(hero, src);
     }
 #endif
-    lv_subject_copy_string(&idle_thumb_path_subject_, src);
+    lv_subject_set_string(&idle_thumb_path_subject_, src);
 }
 
 void PrintStatusWidget::on_edit_mode_exited() {
@@ -1186,27 +1215,23 @@ void PrintStatusWidget::update_last_print_availability() {
     auto* history = get_print_history_manager();
     last_print_available_ = history && history->get_newest_existing_job() != nullptr;
 
-    // Apply to both full and compact "Print Last" rows
     lv_obj_t* rows[] = {library_row_last_, compact_row_last_};
     for (auto* row : rows) {
-        if (!row || !lv_obj_is_valid(row))
+        if (!row)
             continue;
         if (last_print_available_) {
-            lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_clickable(row, true);
             lv_obj_set_style_opa(row, LV_OPA_100, 0);
         } else {
-            lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_clickable(row, false);
             lv_obj_set_style_opa(row, LV_OPA_40, 0);
         }
     }
 }
 
-// ============================================================================
 // Filament Runout Modal
-// ============================================================================
 
 void PrintStatusWidget::check_and_show_idle_runout_modal() {
-    // Grace period - don't show modal during startup
     auto& fsm = helix::FilamentSensorManager::instance();
     if (fsm.is_in_startup_grace_period()) {
         spdlog::debug("[PrintStatusWidget] In startup grace period - skipping runout modal");
@@ -1251,16 +1276,23 @@ void PrintStatusWidget::check_and_show_idle_runout_modal() {
         return;
     }
 
-    // Only show modal if not already shown
     if (runout_modal_shown_) {
         spdlog::debug("[PrintStatusWidget] Runout modal already shown - skipping");
         return;
     }
 
-    // Only show if the machine is genuinely between jobs. Same three states as
-    // before plus Preparing, which the wire could not express: a "load filament"
-    // dialog on top of a start the user just committed to is an ambush, and the
-    // block below would burn the one-shot grace on the way past.
+    // Raised once per printer for these empty sensors: a switch away and back,
+    // or a reconnect, rebuilds this widget but is no new information.
+    if (fsm.idle_runout_acknowledged()) {
+        spdlog::debug("[PrintStatusWidget] Idle runout already raised for this printer - "
+                      "waiting for filament to return");
+        return;
+    }
+
+    // Only show if the machine is genuinely between jobs: Idle, Complete and
+    // Cancelled, plus Preparing, which the wire could not express. A "load
+    // filament" dialog on top of a start the user just committed to is an
+    // ambush, and the block below would burn the one-shot grace on the way past.
     const PrintState lifecycle = printer_state_.print_state().get_print_lifecycle();
     if (lifecycle != PrintState::Idle && lifecycle != PrintState::Complete &&
         lifecycle != PrintState::Cancelled) {
@@ -1275,7 +1307,7 @@ void PrintStatusWidget::check_and_show_idle_runout_modal() {
     // no operator action and the runout-guidance modal is just noise. Other
     // backends that require manual intervention keep the idle modal. Mid-print
     // runout is a separate path (FilamentRunoutHandler) and is unaffected.
-    if (auto* backend = AmsState::instance().get_backend(0);
+    if (auto* backend = AmsState::instance().get_backend();
         backend && backend->should_suppress_idle_runout_modal()) {
         spdlog::debug("[PrintStatusWidget] AMS idle - suppressing runout modal");
         return;
@@ -1293,9 +1325,15 @@ void PrintStatusWidget::check_and_show_idle_runout_modal() {
         return;
     }
 
+    // A dialog already up stays as it was raised: the sensors that emptied
+    // since have not been shown to anyone, so they stay unacknowledged.
+    const bool already_open = runout_modal_.is_visible();
     spdlog::info("[PrintStatusWidget] Showing idle runout modal");
     show_idle_runout_modal();
     runout_modal_shown_ = true;
+    if (!already_open) {
+        fsm.acknowledge_idle_runout();
+    }
 }
 
 void PrintStatusWidget::trigger_idle_runout_check() {
@@ -1309,16 +1347,16 @@ void PrintStatusWidget::show_idle_runout_modal() {
         return;
     }
 
-    // The widget is recycled by the panel manager (attach A -> detach A ->
-    // attach B) and destroyed on dashboard rebuild, while RunoutGuidanceModal
-    // retains this callback until it is overwritten. Guard with the same
-    // AsyncLifetimeGuard token FilamentRunoutHandler uses; the press arrives on
-    // the main thread, so a plain expired() check is correct here.
     // A detected runout is a warning, not an advisory tap. State it here rather
     // than inheriting: the subject is shared with the home tile's tap modal,
     // which sets it the other way — see RunoutGuidanceModal::set_advisory().
     runout_modal_.set_advisory(false);
 
+    // The widget is recycled by the panel manager (attach A -> detach A ->
+    // attach B) and destroyed on dashboard rebuild, while RunoutGuidanceModal
+    // retains this callback until it is overwritten. Guard with the same
+    // AsyncLifetimeGuard token FilamentRunoutHandler uses; the press arrives on
+    // the main thread, so a plain expired() check is correct here.
     auto token = lifetime_.token();
     runout_modal_.set_on_load_filament([this, token]() {
         if (token.expired())
@@ -1340,42 +1378,40 @@ void PrintStatusWidget::show_idle_runout_modal() {
 
 void PrintStatusWidget::dispatch_load() {
     AmsBackend* backend = AmsState::instance().get_backend();
-    // Nothing is printing, so there is no "currently feeding" lane to infer from
-    // a print job — the backend's own active slot is the only target available,
-    // and this dialog has no slot picker.
-    const int slot = backend ? backend->get_current_slot() : -1;
+    // This dialog has no slot picker: an idle runout names its head, and with
+    // no lane named the backend's active slot is the target.
+    const int slot = helix::ui::runout_target_slot(
+        backend, helix::FilamentSensorManager::instance().real_runout_lane(), /*load=*/true);
     helix::ui::execute_filament_load(backend, slot, "[PrintStatusWidget]");
 }
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 void PrintStatusWidget::set_config(const nlohmann::json& config) {
     config_ = config;
-    if (config.contains("layout_style") && config["layout_style"].is_string()) {
-        std::string ls = config["layout_style"].get<std::string>();
-        if (ls == "library" || ls == "detailed") {
-            layout_style_ = std::move(ls);
+    using json_util::read_field;
+    if (auto ls = read_field<std::string>(config, "layout_style")) {
+        if (*ls == "library" || *ls == "detailed") {
+            layout_style_ = std::move(*ls);
         }
     }
-    if (config.contains("nozzle_tool_override") && config["nozzle_tool_override"].is_string()) {
-        nozzle_tool_override_ = config["nozzle_tool_override"].get<std::string>();
+    if (auto override_name = read_field<std::string>(config, "nozzle_tool_override")) {
+        nozzle_tool_override_ = std::move(*override_name);
     }
-    if (config.contains("show_title") && config["show_title"].is_boolean()) {
-        show_title_ = config["show_title"].get<bool>();
+    if (auto v = read_field<bool>(config, "show_title")) {
+        show_title_ = *v;
     }
-    if (config.contains("show_print_files") && config["show_print_files"].is_boolean()) {
-        show_print_files_ = config["show_print_files"].get<bool>();
+    if (auto v = read_field<bool>(config, "show_print_files")) {
+        show_print_files_ = *v;
     }
-    if (config.contains("show_reprint_last") && config["show_reprint_last"].is_boolean()) {
-        show_reprint_last_ = config["show_reprint_last"].get<bool>();
+    if (auto v = read_field<bool>(config, "show_reprint_last")) {
+        show_reprint_last_ = *v;
     }
-    if (config.contains("show_recent_prints") && config["show_recent_prints"].is_boolean()) {
-        show_recent_prints_ = config["show_recent_prints"].get<bool>();
+    if (auto v = read_field<bool>(config, "show_recent_prints")) {
+        show_recent_prints_ = *v;
     }
-    if (config.contains("show_job_queue") && config["show_job_queue"].is_boolean()) {
-        show_job_queue_ = config["show_job_queue"].get<bool>();
+    if (auto v = read_field<bool>(config, "show_job_queue")) {
+        show_job_queue_ = *v;
     }
     if (s_formatter_ && !s_formatter_->set_nozzle_tool_override(nozzle_tool_override_)) {
         nozzle_tool_override_ = "auto";
@@ -1383,9 +1419,8 @@ void PrintStatusWidget::set_config(const nlohmann::json& config) {
         save_widget_config(config_);
     }
     // Re-apply layout visibility — layout_style may have changed.
-    if (widget_obj_ && lv_obj_is_valid(widget_obj_)) {
-        update_idle_compact_mode();
-        update_active_layout_mode();
+    if (widget_obj_) {
+        update_view_subject();
     }
 }
 
@@ -1422,6 +1457,7 @@ void PrintStatusWidget::recompute_actions_visibility() {
         show_print_files_ || show_reprint_last_ || show_recent_prints_ || queue_visible;
 
     lv_subject_set_int(&actions_hidden_subject_, any_button_visible ? 0 : 1);
+    schedule_library_fit();
 
     if (!widget_obj_ || !print_card_thumb_)
         return;
@@ -1441,6 +1477,105 @@ void PrintStatusWidget::recompute_actions_visibility() {
     }
 }
 
+void PrintStatusWidget::schedule_library_fit() {
+    // Same next-tick escape as defer_reset_print_card_to_idle(): the fit reads a
+    // settled layout, and its subjects restyle the column it measured.
+    library_fit_timer_.schedule_once([this]() {
+        if (!widget_obj_)
+            return;
+        fit_library_actions();
+        // LVGL gives the flex rows of a hidden card no real size, so a verdict
+        // measured there would be wrong; the card is measured once it shows.
+        if (!helix::ui::is_shown(lv_obj_find_by_name(widget_obj_, "print_card_printing_detailed")))
+            return;
+        fit_nozzle_picker();
+        fit_row("detailed_layer_row", &layer_z_fits_subject_);
+        fit_row("detailed_time_row", &elapsed_fits_subject_);
+        fit_speed_row();
+        fit_row("detailed_filament_row", &flow_fits_subject_);
+    });
+}
+
+void PrintStatusWidget::fit_library_actions() {
+    lv_obj_t* actions = lv_obj_find_by_name(widget_obj_, "library_actions");
+    // Off-screen trees may be awaiting deletion: laying one out walks freed grids.
+    if (!actions || lv_subject_get_int(&view_subject_) != 0 ||
+        !helix::ui::is_on_active_screen(actions)) {
+        return;
+    }
+    lv_obj_update_layout(actions);
+
+    struct Action {
+        lv_subject_t* hidden;
+        const char* button;
+        const char* icon;
+        const char* label;
+    };
+    static constexpr int kActions = helix::kLibraryActionsMax;
+    const Action all[kActions] = {
+        {&files_hidden_subject_, "library_row_files", "library_files_icon", "library_files_label"},
+        {&last_hidden_subject_, "library_row_last", "library_last_icon", "library_last_label"},
+        {&recent_hidden_subject_, "library_row_recent", "library_recent_icon",
+         "library_recent_label"},
+        {&queue_hidden_subject_, "library_row_queue", "library_queue_icon", "library_queue_label"},
+    };
+
+    helix::LibraryActionsInput in;
+    in.avail_w = lv_obj_get_content_width(actions);
+    in.avail_h = lv_obj_get_content_height(actions);
+    // The column's gap, which the two-row layout trades for cell padding.
+    in.gap = theme_manager_get_spacing("space_xs");
+    in.min_button_h = theme_manager_get_spacing("button_height_sm");
+    // The icon sits beside the label unless the card's column mode hides it there.
+    const bool icon_beside_label = lv_subject_get_int(&column_mode_subject_) == 0;
+    int cell_of[kActions] = {};
+    for (int i = 0; i < kActions; ++i) {
+        const Action& a = all[i];
+        if (lv_subject_get_int(a.hidden) != 0) {
+            continue;
+        }
+        lv_obj_t* btn = lv_obj_find_by_name(actions, a.button);
+        lv_obj_t* label = lv_obj_find_by_name(actions, a.label);
+        if (!btn || !label) {
+            continue;
+        }
+        // Measured from the label's text, whether or not it is shown now, so the
+        // verdict never depends on the one it last published.
+        int need = lv_obj_get_style_space_left(btn, LV_PART_MAIN) +
+                   lv_obj_get_style_space_right(btn, LV_PART_MAIN) +
+                   helix::ui::text_width(lv_label_get_text(label),
+                                         lv_obj_get_style_text_font(label, LV_PART_MAIN),
+                                         lv_obj_get_style_text_letter_space(label, LV_PART_MAIN));
+        lv_obj_t* icon = icon_beside_label ? lv_obj_find_by_name(actions, a.icon) : nullptr;
+        if (icon) {
+            need += lv_obj_get_width(icon) + lv_obj_get_style_pad_column(btn, LV_PART_MAIN);
+        }
+        cell_of[in.count] = i;
+        in.labeled_w[in.count++] = need;
+    }
+
+    const helix::LibraryActionsVerdict v = helix::decide_library_actions_layout(in);
+    const int icon_only = v.icon_only ? 1 : 0;
+    const int grid = v.grid ? 1 : 0;
+    const int wrap_at =
+        v.second_row_at >= 0 && v.second_row_at < in.count ? cell_of[v.second_row_at] : -1;
+    if (lv_subject_get_int(&library_icon_only_subject_) != icon_only ||
+        lv_subject_get_int(&library_grid_subject_) != grid ||
+        lv_subject_get_int(&library_wrap_at_subject_) != wrap_at) {
+        std::string widths;
+        for (int i = 0; i < in.count; ++i) {
+            widths += fmt::format("{}{}", i ? "," : "", in.labeled_w[i]);
+        }
+        spdlog::debug("[PrintStatusWidget] library actions {}x{} ({} buttons, labelled widths {}): "
+                      "icon_only={} grid={} wrap_at={}",
+                      in.avail_w, in.avail_h, in.count, widths, icon_only, grid, wrap_at);
+        // The new track lands before the layout re-flows to rows.
+        lv_subject_set_int(&library_wrap_at_subject_, wrap_at);
+        lv_subject_set_int(&library_icon_only_subject_, icon_only);
+        lv_subject_set_int(&library_grid_subject_, grid);
+    }
+}
+
 void PrintStatusWidget::show_configure_picker() {
     if (configure_picker_.is_visible() || !parent_screen_ || !widget_obj_) {
         return;
@@ -1452,128 +1587,30 @@ void PrintStatusWidget::show_configure_picker() {
                                         helix::ui::ContextMenu::AnchorAlign::Center);
 }
 
-void PrintStatusWidget::ConfigurePicker::on_created(lv_obj_t* backdrop) {
-    lv_obj_t* option_list = lv_obj_find_by_name(backdrop, "option_list");
-    if (!option_list) {
-        spdlog::error("[PrintStatusWidget] option_list not found in picker XML");
-        return;
+void PrintStatusWidget::ConfigurePicker::on_created(lv_obj_t* /*backdrop*/) {
+    const bool shown[] = {owner_.show_title_, owner_.show_print_files_, owner_.show_reprint_last_,
+                          owner_.show_recent_prints_, owner_.show_job_queue_};
+    for (size_t i = 0; i < picker_opt_subjects_.size(); ++i) {
+        lv_subject_set_int(&picker_opt_subjects_[i], shown[i] ? 1 : 0);
     }
-
-    // Helper to resolve space tokens
-    auto resolve_space = [](const char* name, int fallback) -> int {
-        const char* s = lv_xml_get_const(nullptr, name);
-        return s ? std::atoi(s) : fallback;
-    };
-    int space_sm = resolve_space("space_sm", 6);
-    int space_xs = resolve_space("space_xs", 4);
-
-    // Create checkbox rows for each toggle option
-    struct Option {
-        const char* name; // lv_obj name for lookup in apply_state()
-        const char* label;
-        bool checked;
-    };
-    Option options[] = {
-        {"opt_title", "Title", owner_.show_title_},
-        {"opt_print_files", "Print Files", owner_.show_print_files_},
-        {"opt_reprint_last", "Reprint Last", owner_.show_reprint_last_},
-        {"opt_recent_prints", "Recent Prints", owner_.show_recent_prints_},
-        {"opt_job_queue", "Job Queue", owner_.show_job_queue_},
-    };
-
-    for (const auto& opt : options) {
-        lv_obj_t* row = lv_obj_create(option_list);
-        lv_obj_set_name(row, opt.name);
-        lv_obj_set_width(row, LV_PCT(100));
-        lv_obj_set_height(row, LV_SIZE_CONTENT);
-        lv_obj_set_style_pad_all(row, space_sm, 0);
-        lv_obj_set_style_pad_gap(row, space_xs, 0);
-        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t* cb = lv_checkbox_create(row);
-        lv_checkbox_set_text(cb, "");
-        lv_obj_set_style_pad_all(cb, 0, 0);
-        if (opt.checked) {
-            lv_obj_add_state(cb, LV_STATE_CHECKED);
-        }
-        lv_obj_remove_flag(cb, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t* label = lv_label_create(row);
-        lv_label_set_text(label, opt.label);
-        lv_obj_set_flex_grow(label, 1);
-        lv_obj_set_style_text_font(label, lv_font_get_default(), 0);
-
-        // Click row to toggle checkbox. The picker travels as the event's
-        // user_data, since a toggle applies straight through to the widget.
-        lv_obj_add_event_cb(
-            row,
-            [](lv_event_t* e) {
-                LVGL_SAFE_EVENT_CB_BEGIN("[PrintStatusWidget] option_row_cb");
-                auto* target = lv_event_get_current_target_obj(e);
-                uint32_t count = lv_obj_get_child_count(target);
-                for (uint32_t i = 0; i < count; ++i) {
-                    lv_obj_t* child = lv_obj_get_child(target, static_cast<int32_t>(i));
-                    if (lv_obj_check_type(child, &lv_checkbox_class)) {
-                        if (lv_obj_has_state(child, LV_STATE_CHECKED)) {
-                            lv_obj_remove_state(child, LV_STATE_CHECKED);
-                        } else {
-                            lv_obj_add_state(child, LV_STATE_CHECKED);
-                        }
-                        break;
-                    }
-                }
-
-                // Apply immediately
-                if (auto* picker = static_cast<ConfigurePicker*>(lv_event_get_user_data(e))) {
-                    picker->apply_state();
-                }
-                LVGL_SAFE_EVENT_CB_END();
-            },
-            LV_EVENT_CLICKED, this);
-    }
-
-    // Initial visual state: primary-fill the selected layout button, hide the
-    // Show Sections group when Detailed is active. Visuals-only — full
-    // apply_state() would re-save the config on every open.
+    // The layout buttons and the Show Sections group follow this. Visuals only:
+    // a full apply_state() would re-save the config on every open.
     apply_visuals();
-
     spdlog::debug("[PrintStatusWidget] Configure picker built");
 }
 
-void PrintStatusWidget::ConfigurePicker::apply_visuals() {
-    lv_obj_t* backdrop = menu();
-    if (!backdrop)
+void PrintStatusWidget::ConfigurePicker::toggle_option(int index) {
+    if (index < 0 || index >= static_cast<int>(picker_opt_subjects_.size()))
         return;
+    lv_subject_t* s = &picker_opt_subjects_[static_cast<size_t>(index)];
+    lv_subject_set_int(s, lv_subject_get_int(s) ? 0 : 1);
+    apply_state();
+}
 
-    // Library/Detailed selector buttons: selected = primary accent fill,
-    // unselected = outlined (XML default).
-    lv_obj_t* lib_btn = lv_obj_find_by_name(backdrop, "layout_btn_library");
-    lv_obj_t* det_btn = lv_obj_find_by_name(backdrop, "layout_btn_detailed");
-    if (lib_btn && det_btn) {
-        bool detailed = (owner_.layout_style_ == "detailed");
-        lv_obj_t* active_btn = detailed ? det_btn : lib_btn;
-        lv_obj_t* inactive = detailed ? lib_btn : det_btn;
-        lv_color_t accent = theme_manager_get_color("primary");
-        lv_obj_set_style_bg_color(active_btn, accent, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(active_btn, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(inactive, LV_OPA_TRANSP, LV_PART_MAIN);
-    } else {
-        spdlog::warn("[PrintStatusWidget] picker layout buttons not found "
-                     "(layout_btn_library={}, layout_btn_detailed={}) — XML name drift?",
-                     fmt::ptr(lib_btn), fmt::ptr(det_btn));
-    }
-
-    // Show Sections only applies to the Library layout — hide in Detailed.
-    lv_obj_t* show_sections = lv_obj_find_by_name(backdrop, "show_sections_group");
-    if (show_sections) {
-        if (owner_.layout_style_ == "detailed")
-            lv_obj_add_flag(show_sections, LV_OBJ_FLAG_HIDDEN);
-        else
-            lv_obj_remove_flag(show_sections, LV_OBJ_FLAG_HIDDEN);
-    }
+void PrintStatusWidget::ConfigurePicker::apply_visuals() {
+    // The chosen layout button's fill and the Show Sections group (Library
+    // only) both follow this subject.
+    lv_subject_set_int(&picker_detailed_subject_, owner_.layout_style_ == "detailed" ? 1 : 0);
 }
 
 void PrintStatusWidget::ConfigurePicker::apply_state() {
@@ -1583,32 +1620,13 @@ void PrintStatusWidget::ConfigurePicker::apply_state() {
 
     apply_visuals();
 
-    lv_obj_t* option_list = lv_obj_find_by_name(backdrop, "option_list");
-    if (!option_list)
-        return;
+    auto shown = [](size_t i) { return lv_subject_get_int(&picker_opt_subjects_[i]) != 0; };
+    owner_.show_title_ = shown(0);
+    owner_.show_print_files_ = shown(1);
+    owner_.show_reprint_last_ = shown(2);
+    owner_.show_recent_prints_ = shown(3);
+    owner_.show_job_queue_ = shown(4);
 
-    // Read checkbox states by named rows (not positional index)
-    auto read_checkbox = [&](const char* row_name) -> bool {
-        lv_obj_t* row = lv_obj_find_by_name(option_list, row_name);
-        if (!row)
-            return true;
-        uint32_t row_count = lv_obj_get_child_count(row);
-        for (uint32_t j = 0; j < row_count; ++j) {
-            lv_obj_t* child = lv_obj_get_child(row, static_cast<int32_t>(j));
-            if (lv_obj_check_type(child, &lv_checkbox_class)) {
-                return lv_obj_has_state(child, LV_STATE_CHECKED);
-            }
-        }
-        return true;
-    };
-
-    owner_.show_title_ = read_checkbox("opt_title");
-    owner_.show_print_files_ = read_checkbox("opt_print_files");
-    owner_.show_reprint_last_ = read_checkbox("opt_reprint_last");
-    owner_.show_recent_prints_ = read_checkbox("opt_recent_prints");
-    owner_.show_job_queue_ = read_checkbox("opt_job_queue");
-
-    // Persist
     nlohmann::json new_config = owner_.config_;
     new_config["show_title"] = owner_.show_title_;
     new_config["show_print_files"] = owner_.show_print_files_;
@@ -1618,7 +1636,6 @@ void PrintStatusWidget::ConfigurePicker::apply_state() {
     owner_.config_ = new_config;
     owner_.save_widget_config(new_config);
 
-    // Apply visibility immediately
     owner_.apply_visibility_config();
 
     spdlog::info("[PrintStatusWidget] Config updated: title={}, print_files={}, reprint_last={}, "
@@ -1632,8 +1649,7 @@ void PrintStatusWidget::ConfigurePicker::select_layout(const char* style) {
     owner_.config_["layout_style"] = style;
     apply_state();
     // Apply to the live widget immediately so the user sees the swap behind the picker overlay.
-    owner_.update_idle_compact_mode();
-    owner_.update_active_layout_mode();
+    owner_.update_view_subject();
 }
 
 void PrintStatusWidget::ConfigurePicker::on_backdrop_clicked() {
@@ -1650,6 +1666,16 @@ void PrintStatusWidget::regate_after_configure() {
                       last_width_px_, last_height_px_);
         on_size_changed(0, 0, last_width_px_, last_height_px_);
     }
+}
+
+void PrintStatusWidget::print_status_option_cb(lv_event_t* e) {
+    LVGL_SAFE_EVENT_CB_BEGIN("[PrintStatusWidget] print_status_option_cb");
+    // The rows live inside the configure picker's own card.
+    auto* picker = helix::ui::ContextMenu::active_as<ConfigurePicker>();
+    if (auto index = helix::ui::event_user_int(e); picker && index) {
+        picker->toggle_option(*index);
+    }
+    LVGL_SAFE_EVENT_CB_END();
 }
 
 void PrintStatusWidget::print_status_layout_library_cb(lv_event_t* /*e*/) {
@@ -1670,20 +1696,153 @@ void PrintStatusWidget::print_status_layout_detailed_cb(lv_event_t* /*e*/) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
-// ============================================================================
 // Nozzle Tool Picker
-// ============================================================================
+
+bool PrintStatusWidget::nozzle_picker_available() const {
+    // One heater: the picker has nothing to pin the readout to. Counts heaters,
+    // matching the print_status_nozzle_pickable gate that hides the chevron:
+    // AMS lanes and nozzles sharing one heater both have a single readout.
+    // Where the temperature row has no room for the chevron, the picker goes
+    // with it and the readout follows its current tool.
+    return ToolState::instance().has_multiple_extruders() &&
+           lv_subject_get_int(&nozzle_picker_fits_subject_) != 0;
+}
+
+void PrintStatusWidget::fit_nozzle_picker() {
+    lv_obj_t* row = lv_obj_find_by_name(widget_obj_, "detailed_temp_row");
+    lv_obj_t* target = row ? lv_obj_find_by_name(row, "detailed_nozzle_click_target") : nullptr;
+    const uint32_t target_children = target ? lv_obj_get_child_count(target) : 0;
+    // Off-screen trees may be awaiting deletion: laying one out walks freed grids.
+    if (target_children == 0 || !helix::ui::is_on_active_screen(row)) {
+        return;
+    }
+    lv_obj_update_layout(row);
+
+    lv_obj_t* chevron = lv_obj_get_child(target, static_cast<int32_t>(target_children) - 1);
+    // Measured from the glyph, whether or not it is shown now, so the verdict
+    // never depends on the one it last published.
+    const int chevron_need =
+        helix::ui::text_width(lv_label_get_text(chevron),
+                              lv_obj_get_style_text_font(chevron, LV_PART_MAIN),
+                              lv_obj_get_style_text_letter_space(chevron, LV_PART_MAIN)) +
+        lv_obj_get_style_pad_column(target, LV_PART_MAIN);
+
+    int need = 0;
+    int shown = 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(row); ++i) {
+        lv_obj_t* child = lv_obj_get_child(row, static_cast<int32_t>(i));
+        if (!lv_obj_is_hidden(child)) {
+            need += lv_obj_get_width(child);
+            ++shown;
+        }
+    }
+    need += lv_obj_get_style_pad_column(row, LV_PART_MAIN) * std::max(0, shown - 1);
+    if (lv_obj_is_hidden(chevron)) {
+        need += chevron_need;
+    }
+
+    const int avail = lv_obj_get_content_width(row);
+    const int fits = need <= avail ? 1 : 0;
+    if (lv_subject_get_int(&nozzle_picker_fits_subject_) != fits) {
+        spdlog::debug("[PrintStatusWidget] nozzle picker needs {}px of {}px: fits={}", need, avail,
+                      fits);
+        lv_subject_set_int(&nozzle_picker_fits_subject_, fits);
+    }
+}
+
+namespace {
+// The width an object asks for laid out on one line: a label's text, a row's
+// children side by side. Hidden children count, so a verdict that hides a piece
+// never reads its absence as room for it.
+int natural_width(lv_obj_t* obj) {
+    if (lv_obj_check_type(obj, &lv_label_class)) {
+        return helix::ui::text_width(lv_label_get_text(obj),
+                                     lv_obj_get_style_text_font(obj, LV_PART_MAIN),
+                                     lv_obj_get_style_text_letter_space(obj, LV_PART_MAIN));
+    }
+    const uint32_t n = lv_obj_get_child_count(obj);
+    if (n == 0) {
+        return lv_obj_get_width(obj);
+    }
+    int width = lv_obj_get_style_pad_left(obj, LV_PART_MAIN) +
+                lv_obj_get_style_pad_right(obj, LV_PART_MAIN) +
+                lv_obj_get_style_pad_column(obj, LV_PART_MAIN) * static_cast<int>(n - 1);
+    for (uint32_t i = 0; i < n; ++i) {
+        width += natural_width(lv_obj_get_child(obj, static_cast<int32_t>(i)));
+    }
+    return width;
+}
+} // namespace
+
+void PrintStatusWidget::fit_row(const char* row_name, lv_subject_t* fits) {
+    lv_obj_t* row = lv_obj_find_by_name(widget_obj_, row_name);
+    // Off-screen trees may be awaiting deletion: laying one out walks freed grids.
+    if (!row || !helix::ui::is_on_active_screen(row)) {
+        return;
+    }
+    lv_obj_update_layout(row);
+
+    const int avail = lv_obj_get_content_width(row);
+    const int need = natural_width(row) - lv_obj_get_style_pad_left(row, LV_PART_MAIN) -
+                     lv_obj_get_style_pad_right(row, LV_PART_MAIN);
+    const int verdict = need <= avail ? 1 : 0;
+    if (lv_subject_get_int(fits) != verdict) {
+        spdlog::debug("[PrintStatusWidget] {} needs {}px of {}px: fits={}", row_name, need, avail,
+                      verdict);
+        lv_subject_set_int(fits, verdict);
+    }
+}
+
+void PrintStatusWidget::fit_speed_row() {
+    lv_obj_t* col = lv_obj_find_by_name(widget_obj_, "detailed_data_col");
+    lv_obj_t* row = lv_obj_find_by_name(widget_obj_, "detailed_speed_row");
+    // Off-screen trees may be awaiting deletion: laying one out walks freed grids.
+    if (!col || !row || !helix::ui::is_on_active_screen(col)) {
+        return;
+    }
+    lv_obj_update_layout(col);
+
+    // A hidden row keeps no height of its own, so it is sized from its tallest child's
+    // style: the text line, or the icon beside it.
+    int row_h = 0;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(row); ++i) {
+        lv_obj_t* child = lv_obj_get_child(row, static_cast<int32_t>(i));
+        const lv_font_t* font = lv_obj_get_style_text_font(child, LV_PART_MAIN);
+        const int32_t style_h = lv_obj_get_style_height(child, LV_PART_MAIN);
+        if (LV_COORD_IS_PX(style_h)) {
+            row_h = std::max(row_h, static_cast<int>(style_h));
+        }
+        if (font) {
+            row_h = std::max(row_h, static_cast<int>(lv_font_get_line_height(font)));
+        }
+    }
+
+    const int gap = lv_obj_get_style_pad_row(col, LV_PART_MAIN);
+    int need = row_h;
+    for (uint32_t i = 0; i < lv_obj_get_child_count(col); ++i) {
+        lv_obj_t* child = lv_obj_get_child(col, static_cast<int32_t>(i));
+        if (child == row || lv_obj_is_hidden(child)) {
+            continue;
+        }
+        need += lv_obj_get_height(child) + gap;
+    }
+    const int avail = lv_obj_get_content_height(col);
+    const int verdict = need <= avail ? 1 : 0;
+    if (lv_subject_get_int(&speed_fits_subject_) != verdict) {
+        spdlog::debug("[PrintStatusWidget] detailed_speed_row needs {}px of {}px: fits={}", need,
+                      avail, verdict);
+        lv_subject_set_int(&speed_fits_subject_, verdict);
+    }
+}
 
 void PrintStatusWidget::show_nozzle_tool_picker(lv_obj_t* anchor) {
     if (nozzle_picker_.is_visible() || !parent_screen_ || !anchor)
         return;
 
-    // Single-hotend printer: picker has nothing useful to offer. The whole
-    // nozzle group is now the click target (chevron is visual-only), so this
-    // can fire on a regular print and should be a clean no-op. Counts nozzles
-    // rather than tools, matching the print_status_multi_tool gate that hides
-    // the chevron — an AMS's filament lanes all feed the one hotend.
-    if (!ToolState::instance().has_multiple_extruders()) {
+    // The whole nozzle group is the click target (the chevron is visual-only),
+    // so this fires whenever it is tapped and must be a clean no-op when the
+    // picker is not on offer.
+    if (!nozzle_picker_available()) {
         return;
     }
 
@@ -1700,64 +1859,20 @@ void PrintStatusWidget::NozzleToolPicker::on_created(lv_obj_t* backdrop) {
         return;
     }
 
-    // Resolve a couple of space tokens for padding.
-    auto resolve_space = [](const char* name, int fallback) -> int {
-        const char* s = lv_xml_get_const(nullptr, name);
-        return s ? std::atoi(s) : fallback;
-    };
-    int space_sm = resolve_space("space_sm", 6);
-
-    auto add_row = [this, option_list, space_sm](const char* label, const std::string& tool_key) {
-        // Plain lv_obj row with a centered label — same shape the configure
-        // picker uses for its checkbox rows. Going through lv_xml_create on
-        // ui_button didn't render reliably here.
-        lv_obj_t* row = lv_obj_create(option_list);
-        lv_obj_set_width(row, LV_PCT(100));
-        lv_obj_set_height(row, LV_SIZE_CONTENT);
-        lv_obj_set_style_pad_all(row, space_sm, 0);
-        lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
-        lv_obj_set_style_border_width(row, 0, 0);
-        lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_t* lbl = lv_label_create(row);
-        lv_label_set_text(lbl, label);
-        lv_obj_set_style_text_color(lbl, theme_manager_get_color("text"), 0);
-        lv_obj_remove_flag(lbl, LV_OBJ_FLAG_CLICKABLE);
-
-        lv_obj_set_user_data(row, new RowPayload{this, tool_key});
-
-        lv_obj_add_event_cb(
-            row,
-            [](lv_event_t* e) {
-                LVGL_SAFE_EVENT_CB_BEGIN("nozzle_picker_row_cb");
-                auto* target = lv_event_get_current_target_obj(e);
-                auto* payload = static_cast<RowPayload*>(lv_obj_get_user_data(target));
-                if (!payload)
-                    return;
-
-                // Copy the key: hide() takes the row - and this payload - with it.
-                std::string tool_key = payload->tool_key;
-                NozzleToolPicker* picker = payload->picker;
-                picker->hide();
-
-                // apply_nozzle_tool_override records whichever pin actually took
-                // effect, so a name the formatter refuses never reaches config.
-                picker->owner_.apply_nozzle_tool_override(tool_key);
-                LVGL_SAFE_EVENT_CB_END();
-            },
-            LV_EVENT_CLICKED, nullptr);
-
-        lv_obj_add_event_cb(
-            row,
-            [](lv_event_t* e) {
-                LVGL_SAFE_EVENT_CB_BEGIN("nozzle_picker_row_delete_cb");
-                auto* target = lv_event_get_current_target_obj(e);
-                delete static_cast<RowPayload*>(lv_obj_get_user_data(target));
-                lv_obj_set_user_data(target, nullptr);
-                LVGL_SAFE_EVENT_CB_END();
-            },
-            LV_EVENT_DELETE, nullptr);
+    constexpr const char* kNozzleChoice = "print_status_nozzle_choice";
+    helix::ui::set_choice(kNozzleChoice, -1);
+    int row = 0;
+    auto add_row = [this, option_list, &row](const char* label, const std::string& tool_key) {
+        if (owner_.nozzle_tool_override_ == tool_key)
+            helix::ui::set_choice(kNozzleChoice, row);
+        helix::ui::create_picker_option_row(option_list, label, kNozzleChoice, row++,
+                                            [this, tool_key]() {
+                                                hide();
+                                                // apply_nozzle_tool_override records whichever pin
+                                                // actually took effect, so a name the formatter
+                                                // refuses never reaches config.
+                                                owner_.apply_nozzle_tool_override(tool_key);
+                                            });
     };
 
     add_row(lv_tr("Follow active tool"), "auto");
@@ -1783,25 +1898,29 @@ std::vector<PrintStatusWidget::NozzleToolOption> PrintStatusWidget::build_nozzle
         NozzleToolOption opt;
         opt.extruder_name = name;
         // Use the display name PrinterTemperatureState already assigned —
-        // "Nozzle 1", "Nozzle 2", ... — for parity with the temp_graph config
-        // modal and the multi-tool nozzle_temps widget.
-        if (!info.display_name.empty()) {
-            opt.label = info.display_name;
+        // "Nozzle 1", "Nozzle 2", ...: for parity with the temp_graph config
+        // modal and the nozzle_temps widget.
+        if (std::string label =
+                helix::ui::temperature::nozzle_display_name(name, info.display_name);
+            !label.empty()) {
+            opt.label = std::move(label);
         } else {
             // A bare "extruder" name by itself carries no signal about whether the
             // printer has one nozzle or several, so index 0 answers with the common
             // single-extruder case rather than guessing multi.
             const int index = helix::tool_number_for_extruder(name).value_or(0);
-            opt.label = index == 0 ? std::string(lv_tr("Nozzle"))
-                                   : std::string(lv_tr("Nozzle")) + " " +
-                                         helix::ui::lane_number_text(index);
+            opt.label = index == 0
+                            ? std::string(lv_tr("Nozzle"))
+                            : std::string(lv_tr("Nozzle")) + " " +
+                                  helix::ui::tool_number_text(helix::ui::active_tool_number_style(),
+                                                              helix::ui::tool_label(index), index);
         }
         options.push_back(std::move(opt));
     }
     // extruders() is an unordered_map, so impose the printer's own order:
     // "extruder" first, then extruder1, extruder2, ... A plain name sort would
     // put extruder10 ahead of extruder2.
-    std::sort(options.begin(), options.end(), [](const auto& a, const auto& b) {
+    helix::sort_small(options.begin(), options.end(), [](const auto& a, const auto& b) {
         return helix::tool_number_for_extruder(a.extruder_name).value_or(0) <
                helix::tool_number_for_extruder(b.extruder_name).value_or(0);
     });
@@ -1824,9 +1943,7 @@ bool PrintStatusWidget::apply_nozzle_tool_override(const std::string& tool_key) 
     return accepted;
 }
 
-// ============================================================================
 // Static Trampolines
-// ============================================================================
 
 static PrintStatusWidget* recover_widget_from_event(lv_event_t* e) {
     // Walk up from the clicked element to find the widget root with user_data
@@ -1855,12 +1972,12 @@ void PrintStatusWidget::print_card_clicked_cb(lv_event_t* e) {
     // originated inside the named nozzle click target; the chevron cb
     // handles it. Name must match the lv_obj name in
     // ui_xml/components/print_status_detailed_active.xml.
-    constexpr std::string_view NOZZLE_CLICK_TARGET_NAME = "detailed_nozzle_click_target";
+    constexpr std::string_view kNozzleClickTargetName = "detailed_nozzle_click_target";
     bool from_nozzle_group = false;
     if (auto* target = lv_event_get_target_obj(e)) {
         for (lv_obj_t* o = target; o; o = lv_obj_get_parent(o)) {
             const char* name = lv_obj_get_name(o);
-            if (name && std::string_view(name) == NOZZLE_CLICK_TARGET_NAME) {
+            if (name && std::string_view(name) == kNozzleClickTargetName) {
                 from_nozzle_group = true;
                 break;
             }
@@ -1929,15 +2046,12 @@ void PrintStatusWidget::library_queue_cb(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
-// ============================================================================
 // DetailedFormatter — first-instance singleton lifecycle
-// ============================================================================
 
 namespace {
-// "Decidegrees" in this codebase is a long-standing misnomer — temperature
-// subjects actually store decidegrees (1 unit = 0.1°C; see L021 + the
-// helix::units::to_decidegrees implementation in unit_conversions.h). Convert
-// to rounded °C by dividing by 10.
+// cd_to_c() takes the decidegrees the temperature subjects store (1 unit = 0.1°C;
+// see helix::units::to_decidegrees in unit_conversions.h) and converts to rounded
+// °C by dividing by 10.
 int cd_to_c(int cd) {
     if (cd >= 0)
         return (cd + 5) / 10;
@@ -1949,35 +2063,44 @@ void PrintStatusWidget::DetailedFormatter::update_layer_text() {
     auto& ps = get_printer_state();
     int cur = lv_subject_get_int(ps.print_state().get_print_layer_current_subject());
     int tot = lv_subject_get_int(ps.print_state().get_print_layer_total_subject());
-    std::string text = helix::ui::format_layer_progress(
-        cur, tot, ps.print_state().layer_is_accurate(),
-        lv_subject_get_int(ps.motion_state().get_gcode_position_z_subject()));
-    snprintf(layer_text_buf_, sizeof(layer_text_buf_), "%s", text.c_str());
-    lv_subject_copy_string(&layer_text_subject_, layer_text_buf_);
+    std::string text = helix::display_format::format_layer_progress_compact(
+        cur, tot, ps.print_state().layer_is_accurate(), 0);
+    lv_subject_set_string(&layer_text_subject_, text.c_str());
+    std::string z = helix::display_format::format_layer_z(ps.print_state().layer_line_z_centimm(
+        cur, lv_subject_get_int(ps.motion_state().get_gcode_position_z_subject())));
+    lv_subject_set_string(&layer_z_text_subject_, z.c_str());
+    // The count and the Z both grow as the print climbs, so the room for the Z
+    // is measured again each time they change.
+    for (auto* widget : live_instances()) {
+        widget->schedule_library_fit();
+    }
 }
 
 void PrintStatusWidget::DetailedFormatter::update_time_text() {
     auto& ps = get_printer_state();
     int elapsed = lv_subject_get_int(ps.print_state().get_print_elapsed_subject());
     int remain = lv_subject_get_int(ps.print_state().get_print_time_left_subject());
-    int total = elapsed + remain;
-    std::string text =
-        helix::format::duration_padded(elapsed) + " / " + helix::format::duration_padded(total);
-    snprintf(time_text_buf_, sizeof(time_text_buf_), "%s", text.c_str());
-    lv_subject_copy_string(&time_text_subject_, time_text_buf_);
+    const size_t old_len = strlen(elapsed_text_buf_) + strlen(remaining_text_buf_);
+    lv_subject_set_string(&elapsed_text_subject_, helix::format::duration_padded(elapsed).c_str());
+    lv_subject_set_string(&remaining_text_subject_, helix::format::duration_padded(remain).c_str());
+    // A time that gains or loses a field ("59m" to "1h 00m") changes what the
+    // time row needs; ticks within one length do not.
+    if (strlen(elapsed_text_buf_) + strlen(remaining_text_buf_) != old_len) {
+        for (auto* widget : live_instances()) {
+            widget->schedule_library_fit();
+        }
+    }
 }
 
 void PrintStatusWidget::DetailedFormatter::update_filament_text() {
     int used_mm =
         lv_subject_get_int(get_printer_state().print_state().get_print_filament_used_subject());
     if (used_mm <= 0) {
-        filament_text_buf_[0] = '\0';
+        lv_subject_set_string(&filament_text_subject_, "");
     } else {
-        std::string text = std::string(lv_tr("Filament")) + ": " +
-                           helix::format::format_filament_length(static_cast<double>(used_mm));
-        snprintf(filament_text_buf_, sizeof(filament_text_buf_), "%s", text.c_str());
+        std::string text = helix::format::format_filament_length(static_cast<double>(used_mm));
+        lv_subject_set_string(&filament_text_subject_, text.c_str());
     }
-    lv_subject_copy_string(&filament_text_subject_, filament_text_buf_);
 
     // Keep the show_filament_active gate honest as filament accumulates.
     // on_size_changed handles the width-band side; this side handles the
@@ -1985,6 +2108,27 @@ void PrintStatusWidget::DetailedFormatter::update_filament_text() {
     int width_band = lv_subject_get_int(&PrintStatusWidget::width_band_subject_);
     int show = (width_band >= 2 && used_mm > 0) ? 1 : 0;
     lv_subject_set_int(&PrintStatusWidget::show_filament_active_subject_, show);
+}
+
+void PrintStatusWidget::DetailedFormatter::update_speed_flow_text() {
+    auto& ps = get_printer_state();
+    // Always the live rates: the percent factors are Tune's to show.
+    lv_subject_set_string(&speed_text_subject_,
+                          helix::tune::live_speed_text(
+                              lv_subject_get_int(ps.motion_state().get_live_velocity_subject()))
+                              .c_str());
+    std::string flow_str =
+        "· " + helix::tune::live_flow_text(helix::tune::volumetric_flow_mm3_s(
+                   lv_subject_get_int(ps.motion_state().get_live_extruder_velocity_subject()),
+                   ps.get_discovery().filament_diameter_mm()));
+    lv_subject_set_string(&flow_text_subject_, flow_str.c_str());
+    // A rate gaining a digit can push the flow out of its row.
+    if (strlen(speed_text_buf_) + strlen(flow_text_buf_) != speed_flow_len_) {
+        speed_flow_len_ = strlen(speed_text_buf_) + strlen(flow_text_buf_);
+        for (auto* widget : live_instances()) {
+            widget->schedule_library_fit();
+        }
+    }
 }
 
 void PrintStatusWidget::DetailedFormatter::update_nozzle_text() {
@@ -2008,9 +2152,10 @@ void PrintStatusWidget::DetailedFormatter::update_nozzle_text() {
     // String form kept for the (unused-by-XML but test-asserted) nozzle_text
     // subject, so test_print_status_widget_tool_override.cpp still verifies
     // the pinning + auto-mode dispatch.
-    helix::ui::temperature::format_temperature_pair(cd_to_c(temp_dd), cd_to_c(tgt_dd),
-                                                    nozzle_text_buf_, sizeof(nozzle_text_buf_));
-    lv_subject_copy_string(&nozzle_text_subject_, nozzle_text_buf_);
+    char tmp[sizeof(nozzle_text_buf_)];
+    helix::ui::temperature::format_temperature_pair(cd_to_c(temp_dd), cd_to_c(tgt_dd), tmp,
+                                                    sizeof(tmp));
+    lv_subject_set_string(&nozzle_text_subject_, tmp);
 }
 
 bool PrintStatusWidget::DetailedFormatter::set_nozzle_tool_override(
@@ -2082,51 +2227,50 @@ bool PrintStatusWidget::DetailedFormatter::set_nozzle_tool_override(
 }
 
 void PrintStatusWidget::DetailedFormatter::update_multi_tool() {
-    // Gated on physical extruders, not tool_count(): set_ams_topology() expands
+    // Gated on nozzles, not tool_count(): set_ams_topology() expands
     // ToolState's tool list to one entry per filament SLOT, so a 4-lane AMS or a
     // 16-wide AD5X tool map reports many "tools" behind a single hotend. Naming
     // which nozzle you are looking at only means something when there is more
     // than one nozzle. Matches the nozzle_icon badge gate in ui_ams_tool_text.
-    const bool multi = ToolState::instance().has_multiple_extruders();
-    lv_subject_set_int(&PrintStatusWidget::multi_tool_subject_, multi ? 1 : 0);
+    auto& tools = ToolState::instance();
+    lv_subject_set_int(&PrintStatusWidget::multi_tool_subject_,
+                       tools.names_mounted_nozzle() ? 1 : 0);
+    // The picker pins the readout to a heater, so it needs more than one:
+    // nozzles sharing one heater have a single readout to show.
+    lv_subject_set_int(&PrintStatusWidget::nozzle_pickable_subject_,
+                       tools.has_multiple_extruders() ? 1 : 0);
 }
 
 void PrintStatusWidget::DetailedFormatter::update_tool_label() {
     auto& tools = ToolState::instance();
-    if (!tools.has_multiple_extruders()) {
-        nozzle_tool_label_buf_[0] = '\0';
+    if (!tools.names_mounted_nozzle()) {
+        lv_subject_set_string(&nozzle_badge_text_subject_, "");
     } else {
-        // Label tracks what the user is VIEWING — the pinned tool when one
+        // The number tracks what the user is VIEWING — the pinned tool when one
         // is set, otherwise the currently active tool. Anything else looks
         // broken right after a pin ("I picked Nozzle 2 but it still says Tool 1").
-        int idx = -1;
+        HeadIdentity head;
         // Defend against hand-edited config — the name has to parse as a
         // Klipper extruder AND name an extruder this printer has.
         if (const auto parsed = helix::tool_number_for_extruder(current_nozzle_override_)) {
             if (*parsed < tools.extruder_count()) {
-                idx = *parsed;
+                head = tools.head_identity_for_extruder(current_nozzle_override_);
             }
         }
-        if (idx < 0) {
+        if (head.index < 0) {
             // "auto", unrecognized, or out-of-range → follow active tool.
-            idx = tools.active_tool_index();
+            head = tools.head_identity_for_tool(tools.active_tool_index());
         }
-        const auto& tool_list = tools.tools();
-        if (idx >= 0 && idx < static_cast<int>(tool_list.size())) {
-            snprintf(nozzle_tool_label_buf_, sizeof(nozzle_tool_label_buf_), "%s",
-                     tool_list[idx].display_label.c_str());
-        } else {
-            nozzle_tool_label_buf_[0] = '\0';
-        }
+        lv_subject_set_string(&nozzle_badge_text_subject_,
+                              helix::ui::active_head_badge_label(head).c_str());
     }
-    lv_subject_copy_string(&nozzle_tool_label_subject_, nozzle_tool_label_buf_);
 }
 
 namespace helix {
 
 LastPrintText describe_last_print(const PrintHistoryJob& job, double now_s) {
     LastPrintText text;
-    text.filename = helix::gcode::get_display_filename(job.filename);
+    text.filename = helix::gcode::get_job_display_name(job.filename);
 
     const double when_s = job_timestamp(job);
     const long delta_s = static_cast<long>(now_s - when_s);
@@ -2151,10 +2295,10 @@ LastPrintText describe_last_print(const PrintHistoryJob& job, double now_s) {
         const bool ended =
             job.status == PrintJobStatus::CANCELLED || job.status == PrintJobStatus::ERROR;
         const char* status = ended ? lv_tr(status_to_label(job.status)) : "";
-        const std::string age =
-            when_s > 0
-                ? ui::format_relative_time(static_cast<uint64_t>(std::max(0L, delta_s)) * 1000)
-                : "";
+        const std::string age = when_s > 0
+                                    ? helix::display_format::format_relative_time(
+                                          static_cast<uint64_t>(std::max(0L, delta_s)) * 1000)
+                                    : "";
         text.when = (*status && !age.empty()) ? fmt::format("{} • {}", status, age) : status + age;
     }
 
@@ -2186,35 +2330,39 @@ void PrintStatusWidget::DetailedFormatter::update_idle_fields() {
     // Reprint via print_status_idle_has_last).
     const PrintHistoryJob* newest = hm ? hm->get_newest_existing_job() : nullptr;
     if (!newest) {
-        lv_subject_copy_string(&idle_filename_subject_, "");
-        lv_subject_copy_string(&idle_when_subject_, lv_tr("No prints yet"));
-        lv_subject_copy_string(&idle_meta_subject_, "");
+        lv_subject_set_string(&idle_filename_subject_, "");
+        lv_subject_set_string(&idle_when_subject_, lv_tr("No prints yet"));
+        lv_subject_set_string(&idle_meta_subject_, "");
         lv_subject_set_int(&idle_has_last_subject_, 0);
         return;
     }
-    const double now_s =
-        std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const double now_s = wall_now_s();
     const LastPrintText text = describe_last_print(*newest, now_s);
-    snprintf(idle_filename_buf_, sizeof(idle_filename_buf_), "%s", text.filename.c_str());
-    lv_subject_copy_string(&idle_filename_subject_, idle_filename_buf_);
-    snprintf(idle_when_buf_, sizeof(idle_when_buf_), "%s", text.when.c_str());
-    lv_subject_copy_string(&idle_when_subject_, idle_when_buf_);
-    snprintf(idle_meta_buf_, sizeof(idle_meta_buf_), "%s", text.meta.c_str());
-    lv_subject_copy_string(&idle_meta_subject_, idle_meta_buf_);
+    lv_subject_set_string(&idle_filename_subject_, text.filename.c_str());
+    lv_subject_set_string(&idle_when_subject_, text.when.c_str());
+    lv_subject_set_string(&idle_meta_subject_, text.meta.c_str());
     lv_subject_set_int(&idle_has_last_subject_, 1);
 }
 
 PrintStatusWidget::DetailedFormatter::DetailedFormatter() {
     UI_MANAGED_SUBJECT_STRING(layer_text_subject_, layer_text_buf_, "", "print_status_layer_text",
                               subjects_);
-    UI_MANAGED_SUBJECT_STRING(time_text_subject_, time_text_buf_, "0h 00m / 0h 00m",
-                              "print_status_time_text", subjects_);
+    UI_MANAGED_SUBJECT_STRING(layer_z_text_subject_, layer_z_text_buf_, "",
+                              "print_status_layer_z_text", subjects_);
+    UI_MANAGED_SUBJECT_STRING(elapsed_text_subject_, elapsed_text_buf_, "0m",
+                              "print_status_elapsed_text", subjects_);
+    UI_MANAGED_SUBJECT_STRING(remaining_text_subject_, remaining_text_buf_, "0m",
+                              "print_status_remaining_text", subjects_);
     UI_MANAGED_SUBJECT_STRING(filament_text_subject_, filament_text_buf_, "",
                               "print_status_filament_text", subjects_);
+    UI_MANAGED_SUBJECT_STRING(speed_text_subject_, speed_text_buf_, "", "print_status_speed_text",
+                              subjects_);
+    UI_MANAGED_SUBJECT_STRING(flow_text_subject_, flow_text_buf_, "", "print_status_flow_text",
+                              subjects_);
     UI_MANAGED_SUBJECT_STRING(nozzle_text_subject_, nozzle_text_buf_, "0 / 0°C",
                               "print_status_nozzle_text", subjects_);
-    UI_MANAGED_SUBJECT_STRING(nozzle_tool_label_subject_, nozzle_tool_label_buf_, "",
-                              "print_status_nozzle_tool_label", subjects_);
+    UI_MANAGED_SUBJECT_STRING(nozzle_badge_text_subject_, nozzle_badge_text_buf_, "",
+                              "print_status_nozzle_badge_text", subjects_);
     UI_MANAGED_SUBJECT_INT(nozzle_current_subject_, 0, "print_status_nozzle_current", subjects_);
     UI_MANAGED_SUBJECT_INT(nozzle_target_subject_, 0, "print_status_nozzle_target", subjects_);
     UI_MANAGED_SUBJECT_STRING(idle_filename_subject_, idle_filename_buf_, "",
@@ -2224,34 +2372,6 @@ PrintStatusWidget::DetailedFormatter::DetailedFormatter() {
     UI_MANAGED_SUBJECT_STRING(idle_meta_subject_, idle_meta_buf_, "", "print_status_idle_meta",
                               subjects_);
     UI_MANAGED_SUBJECT_INT(idle_has_last_subject_, 0, "print_status_idle_has_last", subjects_);
-
-    // Tear down formatter-owned subjects + observers under lv_deinit() (while
-    // spdlog and PrintHistoryManager are still alive). ~DetailedFormatter runs
-    // at C++ atexit, which is too late: spdlog sinks may be gone (UAF in log
-    // calls) and helix-xml's scope is destroyed, so deinit_all() at atexit is
-    // a no-op but the dangling pointer window between lv_deinit and atexit is
-    // closed by this earlier teardown. Safe to fire multiple times since
-    // subjects_.deinit_all() and observer .reset() are idempotent.
-    StaticSubjectRegistry::instance().register_deinit("PrintStatusWidgetDetailedFormatter", []() {
-        if (!s_formatter_)
-            return;
-        if (auto* hm = get_print_history_manager()) {
-            hm->remove_observer(&s_formatter_->history_cb_);
-        }
-        s_formatter_->layer_current_observer_.reset();
-        s_formatter_->layer_total_observer_.reset();
-        s_formatter_->elapsed_observer_.reset();
-        s_formatter_->time_left_observer_.reset();
-        s_formatter_->filament_used_observer_.reset();
-        s_formatter_->nozzle_temp_observer_.reset();
-        s_formatter_->nozzle_target_observer_.reset();
-        s_formatter_->tools_version_observer_.reset();
-        s_formatter_->active_tool_observer_.reset();
-        s_formatter_->language_observer_.reset();
-        s_formatter_->nozzle_temp_lifetime_.reset();
-        s_formatter_->nozzle_target_lifetime_.reset();
-        s_formatter_->subjects_.deinit_all();
-    });
 
     using helix::ui::observe;
     auto& ps = get_printer_state();
@@ -2273,6 +2393,14 @@ PrintStatusWidget::DetailedFormatter::DetailedFormatter() {
         ps.print_state().get_print_filament_used_subject(), this,
         [](DetailedFormatter* self, int) { self->update_filament_text(); },
         ps.get_subjects_lifetime());
+    live_velocity_observer_ = observe<int>(
+        ps.motion_state().get_live_velocity_subject(), this,
+        [](DetailedFormatter* self, int) { self->update_speed_flow_text(); },
+        ps.get_subjects_lifetime());
+    live_extruder_velocity_observer_ = observe<int>(
+        ps.motion_state().get_live_extruder_velocity_subject(), this,
+        [](DetailedFormatter* self, int) { self->update_speed_flow_text(); },
+        ps.get_subjects_lifetime());
 
     // Auto-tool nozzle: the active_extruder subjects are static members of
     // PrinterState, but its lifetime token still has to be handed over — the
@@ -2287,13 +2415,13 @@ PrintStatusWidget::DetailedFormatter::DetailedFormatter() {
         [](DetailedFormatter* self, int) { self->update_nozzle_text(); },
         ps.get_subjects_lifetime());
     // Bed and chamber temp_display widgets bind directly to bed_temp / bed_target /
-    // chamber_temp / chamber_target in the XML — no formatter mirroring needed
-    // for those. The nozzle path still mirrors because pinning rebinds it.
+    // chamber_temp / chamber_effective_target in the XML, so the formatter mirrors
+    // none of them. The nozzle path still mirrors because pinning rebinds it.
 
-    // Seed initial values from current subject state
     update_layer_text();
     update_time_text();
     update_filament_text();
+    update_speed_flow_text();
     update_nozzle_text();
 
     // Multi-extruder: observe the tool-list version + active_tool to drive the
@@ -2331,21 +2459,16 @@ PrintStatusWidget::DetailedFormatter::DetailedFormatter() {
         self->update_filament_text();
         self->update_idle_fields();
     });
+    temp_unit_observer_ = helix::ui::observe_temp_unit_change(
+        this, [](DetailedFormatter* self) { self->update_nozzle_text(); });
 
     spdlog::debug("[DetailedFormatter] subjects initialized");
 }
 
 PrintStatusWidget::DetailedFormatter::~DetailedFormatter() {
-    // Two destruction paths:
-    //   1. Production: never destructs at runtime (s_formatter_ lives forever).
-    //      At C++ atexit the dtor runs after spdlog teardown — so no spdlog
-    //      calls here. By that point register_deinit has already torn things
-    //      down under lv_deinit; the calls below are safe idempotent no-ops.
-    //   2. Tests: release_formatter_for_test() destroys the formatter between
-    //      runs to keep subjects from leaking across PrinterState resets.
-    //      In this path lv_deinit has NOT fired, so register_deinit has NOT
-    //      run; the cleanup below is the only thing that detaches observers
-    //      before subjects get reset by the next test.
+    // Runs from the StaticSubjectRegistry entry in production and from the test
+    // hooks; both leave LVGL alive. No spdlog here: a formatter a test leaves
+    // standing is destroyed at C++ atexit, after the sinks are gone.
     if (auto* hm = get_print_history_manager()) {
         hm->remove_observer(&history_cb_);
     }
@@ -2354,18 +2477,20 @@ PrintStatusWidget::DetailedFormatter::~DetailedFormatter() {
     elapsed_observer_.reset();
     time_left_observer_.reset();
     filament_used_observer_.reset();
+    live_velocity_observer_.reset();
+    live_extruder_velocity_observer_.reset();
     nozzle_temp_observer_.reset();
     nozzle_target_observer_.reset();
     tools_version_observer_.reset();
     active_tool_observer_.reset();
     language_observer_.reset();
+    temp_unit_observer_.reset();
     nozzle_temp_lifetime_.reset();
     nozzle_target_lifetime_.reset();
     subjects_.deinit_all();
 }
 
 void PrintStatusWidget::DetailedFormatter::attach_arc(lv_obj_t* arc) {
-    arc_widget_ = arc;
     if (arc) {
         // Range, angles, styling and the value binding all come from the XML
         // (helix_progress_arc + bind_value="print_progress_display"); this
@@ -2379,22 +2504,13 @@ void PrintStatusWidget::DetailedFormatter::attach_arc(lv_obj_t* arc) {
     }
 }
 
-void PrintStatusWidget::DetailedFormatter::resize_arc() {
-    // Outer grid relayouts may not propagate SIZE_CHANGED to the arc's
-    // direct parent immediately. Force a refresh through the shared helper.
-    helix::ui::refresh_progress_arc(arc_widget_);
-}
-
-// ============================================================================
 // Nozzle Chevron Callback
-// ============================================================================
 
 void PrintStatusWidget::print_status_nozzle_chevron_cb(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_BEGIN("print_status_nozzle_chevron_cb");
     auto* anchor = lv_event_get_current_target_obj(e);
     if (!anchor)
         return;
-    // Walk up to find the owning widget instance
     PrintStatusWidget* owner = nullptr;
     for (lv_obj_t* o = anchor; o; o = lv_obj_get_parent(o)) {
         auto* candidate = static_cast<PrintStatusWidget*>(lv_obj_get_user_data(o));

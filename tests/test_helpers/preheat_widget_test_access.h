@@ -4,6 +4,8 @@
 
 #include "preheat_widget.h"
 
+#include <string>
+
 namespace helix {
 
 // Friend access to PreheatWidget internals that production code reaches only
@@ -13,8 +15,8 @@ namespace helix {
 // own version of the class would be an ODR violation.
 //
 //  - cycle(): the real cycle_tool_target(). Production calls it from
-//    tool_target_cb(), which needs an attached widget tree, a live split
-//    button and s_active_instance set. The function itself reads nothing but
+//    tool_target_cb(), which needs an attached widget tree and a live split
+//    button. The function itself reads nothing but
 //    ToolState, so a test that calls it directly still exercises every branch.
 //  - tool_target() / set_tool_target(): the value the cycle walks. It is also
 //    what handle_apply() hands collect_preheat_heaters() and what
@@ -39,8 +41,9 @@ class PreheatWidgetTestAccess {
         widget.tool_target_ = target;
     }
 
-    static void set_temperatures_multi(PreheatWidget& widget, int nozzle, int bed) {
-        widget.set_temperatures_multi(nozzle, bed);
+    static void set_temperatures_multi(PreheatWidget& widget, int nozzle, int bed,
+                                       int chamber = 0) {
+        widget.set_temperatures_multi(nozzle, bed, chamber);
     }
 
     static void handle_cooldown(PreheatWidget& widget) {
@@ -49,6 +52,13 @@ class PreheatWidgetTestAccess {
 
     static void handle_apply(PreheatWidget& widget) {
         widget.handle_apply();
+    }
+
+    /// The tool-target caption update_tool_target_label() publishes for the
+    /// tile's label to bind.
+    static std::string tool_target_caption(PreheatWidget& widget) {
+        widget.update_tool_target_label();
+        return lv_subject_get_string(&widget.tool_target_text_);
     }
 };
 

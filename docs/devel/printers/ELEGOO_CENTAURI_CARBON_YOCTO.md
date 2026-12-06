@@ -5,7 +5,7 @@ RAM) has two build targets:
 
 | Target | What it is |
 |--------|------------|
-| `cc1` | The release build: fully static, built in Docker (`make cc1-docker`, `make package-cc1`), installed onto COSMOS by the regular installer into `/user-resource/helixscreen/`. Deploy with `make deploy-cc1 CC1_HOST=<ip>` (`-fg`, `-bin` variants as for other printers). User steps: [`../../user/guide/install-cc1.md`](../../user/guide/install-cc1.md) |
+| `armv7` (spelled `cc1` too) | The release build: the unified armv7 binary the AD5M also runs, fully static, built in Docker (`make armv7-docker`, `make package-armv7`) and published as `helixscreen-cc1.zip` with the CC1's own art and preset. The board is the CC1 at runtime because COSMOS's `/usr/bin/update-cosmos` is present. Installed onto COSMOS by the regular installer into `/user-resource/helixscreen/`. Deploy with `make deploy-cc1 CC1_HOST=<ip>` (`-fg`, `-bin` variants as for other printers). User steps: [`../../user/guide/install-cc1.md`](../../user/guide/install-cc1.md) |
 | `yocto` | Built by bitbake as a recipe inside [OpenCentauri/cosmos](https://github.com/OpenCentauri/cosmos) (`meta-opencentauri/recipes-apps/helixscreen/`). Bitbake supplies `CC`/`CXX`/`CFLAGS`/`LDFLAGS` and every library through the recipe's `DEPENDS`, so `YOCTO_BUILD := yes` skips all in-tree submodule builds |
 
 The rest of this page is the local dev loop for the `yocto` target, which lets you iterate on
@@ -74,10 +74,49 @@ incremental builds take seconds.
 When iterating on recipe changes, edit that file directly. When it's right,
 we open a PR against `OpenCentauri/cosmos` with the updated recipe.
 
+## Moonraker on COSMOS
+
+COSMOS has no systemd and no `sudo`: it boots with SysV init (`/etc/rc6.d/K04moonraker`
+stops Moonraker through `start-stop-daemon` on reboot), `/sbin/reboot` is sysvinit's `halt`,
+and HelixScreen runs as root. Three Moonraker setups exist on these printers, and they differ
+in what HelixScreen can rely on:
+
+| Setup | `machine.reboot` / `machine.shutdown` | Python components (HelixPrint plugin, timelapse) |
+|---|---|---|
+| COSMOS stable (26.09.0 and earlier): Python Moonraker, `[machine] provider: none` | Fails: shells out to `sudo systemctl reboot`, no sudo | Load |
+| COSMOS main (since 2026-10-06, not in a release yet): Python Moonraker with a `sysvinit` machine provider | Works | Load |
+| [Moonruster](https://github.com/shawn-makes-stuff/moonruster): third-party Rust port of Moonraker, installed by the user over SSH, not shipped by COSMOS | Fails the same way under `provider: none` (logs `sudo reboot`) | **Do not load.** Its components are a fixed compiled list; any other `moonraker.conf` section logs `ModuleNotFoundError: No module named 'moonraker.components.<name>'` and becomes a startup warning |
+
+What this means for HelixScreen on a CC1:
+
+- **Power actions do not use Moonraker.** When Moonraker is on this host and the host does
+  not run systemd (`helix::host_runs_systemd()`), the shutdown dialog calls `SystemPower`
+  directly (`src/ui/panel_widgets/shutdown_widget.cpp#plan_shutdown_dialog`), so all three
+  setups reboot through `/sbin/reboot` with no Moonraker error (#1869). Mainsail and Fluidd
+  reboot buttons still go through `machine.reboot` and fail on stable COSMOS and Moonruster.
+- **The framebuffer is cleared on the way down.** Once a local reboot or shutdown is
+  dispatched, LVGL stops rendering and fb0 is written to opaque black, and the SIGTERM fast
+  exit (`include/fbdev_signal_clear.h`) writes it again, so the last frame does not show
+  through the next boot. Every SIGTERM stop blanks the panel this way, including the
+  gui-switcher hand-off to another UI and COSMOS's GUI stop before resonance calibration.
+- **If local power fails while Moonraker is connected**, HelixScreen retries through
+  `machine.reboot` / `machine.shutdown` before showing an error, for setups where the systemd
+  check reads wrong (a container without `/run/systemd`, a localhost tunnel).
+- **Under Moonruster the HelixPrint plugin is absent.** HelixScreen detects no plugin and runs
+  its no-plugin paths. On the printer it reads the process table and skips the install prompt
+  (`diag::moonraker_loads_python_addons`); a remote screen cannot tell, because Moonruster reports
+  itself as Moonraker, so it still offers. The plugin installer's `[helix_print]` section only adds a Moonruster
+  startup warning. Moonruster ports Moonraker's extension (agent) API, so an out-of-process
+  plugin could work there, but the plugin is a Python component today and that would be a
+  redesign. Moonruster measured about 10 MB more `MemAvailable` on a 115 MB CC1, so expect COSMOS users to try it.
+- **Plain API clients do not care which server answers.** Moonruster reports itself as
+  Moonraker `v0.11.0-3-g9e676eb`, API 1.5.0, and HelixScreen talks to it like any Moonraker.
+  Its `Server` header reads `Moonruster/<version>` if a bug report needs telling them apart.
+
 ## Notes
 
 - `scripts/yocto-docker.sh` reads the cosmos checkout from `$YOCTO_COSMOS` (default
   `~/Code/Printing/yocto-cosmos`) and the helixscreen tree from `$HELIX_SRC` (default: the
   script's own repo). From a worktree it also mounts the main tree so `lib/` symlinks resolve.
-- `-Wno-psabi` is on for every build (top of `Makefile`), so ARM psABI-transition notes do not
-  trip `-Werror`.
+- `-Wno-psabi` is on for the `yocto` target (top of `Makefile`), so ARM psABI-transition notes
+  from the Cortex-A7 hard-float cross build do not trip `-Werror`.

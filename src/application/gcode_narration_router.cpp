@@ -6,6 +6,7 @@
 #include "ui_panel_filament.h"
 
 #include "ams_backend.h"
+#include "ams_narration_matcher.h"
 #include "ams_state.h"
 #include "gcode_response_lines.h"
 #include "i_moonraker_client.h"
@@ -22,9 +23,9 @@ namespace helix {
 
 namespace {
 
-constexpr const char* NOTIFY_HANDLER_NAME = "gcode_narration_router";
+constexpr const char* kNotifyHandlerName = "gcode_narration_router";
 
-} // namespace
+}
 
 GcodeNarrationRouter::GcodeNarrationRouter(IMoonrakerAPI* api, IMoonrakerClient* client)
     : api_(api), client_(client) {
@@ -44,14 +45,14 @@ GcodeNarrationRouter::GcodeNarrationRouter(IMoonrakerAPI* api, IMoonrakerClient*
     // thread — the direct AmsState::set_narration_phase write is therefore
     // thread-safe with no second defer.
     client_->register_method_callback(
-        "notify_gcode_response", NOTIFY_HANDLER_NAME,
+        "notify_gcode_response", kNotifyHandlerName,
         lifetime_.bg_cb("GcodeNarrationRouter::on_notify",
                         [this](const nlohmann::json& msg) { on_notify_gcode_response(msg); }));
 }
 
 GcodeNarrationRouter::~GcodeNarrationRouter() {
     if (client_) {
-        client_->unregister_method_callback("notify_gcode_response", NOTIFY_HANDLER_NAME);
+        client_->unregister_method_callback("notify_gcode_response", kNotifyHandlerName);
     }
 }
 
@@ -93,18 +94,19 @@ void GcodeNarrationRouter::process_line(const std::string& line) {
     // Runs on the main thread (the ctor's lifetime_.bg_cb wrapper defers the
     // notify body to main), so these synchronous AmsState accesses are safe.
     auto* backend = AmsState::instance().get_backend();
-    if (!backend)
+    const INarrationMatcher* const matcher = backend ? backend->as<INarrationMatcher>() : nullptr;
+    if (!matcher)
         return;
 
     auto id =
-        prefixed ? backend->match_narration_phase(body) : backend->match_bare_narration_phase(body);
+        prefixed ? matcher->match_narration_phase(body) : matcher->match_bare_narration_phase(body);
     if (!id) {
         // Drift hint: a line the backend recognizes as its own but that matches
         // no phase is the fingerprint of an upstream rewording. The backend
         // decides what "its own" means — asking it is what makes the hint reach
         // the unprefixed lines, none of which contain the string "afc". Debug
         // level, and deduped so the interesting lines are greppable.
-        if (backend->is_narration_drift_candidate(body) && unmatched_logged_.insert(body).second) {
+        if (matcher->is_narration_drift_candidate(body) && unmatched_logged_.insert(body).second) {
             spdlog::debug("[GcodeNarration] no phase matched for '{}' — either the narration "
                           "wording changed upstream or this line has no phase in the template; "
                           "check match_narration_phase()/match_bare_narration_phase()",
@@ -113,17 +115,10 @@ void GcodeNarrationRouter::process_line(const std::string& line) {
         return;
     }
 
-    const auto op = AmsState::instance().get_active_step_operation();
-    const auto tmpl = backend->toolchange_phase_template(op);
-    for (size_t k = 0; k < tmpl.size(); ++k) {
-        if (tmpl[k].id == *id) {
-            spdlog::debug("[GcodeNarration] phase '{}' -> step {} ({})", *id, k, tmpl[k].label);
-            AmsState::instance().set_narration_phase(static_cast<int>(k), tmpl[k].label);
-            return;
-        }
-    }
-    // Matched a phase id the active operation's template doesn't contain — no
-    // index to advance to; leave the step subject untouched.
+    std::optional<int> heat_target_deci;
+    if (*id == AmsBackend::kHeatPhaseId)
+        heat_target_deci = matcher->narrated_heat_target_deci(body);
+    AmsState::instance().apply_narration_phase_id(*id, heat_target_deci);
 }
 
 void GcodeNarrationRouter::on_notify_gcode_response(const nlohmann::json& msg) {

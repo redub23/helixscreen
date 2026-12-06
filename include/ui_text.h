@@ -64,7 +64,7 @@ void ui_text_set_stroke(lv_obj_t* label, int32_t width, lv_color_t color, lv_opa
 /**
  * Apply a text transform to a label
  *
- * Currently supports "uppercase" which converts text to uppercase at render time.
+ * Supports "uppercase", which converts text to uppercase at render time.
  * Works with bind_text subject bindings and translations.
  *
  * @param label     Label widget
@@ -73,6 +73,22 @@ void ui_text_set_stroke(lv_obj_t* label, int32_t width, lv_color_t color, lv_opa
 void ui_text_apply_transform(lv_obj_t* label, const char* transform);
 
 namespace helix::ui {
+
+/**
+ * Whether @p font, through its fallback chain, has a real glyph for every
+ * character of @p text
+ *
+ * A character no font in the chain carries draws as a placeholder box, so text
+ * that fails this check shows up as tofu, and so does malformed UTF-8, which
+ * fails it too. Control characters (below U+0020) are layout, not glyphs, and
+ * always pass. Empty text passes; a null font cannot be asked, so it passes too.
+ *
+ * Pure over its arguments; it neither reads nor writes a widget.
+ *
+ * @param font Font the text is drawn with
+ * @param text UTF-8 text to check
+ */
+bool font_renders_text(const lv_font_t* font, const char* text);
 
 /**
  * Fit text into a width by replacing its middle with an ellipsis

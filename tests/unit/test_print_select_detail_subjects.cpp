@@ -5,16 +5,10 @@
  * @file test_print_select_detail_subjects.cpp
  * @brief Unit tests for print select detail view subject initialization
  *
- * Pre-print toggle state lives in PrePrintOptionsRenderer's per-option heap
- * subjects — the six fixed preprint_* subjects this file used to name were
- * retired in Phase 3.5 (ui_print_select_detail_view.h:618). What is pinned here
- * is the re-show reset: populate() re-initializes every option from
- * default_enabled, so opening a second file cannot inherit the first file's
- * toggles.
- *
- * Bug context for the defaults themselves: switches once defaulted to OFF in
- * XML, so is_option_disabled() returned true even when the user hadn't touched
- * them, triggering false modification warnings when printing without the plugin.
+ * Pre-print toggle state lives in PrePrintOptionsRenderer's per-option
+ * subjects. What is pinned here is the re-show reset: populate() re-initializes
+ * every option from default_enabled, so opening a second file cannot inherit
+ * the first file's toggles.
  *
  * Also covers the detail_mapping_ready skeleton-latch subject: 0 = chips not
  * authoritative (XML skeletons visible), 1 = authoritative chip state rendered.
@@ -22,17 +16,29 @@
  * viewer-parse readiness the print-start gate waits on.
  */
 
+#include "ui_button.h"
 #include "ui_callback_helpers.h"
 #include "ui_gcode_viewer.h"
+#include "ui_modal.h"
 #include "ui_pre_print_options_renderer.h"
 #include "ui_print_select_detail_view.h"
-#include "ui_subject_registry.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/ams_state_test_access.h"
+#include "../test_helpers/backend_user_edit.h"
 #include "../test_helpers/mock_bypass.h"
 #include "../test_helpers/mock_printer.h"
+#include "../test_helpers/widget_in_tree.h"
+#include "core/update_queue.h"
+#include "system/subject_registry.h"
+#if HELIX_HAS_PLUGINS
+#include "../test_helpers/plugin_host_test_support.h"
+#include "../test_helpers/print_select_detail_callbacks.h"
+#endif
+#include "../test_helpers/print_select_detail_view_test_access.h"
 #include "../test_helpers/printer_state_test_access.h"
+#include "../test_helpers/scoped_cache_dir.h"
+#include "../test_helpers/scoped_mock_ams.h"
 #include "../test_helpers/scoped_portrait_layout.h"
 #include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
@@ -41,18 +47,22 @@
 #include "ams_state.h"
 #include "ams_types.h"
 #include "app_globals.h"
+#include "core/subject.h"
 #include "gcode_ops_detector.h"
 #include "gcode_parser.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "moonraker_file_api.h"
 #include "pre_print_option.h"
 #include "preflight_validator.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
 #include "test_helpers/pre_print_option_sets.h"
 #include "theme_manager.h"
+#include "tool_state.h"
 #include "tools_used_cache.h"
 
-#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -61,28 +71,14 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
 
 using helix::test::make_skip_and_addon_set;
 
-// ============================================================================
 // Pre-print Option Subject Default Tests
-// ============================================================================
 
-// This used to be three TEST_CASEs that each declared their own local
-// lv_subject_t, initialized it, and read the value back — asserting LVGL's own
-// getter and nothing of ours. They named `preprint_bed_mesh` / `preprint_qgl` /
-// `preprint_timelapse`, the six fixed subjects retired in Phase 3.5
-// (ui_print_select_detail_view.h:618); toggle state has lived in
-// PrePrintOptionsRenderer's per-option heap subjects ever since, so the cases
-// could not have gone red no matter what the panel did.
-//
-// The default_enabled -> initial state rule is covered against the real renderer
-// in test_pre_print_options_renderer.cpp:142. What was NOT covered anywhere, and
-// is what these cases claimed to be about, is the reset-on-re-show contract:
 // populate() re-initializes every state subject from default_enabled, so opening
 // a second file cannot inherit the first file's toggles
 // (ui_pre_print_options_renderer.h:105).
@@ -115,44 +111,14 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     renderer.clear();
 }
 
-// ============================================================================
 // detail_mapping_ready skeleton latch (tools-used cache + scan readiness)
-// ============================================================================
 
 namespace {
 
-/// No-op stand-ins for the print_file_detail.xml event callbacks (normally
-/// registered by PrintSelectPanel's init_subjects). The XML references them
-/// at create() time; the handlers themselves don't matter to this subject.
-void detail_noop_cb(lv_event_t* /*e*/) {}
+using helix::test::detail_noop_cb;
+using helix::test::register_detail_callbacks;
 
-/// Per-test temp cache dir for HELIX_CACHE_DIR — keeps ToolsUsedCache disk
-/// state out of the real user cache. Saves/restores the env var so later
-/// tests in this binary are unaffected (tests share the process env).
-struct CacheDirGuard {
-    std::filesystem::path dir;
-    std::string prev_env_;
-    bool had_prev_ = false;
-    CacheDirGuard()
-        : dir(std::filesystem::temp_directory_path() /
-              ("detail_subjects_test_" + std::to_string(::getpid()))) {
-        std::filesystem::create_directories(dir);
-        if (const char* old = ::getenv("HELIX_CACHE_DIR")) {
-            prev_env_ = old;
-            had_prev_ = true;
-        }
-        ::setenv("HELIX_CACHE_DIR", dir.c_str(), 1);
-    }
-    ~CacheDirGuard() {
-        if (had_prev_) {
-            ::setenv("HELIX_CACHE_DIR", prev_env_.c_str(), 1);
-        } else {
-            ::unsetenv("HELIX_CACHE_DIR");
-        }
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-};
+using CacheDirGuard = helix::test::ScopedCacheDir;
 
 } // namespace
 
@@ -169,14 +135,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "[print_select][detail_view][subjects][pre_print_options][job_queue]") {
     CacheDirGuard guard;
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     PrinterStateTestAccess::set_option_set(get_printer_state(), make_skip_and_addon_set());
 
@@ -196,7 +155,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     // Saved states for a queued job: bed_mesh flipped off, timelapse flipped
     // on, plus an id no option set has ever defined.
-    view.seed_option_states({{"bed_mesh", false}, {"timelapse", true}, {"ghost_option", true}});
+    view.seed_option_states(
+        {"queued.gcode", {{"bed_mesh", false}, {"timelapse", true}, {"ghost_option", true}}});
     view.show("queued.gcode", "", "PLA");
     helix::ui::UpdateQueue::instance().drain();
 
@@ -226,14 +186,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "rows come from the macro analysis when the 
                  "[print_select][detail_view][pre_print_options][macro_rows]") {
     CacheDirGuard guard;
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     PrinterStateTestAccess::set_option_set(get_printer_state(), PrePrintOptionSet{});
 
@@ -278,14 +231,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "[print_select][detail_view][pre_print_options][macro_rows]") {
     CacheDirGuard guard;
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     const bool local_copies = GENERATE(true, false);
     CAPTURE(local_copies);
@@ -332,7 +278,40 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     lv_obj_t* const row = lv_obj_find_by_name(root, "option_tile_qgl");
     REQUIRE(row != nullptr);
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN) == !local_copies);
+    CHECK(lv_obj_is_hidden(row) == !local_copies);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "the detail view observes the printer it was handed",
+                 "[print_select][detail_view]") {
+    CacheDirGuard guard;
+    MockPrinter device;
+    device.state.set_helix_plugin_installed(false);
+    // One drain applies the setter, the next runs the observer it queued.
+    auto settle = [] {
+        helix::ui::UpdateQueue::instance().drain();
+        helix::ui::UpdateQueue::instance().drain();
+    };
+    get_printer_state().set_helix_plugin_installed(true);
+    settle();
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_subject_t* const available = lv_xml_get_subject(nullptr, "detail_gcode_rewrite_available");
+    REQUIRE(available != nullptr);
+    // No printer handed over yet reads as the plugin absent, whatever the app's says.
+    const int plugin_absent = lv_subject_get_int(available);
+    CHECK(plugin_absent == 0);
+
+    view.set_dependencies(&device.api, &device.state);
+    settle();
+    CHECK(lv_subject_get_int(available) == plugin_absent);
+
+    device.state.set_helix_plugin_installed(true);
+    settle();
+    CHECK(lv_subject_get_int(available) != plugin_absent);
+
+    get_printer_state().set_helix_plugin_installed(false);
+    settle();
 }
 
 // An open view follows the analysis as it lands, adding rows and dropping stale ones.
@@ -340,14 +319,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "an open detail view rebuilds its rows when 
                  "[print_select][detail_view][pre_print_options][macro_rows]") {
     CacheDirGuard guard;
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     PrinterStateTestAccess::set_option_set(get_printer_state(), PrePrintOptionSet{});
 
@@ -402,14 +374,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
 
     // The fixture doesn't init PrintSelectPanel, so the panel's XML callbacks
     // aren't registered — install no-ops before creating the detail view.
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
@@ -433,8 +398,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
     };
 
     SECTION("warmed cache: ready=1 and tools_used seeded before activation") {
-        helix::ToolsUsedCache warmer;
-        warmer.store("sub/flash.gcode", kSize, kMtime, {0, 2});
+        auto& warmer = helix::tools_used_cache();
+        warmer.store("sub/flash.gcode", {kSize, kMtime}, {0, 2});
 
         view.show("flash.gcode", "sub", "PLA", colors, {}, kSize, kMtime);
 
@@ -462,19 +427,17 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
     }
 
     SECTION("cache hit with NO palette keeps the skeleton until colors settle") {
-        // The K2 Plus regression. Moonraker reports filament_type for an
-        // OrcaSlicer file and no filament_colors at all, so show() gets an
-        // empty palette. The tools-used cache answers the OTHER question
-        // instantly, and readiness used to key off that alone — so the chips
-        // were published built from neutral stand-ins, rendering a grey dot
-        // pointing at the real lane color.
+        // Moonraker reports filament_type for an OrcaSlicer file and no
+        // filament_colors at all, so show() gets an empty palette, while the
+        // tools-used cache answers instantly. Chips published then would be
+        // neutral stand-ins, a grey dot pointing at the real lane color.
         //
-        // Readiness must now wait for the palette question too. "Settled", not
+        // Readiness waits for the palette question too. "Settled", not
         // "non-empty": with no API nothing can ever read the file, so the
         // degrade path settles it and the latch still opens rather than
         // hanging on the skeleton forever.
-        helix::ToolsUsedCache warmer;
-        warmer.store("sub/flash.gcode", kSize, kMtime, {0, 2});
+        auto& warmer = helix::tools_used_cache();
+        warmer.store("sub/flash.gcode", {kSize, kMtime}, {0, 2});
 
         view.show("flash.gcode", "sub", "PLA", /*filament_colors=*/{}, {}, kSize, kMtime);
 
@@ -495,8 +458,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
         // Guards the common path against the change above: metadata that
         // carried colors settles the palette question during show(), so a
         // re-print still renders final chips on the first frame.
-        helix::ToolsUsedCache warmer;
-        warmer.store("sub/flash.gcode", kSize, kMtime, {0, 2});
+        auto& warmer = helix::tools_used_cache();
+        warmer.store("sub/flash.gcode", {kSize, kMtime}, {0, 2});
 
         view.show("flash.gcode", "sub", "PLA", colors, {}, kSize, kMtime);
         REQUIRE(lv_subject_get_int(ready) == 1);
@@ -505,8 +468,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
     }
 
     SECTION("stale cache entry (mtime changed) is a miss") {
-        helix::ToolsUsedCache warmer;
-        warmer.store("sub/flash.gcode", kSize, kMtime, {0, 2});
+        auto& warmer = helix::tools_used_cache();
+        warmer.store("sub/flash.gcode", {kSize, kMtime}, {0, 2});
 
         view.show("flash.gcode", "sub", "PLA", colors, {}, kSize, kMtime + 1);
         REQUIRE(lv_subject_get_int(ready) == 0); // re-sliced file → skeleton
@@ -515,42 +478,44 @@ TEST_CASE_METHOD(LVGLUITestFixture, "detail_mapping_ready tracks cache seed and 
     }
 }
 
-// ============================================================================
 // print_file_detail.xml structure
-// ============================================================================
 
 namespace {
-// No fixture builds this root today. LVGLUITestFixture registers every
-// production component and initialises subjects first, so this should work;
-// if it returns null, the detail view's own subjects are not part of the
-// fixture's Phase 4 and this whole XML-structure approach is not viable.
+// LVGLUITestFixture registers every production component and initializes
+// subjects first, so the root builds; a null return means the detail view's
+// own subjects are not part of the fixture and this XML-structure approach
+// is not viable.
 lv_obj_t* make_detail_root(lv_obj_t* parent) {
     return static_cast<lv_obj_t*>(lv_xml_create(parent, "print_file_detail", nullptr));
 }
 } // namespace
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Sliced colors toggle sits outside the filament card",
+TEST_CASE_METHOD(LVGLUITestFixture, "Sliced colors toggle sits on the preview it recolors",
                  "[print_select][detail][xml]") {
-    // The toggle recolors the 3D preview, not the chips. Task 4 merges the two
-    // cards and the header cannot carry the toggle, the chevron and two icons
-    // at 480x272 — so the toggle must already live outside the card.
+    // The toggle recolors the 3D preview, not the chips, so it lives on the
+    // preview card and the options column carries no row for it.
     lv_obj_t* const root = make_detail_root(test_screen());
     REQUIRE(root != nullptr);
 
     lv_obj_t* const toggle = lv_obj_find_by_name(root, "sliced_colors_toggle");
     REQUIRE(toggle != nullptr);
+    CHECK(lv_obj_is_checkable(toggle));
 
-    lv_obj_t* const card = lv_obj_find_by_name(root, "filament_mapping_card");
-    REQUIRE(card != nullptr);
+    lv_obj_t* const preview = lv_obj_find_by_name(root, "detail_card");
+    lv_obj_t* const column = lv_obj_find_by_name(root, "options_section");
+    REQUIRE(preview != nullptr);
+    REQUIRE(column != nullptr);
 
-    // Walk up from the toggle: the filament card must not be an ancestor.
+    bool on_preview = false;
     for (lv_obj_t* p = lv_obj_get_parent(toggle); p != nullptr; p = lv_obj_get_parent(p)) {
-        CHECK(p != card);
+        on_preview = on_preview || p == preview;
+        CHECK(p != column);
     }
+    CHECK(on_preview);
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Sliced colors row is shown only while the live viewer is on screen",
+                 "Sliced colors toggle is shown only while the live viewer is on screen",
                  "[print_select][detail][xml]") {
     // The toggle sets detail_prefer_sliced_colors, which apply_preview_colors()
     // uses to choose which mappings feed the 3D gcode viewer. It reaches nothing
@@ -563,22 +528,15 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     //
     // Built through the real view rather than make_detail_root(): the two
     // subjects below are registered by PrintSelectDetailView::init_subjects(),
-    // so a bare lv_xml_create() finds the row but not the subjects driving it.
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    // so a bare lv_xml_create() finds the toggle but not the subjects driving it.
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
     lv_obj_t* const root = view.create(test_screen());
     REQUIRE(root != nullptr);
 
-    lv_obj_t* const row = lv_obj_find_by_name(root, "sliced_colors_row");
+    lv_obj_t* const row = lv_obj_find_by_name(root, "sliced_colors_toggle");
     REQUIRE(row != nullptr);
 
     lv_subject_t* const mode = lv_xml_get_subject(nullptr, "detail_gcode_viewer_mode");
@@ -596,95 +554,86 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // these three: a binding that is wrong in that direction hides the row
     // forever and would still pass a hidden-only test.
     set_state(0, 0);
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(row));
     set_state(1, 0); // viewer is the preview, but the thumbnail still covers it
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(row));
     set_state(0, 1); // a frame exists, but the viewer is not the active preview
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(row));
 
     // Both: the live viewer is what is on screen, the toggle recolours something
-    // visible, so the row is offered.
+    // visible, so the toggle is offered.
     set_state(1, 1);
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(row));
+
+    // Its checked state follows the preference both ways, so a reopened view
+    // (which resets the preference) never shows a stale "on".
+    lv_subject_t* const prefer = lv_xml_get_subject(nullptr, "detail_prefer_sliced_colors");
+    REQUIRE(prefer != nullptr);
+    lv_subject_set_int(prefer, 1);
+    process_lvgl(20);
+    CHECK(lv_obj_has_state(row, LV_STATE_CHECKED));
+    lv_subject_set_int(prefer, 0);
+    process_lvgl(20);
+    CHECK_FALSE(lv_obj_has_state(row, LV_STATE_CHECKED));
 
     // And it goes away again when the viewer does - the binding is reactive, not
     // a one-shot evaluated when the tree was built.
     set_state(0, 1);
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(row));
 
     view.hide();
     helix::ui::UpdateQueue::instance().drain();
     lv_timer_handler(); // the close callback runs on the next tick
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "prep time estimate line appears on the first open",
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "History rides the filename line: the last outcome's glyph, and the count "
+                 "after a completed print",
                  "[print_select][detail][xml]") {
-    // The line hides itself through preprint_estimate_visible, the int twin
-    // update_prep_time_label() writes beside the estimate string. The writer
-    // runs from on_activate(), so a real show() must publish a visible
-    // estimate with no option toggled and no direct subject write.
-    CacheDirGuard guard;
-
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
-
+    register_detail_callbacks();
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
     lv_obj_t* const root = view.create(test_screen());
     REQUIRE(root != nullptr);
-    // After create(): set_dependencies() forwards the printer state to the
-    // prep manager, which create() has just constructed.
-    view.set_dependencies(nullptr, &get_printer_state());
+    lv_obj_t* const row = lv_obj_find_by_name(root, "history_status_row");
+    lv_obj_t* const title = lv_obj_find_by_name(root, "detail_title_row");
+    lv_obj_t* const count = lv_obj_find_by_name(root, "history_count_label");
+    REQUIRE(row != nullptr);
+    REQUIRE(title != nullptr);
+    REQUIRE(count != nullptr);
+    // On the filename's own line, not a line of its own.
+    CHECK(lv_obj_get_parent(row) == title);
+    CHECK(lv_obj_get_parent(lv_obj_find_by_name(root, "detail_filename_label")) == title);
 
-    lv_obj_t* const line = lv_obj_find_by_name(root, "prep_time_estimate");
-    REQUIRE(line != nullptr);
-    lv_subject_t* const visible = lv_xml_get_subject(nullptr, "preprint_estimate_visible");
-    REQUIRE(visible != nullptr);
-
-    // Before the view is shown there is no estimate: 0 and hidden.
-    CHECK(lv_subject_get_int(visible) == 0);
-    CHECK(lv_obj_has_flag(line, LV_OBJ_FLAG_HIDDEN));
-
-    // First open. show() defers the push; the drain runs on_activate()
-    // -> update_prep_time_label() -> recalculate_estimate().
-    view.show("prep.gcode", "", "PLA");
-    helix::ui::UpdateQueue::instance().drain();
-    process_lvgl(20);
-
-    CHECK(lv_subject_get_int(visible) == 1);
-    CHECK_FALSE(lv_obj_has_flag(line, LV_OBJ_FLAG_HIDDEN));
-    CHECK(std::string(lv_label_get_text(line)).find("prep time") != std::string::npos);
-
-    // The binding is reactive in both directions, not a one-shot at build.
-    lv_subject_set_int(visible, 0);
-    process_lvgl(20);
-    CHECK(lv_obj_has_flag(line, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(row));
+    const struct {
+        FileHistoryStatus status;
+        const char* icon;
+        bool shows_count;
+    } outcomes[] = {
+        {FileHistoryStatus::CURRENTLY_PRINTING, "history_status_printing", false},
+        {FileHistoryStatus::COMPLETED, "history_status_completed", true},
+        {FileHistoryStatus::FAILED, "history_status_failed", false},
+        {FileHistoryStatus::CANCELLED, "history_status_canceled", false},
+    };
+    for (const auto& o : outcomes) {
+        view.update_history_status(o.status, 3);
+        INFO(o.icon);
+        CHECK_FALSE(lv_obj_is_hidden(row));
+        CHECK(lv_obj_is_hidden(count) == !o.shows_count);
+        if (o.shows_count) {
+            CHECK(std::string(lv_label_get_text(count)) == "3");
+        }
+        for (const auto& other : outcomes) {
+            CHECK(lv_obj_is_hidden(lv_obj_find_by_name(row, other.icon)) == (&other != &o));
+        }
+    }
+    view.update_history_status(FileHistoryStatus::NEVER_PRINTED, 0);
+    CHECK(lv_obj_is_hidden(row));
 
     view.hide();
     helix::ui::UpdateQueue::instance().drain();
     lv_timer_handler(); // the close callback runs on the next tick
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "History row lives in the metadata strip",
-                 "[print_select][detail][xml]") {
-    lv_obj_t* const root = make_detail_root(test_screen());
-    REQUIRE(root != nullptr);
-    lv_obj_t* const row = lv_obj_find_by_name(root, "history_status_row");
-    lv_obj_t* const strip = lv_obj_find_by_name(root, "detail_metadata_overlay");
-    REQUIRE(row != nullptr);
-    REQUIRE(strip != nullptr);
-    bool inside = false;
-    for (lv_obj_t* p = lv_obj_get_parent(row); p; p = lv_obj_get_parent(p)) {
-        inside = inside || p == strip;
-    }
-    CHECK(inside);
-    CHECK(std::string(lv_obj_get_name(lv_obj_get_parent(row))) == "detail_history_wrap");
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Print button sits outside the options scroll area",
@@ -698,60 +647,22 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Print button sits outside the options scrol
     for (lv_obj_t* p = lv_obj_get_parent(print); p; p = lv_obj_get_parent(p)) {
         CHECK(p != scroll);
     }
-    CHECK(lv_obj_has_flag(scroll, LV_OBJ_FLAG_SCROLLABLE));
+    CHECK(lv_obj_is_scrollable(scroll));
     // The fade must never take touches from the tiles under it.
     lv_obj_t* const cue = lv_obj_find_by_name(root, "detail_options_cue");
     REQUIRE(cue != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(cue, LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(cue));
 }
 
-// ============================================================================
-// filament_mismatch means MATERIAL, and only material
-// ============================================================================
+// Preflight keeps colour, material and an empty lane apart
 //
-// The subject print_file_detail.xml:303 binds the warning triangle's hidden flag
-// to. recompute_preflight() used to set it on ANY severity other than Ok, which
-// flattened three different problems into one lamp: an empty lane (which already
-// has empty_tools_warning), a material mismatch, and a colour mismatch - the
-// card-level colour alarm that was explicitly decided against, since the stacked
-// chip shows both colours side by side and its own surround says the rest.
-//
-// PreflightResult already separated them: has_block() is the empty lane,
-// has_advisory() is the material mismatch. Only this call site did not ask.
+// PreflightResult separates them: has_block() is the empty lane,
+// has_advisory() is the material mismatch, and a colour mismatch is neither.
 
-namespace {
-
-/// A started mock backend on AmsState, torn down on scope exit. AmsState is a
-/// singleton, so a test that installs a backend and walks away leaves it live for
-/// every test that runs after it. Mirrors MappingCardRenderFixture's wiring.
-struct ScopedAmsBackend {
-    helix::AmsBackendMock* backend = nullptr;
-
-    explicit ScopedAmsBackend(int slot_count) {
-        auto& ams = helix::AmsState::instance();
-        ams.init_subjects(false);
-        auto owned = std::make_unique<helix::AmsBackendMock>(slot_count);
-        backend = owned.get();
-        backend->set_operation_delay(0);
-        ams.set_backend(std::move(owned));
-        backend->start();
-    }
-
-    ~ScopedAmsBackend() {
-        helix::ui::UpdateQueue::instance().drain();
-        if (backend) {
-            backend->stop();
-        }
-        auto& ams = helix::AmsState::instance();
-        ams.clear_backends();
-        ams.deinit_subjects();
-    }
-};
-
-} // namespace
+using ScopedAmsBackend = helix::test::ScopedMockAms;
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "filament_mismatch is lit by a material mismatch and by nothing else",
+                 "Preflight tells a colour mismatch, a material mismatch and an empty lane apart",
                  "[print_select][detail_view][subjects][preflight][colour_mismatch]") {
     CacheDirGuard guard;
     // ONE lane, so the mapping cannot wander: with no colour match available the
@@ -759,14 +670,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // pairing it set up rather than one the seeding chose.
     ScopedAmsBackend ams(1);
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
@@ -785,88 +689,80 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         }
     } closer{view};
 
-    lv_subject_t* const triangle = lv_xml_get_subject(nullptr, "filament_mismatch");
-    lv_subject_t* const empty_warning = lv_xml_get_subject(nullptr, "empty_tools_warning");
-    REQUIRE(triangle != nullptr);
-    REQUIRE(empty_warning != nullptr);
-
     // A warmed tools-used cache is what makes recompute_preflight() run at all:
     // it is a no-op until either the viewer has parsed or a headless scan landed.
     constexpr size_t kSize = 4321;
     constexpr time_t kMtime = 8765;
-    helix::ToolsUsedCache warmer;
-    warmer.store("sub/one_tool.gcode", kSize, kMtime, {0});
+    auto& warmer = helix::tools_used_cache();
+    warmer.store("sub/one_tool.gcode", {kSize, kMtime}, {0});
 
     // T0 prints red PLA, per the slicer palette show() is handed.
     const std::vector<std::string> colors{"#FF0000"};
     const std::vector<std::string> materials{"PLA"};
 
-    // sync_external_identity deliberately drops SlotStatus (no real backend accepts a
+    // A slot write deliberately drops SlotStatus (no real backend accepts a
     // user-written status), so the empty case has to go through
     // force_slot_status - see ams_backend_mock.cpp:999.
     auto load_lane = [&ams](uint32_t rgb, const char* material, helix::SlotStatus status) {
         auto slot = ams.backend->get_slot_info(0);
         slot.color_rgb = rgb;
         slot.material = material;
-        ams.backend->sync_external_identity(0, slot);
+        helix::test::apply_edit(*ams.backend, 0, slot);
         ams.backend->force_slot_status(0, status);
     };
 
-    // Asserting the severity is load-bearing, not belt-and-braces: a result with
-    // NO checks at all leaves the subject at 0 and would pass the colour SECTION
-    // under both the old code and the new, proving nothing about either.
+    // Asserting the severity is load-bearing: a result with NO checks at all
+    // would pass the colour SECTION, proving nothing.
     auto only_severity = [&view](helix::ToolCheck::Severity expected) {
         const auto& checks = view.preflight_result().checks;
         REQUIRE(checks.size() == 1);
         REQUIRE(checks[0].severity == expected);
     };
 
-    SECTION("a colour-only mismatch leaves the triangle dark") {
+    SECTION("a colour-only mismatch is neither advisory nor block") {
         load_lane(0x0000FF, "PLA", helix::SlotStatus::LOADED); // right polymer, nowhere near red
         view.show("one_tool.gcode", "sub", "PLA", colors, materials, kSize, kMtime);
         view.recompute_preflight();
 
         only_severity(helix::ToolCheck::Severity::ColorMismatch);
-        CHECK(lv_subject_get_int(triangle) == 0);
-        CHECK(lv_subject_get_int(empty_warning) == 0);
+        CHECK_FALSE(view.preflight_result().has_advisory());
+        CHECK_FALSE(view.preflight_result().has_block());
     }
 
-    SECTION("a material mismatch lights it") {
+    SECTION("a material mismatch is advisory") {
         load_lane(0xFF0000, "PETG", helix::SlotStatus::LOADED); // exactly the file's colour
         view.show("one_tool.gcode", "sub", "PLA", colors, materials, kSize, kMtime);
         view.recompute_preflight();
 
         only_severity(helix::ToolCheck::Severity::MaterialMismatch);
-        CHECK(lv_subject_get_int(triangle) == 1);
-        CHECK(lv_subject_get_int(empty_warning) == 0);
+        CHECK(view.preflight_result().has_advisory());
+        CHECK_FALSE(view.preflight_result().has_block());
     }
 
-    SECTION("an empty lane is its own signal, not the triangle") {
+    SECTION("an empty lane blocks") {
         load_lane(0xFF0000, "PLA", helix::SlotStatus::EMPTY);
         view.show("one_tool.gcode", "sub", "PLA", colors, materials, kSize, kMtime);
         view.recompute_preflight();
 
         only_severity(helix::ToolCheck::Severity::EmptySlot);
-        CHECK(lv_subject_get_int(triangle) == 0);
-        CHECK(lv_subject_get_int(empty_warning) == 1); // the block, published separately
+        CHECK_FALSE(view.preflight_result().has_advisory());
+        CHECK(view.preflight_result().has_block());
     }
 
-    SECTION("a lane that satisfies the file lights nothing") {
-        // The complement. Without it a subject wired to a constant 0 would pass
-        // the two dark cases above and the empty case's triangle assertion too.
+    SECTION("a lane that satisfies the file raises nothing") {
+        // The complement: a result that always read "nothing" would pass the
+        // colour case above.
         load_lane(0xFF0000, "PLA", helix::SlotStatus::LOADED);
         view.show("one_tool.gcode", "sub", "PLA", colors, materials, kSize, kMtime);
         view.recompute_preflight();
 
         only_severity(helix::ToolCheck::Severity::Ok);
-        CHECK(lv_subject_get_int(triangle) == 0);
-        CHECK(lv_subject_get_int(empty_warning) == 0);
+        CHECK_FALSE(view.preflight_result().has_advisory());
+        CHECK_FALSE(view.preflight_result().has_block());
     }
 }
 
-// ============================================================================
 // One card, one gate
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture, "One filament card, titled FILAMENTS, with the tap chevron",
                  "[print_select][detail][xml]") {
@@ -879,65 +775,31 @@ TEST_CASE_METHOD(LVGLUITestFixture, "One filament card, titled FILAMENTS, with t
 
     lv_obj_t* const card = lv_obj_find_by_name(root, "filament_mapping_card");
     REQUIRE(card != nullptr);
-    // Chrome absorbed from the retired card: the tap cue and the empty-lane
-    // warning, plus the mismatch icon this card already had.
+    // The tap cue stays in the header.
     CHECK(lv_obj_find_by_name(card, "color_card_remap_chevron") != nullptr);
 
-    // The two header lamps must not be the same lamp. While they lived in
-    // mutually exclusive cards a user could never see both at once; one card
-    // puts them adjacent in the same row, and two identical amber triangles
-    // report "something is wrong" twice without saying which thing. An empty
-    // lane BLOCKS the print, a material mismatch only advises, and the app's
-    // canonical severity mapping (ui_preflight_check_modal.cpp severity_visual)
-    // already draws them close/danger and alert/warning respectively.
-    //
-    // The icon widget is an lv_label holding the glyph's codepoint, so this
-    // compares what is actually drawn rather than the XML attribute that asked
-    // for it - a src that silently failed to resolve would fall back and be
-    // caught here too.
-    lv_obj_t* const mismatch = lv_obj_find_by_name(card, "filament_mismatch_icon");
-    lv_obj_t* const empty_lane = lv_obj_find_by_name(card, "empty_tools_warning_icon");
-    REQUIRE(mismatch != nullptr);
-    REQUIRE(empty_lane != nullptr);
+    // The chips' outlines carry the mismatch and empty-lane warnings, so the
+    // header holds no lamp for either.
+    CHECK(lv_obj_find_by_name(card, "filament_mismatch_icon") == nullptr);
+    CHECK(lv_obj_find_by_name(card, "empty_tools_warning_icon") == nullptr);
 
-    const char* const mismatch_glyph = lv_label_get_text(mismatch);
-    const char* const empty_glyph = lv_label_get_text(empty_lane);
-    REQUIRE(mismatch_glyph != nullptr);
-    REQUIRE(empty_glyph != nullptr);
-    CHECK(std::string(mismatch_glyph) != std::string(empty_glyph));
-
-    // And they differ in colour too, so the pair stays distinguishable to a
-    // reader who cannot tell the two small glyphs apart at 480x272.
-    CHECK_FALSE(lv_color_eq(lv_obj_get_style_text_color(mismatch, LV_PART_MAIN),
-                            lv_obj_get_style_text_color(empty_lane, LV_PART_MAIN)));
+    // The chips have their own row component inside the measured container.
+    lv_obj_t* const rows = lv_obj_find_by_name(card, "filament_mapping_rows");
+    REQUIRE(rows != nullptr);
+    CHECK(lv_obj_find_by_name(rows, "filament_chips") != nullptr);
 }
 
-// The two surfaces used to disagree about exactly one state.
 // FilamentMappingCard::should_show() hides the card for a single-lane print
-// with bypass engaged - a K2 Plus user read a chip as "this maps to lane 2",
-// tapped it to confirm, and printed off the bypass spool. But
-// render_authoritative_chips() computed the SECOND surface as
-// `!mapping_visible && swatches_card_visible_for(...)`, and that rule is TRUE
-// for one tool on any multi-slot printer. Hiding one surface therefore SHOWED
-// the other, and the chips the incident was about stayed on screen anyway.
-// One card behind one predicate leaves nothing to disagree with.
+// with bypass engaged: a chip there reads as "this maps to lane 2", and the job
+// prints off the bypass spool.
 TEST_CASE_METHOD(LVGLUITestFixture, "A bypassed single-lane print renders no filament chip at all",
                  "[print_select][detail_view][subjects][bypass]") {
     CacheDirGuard guard;
-    // FOUR lanes on purpose. The retired rule asked only "multi-slot printer
-    // AND at least one tool referenced", so a multi-slot backend is what made
-    // the second surface appear for this one-tool file. A single-slot backend
-    // would hide it for an unrelated reason and prove nothing about bypass.
+    // FOUR lanes on purpose: a single-slot backend would hide the card for an
+    // unrelated reason and prove nothing about bypass.
     ScopedAmsBackend ams(4);
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
@@ -959,8 +821,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A bypassed single-lane print renders no fil
     // the visibility rules did.
     constexpr size_t kSize = 999;
     constexpr time_t kMtime = 1111;
-    helix::ToolsUsedCache warmer;
-    warmer.store("sub/bypass_one.gcode", kSize, kMtime, {0});
+    auto& warmer = helix::tools_used_cache();
+    warmer.store("sub/bypass_one.gcode", {kSize, kMtime}, {0});
 
     // THREE palette entries against ONE used tool, deliberately. The card
     // decides visibility from print_lane_requirement(), which prefers the used
@@ -990,11 +852,11 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A bypassed single-lane print renders no fil
 
         CHECK(lv_subject_get_int(visible) == 0);
         CHECK(lv_subject_get_int(remappable) == 0);
-        CHECK(lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN));
-        // The teeth. "top_band" is a child of filament_swatch and of nothing
-        // else in the tree, so finding one anywhere under the detail root means
-        // a chip was drawn. The retired swatch renderer drew exactly one here.
-        CHECK(lv_obj_find_by_name(root, "top_band") == nullptr);
+        CHECK(lv_obj_is_hidden(card));
+        // The teeth. "filament_chip_0" is the first chip the card's repeat
+        // builds, so finding one anywhere under the detail root means a chip
+        // was drawn.
+        CHECK(lv_obj_find_by_name(root, "filament_chip_0") == nullptr);
     }
 
     SECTION("same file WITHOUT bypass: the one card renders its chip") {
@@ -1005,18 +867,107 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A bypassed single-lane print renders no fil
         view.show("bypass_one.gcode", "sub", "PLA", palette, materials, kSize, kMtime);
 
         CHECK(lv_subject_get_int(visible) == 1);
-        CHECK_FALSE(lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN));
-        CHECK(lv_obj_find_by_name(root, "top_band") != nullptr);
+        CHECK_FALSE(lv_obj_is_hidden(card));
+        CHECK(lv_obj_find_by_name(root, "filament_chip_0") != nullptr);
     }
 }
 
+// The card's visibility reads the AMS slot count, so slots that land after
+// show() (a detail opened during startup discovery or a backend reconnect) must
+// re-decide it, not only repaint the chips of a card that stays hidden.
+TEST_CASE_METHOD(LVGLUITestFixture, "AMS slots landing after show() reveal the mapping card",
+                 "[print_select][detail_view][subjects][filament_mapping]") {
+    CacheDirGuard guard;
+    register_detail_callbacks();
+
+    // The view observes AmsState's slots version from init_subjects(), so the
+    // subjects exist before any backend does.
+    helix::AmsState::instance().init_subjects(true);
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+
+    constexpr size_t kSize = 777;
+    constexpr time_t kMtime = 3333;
+    helix::tools_used_cache().store("sub/late_slots.gcode", {kSize, kMtime}, {0});
+    const std::vector<std::string> palette{"#FF0000"};
+    const std::vector<std::string> materials{"PLA"};
+    lv_subject_t* const visible = lv_xml_get_subject(nullptr, "filament_mapping_visible");
+    REQUIRE(visible != nullptr);
+
+    std::optional<ScopedAmsBackend> ams;
+    struct CloseOnExit {
+        helix::ui::PrintSelectDetailView& v;
+        ~CloseOnExit() {
+            v.hide();
+            helix::ui::UpdateQueue::instance().drain();
+            lv_timer_handler();
+        }
+    } closer{view};
+
+    // No backend yet: a single-tool file on what looks like a single extruder
+    // with no filament system, so the card shows what is loaded, not a mapping.
+    view.show("late_slots.gcode", "sub", "PLA", palette, materials, kSize, kMtime);
+    REQUIRE(lv_subject_get_int(visible) == 1);
+    REQUIRE(view.get_filament_mappings().empty());
+
+    // A four-lane backend comes up: one used tool is now worth mapping.
+    ams.emplace(4);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(lv_subject_get_int(helix::AmsState::instance().get_slot_count_subject()) == 4);
+    CHECK(lv_subject_get_int(visible) == 1);
+    CHECK(lv_obj_find_by_name(root, "filament_chip_0") != nullptr);
+    // Decided afresh, so the one used tool is seeded onto a lane.
+    const auto mappings = view.get_filament_mappings();
+    REQUIRE(mappings.size() == 1);
+    CHECK(mappings[0].tool_index == 0);
+}
+
+// The other direction: slot state that arrives later can also take the card
+// away. Bypass engaging after show() hides a single-lane print's lane mapping.
+TEST_CASE_METHOD(LVGLUITestFixture, "Bypass engaging after show() hides the mapping card",
+                 "[print_select][detail_view][subjects][filament_mapping][bypass]") {
+    CacheDirGuard guard;
+    ScopedAmsBackend ams(4);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    register_detail_callbacks();
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    struct CloseOnExit {
+        helix::ui::PrintSelectDetailView& v;
+        ~CloseOnExit() {
+            v.hide();
+            helix::ui::UpdateQueue::instance().drain();
+            lv_timer_handler();
+        }
+    } closer{view};
+
+    constexpr size_t kSize = 778;
+    constexpr time_t kMtime = 3334;
+    helix::tools_used_cache().store("sub/late_bypass.gcode", {kSize, kMtime}, {0});
+    lv_subject_t* const visible = lv_xml_get_subject(nullptr, "filament_mapping_visible");
+    REQUIRE(visible != nullptr);
+
+    view.show("late_bypass.gcode", "sub", "PLA", {"#FF0000"}, {"PLA"}, kSize, kMtime);
+    REQUIRE(lv_subject_get_int(visible) == 1);
+
+    REQUIRE(helix::test::unload_for_bypass(*ams.backend));
+    REQUIRE(ams.backend->enable_bypass().success());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(helix::AmsState::instance().any_bypass_active());
+    CHECK(lv_subject_get_int(visible) == 0);
+    CHECK(lv_obj_find_by_name(root, "filament_chip_0") == nullptr);
+}
+
 // The chevron and the card's clickable flag both read color_card_remappable,
-// and it is now published from the same call that publishes the card's
-// visibility. This walks the whole `card_visible && remap available`
-// truth table, because each half fails in its own way: without the first, a
-// hidden card lights a chevron pointing at chips nobody can see (the state the
-// retired second surface used to draw); without the second, a card on a backend
-// with no remap picker cues a tap it would silently drop.
+// published with the card's visibility. This walks the whole `card_visible &&
+// remap available` truth table: without the first, a hidden card lights a chevron
+// pointing at chips nobody can see; without the second, a card on a backend with
+// no remap picker cues a tap it would silently drop.
 TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the backend",
                  "[print_select][detail_view][subjects][remap]") {
     CacheDirGuard guard;
@@ -1024,17 +975,11 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the ba
     // so a one-tool file is not what decides visibility in any section below.
     ScopedAmsBackend ams(4);
 
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
+    view.set_analysis_dependencies(nullptr, &get_printer_state());
     lv_obj_t* const root = view.create(test_screen());
     REQUIRE(root != nullptr);
 
@@ -1049,9 +994,9 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the ba
 
     constexpr size_t kSize = 2468;
     constexpr time_t kMtime = 1357;
-    helix::ToolsUsedCache warmer;
-    warmer.store("sub/two_tools.gcode", kSize, kMtime, {0, 1});
-    warmer.store("sub/no_palette.gcode", kSize, kMtime, {0});
+    auto& warmer = helix::tools_used_cache();
+    warmer.store("sub/two_tools.gcode", {kSize, kMtime}, {0, 1});
+    warmer.store("sub/no_palette.gcode", {kSize, kMtime}, {0});
 
     lv_subject_t* const visible = lv_xml_get_subject(nullptr, "filament_mapping_visible");
     lv_subject_t* const remappable = lv_xml_get_subject(nullptr, "color_card_remappable");
@@ -1093,8 +1038,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the ba
         REQUIRE(help != nullptr);
         CHECK_FALSE(lv_obj_has_state(card, LV_STATE_DISABLED));
         CHECK_FALSE(lv_obj_has_state(help, LV_STATE_DISABLED));
-        CHECK(lv_obj_has_flag(help, LV_OBJ_FLAG_CLICKABLE));
-        CHECK_FALSE(lv_obj_has_flag(help, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_clickable(help));
+        CHECK_FALSE(lv_obj_is_hidden(help));
     }
 
     SECTION("GcodeRewrite with the plugin: chevron lit, nothing greyed or explained") {
@@ -1150,61 +1095,29 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the ba
         CHECK(lv_subject_get_int(help_visible) == 0);
     }
 
-    SECTION("a firmware-table remap is never warned that the job file gets rewritten") {
-        // The degraded-history advisory only makes sense for a GcodeRewrite
-        // remap, which prints a modified copy and needs the plugin to put the
-        // original name back. A backend with its own picker routes in firmware
-        // and never touches the file, so an old Moonraker costs it nothing - and
-        // the modal behind this cue would tell its user the file is rewritten,
-        // which on that printer does not happen.
-        ams.backend->set_snapmaker_mode(true);
-        lv_subject_set_int(
-            get_printer_state().versions_state().get_moonraker_history_degraded_subject(), 1);
+    SECTION("a job-file rewrite warns from the handed printer's Moonraker, not the app's") {
+        MockPrinter device;
+        device.state.set_helix_plugin_installed(true);
+        helix::ui::UpdateQueue::instance().drain();
+        lv_subject_set_int(device.state.versions_state().get_moonraker_history_degraded_subject(),
+                           1);
+        view.set_analysis_dependencies(&device.api, &device.state);
+        ams.backend->set_remap_strategy(helix::AmsBackend::RemapStrategy::GcodeRewrite);
         view.show("two_tools.gcode", "sub", "PLA", two_colors, two_materials, kSize, kMtime);
 
         REQUIRE(view.current_remap_block() == helix::printer::RemapBlock::None);
-        CHECK(lv_subject_get_int(remappable) == 1);
-        CHECK(lv_subject_get_int(help_visible) == 0);
+        CHECK(lv_subject_get_int(help_visible) == 1);
 
-        lv_subject_set_int(
-            get_printer_state().versions_state().get_moonraker_history_degraded_subject(), 0);
-    }
-
-    SECTION("card shown on a backend with a picker: chevron lit") {
-        // Snapmaker U1 shape - mapping not editable inline, but the backend has
-        // a native remap picker, so current_remap_block() is None. The known
-        // positive: without it the zeros below could be a subject nothing ever
-        // sets.
-        ams.backend->set_snapmaker_mode(true);
-        view.show("two_tools.gcode", "sub", "PLA", two_colors, two_materials, kSize, kMtime);
-
-        CHECK(lv_subject_get_int(visible) == 1);
-        CHECK(lv_subject_get_int(remappable) == 1);
-        CHECK(lv_obj_find_by_name(root, "top_band") != nullptr);
-    }
-
-    SECTION("card hidden on that same backend: chevron dark") {
-        // Same backend, same picker - only the card is gone, because an empty
-        // palette leaves the card with no tool to map. The chevron must follow
-        // the card, not the backend.
-        ams.backend->set_snapmaker_mode(true);
-        view.show("no_palette.gcode", "sub", "PLA", {}, {}, kSize, kMtime);
-
-        CHECK(lv_subject_get_int(visible) == 0);
-        CHECK(lv_subject_get_int(remappable) == 0);
-        CHECK(lv_obj_find_by_name(root, "top_band") == nullptr);
+        view.hide();
+        helix::ui::UpdateQueue::instance().drain();
+        view.set_analysis_dependencies(nullptr, &get_printer_state());
     }
 
     SECTION("card shown on a backend with no picker: chevron dark") {
-        // The other half. A backend with no remap route at all - ACE, or a
+        // A backend with no remap route at all - ACE, or a
         // single-extruder printer with no AMS - still makes the card worth
         // showing, because the chips say which lane each tool resolves to. A tap
         // opens nothing and must not be advertised.
-        //
-        // Declared explicitly. The plain mock used to answer RemapStrategy::None
-        // for every non-Snapmaker mode, which is what made this case free - and
-        // also what left the picker unreachable under --test for the five
-        // backends that really do declare Native.
         ams.backend->set_remap_strategy(helix::AmsBackend::RemapStrategy::None);
         view.show("two_tools.gcode", "sub", "PLA", two_colors, two_materials, kSize, kMtime);
 
@@ -1213,72 +1126,250 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The tap chevron tracks the card, and the ba
         CHECK(view.current_remap_block() == helix::printer::RemapBlock::NoStrategy);
         CHECK(lv_subject_get_int(visible) == 1);
         CHECK(lv_subject_get_int(remappable) == 0);
-        CHECK(lv_obj_find_by_name(root, "top_band") != nullptr);
+        CHECK(lv_obj_find_by_name(root, "filament_chip_0") != nullptr);
     }
 }
 
-// One tap, one picker. The merged card inherits FilamentMappingCard::create()'s
-// own CLICKED handler; the retired second card carried its own
-// lv_obj_add_event_cb, and moving THAT onto this widget as well would leave two
-// handlers on one object. LVGL fires every matching handler, so a single tap
-// would call the remap opener twice - which on a live screen is the picker
-// opening over itself. Pinned because the obvious way to "move the tap handler
-// to the surviving card" is exactly the way that breaks it.
-TEST_CASE_METHOD(LVGLUITestFixture, "A tap on the filament card opens the remap picker once",
-                 "[print_select][detail_view][remap]") {
+TEST_CASE_METHOD(LVGLUITestFixture, "A chip tap runs the card's remap gate",
+                 "[print_select][detail_view][remap][filament_mapping][chip_tap]") {
     CacheDirGuard guard;
     ScopedAmsBackend ams(4);
-    // Snapmaker U1 shape: the only mock configuration where a tap is meant to
-    // reach the opener at all (current_remap_block() gates on the backend's
-    // remap strategy).
-    ams.backend->set_snapmaker_mode(true);
-
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
+    view.set_analysis_dependencies(nullptr, &get_printer_state());
     lv_obj_t* const root = view.create(test_screen());
     REQUIRE(root != nullptr);
-
     struct CloseOnExit {
         helix::ui::PrintSelectDetailView& v;
         ~CloseOnExit() {
             v.hide();
             helix::ui::UpdateQueue::instance().drain();
-            lv_timer_handler(); // the close callback runs on the next tick
+            lv_timer_handler();
         }
     } closer{view};
 
     int opens = 0;
     view.set_on_remap_requested([&opens]() { ++opens; });
 
-    constexpr size_t kSize = 1122;
-    constexpr time_t kMtime = 3344;
-    helix::ToolsUsedCache warmer;
-    warmer.store("sub/two_tools.gcode", kSize, kMtime, {0, 1});
-    view.show("two_tools.gcode", "sub", "PLA", {"#FF0000", "#00FF00"}, {"PLA", "PETG"}, kSize,
-              kMtime);
+    constexpr size_t kSize = 1123;
+    constexpr time_t kMtime = 3345;
+    helix::tools_used_cache().store("sub/chip_tap.gcode", {kSize, kMtime}, {0, 1});
+    ams.backend->set_remap_strategy(helix::AmsBackend::RemapStrategy::GcodeRewrite);
 
-    lv_obj_t* const card = lv_obj_find_by_name(root, "filament_mapping_card");
-    REQUIRE(card != nullptr);
-    // The card is on screen and says it can be tapped - otherwise a count of 1
-    // below could mean "one handler" or "the guard swallowed the second".
-    REQUIRE(lv_subject_get_int(lv_xml_get_subject(nullptr, "color_card_remappable")) == 1);
+    auto show_and_tap = [&] {
+        helix::ui::UpdateQueue::instance().drain();
+        view.show("chip_tap.gcode", "sub", "PLA", {"#FF0000", "#00FF00"}, {"PLA", "PETG"}, kSize,
+                  kMtime);
+        lv_obj_t* const chip = lv_obj_find_by_name(root, "filament_chip_1");
+        REQUIRE(chip != nullptr);
+        lv_obj_send_event(chip, LV_EVENT_CLICKED, nullptr);
+        helix::ui::UpdateQueue::instance().drain();
+    };
+    auto picker_open = [] {
+        return lv_obj_find_by_name(lv_screen_active(), "filament_picker_card") != nullptr;
+    };
 
-    lv_obj_send_event(card, LV_EVENT_CLICKED, nullptr);
-    CHECK(opens == 1);
+    SECTION("job rewrite: the chip opens the full mapping modal, no dropdown") {
+        // A stored pick is printed only by the modal's own apply, never by Print.
+        get_printer_state().set_helix_plugin_installed(true);
+        helix::ui::UpdateQueue::instance().drain();
+        view.show("chip_tap.gcode", "sub", "PLA", {"#FF0000", "#00FF00"}, {"PLA", "PETG"}, kSize,
+                  kMtime);
+        const auto before = view.get_filament_mappings();
+        lv_obj_t* const chip = lv_obj_find_by_name(root, "filament_chip_1");
+        REQUIRE(chip != nullptr);
+        lv_obj_send_event(chip, LV_EVENT_CLICKED, nullptr);
+        helix::ui::UpdateQueue::instance().drain();
+        REQUIRE(view.current_remap_block() == helix::printer::RemapBlock::None);
+        CHECK_FALSE(picker_open());
+        CHECK(opens == 1);
+        const auto after = view.get_filament_mappings();
+        REQUIRE(after.size() == before.size());
+        for (size_t i = 0; i < after.size(); ++i) {
+            CHECK(after[i].mapped_slot == before[i].mapped_slot);
+            CHECK(after[i].is_auto == before[i].is_auto);
+            CHECK_FALSE(after[i].user_picked);
+        }
+    }
+
+    SECTION("the printer's table or a pre-print send: the chip's dropdown opens") {
+        const auto strategy = GENERATE(helix::AmsBackend::RemapStrategy::Native,
+                                       helix::AmsBackend::RemapStrategy::PrePrintSend);
+        ams.backend->set_remap_strategy(strategy);
+        show_and_tap();
+        REQUIRE(view.current_remap_block() == helix::printer::RemapBlock::None);
+        CHECK(picker_open());
+        CHECK(ModalStack::instance().top_dialog() == nullptr);
+        // The chip, not the card: the full modal's opener is not called.
+        CHECK(opens == 0);
+
+        // The view going away, even only for a blanked screen, closes the dropdown.
+        view.on_deactivating(DeactivateReason::Suspended);
+        helix::ui::UpdateQueue::instance().drain();
+        lv_timer_handler();
+        CHECK_FALSE(picker_open());
+    }
+
+    SECTION("plugin missing: the help modal, and no dropdown") {
+        get_printer_state().set_helix_plugin_installed(false);
+        show_and_tap();
+        REQUIRE(view.current_remap_block() == helix::printer::RemapBlock::NeedsPlugin);
+        CHECK_FALSE(picker_open());
+        CHECK(ModalStack::instance().top_dialog() != nullptr);
+        CHECK(opens == 0);
+    }
+
+    SECTION("plugin probe unfinished: nothing at all") {
+        show_and_tap();
+        REQUIRE(view.current_remap_block() == helix::printer::RemapBlock::Probing);
+        CHECK_FALSE(picker_open());
+        CHECK(ModalStack::instance().top_dialog() == nullptr);
+        CHECK(opens == 0);
+    }
 }
 
-// ============================================================================
+// The details row names what the print uses, not T0: an OrcaSlicer file whose
+// palette is ABS;ABS;ABS;ABS;ABS-GF and that prints only with T4
+// (assets/test_gcodes/ssr_heat_sink_orca.gcode).
+TEST_CASE_METHOD(LVGLUITestFixture, "The details row's material follows the used tools",
+                 "[print_select][detail_view][filament_chip]") {
+    CacheDirGuard guard;
+    register_detail_callbacks();
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    struct CloseOnExit {
+        helix::ui::PrintSelectDetailView& v;
+        ~CloseOnExit() {
+            v.hide();
+            helix::ui::UpdateQueue::instance().drain();
+            lv_timer_handler();
+        }
+    } closer{view};
+
+    helix::Subject material{};
+    char material_buf[64] = "ABS";
+    material.init_string(material_buf, nullptr, sizeof(material_buf), "ABS");
+    view.set_material_text_subject(&material);
+    const auto text = [&material] { return std::string(lv_subject_get_string(&material)); };
+
+    // No scan answer cached, so the used tools are not known at show().
+    view.show("ssr_heat_sink_orca.gcode", "sub", "ABS",
+              {"#FFFFFF", "#000000", "#00FFFF", "#DFDFDF", "#363636"},
+              {"ABS", "ABS", "ABS", "ABS", "ABS-GF"}, 4242, 5151);
+    CHECK(text() == "ABS, ABS-GF");
+
+    PrintSelectDetailViewTestAccess::render_authoritative_chips(view, {4},
+                                                                /*refresh_card_from_palette=*/true);
+    CHECK(text() == "ABS-GF");
+
+    // The panel's own write (a late metadata fetch) does not outlast the view.
+    lv_subject_set_string(&material, "ABS");
+    view.publish_material_text();
+    CHECK(text() == "ABS-GF");
+
+    view.set_material_text_subject(nullptr);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "No filament system: the loaded chip shows and a tap opens nothing",
+                 "[print_select][detail_view][filament_mapping][chip_tap][loaded]") {
+    CacheDirGuard guard;
+    register_detail_callbacks();
+    auto& ams = helix::AmsState::instance();
+    ams.init_subjects(true);
+    ams.clear_backends();
+    helix::ToolState::instance().deinit_subjects();
+    helix::ToolState::instance().init_subjects(false);
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json::array({"extruder", "heater_bed", "gcode_move"}));
+    helix::ToolState::instance().init_tools(hw);
+    get_printer_state().set_helix_plugin_installed(true);
+
+    // A backend that presents no filament system (a K2 with no CFS) still has
+    // a remap strategy of its own; the loaded chips must not offer it.
+    struct ExternalSpoolOnlyMock : helix::AmsBackendMock {
+        ExternalSpoolOnlyMock() : helix::AmsBackendMock(4) {}
+        [[nodiscard]] helix::AmsSystemInfo get_system_info() const override {
+            helix::AmsSystemInfo info = helix::AmsBackendMock::get_system_info();
+            info.external_spool_only = true;
+            return info;
+        }
+    };
+    SECTION("no backend") {}
+    SECTION("a backend presenting no filament system") {
+        auto owned = std::make_unique<ExternalSpoolOnlyMock>();
+        owned->set_operation_delay(0);
+        owned->set_remap_strategy(helix::AmsBackend::RemapStrategy::GcodeRewrite);
+        auto* backend = owned.get();
+        ams.set_backend(std::move(owned));
+        backend->start();
+        ams.sync_from_backend();
+        helix::ui::UpdateQueue::instance().drain();
+        REQUIRE(ams.get_backend() != nullptr);
+    }
+    REQUIRE_FALSE(ams.is_available());
+    // Seeded after the backend: registering one starts its lanes, the bypass
+    // lane included, from nothing.
+    helix::SlotInfo spool;
+    spool.material = "PLA";
+    spool.color_rgb = 0xFF0000;
+    helix::AmsStateTestAccess::seed_external_spool(spool);
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    struct CloseOnExit {
+        helix::ui::PrintSelectDetailView& v;
+        ~CloseOnExit() {
+            v.hide();
+            helix::ui::UpdateQueue::instance().drain();
+            lv_timer_handler();
+            helix::AmsState::instance().clear_external_spool_info();
+            if (auto* backend = helix::AmsState::instance().get_backend()) {
+                backend->stop();
+            }
+            helix::AmsState::instance().clear_backends();
+            helix::ToolState::instance().deinit_subjects();
+        }
+    } closer{view};
+
+    int opens = 0;
+    view.set_on_remap_requested([&opens]() { ++opens; });
+    constexpr size_t kSize = 1124;
+    constexpr time_t kMtime = 3346;
+    helix::tools_used_cache().store("sub/loaded.gcode", {kSize, kMtime}, {0});
+    view.show("loaded.gcode", "sub", "PETG", {"#FF0000"}, {"PETG"}, kSize, kMtime);
+    helix::ui::UpdateQueue::instance().drain();
+
+    REQUIRE(lv_subject_get_int(lv_xml_get_subject(nullptr, "filament_mapping_visible")) == 1);
+    // No caret: the chip offers no remap.
+    CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "color_card_remappable")) == 0);
+    CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "filament_chip_0_slot_state")) == 1);
+    CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "filament_chip_0_severity")) == 2);
+
+    lv_obj_t* const chip = lv_obj_find_by_name(root, "filament_chip_0");
+    REQUIRE(chip != nullptr);
+    lv_obj_send_event(chip, LV_EVENT_CLICKED, nullptr);
+    lv_obj_send_event(lv_obj_find_by_name(root, "filament_mapping_card"), LV_EVENT_CLICKED,
+                      nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(lv_obj_find_by_name(lv_screen_active(), "filament_picker_card") == nullptr);
+    CHECK(ModalStack::instance().top_dialog() == nullptr);
+    CHECK(opens == 0);
+
+    // A spool edit re-judges the chip while the view is open.
+    spool.material = "PETG";
+    helix::AmsStateTestAccess::seed_external_spool(spool);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "filament_chip_0_severity")) == 0);
+}
+
 // Start-blocked reason (prestonbrown/helixscreen#1395)
-// ============================================================================
 //
 // The Print button's disabled state binds print_select_can_print (owned by
 // PrintSelectPanel), and the reason label beside it binds
@@ -1294,18 +1385,17 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // bindings resolve these production names in whatever test builds that
     // view next. A stack subject here dangles for that test (SIGSEGV adding
     // an observer to the dead subject).
-    static lv_subject_t can_print;
-    lv_subject_init_int(&can_print, 0);
+    static helix::Subject can_print;
+    can_print.init_int(0);
     lv_xml_register_subject(nullptr, "print_select_can_print", &can_print);
 
-    static lv_subject_t button_mode;
-    lv_subject_init_int(&button_mode, 0);
+    static helix::Subject button_mode;
+    button_mode.init_int(0);
     lv_xml_register_subject(nullptr, "print_select_button_mode", &button_mode);
 
     static char reason_buf[96];
-    static lv_subject_t reason;
-    lv_subject_init_string(&reason, reason_buf, nullptr, sizeof(reason_buf),
-                           "Printing: start after this job");
+    static helix::Subject reason;
+    reason.init_string(reason_buf, nullptr, sizeof(reason_buf), "Printing: start after this job");
     lv_xml_register_subject(nullptr, "print_select_blocked_reason", &reason);
 
     lv_obj_t* const root = make_detail_root(test_screen());
@@ -1316,7 +1406,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     struct RootDelete {
         lv_obj_t* r;
         ~RootDelete() {
-            if (r && lv_obj_is_valid(r)) {
+            if (r && helix::test::widget_in_tree(r)) {
                 lv_obj_delete(r);
             }
         }
@@ -1329,31 +1419,24 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     // Blocked: disabled button, reason on screen carrying the subject's text.
     REQUIRE(lv_obj_has_state(print_button, LV_STATE_DISABLED));
-    CHECK_FALSE(lv_obj_has_flag(reason_label, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(reason_label));
     CHECK(std::string(lv_label_get_text(reason_label)) == "Printing: start after this job");
 
     // Printable: enabled button, reason gone.
     lv_subject_set_int(&can_print, 1);
     helix::ui::UpdateQueue::instance().drain();
     CHECK_FALSE(lv_obj_has_state(print_button, LV_STATE_DISABLED));
-    CHECK(lv_obj_has_flag(reason_label, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(reason_label));
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "More-below subject tracks the options scroll area",
                  "[print_select][detail][xml]") {
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
     helix::ui::PrintSelectDetailView view;
     view.init_subjects();
     lv_obj_t* const root = view.create(test_screen());
     REQUIRE(root != nullptr);
-    lv_obj_remove_flag(root, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(root, false);
 
     struct CloseOnExit {
         helix::ui::PrintSelectDetailView& v;
@@ -1388,19 +1471,246 @@ TEST_CASE_METHOD(LVGLUITestFixture, "More-below subject tracks the options scrol
     CHECK(lv_subject_get_int(more) == 0);
 }
 
-// ============================================================================
 // Pre-start object picks
-// ============================================================================
 
-class PrintSelectDetailViewTestAccess {
-  public:
-    static void begin_viewer_load(helix::ui::PrintSelectDetailView& view, const std::string& path) {
-        view.begin_viewer_load(path);
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "prep time estimate line appears once the file's metadata is in",
+                 "[print_select][detail][xml]") {
+    // The line hides itself through preprint_estimate_visible, the int twin
+    // update_prep_time_label() writes beside the estimate string. The heat-up
+    // runs to the file's first-layer temperatures, so the open shows nothing
+    // until the metadata fetch lands, then shows the estimate with no option
+    // toggled and no direct subject write.
+    CacheDirGuard guard;
+
+    register_detail_callbacks();
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    // After create(): set_dependencies() forwards the printer state to the
+    // prep manager, which create() has just constructed.
+    view.set_dependencies(nullptr, &get_printer_state());
+
+    lv_obj_t* const line = lv_obj_find_by_name(root, "prep_time_estimate");
+    REQUIRE(line != nullptr);
+    lv_subject_t* const visible = lv_xml_get_subject(nullptr, "preprint_estimate_visible");
+    REQUIRE(visible != nullptr);
+
+    // Before the view is shown there is no estimate: 0 and hidden.
+    CHECK(lv_subject_get_int(visible) == 0);
+    CHECK(lv_obj_is_hidden(line));
+
+    // First open. show() defers the push; the drain runs on_activate()
+    // -> update_prep_time_label() -> recalculate_estimate(), with no metadata.
+    view.show("prep.gcode", "", "PLA");
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+    CHECK(lv_subject_get_int(visible) == 0);
+    CHECK(lv_obj_is_hidden(line));
+
+    FileMetadata metadata;
+    metadata.filename = "prep.gcode";
+    metadata.first_layer_bed_temp = 60.0;
+    metadata.first_layer_extr_temp = 220.0;
+    PrintSelectDetailViewTestAccess::apply_file_metadata(view, "prep.gcode", metadata);
+    process_lvgl(20);
+
+    CHECK(lv_subject_get_int(visible) == 1);
+    CHECK_FALSE(lv_obj_is_hidden(line));
+    CHECK(std::string(lv_label_get_text(line)).find("prep time") != std::string::npos);
+
+    // The binding is reactive in both directions, not a one-shot at build.
+    lv_subject_set_int(visible, 0);
+    process_lvgl(20);
+    CHECK(lv_obj_is_hidden(line));
+
+    // Micro and tiny give the line's row to the options column, estimate or
+    // not; small and up keep it.
+    lv_subject_set_int(visible, 1);
+    lv_subject_t* const bp = lv_xml_get_subject(nullptr, "ui_breakpoint");
+    REQUIRE(bp != nullptr);
+    const int32_t real_bp = lv_subject_get_int(bp);
+    for (int32_t tier : {0, 1}) {
+        INFO("breakpoint " << tier);
+        lv_subject_set_int(bp, tier);
+        process_lvgl(20);
+        CHECK(lv_obj_is_hidden(line));
     }
-    static lv_obj_t* gcode_viewer(const helix::ui::PrintSelectDetailView& view) {
-        return view.gcode_viewer_;
+    lv_subject_set_int(bp, 2);
+    process_lvgl(20);
+    CHECK_FALSE(lv_obj_is_hidden(line));
+    lv_subject_set_int(bp, real_bp);
+    process_lvgl(20);
+
+    view.hide();
+    helix::ui::UpdateQueue::instance().drain();
+    lv_timer_handler(); // the close callback runs on the next tick
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "a file's late metadata never lands on the next file shown",
+                 "[print_select][detail][xml][estimate]") {
+    CacheDirGuard guard;
+
+    register_xml_callbacks({
+        {"on_print_select_detail_backdrop", detail_noop_cb},
+        {"on_print_select_print_button", detail_noop_cb},
+        {"on_print_select_delete_button", detail_noop_cb},
+        {"on_print_detail_back_clicked", detail_noop_cb},
+        {"on_toggle_sliced_colors", detail_noop_cb},
+        {"on_print_select_detail_objects", detail_noop_cb},
+    });
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    view.set_dependencies(nullptr, &get_printer_state());
+    lv_subject_t* const estimate = view.get_prep_manager()->get_preprint_estimate_subject();
+    // A second view: the estimate belongs to the view whose metadata arrived.
+    helix::ui::PrintSelectDetailView other;
+    other.init_subjects();
+    REQUIRE(other.create(test_screen()) != nullptr);
+    other.set_dependencies(nullptr, &get_printer_state());
+
+    FileMetadata a;
+    a.filename = "sub/a.gcode";
+    a.first_layer_bed_temp = 110.0;
+    a.first_layer_extr_temp = 280.0;
+    FileMetadata b;
+    b.filename = "sub/b.gcode";
+    b.first_layer_bed_temp = 60.0;
+    b.first_layer_extr_temp = 220.0;
+
+    view.show("a.gcode", "sub", "PLA");
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+    view.show("b.gcode", "sub", "PLA");
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+    REQUIRE(view.current_file_key() == "sub/b.gcode");
+
+    PrintSelectDetailViewTestAccess::apply_file_metadata(view, "sub/b.gcode", b);
+    process_lvgl(20);
+    const int shown = lv_subject_get_int(estimate);
+    REQUIRE(shown > 0);
+    CHECK(lv_subject_get_int(other.get_prep_manager()->get_preprint_estimate_subject()) == 0);
+
+    // A's fetch answers last, carrying a hotter bed and nozzle than B's.
+    PrintSelectDetailViewTestAccess::apply_file_metadata(view, "sub/a.gcode", a);
+    process_lvgl(20);
+    REQUIRE(view.get_file_metadata().has_value());
+    CHECK(view.get_file_metadata()->first_layer_bed_temp == 60.0);
+    CHECK(lv_subject_get_int(estimate) == shown);
+
+    view.hide();
+    helix::ui::UpdateQueue::instance().drain();
+    lv_timer_handler();
+}
+
+namespace {
+
+/// Holds every metadata request until the test answers it by path.
+class HeldMetadataFileAPI : public MoonrakerFileAPI {
+  public:
+    using MoonrakerFileAPI::MoonrakerFileAPI;
+
+    void get_file_metadata(const std::string& filename, FileMetadataCallback on_success,
+                           ErrorCallback /*on_error*/, bool /*silent*/ = false) override {
+        held.emplace_back(filename, std::move(on_success));
+    }
+
+    /// Answers every held request for @p filename; returns how many there were.
+    int answer(const std::string& filename, const FileMetadata& metadata) {
+        int answered = 0;
+        for (const auto& [name, on_success] : held) {
+            if (name == filename && on_success) {
+                on_success(metadata);
+                ++answered;
+            }
+        }
+        return answered;
+    }
+
+    std::vector<std::pair<std::string, FileMetadataCallback>> held;
+};
+
+class HeldMetadataAPI : public MoonrakerAPIMock {
+  public:
+    HeldMetadataAPI(MoonrakerClientMock& client, helix::PrinterState& state)
+        : MoonrakerAPIMock(client, state) {
+        file_api_ = std::make_unique<HeldMetadataFileAPI>(client);
+    }
+
+    HeldMetadataFileAPI& metadata() {
+        return static_cast<HeldMetadataFileAPI&>(*file_api_);
     }
 };
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "the metadata fetch sets the estimate for the file shown, and only that file",
+                 "[print_select][detail][xml][estimate]") {
+    CacheDirGuard guard;
+
+    register_detail_callbacks();
+
+    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
+    helix::PrinterState state;
+    state.init_subjects(false);
+    HeldMetadataAPI api(client, state);
+
+    helix::ui::PrintSelectDetailView view;
+    view.init_subjects();
+    lv_obj_t* const root = view.create(test_screen());
+    REQUIRE(root != nullptr);
+    REQUIRE(PrintSelectDetailViewTestAccess::gcode_viewer(view) != nullptr);
+    view.set_dependencies(&api, &state);
+    struct CloseOnExit {
+        helix::ui::PrintSelectDetailView& v;
+        ~CloseOnExit() {
+            v.hide();
+            helix::ui::UpdateQueue::instance().drain();
+            lv_timer_handler();
+            v.set_dependencies(nullptr, &get_printer_state());
+        }
+    } closer{view};
+    lv_subject_t* const estimate = view.get_prep_manager()->get_preprint_estimate_subject();
+
+    FileMetadata a;
+    a.filename = "sub/a.gcode";
+    a.first_layer_bed_temp = 110.0;
+    a.first_layer_extr_temp = 280.0;
+
+    view.show("a.gcode", "sub", "PLA");
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+    REQUIRE(lv_subject_get_int(estimate) == 0);
+
+    SECTION("the shown file's answer sets its metadata and estimate") {
+        REQUIRE(api.metadata().answer("sub/a.gcode", a) > 0);
+        helix::ui::UpdateQueue::instance().drain();
+        process_lvgl(20);
+        REQUIRE(view.get_file_metadata().has_value());
+        CHECK(view.get_file_metadata()->first_layer_bed_temp == 110.0);
+        CHECK(lv_subject_get_int(estimate) > 0);
+    }
+
+    SECTION("an answer arriving after the view moved on to another file is dropped") {
+        view.show("b.gcode", "sub", "PLA");
+        helix::ui::UpdateQueue::instance().drain();
+        process_lvgl(20);
+        REQUIRE(view.current_file_key() == "sub/b.gcode");
+
+        REQUIRE(api.metadata().answer("sub/a.gcode", a) > 0);
+        helix::ui::UpdateQueue::instance().drain();
+        process_lvgl(20);
+        CHECK_FALSE(view.get_file_metadata().has_value());
+        CHECK(lv_subject_get_int(estimate) == 0);
+    }
+}
 
 namespace {
 
@@ -1432,6 +1742,7 @@ struct OpenDetail {
             {"on_print_select_detail_backdrop", detail_noop_cb},
             {"on_print_select_print_button", detail_noop_cb},
             {"on_print_select_delete_button", detail_noop_cb},
+            {"on_print_select_more_button", detail_noop_cb},
             {"on_print_detail_back_clicked", detail_noop_cb},
             {"on_toggle_sliced_colors", detail_noop_cb},
             {"on_print_select_detail_objects", detail_noop_cb},
@@ -1535,8 +1846,10 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A name the printer cannot be sent is refuse
     d.view.toggle_exclude_pick("Plain");
     helix::ui::set_test_notification_warning_hook(nullptr);
 
-    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Plain"});
-    REQUIRE(warnings.size() == 2);
+    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Pi\xc3\xa8"
+                                                             "ce",
+                                                             "Plain"});
+    REQUIRE(warnings.size() == 1);
     CHECK(warnings[0].find("Part 1") != std::string::npos);
 }
 
@@ -1560,42 +1873,40 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Picks clear when the user leaves the file, 
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Picks held for a start survive the hide and a same-file re-show",
+                 "Picks held for a start survive the hide for the same file only, never a shutdown",
                  "[print_select][detail_view][pre_start_exclude]") {
     ExcludeObjectHardware hw(true);
     OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
     d.view.toggle_exclude_pick("Cube_id_1");
-
     d.view.hold_picks_for_start(true);
     CHECK(d.view.picks_held_for_start());
-    d.close();
-    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
 
-    // The start failed: details comes back for the same file with the pick intact.
-    d.view.show("parts.gcode", "", "PLA");
-    OpenDetail::settle();
-    CHECK(d.view.exclude_objects().get_defined_objects().size() == 3);
-    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
-    CHECK(OpenDetail::subject_int("detail_exclude_pick_count") == 1);
-    // The hold is spent by that show; leaving the file now clears.
-    CHECK_FALSE(d.view.picks_held_for_start());
-    d.close();
-    CHECK(d.view.exclude_picks().empty());
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "A held pick does not carry over to another file",
-                 "[print_select][detail_view][pre_start_exclude]") {
-    ExcludeObjectHardware hw(true);
-    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
-    d.view.toggle_exclude_pick("Cube_id_1");
-
-    d.view.hold_picks_for_start(true);
-    d.close();
-    d.view.show("other.gcode", "", "PLA");
-    OpenDetail::settle();
-    CHECK(d.view.exclude_objects().get_excluded_objects().empty());
-    CHECK(OpenDetail::subject_int("detail_exclude_pick_count") == 0);
-    CHECK_FALSE(d.view.picks_held_for_start());
+    SECTION("the same file re-shown") {
+        d.close();
+        CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
+        // The start failed: details comes back for the same file with the pick intact.
+        d.view.show("parts.gcode", "", "PLA");
+        OpenDetail::settle();
+        CHECK(d.view.exclude_objects().get_defined_objects().size() == 3);
+        CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
+        CHECK(OpenDetail::subject_int("detail_exclude_pick_count") == 1);
+        // The hold is spent by that show; leaving the file now clears.
+        CHECK_FALSE(d.view.picks_held_for_start());
+        d.close();
+        CHECK(d.view.exclude_picks().empty());
+    }
+    SECTION("another file") {
+        d.close();
+        d.view.show("other.gcode", "", "PLA");
+        OpenDetail::settle();
+        CHECK(d.view.exclude_objects().get_excluded_objects().empty());
+        CHECK(OpenDetail::subject_int("detail_exclude_pick_count") == 0);
+        CHECK_FALSE(d.view.picks_held_for_start());
+    }
+    SECTION("leaving for shutdown") {
+        d.view.on_deactivating(DeactivateReason::Shutdown);
+        CHECK(d.view.exclude_picks().empty());
+    }
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Every object picked is reported, and dropping picks says so",
@@ -1614,17 +1925,6 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Every object picked is reported, and droppi
     CHECK(d.view.exclude_picks().empty());
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Leaving details for shutdown clears picks even while held",
-                 "[print_select][detail_view][pre_start_exclude]") {
-    ExcludeObjectHardware hw(true);
-    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
-    d.view.toggle_exclude_pick("Cube_id_1");
-    d.view.hold_picks_for_start(true);
-
-    d.view.on_deactivating(DeactivateReason::Shutdown);
-    CHECK(d.view.exclude_picks().empty());
-}
-
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "The details skip button sits in the preview's top-left corner with a pick count",
                  "[print_select][detail_view][pre_start_exclude]") {
@@ -1636,10 +1936,9 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     REQUIRE(btn != nullptr);
     REQUIRE(card != nullptr);
     process_lvgl(20);
-    CHECK_FALSE(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(btn));
     // The row around the button leaves taps in its gaps to the preview.
-    CHECK_FALSE(
-        lv_obj_has_flag(lv_obj_find_by_name(root, "detail_top_left_row"), LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(lv_obj_find_by_name(root, "detail_top_left_row")));
 
     lv_obj_update_layout(root);
     lv_area_t b, c;
@@ -1653,13 +1952,13 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     lv_obj_t* count = lv_obj_find_by_name(btn, "objects_pick_count");
     REQUIRE(count != nullptr);
-    CHECK(lv_obj_has_flag(count, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(count));
 
     d.view.toggle_exclude_pick("Cube_id_1");
     d.view.toggle_exclude_pick("Cone_id_0");
     OpenDetail::settle();
     process_lvgl(20);
-    CHECK_FALSE(lv_obj_has_flag(count, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(count));
     CHECK(std::string(lv_label_get_text(lv_obj_get_child(count, 0))) == "2");
 }
 
@@ -1670,7 +1969,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "The details skip button hides for a single-
     process_lvgl(20);
     lv_obj_t* btn = lv_obj_find_by_name(d.view.get_widget(), "btn_detail_objects");
     REQUIRE(btn != nullptr);
-    CHECK(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(btn));
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
@@ -1691,7 +1990,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
     OpenDetail::settle();
     process_lvgl(20);
-    CHECK(lv_obj_has_flag(lv_obj_get_child(rows, 1), LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(lv_obj_get_child(rows, 1)));
 
     lv_obj_send_event(lv_obj_get_child(rows, 1), LV_EVENT_CLICKED, nullptr);
     CHECK(d.view.exclude_picks().empty());
@@ -1723,35 +2022,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Leaving details closes exclude mode",
-                 "[print_select][detail_view][pre_start_exclude]") {
-    ExcludeObjectHardware hw(true);
-    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
-    d.view.toggle_exclude_mode();
-    OpenDetail::settle();
-    REQUIRE(d.view.is_exclude_mode_open());
-
-    d.close();
-    process_lvgl(50);
-    CHECK_FALSE(d.view.is_exclude_mode_open());
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "A suspend closes exclude mode and keeps the picks",
-                 "[print_select][detail_view][pre_start_exclude]") {
-    ExcludeObjectHardware hw(true);
-    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
-    d.view.toggle_exclude_pick("Cube_id_1");
-    d.view.toggle_exclude_mode();
-    OpenDetail::settle();
-    REQUIRE(d.view.is_exclude_mode_open());
-
-    d.view.on_deactivating(DeactivateReason::Suspended);
-    OpenDetail::settle();
-    CHECK_FALSE(d.view.is_exclude_mode_open());
-    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "Clearing the details viewer closes exclude mode",
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Exclude mode closes on leaving, a suspend, a viewer clear or another file",
                  "[print_select][detail_view][pre_start_exclude]") {
     ExcludeObjectHardware hw(true);
     OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
@@ -1762,24 +2034,29 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Clearing the details viewer closes exclude 
     OpenDetail::settle();
     REQUIRE(d.view.is_exclude_mode_open());
 
-    // What the memory-pressure responder does to every live viewer.
-    ui_gcode_viewer_clear_all_active();
-    OpenDetail::settle();
-    CHECK_FALSE(d.view.is_exclude_mode_open());
-    CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "Showing the open view for another file closes exclude mode",
-                 "[print_select][detail_view][pre_start_exclude]") {
-    ExcludeObjectHardware hw(true);
-    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
-    d.view.toggle_exclude_mode();
-    OpenDetail::settle();
-    REQUIRE(d.view.is_exclude_mode_open());
-
-    d.view.show("other.gcode", "", "PLA");
-    OpenDetail::settle();
-    CHECK_FALSE(d.view.is_exclude_mode_open());
+    SECTION("leaving details") {
+        d.close();
+        process_lvgl(50);
+        CHECK_FALSE(d.view.is_exclude_mode_open());
+    }
+    SECTION("a suspend keeps the picks") {
+        d.view.on_deactivating(DeactivateReason::Suspended);
+        OpenDetail::settle();
+        CHECK_FALSE(d.view.is_exclude_mode_open());
+        CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
+    }
+    SECTION("a viewer clear keeps the picks") {
+        // What the memory-pressure responder does to every live viewer.
+        helix::ui::gcode_viewer_clear_all_active();
+        OpenDetail::settle();
+        CHECK_FALSE(d.view.is_exclude_mode_open());
+        CHECK(d.view.exclude_picks() == std::vector<std::string>{"Cube_id_1"});
+    }
+    SECTION("showing another file") {
+        d.view.show("other.gcode", "", "PLA");
+        OpenDetail::settle();
+        CHECK_FALSE(d.view.is_exclude_mode_open());
+    }
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Picks the skip option no longer offers are never sent",
@@ -1931,26 +2208,24 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A parse finishing after cleanup never reach
     lv_obj_t* viewer = lv_obj_find_by_name(d.view.get_widget(), "detail_gcode_viewer");
     REQUIRE(viewer != nullptr);
     auto& queue = helix::ui::UpdateQueue::instance();
-    helix::ui::UpdateQueueTestAccess::drain_all(queue);
+    queue.drain_until_empty();
 
     int loaded = 0;
     PrintSelectDetailViewTestAccess::begin_viewer_load(
         d.view, "assets/test_gcodes/exclude_object_test.gcode");
     d.view.run_when_loaded([&loaded]() { ++loaded; });
 
-    // The parse's result is built and waiting in the queue, not yet delivered.
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (helix::ui::UpdateQueueTestAccess::queue_empty(queue) &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
+    // The parse's result is built and waiting in the queue, not yet delivered. The
+    // worker runs at background priority, so a busy machine can hold it off for as
+    // long as it likes: join it rather than wait a fixed time.
+    helix::test_access::gcode_viewer_wait_for_build(viewer);
     REQUIRE_FALSE(helix::ui::UpdateQueueTestAccess::queue_empty(queue));
     REQUIRE(loaded == 0);
 
     d.view.cleanup();
-    helix::ui::UpdateQueueTestAccess::drain_all(queue);
+    queue.drain_until_empty();
     // What was queued was the parse result: the viewer installed it.
-    REQUIRE(ui_gcode_viewer_has_content(viewer));
+    REQUIRE(helix::ui::gcode_viewer_has_content(viewer));
     CHECK(loaded == 0);
     CHECK_FALSE(d.view.is_gcode_loaded());
 }
@@ -1970,19 +2245,38 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A scan answering after cleanup never reache
     CHECK(d.view.exclude_objects().get_defined_objects().size() == 3);
 }
 
+// cleanup() disconnects the prep manager's callbacks, which reach subjects it
+// deinitializes. Nothing in production wires them again after that: the panel
+// destroys the view next, and a rebuilt tree keeps them. Wiring dependencies
+// again is a guard for an owner that does it: the next scan answer reaches the
+// view again.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Dependencies wired again after cleanup reconnect the prep manager",
+                 "[print_select][detail_view][pre_start_exclude]") {
+    OpenDetail d(test_screen(), "parts.gcode", kThreeParts);
+    d.view.cleanup();
+    REQUIRE(d.view.get_prep_manager() != nullptr);
+
+    // The guard this case pins: subjects back, dependencies wired.
+    d.view.init_subjects();
+    d.view.set_dependencies(nullptr, &get_printer_state());
+    int readiness_notifications = 0;
+    d.view.set_on_print_readiness_changed(
+        [&readiness_notifications]() { ++readiness_notifications; });
+
+    // With no printer connection the scan answers at once, with no result.
+    d.view.get_prep_manager()->scan_file_for_operations("other.gcode", "", "");
+    OpenDetail::settle();
+
+    CHECK(readiness_notifications >= 1);
+}
+
 // A tree deleted by anything but destroy_overlay_ui() must not leave queued
 // observers or cleanup() reaching a freed viewer.
 TEST_CASE_METHOD(LVGLUITestFixture, "cleanup after the tree is deleted forgets the dead viewer",
                  "[print_select][detail_view]") {
     CacheDirGuard guard;
-    register_xml_callbacks({
-        {"on_print_select_detail_backdrop", detail_noop_cb},
-        {"on_print_select_print_button", detail_noop_cb},
-        {"on_print_select_delete_button", detail_noop_cb},
-        {"on_print_detail_back_clicked", detail_noop_cb},
-        {"on_toggle_sliced_colors", detail_noop_cb},
-        {"on_print_select_detail_objects", detail_noop_cb},
-    });
+    register_detail_callbacks();
 
     helix::ui::PrintSelectDetailView view;
     view.set_dependencies(nullptr, &get_printer_state());
@@ -2018,7 +2312,132 @@ TEST_CASE_METHOD(LVGLUITestFixture, "show after the tree is deleted externally r
     OpenDetail::settle();
     lv_obj_t* const root = d.view.get_widget();
     REQUIRE(root != nullptr);
-    CHECK(lv_obj_is_valid(root));
+    CHECK(helix::test::widget_in_tree(root));
     CHECK(lv_obj_find_by_name(root, "print_button") != nullptr);
     CHECK(PrintSelectDetailViewTestAccess::gcode_viewer(d.view) != nullptr);
 }
+
+// Plugin actions (the more button)
+
+#if HELIX_HAS_PLUGINS
+namespace {
+
+/// A host with one enabled plugin; `items` is its menu_items array body.
+struct PluginMenuHost {
+    helix::plugin::test::TempDir tmp;
+    std::unique_ptr<helix::plugin::test::HostRig> rig;
+
+    explicit PluginMenuHost(const std::string& items) {
+        std::filesystem::create_directories(tmp.path / "file-plug");
+        std::ofstream(tmp.path / "file-plug" / "manifest.json")
+            << R"({"id":"file-plug","name":"File Plug","version":"1.0.0","menu_items":[)" << items
+            << "]}";
+        std::ofstream(tmp.path / "file-plug" / "main.lua") << R"(
+            helix.ui.on("go", function(ctx)
+                seen_source = ctx.source
+                seen_path = tostring(ctx.path)
+                seen_local = tostring(ctx.local_path)
+                seen_time = tostring(ctx.estimated_time_s)
+            end)
+        )";
+        rig = std::make_unique<helix::plugin::test::HostRig>(
+            helix::plugin::test::enabled("file-plug", {}));
+        rig->host->load_from(tmp.path.string());
+    }
+
+    std::string global(const char* name) {
+        lua_State* L = rig->host->runtime("file-plug")->state();
+        lua_getglobal(L, name);
+        std::string s = lua_isnil(L, -1) ? "nil" : lua_tostring(L, -1);
+        lua_pop(L, 1);
+        return s;
+    }
+};
+
+constexpr const char* kFileItem =
+    R"({"id":"go","menu":"print_file","label":"Do the thing","handler":"go"})";
+
+struct ShownDetail {
+    CacheDirGuard cache;
+    helix::ui::PrintSelectDetailView view;
+
+    ShownDetail(lv_obj_t* screen, const std::string& local_path = "") {
+        register_xml_callbacks({
+            {"on_print_select_detail_backdrop", detail_noop_cb},
+            {"on_print_select_print_button", detail_noop_cb},
+            {"on_print_select_delete_button", detail_noop_cb},
+            {"on_print_select_more_button", detail_noop_cb},
+            {"on_print_detail_back_clicked", detail_noop_cb},
+            {"on_toggle_sliced_colors", detail_noop_cb},
+            {"on_print_select_detail_objects", detail_noop_cb},
+        });
+        view.set_dependencies(nullptr, &get_printer_state());
+        view.init_subjects();
+        REQUIRE(view.create(screen) != nullptr);
+        view.show("benchy.gcode", "boats", "PLA", {}, {}, 0, 0, 0, local_path);
+        helix::ui::UpdateQueue::instance().drain();
+    }
+    ~ShownDetail() {
+        view.hide();
+        helix::ui::UpdateQueue::instance().drain();
+        lv_timer_handler();
+    }
+    lv_obj_t* find(const char* name) {
+        return lv_obj_find_by_name(lv_obj_get_screen(view.get_widget()), name);
+    }
+};
+
+bool hidden(lv_obj_t* obj) {
+    return obj == nullptr || lv_obj_is_hidden(obj);
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture, "A plugin print_file item, and only one, adds the more button",
+                 "[print_select][detail_view][plugin_menu]") {
+    SECTION("no plugin item leaves the print row unchanged") {
+        ShownDetail d(test_screen());
+        process_lvgl(20);
+        CHECK(hidden(d.find("more_button")));
+        CHECK_FALSE(hidden(ui_button_get_label(d.find("print_button"))));
+        CHECK(lv_subject_get_int(lv_xml_get_subject(nullptr, "print_detail_has_plugin_items")) ==
+              0);
+    }
+    SECTION("an item adds the more button and drops the print label") {
+        PluginMenuHost host(kFileItem);
+        ShownDetail d(test_screen());
+        process_lvgl(20);
+        CHECK_FALSE(hidden(d.find("more_button")));
+        CHECK(hidden(ui_button_get_label(d.find("print_button"))));
+    }
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "The more button passes a printer file's path, a USB file's none",
+                 "[print_select][detail_view][plugin_menu]") {
+    struct Row {
+        const char* local_path; // "": a printer file
+        const char* source;
+        const char* path;
+        const char* local;
+    };
+    const Row row =
+        GENERATE(Row{"/media/usb0/benchy.gcode", "usb", "nil", "/media/usb0/benchy.gcode"},
+                 Row{"", "printer", "boats/benchy.gcode", "nil"});
+    CAPTURE(row.source);
+    PluginMenuHost host(kFileItem);
+    ShownDetail d(test_screen(), row.local_path);
+    process_lvgl(20);
+    d.view.show_plugin_actions();
+    lv_obj_t* label = d.find("item_label");
+    REQUIRE(label);
+    CHECK(std::string(lv_label_get_text(label)) == "Do the thing");
+    lv_obj_send_event(lv_obj_get_parent(lv_obj_get_parent(label)), LV_EVENT_CLICKED, nullptr);
+    CHECK(host.global("seen_source") == row.source);
+    CHECK(host.global("seen_path") == row.path);
+    CHECK(host.global("seen_local") == row.local);
+    // Metadata had not arrived: absent, never 0.
+    CHECK(host.global("seen_time") == "nil");
+    process_lvgl(20);
+}
+#endif // HELIX_HAS_PLUGINS

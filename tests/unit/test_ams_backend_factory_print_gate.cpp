@@ -5,20 +5,10 @@
  * @file test_ams_backend_factory_print_gate.cpp
  * @brief The print-active gate, asserted over everything AmsBackend::create() builds.
  *
- * 329e731e9 added check_preconditions(true) to seven backends and missed the
- * eighth (Snapmaker), which shipped with no print-active gate at all. The gate
- * is opt-in — hand-written at ~24 call sites — so "one backend forgot" is a
- * failure mode the type system does not catch.
- *
- * Neither did the tests. test_ams_paused_filament_ops.cpp names AD5X, AFC,
- * Happy Hare, QIDI and Snapmaker; ACE, CFS and Tool Changer call
- * check_preconditions(true) with nothing asserting that they do. A hand-written
- * coverage list has exactly the omission mode the bug had, one level up.
- *
- * So this file names no backends. It walks the AmsType enum's numeric range and
- * tests whatever the factory hands back. Adding an AmsType and a case in
- * AmsBackend::create() puts the new backend under these assertions with no edit
- * here; forgetting its guard turns this file red.
+ * The gate is opt-in, hand-written at each call site, so "one backend forgot" is
+ * a failure mode the type system does not catch. A hand-written coverage list would
+ * have the same omission one level up, so this file names no backends: it walks the
+ * AmsType enum's numeric range and tests whatever the factory hands back.
  *
  * What is pinned:
  *
@@ -26,7 +16,7 @@
  *      print-active refusal specifically (not "invalid slot", not
  *      "not supported"), and with nothing reaching the wire.
  *   2. PAUSED follows that backend's own filament_ops_self_home() — refuse when
- *      it is true (AD5X's buried _G28, bundle XWPBR2DX), allow when it is false
+ *      it is true (AD5X's buried _G28), allow when it is false
  *      (pause-then-swap is the runout recovery workflow).
  *   3. select_slot is gated exactly when it IS a tool change. That classification
  *      is DERIVED, by comparing what select_slot and change_tool actually do on
@@ -34,13 +24,9 @@
  *      select_slot delegates to change_tool and moves the carriage; on Happy
  *      Hare it emits MMU_SELECT and moves no toolhead.
  *
- * Asserting the refusal is the specific print-active error (rather than merely
- * "some failure") is what gives this teeth: a backend with its guard deleted
- * still fails early on an unconfigured slot, so `!err.success()` alone would
- * stay green through the exact regression this file exists to catch.
+ * A backend with its guard deleted still fails early on an unconfigured slot, so
+ * these assert the specific print-active error, not merely `!err.success()`.
  */
-
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/print_state_test_drivers.h"
@@ -48,6 +34,7 @@
 #include "ams_backend_toolchanger.h"
 #include "ams_error.h"
 #include "ams_types.h"
+#include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "print_lifecycle_state.h"
@@ -62,34 +49,28 @@
 
 namespace {
 
-/// AmsType is a plain 0..N enum with no sentinel. Probing a range well past the
-/// last value is what makes discovery automatic: create() returns nullptr for
-/// anything it does not know, so an added type is picked up the moment the
-/// factory learns to build it, and no list in this file needs touching.
-constexpr int AMS_TYPE_PROBE_LIMIT = 64;
+/// AmsType is a plain 0..N enum with no sentinel. create() returns nullptr for what
+/// it does not know, so probing past the last value picks up an added type unasked.
+constexpr int kAmsTypeProbeLimit = 64;
 
-/// Backends create() must produce in THIS build. Only three are compiled
-/// unconditionally (Happy Hare, AFC, Tool Changer); every vendor-specific
-/// backend is feature gated off on space-constrained targets. Deriving the
-/// floor from the gates keeps it honest instead of being a fixed number that
-/// silently goes stale each time another backend becomes gateable. Still a
-/// lower bound that catches "create() silently stopped producing anything" -
-/// it is NOT the coverage list; the loops below cover whatever exists.
-constexpr int EXPECTED_BACKEND_COUNT = 3
+/// Backends create() must produce in THIS build: a lower bound that catches
+/// "create() silently stopped producing anything". Only three are compiled
+/// unconditionally, so the floor reads the gates rather than the factory's own table.
+constexpr int kExpectedBackendCount = 3
 #if HELIX_HAS_IFS
-                                       + 1
+                                      + 1
 #endif
 #if HELIX_HAS_CFS
-                                       + 1
+                                      + 1
 #endif
 #if HELIX_HAS_ACE
-                                       + 1
+                                      + 1
 #endif
 #if HELIX_HAS_QIDI
-                                       + 1
+                                      + 1
 #endif
 #if HELIX_HAS_SNAPMAKER
-                                       + 1
+                                      + 1
 #endif
     ;
 
@@ -206,7 +187,7 @@ struct FactoryGateFixture : public LVGLTestFixture {
     /// Every AmsType this build can actually produce.
     std::vector<helix::AmsType> buildable_types() {
         std::vector<helix::AmsType> types;
-        for (int raw = 1; raw < AMS_TYPE_PROBE_LIMIT; ++raw) {
+        for (int raw = 1; raw < kAmsTypeProbeLimit; ++raw) {
             const auto type = static_cast<helix::AmsType>(raw);
             if (helix::AmsBackend::create(type, api.get(), &mock_client)) {
                 types.push_back(type);
@@ -222,20 +203,18 @@ struct FactoryGateFixture : public LVGLTestFixture {
 
 } // namespace
 
-// ============================================================================
 // The factory really does hand back one backend per type
 //
 // Everything below is a loop over what create() produces. If that ever returns
 // nothing — a build flag, a refactor, a mock substituted at the top of create()
 // — the loops would pass by iterating zero times. This is the assertion that
 // makes such a collapse loud instead of green.
-// ============================================================================
 
 TEST_CASE_METHOD(FactoryGateFixture, "AmsBackend::create builds a distinct backend per AmsType",
                  "[ams][safety][factory]") {
     const auto types = buildable_types();
     CAPTURE(types.size());
-    CHECK(types.size() >= EXPECTED_BACKEND_COUNT);
+    CHECK(static_cast<int>(types.size()) >= kExpectedBackendCount);
 
     for (helix::AmsType type : types) {
         CAPTURE(helix::ams_type_to_string(type));
@@ -245,9 +224,7 @@ TEST_CASE_METHOD(FactoryGateFixture, "AmsBackend::create builds a distinct backe
     }
 }
 
-// ============================================================================
 // PRINTING refuses toolhead-motion ops, everywhere, with nothing dispatched
-// ============================================================================
 
 TEST_CASE_METHOD(FactoryGateFixture,
                  "every backend the factory builds refuses toolhead-motion ops while PRINTING",
@@ -272,17 +249,15 @@ TEST_CASE_METHOD(FactoryGateFixture,
             ++checked;
         }
     }
-    CHECK(checked >= EXPECTED_BACKEND_COUNT * static_cast<int>(motion_ops().size()));
+    CHECK(checked >= kExpectedBackendCount * static_cast<int>(motion_ops().size()));
 }
 
-// ============================================================================
 // PAUSED splits on the backend's own filament_ops_self_home()
 //
 // Pause-then-swap is the runout / colour-change recovery workflow, so a backend
 // that never homes must let it through. A backend whose firmware macro homes
 // itself must not: AD5X's _IFS_REMOVE_CURRENT_PRUTOK runs a buried _G28 that
-// probes the nozzle into the part (bundle XWPBR2DX), and Layer 1 cannot see it.
-// ============================================================================
+// probes the nozzle into the part, and Layer 1 cannot see it.
 
 TEST_CASE_METHOD(FactoryGateFixture,
                  "PAUSED behaviour follows each backend's filament_ops_self_home()",
@@ -314,7 +289,6 @@ TEST_CASE_METHOD(FactoryGateFixture,
     }
 }
 
-// ============================================================================
 // select_slot: gated exactly when it IS a tool change
 //
 // This is the per-METHOD classification that eight backends currently re-decide
@@ -325,7 +299,6 @@ TEST_CASE_METHOD(FactoryGateFixture,
 // select_slot is a genuine motion-free select (Happy Hare's MMU_SELECT, AD5X's
 // SET_EXTRUDER_SLOT) and must stay allowed — blocking it would strand filament
 // the user could have moved.
-// ============================================================================
 
 TEST_CASE_METHOD(FactoryGateFixture, "select_slot is print-gated exactly when it is a tool change",
                  "[ams][safety][factory]") {
@@ -355,7 +328,6 @@ TEST_CASE_METHOD(FactoryGateFixture, "select_slot is print-gated exactly when it
     }
 }
 
-// ============================================================================
 // reset() is NOT print-gated anywhere, so the affordance carries the whole guard
 //
 // Every backend's reset() calls check_preconditions() with the default
@@ -365,7 +337,6 @@ TEST_CASE_METHOD(FactoryGateFixture, "select_slot is print-gated exactly when it
 // the backend layer: a wrong true deletes a live recovery path (CFS
 // BOX_ERROR_CLEAR, AFC's lane picker) mid-job, a wrong false offers Happy Hare's
 // MMU_HOME during a print (prestonbrown/helixscreen#1523).
-// ============================================================================
 
 TEST_CASE_METHOD(FactoryGateFixture, "reset_moves_filament is claimed by Happy Hare alone",
                  "[ams][safety][factory]") {
@@ -386,7 +357,6 @@ TEST_CASE_METHOD(FactoryGateFixture, "reset_moves_filament is claimed by Happy H
     CHECK(claimed == 1);
 }
 
-// ============================================================================
 // The backend gate and the greyed button are ONE rule, not two that agree
 //
 // helix::print_blocks_filament_op() is the authority. refuse_if_printing() maps
@@ -398,7 +368,6 @@ TEST_CASE_METHOD(FactoryGateFixture, "reset_moves_filament is claimed by Happy H
 // Neither side is spelled out here: the expectation is computed from the
 // predicate and compared against what the backend actually did, so this stays
 // true if the rule itself changes and goes red the moment the two diverge.
-// ============================================================================
 
 TEST_CASE_METHOD(FactoryGateFixture, "the backend refusal matches print_blocks_filament_op",
                  "[ams][safety][factory]") {
@@ -435,5 +404,5 @@ TEST_CASE_METHOD(FactoryGateFixture, "the backend refusal matches print_blocks_f
     }
     // Guards against a loop that compared nothing: 3 states over at least the
     // unconditionally-built backends.
-    CHECK(compared >= EXPECTED_BACKEND_COUNT * 3);
+    CHECK(compared >= kExpectedBackendCount * 3);
 }

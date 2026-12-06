@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <cstddef>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -247,6 +248,31 @@ class MoonrakerConfigManager {
 
     static std::string remove_section(const std::string& content, const std::string& section_name);
 
+    /// The prefix a switched-off section carries on each of its lines.
+    static constexpr const char* kSwitchedOffPrefix = "#~ ";
+
+    /// Switch `[section_name]` off: every line from its column-0 header to its last
+    /// option line gets kSwitchedOffPrefix, followed by the line
+    /// "#~ # end [section_name]", so Moonraker and the web UIs ignore it while the file
+    /// keeps its exact text. Blank and comment lines after the last option belong to
+    /// what follows and are left as they are, as is the comment block above the header.
+    /// The installer's update_manager_off_awk is the same transform, and
+    /// tests/fixtures/moonraker_stanza pins both. Unchanged when the section is absent.
+    static std::string switch_section_off(const std::string& content,
+                                          const std::string& section_name);
+
+    /// The inverse of switch_section_off(). Strict: only a block that opens with the
+    /// exact "#~ [section_name]" header, carries the exact prefix on every line, opens no
+    /// other section and closes with the end line is switched on. A user's own
+    /// commented-out lines, "#~" or otherwise, are left as written.
+    static std::string switch_section_on(const std::string& content,
+                                         const std::string& section_name);
+
+    /// True when `content` holds `[section_name]` switched off, by switch_section_on()'s
+    /// strict reading.
+    static bool has_switched_off_section(const std::string& content,
+                                         const std::string& section_name);
+
     /// True when `moonraker_content` already includes exactly `include_target`.
     ///
     /// The comparison is literal, and deliberately so: Moonraker resolves a relative
@@ -273,5 +299,19 @@ class MoonrakerConfigManager {
     static std::string set_existing_value(const std::string& content,
                                           const std::string& section_name, const std::string& key,
                                           const std::string& value);
+
+    /// The file whose `[section_name]` Moonraker reads last when it loads `root_file`,
+    /// so the one whose options take effect: Moonraker merges a section defined in
+    /// several files, a later read overriding an earlier one.
+    ///
+    /// `files` maps config-root-relative paths to content. `[include]` is followed the
+    /// way Moonraker follows it: a pattern resolves against the including file's
+    /// directory and globs within it, an included file is read in place of its include
+    /// line, and an include cycle or a chain deeper than five is cut. An absolute include
+    /// names no path in `files` and is skipped. Empty when no file reached defines the
+    /// section.
+    static std::string find_section_file(const std::map<std::string, std::string>& files,
+                                         const std::string& root_file,
+                                         const std::string& section_name);
 };
 } // namespace helix

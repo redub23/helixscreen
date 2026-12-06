@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "ipv4_config_system.h"
 #include "wifi_backend.h"
 
 #ifndef __APPLE__
@@ -18,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 /**
@@ -46,11 +48,12 @@ class WifiBackendNetworkManager : public WifiBackend {
     WifiBackendNetworkManager();
     ~WifiBackendNetworkManager();
 
-    /// NetworkManager holds nothing while it is down: an init failure here
-    /// means the daemon is masked, stopped or otherwise unreachable, leaving
-    /// the radio, the supplicant and DHCP free for wpa_supplicant to drive.
+    /// NetworkManager holds nothing while it is down, leaving the radio, the
+    /// supplicant and DHCP free for wpa_supplicant to drive. A polkit denial is
+    /// the opposite case: the daemon answered, so it still owns wlan0 and its
+    /// D-Bus-only supplicant, and a second client would fight it for the radio.
     bool supports_wpa_supplicant_fallback() const override {
-        return true;
+        return !daemon_refused_access_.load();
     }
 
     // ========================================================================
@@ -66,11 +69,33 @@ class WifiBackendNetworkManager : public WifiBackend {
     WiFiError get_scan_results(std::vector<WiFiNetwork>& networks) override;
     WiFiError connect_network(const std::string& ssid, const std::string& password,
                               bool is_hidden) override;
+    /// `nmcli device wifi connect <ssid>` with no password activates the saved
+    /// profile with its stored secret.
+    WiFiError connect_saved_network(const std::string& ssid) override;
     WiFiError disconnect_network() override;
     WiFiError set_radio_enabled(bool on) override;
     bool is_radio_enabled() const override;
     ConnectionStatus get_status() override;
     bool supports_5ghz() const override;
+
+    /// NetworkManager has no regulatory-domain setting of its own, so the
+    /// country goes to the kernel through `iw reg`. Supported where iw is
+    /// installed.
+    bool supports_country() const override;
+    WiFiError get_country(std::string& code) override;
+    WiFiError set_country(const std::string& code) override;
+
+    /// The connection profile in use on the interface, through NetworkManager.
+    /// Not when the daemon refused this user (polkit): the apply and its
+    /// revert would both be refused.
+    bool supports_ipv4_config() const override {
+        return ipv4_store_ != nullptr && !daemon_refused_access_.load();
+    }
+    helix::net::Ipv4Result get_ipv4_config(helix::net::Ipv4Config& out) override;
+    helix::net::Ipv4Result prepare_ipv4_change(const helix::net::Ipv4Config& next,
+                                               helix::net::Ipv4Snapshot& out) override;
+    helix::net::Ipv4Result apply_ipv4_config(const helix::net::Ipv4Snapshot& target,
+                                             const helix::net::Ipv4Config& config) override;
 
   private:
     // ========================================================================
@@ -78,18 +103,29 @@ class WifiBackendNetworkManager : public WifiBackend {
     // ========================================================================
 
     std::atomic<bool> running_{false};
+    std::atomic<bool> daemon_refused_access_{false}; ///< Last start() hit a polkit denial
     std::mutex start_mutex_;     // Serializes start() against concurrent start_async()
     std::string wifi_interface_; ///< Detected WiFi interface (e.g., "wlan0")
+    std::unique_ptr<helix::net::Ipv4SystemStore> ipv4_store_ =
+        helix::net::make_network_manager_ipv4_store();
 
     // Async threads for scan/connect (same pattern as mock backend)
     std::thread scan_thread_;
     std::thread connect_thread_;
     std::atomic<bool> scan_active_{false};
     std::atomic<bool> connect_active_{false};
+    /// True while connect_thread_func() runs nmcli: its exit decides the join,
+    /// so a status poll then reports a link it sees but does not announce it.
+    std::atomic<bool> connect_in_flight_{false};
 
     // Cached scan results (protected by mutex)
     std::mutex networks_mutex_;
     std::vector<WiFiNetwork> cached_networks_;
+
+    // SSID of each saved Wi-Fi profile, by profile UUID. A profile's SSID
+    // costs one nmcli call, so it is read once per new UUID.
+    std::mutex saved_profiles_mutex_;
+    std::unordered_map<std::string, std::string> profile_ssids_;
 
     // Async init thread (used by start_async())
     std::thread init_thread_;
@@ -104,10 +140,21 @@ class WifiBackendNetworkManager : public WifiBackend {
     std::atomic<bool> status_refresh_requested_{false};
     ConnectionStatus cached_status_{};        // Protected by status_mutex_
     std::atomic<bool> prev_connected_{false}; // Track transitions for event firing
+    /// The kernel's link and address notifications. NetworkManager removes the
+    /// address and the radio drops carrier the moment a link deactivates, and
+    /// adds the address when DHCP answers, so each one wakes the status poll
+    /// instead of leaving the screens on the last poll's answer for up to
+    /// kPollInterval. Null when the socket cannot be opened (the timed poll
+    /// still runs). Opened in start() before the status thread, then read only
+    /// by that thread until stop() has joined it.
+    std::unique_ptr<helix::net::LinkEvents> link_events_;
 
     // 5GHz support — computed once at start(), never changes
     std::atomic<bool> supports_5ghz_cached_{false};
     std::atomic<bool> supports_5ghz_resolved_{false};
+    /// `iw` is installed and this process may set the regulatory domain
+    /// (root or CAP_NET_ADMIN). Resolved in start(), off the LVGL thread.
+    std::atomic<bool> country_settable_{false};
 
     // Cached `nmcli radio wifi` state. is_radio_enabled() is polled from the
     // UI thread (WiFiManager::is_enabled), so it must not shell out; the cache
@@ -166,6 +213,11 @@ class WifiBackendNetworkManager : public WifiBackend {
      */
     static bool is_polkit_permission_error(const std::string& stderr_output);
 
+    /// What a failed saved join's nmcli stderr means: AUTHENTICATION_FAILED for
+    /// a refused or missing secret, NETWORK_NOT_FOUND when the SSID is out of
+    /// range, CONNECTION_FAILED otherwise.
+    static WiFiResult saved_join_failure(const std::string& nmcli_stderr);
+
     /**
      * @brief Find the WiFi device managed by NetworkManager
      * @return Interface name (e.g., "wlan0") or empty string
@@ -194,6 +246,22 @@ class WifiBackendNetworkManager : public WifiBackend {
      */
     std::vector<std::string> split_nmcli_fields(const std::string& line);
 
+    /// UUIDs of the Wi-Fi profiles in `nmcli -t -f TYPE,UUID connection show`
+    /// output. Only UUID-shaped values are kept: they are later spliced into an
+    /// nmcli command line.
+    std::vector<std::string> parse_wifi_profile_uuids(const std::string& output);
+
+    /// The SSID in `nmcli -t -f 802-11-wireless.ssid connection show uuid <u>`
+    /// output ("802-11-wireless.ssid:<ssid>"), "" when absent.
+    std::string parse_profile_ssid(const std::string& output);
+
+    /// SSIDs NetworkManager holds a saved Wi-Fi profile for.
+    std::vector<std::string> saved_ssids();
+
+    /// Shared body of connect_network() and connect_saved_network().
+    WiFiError start_connect(const std::string& clean_ssid, const std::string& password,
+                            bool is_hidden, bool saved_join);
+
     /**
      * @brief Validate SSID/password for shell safety and sanity
      *
@@ -215,12 +283,13 @@ class WifiBackendNetworkManager : public WifiBackend {
 
     // Thread functions for async operations
     void scan_thread_func();
-    void connect_thread_func(std::string ssid, std::string password, bool is_hidden);
+    void connect_thread_func(std::string ssid, std::string password, bool is_hidden,
+                             bool saved_join);
 
     // Result of one nmcli connect attempt (fork/exec, captures stderr).
     struct ConnectAttempt {
         int exit_code = -1;     // -1 = internal failure (fork/pipe/timeout)
-        bool timed_out = false; // true => killed after CONNECT_TIMEOUT_SECONDS
+        bool timed_out = false; // true => killed after kConnectTimeoutSeconds
         std::string stderr_out;
     };
 

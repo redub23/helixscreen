@@ -8,7 +8,7 @@ namespace helix {
 namespace {
 
 // Largest polygon across the traced toolheads
-constexpr int MAX_POLYGON_POINTS = 80;
+constexpr int kMaxPolygonPoints = 80;
 
 int64_t cross_product_sign(const lv_point_t& a, const lv_point_t& b, const lv_point_t& c) {
     return (int64_t)(b.x - a.x) * (c.y - a.y) - (int64_t)(b.y - a.y) * (c.x - a.x);
@@ -51,8 +51,8 @@ bool is_ear(const int* indices, int idx_cnt, int i, const lv_point_t* pts, bool 
 void nr_draw_polygon(lv_layer_t* layer, const lv_point_t* pts, int cnt, lv_color_t color) {
     if (cnt < 3)
         return;
-    if (cnt > MAX_POLYGON_POINTS)
-        cnt = MAX_POLYGON_POINTS;
+    if (cnt > kMaxPolygonPoints)
+        cnt = kMaxPolygonPoints;
 
     if (cnt == 3) {
         lv_draw_triangle_dsc_t tri_dsc;
@@ -76,7 +76,7 @@ void nr_draw_polygon(lv_layer_t* layer, const lv_point_t* pts, int cnt, lv_color
     }
     bool ccw = (winding_sum < 0);
 
-    int indices[MAX_POLYGON_POINTS];
+    int indices[kMaxPolygonPoints];
     for (int i = 0; i < cnt; i++)
         indices[i] = i;
     int idx_cnt = cnt;
@@ -143,9 +143,9 @@ void nr_draw_polygon(lv_layer_t* layer, const lv_point_t* pts, int cnt, lv_color
 void nr_draw_polygons(lv_layer_t* layer, const NrPolygon* polys, size_t count,
                       const lv_color_t* palette, int32_t cx, int32_t cy, float scale,
                       lv_point_t design_center) {
-    lv_point_t tmp[MAX_POLYGON_POINTS];
+    lv_point_t tmp[kMaxPolygonPoints];
     for (size_t p = 0; p < count; p++) {
-        int cnt = LV_MIN(polys[p].cnt, MAX_POLYGON_POINTS);
+        int cnt = LV_MIN(polys[p].cnt, kMaxPolygonPoints);
         for (int i = 0; i < cnt; i++) {
             tmp[i].x = cx + (int32_t)((polys[p].pts[i].x - design_center.x) * scale);
             tmp[i].y = cy + (int32_t)((polys[p].pts[i].y - design_center.y) * scale);
@@ -195,6 +195,64 @@ void nr_draw_filament_tip(lv_layer_t* layer, int32_t cx, int32_t top_y, int32_t 
     int32_t glint_y = top_y + height - 1;
     lv_area_t glint = {cx - 1, glint_y, cx + 1, glint_y + 1};
     lv_draw_fill(layer, &glint_dsc, &glint);
+}
+
+void nr_draw_fan_ring(lv_layer_t* layer, int32_t fan_cx, int32_t fan_cy, int32_t fan_radius,
+                      lv_color_t front_mid, lv_color_t front_light, lv_color_t metal_base,
+                      lv_opa_t opa, bool blade_hints) {
+    lv_draw_arc_dsc_t arc_dsc;
+    lv_draw_arc_dsc_init(&arc_dsc);
+    arc_dsc.center.x = fan_cx;
+    arc_dsc.center.y = fan_cy;
+    arc_dsc.radius = fan_radius + 2;
+    arc_dsc.start_angle = 0;
+    arc_dsc.end_angle = 360;
+    arc_dsc.width = 2;
+    arc_dsc.color = nr_lighten(front_mid, 20);
+    arc_dsc.opa = LV_OPA_COVER;
+    lv_draw_arc(layer, &arc_dsc);
+
+    lv_draw_fill_dsc_t fill_dsc;
+    lv_draw_fill_dsc_init(&fill_dsc);
+    fill_dsc.color = nr_darken(metal_base, 80);
+    fill_dsc.opa = opa;
+    fill_dsc.radius = fan_radius;
+    lv_area_t fan_area = {fan_cx - fan_radius, fan_cy - fan_radius, fan_cx + fan_radius,
+                          fan_cy + fan_radius};
+    lv_draw_fill(layer, &fill_dsc, &fan_area);
+
+    int32_t hub_r = fan_radius / 3;
+    fill_dsc.color = nr_darken(metal_base, 40);
+    fill_dsc.radius = hub_r;
+    lv_area_t hub_area = {fan_cx - hub_r, fan_cy - hub_r, fan_cx + hub_r, fan_cy + hub_r};
+    lv_draw_fill(layer, &fill_dsc, &hub_area);
+
+    if (blade_hints) {
+        lv_draw_line_dsc_t blade_dsc;
+        lv_draw_line_dsc_init(&blade_dsc);
+        blade_dsc.color = nr_darken(metal_base, 55);
+        blade_dsc.width = 1;
+        blade_dsc.opa = LV_OPA_30;
+
+        blade_dsc.p1.x = fan_cx - fan_radius + 2;
+        blade_dsc.p1.y = fan_cy;
+        blade_dsc.p2.x = fan_cx + fan_radius - 2;
+        blade_dsc.p2.y = fan_cy;
+        lv_draw_line(layer, &blade_dsc);
+
+        blade_dsc.p1.x = fan_cx;
+        blade_dsc.p1.y = fan_cy - fan_radius + 2;
+        blade_dsc.p2.x = fan_cx;
+        blade_dsc.p2.y = fan_cy + fan_radius - 2;
+        lv_draw_line(layer, &blade_dsc);
+    }
+
+    arc_dsc.radius = fan_radius + 1;
+    arc_dsc.start_angle = 200;
+    arc_dsc.end_angle = 290;
+    arc_dsc.width = 1;
+    arc_dsc.color = nr_lighten(front_light, 50);
+    lv_draw_arc(layer, &arc_dsc);
 }
 
 } // namespace helix

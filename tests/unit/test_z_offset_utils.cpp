@@ -62,22 +62,6 @@ TEST_CASE("format_offset: negative microns", "[zoffset][format]") {
 }
 
 // ============================================================================
-// is_auto_saved tests
-// ============================================================================
-
-TEST_CASE("is_auto_saved: FIRMWARE_MANAGED returns true", "[zoffset][strategy]") {
-    REQUIRE(is_auto_saved(ZOffsetCalibrationStrategy::FIRMWARE_MANAGED) == true);
-}
-
-TEST_CASE("is_auto_saved: PROBE_CALIBRATE returns false", "[zoffset][strategy]") {
-    REQUIRE(is_auto_saved(ZOffsetCalibrationStrategy::PROBE_CALIBRATE) == false);
-}
-
-TEST_CASE("is_auto_saved: ENDSTOP returns false", "[zoffset][strategy]") {
-    REQUIRE(is_auto_saved(ZOffsetCalibrationStrategy::ENDSTOP) == false);
-}
-
-// ============================================================================
 // displayed_z_offset_microns
 //
 // Firmware that persists the z-offset itself (ZMOD) zeroes Klipper's live
@@ -108,6 +92,15 @@ TEST_CASE("displayed z-offset: no persisted value falls back to live", "[zoffset
     // Every non-ZMOD printer, and ZMOD before save_variables has been delivered.
     CHECK(displayed_z_offset_microns(-160, std::nullopt, /*print_active=*/false) == -160);
     CHECK(displayed_z_offset_microns(-160, std::nullopt, /*print_active=*/true) == -160);
+}
+
+TEST_CASE("displayed z-offset: a per-head offset shows the mounted head's live value",
+          "[zoffset][display][per_head]") {
+    // A head changer whose firmware applies each head's own offset at pickup:
+    // the stored machine-wide value belongs to no head in particular, and the
+    // live +3.413 is the mounted head's real offset.
+    CHECK(displayed_z_offset_microns(3413, std::optional<int>(-150), /*print_active=*/false,
+                                     /*per_head=*/true) == 3413);
 }
 
 // ============================================================================
@@ -151,6 +144,17 @@ TEST_CASE("z-adjust gcode: absolute handles a positive delta and a sign crossing
           "SET_GCODE_OFFSET Z=0.050 MOVE=1");
 }
 
+TEST_CASE("z-adjust gcode: a per-head offset is only ever adjusted relatively",
+          "[zoffset][adjust][per_head]") {
+    // An absolute Z= sets whatever head is mounted to a number that belongs to
+    // no head (a -0.150 over a live +3.413 drops the nozzle 3.5mm), and the
+    // firmware saves only a Z_ADJUST against the mounted head.
+    CHECK(build_z_adjust_gcode(-150, 3413, -10, /*all_homed=*/true, /*per_head=*/true) ==
+          "SET_GCODE_OFFSET Z_ADJUST=-0.010 MOVE=1");
+    CHECK(build_z_adjust_gcode(-150, 3413, 50, /*all_homed=*/false, /*per_head=*/true) ==
+          "SET_GCODE_OFFSET Z_ADJUST=0.050");
+}
+
 // ============================================================================
 // save_available: the one definition of "is there an offset worth saving"
 // ============================================================================
@@ -186,4 +190,116 @@ TEST_CASE("save_available: firmware that persists on its own offers no save",
     CHECK_FALSE(save_available(facts(false, true, false)));
     CHECK_FALSE(save_available(facts(false, false, true)));
     CHECK_FALSE(save_available(facts(false, true, true)));
+}
+
+TEST_CASE("save_available: saving turned off for this printer offers no save",
+          "[zoffset][save-rule][save-toggle]") {
+    SaveAvailability off = facts(true, true, true);
+    off.save_enabled = false;
+    CHECK_FALSE(save_available(off));
+    off.global_dirty = false;
+    CHECK_FALSE(save_available(off)); // a dirty tool alone does not bring it back
+}
+
+// ============================================================================
+// save_enabled: the per-printer "offer Z-offset saves" decision (#1766)
+// ============================================================================
+
+TEST_CASE("save_enabled: Auto offers saves on a printer with one offset",
+          "[zoffset][save-toggle]") {
+    CHECK(save_enabled(SaveMode::Auto, /*per_tool_z_offsets=*/false));
+}
+
+TEST_CASE("save_enabled: Auto withholds saves when each tool keeps its own Z offset",
+          "[zoffset][save-toggle]") {
+    // A machine-wide save folds the live offset into the probe or endstop,
+    // under every tool's own offset at once.
+    CHECK_FALSE(save_enabled(SaveMode::Auto, /*per_tool_z_offsets=*/true));
+}
+
+TEST_CASE("save_enabled: an explicit choice beats the toolchanger default",
+          "[zoffset][save-toggle]") {
+    CHECK(save_enabled(SaveMode::Show, true));
+    CHECK(save_enabled(SaveMode::Show, false));
+    CHECK_FALSE(save_enabled(SaveMode::Hide, true));
+    CHECK_FALSE(save_enabled(SaveMode::Hide, false));
+}
+
+TEST_CASE("save_enabled: an out-of-range stored mode falls back to Auto",
+          "[zoffset][save-toggle]") {
+    CHECK(save_enabled(static_cast<SaveMode>(7), false));
+    CHECK_FALSE(save_enabled(static_cast<SaveMode>(7), true));
+}
+
+TEST_CASE("saves_global: the machine-wide offset is written only while saving is on",
+          "[zoffset][save-toggle]") {
+    SaveAvailability f = facts(true, true, true);
+    CHECK(saves_global(f));
+    f.save_enabled = false;
+    CHECK_FALSE(saves_global(f));
+    f.save_enabled = true;
+    f.global_dirty = false;
+    CHECK_FALSE(saves_global(f));
+}
+
+// ============================================================================
+// saved_offset_line (#1998)
+// ============================================================================
+
+namespace {
+helix::zoffset::SaveAvailability manual_saves() {
+    helix::zoffset::SaveAvailability facts;
+    facts.manual_save_supported = true;
+    facts.save_enabled = true;
+    return facts;
+}
+} // namespace
+
+TEST_CASE("saved_offset_line: a save writes the saved value minus the session offset",
+          "[zoffset][1998]") {
+    using helix::zoffset::saved_offset_line;
+    auto line = saved_offset_line(manual_saves(), false, 1250, 20);
+    REQUIRE(line);
+    CHECK(line->saved_microns == 1250);
+    CHECK(line->after_save_microns == 1230);
+
+    line = saved_offset_line(manual_saves(), false, 1250, -30);
+    REQUIRE(line);
+    CHECK(line->after_save_microns == 1280);
+
+    line = saved_offset_line(manual_saves(), false, 1250, 0);
+    REQUIRE(line);
+    CHECK(line->after_save_microns == 1250);
+}
+
+TEST_CASE("saved_offset_line: no line where it would mislead", "[zoffset][1998]") {
+    using helix::zoffset::saved_offset_line;
+    auto firmware = manual_saves();
+    firmware.manual_save_supported = false;
+    CHECK_FALSE(saved_offset_line(firmware, false, 1250, 20));
+
+    auto withheld = manual_saves();
+    withheld.save_enabled = false;
+    CHECK_FALSE(saved_offset_line(withheld, false, 1250, 20));
+
+    CHECK_FALSE(saved_offset_line(manual_saves(), true, 1250, 20));
+    CHECK_FALSE(saved_offset_line(manual_saves(), false, std::nullopt, 20));
+}
+
+TEST_CASE("format_saved_offset_line names the projection only while it differs",
+          "[zoffset][1998]") {
+    using helix::zoffset::format_saved_offset_line;
+    CHECK(format_saved_offset_line({1250, 1250}) == "Saved 1.250 mm");
+    CHECK(format_saved_offset_line({1250, 1230}) == "Saved 1.250 mm, 1.230 mm after Save");
+    CHECK(format_saved_offset_line({-50, 10}) == "Saved -0.050 mm, 0.010 mm after Save");
+}
+
+TEST_CASE("step_microns: each baby-step in microns, the default for a bad index",
+          "[zoffset][z_adjuster]") {
+    CHECK(helix::zoffset::step_microns(0) == 50);
+    CHECK(helix::zoffset::step_microns(1) == 25);
+    CHECK(helix::zoffset::step_microns(2) == 10);
+    CHECK(helix::zoffset::step_microns(3) == 5);
+    CHECK(helix::zoffset::step_microns(-1) == 10);
+    CHECK(helix::zoffset::step_microns(4) == 10);
 }

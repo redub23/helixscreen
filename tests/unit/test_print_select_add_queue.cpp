@@ -14,14 +14,13 @@
  * call add_to_queue() twice before draining.
  */
 
-#include "ui_update_queue.h"
-
 #include "../test_helpers/moonraker_client_mock_test_access.h"
 #include "../test_helpers/print_select_panel_fixture.h"
 #include "../test_helpers/print_select_panel_test_access.h"
 #include "../test_helpers/print_state_test_drivers.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "job_queue_state.h"
 #include "printer_state.h"
@@ -120,8 +119,9 @@ class AddQueueFixture : private helix::PrintSelectGlobalStateReset,
     void refuse_post_job() {
         helix::MoonrakerClientMockTestAccess::set_method_handler(
             mock_client_, "server.job_queue.post_job",
-            [](MoonrakerClientMock*, const json&, std::function<void(const json&)> /*success_cb*/,
-               std::function<void(const MoonrakerError&)> error_cb) -> bool {
+            [](MoonrakerClientMock*, const json&,
+               helix::SharedCallback<void(const json&)> /*success_cb*/,
+               helix::SharedCallback<void(const MoonrakerError&)> error_cb) -> bool {
                 if (error_cb) {
                     error_cb(MoonrakerError::unknown("refused", "server.job_queue.post_job"));
                 }
@@ -132,13 +132,14 @@ class AddQueueFixture : private helix::PrintSelectGlobalStateReset,
     /// Makes the mock hold every add_job answer until the test releases it,
     /// keeping the flight open across drains the way a real wire does.
     struct HeldPostJob {
-        std::function<void(const json&)> success_cb;
+        helix::SharedCallback<void(const json&)> success_cb;
     };
     void hold_post_job(HeldPostJob& held) {
         helix::MoonrakerClientMockTestAccess::set_method_handler(
             mock_client_, "server.job_queue.post_job",
-            [&held](MoonrakerClientMock*, const json&, std::function<void(const json&)> success_cb,
-                    std::function<void(const MoonrakerError&)>) -> bool {
+            [&held](MoonrakerClientMock*, const json&,
+                    helix::SharedCallback<void(const json&)> success_cb,
+                    helix::SharedCallback<void(const MoonrakerError&)>) -> bool {
                 held.success_cb = std::move(success_cb);
                 return true;
             });

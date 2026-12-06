@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/subject.h"
 #include "lvgl/lvgl.h"
 #include "subject_managed_panel.h"
 #include "wizard_step.h"
@@ -15,14 +16,7 @@
  * @file ui_wizard_heater_select.h
  * @brief Wizard heater selection step - configures bed and hotend heaters
  *
- * Uses hardware discovery from MoonrakerClient to populate dropdowns.
- *
- * ## Class-Based Architecture (Phase 6)
- *
- * Migrated from function-based to class-based design with:
- * - Instance members instead of static globals
- * - Static trampolines for LVGL callbacks
- * - Global singleton getter for backwards compatibility
+ * Uses hardware discovery from IMoonrakerAPI to populate dropdowns.
  *
  * ## Subject Bindings (2 total):
  *
@@ -57,7 +51,7 @@ class WizardHeaterSelectStep : public helix::wizard::Step {
     WizardHeaterSelectStep();
     ~WizardHeaterSelectStep();
 
-    // Non-copyable, non-movable (singleton with lv_subject_t members that
+    // Non-copyable, non-movable (singleton with helix::Subject members that
     // contain internal linked lists — moving corrupts observer pointers)
     WizardHeaterSelectStep(const WizardHeaterSelectStep&) = delete;
     WizardHeaterSelectStep& operator=(const WizardHeaterSelectStep&) = delete;
@@ -120,10 +114,9 @@ class WizardHeaterSelectStep : public helix::wizard::Step {
     // Screen instance
     lv_obj_t* screen_root_ = nullptr;
 
-    // Subjects
     SubjectManager subjects_;
-    lv_subject_t bed_heater_selected_{};
-    lv_subject_t hotend_heater_selected_{};
+    helix::Subject bed_heater_selected_{};
+    helix::Subject hotend_heater_selected_{};
 
     // Dynamic options storage (for event callback mapping)
     std::vector<std::string> bed_heater_items_;
@@ -133,8 +126,6 @@ class WizardHeaterSelectStep : public helix::wizard::Step {
     bool subjects_initialized_ = false;
 };
 
-// ============================================================================
 // Global Instance Access
-// ============================================================================
 
 WizardHeaterSelectStep* get_wizard_heater_select_step();

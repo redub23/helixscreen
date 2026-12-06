@@ -18,17 +18,17 @@ Key properties:
 
 | File | Purpose |
 |------|---------|
-| `include/config.h` | Config class: `df()`, CRUD methods, `slugify()`, `CURRENT_CONFIG_VERSION` |
-| `src/system/config.cpp` | Config v4 schema, multi-printer CRUD |
-| `src/system/config_migrations.cpp` | `normalize_versionless_document()` |
-| `include/application.h` | `switch_printer()`, `add_printer_via_wizard()`, `cancel_add_printer_wizard()`, soft restart state |
-| `src/application/application.cpp` | Soft restart lifecycle: `tear_down_printer_state()`, `init_printer_state()` |
+| `include/config.h` | Config class: `df()`, CRUD methods, `slugify()`, `kCurrentConfigVersion` |
+| `src/settings/config.cpp` | Config v4 schema, multi-printer CRUD |
+| `src/settings/config_migrations.cpp` | `normalize_versionless_document()` |
+| `include/printer_session.h` | `PrinterSession`: `switch_printer()`, `add_printer_via_wizard()`, `cancel_add_printer_wizard()`, soft restart state |
+| `src/application/printer_session.cpp` | Soft restart lifecycle: `PrinterSession::tear_down_printer_state()`, `PrinterSession::rebuild()` |
 | `include/ui_printer_switch_menu.h` | `PrinterSwitchMenu` context menu (extends `ContextMenu`) |
-| `src/ui/ui_printer_switch_menu.cpp` | Navbar badge popup: printer list, checkmark active, add button |
+| `src/ui/printers/ui_printer_switch_menu.cpp` | Navbar badge popup: printer list, checkmark active, add button |
 | `include/ui_printer_list_overlay.h` | `PrinterListOverlay` (extends `OverlayBase`) |
-| `src/ui/ui_printer_list_overlay.cpp` | Settings management: switch, add, delete with confirmation |
-| `src/ui/ui_printer_manager_overlay.cpp` | "Manage Printers" button in Printer Manager overlay |
-| `src/ui/ui_panel_settings.cpp` | "Printers" row in Settings panel |
+| `src/ui/printers/ui_printer_list_overlay.cpp` | Settings management: switch, add, delete with confirmation |
+| `src/ui/printers/ui_printer_manager_overlay.cpp` | "Manage Printers" button in Printer Manager overlay |
+| `src/ui/settings/ui_panel_settings.cpp` | "Printers" row in Settings panel |
 | `src/ui/ui_nav_manager.cpp` | Printer badge click handler, switch/add callbacks, `PrinterSwitchMenu` ownership |
 | `include/printer_state.h` | `active_printer_name_` subject |
 | `src/printer/printer_state.cpp` | Subject initialization and setters |
@@ -37,7 +37,7 @@ Key properties:
 | `ui_xml/printer_list_overlay.xml` | Overlay layout (overlay_panel, list container, add button) |
 | `ui_xml/printer_list_item.xml` | Reusable row component (name, check icon, delete button, active state) |
 | `ui_xml/navigation_bar.xml` | Navbar badge (`nav_printer_badge`) gated on the `show_printer_switcher` subject |
-| `ui_xml/printer_manager_overlay.xml` | Section 4: "Manage Printers" button (`pm_manage_printers_btn`) |
+| `ui_xml/printer_manager_overlay.xml` | "Manage Printers" header action button |
 
 ---
 
@@ -94,7 +94,7 @@ The badge appears when `show_printer_switcher` is non-zero.
 ### Structure
 
 <!-- config_version 4 below is illustrative of the v3->v4 migration that introduced
-     the /printers/{id}/ structure, not the current schema head (see CURRENT_CONFIG_VERSION
+     the /printers/{id}/ structure, not the current schema head (see kCurrentConfigVersion
      in config.h). -->
 
 ```json
@@ -114,7 +114,7 @@ The badge appears when `show_printer_switcher` is non-zero.
       "fans": { "part": "fan", "hotend": "heater_fan hotend_fan" },
       "leds": { "strip": "", "selected": [] },
       "default_macros": { ... },
-      "hardware": { "optional": [], "expected": [], "last_snapshot": {} },
+      "hardware": { "inventory": {} },
       "filament": { ... },
       "panel_widgets": { ... },
       "printer_image": "shipped:voron-v2"
@@ -221,7 +221,7 @@ Switching printers performs a "soft restart" -- the LVGL display stays alive, bu
  2. NavigationManager::shutdown() (deactivate overlays, clear stacks, clear printer callbacks)
  3. Stop UpdateChecker auto-check timer
  4. Unload plugins
- 5. Freeze UpdateQueue (ScopedFreeze — blocks background enqueue)
+ 5. Freeze UpdateQueue (ScopedFreeze - blocks background enqueue)
  5b. Disconnect WebSocket (no more producers)
  6. Drain update queue (discard pending async callbacks)
  6b. Clear JobQueueState global pointer
@@ -234,18 +234,18 @@ Switching printers performs a "soft restart" -- the LVGL display stays alive, bu
 13. Kill all LVGL animations + clear ModalStack
 14. StaticPanelRegistry::destroy_all() (destroys overlay/panel globals, releases ObserverGuards)
 15. Release global observer guards (notification, active print media)
-16. StaticSubjectRegistry::deinit_all() (deinit subjects in LIFO order)
+16. StaticSubjectRegistry::deinit_all(Scope::PrinterSwitch) (LIFO; Process entries stay live, ProcessRunOnSwitch entries run and stay registered)
 16b. Destroy JobQueueState
 17. ObserverGuard::invalidate_all() (mark all guards as stale)
 18. Release MoonrakerManager
 19. Reset KeyboardManager
-20. Delete LVGL widget tree (lv_obj_del on app_layout)
+20. Delete LVGL widget tree (lv_obj_delete on app_layout)
 ```
 
-### init_printer_state() (Steps 1-10)
+### PrinterSession::rebuild() (Steps 1-10)
 
 ```
- 1. Reinitialize UpdateQueue (before moonraker — background threads need the queue)
+ 1. Reinitialize UpdateQueue (before moonraker - background threads need the queue)
  2. Init core subjects (PrinterState, AmsState, etc.)
  2b. Seed active_printer_name from config
  3. Init Moonraker (creates client + API + history managers)
@@ -262,7 +262,7 @@ Switching printers performs a "soft restart" -- the LVGL display stays alive, bu
 
 **ScopedFreeze**: During teardown, the update queue is frozen (step 5) to prevent the WebSocket background thread from enqueuing new callbacks between `drain()` and widget destruction. The freeze thaws when it goes out of scope.
 
-**ObserverGuard invalidation**: At teardown step 17, `ObserverGuard::invalidate_all()` bumps an epoch that marks every existing guard as stale. During init, when old guards are reassigned (`guard = observe_*()`), the move-assignment safely releases instead of calling `lv_observer_remove()` on freed observer pointers. Guards created after the bump are removed normally, so init needs no closing step.
+**ObserverGuard invalidation**: At teardown step 17, `ObserverGuard::invalidate_all()` bumps an epoch that marks every existing guard as stale. During init, when old guards are reassigned (`guard = observe_*()`), the move-assignment safely releases instead of calling `lv_observer_delete()` on freed observer pointers. Guards created after the bump are removed normally, so init needs no closing step.
 
 **Re-entrancy guard**: `m_soft_restart_in_progress` (bool in Application) prevents `switch_printer()`, `add_printer_via_wizard()`, and `cancel_add_printer_wizard()` from being called during an active soft restart.
 
@@ -280,7 +280,7 @@ User taps navbar printer badge
     1. Set re-entrancy guard
     2. Config::set_active_printer(printer_id) + save
     3. tear_down_printer_state()
-    4. init_printer_state()
+    4. PrinterSession::rebuild()
     5. Navigate to Home panel
     6. Show toast: "Connected to {printer_name}"
     7. Clear re-entrancy guard
@@ -308,10 +308,17 @@ User taps "+ Add Printer" (in PrinterSwitchMenu or PrinterListOverlay)
     5. Set as active printer, save config
     6. tear_down_printer_state()
     7. Register cancel callback (cancel_add_printer_wizard)
-    8. init_printer_state()
+    8. PrinterSession::rebuild()
        └── is_wizard_required() returns true → wizard launches
     9. Clear re-entrancy guard
 ```
+
+After the wizard completes and the connection comes up, a screen reaching a remote Moonraker
+that runs HelixScreen on its own display seeds the new printer's home layout from the layout
+that screen published (`include/home_layout_sync.h#HomeLayoutSync`). The new entry has
+no saved home layout, so the seed applies at the first default resolution, and the user can
+pull it again from the widget catalog. Details in "Layouts shared by the printer's own
+screen" in `LAYOUT_SYSTEM.md`.
 
 ### Cancel Recovery
 
@@ -325,7 +332,7 @@ cancel_add_printer_wizard()
   4. Defer via queue_update (inside click handler):
      a. Clear wizard state
      b. tear_down_printer_state()
-     c. init_printer_state()
+     c. PrinterSession::rebuild()
      d. Navigate to Home
 ```
 
@@ -374,7 +381,7 @@ if (data["printers"].size() <= 1) {
 Visibility is driven by the `show_printer_switcher` user setting (toggled from
 Settings > Connection > Printers). Entry points:
 - **Navbar printer badge** (`nav_printer_badge`) -- gated on the `show_printer_switcher` subject
-- **Printer Manager > Manage Printers** button (`pm_manage_printers_btn`) -- always present in the Printer Manager overlay
+- **Printer Manager > Manage Printers** header button (`btn_manage_printers`) -- always present in the Printer Manager overlay
 
 The `show_printer_switcher` setting persists to `/printers/show_printer_switcher` in config
 (default false) and is mirrored into an LVGL subject by `SettingsManager`.
@@ -427,7 +434,7 @@ Checked at the top of `switch_printer()`, `add_printer_via_wizard()`, and `cance
 During soft restart, observer guards in surviving singletons (not destroyed by `StaticPanelRegistry`) hold freed observer pointers. The invalidation epoch handles this:
 
 1. `ObserverGuard::invalidate_all()` at end of teardown (step 17)
-2. During init, when guards are reassigned (`guard = observe_*()`), `reset()` safely releases instead of calling `lv_observer_remove()` on freed memory
+2. During init, when guards are reassigned (`guard = observe_*()`), `reset()` safely releases instead of calling `lv_observer_delete()` on freed memory
 
 ---
 
@@ -473,7 +480,16 @@ void MySingleton::init_subjects() {
 }
 ```
 
-2. **Implement `deinit_subjects()`** to call `lv_subject_deinit()` on each subject.
+2. **Implement `deinit_subjects()`** to `reset()` each `helix::Subject` (a `SubjectManager`'s
+   `deinit_all()` does it for every subject registered with it).
+
+   Pick the entry's `StaticSubjectRegistry::Lifetime` by where its init runs. The default,
+   `Printer`, is right when `init_subjects()` runs again on the rebuild path (SubjectInitializer,
+   a widget's `init_subjects` hook, a lazy `ensure_*()` on first use). Subjects created once at boot
+   (component registration in `xml_registration.cpp`, a process-once guard) take `Process`, or a
+   switch removes them for good and every binding to them goes dead. Only XML bindings and C++
+   setters may observe a `Process` subject. Process-once cleanup of per-widget state that observes
+   printer subjects takes `ProcessRunOnSwitch`.
 
 3. If your singleton creates ObserverGuards, they will be safely handled by the `invalidate_all()` epoch during soft restart.
 
@@ -534,7 +550,7 @@ The list is repopulated on every `on_activate()` to reflect config changes.
 
 ### PrinterManagerOverlay (Manage Printers Button)
 
-Section 4 of the Printer Manager overlay contains a "Manage Printers" button (`pm_manage_printers_btn`). Clicking it opens the `PrinterListOverlay`.
+The Printer Manager overlay's header bar carries a "Manage Printers" action button (`btn_manage_printers`, a `header_action` calling `pm_manage_printers_clicked` that folds to its icon on small and narrow portrait screens). Clicking it opens the `PrinterListOverlay`.
 
 ---
 

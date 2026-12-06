@@ -86,10 +86,6 @@ class ApplicationTestAccess {
         return app.m_session.m_prompter.guards.deferred_prompt_shown;
     }
 
-    static bool& targeted_reconfig_shown(Application& app) {
-        return app.m_session.m_prompter.guards.reconfig_shown;
-    }
-
     static void switch_printer(Application& app, const std::string& printer_id) {
         app.m_session.switch_printer(printer_id);
     }
@@ -113,22 +109,14 @@ class ApplicationTestAccess {
         return app.m_backgrounded;
     }
 
-    /// The splash handoff restores the flush callback through the display manager, which
-    /// is otherwise only built by init_display().
-    static void set_display_manager(Application& app, std::unique_ptr<DisplayManager> display) {
-        app.m_display = std::move(display);
+    /// The monitor thread's hang report, as init_monitoring_services installs
+    /// it, and the platform's background flag it reads.
+    static void report_main_loop_stall(uint32_t stalled_ms) {
+        Application::report_main_loop_stall(stalled_ms);
     }
 
-    static DisplayManager* display_manager(Application& app) {
-        return app.m_display.get();
-    }
-
-    static lv_display_flush_cb_t& original_flush_cb(Application& app) {
-        return app.m_original_flush_cb;
-    }
-
-    static void restore_flush_callback(Application& app) {
-        app.restore_flush_callback();
+    static bool app_backgrounded() {
+        return Application::app_backgrounded();
     }
 
 #if HELIX_HAS_PLUGINS

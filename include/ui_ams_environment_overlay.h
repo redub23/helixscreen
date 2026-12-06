@@ -15,12 +15,15 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
+#include "ui_dryer_halo.h"
 
 #include "ams_environment_zone.h"
+#include "core/observer_guard.h"
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
+#include "display_numbering.h"
 #include "helix/xml/indexed_subject_pool.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
 #include <lvgl/lvgl.h>
@@ -28,10 +31,10 @@
 #include <string>
 #include <vector>
 
-// Forward declarations
 namespace helix {
 class AmsBackend;
 struct DryingPreset;
+struct DryingRequest;
 } // namespace helix
 
 namespace helix::ui {
@@ -93,9 +96,11 @@ class AmsEnvironmentOverlay : public OverlayBase {
      * @param selected      Index into @p zones to open on
      * @param with_selector Whether to offer the tab strip. False when one zone was drilled
      *                      into from the overview, where Back is the way between zones.
+     * @param scope_unit    The unit @p zones were drawn from, or -1 for every unit. Refreshes
+     *                      stay within it, so a unit with no zones keeps its empty state.
      */
     void show_zone(lv_obj_t* parent_screen, std::vector<helix::printer::EnvironmentZone> zones,
-                   size_t selected, bool with_selector);
+                   size_t selected, bool with_selector, int scope_unit = -1);
 
     /// Switch the shown zone without rebuilding the detail widgets.
     void select_zone(size_t index);
@@ -106,9 +111,17 @@ class AmsEnvironmentOverlay : public OverlayBase {
     /// Zones the selector offers; 0 when no selector is shown.
     [[nodiscard]] size_t zone_count() const;
 
-    /**
-     * @brief Refresh overlay data from backend
-     */
+    /// Toggle the gate chip at @p index in or out of the drying selection. The last
+    /// selected chip stays selected: a cycle needs at least one gate.
+    void toggle_dry_gate(size_t index);
+    /// Toggle spool rotation for the next start.
+    void toggle_dry_rotate();
+
+    /// The breathing glow behind the unit's picture.
+    [[nodiscard]] const DryerHalo& dryer_halo() const {
+        return dryer_halo_;
+    }
+
     void refresh();
 
     /// Materials shown in the comfort table when no AMS slot is loaded.
@@ -140,11 +153,34 @@ class AmsEnvironmentOverlay : public OverlayBase {
     /// Start or stop drying on the shown zone's unit.
     void handle_start_stop();
 
-    /// Which of the two dryer inputs a keypad session is filling.
-    enum class DryerField { Temperature, Duration };
+    /// Apply the edited fields to the running cycle: in place where the dryer can change
+    /// what was edited while it runs, otherwise after a confirmation, by stopping the
+    /// cycle and starting it again with the new values.
+    void handle_apply();
+
+    /// Stop the running cycle and start @p request in its place.
+    void restart_cycle(const DryingRequest& request);
+
+    /// The start the fields describe, clamped to @p dryer's limits, for @p unit.
+    [[nodiscard]] DryingRequest request_from_inputs(const DryerInfo& dryer, int unit) const;
+
+    /// Show @p dryer's running cycle in the fields and the preset list: its target, the
+    /// time it has left and the preset that runs those values. Remembers what it showed,
+    /// so a change the user makes afterward is told apart from a refresh.
+    void show_cycle_in_inputs(const DryerInfo& dryer);
+
+    /// Publish whether the fields differ from the running cycle they were filled from.
+    void publish_cycle_edited();
+
+    /// Which dryer input a keypad session is filling.
+    enum class DryerField { Temperature, Duration, HumidityTarget };
 
     /// Open the numeric keypad over one input, ranged by what the shown box accepts.
     void show_dryer_keypad(DryerField field);
+    /// Show, in the blank humidity target field, the target a start without one gets.
+    void publish_humidity_target_placeholder(const DryerInfo& dryer);
+    /// The text field @p field edits.
+    [[nodiscard]] lv_obj_t* dryer_input(DryerField field) const;
     /// Write a confirmed keypad value back into its input.
     void apply_dryer_keypad_value(DryerField field, float value);
     static void on_dryer_keypad_confirmed(float value, void* user_data);
@@ -153,17 +189,33 @@ class AmsEnvironmentOverlay : public OverlayBase {
     /// keypad hands only a value and this overlay.
     DryerField keypad_field_ = DryerField::Temperature;
 
-    /// Set once the user types a temp or duration, cleared when the overlay is shown
-    /// again. Presets are a starting point, so the auto-selection stands down for the
-    /// rest of a showing in which the user set a value themselves.
+    /// The temperature, duration and humidity text the fields were filled with from the running
+    /// cycle, and whether a cycle was running at the last publish. A cycle that starts
+    /// fills the fields; one that is running refills them until the user edits one.
+    std::string cycle_temp_text_;
+    std::string cycle_duration_text_;
+    std::string cycle_humidity_text_;
+    bool cycle_was_active_ = false;
+
+    /// Set once the user types a dryer value, cleared when the overlay is shown again
+    /// or a preset is picked by hand. Presets are a starting point, so the
+    /// auto-selection stands down for the rest of a showing in which the user set a
+    /// value themselves.
     bool dryer_inputs_edited_ = false;
 
     /// Push the selected zone's values into the detail subjects.
     void publish_selected_zone();
+    /// Offer a chip per heated gate on the acting unit when its dryer takes a gate
+    /// selection, and the rotate chip when it can turn spools; none otherwise.
+    void publish_dry_gates();
+    /// The gates a start or stop names: empty while every offered gate is selected, so
+    /// the dryer gets exactly the command it gets with no selection at all.
+    [[nodiscard]] std::vector<int> selected_dry_gates() const;
     /// Fill the tab pools and publish the count, populate-before-count.
     void rebuild_tabs();
-    /// Restore the dryer temp/duration inputs from the last remembered values.
-    void restore_remembered_dryer_inputs();
+    /// Reset the dryer inputs to the default temp and duration and a blank humidity
+    /// target, and clear dryer_inputs_edited_.
+    void reset_dryer_inputs();
     /// The unit the on-screen zone belongs to, for the dryer-control call sites that
     /// command a specific box. -1 when no zone is shown, or the shown zone spans
     /// several units and cannot be attributed to one (HappyHare can report this for a
@@ -175,7 +227,7 @@ class AmsEnvironmentOverlay : public OverlayBase {
     // === State ===
 
     /// Alias for overlay_root_ to match existing pattern
-    lv_obj_t*& overlay_ = overlay_root_;
+    helix::ui::WidgetRef& overlay_ = overlay_root_;
 
     /// Cached dryer presets
     std::vector<DryingPreset> cached_presets_;
@@ -186,6 +238,8 @@ class AmsEnvironmentOverlay : public OverlayBase {
     size_t selected_zone_ = 0;
     /// Whether the tab strip is offered for the current zones_.
     bool with_selector_ = false;
+    /// The unit zones_ was drawn from, or -1 for every unit.
+    int scope_unit_ = -1;
 
     /// Live-update observers. Environment temperature/humidity and dryer state do
     /// NOT bump AmsState's slots_version (that tracks slot data only), so the
@@ -198,76 +252,96 @@ class AmsEnvironmentOverlay : public OverlayBase {
     ObserverGuard dryer_temp_observer_;
 
     /// Widget pointers (found after create)
-    lv_obj_t* preset_dropdown_ = nullptr;
     lv_obj_t* temp_input_ = nullptr;
     lv_obj_t* duration_input_ = nullptr;
+    lv_obj_t* humidity_target_input_ = nullptr; ///< Blank = the printer's default target
+
+    /// The breathing glow behind the unit's picture while it dries.
+    DryerHalo dryer_halo_;
 
     // === Subjects (managed by SubjectManager) ===
 
     SubjectManager subjects_;
 
-    lv_subject_t temp_text_subject_{};
+    helix::Subject temp_text_subject_{};
     char temp_text_buf_[64] = {};
 
-    lv_subject_t target_temp_text_subject_{};
+    helix::Subject target_temp_text_subject_{};
     char target_temp_text_buf_[32] = {};
 
-    lv_subject_t humidity_text_subject_{};
+    helix::Subject humidity_text_subject_{};
     char humidity_text_buf_[32] = {};
 
     /// 1 when the shown unit has a humidity sensor. Gates the humidity readout
     /// and the Material Comfort strip, both of which need a real reading to say
     /// anything true. Per-overlay rather than the shown unit's
     /// ams_env_ind_<i>_humidity_visible so it cannot answer for the wrong unit.
-    lv_subject_t humidity_visible_subject_{};
+    helix::Subject humidity_subject_{}; ///< tenths of %RH for the drop; -1 = no reading
+    helix::Subject humidity_visible_subject_{};
 
-    lv_subject_t title_text_subject_{};
+    helix::Subject title_text_subject_{};
     char title_text_buf_[96] = {};
 
-    lv_subject_t dryer_visible_subject_{};
-    lv_subject_t no_dryer_visible_subject_{};
-    lv_subject_t drying_active_subject_{};
+    helix::Subject dryer_visible_subject_{};
+    /// 1 when the shown zone's dryer takes a humidity target
+    helix::Subject humidity_target_visible_subject_{};
+    helix::Subject no_dryer_visible_subject_{};
+    helix::Subject drying_active_subject_{};
 
-    lv_subject_t drying_text_subject_{};
+    helix::Subject drying_text_subject_{};
     char drying_text_buf_[64] = {};
 
-    lv_subject_t drying_progress_subject_{};
+    helix::Subject drying_progress_subject_{};
 
-    static constexpr int MAX_COMFORT_ROWS = 4;
-    lv_subject_t comfort_visible_[MAX_COMFORT_ROWS] = {};
-    lv_subject_t comfort_status_[MAX_COMFORT_ROWS] = {}; ///< 0=OK, 1=Marginal, 2=Too humid
-    lv_subject_t comfort_text_[MAX_COMFORT_ROWS] = {};
-    char comfort_text_buf_[MAX_COMFORT_ROWS][96] = {};
+    /// The shown unit's picture: its logo art, whether it is full colour (drawn as
+    /// is) or a mono mark (tinted), and whether there is one at all.
+    helix::Subject unit_logo_subject_{};
+    char unit_logo_buf_[128] = {};
+    helix::Subject unit_logo_color_subject_{};
+    helix::Subject unit_logo_visible_subject_{};
+    helix::Subject unit_art_visible_subject_{};
 
-    lv_subject_t start_stop_text_subject_{};
-    char start_stop_text_buf_[32] = {};
+    static constexpr int kMaxComfortRows = 4;
+    helix::Subject comfort_visible_[kMaxComfortRows] = {};
+    helix::Subject comfort_status_[kMaxComfortRows] = {}; ///< 0=OK, 1=Marginal, 2=Too humid
+    helix::Subject comfort_text_[kMaxComfortRows] = {};
+    char comfort_text_buf_[kMaxComfortRows][96] = {};
 
-    lv_subject_t preset_text_subject_{};
-    char preset_text_buf_[64] = {};
+    /// The preset list's options (one label per line) and the selected index.
+    helix::Subject preset_options_subject_{};
+    char preset_options_buf_[1024] = {};
+    helix::Subject preset_selected_subject_{};
+
+    /// 1 while a cycle runs and the fields differ from it: Apply shows.
+    helix::Subject cycle_edited_subject_{};
+
+    /// "Hours" before a start, "Hours left" while a cycle runs.
+    helix::Subject hours_label_subject_{};
+    char hours_label_buf_[32] = {};
 
     /// Zone selector + per-zone ceiling. "env_zone_" prefix; the pools are
-    /// distinct from Task 7's overview overlay, which uses "zone_ov_".
-    lv_subject_t zone_count_subject_{};
-    lv_subject_t zone_state_subject_{};
-    lv_subject_t temp_range_subject_{};
+    /// distinct from AmsZoneOverviewOverlay's, which use "zone_ov_".
+    helix::Subject zone_count_subject_{};
+    helix::Subject zone_state_subject_{};
+    helix::Subject temp_range_subject_{};
     char temp_range_buf_[32] = {};
 
     /// Which lanes the shown zone covers. The header names the box; this says how
     /// much of the printer is inside it, which a single-zone view cannot infer.
     /// Sized for a translated plural noun plus a range: a ToolChanger reports
     /// LaneNoun::Tool, whose Russian plural makes "Инструменты 10-13" 28 bytes.
-    lv_subject_t slots_text_subject_{};
+    helix::Subject slots_text_subject_{};
     char slots_text_buf_[64] = {};
 
     /// Cross-unit affordance: offered only when the printer has more zones than this
     /// view is showing and no overview already sits beneath this overlay.
-    lv_subject_t all_zones_visible_subject_{};
-    lv_subject_t all_zones_text_subject_{};
+    helix::Subject all_zones_visible_subject_{};
+    helix::Subject all_zones_text_subject_{};
     char all_zones_text_buf_[64] = {};
 
     /// Names the zone actually running, for the banner shown while
     /// zone_state_subject_ reads Queued. Empty otherwise.
-    lv_subject_t queued_banner_subject_{};
+    helix::Subject queued_banner_subject_{};
     char queued_banner_buf_[128] = {};
 
     helix::xml::IndexedSubjectPool tab_label_pool_{"env_zone_tab_label",
@@ -276,7 +350,27 @@ class AmsEnvironmentOverlay : public OverlayBase {
                                                    helix::xml::IndexedSubjectPool::Type::Int};
     helix::xml::IndexedSubjectPool tab_active_pool_{"env_zone_tab_active",
                                                     helix::xml::IndexedSubjectPool::Type::Int};
+
+    /// Gate chips: the acting unit's heated gates on a dryer that takes a gate
+    /// selection. Every chip starts selected each time the overlay is shown, which
+    /// is the whole unit, the start the dryer gets with no selection.
+    std::vector<int> dry_gates_;
+    std::vector<int> deselected_dry_gates_;
+    bool dry_rotate_ = false;
+    helix::Subject dry_gate_count_subject_{};
+    helix::Subject dry_rotate_visible_subject_{};
+    helix::Subject dry_rotate_on_subject_{};
+    helix::Subject dry_rotate_label_subject_{};
+    char dry_rotate_label_buf_[32] = {};
+    helix::xml::IndexedSubjectPool dry_gate_label_pool_{
+        "env_dry_gate_label", helix::xml::IndexedSubjectPool::Type::String};
+    helix::xml::IndexedSubjectPool dry_gate_selected_pool_{
+        "env_dry_gate_selected", helix::xml::IndexedSubjectPool::Type::Int};
 };
+
+/// The notice for a Stop that applied to some of a dryer's lanes only: "Stopped drying
+/// Gate 2, Gate 3", in the system's own lane noun.
+[[nodiscard]] std::string stopped_lanes_text(const std::vector<int>& gates, LaneNoun noun);
 
 inline AmsEnvironmentOverlay& get_ams_environment_overlay() {
     return lazy_global<AmsEnvironmentOverlay>("AmsEnvironmentOverlay");

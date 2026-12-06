@@ -9,8 +9,10 @@
  * the rule the row pins.
  */
 
+#include "../../test_helpers/sample_checks.h"
 #include "display_idle_decision.h"
 
+#include <iterator>
 #include <vector>
 
 #include "../../catch_amalgamated.hpp"
@@ -192,12 +194,156 @@ TEST_CASE("decide_idle truth table", "[display][idle_decision]") {
                   i.preview_elapsed_ms = 0;
               }),
          IdleAction::Wake},
+        // --- A print starting ---
+        {"sleeping, idle, print started",
+         with(make(S, 999999, 60, 120), [](auto& i) { i.print_started = true; }), IdleAction::Wake},
+        {"dimmed, idle, print started",
+         with(make(D, 90000, 60, 120), [](auto& i) { i.print_started = true; }), IdleAction::Wake},
+        {"preview inside its grace, print started",
+         with(make(D, 100, 60, 120),
+              [](auto& i) {
+                  i.is_preview = true;
+                  i.preview_elapsed_ms = 0;
+                  i.print_started = true;
+              }),
+         IdleAction::Wake},
     };
 
     REQUIRE(rows.size() >= 40);
     for (const auto& r : rows) {
         INFO(r.label);
         CHECK(helix::decide_idle(r.in).action == r.want);
+    }
+}
+
+TEST_CASE("decide_idle: a remote viewer caps idle at dim", "[display][idle_decision]") {
+    const auto A = IdleState::Awake;
+    const auto D = IdleState::Dimmed;
+    auto viewed = [](IdleInputs in) {
+        in.remote_viewer = true;
+        return in;
+    };
+
+    SECTION("no timeout combination sleeps while viewed") {
+        const int timeouts[] = {0, 1, 30, 60, 120, 600};
+        const uint32_t inactive[] = {0, 499, 1000, 30000, 60000, 120000, 600000, 3600000};
+        int sleep_due_rows = 0;
+        helix::test::SampleChecks samples;
+        for (IdleState st : {A, D}) {
+            for (int dim_s : timeouts) {
+                for (int sleep_s : timeouts) {
+                    for (uint32_t ms : inactive) {
+                        for (int caps = 0; caps < 4; ++caps) {
+                            IdleInputs in = make(st, ms, dim_s, sleep_s);
+                            in.can_dim = (caps & 1) != 0;
+                            in.has_screensaver = (caps & 2) != 0;
+                            in.saver_running = st == D && in.has_screensaver;
+                            if (helix::decide_idle(in).action == IdleAction::Sleep) {
+                                ++sleep_due_rows;
+                            }
+                            const auto d = helix::decide_idle(viewed(in));
+                            INFO("state " << static_cast<int>(st) << " dim " << dim_s << " sleep "
+                                          << sleep_s << " inactive " << ms << " caps " << caps);
+                            SAMPLE_CHECK(samples, d.action != IdleAction::Sleep, caps);
+                        }
+                    }
+                }
+            }
+        }
+        samples.done(2 * std::size(timeouts) * std::size(timeouts) * std::size(inactive) * 4);
+        // The sweep has to include ticks that sleep unviewed, or it proves nothing.
+        REQUIRE(sleep_due_rows > 100);
+    }
+
+    SECTION("viewed, the dim stage still runs") {
+        auto backlight = [](IdleInputs in) {
+            in.can_dim = true;
+            return in;
+        };
+        auto saver = [](IdleInputs in) {
+            in.has_screensaver = true;
+            return in;
+        };
+        CHECK(helix::decide_idle(viewed(backlight(make(A, 60000, 60, 120)))).action ==
+              IdleAction::Dim);
+        CHECK(helix::decide_idle(viewed(saver(make(A, 60000, 60, 120)))).action ==
+              IdleAction::StartSaver);
+        // Past the sleep timeout and never dimmed: the capped sleep dims instead.
+        CHECK(helix::decide_idle(viewed(backlight(make(A, 200000, 60, 120)))).action ==
+              IdleAction::Dim);
+        CHECK(helix::decide_idle(viewed(saver(make(A, 200000, 60, 120)))).action ==
+              IdleAction::StartSaver);
+        // Sleep set, dim "never": dimming at the sleep timeout is the most it may do.
+        CHECK(helix::decide_idle(viewed(backlight(make(A, 120000, 0, 120)))).action ==
+              IdleAction::Dim);
+        CHECK(helix::decide_idle(viewed(saver(make(A, 120000, 0, 120)))).action ==
+              IdleAction::StartSaver);
+        // Sleep before dim: the sleep timeout is when it dims.
+        CHECK(helix::decide_idle(viewed(backlight(make(A, 60000, 120, 60)))).action ==
+              IdleAction::Dim);
+        // Nothing to dim with: it stays as it is.
+        CHECK(helix::decide_idle(viewed(make(A, 200000, 60, 120))).action == IdleAction::None);
+        // Before any timeout nothing happens.
+        CHECK(helix::decide_idle(viewed(backlight(make(A, 30000, 60, 120)))).action ==
+              IdleAction::None);
+        // An unviewed sleep-before-dim still sleeps.
+        CHECK(helix::decide_idle(backlight(make(A, 60000, 120, 60))).action == IdleAction::Sleep);
+    }
+
+    SECTION("the decision says when the viewer held a sleep back") {
+        IdleInputs dimmed = make(D, 200000, 60, 120);
+        dimmed.can_dim = true;
+        CHECK(helix::decide_idle(viewed(dimmed)).action == IdleAction::None);
+        CHECK(helix::decide_idle(viewed(dimmed)).sleep_held);
+        CHECK_FALSE(helix::decide_idle(dimmed).sleep_held);
+        // Not yet due: nothing is being held.
+        CHECK_FALSE(helix::decide_idle(viewed(make(D, 61000, 60, 120))).sleep_held);
+        // A refused entry is not the viewer's doing.
+        IdleInputs inhibited = viewed(dimmed);
+        inhibited.inhibit_entry = true;
+        CHECK_FALSE(helix::decide_idle(inhibited).sleep_held);
+        IdleInputs awake = viewed(make(A, 200000, 60, 120));
+        awake.can_dim = true;
+        CHECK(helix::decide_idle(awake).sleep_held);
+    }
+
+    SECTION("the viewer leaving lets the overdue sleep happen on the next tick") {
+        IdleInputs in = viewed(make(D, 600000, 60, 120));
+        in.can_dim = true;
+        REQUIRE(helix::decide_idle(in).action == IdleAction::None);
+        in.remote_viewer = false;
+        CHECK(helix::decide_idle(in).action == IdleAction::Sleep);
+    }
+
+    SECTION("a viewer arriving wakes a sleeping display, once") {
+        IdleInputs asleep = viewed(make(IdleState::Sleeping, 999999, 60, 120));
+        asleep.remote_viewer_arrived = true;
+        CHECK(helix::decide_idle(asleep).action == IdleAction::Wake);
+        // Waking is never refused, even while entry is inhibited.
+        asleep.inhibit_entry = true;
+        CHECK(helix::decide_idle(asleep).action == IdleAction::Wake);
+        // A viewer that stays does not keep waking it.
+        asleep.inhibit_entry = false;
+        asleep.remote_viewer_arrived = false;
+        CHECK(helix::decide_idle(asleep).action == IdleAction::None);
+        // Arrival changes nothing on a display that is not asleep.
+        IdleInputs dimmed = viewed(make(D, 90000, 60, 120));
+        dimmed.can_dim = true;
+        dimmed.remote_viewer_arrived = true;
+        CHECK(helix::decide_idle(dimmed).action == IdleAction::None);
+        IdleInputs awake = viewed(make(A, 1000, 60, 120));
+        awake.can_dim = true;
+        awake.remote_viewer_arrived = true;
+        CHECK(helix::decide_idle(awake).action == IdleAction::None);
+    }
+
+    SECTION("viewed, wakes are unchanged") {
+        IdleInputs dimmed = viewed(make(D, 10, 60, 120));
+        CHECK(helix::decide_idle(dimmed).action == IdleAction::Wake);
+        IdleInputs asleep = viewed(make(IdleState::Sleeping, 999999, 60, 120));
+        CHECK(helix::decide_idle(asleep).action == IdleAction::None);
+        asleep.wake_requested = true;
+        CHECK(helix::decide_idle(asleep).action == IdleAction::Wake);
     }
 }
 
@@ -220,5 +366,27 @@ TEST_CASE("wake_should_auto_lock truth table", "[display][idle_decision]") {
         INFO(r.label);
         CHECK(helix::wake_should_auto_lock(r.sleeping, r.dimmed, r.preview, r.enabled, r.pin) ==
               r.want);
+    }
+}
+
+TEST_CASE("pointer_loss_ends_power_off truth table", "[display][idle_decision][2069]") {
+    using helix::SleepMechanism;
+    struct LossRow {
+        const char* label;
+        bool sleeping;
+        SleepMechanism mechanism;
+        bool want;
+    };
+    const LossRow rows[] = {
+        {"lost while the panel is powered off", true, SleepMechanism::PanelPowerOff, true},
+        {"lost under the overlay: the panel stays powered", true, SleepMechanism::SoftwareOverlay,
+         false},
+        {"lost under a hardware blank", true, SleepMechanism::HardwareBlank, false},
+        {"lost under host sleep", true, SleepMechanism::HostSleep, false},
+        {"lost while awake after a power-off sleep", false, SleepMechanism::PanelPowerOff, false},
+    };
+    for (const auto& r : rows) {
+        INFO(r.label);
+        CHECK(helix::pointer_loss_ends_power_off(r.sleeping, r.mechanism) == r.want);
     }
 }

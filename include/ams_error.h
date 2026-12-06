@@ -4,13 +4,16 @@
 #pragma once
 
 #include "display_numbering.h"
+#include "notice.h"
 
 // config.cpp and config_storage_file.cpp parse this header in the splash
 // build, whose include path reaches lib/lvgl but not lib/ — the lvgl/lvgl.h
 // spelling does not resolve there.
+#include "core/temperature_units.h"
 #include "lvgl.h" // lv_tr()
 
 #include <spdlog/fmt/fmt.h>
+#include <spdlog/spdlog.h>
 
 #include <string>
 
@@ -291,6 +294,16 @@ class AmsErrorHelper {
     }
 
     /**
+     * @brief Create an error for a filament unit the printer reports is not answering
+     * @param detail Technical detail for the log
+     * @return AmsError configured for UI display
+     */
+    static AmsError unit_offline(const std::string& detail) {
+        return AmsError(AmsResult::NOT_CONNECTED, detail, lv_tr("Filament system not responding"),
+                        lv_tr("Check its cable and power. Lane actions return once it answers."));
+    }
+
+    /**
      * @brief Create a "nothing discovered yet" error for a backend with no slots
      * @param noun The backend's word for one position
      * @return AmsError configured for UI display
@@ -372,9 +385,9 @@ class AmsErrorHelper {
         // runout handler pauses and prints "load it and press RESUME", so the
         // obvious next move is the Load button. Saying "while printing" there
         // reads as a bug, and "finish or cancel the print" is the opposite of
-        // what they want. Give the recovery that does work (bundle JX2FVRB9).
+        // what they want. Give the recovery that does work.
         //
-        // Reaching this branch now means the backend self-homes (AD5X IFS), so
+        // Reaching this branch means the backend self-homes (AD5X IFS), so
         // the two recoveries named have to work on THAT machine. Both do: feeding
         // filament past the toolhead sensor by hand re-triggers head_switch_sensor
         // so RESUME continues the job, and cancelling returns the printer to
@@ -432,9 +445,9 @@ class AmsErrorHelper {
                         "Extruder at " + std::to_string(current_temp) + "°C, need " +
                             std::to_string(required_temp) + "°C",
                         lv_tr("Extruder too cold"),
-                        fmt::format(lv_tr("Heat the extruder to at least {}°C before loading "
+                        fmt::format(lv_tr("Heat the extruder to at least {} before loading "
                                           "filament"),
-                                    required_temp));
+                                    helix::units::format_display_temp(required_temp)));
     }
 
     /**
@@ -466,6 +479,19 @@ class AmsErrorHelper {
     }
 
     /**
+     * @brief Create an error for a slot that cannot take this operation now
+     * @param noun The backend's word for one position
+     * @param slot Slot index asked about
+     * @param reason filament_op_eligibility_reason() for the slot
+     * @return AmsError configured for UI display
+     */
+    static AmsError slot_ineligible(ui::LaneNoun noun, int slot, const char* reason) {
+        return AmsError(AmsResult::WRONG_STATE,
+                        "Slot " + std::to_string(slot) + " cannot take the operation: " + reason,
+                        position_label(noun, slot) + ": " + lv_tr(reason), "", slot);
+    }
+
+    /**
      * @brief Create an invalid slot error
      * @param noun The backend's word for one position
      * @param slot Invalid slot index
@@ -479,12 +505,13 @@ class AmsErrorHelper {
         // reason as slot_not_available(): the frame cannot agree with a noun
         // that varies per backend, and the suggestion's noun is the body's.
         const std::string word = ui::noun_text(noun);
-        // 1-based, matching the labels these positions carry everywhere else. A
-        // backend that has reported no positions has no span to offer.
+        // The span the labels show. A backend that has reported no positions has
+        // no span to offer.
         const int highest = ui::lane_number(max_slot);
         const std::string suggestion =
-            highest > 0 ? fmt::format(lv_tr("Select a valid number (1-{})"), highest)
-                        : lv_tr("Select a valid number");
+            highest >= 0
+                ? fmt::format(lv_tr("Select a valid number ({}-{})"), ui::lane_number(0), highest)
+                : lv_tr("Select a valid number");
         return AmsError(AmsResult::INVALID_SLOT,
                         "Slot " + std::to_string(slot) + " out of range (0-" +
                             std::to_string(max_slot) + ")",
@@ -544,6 +571,16 @@ class AmsErrorHelper {
     }
 
     /**
+     * @brief A device action that moves the printer, refused while a print holds it
+     * @return AmsError configured for UI display
+     */
+    static AmsError busy_with_print() {
+        return AmsError(AmsResult::WRONG_STATE, "Machine motion refused: a print holds the printer",
+                        lv_tr("Printer is busy with a print"),
+                        lv_tr("Finish or cancel the print first"));
+    }
+
+    /**
      * @brief Create an invalid parameter error
      * @param detail Description of the invalid parameter
      * @return AmsError configured for UI display
@@ -551,6 +588,33 @@ class AmsErrorHelper {
     static AmsError invalid_parameter(const std::string& detail) {
         return AmsError(AmsResult::WRONG_STATE, detail, lv_tr("Invalid parameter"),
                         lv_tr("Check the provided value and try again"));
+    }
+
+    /**
+     * @brief A material name IMoonrakerAPI::is_safe_material_param() refuses
+     * @param material The refused name, for the log
+     * @param rest_saved The edit's other writes went out without it, so the
+     *        error is a partial success that says so. A backend whose command
+     *        cannot go without a material sends nothing and passes false, and
+     *        the message then says the whole edit was not saved, since the
+     *        edit screen shows only user_msg.
+     * @return AmsError configured for UI display
+     */
+    static AmsError material_not_sendable(const std::string& material, bool rest_saved) {
+        const std::string technical =
+            "Material '" + material +
+            "' contains characters that cannot be sent as a G-code parameter";
+        if (!rest_saved) {
+            return AmsError(AmsResult::COMMAND_FAILED, technical,
+                            lv_tr("Nothing was saved. Rename the material using letters, "
+                                  "digits, spaces, and + - _ . ( ) /"),
+                            "");
+        }
+        AmsError err(AmsResult::COMMAND_FAILED, technical, lv_tr("Couldn't save the material name"),
+                     lv_tr("Everything else was saved. Rename the material using "
+                           "letters, digits, spaces, and + - _ . ( ) /"));
+        err.partially_applied = true;
+        return err;
     }
 
     /**
@@ -581,3 +645,71 @@ class AmsErrorHelper {
 };
 
 } // namespace helix
+
+// ============================================================================
+// AMS errors — the one place an AmsError becomes user-visible
+// ============================================================================
+
+namespace helix::ui {
+
+/**
+ * @brief Compose the visible body of an AmsError toast.
+ *
+ * @p context is the operation name, and it is only worth passing when the
+ * backend's own @c user_msg would not already say which operation failed.
+ * Every load/unload/eject/tool-change factory in AmsErrorHelper writes a
+ * complete sentence ("Failed to unload filament", "Slot 2 is empty"), so
+ * prefixing those produced "Unload failed: Failed to unload filament" — pure
+ * duplication that also ate a line of a 480x272 toast. The generic results
+ * (COMMAND_FAILED -> "Command failed", WRONG_STATE -> "Cannot perform this
+ * action now") name nothing, which is where a context word earns its place.
+ */
+[[nodiscard]] inline std::string ams_error_body(const AmsError& err, const char* context) {
+    std::string body =
+        err.user_msg.empty() ? std::string(ams_result_to_string(err.result)) : err.user_msg;
+    if (context && *context) {
+        body = std::string(context) + ": " + body;
+    }
+    return body;
+}
+
+/**
+ * @brief Report an AmsError to the user, suggestion included.
+ *
+ * Every backend fills AmsError::suggestion, and it is the half that gets the
+ * user unstuck: "Pause the print first, then load, unload, or change filament"
+ * beside "Cannot run filament operation while printing". This is the one
+ * renderer, so no call site open-codes `NOTIFY_ERROR(..., err.user_msg)` and
+ * drops it.
+ *
+ * The technical message is logged, not shown.
+ *
+ * @param err     The failure. A successful AmsError is ignored.
+ * @param context Optional operation name — see ams_error_body().
+ */
+inline void notify_ams_error(const AmsError& err, const char* context = nullptr) {
+    if (err.success()) {
+        return;
+    }
+    const std::string body = ams_error_body(err, context);
+    spdlog::error("[USER] {} [{}] {}", body, ams_result_to_string(err.result), err.technical_msg);
+    publish_detail_notification(NoticeSeverity::ERROR, body, err.suggestion);
+}
+
+/**
+ * @brief Same, at warning severity — for a refusal the UI predicted itself.
+ *
+ * A pre-guard that declines before dispatching (the filament surfaces' print
+ * gate) is not a failure the printer reported, so it does not deserve the error
+ * tone or the error chime.
+ */
+inline void notify_ams_warning(const AmsError& err, const char* context = nullptr) {
+    if (err.success()) {
+        return;
+    }
+    const std::string body = ams_error_body(err, context);
+    spdlog::warn("[USER] {} [{}] {}", body, ams_result_to_string(err.result), err.technical_msg);
+    publish_detail_notification(NoticeSeverity::WARNING, body, err.suggestion);
+}
+
+} // namespace helix::ui

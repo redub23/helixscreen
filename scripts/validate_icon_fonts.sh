@@ -29,9 +29,11 @@ CODEPOINTS_FILE="include/ui_icon_codepoints.h"
 FONT_FILES=(
     "assets/fonts/mdi_icons_32.c"
     "firmware/helixscreen-esp32/components/helixcore/fonts/mdi_icons_32.c"
+    "assets/web/setup/icons.ttf"
 )
 declare -A REGEN_SCRIPT=(
     ["assets/fonts/mdi_icons_32.c"]="./scripts/regen_mdi_fonts.sh"
+    ["assets/web/setup/icons.ttf"]="./scripts/regen_mdi_fonts.sh"
     ["firmware/helixscreen-esp32/components/helixcore/fonts/mdi_icons_32.c"]="./scripts/esp32_regen_compressed_fonts.sh"
 )
 
@@ -41,15 +43,14 @@ if [[ "$1" == "--fix" ]]; then
     FIX_MODE=true
 fi
 
-# Extract codepoints from ui_icon_codepoints.h
-# Format: {"name", "\xF3\xB0\x80\xA6"},  // F0026 alert
-# We extract the hex codepoint from the comment (e.g., F0026)
+# Every glyph the fonts must carry: the icon table and the ICON_* macros in
+# include/ui_fonts.h, read the way the font regen scripts read them
+# (mdi_icon_codepoints.py), so the check and the build cannot disagree.
 extract_required_codepoints() {
-    # Match lines with icon definitions and extract the codepoint from comment
-    grep -E '\{"[^"]+",\s*"\\x[^"]+"\}.*//\s*[Ff][0-9A-Fa-f]+' "$CODEPOINTS_FILE" |
-    grep -oE '//\s*[Ff][0-9A-Fa-f]+' |
-    sed 's|// *||' |
-    tr '[:lower:]' '[:upper:]' |
+    local table
+    table=$(python3 scripts/mdi_icon_codepoints.py --table) || return 1
+    printf '%s\n' "$table" |
+    awk '{ sub(/^0x/, "", $1); print toupper($1) }' |
     sort -u
 }
 
@@ -63,6 +64,12 @@ extract_font_codepoints() {
         exit 2
     fi
 
+    # The Web Setup page's TTF lists its glyphs in its cmap table.
+    if [[ "$font_file" == *.ttf ]]; then
+        python3 scripts/font_cmap_codepoints.py "$font_file"
+        return
+    fi
+
     sed -n '1,/\*\//p' "$font_file" |
     grep -oE '0x[Ff][0-9A-Fa-f]+' |
     sed 's/0x//' |
@@ -74,7 +81,7 @@ echo "Validating icon fonts..."
 echo "  Codepoints file: $CODEPOINTS_FILE"
 echo ""
 
-REQUIRED=$(extract_required_codepoints)
+REQUIRED=$(extract_required_codepoints) || { echo "ERROR: could not read the icon codepoints" >&2; exit 2; }
 REQUIRED_COUNT=$(echo "$REQUIRED" | wc -l | tr -d ' ')
 echo "  Required icons: $REQUIRED_COUNT"
 
@@ -90,7 +97,7 @@ for FONT_FILE in "${FONT_FILES[@]}"; do
         echo "$MISSING" | while IFS= read -r cp; do
             if [[ -n "$cp" ]]; then
                 # Find the icon name for this codepoint
-                NAME=$(grep -E "//\s*$cp" "$CODEPOINTS_FILE" | head -1 | sed -E 's/.*\{"([^"]+)".*/\1/')
+                NAME=$(python3 scripts/mdi_icon_codepoints.py --table | awk -v cp="0x$cp" 'toupper($1) == toupper(cp) { $1 = ""; sub(/^ /, ""); print; exit }')
                 echo "   0x$cp ($NAME)"
             fi
         done
@@ -168,8 +175,9 @@ if [[ $UNDEFINED_COUNT -gt 0 ]]; then
     echo ""
     echo "$UNDEFINED" | while IFS= read -r icon; do
         if [[ -n "$icon" ]]; then
-            # Find which XML file uses this icon
-            FILES=$(grep -rl "icon=\"$icon\"" "$XML_DIR" 2>/dev/null | sed 's|.*/||' | tr '\n' ', ' | sed 's/, $//')
+            # The XML files that use this icon, by name: a directory hands its
+            # entries back in a different order on every filesystem.
+            FILES=$(grep -rl "icon=\"$icon\"" "$XML_DIR" 2>/dev/null | sed 's|.*/||' | sort | paste -sd, - | sed 's/,/, /g')
             echo "   $icon (used in: $FILES)"
         fi
     done
@@ -184,10 +192,10 @@ else
 fi
 
 # =============================================================================
-# SORTED CHECK: ICON_MAP must be alphabetically sorted for binary search
+# SORTED CHECK: kIconMap must be alphabetically sorted for binary search
 # =============================================================================
 echo ""
-echo "Validating ICON_MAP sort order..."
+echo "Validating kIconMap sort order..."
 
 # Extract icon names in order (as they appear in the file)
 ICON_NAMES_ACTUAL=$(grep -E '\{"[^"]+",\s*"\\x' "$CODEPOINTS_FILE" | sed -E 's/.*\{"([^"]+)".*/\1/')
@@ -195,7 +203,7 @@ ICON_NAMES_SORTED=$(echo "$ICON_NAMES_ACTUAL" | env LANG=en_EN.UTF-8 sort)
 
 # Compare actual order with sorted order
 if [[ "$ICON_NAMES_ACTUAL" != "$ICON_NAMES_SORTED" ]]; then
-    echo "❌ ICON_MAP is not alphabetically sorted!"
+    echo "❌ kIconMap is not alphabetically sorted!"
     echo ""
     echo "   The binary search in lookup_codepoint() requires alphabetical order."
     echo "   Out-of-order entries will cause icon lookup failures at runtime."
@@ -214,5 +222,5 @@ if [[ "$ICON_NAMES_ACTUAL" != "$ICON_NAMES_SORTED" ]]; then
     echo "To fix: Reorder entries in $CODEPOINTS_FILE alphabetically"
     exit 1
 else
-    echo "✓ ICON_MAP is correctly sorted for binary search"
+    echo "✓ kIconMap is correctly sorted for binary search"
 fi

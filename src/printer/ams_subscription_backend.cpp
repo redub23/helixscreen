@@ -3,7 +3,10 @@
 
 #include "ams_subscription_backend.h"
 
-#include "lane_echo.h"
+#include "ams_unit_link.h"
+#include "core/http_executor.h"
+#include "filament_op_dispatch.h"
+#include "json_utils.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
 #include "moonraker_error.h"
@@ -11,6 +14,7 @@
 #include "printer_state.h"
 #include "toolhead_homing.h"
 
+#include <chrono>
 #include <utility>
 
 #include "hv/json.hpp"
@@ -29,8 +33,20 @@ AmsSubscriptionBackend::AmsSubscriptionBackend(IMoonrakerAPI* api, helix::IMoonr
 }
 
 AmsSubscriptionBackend::~AmsSubscriptionBackend() {
+    {
+        std::lock_guard<std::mutex> lock(debounce_cancel_->mutex);
+        debounce_cancel_->cancelled = true;
+    }
+    debounce_cancel_->cv.notify_all();
+    lane_record_poll_.reset();
     // Release without unsubscribe -- MoonrakerClient may already be destroyed
     subscription_.release();
+}
+
+bool AmsSubscriptionBackend::debounce_wait(const std::shared_ptr<DebounceCancel>& cancel,
+                                           std::chrono::milliseconds window) {
+    std::unique_lock<std::mutex> lock(cancel->mutex);
+    return !cancel->cv.wait_for(lock, window, [&cancel] { return cancel->cancelled; });
 }
 
 AmsError AmsSubscriptionBackend::start() {
@@ -63,15 +79,15 @@ AmsError AmsSubscriptionBackend::start() {
                 // L081 Mechanism C: handle_status_update mutates members + emits events.
                 // High-volume WS notify path: every status frame goes through queue_update,
                 // matching the rest of printer state which is already main-thread-marshaled.
-                // First-fire baseline state (initial subscription frame from Klipper) used
-                // to need defer_critical to survive the splash→home scoped_freeze(); under
-                // the new buffer-not-drop semantics, plain defer is sufficient — buffered
-                // callbacks splice back into pending_ when the freeze releases.
+                // Plain defer is enough for the first-fire baseline state (the initial
+                // subscription frame from Klipper) across the splash→home scoped_freeze():
+                // defer buffers rather than drops, and buffered callbacks splice back into
+                // pending_ when the freeze releases.
                 token.defer("AmsSubscriptionBackend::notify_update",
                             [this, notification]() { handle_status_update(notification); });
             });
 
-        if (id == helix::INVALID_SUBSCRIPTION_ID) {
+        if (id == helix::kInvalidSubscriptionId) {
             spdlog::error("{} Failed to register for status updates", backend_log_tag());
             return AmsErrorHelper::not_connected("Failed to subscribe to Moonraker updates");
         }
@@ -89,6 +105,14 @@ AmsError AmsSubscriptionBackend::start() {
 
     // Derived class post-start work (version detection, config loading, etc.)
     on_started();
+    if (lv_is_initialized()) {
+        lane_record_poll_.reset(lv_timer_create(
+            [](lv_timer_t* timer) {
+                static_cast<AmsSubscriptionBackend*>(lv_timer_get_user_data(timer))
+                    ->poll_lane_records();
+            },
+            static_cast<uint32_t>(std::chrono::milliseconds(kLaneRecordPollPeriod).count()), this));
+    }
 
     return AmsErrorHelper::success();
 }
@@ -105,57 +129,65 @@ void AmsSubscriptionBackend::handle_status_update(const nlohmann::json& notifica
         !(*params)[0].is_object()) {
         return;
     }
+    status_eventtime_ =
+        params->size() > 1 && (*params)[1].is_number() ? (*params)[1].get<double>() : 0.0;
+    bool tags_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        tags_changed = lane_tags_.apply((*params)[0]);
+        if (tags_changed) {
+            for (const auto& [source, tags] : lane_tags_.sources()) {
+                for (const auto& [lane, tag] : tags.lanes) {
+                    spdlog::debug("{} {}: lane {} tag {} uid '{}'", backend_log_tag(), source, lane,
+                                  tag.present ? "present" : "absent", tag.uid);
+                }
+            }
+        }
+    }
     handle_status((*params)[0]);
+    if (tags_changed) {
+        emit_event(EVENT_STATE_CHANGED);
+    }
+}
+
+std::optional<helix::lane_tags::LaneTag> AmsSubscriptionBackend::lane_tag(int slot_index) const {
+    const std::string lane = tag_lane_name(slot_index);
+    if (lane.empty()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    return lane_tags_.lane(lane);
 }
 
 void AmsSubscriptionBackend::stop() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!running_) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_) {
+            return;
+        }
+        on_stopping();
+        subscription_.reset();
+        lane_record_poll_.reset();
+        running_ = false;
+        spdlog::info("{} Backend stopped", backend_log_tag());
     }
-    on_stopping();
-    subscription_.reset();
-    running_ = false;
-    spdlog::info("{} Backend stopped", backend_log_tag());
-}
-
-std::uint64_t AmsSubscriptionBackend::own_write_echo_sequence(int slot_index) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return own_write_echoes_.staged_sequence(slot_index);
-}
-
-void AmsSubscriptionBackend::abandon_own_write_echoes(int slot_index,
-                                                      std::uint64_t staged_sequence) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    own_write_echoes_.abandon(slot_index, staged_sequence);
+    on_stopped();
 }
 
 void AmsSubscriptionBackend::clear_override_locked(int slot_index, SlotInfo* slot) {
-    // An unlink marker is not identity, so the clear keeps it on an otherwise
-    // empty record: dropping it would let firmware's stale id relink the lane.
-    const auto existing = overrides_.find(slot_index);
-    const int unlinked_spool_id =
-        existing != overrides_.end() ? existing->second.unlinked_spool_id : 0;
     overrides_.erase(slot_index);
+    // The next read counts as a change, so a clear that did not land repaints
+    // the record it left.
+    lane_wire_seen_.erase(slot_index);
     // The lane's own records go with it: a clear that reached only one store
     // would leave resolve() still reporting the identity just removed.
     helix::ams::reset_lane_to_machine_readings(lane_id(slot_index));
-    // The user just disowned the write, so what firmware repeats from here on
-    // is its own word again.
-    own_write_echoes_.abandon(slot_index);
 
     if (slot) {
         clear_override_fields(*slot);
     }
 
-    if (unlinked_spool_id > 0) {
-        helix::ams::FilamentSlotOverride& marker = overrides_[slot_index];
-        marker.unlinked_spool_id = unlinked_spool_id;
-        if (override_store_) {
-            helix::ams::save_override_async(override_store_.get(), slot_index, marker,
-                                            backend_log_tag(), "unlink");
-        }
-    } else if (override_store_) {
+    if (override_store_) {
         // Capture by value: clear_async's Moonraker callback can fire after
         // the backend itself is gone.
         const std::string tag = backend_log_tag();
@@ -186,115 +218,595 @@ bool AmsSubscriptionBackend::is_running() const {
 }
 
 void AmsSubscriptionBackend::request_resync() {
-    // A lane whose firmware states its own identity already has a producer on
-    // the vendor-cache slot, and a second one there races it. With nothing to
-    // file, the round-trip has no reader, so it is not made at all.
-    if (firmware_publishes_lane_identity()) {
+    refresh_lane_records();
+}
+
+void AmsSubscriptionBackend::reread_lane_records() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        lane_wire_seen_.clear();
+        lane_records_unread_ = true;
+    }
+    refresh_lane_records();
+}
+
+void AmsSubscriptionBackend::schedule_lane_refresh() {
+    lifetime_.token().defer("AmsSubscriptionBackend::schedule_lane_refresh",
+                            [this]() { refresh_lane_records(); });
+}
+
+void AmsSubscriptionBackend::open_lane_record_store(std::string backend_id, std::string ns) {
+    if (!api_) {
         return;
     }
-    auto* store = lane_record_store();
-    if (!store) {
-        // The persisted record is this backend's identity producer (firmware
-        // states none of its own) and there is no store to read it from, so
-        // the resync cannot be issued. Only a started backend with an
-        // attached API owes a store: a store is built in on_started(), and
-        // one with no API never builds it, so a pre-start or API-less resync
-        // is expected to find nothing and stays quiet.
-        if (running_ && api_) {
-            spdlog::warn("{} request_resync(): no lane-record store to re-read; resync skipped",
-                         backend_log_tag());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        override_store_ = std::make_unique<helix::ams::FilamentSlotOverrideStore>(
+            api_, std::move(backend_id), helix::ams::lane_key_style_for(get_type()), std::move(ns));
+        override_store_->set_on_written([this, token = lifetime_.token()]() {
+            token.defer("AmsSubscriptionBackend::refresh_after_write",
+                        [this]() { refresh_lane_records(); });
+        });
+        override_store_->set_on_write_failed([this, token = lifetime_.token()](int slot_index) {
+            token.defer("AmsSubscriptionBackend::repaint_after_failed_write", [this, slot_index]() {
+                repaint_slot_from_lane(slot_index);
+                emit_event(kEventSlotChanged, std::to_string(slot_index));
+                refresh_lane_records();
+            });
+        });
+        override_store_->require_read_before_write();
+        configure_lane_record_store_locked(*override_store_);
+        overrides_.clear();
+        lane_wire_seen_.clear();
+        lane_records_unread_ = true;
+    }
+    refresh_lane_records();
+}
+
+void AmsSubscriptionBackend::refresh_lane_records() {
+    helix::ams::FilamentSlotOverrideStore* store = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store = override_store_.get();
+    }
+    if (store == nullptr) {
+        return;
+    }
+    refresh_backend_keys(*store);
+    if (refresh_in_flight_) {
+        refresh_again_ = true;
+        return;
+    }
+    refresh_in_flight_ = true;
+    auto token = lifetime_.token();
+    const auto ticket = store->read_ticket();
+    store->reload_async(
+        [this, token, store, ticket](std::unordered_map<int, helix::ams::LaneDataRecord> records) {
+            token.defer("AmsSubscriptionBackend::adopt_lane_records",
+                        [this, store, ticket, records = std::move(records)]() mutable {
+                            adopt_lane_records(store, ticket, std::move(records));
+                        });
+        },
+        [this, token, store]() {
+            token.defer("AmsSubscriptionBackend::lane_records_unread", [this, store]() {
+                refresh_in_flight_ = false;
+                bool current = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    current = override_store_.get() == store;
+                }
+                // A read the replaced store asked for failing says nothing
+                // about the new store's, which may be waiting on it.
+                if (!current && refresh_again_) {
+                    refresh_again_ = false;
+                    refresh_lane_records();
+                    return;
+                }
+                spdlog::debug("{} lane records not read; the next poll retries", backend_log_tag());
+                refresh_again_ = false;
+            });
+        });
+}
+
+void AmsSubscriptionBackend::adopt_lane_records(
+    helix::ams::FilamentSlotOverrideStore* store,
+    helix::ams::FilamentSlotOverrideStore::ReadTicket ticket,
+    std::unordered_map<int, helix::ams::LaneDataRecord> records) {
+    refresh_in_flight_ = false;
+    bool changed = false;
+    bool discarded = false;
+    std::unordered_map<int, nlohmann::json> previous;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (override_store_.get() != store) {
+            // A reconnect replaced the store while this read was out.
+            discarded = true;
+        } else if (!store->read_still_current(ticket)) {
+            // One of our writes crossed this read, so it may hold the record
+            // that write replaced. Adopting it would hand the old record to
+            // the next whole-record writer. A write still out re-reads when
+            // it lands; otherwise read again now.
+            discarded = true;
+            if (!store->write_in_flight()) {
+                refresh_again_ = true;
+            }
+        }
+    }
+    if (discarded) {
+        if (refresh_again_) {
+            refresh_again_ = false;
+            refresh_lane_records();
         }
         return;
     }
-    // The record map is keyed by slot index, so the lambda needs this
-    // backend's block to name a lane. Carried by value: the deferred callback
-    // has no claim on `this` by the time it runs, and backend_index() is
-    // stamped by registration, which every resync call site is downstream of.
-    // `self` rides the reload callback un-dereferenced; it is reached only
-    // inside the token-guarded defer, which skips a dead owner.
-    const int block = backend_index();
-    auto token = lifetime_.token();
-    AmsSubscriptionBackend* self = this;
-    store->reload_async([token, block,
-                         self](std::unordered_map<int, helix::ams::LaneDataRecord> records) {
-        token.defer(
-            "AmsSubscriptionBackend::resync_lane_records",
-            [self, block, records = std::move(records)]() {
-                for (const auto& [slot, entry] : records) {
-                    // Only what the namespace merely remembers is
-                    // re-filed. A record naming a spool is the
-                    // server's statement and one declaring a colour or material
-                    // is a person's; re-filing either would forge a
-                    // declaration out of a re-read, which is the
-                    // confusion the source model exists to end.
-                    //
-                    // Remembered rather than VendorCache because this
-                    // re-reads our own store, not a firmware frame.
-                    helix::ams::Observation obs = helix::ams::declared_from_record(entry.record);
-                    if (obs.source != helix::ams::ObservationSource::Remembered) {
-                        continue;
-                    }
-                    // A co-authored namespace carries the mirror of
-                    // this backend's own write, so the re-read
-                    // strips what it can see is a standing
-                    // declaration. It is a stored record, not a
-                    // live producer: a value that differs from the
-                    // declaration is staleness in the store, not
-                    // firmware demonstrating it can say something
-                    // else, so it releases nothing - withholding
-                    // here would let one stale record unhook the
-                    // guard while the live firmware is still
-                    // echoing the write.
-                    //
-                    // The strip runs first either way: firmware
-                    // mirrors a write back with none of our
-                    // authorship keys, so a foreign-looking record
-                    // can still be that echo. What the guard strips
-                    // is our write whatever the record reads as;
-                    // what survives is not explained by any write
-                    // of ours. A slot with the guard still standing
-                    // has a write of ours unconfirmed in flight,
-                    // which is newer than anything a stored record
-                    // can say about the lane: there the strip alone
-                    // decides what files, and the promotion below
-                    // is not this record's to judge.
-                    bool write_in_flight = false;
-                    {
-                        std::lock_guard<std::mutex> lock(self->mutex_);
-                        self->own_write_echoes_.strip_standing(slot, obs);
-                        write_in_flight = self->own_write_echoes_.standing(slot);
-                    }
-                    const helix::ams::LaneId lane = helix::ams::lane_id_for(block, slot);
-                    // A record another tool wrote is the newest
-                    // statement on the lane when it displaces what
-                    // stands there (prestonbrown/helixscreen#1632):
-                    // it files on the user's rung, where it
-                    // resolves over firmware's cache and yields to
-                    // whatever edit lands next. A record the
-                    // backend's own firmware plugin wrote is a
-                    // reading, not an edit, and keeps filing as
-                    // remembered; anything else does too, below
-                    // whatever a person said.
-                    if (!write_in_flight && !helix::ams::wire_authored_by_helix(entry.wire) &&
-                        !helix::ams::wire_authored_by_firmware(entry.wire) &&
-                        helix::ams::outside_edit_wins(entry.record,
-                                                      helix::ams::lane_sources(lane).local_user)) {
-                        obs.source = helix::ams::ObservationSource::LocalUser;
-                        // Weights are the meter's, and this rung
-                        // outranks it: a record filing as a
-                        // statement carries identity alone.
-                        obs.remaining_weight_g.reset();
-                        obs.total_weight_g.reset();
-                        if (entry.record.updated_at.time_since_epoch().count() > 0) {
-                            obs.edited_at = entry.record.updated_at;
-                        }
-                        helix::ams::commit_slot_edit(lane, obs);
-                        continue;
-                    }
-                    helix::ams::ingest(lane, obs);
-                }
-            });
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (override_store_.get() != store) {
+            return;
+        }
+        store->adopt_read(records);
+        overrides_.clear();
+        for (const auto& [slot, entry] : records) {
+            overrides_[slot] = entry.record;
+        }
+        previous = std::move(lane_wire_seen_);
+        lane_wire_seen_.clear();
+        for (const auto& [slot, entry] : records) {
+            lane_wire_seen_[slot] = entry.wire;
+        }
+        changed = lane_records_unread_ || previous != lane_wire_seen_;
+        lane_records_unread_ = false;
+        ++lane_record_reads_;
+        on_lane_records_read_locked();
+    }
+
+    // Every read is filed whole, so a record another client rewrote shows on
+    // the next poll, and a Pending edit it echoes is withdrawn. The bypass
+    // spool's record is the printer's bypass lane, not a slot's; the primary
+    // backend is the one that holds it (AmsState asks backend 0).
+    const bool file_records = lane_records_describe_slots();
+    for (const auto& [slot, entry] : records) {
+        if (!file_records || entry.record.external_mirror) {
+            continue;
+        }
+        const helix::ams::LaneId lane = lane_id(slot);
+        const bool had_pending = helix::ams::lane_sources(lane).pending.has_value();
+        helix::ams::Observation record = helix::ams::record_observation(entry.record);
+        drop_firmware_held_fields(record);
+        reconcile_firmware_for_record(slot, record);
+        helix::ams::ingest(lane, record);
+        changed = changed || had_pending != helix::ams::lane_sources(lane).pending.has_value();
+    }
+    for (const auto& [slot, wire] : previous) {
+        if (records.count(slot) == 0) {
+            helix::ams::drop_lane_source(lane_id(slot), helix::ams::ObservationSource::Record);
+        }
+    }
+    if (backend_index() == 0) {
+        const auto bypass = helix::ams::find_bypass_record(records);
+        const bool had_pending =
+            helix::ams::lane_sources(helix::ams::kBypassLaneId).pending.has_value();
+        helix::ams::file_bypass_record(bypass ? &bypass->second : nullptr);
+        changed =
+            changed ||
+            had_pending != helix::ams::lane_sources(helix::ams::kBypassLaneId).pending.has_value();
+    }
+
+    if (changed) {
+        spdlog::debug("{} lane records read: {} record(s)", backend_log_tag(), records.size());
+        int bound = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            bound = slot_index_bound_locked();
+        }
+        for (int slot = 0; slot < bound; ++slot) {
+            repaint_slot_from_lane(slot);
+        }
+        emit_event(EVENT_STATE_CHANGED);
+    }
+    if (refresh_again_) {
+        refresh_again_ = false;
+        refresh_lane_records();
+    }
+}
+
+bool AmsSubscriptionBackend::stores_multi_color() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return override_store_ != nullptr && !override_store_->holds_extras_only();
+}
+
+void AmsSubscriptionBackend::narrow_edit_to_echoes(helix::ams::Observation& edit) const {
+    if (!lane_records_private()) {
+        return;
+    }
+    edit.multi_color_hexes.reset();
+    edit.color_mode.reset();
+    if (!firmware_states_translucency()) {
+        edit.translucent.reset();
+    }
+}
+
+bool AmsSubscriptionBackend::lane_records_private() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return override_store_ != nullptr && override_store_->holds_extras_only();
+}
+
+std::optional<helix::ams::FilamentSlotOverride> AmsSubscriptionBackend::bypass_record() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [slot, record] : overrides_) {
+        if (record.external_mirror) {
+            return record;
+        }
+    }
+    return std::nullopt;
+}
+
+void AmsSubscriptionBackend::publish_external_spool_lane(
+    const helix::ams::FilamentSlotOverride* record) {
+    helix::ams::FilamentSlotOverrideStore* store = nullptr;
+    int index = -1;
+    int stale = -1;
+    bool slot_record_there = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store = override_store_.get();
+        index = bypass_lane_index_locked();
+        for (const auto& [slot, held] : overrides_) {
+            if (held.external_mirror && slot != index) {
+                stale = slot;
+            } else if (!held.external_mirror && slot == index) {
+                slot_record_there = true;
+            }
+        }
+    }
+    // A record with no writer at an index past the lanes is a bypass record
+    // written before records named their writer or the bypass; it is ours.
+    if (slot_record_there && index >= 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto wire = lane_wire_seen_.find(index);
+        const bool legacy = wire == lane_wire_seen_.end() ||
+                            helix::json_util::safe_string(wire->second, "writer").empty();
+        slot_record_there = !legacy || index < slot_index_bound_locked();
+    }
+    const std::string tag = backend_log_tag();
+    const auto refuse = [&tag](const std::string& why) {
+        spdlog::warn("{} bypass spool record not written: {}", tag, why);
+        helix::ams::withdraw_pending(helix::ams::kBypassLaneId, why);
+    };
+    if (store == nullptr || index < 0) {
+        refuse("the lane records are not open");
+        return;
+    }
+    // A Fork CFS numbers its external slot after the boxes it sees, so the
+    // index can name a bay whose box is off the bus; that bay's record stays.
+    if (slot_record_there) {
+        refuse(fmt::format("lane {} holds a slot's record", index));
+        return;
+    }
+    if (stale >= 0) {
+        store->clear_async(stale, [tag, stale](bool ok, const std::string& err) {
+            if (!ok) {
+                spdlog::warn("{} deleting the bypass record at lane {} failed: {}", tag, stale,
+                             err);
+            }
+        });
+    }
+    if (record != nullptr) {
+        helix::ams::save_override_async(store, index, *record, tag, "Bypass spool",
+                                        helix::ams::kBypassLaneId);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto it = overrides_.find(index);
+            it != overrides_.end() && it->second.external_mirror) {
+            overrides_.erase(it);
+        }
+    }
+    store->clear_async(index, [tag, index](bool ok, const std::string& err) {
+        if (!ok) {
+            spdlog::warn("{} deleting the bypass record at lane {} failed: {}", tag, index, err);
+        }
     });
+}
+
+void AmsSubscriptionBackend::poll_lane_records() {
+    int bound = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bound = slot_index_bound_locked();
+    }
+    std::vector<helix::ams::LaneId> lanes;
+    lanes.reserve(static_cast<std::size_t>(bound));
+    for (int slot = 0; slot < bound; ++slot) {
+        lanes.push_back(lane_id(slot));
+    }
+    // Only this backend's lanes: it is the one that repaints them.
+    if (!helix::ams::expire_pending(std::chrono::steady_clock::now(), lanes).empty()) {
+        for (int slot = 0; slot < bound; ++slot) {
+            repaint_slot_from_lane(slot);
+        }
+        emit_event(EVENT_STATE_CHANGED);
+    }
+    refresh_lane_records();
+}
+
+void AmsSubscriptionBackend::persist_override(int slot_index, const char* noun) {
+    helix::ams::FilamentSlotOverrideStore* store = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        store = override_store_.get();
+    }
+    helix::ams::persist_staged_override(store, mutex_, overrides_, slot_index, backend_log_tag(),
+                                        noun, lane_id(slot_index));
+}
+
+void AmsSubscriptionBackend::persist_user_record_locked(int slot_index, const SlotInfo& info) {
+    persist_user_record_locked(slot_index, info, info.material);
+}
+
+void AmsSubscriptionBackend::persist_user_record_locked(int slot_index, const SlotInfo& info,
+                                                        const std::string& material) {
+    const helix::ams::FilamentSlotOverride& staged =
+        helix::ams::stage_user_override(overrides_, slot_index, info, material);
+    if (override_store_) {
+        helix::ams::save_override_async(override_store_.get(), slot_index, staged,
+                                        backend_log_tag(), "Override", lane_id(slot_index));
+    }
+}
+
+void AmsSubscriptionBackend::persist_record_beside_firmware_locked(int slot_index,
+                                                                   const SlotInfo& info) {
+    const auto prior = overrides_.find(slot_index);
+    const bool had_prior = prior != overrides_.end();
+    const uint32_t color = had_prior ? prior->second.color_rgb : 0;
+    const bool color_set = had_prior && prior->second.color_set;
+    const std::string material = had_prior ? prior->second.material : std::string{};
+    // Kept until the firmware echoes it only where the firmware states one.
+    const std::optional<bool> translucent = !firmware_states_translucency()
+                                                ? std::optional<bool>(info.translucent)
+                                            : had_prior ? prior->second.translucent
+                                                        : std::optional<bool>{};
+
+    if (!firmware_states_translucency()) {
+        // The firmware's echo of a new colour carries no alpha, and the mirror
+        // clears a translucency the colour change would otherwise orphan.
+        if (helix::ams::is_declarable_color(info.color_rgb) &&
+            (!color_set || (color & 0xFFFFFFu) != (info.color_rgb & 0xFFFFFFu))) {
+            translucency_awaiting_echo_[slot_index] = info.translucent;
+        } else {
+            translucency_awaiting_echo_.erase(slot_index);
+        }
+    }
+
+    helix::ams::FilamentSlotOverride& staged =
+        helix::ams::stage_user_override(overrides_, slot_index, info);
+    staged.color_rgb = color;
+    staged.color_set = color_set;
+    staged.translucent = translucent;
+    staged.material = material;
+    if (override_store_) {
+        helix::ams::save_override_async(override_store_.get(), slot_index, staged,
+                                        backend_log_tag(), "Override", lane_id(slot_index));
+    }
+}
+
+void AmsSubscriptionBackend::lane_emptied(int slot_index, bool keep_identity) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = overrides_.find(slot_index);
+    if (it == overrides_.end()) {
+        return;
+    }
+    // A spool that left takes any edit still waiting for its echo with it.
+    translucency_awaiting_echo_.erase(slot_index);
+    if (!keep_identity) {
+        // Lane Status Surface: an empty lane keeps its record, with nothing known. The
+        // lane's sources and the painted slot let go of the spool at once, as
+        // a clear does.
+        helix::ams::FilamentSlotOverride emptied;
+        emptied.fingerprint = it->second.fingerprint;
+        it->second = emptied;
+        helix::ams::reset_lane_to_machine_readings(lane_id(slot_index));
+        if (SlotInfo* slot = cached_slot_locked(slot_index)) {
+            clear_override_fields(*slot);
+        }
+    }
+    it->second.loaded = false;
+    if (override_store_) {
+        helix::ams::save_override_async(override_store_.get(), slot_index, it->second,
+                                        backend_log_tag(), "eject");
+    }
+}
+
+bool AmsSubscriptionBackend::mirror_firmware_identity_locked(int slot_index, uint32_t color,
+                                                             const std::string& material,
+                                                             std::optional<bool> translucent) {
+    // Another writer's record is not ours to copy into: the save would be
+    // refused, and refused again at every frame or poll. A private store keeps
+    // no colour or material to copy, the firmware's own lane_data carrying them.
+    if (lane_records_unread_ ||
+        (override_store_ && (override_store_->written_by_another(slot_index) ||
+                             override_store_->holds_extras_only()))) {
+        return false;
+    }
+    // The first colour change after an edit that moved the colour is that
+    // edit's echo: it keeps the edit's translucency. Any later one, with no
+    // edit behind it, is another filament and clears it.
+    if (!translucent) {
+        const auto awaiting = translucency_awaiting_echo_.find(slot_index);
+        const auto record = overrides_.find(slot_index);
+        const bool color_moves = record == overrides_.end() || !record->second.color_set ||
+                                 (record->second.color_rgb & 0xFFFFFFu) != (color & 0xFFFFFFu);
+        if (awaiting != translucency_awaiting_echo_.end() && color_moves) {
+            translucent = awaiting->second;
+            translucency_awaiting_echo_.erase(awaiting);
+        }
+    }
+    return helix::ams::mirror_firmware_to_lane_data(
+        override_store_.get(), overrides_, slot_index, color, material,
+        /*slot_has_filament=*/true, helix::ams::MirrorPolicy::OverwriteAlways, backend_log_tag(),
+        translucent);
+}
+
+void AmsSubscriptionBackend::restate_pending_as_stored(int slot_index,
+                                                       std::optional<uint32_t> color,
+                                                       const std::string& material,
+                                                       std::optional<float> remaining_weight_g,
+                                                       std::optional<float> total_weight_g) {
+    const helix::ams::LaneId lane = lane_id(slot_index);
+    const auto pending = helix::ams::lane_sources(lane).pending;
+    if (!pending.has_value()) {
+        return;
+    }
+    helix::ams::Observation stored(helix::ams::ObservationSource::Pending);
+    if (color && pending->color_rgb && (*pending->color_rgb & 0xFFFFFFu) != (*color & 0xFFFFFFu)) {
+        stored.color_rgb = *color;
+    }
+    if (!material.empty() && pending->material && *pending->material != material) {
+        stored.material = material;
+    }
+    if (remaining_weight_g && pending->remaining_weight_g &&
+        *pending->remaining_weight_g != *remaining_weight_g) {
+        stored.remaining_weight_g = *remaining_weight_g;
+    }
+    if (total_weight_g && pending->total_weight_g && *pending->total_weight_g != *total_weight_g) {
+        stored.total_weight_g = *total_weight_g;
+    }
+    if (stored.color_rgb || stored.material || stored.remaining_weight_g || stored.total_weight_g) {
+        helix::ams::file_pending(lane, stored);
+    }
+}
+
+void AmsSubscriptionBackend::update_slot_weight_impl(int slot_index, float remaining_weight_g,
+                                                     float total_weight_g, bool persist) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        SlotInfo* live = cached_slot_locked(slot_index);
+        if (live == nullptr) {
+            live = system_info_.get_slot_global(slot_index);
+        }
+        if (live == nullptr) {
+            return;
+        }
+        live->remaining_weight_g = remaining_weight_g;
+        if (total_weight_g >= 0.0f) {
+            live->total_weight_g = total_weight_g;
+        }
+    }
+    if (persist) {
+        persist_slot_weight(slot_index, remaining_weight_g, total_weight_g);
+    }
+    emit_event(kEventSlotChanged, std::to_string(slot_index));
+}
+
+helix::SharedCallback<void()> AmsSubscriptionBackend::record_once_written(int slot_index,
+                                                                          SlotInfo recorded) {
+    auto fate = std::make_shared<FirmwareEditFate>();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        firmware_edits_out_[slot_index] = fate;
+    }
+    return [this, slot_index, recorded = std::move(recorded), fate]() {
+        bool clear = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = firmware_edits_out_.find(slot_index);
+            if (it != firmware_edits_out_.end() && it->second.lock() == fate) {
+                firmware_edits_out_.erase(it);
+            }
+            clear = fate->clear_after;
+            if (!clear) {
+                persist_user_record_locked(slot_index, recorded);
+            }
+        }
+        if (clear) {
+            clear_slot_override(slot_index);
+        }
+    };
+}
+
+helix::SharedCallback<void(const MoonrakerError&)>
+AmsSubscriptionBackend::withdraw_edit_if_rejected(int slot_index) {
+    std::shared_ptr<FirmwareEditFate> fate;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (const auto it = firmware_edits_out_.find(slot_index); it != firmware_edits_out_.end()) {
+            fate = it->second.lock();
+        }
+    }
+    return [this, slot_index, fate](const MoonrakerError& err) {
+        spdlog::warn("{} edit of slot {} not written: {}", backend_log_tag(), slot_index,
+                     err.message);
+        if (fate) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (fate->clear_after) {
+                spdlog::warn("{} Clear of slot {} not applied: its record is kept",
+                             backend_log_tag(), slot_index);
+            }
+            const auto it = firmware_edits_out_.find(slot_index);
+            if (it != firmware_edits_out_.end() && it->second.lock() == fate) {
+                firmware_edits_out_.erase(it);
+            }
+        }
+        helix::ams::withdraw_pending(lane_id(slot_index), err.message);
+        repaint_slot_from_lane(slot_index);
+        emit_event(kEventSlotChanged, std::to_string(slot_index));
+    };
+}
+
+bool AmsSubscriptionBackend::firmware_edit_out(int slot_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = firmware_edits_out_.find(slot_index);
+    return it != firmware_edits_out_.end() && !it->second.expired();
+}
+
+bool AmsSubscriptionBackend::defer_clear_to_firmware_write(int slot_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = firmware_edits_out_.find(slot_index);
+    if (it == firmware_edits_out_.end()) {
+        return false;
+    }
+    const std::shared_ptr<FirmwareEditFate> fate = it->second.lock();
+    if (!fate) {
+        firmware_edits_out_.erase(it);
+        return false;
+    }
+    fate->clear_after = true;
+    spdlog::info("{} Slot {} record clear waits for the firmware write", backend_log_tag(),
+                 slot_index);
+    return true;
+}
+
+void AmsSubscriptionBackend::persist_slot_weight(int slot_index, float remaining_weight_g,
+                                                 float total_weight_g) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    helix::ams::persist_override_weight(override_store_.get(), overrides_, slot_index,
+                                        remaining_weight_g, total_weight_g, backend_log_tag());
+}
+
+void AmsSubscriptionBackend::persist_external_identity_impl(
+    int slot_index, const helix::ams::Observation& spoolman) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    helix::ams::persist_override_external_identity(override_store_.get(), overrides_, slot_index,
+                                                   spoolman, backend_log_tag());
+}
+
+void AmsSubscriptionBackend::clear_slot_override(int slot_index) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        SlotInfo* slot = identity_slot_locked(slot_index);
+        if (!slot && !clears_override_without_slot()) {
+            spdlog::warn("{} clear_slot_override: no slot entry for index {}", backend_log_tag(),
+                         slot_index);
+            return;
+        }
+        spdlog::info("{} Slot {} override cleared by user request", backend_log_tag(), slot_index);
+        clear_override_locked(slot_index, slot);
+        if (slot) {
+            after_override_cleared_locked(slot_index, *slot);
+        }
+    }
+    emit_event(kEventSlotChanged, std::to_string(slot_index));
 }
 
 void AmsSubscriptionBackend::repaint_slot_from_lane(int slot_index) {
@@ -321,6 +833,22 @@ void AmsSubscriptionBackend::emit_event(const std::string& event, const std::str
     }
 }
 
+void AmsSubscriptionBackend::on_klipper_restarted() {
+    // Firmware that owns lane_data rewrites it at boot.
+    refresh_lane_records();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ams_action_is_busy(system_info_.action)) {
+            return;
+        }
+        spdlog::warn("{} {} ended with a Klipper restart; no longer reporting it busy",
+                     backend_log_tag(), ams_action_to_string(system_info_.action));
+        system_info_.action = AmsAction::IDLE;
+        system_info_.operation_detail.clear();
+    }
+    emit_event(EVENT_STATE_CHANGED);
+}
+
 AmsAction AmsSubscriptionBackend::get_current_action() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return published_action_locked();
@@ -341,11 +869,21 @@ bool AmsSubscriptionBackend::is_filament_loaded() const {
     return system_info_.filament_loaded;
 }
 
+std::vector<int> AmsSubscriptionBackend::get_tool_mapping() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return system_info_.tool_to_slot_map;
+}
+
+AmsError AmsSubscriptionBackend::set_tool_mapping_impl(int tool_number, int slot_index) {
+    return can_set_tool_mapping(tool_number, slot_index);
+}
+
 bool AmsSubscriptionBackend::op_moves_toolhead(FilamentOp op) const {
     switch (op) {
     case FilamentOp::Load:
     case FilamentOp::Unload:
     case FilamentOp::ChangeTool:
+    case FilamentOp::ParkTool:
         // Pushing or pulling filament through the hotend, and swapping what is
         // on the carriage, are toolhead motion on every backend there is. No
         // override path exists for these on purpose.
@@ -364,6 +902,7 @@ AmsError AmsSubscriptionBackend::claim_filament_op(FilamentOp op, bool check_sta
         pending = AmsAction::LOADING;
         break;
     case FilamentOp::Unload:
+    case FilamentOp::ParkTool:
         pending = AmsAction::UNLOADING;
         break;
     case FilamentOp::SelectSlot:
@@ -380,13 +919,16 @@ AmsError AmsSubscriptionBackend::claim_filament_op(FilamentOp op, bool check_sta
     // The read is under mutex_ for the same reason every other system_info_ read
     // in this class is: it is the field's declared discipline. Every writer today
     // happens to land on the main thread — handle_status_update() and the gcode
-    // acks all marshal through token.defer() — so an unlocked read here was
+    // acks all marshal through token.defer() — so an unlocked read here is
     // formally a race and practically quiet. Do not take that as licence to skip
     // the lock; the next background writer would make it loud.
     if (check_state) {
         if (auto e = state_preconditions_unlocked(); !e.success()) {
             return e;
         }
+    } else if (auto e = unit_link_refusal(*this); !e.success()) {
+        // A unit that does not answer refuses whichever gate its backend runs.
+        return e;
     }
     if (filament_op_in_flight_) {
         return AmsErrorHelper::busy(ams_action_to_string(filament_op_claimed_action_));
@@ -419,7 +961,12 @@ AmsError AmsSubscriptionBackend::run_filament_op(FilamentOp op, int arg,
     // synchronization and nothing in system_info_ to be atomic with, and the
     // claim already excludes a second op for the whole window.
     if (op_moves_toolhead(op)) {
-        if (auto e = refuse_if_printing(); !e.success()) {
+        // Parking leaves no tool for a paused job to resume with, so a paused
+        // job refuses it on every backend, whatever the others allow.
+        const AmsError e = op == FilamentOp::Load
+                               ? refuse_load_if_printing()
+                               : refuse_if_printing(/*paused_blocks=*/op == FilamentOp::ParkTool);
+        if (!e.success()) {
             return e;
         }
     }
@@ -437,11 +984,22 @@ AmsError AmsSubscriptionBackend::run_filament_op(FilamentOp op, int arg,
     case FilamentOp::Load:
         return do_load_filament(arg);
     case FilamentOp::Unload:
+        // The three sentinels name a target each backend resolves itself; any
+        // other index must name a slot, or a backend that unloads whatever is
+        // loaded would send its unload for a slot that does not exist.
+        if (arg != helix::ui::kActiveHeadSlot && arg != helix::ui::kExternalSpoolSlot &&
+            arg != kClearToolheadSlot) {
+            if (AmsError valid = validate_slot_index(arg); !valid.success()) {
+                return valid;
+            }
+        }
         return do_unload_filament(arg);
     case FilamentOp::SelectSlot:
         return do_select_slot(arg);
     case FilamentOp::ChangeTool:
         return do_change_tool(arg);
+    case FilamentOp::ParkTool:
+        return do_park_active_tool();
     }
     return AmsErrorHelper::success(); // Unreachable; the enum is exhaustive.
 }
@@ -462,6 +1020,34 @@ AmsError AmsSubscriptionBackend::change_tool(int tool_number) {
     return run_filament_op(FilamentOp::ChangeTool, tool_number);
 }
 
+bool AmsSubscriptionBackend::operation_in_flight() const {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (system_info_.action != AmsAction::IDLE || system_info_.hidden_operation ||
+            filament_op_in_flight_) {
+            return true;
+        }
+    }
+    return tracked_run_active_.load();
+}
+
+AmsError AmsSubscriptionBackend::cancel() {
+    if (!operation_in_flight()) {
+        spdlog::info("{} Cancel with no operation in flight: nothing sent", backend_log_tag());
+        return AmsErrorHelper::success();
+    }
+    return do_cancel();
+}
+
+AmsError AmsSubscriptionBackend::run_park_active_tool(bool supported) {
+    // Unsupported is the answer whatever state the backend is in, so it comes
+    // before the gate's not-started and busy refusals.
+    if (!supported) {
+        return AmsErrorHelper::not_supported("Tool park");
+    }
+    return run_filament_op(FilamentOp::ParkTool, -1);
+}
+
 AmsError AmsSubscriptionBackend::load_filament_batch(const std::vector<int>& slots) {
     return run_filament_op(FilamentOp::Load, -1, &slots);
 }
@@ -478,7 +1064,12 @@ AmsError AmsSubscriptionBackend::state_preconditions_unlocked() const {
     if (system_info_.is_busy()) {
         return AmsErrorHelper::busy(ams_action_to_string(system_info_.action));
     }
-    return AmsErrorHelper::success();
+    // A calibration or tool cycle the printer is still running: Klipper would
+    // queue the op behind it, to run unattended minutes later.
+    if (tracked_run_active_.load()) {
+        return AmsErrorHelper::busy("a device action");
+    }
+    return unit_link_refusal(*this);
 }
 
 AmsError AmsSubscriptionBackend::validate_slot_index_locked(int slot_index) const {
@@ -511,7 +1102,31 @@ AmsError AmsSubscriptionBackend::check_preconditions(bool requires_toolhead_moti
     return AmsErrorHelper::success();
 }
 
-AmsError AmsSubscriptionBackend::refuse_if_printing() const {
+namespace {
+
+/// Map a print-block verdict onto an AmsError. @p self_homes: the op would run a
+/// firmware home now, so pausing is not a recovery to suggest.
+AmsError refuse_print_block(const char* tag, PrintState lifecycle, bool blocked, bool self_homes) {
+    const bool is_paused = (lifecycle == PrintState::Paused);
+    if (!blocked) {
+        if (is_paused) {
+            spdlog::info("{} Allowing filament operation on a PAUSED print "
+                         "(no firmware home will run; Layer 1 still blocks any G28)",
+                         tag);
+        }
+        return AmsErrorHelper::success();
+    }
+    spdlog::warn("{} Refusing filament operation while a print is active (lifecycle={}, "
+                 "self_homes={})",
+                 tag, static_cast<int>(lifecycle), self_homes);
+    // A non-self-homing backend that reaches here is PRINTING, and pausing is a
+    // recovery it can actually offer — say so instead of "finish or cancel".
+    return AmsErrorHelper::print_active(is_paused, /*pause_allows_ops=*/!self_homes);
+}
+
+} // namespace
+
+AmsError AmsSubscriptionBackend::refuse_if_printing(bool paused_blocks) const {
     // The AmsError face of print_blocks_filament_op(), which states the rule and
     // why each lifecycle answers as it does. Only the parts specific to being
     // the BACKEND end of it live here.
@@ -520,7 +1135,7 @@ AmsError AmsSubscriptionBackend::refuse_if_printing() const {
     // (helix::api::reject_homing_during_active_print) refuses every app-emitted
     // G28 while PRINTING or PAUSED, but it cannot see a `_G28` buried inside a
     // firmware macro, which is what filament_ops_self_home() reports and why a
-    // self-homing backend is refused even while paused (bundle XWPBR2DX). Layer 1
+    // self-homing backend is refused even while paused. Layer 1
     // also deliberately stops short of PREPARING — it would refuse the app's own
     // pre-start block, sent through execute_gcode() and free to contain a G28 —
     // so PREPARING has to be caught here or nowhere.
@@ -531,25 +1146,137 @@ AmsError AmsSubscriptionBackend::refuse_if_printing() const {
         return AmsErrorHelper::success();
     }
     const auto lifecycle = api_->printer_state().print_state().get_print_lifecycle();
-    const bool is_paused = (lifecycle == PrintState::Paused);
-    const bool self_homes = filament_ops_self_home();
+    const bool self_homes = paused_blocks || filament_ops_self_home();
     // print_blocks_filament_op() is the rule, shared with every surface that
     // greys a filament-op button. This function's job is to map its answer onto
     // an AmsError, not to decide it a second time.
-    if (!print_blocks_filament_op(lifecycle, self_homes)) {
-        if (is_paused) {
-            spdlog::info("{} Allowing filament operation on a PAUSED print "
-                         "(backend does not self-home; Layer 1 still blocks any G28)",
-                         backend_log_tag());
-        }
+    return refuse_print_block(backend_log_tag(), lifecycle,
+                              print_blocks_filament_op(lifecycle, self_homes), self_homes);
+}
+
+AmsError AmsSubscriptionBackend::refuse_load_if_printing() const {
+    if (!api_) {
         return AmsErrorHelper::success();
     }
-    spdlog::warn("{} Refusing filament operation while a print is active (lifecycle={}, "
-                 "self_homes={})",
-                 backend_log_tag(), static_cast<int>(lifecycle), self_homes);
-    // A non-self-homing backend that reaches here is PRINTING, and pausing is a
-    // recovery it can actually offer — say so instead of "finish or cancel".
-    return AmsErrorHelper::print_active(is_paused, /*pause_allows_ops=*/!self_homes);
+    const auto lifecycle = api_->printer_state().print_state().get_print_lifecycle();
+    // A homed toolhead skips the firmware's own home where the backend says so,
+    // and the load then homes no more than a backend that never self-homes.
+    const bool unloads_first = load_unloads_toolhead_now();
+    const bool homes_now =
+        unloads_first ? filament_ops_self_home()
+                      : filament_load_homes_now(filament_ops_self_home(),
+                                                self_home_skipped_when_homed(), toolhead_homed());
+    return refuse_print_block(backend_log_tag(), lifecycle,
+                              print_blocks_filament_load(lifecycle, filament_ops_self_home(),
+                                                         self_home_skipped_when_homed(),
+                                                         toolhead_homed(), unloads_first),
+                              homes_now);
+}
+
+bool AmsSubscriptionBackend::print_holds_printer() const {
+    // self_homes=true: PAUSED holds it too, the same span machine_motion_blocked greys.
+    return api_ &&
+           print_blocks_filament_op(api_->printer_state().print_state().get_print_lifecycle(),
+                                    /*backend_self_homes=*/true);
+}
+
+AmsError AmsSubscriptionBackend::refuse_motion_if_printing() const {
+    if (!print_holds_printer()) {
+        return AmsErrorHelper::success();
+    }
+    spdlog::warn("{} Refusing machine motion while a print holds the printer (lifecycle={})",
+                 backend_log_tag(),
+                 static_cast<int>(api_->printer_state().print_state().get_print_lifecycle()));
+    return AmsErrorHelper::busy_with_print();
+}
+
+AmsError AmsSubscriptionBackend::send_endless_spool_switch(const std::string& gcode,
+                                                           std::function<void()> on_sent) {
+    auto token = lifetime_.token();
+    return execute_gcode(
+        gcode,
+        [on_sent = std::move(on_sent)]() {
+            if (on_sent) {
+                on_sent();
+            }
+        },
+        [this, token](const MoonrakerError&) {
+            token.defer("AmsSubscriptionBackend::endless_spool_refused",
+                        [this]() { emit_event(kEventEndlessSpoolRefused); });
+        });
+}
+
+AmsError AmsSubscriptionBackend::device_action_refusal(const std::string& action_id) const {
+    // Only an action the backend offers right now runs: one it no longer lists
+    // (its hardware went away, its config changed) has no moves_machine answer
+    // to gate it by.
+    const auto actions = get_device_actions();
+    const auto it = std::find_if(actions.begin(), actions.end(),
+                                 [&](const auto& a) { return a.id == action_id; });
+    if (it == actions.end()) {
+        spdlog::warn("{} Refusing device action '{}': not offered now", backend_log_tag(),
+                     action_id);
+        return AmsErrorHelper::not_supported("Device action " + action_id);
+    }
+    // Listed but unavailable (no hardware for it, config still loading): every
+    // caller is refused, the UI's own checks aside.
+    if (!it->enabled) {
+        spdlog::warn("{} Refusing device action '{}': {}", backend_log_tag(), action_id,
+                     it->disable_reason);
+        return AmsError(AmsResult::WRONG_STATE, "Device action " + action_id + " is unavailable",
+                        lv_tr("Not available now"), lv_tr(it->disable_reason.c_str()));
+    }
+    if (it->moves_machine) {
+        if (tracked_run_active_.load()) {
+            return AmsErrorHelper::busy("a device action");
+        }
+        return it->allowed_while_paused ? refuse_if_printing() : refuse_motion_if_printing();
+    }
+    return AmsErrorHelper::success();
+}
+
+bool AmsSubscriptionBackend::begin_tracked_run() {
+    bool expected = false;
+    return tracked_run_active_.compare_exchange_strong(expected, true);
+}
+
+void AmsSubscriptionBackend::end_tracked_run() {
+    tracked_run_active_.store(false);
+}
+
+AmsError AmsSubscriptionBackend::execute_device_action(const std::string& action_id,
+                                                       const std::any& value) {
+    if (auto refused = device_action_refusal(action_id); !refused.success()) {
+        return refused;
+    }
+    return do_execute_device_action(action_id, value);
+}
+
+AmsError AmsSubscriptionBackend::run_device_action(const std::string& action_id,
+                                                   const std::any& value,
+                                                   DeviceActionDone on_done) {
+    if (auto refused = device_action_refusal(action_id); !refused.success()) {
+        return refused;
+    }
+    return do_run_device_action(action_id, value, std::move(on_done));
+}
+
+AmsError AmsSubscriptionBackend::do_run_device_action(const std::string& action_id,
+                                                      const std::any& value,
+                                                      DeviceActionDone on_done) {
+    AmsError result = do_execute_device_action(action_id, value);
+    if (result.success() && on_done) {
+        on_done(result);
+    }
+    return result;
+}
+
+AmsError AmsSubscriptionBackend::run_edit_follow_up(int slot_index, const SlotInfo& before,
+                                                    const SlotInfo& after) {
+    if (auto refused = refuse_if_printing(/*paused_blocks=*/true); !refused.success()) {
+        return refused;
+    }
+    return do_run_edit_follow_up(slot_index, before, after);
 }
 
 bool AmsSubscriptionBackend::toolhead_homed() const {
@@ -563,20 +1290,21 @@ bool AmsSubscriptionBackend::toolhead_homed() const {
 }
 
 AmsError AmsSubscriptionBackend::ensure_homed_then(
-    std::string gcode, std::function<void()> on_complete,
-    std::function<void(const MoonrakerError&)> on_error, uint32_t timeout_ms, bool skip_homing,
-    bool silent, std::optional<bool> caller_surfaces_errors,
-    std::function<void(const MoonrakerError&)> on_predispatch_error) {
+    std::string gcode, helix::SharedCallback<void()> on_complete,
+    helix::SharedCallback<void(const MoonrakerError&)> on_error, uint32_t timeout_ms,
+    bool skip_homing, bool silent, std::optional<bool> caller_surfaces_errors,
+    helix::SharedCallback<void(const MoonrakerError&)> on_predispatch_error,
+    bool bypass_busy_gate) {
     // The homed answer comes from the live homed_axes subject, not an RPC:
     // toolhead is in the standing objects.subscribe set, so querying it again
-    // was a redundant round trip. skip_homing short-circuits the check
+    // would be a redundant round trip. skip_homing short-circuits the check
     // entirely -- toolhead_homed() is never called -- for firmware macros that
     // home themselves (CFS Fork variant). delegates_homing_to_printer()
     // short-circuits the same way when the printer-side system homes (AFC
     // auto_home) — no G28 from us.
     if (skip_homing || delegates_homing_to_printer() || toolhead_homed()) {
         return dispatch_payload(std::move(gcode), std::move(on_complete), std::move(on_error),
-                                timeout_ms, silent, caller_surfaces_errors);
+                                timeout_ms, silent, caller_surfaces_errors, bypass_busy_gate);
     }
 
     // An operation that needs a home just homes first, with no confirmation:
@@ -591,7 +1319,7 @@ AmsError AmsSubscriptionBackend::ensure_homed_then(
     // virtual to capture - routing around it here would make the unhomed
     // branch untestable and silently drop the G28 from the recorded sequence.
     // The real path below cannot use the virtual because it needs an error
-    // callback and HOMING_TIMEOUT_MS, which the virtual forms do not take.
+    // callback and kHomingTimeoutMs, which the virtual forms do not take.
     // Fixtures are synchronous (no real RPC), so the AmsError the virtual
     // returns IS the only failure signal available here -- there is no async
     // MoonrakerError to forward, so a failure is translated into one.
@@ -605,7 +1333,7 @@ AmsError AmsSubscriptionBackend::ensure_homed_then(
             return AmsErrorHelper::success();
         }
         dispatch_payload(std::move(gcode), std::move(on_complete), std::move(on_error), timeout_ms,
-                         silent, caller_surfaces_errors);
+                         silent, caller_surfaces_errors, bypass_busy_gate);
         return AmsErrorHelper::success();
     }
 
@@ -613,21 +1341,21 @@ AmsError AmsSubscriptionBackend::ensure_homed_then(
     api_->execute_gcode(
         "G28",
         [this, token, gcode = std::move(gcode), on_complete, on_error, timeout_ms, silent,
-         caller_surfaces_errors]() {
+         caller_surfaces_errors, bypass_busy_gate]() {
             // L081 Mechanism C: the ack lands on a bg thread and dispatch_payload
             // touches api_/members. Marshal to main.
-            token.defer(
-                "AmsSubscriptionBackend::ensure_homed_then_g28_success",
-                [this, gcode, on_complete, on_error, timeout_ms, silent, caller_surfaces_errors]() {
-                    dispatch_payload(gcode, on_complete, on_error, timeout_ms, silent,
-                                     caller_surfaces_errors);
-                });
+            token.defer("AmsSubscriptionBackend::ensure_homed_then_g28_success",
+                        [this, gcode, on_complete, on_error, timeout_ms, silent,
+                         caller_surfaces_errors, bypass_busy_gate]() {
+                            dispatch_payload(gcode, on_complete, on_error, timeout_ms, silent,
+                                             caller_surfaces_errors, bypass_busy_gate);
+                        });
         },
         [this, token, pre_err](const MoonrakerError& err) {
             token.defer("AmsSubscriptionBackend::ensure_homed_then_g28_error",
                         [this, err, pre_err]() { handle_dispatch_error(err, pre_err); });
         },
-        IMoonrakerAPI::HOMING_TIMEOUT_MS, /*silent=*/false, /*on_queued=*/nullptr,
+        IMoonrakerAPI::kHomingTimeoutMs, /*silent=*/false, /*on_queued=*/nullptr,
         // The G28 error leg lands in handle_dispatch_error(), which without a
         // caller callback only logs and resets the action to IDLE. Its ownership
         // answer is the caller's, not this wrapper's — and on this leg the
@@ -638,21 +1366,21 @@ AmsError AmsSubscriptionBackend::ensure_homed_then(
 }
 
 void AmsSubscriptionBackend::handle_dispatch_error(
-    const MoonrakerError& err, const std::function<void(const MoonrakerError&)>& on_error) {
+    const MoonrakerError& err, const helix::SharedCallback<void(const MoonrakerError&)>& on_error) {
     if (on_error) {
         on_error(err);
         return;
     }
-    // Historical behaviour, preserved exactly for the 8 pre-existing callers
-    // (none of which pass on_error): log and reset to IDLE so the UI doesn't
-    // get stuck on a "loading" spinner after a failed G28/payload.
+    // A caller that passes no on_error gets the default unwind: log and reset
+    // to IDLE so the UI doesn't get stuck on a "loading" spinner after a failed
+    // G28/payload.
     spdlog::error("{} G-code failed: {}", backend_log_tag(), err.message);
     std::lock_guard<std::mutex> lock(mutex_);
     system_info_.action = AmsAction::IDLE;
 }
 
 AmsError AmsSubscriptionBackend::refuse_dispatch_no_api(
-    const std::function<void(const MoonrakerError&)>& on_error) {
+    const helix::SharedCallback<void(const MoonrakerError&)>& on_error) {
     MoonrakerError synthetic;
     synthetic.type = MoonrakerErrorType::CONNECTION_LOST;
     synthetic.message = "IMoonrakerAPI not available";
@@ -660,34 +1388,49 @@ AmsError AmsSubscriptionBackend::refuse_dispatch_no_api(
     return AmsErrorHelper::not_connected("IMoonrakerAPI not available");
 }
 
-AmsError
-AmsSubscriptionBackend::dispatch_payload(std::string gcode, std::function<void()> on_complete,
-                                         std::function<void(const MoonrakerError&)> on_error,
-                                         uint32_t timeout_ms, bool silent,
-                                         std::optional<bool> caller_surfaces_errors) {
-    // Legacy shape: dispatch through the SAME two virtuals as before this
-    // method grew these parameters. ~20 fixtures override ONLY
-    // execute_gcode(gcode) / execute_gcode(gcode, on_complete) (see the
+AmsError AmsSubscriptionBackend::dispatch_payload(
+    std::string gcode, helix::SharedCallback<void()> on_complete,
+    helix::SharedCallback<void(const MoonrakerError&)> on_error, uint32_t timeout_ms, bool silent,
+    std::optional<bool> caller_surfaces_errors, bool bypass_busy_gate) {
+    // Default shape: dispatch through the 1-arg and 2-arg execute_gcode()
+    // virtuals. ~20 fixtures override ONLY those two (see the
     // dispatch_payload() doc comment in the header); a payload with no
     // on_complete must reach the 1-arg override or those tests silently stop
-    // capturing anything. All 8 pre-existing callers never pass
-    // on_error/timeout_ms/silent, so they always land here, byte-for-byte the
-    // pre-widening behaviour.
-    if (!on_error && timeout_ms == IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS && silent) {
+    // capturing anything. Callers that pass no on_error/timeout_ms/silent
+    // always land here.
+    if (!on_error && timeout_ms == IMoonrakerAPI::kAmsOperationTimeoutMs && silent) {
         return on_complete ? execute_gcode(gcode, std::move(on_complete)) : execute_gcode(gcode);
-    }
-
-    // A caller asked for its own error/timeout/toast policy -- the hardcoded
-    // virtuals above can't carry that (they fix AMS_OPERATION_TIMEOUT_MS and
-    // silent=true, and their error handling only logs). Talk to IMoonrakerAPI
-    // directly, the same way AmsBackendCfs::dispatch_action_script used to
-    // before this method existed to replace its fork.
-    if (!api_) {
-        return refuse_dispatch_no_api(on_error);
     }
 
     const char* tag = backend_log_tag();
     auto token = lifetime_.token();
+
+    // An error callback that only unwinds state, at the standard timeout, is
+    // exactly the 4-arg execute_gcode() virtual's contract, so it goes through
+    // that virtual: fixtures capture it there the way they capture the shapes
+    // above. That virtual already runs the completion on main; the error leg
+    // still hops here because a refusal for want of an IMoonrakerAPI arrives
+    // synchronously, and handle_dispatch_error() takes mutex_.
+    // A busy-gate bypass with a live API needs the direct path below: the
+    // virtual carries no such flag. Fixtures (no API) still capture through it.
+    if (timeout_ms == IMoonrakerAPI::kAmsOperationTimeoutMs &&
+        !caller_surfaces_errors.value_or(on_error != nullptr) && !(bypass_busy_gate && api_)) {
+        return execute_gcode(
+            gcode, std::move(on_complete),
+            [this, token, on_error](const MoonrakerError& err) {
+                token.defer("AmsSubscriptionBackend::dispatch_payload_error",
+                            [this, err, on_error]() { handle_dispatch_error(err, on_error); });
+            },
+            silent);
+    }
+
+    // A caller asked for its own error/timeout/toast policy -- the hardcoded
+    // virtuals above can't carry that (they fix kAmsOperationTimeoutMs and
+    // silent=true, and their error handling only logs). Talk to IMoonrakerAPI
+    // directly.
+    if (!api_) {
+        return refuse_dispatch_no_api(on_error);
+    }
 
     // Captured from the CALLER's on_error, before the wrapper below makes the
     // callback we hand to IMoonrakerAPI unconditionally non-null. A caller that
@@ -719,7 +1462,25 @@ AmsSubscriptionBackend::dispatch_payload(std::string gcode, std::function<void()
             token.defer("AmsSubscriptionBackend::dispatch_payload_error",
                         [this, err, on_error]() { handle_dispatch_error(err, on_error); });
         },
-        timeout_ms, silent, /*on_queued=*/nullptr, caller_surfaces);
+        timeout_ms, silent, /*on_queued=*/nullptr, caller_surfaces, bypass_busy_gate);
+    return AmsErrorHelper::success();
+}
+
+AmsError AmsSubscriptionBackend::clear_fault(int /*slot_index*/) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (system_info_.action != AmsAction::ERROR) {
+            return AmsErrorHelper::success();
+        }
+        if (!fault_is_own_locked()) {
+            return AmsErrorHelper::not_supported("Clearing a fault the firmware reports");
+        }
+        system_info_.action = AmsAction::IDLE;
+        system_info_.operation_detail.clear();
+        on_fault_cleared_locked();
+    }
+    spdlog::info("{} Fault cleared: ERROR -> IDLE", backend_log_tag());
+    emit_event(EVENT_STATE_CHANGED);
     return AmsErrorHelper::success();
 }
 
@@ -743,13 +1504,12 @@ AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode) {
                 spdlog::error("{} G-code failed: {} - {}", tag, gcode, err.message);
             }
         },
-        IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS,
+        IMoonrakerAPI::kAmsOperationTimeoutMs,
         // silent=true: the phase tracker + IFS_STATUS own operation completion,
         // so the RPC timeout is advisory for these long macros. A cold-start
-        // load can legitimately run past the 300s ceiling (bundle 77TDH9N6:
-        // heat-from-cold + load + double purge + clean), completing fine ~47s
-        // later — silent suppresses ONLY the false REQUEST_TIMEOUT toast and the
-        // tracker's generic fallback.
+        // load can legitimately run past the 300s ceiling (heat-from-cold +
+        // load + double purge + clean), completing fine ~47s later — silent suppresses ONLY the
+        // false REQUEST_TIMEOUT toast and the tracker's generic fallback.
         /*silent=*/true, /*on_queued=*/nullptr,
         // caller_surfaces_errors=false: the error_cb above only writes to the
         // log, which the user never sees. Declaring otherwise would silence
@@ -761,50 +1521,18 @@ AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode) {
 }
 
 AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode,
-                                               std::function<void()> on_complete) {
-    if (!api_) {
-        return AmsErrorHelper::not_connected("IMoonrakerAPI not available");
-    }
-    const char* tag = backend_log_tag();
-    spdlog::info("{} Executing G-code: {}", tag, gcode);
-    api_->execute_gcode(
-        gcode,
-        [tag, on_complete = std::move(on_complete)]() {
-            spdlog::debug("{} G-code executed successfully", tag);
-            // Fires when the command finishes (Klipper acks the script), so a
-            // long macro has fully run — the reliable completion signal.
-            if (on_complete) {
-                on_complete();
-            }
-        },
-        [tag, gcode](const MoonrakerError& err) {
-            if (err.type == MoonrakerErrorType::TIMEOUT) {
-                spdlog::warn("{} G-code response timed out (may still be running): {}", tag, gcode);
-            } else if (err.type == MoonrakerErrorType::NOT_READY) {
-                spdlog::debug("{} G-code skipped (Klipper halted): {}", tag, gcode);
-            } else {
-                spdlog::error("{} G-code failed: {} - {}", tag, gcode, err.message);
-            }
-        },
-        IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS,
-        // silent=true: completion is owned by the phase tracker + IFS_STATUS, not
-        // the RPC return, so the advisory 300s timeout must not surface a false
-        // "timed out" toast for a legitimately-long macro (bundle 77TDH9N6),
-        // along with the tracker's generic fallback.
-        /*silent=*/true, /*on_queued=*/nullptr,
-        // caller_surfaces_errors=false: the error_cb above only writes to the
-        // log, which the user never sees. Declaring otherwise would silence
-        // GcodeErrorRouter, so a real AFC/Happy Hare/CFS macro rejection would
-        // reach nobody. With this false, Klipper's `!!` broadcast stays free to
-        // surface it. See include/rpc_error_policy.h.
-        /*caller_surfaces_errors=*/false);
-    return AmsErrorHelper::success();
+                                               helix::SharedCallback<void()> on_complete) {
+    // silent=true: completion is owned by the phase tracker + IFS_STATUS, not
+    // the RPC return, so the advisory 300s timeout must not surface a false
+    // "timed out" toast for a legitimately-long macro,
+    // along with the tracker's generic fallback.
+    return AmsSubscriptionBackend::execute_gcode(gcode, std::move(on_complete), nullptr,
+                                                 /*silent=*/true);
 }
 
-AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode,
-                                               std::function<void()> on_complete,
-                                               std::function<void(const MoonrakerError&)> on_error,
-                                               bool silent) {
+AmsError AmsSubscriptionBackend::execute_gcode(
+    const std::string& gcode, helix::SharedCallback<void()> on_complete,
+    helix::SharedCallback<void(const MoonrakerError&)> on_error, bool silent) {
     if (!api_) {
         // The send never went out, but on_error still owes the caller its
         // unwind: an optimistic AmsAction set before this dispatch stays set
@@ -820,15 +1548,23 @@ AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode,
     }
     const char* tag = backend_log_tag();
     spdlog::info("{} Executing G-code: {}", tag, gcode);
+    auto token = lifetime_.token();
     api_->execute_gcode(
         gcode,
-        [tag, on_complete = std::move(on_complete)]() {
+        [tag, token, on_complete = std::move(on_complete)]() {
             spdlog::debug("{} G-code executed successfully", tag);
-            if (on_complete) {
-                on_complete();
+            if (!on_complete) {
+                return;
             }
+            // The answer lands on the libhv response thread, while the status
+            // frames that arrived before it are still queued for main. The
+            // completion runs behind them, on main, so it judges the state
+            // those frames report rather than the state they are about to
+            // replace.
+            token.defer("AmsSubscriptionBackend::execute_gcode_complete",
+                        [on_complete]() { on_complete(); });
         },
-        [tag, gcode, on_error = std::move(on_error)](const MoonrakerError& err) {
+        [tag, token, gcode, on_error = std::move(on_error)](const MoonrakerError& err) {
             if (err.type == MoonrakerErrorType::TIMEOUT) {
                 spdlog::warn("{} G-code response timed out (may still be running): {}", tag, gcode);
             } else if (err.type == MoonrakerErrorType::NOT_READY) {
@@ -836,11 +1572,16 @@ AmsError AmsSubscriptionBackend::execute_gcode(const std::string& gcode,
             } else {
                 spdlog::error("{} G-code failed: {} - {}", tag, gcode, err.message);
             }
-            if (on_error) {
-                on_error(err);
+            if (!on_error) {
+                return;
             }
+            // Same thread and ordering as the completion. A refusal can also
+            // arrive synchronously, on the caller's stack, while it holds
+            // mutex_.
+            token.defer("AmsSubscriptionBackend::execute_gcode_error",
+                        [on_error, err]() { on_error(err); });
         },
-        IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS, silent, /*on_queued=*/nullptr,
+        IMoonrakerAPI::kAmsOperationTimeoutMs, silent, /*on_queued=*/nullptr,
         // caller_surfaces_errors=false: on_error unwinds caller state but does
         // not put anything on screen, so declaring otherwise would silence
         // GcodeErrorRouter and a real macro rejection would reach nobody.

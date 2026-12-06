@@ -5,19 +5,24 @@
 # jobpool live it launches shards in batches of three, each batch under one
 # `jobpool with-token` held for the batch's whole life, so every sweep on the
 # box together runs at most three shards per pool token. Without a pool it
-# runs each shard on its own, as it always has.
+# runs each shard on its own. A shard that exits on a signal after its
+# assertions passed warns, unless SHARD_CRASH_FAILS=1 (land-gate) fails it.
+# A shard's budget is its timeout stretched by the load other work puts on the
+# host (scripts/shard_budget.sh, at most twice), which the sweep's first line
+# and each shard header say; the triage's budgets stretch with it.
 #
 # The test binary and the pool are fakes: the binary prints which token it ran
-# under and fails or hangs on request, and the pool logs every token it hands
-# out and takes back.
+# under and fails, hangs or crashes on request, and the pool logs every token
+# it hands out and takes back.
 
 bats_require_minimum_version 1.5.0
 load helpers
 
-REPO="$(cd "${BATS_TEST_DIRNAME}/../.." && pwd)"
-
 setup() {
     unset JOBPOOL
+    # Every sweep here runs as an idle host unless a case names a load: the real
+    # one-minute average would stretch the short budgets these cases time out on.
+    export HELIX_SHARD_HOST_LOAD=0 HELIX_SHARD_HOST_CORES=72
     export HELIX_JOBPOOL="$BATS_TEST_TMPDIR/fake-jobpool"
     export POOL_LOG="$BATS_TEST_TMPDIR/pool.log"
     FAKE_BIN="$BATS_TEST_TMPDIR/fake-tests"
@@ -30,12 +35,32 @@ while [ $# -gt 0 ]; do
 done
 echo "ran under token=${FAKE_TOKEN:-none}"
 [ "$i" = "${FAIL_SHARD:-x}" ] && { echo "test cases: 1 | 1 failed"; exit 1; }
-[ "$i" = "${HANG_SHARD:-x}" ] && sleep 5
+[ -n "${HELIX_TEST_PROGRESS_FILE:-}" ] && echo "running case of shard $i" > "$HELIX_TEST_PROGRESS_FILE"
+[ "$i" = "${HANG_SHARD:-x}" ] && sleep "${HANG_SECS:-5}"
+[ "$i" = "${LEAK_SHARD:-x}" ] && echo '[ISOLATION-LEAK] test "leaky case" did not restore: HOME (auto-healed)'
 echo "All tests passed"
+[ "$i" = "${CRASH_SHARD:-x}" ] && exit 139
 [ -n "${FAKE_TOKEN:-}" ] && echo "end $FAKE_TOKEN" >> "$POOL_LOG"
 exit 0
 EOF
     chmod +x "$FAKE_BIN"
+}
+
+# A case that leaves the environment changed fails the sweep whatever the
+# shards' exit statuses say, and ENV_LEAK_GATE=0 skips that check.
+@test "a case that leaves an environment variable changed fails the sweep" {
+    JOBPOOL=0 LEAK_SHARD=1 run sweep 4
+    [ "$status" -ne 0 ]
+    contains "leaky case left changed: HOME" "$output"
+    contains "A test case left the process changed for later cases" "$output"
+    contains "One or more test shards failed" "$output"
+    JOBPOOL=0 LEAK_SHARD=1 ENV_LEAK_GATE=0 run sweep 4
+    [ "$status" -eq 0 ]
+    lacks "left changed" "$output"
+    lacks "One or more test shards failed" "$output"
+    JOBPOOL=0 run sweep 4
+    [ "$status" -eq 0 ]
+    contains "no case left an environment variable or the working directory changed" "$output"
 }
 
 # A live pool. with-token logs take/give around the command and names the
@@ -61,9 +86,9 @@ EOF
 # sweep SHARDS [make overrides...]: run the shard runner alone, no build.
 sweep() {
     local n=$1; shift
-    (cd "$REPO" && make --no-print-directory TEST_BIN="$FAKE_BIN" NPROCS="$n" \
+    scratch_make TEST_BIN="$FAKE_BIN" NPROCS="$n" \
         SHARD_ARTIFACT_ROOT="$BATS_TEST_TMPDIR" SHARD_RETRIES=1 "$@" \
-        --eval 'sweep-under-test: ; @$(call run_tests_parallel,"~[.]")' sweep-under-test)
+        --eval 'sweep-under-test: ; @$(call run_tests_parallel,"~[.]")' sweep-under-test
 }
 
 token_of() { # <shard> <output>
@@ -92,13 +117,91 @@ token_of() { # <shard> <output>
 
 @test "a failing and a timed-out shard are reported, and their tokens come back" {
     live_pool
-    FAIL_SHARD=1 HANG_SHARD=4 run sweep 6 SHARD_TIMEOUT=1
+    HANG_SECS=3 FAIL_SHARD=1 HANG_SHARD=4 run sweep 6 SHARD_TIMEOUT=1
     [ "$status" -ne 0 ]
     contains "Shard 1 had test failures" "$output"
     contains "Shard 4 failed (exit 124)" "$output"
     contains "One or more test shards failed" "$output"
     [ "$(grep -c '^take' "$POOL_LOG")" -eq 2 ]
     [ "$(grep -c '^give' "$POOL_LOG")" -eq 2 ]
+}
+
+@test "a timed-out shard is named by the case it was running" {
+    HANG_SECS=3 HANG_SHARD=2 run sweep 3 SHARD_TIMEOUT=1
+    [ "$status" -ne 0 ]
+    contains "Shard 2 failed (exit 124)" "$output"
+    contains "died inside: case of shard 2" "$output"
+    lacks "died inside: case of shard 1" "$output"
+}
+
+@test "a shard's budget is the timeout itself on an idle host" {
+    HELIX_SHARD_HOST_LOAD=0 HELIX_SHARD_HOST_CORES=72 run scripts/shard_budget.sh 300
+    [ "$status" -eq 0 ]
+    [ "$output" = "300 100 0 72 0" ]
+}
+
+@test "a shard's budget stretches with the load other work puts on the host" {
+    HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 run scripts/shard_budget.sh 300
+    [ "$output" = "492 164 11700 72 0" ]
+    HELIX_SHARD_HOST_LOAD=600 HELIX_SHARD_HOST_CORES=4 run scripts/shard_budget.sh 300
+    [ "$output" = "525 175 600 4 0" ]
+}
+
+@test "the stretch stops at twice, and a capped budget says so" {
+    HELIX_SHARD_HOST_LOAD=700 HELIX_SHARD_HOST_CORES=4 run scripts/shard_budget.sh 300
+    [ "$output" = "600 200 700 4 0" ]
+    HELIX_SHARD_HOST_LOAD=7100 HELIX_SHARD_HOST_CORES=4 run scripts/shard_budget.sh 300
+    [ "$output" = "600 200 7100 4 1" ]
+    HELIX_SHARD_HOST_LOAD=40000 HELIX_SHARD_HOST_CORES=72 run scripts/shard_budget.sh 300
+    [ "$output" = "600 200 40000 72 1" ]
+    SHARD_BUDGET_CAP_X100=150 HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 \
+        run scripts/shard_budget.sh 300
+    [ "$output" = "450 150 11700 72 1" ]
+}
+
+@test "without a named load the host's own one-minute average and core count are read" {
+    unset HELIX_SHARD_HOST_LOAD HELIX_SHARD_HOST_CORES
+    run scripts/shard_budget.sh 300
+    [ "$status" -eq 0 ]
+    [ "$(cut -d' ' -f4 <<< "$output")" = "$(nproc)" ]
+    [[ "$output" =~ ^[0-9]+\ (1[0-9][0-9]|200)\ [0-9]+\ [1-9][0-9]*\ [01]$ ]]
+}
+
+@test "the sweep's first line and each shard header say when the host's load stretches the budget" {
+    HELIX_SHARD_HOST_LOAD=0 HELIX_SHARD_HOST_CORES=72 run sweep 3
+    [ "$status" -eq 0 ]
+    contains "(timeout=300s)..." "$output"
+    lacks "stretches" "$output"
+    contains "=== shard 0/3 " "$output"
+    contains "budget=300s" "$output"
+
+    HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 run sweep 3
+    [ "$status" -eq 0 ]
+    contains "(timeout=300s: host load 117.00 on 72 cores stretches it to 492s)..." "$output"
+    contains "budget=492s" "$output"
+    lacks "capped" "$output"
+
+    HELIX_SHARD_HOST_LOAD=40000 HELIX_SHARD_HOST_CORES=72 run sweep 3
+    [ "$status" -eq 0 ]
+    contains "stretches it to 600s, capped at twice" "$output"
+}
+
+@test "a shard that only a loaded host starves gets the stretched budget" {
+    HANG_SHARD=2 run sweep 3 SHARD_TIMEOUT=4
+    [ "$status" -ne 0 ]
+    contains "Shard 2 failed (exit 124)" "$output"
+
+    HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 HANG_SHARD=2 run sweep 3 SHARD_TIMEOUT=4
+    [ "$status" -eq 0 ]
+    contains "stretches it to 7s" "$output"
+}
+
+@test "the triage's budgets stretch with the shard's" {
+    HANG_SECS=3 HELIX_SHARD_HOST_LOAD=11700 HELIX_SHARD_HOST_CORES=72 HANG_SHARD=2 run sweep 3 SHARD_TIMEOUT=1
+    [ "$status" -ne 0 ]
+    contains "Shard 2 failed (exit 124)" "$output"
+    contains "triage: up to 2s per re-run, 1800s for every failed shard together" "$output"
+    contains "re-run timeout 2s, this shard's triage budget 4s" "$output"
 }
 
 @test "a with-token that cannot start still runs its shards" {
@@ -118,4 +221,15 @@ token_of() { # <shard> <output>
     [ ! -e "$POOL_LOG" ]
     local i
     for i in 0 1 2 3 4; do [ "$(token_of $i "$output")" = none ]; done
+}
+
+@test "a shard crashing after its assertions passed warns, and fails under SHARD_CRASH_FAILS=1" {
+    JOBPOOL=0 CRASH_SHARD=2 run sweep 4
+    [ "$status" -eq 0 ]
+    contains "Shard 2 crashed after its assertions passed (signal 11)" "$output"
+    lacks "One or more test shards failed" "$output"
+    JOBPOOL=0 CRASH_SHARD=2 run sweep 4 SHARD_CRASH_FAILS=1
+    [ "$status" -ne 0 ]
+    contains "Shard 2 crashed after its assertions passed (signal 11)" "$output"
+    contains "One or more test shards failed" "$output"
 }

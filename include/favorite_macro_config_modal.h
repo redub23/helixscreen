@@ -7,10 +7,10 @@
 
 #include <functional>
 #include <string>
-
-class IMoonrakerAPI;
+#include <vector>
 
 namespace helix {
+class IMoonrakerAPI;
 
 /// Edit-mode configuration modal for a FavoriteMacroWidget.
 /// Tabs: Macro | Appearance | Options. Immediate-apply (no Save/Cancel).
@@ -20,7 +20,6 @@ class FavoriteMacroConfigModal : public Modal {
 
     FavoriteMacroConfigModal(const std::string& widget_id, const std::string& panel_id,
                              ChangeCallback on_change = nullptr);
-    ~FavoriteMacroConfigModal() override;
 
     const char* get_name() const override {
         return "Favorite Macro Config";
@@ -28,6 +27,7 @@ class FavoriteMacroConfigModal : public Modal {
     const char* component_name() const override {
         return "favorite_macro_config_modal";
     }
+    HELIX_KIND_TAG(FavoriteMacroConfigModal)
 
     // Static XML event callbacks (registered in register_favorite_macro_widgets()).
     static void tab_macro_cb(lv_event_t* e);
@@ -36,7 +36,6 @@ class FavoriteMacroConfigModal : public Modal {
     static void close_cb(lv_event_t* e);
     static void require_confirm_cb(lv_event_t* e);
     static void defaults_cb(lv_event_t* e);
-    static void macro_row_cb(lv_event_t* e);
     static void color_swatch_cb(lv_event_t* e);
 
   protected:
@@ -47,14 +46,17 @@ class FavoriteMacroConfigModal : public Modal {
     void persist();
     void populate_macro_list();
     void populate_icon_grid();
-    void populate_color_grid();
+    /// The icon the tile draws: the configured one, or "play" when none is set.
+    std::string effective_icon() const;
     void refresh_highlights();
+    /// Lights the macro list row naming macro_name_.
+    void publish_macro_choice();
     void select_macro(const std::string& name);
     void select_icon(const std::string& name);
     void select_color(uint32_t color);
     void select_require_confirmation(bool enabled);
-    /// Opens the macro's saved-defaults editor (KNOWN_PARAMS macros only; the
-    /// Options row is hidden otherwise). Stays open behind it.
+    /// Opens the macro's saved-defaults editor (macro_takes_saved_defaults()
+    /// macros only; the Options row is hidden otherwise). Stays open behind it.
     void open_defaults_editor();
     /// Republishes fav_macro_has_param_defaults from the configured macro's
     /// parameter knowledge.
@@ -71,14 +73,13 @@ class FavoriteMacroConfigModal : public Modal {
     bool require_confirmation_ = true;
 
     lv_obj_t* macro_list_ = nullptr;
+    /// The macro list's rows in order: row i names listed_macros_[i].
+    std::vector<std::string> listed_macros_;
     lv_obj_t* icon_grid_ = nullptr;
-    lv_obj_t* color_grid_ = nullptr;
 
     /// Saved-defaults editor opened from the Options tab. Owned here so it is
     /// never shown by an already-destroyed config modal.
     MacroParamModal param_modal_;
-
-    static FavoriteMacroConfigModal* s_active_;
 };
 
 /// Registers the two C++-owned subjects (process-lifetime) used by the modal XML:

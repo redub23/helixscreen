@@ -3,24 +3,27 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-#include "ui_timer_guard.h"
-
+#include "buffer_reading.h"
 #include "clog_meter_geometry.h"
+#include "core/observer_guard.h"
+#include "core/timer_guard.h"
 #include "lvgl/lvgl.h"
 
 namespace helix::ui {
 
 /**
- * @brief Draws a filament buffer reading as an upright slider, and optionally
+ * @brief Draws a filament buffer reading as an upright gauge, and optionally
  *        its last minute as a trace beside it.
  *
- * A housing on the filament strand with a block riding it: loose is up, tight
- * is down. A dashed window marks the target and faint zones mark both end
- * stops; only the block moves, in buffer_status_token() of its severity. The
- * trace draws inside its own object, which XML gives the panel background.
- * The layout is buffer_slider_geometry(); this class only paints it into
- * objects XML authored and sized.
+ * A Bias reading is a housing on the filament strand with a block riding it:
+ * loose is up, tight is down. A dashed window marks the target and faint zones
+ * mark both end stops; only the block moves, in buffer_status_token() of its
+ * severity. A Fill reading (compression only) is a housing filled from the
+ * bottom up to the pressure, with a tick at the set point; the trace beside it
+ * plots the same 0..100 axis with the set point dashed. The trace draws inside
+ * its own object, which XML gives the panel background. The layouts are
+ * buffer_slider_geometry() and buffer_fill_geometry(); this class only paints
+ * them into objects XML authored and sized.
  */
 class UiBufferSlider {
   public:
@@ -34,12 +37,22 @@ class UiBufferSlider {
     UiBufferSlider(const UiBufferSlider&) = delete;
     UiBufferSlider& operator=(const UiBufferSlider&) = delete;
 
-    void set_reading(float bias, ClogMeterStatus status);
+    /// Draw @p reading as its own gauge.
+    void set_reading(const BufferReading& reading);
 
-    /// Draw AmsState's system-level reading (buffer_bias_pct, buffer_status),
-    /// following it as it changes.
+    /// Draw AmsState's system-level reading (the buffer_* subjects), following
+    /// it as it changes.
     void follow_system_reading();
 
+    [[nodiscard]] BufferGauge gauge() const {
+        return gauge_;
+    }
+    [[nodiscard]] int value_pct() const {
+        return value_pct_;
+    }
+    [[nodiscard]] int target_pct() const {
+        return target_pct_;
+    }
     [[nodiscard]] float bias() const {
         return bias_;
     }
@@ -61,11 +74,15 @@ class UiBufferSlider {
     }
 
   private:
+    friend class UiBufferSliderTestAccess;
+
     static void on_draw(lv_event_t* e);
     static void on_deleted(lv_event_t* e);
     static void on_trace_timer(lv_timer_t* timer);
 
+    void invalidate();
     void draw_slider(lv_layer_t* layer) const;
+    void draw_fill_gauge(lv_layer_t* layer, const lv_area_t& content) const;
     void draw_trace(lv_layer_t* layer) const;
 
     lv_obj_t* slider_obj_ = nullptr;
@@ -74,8 +91,17 @@ class UiBufferSlider {
     LvglTimerGuard trace_timer_;
     ObserverGuard bias_observer_;
     ObserverGuard status_observer_;
+    ObserverGuard gauge_observer_;
+    ObserverGuard value_observer_;
+    ObserverGuard target_observer_;
     int trace_ticks_ = 0;
 
+    BufferGauge gauge_ = BufferGauge::Bias;
+    int value_pct_ = 0;
+    int target_pct_ = -1;
+    // Written by the painters, read only by UiBufferSliderTestAccess.
+    mutable bool painted_ = false;
+    mutable BufferGauge painted_gauge_ = BufferGauge::Bias;
     float bias_ = 0.0f;
     ClogMeterStatus status_ = ClogMeterStatus::Ok;
 };

@@ -57,8 +57,8 @@ const char* pattern_for_sink(SinkKind kind);
  *
  * Immune to clock steps and timezone changes, which the wall-clock timestamp is
  * not. Anchored on first call; init_early() forces that to happen at the top of
- * main() so the offset really is since-start. Returns 0.0 where CLOCK_MONOTONIC
- * is unavailable.
+ * Application::run() so the offset really is since-start. Returns 0.0 where
+ * CLOCK_MONOTONIC is unavailable.
  */
 double monotonic_seconds();
 
@@ -80,8 +80,8 @@ std::string format_monotonic(double seconds);
  * Catches backward steps too, which are worse: they interleave lines out of
  * chronological order with nothing to show for it.
  *
- * Pure; unit-tested. See issue #1218 — bundle XRK8KPTF showed a fabricated
- * 14m37s "reconnect stall" that was a +874 s clock step on an RTC-less printer.
+ * Pure; unit-tested (#1218). On an RTC-less printer an unflagged +874 s step
+ * reads as a 14m37s "reconnect stall" that never happened.
  */
 bool is_clock_step(double wall_delta_s, double mono_delta_s);
 
@@ -248,8 +248,7 @@ StdoutKind classify_stdout();
  *
  *     Accepted tradeoff (production only): `helix-screen -vv > out.log` stays
  *     silent, because a plain redirect is indistinguishable from the daemon
- *     redirect. Unchanged from previous behavior, so not a regression; use
- *     `| tee out.log` instead.
+ *     redirect. Use `| tee out.log` instead.
  *   - enable_console is the master switch and vetoes every case.
  *
  * @param effective_target Target after Auto detection has been resolved
@@ -493,9 +492,9 @@ spdlog::level::level_enum resolve_log_level(int cli_verbosity, const std::string
  * syslog-target devices (AD5X/AD5M) falls back to stale leftover files and only
  * carries WARN-filtered /var/log/messages lines.
  *
- * Returns at most `num_lines` of the most-recent formatted log lines, oldest
- * first. Empty before init() has installed the sink (e.g. the watchdog build,
- * which does not call init() with a ring sink) or if nothing has been logged.
+ * Returns at most `num_lines` printed lines (a repeated-line summary counts as
+ * one), most recent, oldest first. Empty before init() has installed the sink (e.g. the watchdog
+ * build, which does not call init() with a ring sink) or if nothing has been logged.
  *
  * @param num_lines Max lines to return (0 = all retained)
  * @return Newline-joined recent log lines, or empty string

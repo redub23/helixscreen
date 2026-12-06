@@ -6,14 +6,16 @@ struct _lv_obj_t;
 typedef struct _lv_obj_t lv_obj_t;
 namespace helix {
 class Config;
-}
 class IMoonrakerAPI;
+} // namespace helix
 
 namespace helix::wizard {
 
 enum class StepId {
     TouchCalibration = 0,
     Language,
+    Appearance,
+    ScreenPower,
     Wifi,
     Connection,
     PrinterIdentify,
@@ -22,12 +24,12 @@ enum class StepId {
     AmsIdentify,
     LedSelect,
     FilamentSensor,
-    InputShaper,
     Preferences,
     Summary,
     Telemetry,
+    Calibration,
 };
-inline constexpr int STEP_COUNT = 14;
+inline constexpr int STEP_COUNT = 16;
 
 // Plain data needed to decide skips — no LVGL, constructible in tests.
 struct StepContext {

@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include "json_utils.h"
+
 #include <algorithm>
 #include <cstdint>
 
-#include "hv/json.hpp"
+#include "hv/json.hpp" // JSON_HPP_OK: inline reader of the json
 
 /**
  * @file led_color_utils.h
@@ -40,20 +42,20 @@ struct RgbwF {
  *         empty, fewer than 3 channels, or a non-numeric RGB channel).
  */
 inline bool parse_color_data(const nlohmann::json& led_obj, RgbwF& out) {
-    if (!led_obj.contains("color_data") || !led_obj["color_data"].is_array() ||
-        led_obj["color_data"].empty()) {
+    const nlohmann::json* color_data = helix::json_util::find_array(led_obj, "color_data");
+    if (!color_data || color_data->empty()) {
         return false;
     }
 
     // color_data is an array of [R, G, B, W] arrays (one per LED in the strip).
-    const auto& first = led_obj["color_data"][0];
+    const auto& first = (*color_data)[0];
     if (!first.is_array() || first.size() < 3) {
         return false;
     }
     // Field-restricted Moonraker subscriptions can deliver null channel
     // values for strips that don't expose a particular component; guard
     // each get<double>() so a null doesn't throw type_error.302 and
-    // unwind into main() (#filament_motion_sensor / f75b961d8 family).
+    // unwind into main().
     if (!first[0].is_number() || !first[1].is_number() || !first[2].is_number()) {
         return false;
     }

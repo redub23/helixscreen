@@ -18,9 +18,12 @@
  * This is what covers the rest.
  */
 
+#include "ui_ams_selector_menu.h"
 #include "ui_context_menu.h"
 
 #include "../test_fixtures.h"
+#include "ams_backend_mock.h"
+#include "test_helpers/afc_wire.h"
 
 #include <string>
 
@@ -29,10 +32,11 @@
 namespace {
 
 // Every context menu component, including the five with no reachable mock state.
-constexpr const char* MENUS[] = {
+constexpr const char* kMenus[] = {
     "print_status_configure_picker",
     "print_status_nozzle_tool_picker",
     "thermistor_configure_picker",
+    "unit_tile_configure_card",
     "thermistor_sensor_picker",
     "fan_picker",
     "led_picker",
@@ -42,14 +46,17 @@ constexpr const char* MENUS[] = {
     "printer_switch_menu",
     "ams_selector_menu",
     "spoolman_context_menu",
+    "belt_retest_menu",
     "ams_context_menu",
+    "text_edit_menu",
+    "clock_face_picker",
 };
 
 } // namespace
 
 TEST_CASE_METHOD(XMLTestFixture, "context menus: every one resolves its card and close button",
                  "[xml][context-menu][sweep]") {
-    for (const char* menu : MENUS) {
+    for (const char* menu : kMenus) {
         INFO("component: " << menu);
         REQUIRE(register_component(menu));
 
@@ -71,7 +78,7 @@ TEST_CASE_METHOD(XMLTestFixture, "context menus: every one resolves its card and
         // backdrop-tap as its only exit, which is the complaint that started this.
         lv_obj_t* close = lv_obj_find_by_name(backdrop, "btn_close");
         REQUIRE(close != nullptr);
-        CHECK_FALSE(lv_obj_has_flag(close, LV_OBJ_FLAG_HIDDEN));
+        CHECK_FALSE(lv_obj_is_hidden(close));
 
         lv_obj_delete(backdrop);
     }
@@ -84,7 +91,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     // close control has to sit at the content-right for the header to read evenly.
     // ui_button carries 16px of internal padding, which is why the XML zeroes
     // pad_right; without that the glyph floats short of the edge.
-    for (const char* menu : MENUS) {
+    for (const char* menu : kMenus) {
         INFO("component: " << menu);
         REQUIRE(register_component(menu));
 
@@ -110,5 +117,25 @@ TEST_CASE_METHOD(XMLTestFixture,
         CHECK(close_area.x2 == content_right);
 
         lv_obj_delete(backdrop);
+    }
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "selector menu: the servo row shows only on a linear selector",
+                 "[xml][context-menu][ams]") {
+    REQUIRE(register_component("ams_selector_menu"));
+    AmsBackendMock linear(4); // a Happy Hare style selector
+    helix::test::StartedAfc<> hub;
+    REQUIRE(linear.get_topology() == PathTopology::LINEAR);
+    REQUIRE(hub.get_topology() == PathTopology::HUB);
+    // The row's subject outlives each show, so each menu must set its own.
+    for (AmsBackend* backend : {static_cast<AmsBackend*>(&hub), static_cast<AmsBackend*>(&linear),
+                                static_cast<AmsBackend*>(&hub)}) {
+        helix::ui::AmsSelectorMenu menu;
+        REQUIRE(menu.show_at(test_screen(), test_screen(), {0, 0}, backend));
+        lv_obj_t* row = lv_obj_find_by_name(test_screen(), "servo_row");
+        REQUIRE(row != nullptr);
+        CHECK(lv_obj_is_hidden(row) == (backend == &hub));
+        menu.hide();
+        process_lvgl(20);
     }
 }

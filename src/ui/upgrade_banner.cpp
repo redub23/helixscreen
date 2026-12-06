@@ -8,10 +8,10 @@
 #include "ui_settings_updates.h"
 
 #include "app_globals.h"
+#include "core/observer_factory.h"
+#include "core/subject.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
-#include "lvgl/src/others/translation/lv_translation.h"
-#include "observer_factory.h"
 #include "printer_state.h"
 #include "system/update_checker.h"
 #include "upgrade_nudge.h"
@@ -28,8 +28,8 @@ namespace {
 
 // Subject-backed message text ("HelixScreen <version> is available — update
 // now"). Buffer is static since one banner exists for the app's lifetime.
-constexpr size_t MESSAGE_BUF_SIZE = 128;
-char g_message_buf[MESSAGE_BUF_SIZE] = "";
+constexpr size_t kMessageBufSize = 128;
+char g_message_buf[kMessageBufSize] = "";
 
 // The banner root sits directly on lv_layer_top and carries its owner as user data.
 UpgradeBanner* owner_of(lv_event_t* e) {
@@ -51,8 +51,11 @@ void UpgradeBanner::init() {
     // Create + register the text subject before the XML is instantiated so
     // the `bind_text="upgrade_banner_text"` binding resolves to our buffer.
     if (!message_subject_initialized_) {
-        lv_subject_init_string(&message_subject_, g_message_buf, nullptr, MESSAGE_BUF_SIZE, "");
+        message_subject_.init_string(g_message_buf, nullptr, kMessageBufSize, "");
         subjects_.publish("upgrade_banner_text", &message_subject_);
+        // The navbar's Settings dot binds this; init() runs before the navbar XML is created.
+        badge_subject_.init_int(0);
+        subjects_.publish("upgrade_settings_badge", &badge_subject_);
         message_subject_initialized_ = true;
     }
 
@@ -142,7 +145,7 @@ void UpgradeBanner::update_message_text() {
         text = fmt::format(lv_tr("HelixScreen {} is available — tap Update"), version);
     }
 
-    size_t n = std::min<size_t>(text.size(), MESSAGE_BUF_SIZE - 1);
+    size_t n = std::min<size_t>(text.size(), kMessageBufSize - 1);
     std::memcpy(g_message_buf, text.data(), n);
     g_message_buf[n] = '\0';
     lv_subject_notify(&message_subject_);
@@ -153,19 +156,22 @@ void UpgradeBanner::evaluate_visibility() {
         return;
     }
 
+    lv_subject_set_int(badge_subject_.get(),
+                       UpgradeNudge::instance().should_show_settings_badge() ? 1 : 0);
+
     bool should_show = UpgradeNudge::instance().should_show_banner();
     if (should_show) {
         update_message_text();
-        lv_obj_remove_flag(banner_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(banner_, false);
     } else {
-        lv_obj_add_flag(banner_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(banner_, true);
     }
 }
 
 void UpgradeBanner::on_update_clicked(lv_event_t* /*e*/) {
     spdlog::info("[UpgradeBanner] Update clicked - opening Settings > Updates");
     helix::nav::set_active(PanelId::Settings);
-    helix::settings::get_updates_settings_overlay().show(lv_display_get_screen_active(nullptr));
+    helix::settings::get_updates_settings_overlay().show(lv_screen_active());
 }
 
 void UpgradeBanner::on_dismiss_clicked(lv_event_t* e) {

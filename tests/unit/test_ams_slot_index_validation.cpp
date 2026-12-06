@@ -60,8 +60,8 @@ TEMPLATE_TEST_CASE("Every subscription backend bounds slot indices through the b
                    printer::AmsBackendCfs) {
     HelixTestFixture fixture;
     SlotIndexProbe<TestType> backend;
-    // 3 matches no backend's hardware constant, so a copy bounded by NUM_TOOLS
-    // or NUM_PORTS answers differently from the base.
+    // 3 matches no backend's hardware constant, so a copy bounded by kNumTools
+    // or kNumPorts answers differently from the base.
     backend.set_total_slots(3);
 
     CHECK(backend.check(0).success());
@@ -92,9 +92,6 @@ TEMPLATE_TEST_CASE("Every subscription backend bounds slot indices through the b
         constexpr bool eject_validates = is_ad5x || is_qidi ||
                                          std::is_same_v<TestType, AmsBackendAfc> ||
                                          std::is_same_v<TestType, AmsBackendHappyHare>;
-        constexpr bool unload_validates = is_ad5x || is_qidi ||
-                                          std::is_same_v<TestType, AmsBackendSnapmaker> ||
-                                          std::is_same_v<TestType, AmsBackendToolChanger>;
         constexpr bool mapping_validates = is_qidi || is_cfs;
 
         for (int bad : {-2, 3}) {
@@ -107,15 +104,17 @@ TEMPLATE_TEST_CASE("Every subscription backend bounds slot indices through the b
                 refused_as_bad_slot(fresh()->set_tool_mapping(0, bad), mapping_validates);
             }
         }
-        // A negative unload index means "the loaded slot", so only past-the-end is bad.
-        refused_as_bad_slot(fresh()->unload_filament(3), unload_validates);
+        // -1, -2 and -3 are unload sentinels, so a bad unload index is past
+        // the end or below them; the base refuses both on every backend.
+        refused_as_bad_slot(fresh()->unload_filament(3), true);
+        refused_as_bad_slot(fresh()->unload_filament(-4), true);
     }
 
     SECTION("an edit to an index outside the range is refused as a bad slot") {
         CHECK(test::apply_edit(backend, -2, SlotInfo{}).result == AmsResult::INVALID_SLOT);
         CHECK(test::apply_edit(backend, 3, SlotInfo{}).result == AmsResult::INVALID_SLOT);
-        CHECK(backend.sync_external_identity(-2, SlotInfo{}).result == AmsResult::INVALID_SLOT);
-        CHECK(backend.sync_external_identity(3, SlotInfo{}).result == AmsResult::INVALID_SLOT);
+        CHECK(helix::test::apply_edit(backend, -2, SlotInfo{}).result == AmsResult::INVALID_SLOT);
+        CHECK(helix::test::apply_edit(backend, 3, SlotInfo{}).result == AmsResult::INVALID_SLOT);
     }
 }
 

@@ -3,7 +3,7 @@
 
 /**
  * @file test_ams_realtime_filament_state.cpp
- * @brief Phase 1 of the cross-backend AMS real-time filament-state refactor.
+ * @brief Cross-backend AMS real-time filament state.
  *
  * Covers:
  *  - AmsBackend per-slot LIVE accessors: the base-class safe defaults
@@ -18,11 +18,11 @@
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/backend_user_edit.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "ams_backend_mock.h"
 #include "ams_backend_snapmaker.h"
 #include "ams_state.h"
 #include "ams_types.h"
+#include "core/update_queue.h"
 
 #include <functional>
 #include <memory>
@@ -53,13 +53,11 @@ class SnapmakerRealtimeTestAccess {
 
 namespace {
 void drain() {
-    helix::ui::UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 }
 } // namespace
 
-// ============================================================================
 // Part 1 — Backend per-slot LIVE accessors
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "AmsBackend base defaults: slot LIVE accessors degrade gracefully",
@@ -162,9 +160,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     }
 }
 
-// ============================================================================
 // Part 2 — AmsState per-slot LIVE subjects
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot LIVE subjects on sync",
                  "[ams][realtime][ams_state]") {
@@ -191,7 +187,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot LIVE subjects on 
         CHECK(ams.get_slot_toolhead_present_subject(0) != nullptr);
         CHECK(ams.get_slot_active_loaded_subject(0) != nullptr);
         CHECK(ams.get_slot_segment_subject(-1) == nullptr);
-        CHECK(ams.get_slot_segment_subject(AmsState::MAX_SLOTS) == nullptr);
+        CHECK(ams.get_slot_segment_subject(AmsState::kMaxSlots) == nullptr);
     }
 
     SECTION("active-loaded subject reflects backend per-slot loaded state") {
@@ -237,9 +233,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot LIVE subjects on 
     ams.deinit_subjects();
 }
 
-// ============================================================================
-// Phase 2 — Reactive chain: observers on per-slot LIVE subjects fire on change
-// ============================================================================
+// Reactive chain: observers on per-slot LIVE subjects fire on change
 //
 // The MULTI-FILAMENT panel (path canvas) and the per-lane active badge OBSERVE
 // these subjects. This pins the observable contract those panels depend on: a
@@ -302,7 +296,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Per-slot LIVE subjects notify observers on se
     CHECK(fire_count > baseline); // observer fired → panel would redraw the lane
     CHECK(last_value == 0);
 
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
     ams.clear_backends();
     ams.deinit_subjects();
 }
@@ -327,8 +321,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "Active-loaded subject is the single highlight
     REQUIRE(lv_subject_get_int(ams.get_slot_active_loaded_subject(0)) == 1);
 
     // Observe slot 0's active-loaded subject (the SINGLE source the bottom
-    // T-badge now binds to). It must fire and drop to 0 on unload — previously
-    // the badge read current_slot + filament_loaded separately and stayed lit.
+    // T-badge binds to). It must fire and drop to 0 on unload; reading
+    // current_slot + filament_loaded separately leaves the badge lit.
     int fire_count = 0;
     int last_value = -1;
     struct Ctx {
@@ -357,19 +351,17 @@ TEST_CASE_METHOD(LVGLTestFixture, "Active-loaded subject is the single highlight
     CHECK(fire_count > baseline); // badge observer fired → highlight drops
     CHECK(last_value == 0);
 
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
     ams.clear_backends();
     ams.deinit_subjects();
 }
 
-// ============================================================================
 // Part 2b — Per-slot FILL subject: sync writes the canonical display_fill_pct
-// ============================================================================
 //
-// The fill subject is the structural fix for spool fill levels: written here by
-// sync_from_backend, observed inside the ams_slot widget, so every panel renders
-// fill from state (the AmsOverviewPanel bug where unit-detail spools showed 100%
-// full came from only AmsPanel ever pushing fill imperatively).
+// The fill subject is written by sync_from_backend and observed inside the
+// ams_slot widget, so every panel renders fill from state; an imperative push
+// from one panel alone leaves the others (e.g. AmsOverviewPanel unit detail)
+// showing 100%.
 
 TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot fill subject on sync",
                  "[ams][fill][ams_state]") {
@@ -423,11 +415,11 @@ TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot fill subject on s
 
     // Out-of-range → nullptr.
     CHECK(ams.get_slot_fill_subject(-1) == nullptr);
-    CHECK(ams.get_slot_fill_subject(AmsState::MAX_SLOTS) == nullptr);
+    CHECK(ams.get_slot_fill_subject(AmsState::kMaxSlots) == nullptr);
 
-    // Token'd overload: backend 0 → same pointer, the subjects lifetime.
+    // Token'd overload: same pointer, the subjects lifetime.
     SubjectLifetime lt;
-    lv_subject_t* fs = ams.get_slot_fill_subject(0, 0, lt);
+    lv_subject_t* fs = ams.get_slot_fill_subject(0, lt);
     CHECK(fs == ams.get_slot_fill_subject(0));
     CHECK(lt == ams.get_subjects_lifetime());
 
@@ -472,12 +464,10 @@ TEST_CASE_METHOD(LVGLTestFixture, "A slot event refreshes the fill subject witho
     ams.deinit_subjects();
 }
 
-// ============================================================================
 // Per-slot REMAINING subject: same canonical-shape rule as the fill subject,
 // with one twist: the CFS box reports two sentinel lengths that are NOT
 // measurements and must never render as one (100 = never measured, the
 // pre-probe default; 255 = failed probe, prestonbrown/helixscreen#1387).
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "SlotInfo remaining-length display hides sentinel values",
                  "[ams][ams_state][1387]") {
@@ -504,10 +494,10 @@ TEST_CASE("SlotInfo remaining summary carries weight and length", "[ams][ams_sta
     CHECK(s.remaining_summary() == "212m");
     s.total_weight_g = 1000.0f;
     s.remaining_weight_g = 750.0f;
-    CHECK(s.remaining_summary() == "750g \xC2\xB7 212m");
+    CHECK(s.remaining_summary() == "75% \xC2\xB7 212m");
     // A sentinel length is not a measurement.
     s.remaining_length_m = 255.0f;
-    CHECK(s.remaining_summary() == "750g");
+    CHECK(s.remaining_summary() == "75%");
     // Weight needs a known total, the loaded card's rule.
     s.total_weight_g = 0.0f;
     CHECK(s.remaining_summary().empty());
@@ -554,9 +544,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "AmsState remaining subject carries measured l
     ams.deinit_subjects();
 }
 
-// ============================================================================
 // Part 3a — Op-card current-loaded color matches the loaded slot (not slot+1)
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "AMS op-card color matches the loaded slot's color",
                  "[ams][realtime][opcard]") {
@@ -602,9 +590,45 @@ TEST_CASE_METHOD(LVGLTestFixture, "AMS op-card color matches the loaded slot's c
     ams.deinit_subjects();
 }
 
-// ============================================================================
+TEST_CASE_METHOD(LVGLTestFixture, "AMS loaded-card fill follows the loaded slot's weight",
+                 "[ams][realtime][opcard]") {
+    auto& ams = AmsState::instance();
+    ams.init_subjects(false);
+
+    auto mock = std::make_unique<AmsBackendMock>();
+    auto* mock_ptr = mock.get();
+    mock_ptr->set_operation_delay(10);
+    ams.set_backend(std::move(mock));
+    mock_ptr->start();
+
+    auto weigh = [&](int slot_index, float remaining, float total) {
+        auto slot = mock_ptr->get_slot_info(slot_index);
+        slot.remaining_weight_g = remaining;
+        slot.total_weight_g = total;
+        helix::test::apply_edit(*mock_ptr, slot_index, slot);
+    };
+    weigh(0, 900.0f, 1000.0f);
+    weigh(1, 250.0f, 1000.0f);
+
+    mock_ptr->load_filament(1);
+    mock_ptr->wait_for_operation_thread();
+    REQUIRE(mock_ptr->get_current_slot() == 1);
+    ams.sync_from_backend();
+    drain();
+    // Slot 1's quarter, not slot 0's nine tenths.
+    CHECK(lv_subject_get_int(ams.get_current_fill_pct_subject()) == 25);
+
+    weigh(1, 500.0f, 1000.0f);
+    ams.sync_from_backend();
+    drain();
+    CHECK(lv_subject_get_int(ams.get_current_fill_pct_subject()) == 50);
+
+    mock_ptr->stop();
+    ams.clear_backends();
+    ams.deinit_subjects();
+}
+
 // Part 3b — filament_loaded cleared on unload (active-lane subject clears)
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "AMS clears filament_loaded after unload completes",
                  "[ams][realtime][unload]") {
@@ -651,12 +675,10 @@ TEST_CASE_METHOD(LVGLTestFixture, "AMS clears filament_loaded after unload compl
     ams.deinit_subjects();
 }
 
-// ============================================================================
 // Part 3 — per-slot error state subjects (ams_slot_<n>_has_error /
 // ams_slot_<n>_error_severity): the same derivation the lane-bar consumers
 // compute from SlotInfo, published so a lane bar can draw its own status line
 // from subjects instead of from a snapshot.
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot error state and severity on sync",
                  "[1527][ams][ams_state]") {
@@ -671,7 +693,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "AmsState publishes per-slot error state and s
         CHECK(ams.get_slot_has_error_subject(0) != nullptr);
         CHECK(ams.get_slot_error_severity_subject(0) != nullptr);
         CHECK(ams.get_slot_has_error_subject(-1) == nullptr);
-        CHECK(ams.get_slot_error_severity_subject(AmsState::MAX_SLOTS) == nullptr);
+        CHECK(ams.get_slot_error_severity_subject(AmsState::kMaxSlots) == nullptr);
     }
 
     SECTION("a carried error publishes has_error=1 and its severity") {
@@ -762,15 +784,13 @@ TEST_CASE_METHOD(LVGLTestFixture, "Per-slot token'd accessors hand out a token d
          [&](SubjectLifetime& lt) { return ams.get_slot_toolhead_present_subject(0, lt); }},
         {"active_loaded",
          [&](SubjectLifetime& lt) { return ams.get_slot_active_loaded_subject(0, lt); }},
-        {"color", [&](SubjectLifetime& lt) { return ams.get_slot_color_subject(0, 0, lt); }},
-        {"status", [&](SubjectLifetime& lt) { return ams.get_slot_status_subject(0, 0, lt); }},
-        {"fill", [&](SubjectLifetime& lt) { return ams.get_slot_fill_subject(0, 0, lt); }},
-        {"lane_state",
-         [&](SubjectLifetime& lt) { return ams.get_slot_lane_state_subject(0, 0, lt); }},
-        {"has_error",
-         [&](SubjectLifetime& lt) { return ams.get_slot_has_error_subject(0, 0, lt); }},
+        {"color", [&](SubjectLifetime& lt) { return ams.get_slot_color_subject(0, lt); }},
+        {"status", [&](SubjectLifetime& lt) { return ams.get_slot_status_subject(0, lt); }},
+        {"fill", [&](SubjectLifetime& lt) { return ams.get_slot_fill_subject(0, lt); }},
+        {"lane_state", [&](SubjectLifetime& lt) { return ams.get_slot_lane_state_subject(0, lt); }},
+        {"has_error", [&](SubjectLifetime& lt) { return ams.get_slot_has_error_subject(0, lt); }},
         {"error_severity",
-         [&](SubjectLifetime& lt) { return ams.get_slot_error_severity_subject(0, 0, lt); }},
+         [&](SubjectLifetime& lt) { return ams.get_slot_error_severity_subject(0, lt); }},
     };
 
     for (const auto& [name, get] : accessors) {
@@ -784,46 +804,13 @@ TEST_CASE_METHOD(LVGLTestFixture, "Per-slot token'd accessors hand out a token d
         CHECK_FALSE(*lt);
     }
 
-    // A secondary backend's subjects are freed by clear_backends(), which runs
-    // on rediscovery as well as inside deinit_subjects(), so its token must die
-    // there and not only at deinit_subjects().
-    const std::vector<std::pair<const char*, Accessor>> secondary = {
-        {"color", [&](SubjectLifetime& lt) { return ams.get_slot_color_subject(1, 0, lt); }},
-        {"status", [&](SubjectLifetime& lt) { return ams.get_slot_status_subject(1, 0, lt); }},
-        {"fill", [&](SubjectLifetime& lt) { return ams.get_slot_fill_subject(1, 0, lt); }},
-        {"lane_state",
-         [&](SubjectLifetime& lt) { return ams.get_slot_lane_state_subject(1, 0, lt); }},
-        {"has_error",
-         [&](SubjectLifetime& lt) { return ams.get_slot_has_error_subject(1, 0, lt); }},
-        {"error_severity",
-         [&](SubjectLifetime& lt) { return ams.get_slot_error_severity_subject(1, 0, lt); }},
-    };
-    ams.init_subjects(false);
-    for (const auto& [name, get] : secondary) {
-        INFO("secondary " << name);
-        ams.set_backend(std::make_unique<AmsBackendMock>(4));
-        REQUIRE(ams.add_backend(std::make_unique<AmsBackendMock>(4)) == 1);
-        SubjectLifetime lt;
-        REQUIRE(get(lt) != nullptr);
-        REQUIRE(lt);
-        REQUIRE(*lt);
-        ams.clear_backends();
-        CHECK_FALSE(*lt);
-    }
-    ams.set_backend(std::make_unique<AmsBackendMock>(4));
-    REQUIRE(ams.add_backend(std::make_unique<AmsBackendMock>(4)) == 1);
-    SubjectLifetime secondary_lt;
-    REQUIRE(ams.get_slot_lane_state_subject(1, 0, secondary_lt) != nullptr);
-    ams.deinit_subjects();
-    CHECK_FALSE(*secondary_lt);
-
     // No subject, no token.
     ams.init_subjects(false);
     SubjectLifetime lt = std::make_shared<bool>(true);
-    CHECK(ams.get_slot_segment_subject(AmsState::MAX_SLOTS, lt) == nullptr);
+    CHECK(ams.get_slot_segment_subject(AmsState::kMaxSlots, lt) == nullptr);
     CHECK_FALSE(lt);
     lt = std::make_shared<bool>(true);
-    CHECK(ams.get_slot_color_subject(0, AmsState::MAX_SLOTS, lt) == nullptr);
+    CHECK(ams.get_slot_color_subject(AmsState::kMaxSlots, lt) == nullptr);
     CHECK_FALSE(lt);
     ams.deinit_subjects();
 }

@@ -3,8 +3,11 @@
 
 #include "ui_fonts.h"
 
+#include "../../src/ui/theme/theme_manager_internal.h"
+#include "../lvgl_test_fixture.h"
 #include "../ui_test_utils.h"
 #include "theme_manager.h"
+#include "theme_token_table.h"
 
 #include <cstring>
 
@@ -14,9 +17,7 @@
 // lv_color_to_u32() returns 0xAARRGGBB, we only care about 0x00RRGGBB
 #define COLOR_RGB(color) (lv_color_to_u32(color) & 0x00FFFFFF)
 
-// ============================================================================
 // Color Parsing Tests
-// ============================================================================
 
 TEST_CASE("UI Theme: Parse valid hex color", "[ui_theme][color]") {
     lv_color_t color = theme_manager_parse_hex_color("#FF0000");
@@ -92,9 +93,7 @@ TEST_CASE("UI Theme: Parse typical UI colors", "[ui_theme][color]") {
     }
 }
 
-// ============================================================================
 // Error Handling Tests
-// ============================================================================
 
 TEST_CASE("UI Theme: Handle invalid color strings", "[ui_theme][color][error]") {
     SECTION("NULL pointer") {
@@ -123,10 +122,14 @@ TEST_CASE("UI Theme: Handle invalid color strings", "[ui_theme][color][error]") 
 }
 
 TEST_CASE("UI Theme: Handle malformed hex strings", "[ui_theme][color][error]") {
-    SECTION("Too short") {
+    SECTION("Two digits is not a color") {
         lv_color_t color = theme_manager_parse_hex_color("#FF");
-        // Should parse as 0xFF (255)
-        REQUIRE(COLOR_RGB(color) == 0x0000FF);
+        REQUIRE(COLOR_RGB(color) == 0x000000);
+    }
+
+    SECTION("Trailing junk is not a color") {
+        lv_color_t color = theme_manager_parse_hex_color("#FF0000zz");
+        REQUIRE(COLOR_RGB(color) == 0x000000);
     }
 
     SECTION("Invalid hex characters") {
@@ -136,9 +139,7 @@ TEST_CASE("UI Theme: Handle malformed hex strings", "[ui_theme][color][error]") 
     }
 }
 
-// ============================================================================
 // Edge Cases
-// ============================================================================
 
 TEST_CASE("UI Theme: Color parsing edge cases", "[ui_theme][color][edge]") {
     SECTION("All zeros") {
@@ -160,11 +161,19 @@ TEST_CASE("UI Theme: Color parsing edge cases", "[ui_theme][color][edge]") {
         lv_color_t color = theme_manager_parse_hex_color("#000001");
         REQUIRE(COLOR_RGB(color) == 0x000001);
     }
+
+    SECTION("8-digit #RRGGBBAA drops alpha, keeps hue") {
+        lv_color_t color = theme_manager_parse_hex_color("#FF0000FF");
+        REQUIRE(COLOR_RGB(color) == 0xFF0000);
+    }
+
+    SECTION("3-digit shorthand expands") {
+        lv_color_t color = theme_manager_parse_hex_color("#F80");
+        REQUIRE(COLOR_RGB(color) == 0xFF8800);
+    }
 }
 
-// ============================================================================
 // Consistency Tests
-// ============================================================================
 
 TEST_CASE("UI Theme: Multiple parses of same color", "[ui_theme][color]") {
     const char* color_str = "#2196F3";
@@ -177,32 +186,18 @@ TEST_CASE("UI Theme: Multiple parses of same color", "[ui_theme][color]") {
     REQUIRE(COLOR_RGB(color2) == COLOR_RGB(color3));
 }
 
-// ============================================================================
 // Integration Tests with LVGL
-// ============================================================================
 
-TEST_CASE("UI Theme: Parsed colors work with LVGL", "[ui_theme][integration]") {
-    lv_init_safe();
-
-    lv_color_t red = theme_manager_parse_hex_color("#FF0000");
-    lv_color_t green = theme_manager_parse_hex_color("#00FF00");
-    lv_color_t blue = theme_manager_parse_hex_color("#0000FF");
-
-    // Create a simple object and set its background color
-    lv_obj_t* obj = lv_obj_create(lv_screen_active());
+TEST_CASE_METHOD(LVGLTestFixture, "UI Theme: Parsed colors work with LVGL",
+                 "[ui_theme][integration]") {
+    lv_obj_t* obj = lv_obj_create(test_screen());
     REQUIRE(obj != nullptr);
 
-    lv_obj_set_style_bg_color(obj, red, 0);
-    lv_obj_set_style_bg_color(obj, green, 0);
-    lv_obj_set_style_bg_color(obj, blue, 0);
-
-    // Cleanup
-    lv_obj_delete(obj);
+    lv_obj_set_style_bg_color(obj, theme_manager_parse_hex_color("#0000FF"), 0);
+    REQUIRE(COLOR_RGB(lv_obj_get_style_bg_color(obj, LV_PART_MAIN)) == 0x0000FF);
 }
 
-// ============================================================================
 // Color Comparison Tests
-// ============================================================================
 
 TEST_CASE("UI Theme: Color equality", "[ui_theme][color]") {
     lv_color_t color1 = theme_manager_parse_hex_color("#FF0000");
@@ -213,9 +208,7 @@ TEST_CASE("UI Theme: Color equality", "[ui_theme][color]") {
     REQUIRE(COLOR_RGB(color1) != COLOR_RGB(color3));
 }
 
-// ============================================================================
 // Real-world Color Examples
-// ============================================================================
 
 TEST_CASE("UI Theme: Parse colors from globals.xml", "[ui_theme][color][integration]") {
     // These are typical colors that might appear in globals.xml
@@ -255,17 +248,14 @@ TEST_CASE("UI Theme: Parse colors from globals.xml", "[ui_theme][color][integrat
     }
 }
 
-// ============================================================================
 // Responsive Breakpoint Tests
-// ============================================================================
 
 TEST_CASE("UI Theme: Breakpoint suffix detection", "[ui_theme][responsive]") {
     SECTION("Micro breakpoint (≤272px)") {
         // The tier 480x272 lands in: the argument is responsive_dimension(), the
-        // SMALLER of width and height, so a 480x272 panel resolves on 272. It was
-        // untested until now because the header documented only five of the seven
-        // tiers this function returns, omitting _micro entirely - and _tiny's own
-        // case probes 320, which is above the micro boundary and so never noticed.
+        // SMALLER of width and height, so a 480x272 panel resolves on 272. _tiny's
+        // own case probes 320, which is above the micro boundary, so only this case
+        // covers _micro.
         REQUIRE(strcmp(theme_manager_get_breakpoint_suffix(272), "_micro") == 0);
         REQUIRE(strcmp(theme_manager_get_breakpoint_suffix(240), "_micro") == 0);
     }
@@ -336,7 +326,7 @@ TEST_CASE("UI Theme: Breakpoint boundary conditions", "[ui_theme][responsive]") 
 }
 
 TEST_CASE("UI Theme: Target hardware resolutions", "[ui_theme][responsive]") {
-    // Test against the specific target hardware — breakpoint uses screen HEIGHT
+    // Test against the specific target hardware: the breakpoint uses screen HEIGHT
     SECTION("480x320 (tiny screen) → TINY") {
         // height=320 ≤390 → TINY
         REQUIRE(strcmp(theme_manager_get_breakpoint_suffix(320), "_tiny") == 0);
@@ -391,11 +381,9 @@ TEST_CASE("UI Theme: Font height helper", "[ui_theme][responsive]") {
     }
 }
 
-// ============================================================================
 // Multi-File Responsive Constants Tests
-// ============================================================================
-// These tests verify the extension of responsive constants (_small/_medium/_large)
-// to work with ALL XML files, not just globals.xml.
+// Responsive constants (_small/_medium/_large) are read from ALL XML files, not
+// just globals.xml.
 // Functions under test: parse_xml_file_for_suffix(), find_xml_files(),
 // parse_all_xml_for_suffix()
 
@@ -403,6 +391,7 @@ TEST_CASE("UI Theme: Font height helper", "[ui_theme][responsive]") {
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -414,7 +403,8 @@ class TempXmlDirectory {
         // Use atomic counter + thread ID to avoid race conditions in parallel tests
         static std::atomic<int> counter{0};
         std::ostringstream oss;
-        oss << "/tmp/helix_test_xml_" << counter.fetch_add(1) << "_" << std::this_thread::get_id();
+        oss << "/tmp/helix_test_xml_" << getpid() << "_" << counter.fetch_add(1) << "_"
+            << std::this_thread::get_id();
         m_path = oss.str();
         std::filesystem::create_directories(m_path);
     }
@@ -790,6 +780,60 @@ TEST_CASE("Multi-file aggregation: component overrides global", "[ui_theme][resp
 
         REQUIRE(results.empty());
     }
+}
+
+TEST_CASE("Token discovery parses an unchanged file once", "[ui_theme][responsive]") {
+    // Every LVGL test case and every layout refresh runs discovery over all of
+    // ui_xml/; a pass over files that have not changed must cost no parse. The
+    // files are the case's own, and trusted as soon as they are written, so a
+    // peer editing ui_xml/ cannot make one look freshly changed.
+    REQUIRE_FALSE(helix::theme_tokens::enabled());
+    struct RestoreWindow {
+        int64_t previous = helix::theme_detail::set_token_racy_window_ns(-1);
+        ~RestoreWindow() {
+            helix::theme_detail::set_token_racy_window_ns(previous);
+        }
+    } restore_window;
+    TempXmlDirectory temp_dir;
+    temp_dir.create_file(
+        "a.xml", R"(<component><consts><px name="gap_small" value="4"/><px name="gap_large" )"
+                 R"(value="12"/></consts></component>)");
+    temp_dir.create_file("b.xml", R"(<component><consts><color name="accent" value="0xff0000"/>)"
+                                  R"(<px name="pad_small" value="2"/></consts></component>)");
+    const char* dir = temp_dir.path().c_str();
+
+    const auto first = theme_manager_parse_all_xml_for_suffix(dir, "px", "_small");
+    REQUIRE(first.size() == 2);
+    const int parses = theme_manager_token_file_parse_count();
+
+    CHECK(theme_manager_parse_all_xml_for_suffix(dir, "px", "_small") == first);
+    CHECK_FALSE(theme_manager_parse_all_xml_for_suffix(dir, "px", "_large").empty());
+    CHECK_FALSE(theme_manager_parse_all_xml_for_element(dir, "color").empty());
+    CHECK(theme_manager_token_file_parse_count() == parses);
+}
+
+TEST_CASE("Token discovery sees a file rewritten right after a scan", "[ui_theme][responsive]") {
+    TempXmlDirectory temp_dir;
+    const auto file = [](const char* value) {
+        return std::string(R"(<component><consts><px name="gap_small" value=")") + value +
+               R"("/></consts></component>)";
+    };
+
+    temp_dir.create_file("tokens.xml", file("11"));
+    CHECK(theme_manager_parse_all_xml_for_suffix(temp_dir.path().c_str(), "px", "_small")["gap"] ==
+          "11");
+
+    // Same size, inside one timestamp tick of the first write.
+    temp_dir.create_file("tokens.xml", file("22"));
+    CHECK(theme_manager_parse_all_xml_for_suffix(temp_dir.path().c_str(), "px", "_small")["gap"] ==
+          "22");
+
+    temp_dir.create_file("tokens.xml", file("333"));
+    CHECK(theme_manager_parse_all_xml_for_suffix(temp_dir.path().c_str(), "px", "_small")["gap"] ==
+          "333");
+
+    std::filesystem::remove(temp_dir.path() + "/tokens.xml");
+    CHECK(theme_manager_parse_all_xml_for_suffix(temp_dir.path().c_str(), "px", "_small").empty());
 }
 
 TEST_CASE("Multi-file aggregation: incomplete triplets ignored", "[ui_theme][responsive]") {

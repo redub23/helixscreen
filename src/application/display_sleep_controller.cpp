@@ -7,7 +7,9 @@
 #include "ui_nav_manager.h"
 
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "display/lv_display_private.h" // flush_cb access
+#include "display_awake_hold.h"
 #include "display_manager.h"
 #include "display_settings_manager.h"
 #include "lock_manager.h"
@@ -15,7 +17,7 @@
 #include "printer_state.h"
 #include "screen_hide_hold.h"
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 #include "screensaver.h"
 #endif
 
@@ -30,7 +32,6 @@
 #include <SDL_system.h>
 #include <jni.h>
 
-// ---------------------------------------------------------------------------
 // JNI bridge to HelixActivity's window flags (#1245)
 //
 // Mirrors android_set_navbar_always_visible() in display_settings_manager.cpp —
@@ -48,7 +49,6 @@
 // Android recreates the window is silently dropped. HelixActivity keeps the
 // desired state in a static and re-applies it from onResume(), which is the
 // behaviour we actually need.
-// ---------------------------------------------------------------------------
 
 /// Ask HelixActivity to add/clear FLAG_KEEP_SCREEN_ON (applied on the UI thread).
 static void android_set_keep_screen_on(bool keep_on) {
@@ -68,6 +68,8 @@ static void android_set_keep_screen_on(bool keep_on) {
     }
 
     env->CallStaticVoidMethod(cls, method, static_cast<jboolean>(keep_on));
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
 }
 
 /// Read HelixActivity's onResume counter. Returns 0 when the bridge is
@@ -91,13 +93,73 @@ static int android_get_resume_seq() {
     }
 
     jint seq = env->CallStaticIntMethod(cls, method);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return 0;
+    }
     return static_cast<int>(seq);
+}
+
+/// True when the KioskHome alias is enabled (HelixActivity.isKioskMode()). Read at
+/// every sleep entry so toggling kiosk mode takes effect without a restart.
+static bool android_is_kiosk_mode() {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    if (!env)
+        return false;
+
+    jclass cls = helix::android::helix_activity_class(env);
+    if (!cls)
+        return false;
+
+    jmethodID method = env->GetStaticMethodID(cls, "isKioskMode", "()Z");
+    if (!method) {
+        env->ExceptionClear();
+        return false;
+    }
+
+    const jboolean kiosk = env->CallStaticBooleanMethod(cls, method);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return kiosk == JNI_TRUE;
+}
+
+/// Ask HelixActivity to set the window brightness override to its minimum (true)
+/// or BRIGHTNESS_OVERRIDE_NONE (false); applied on the UI thread.
+static void android_set_window_dim(bool dim) {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    if (!env)
+        return;
+
+    jclass cls = helix::android::helix_activity_class(env);
+    if (!cls)
+        return;
+
+    jmethodID method = env->GetStaticMethodID(cls, "setWindowDim", "(Z)V");
+    if (!method) {
+        env->ExceptionClear();
+        return;
+    }
+
+    env->CallStaticVoidMethod(cls, method, static_cast<jboolean>(dim));
+    if (env->ExceptionCheck())
+        env->ExceptionClear();
 }
 #endif // __ANDROID__
 
 namespace helix {
 
 DisplaySleepController::DisplaySleepController(DisplaySleepHost host) : m_host(std::move(host)) {}
+
+// A controller that slept without LVGL teardown abandoning its state still owns a
+// full-screen black overlay on the top layer and a hold that hides the active screen.
+DisplaySleepController::~DisplaySleepController() {
+    if (lv_is_initialized()) {
+        destroy_sleep_overlay();
+        show_screen_after_dark_panel();
+    }
+}
 
 void DisplaySleepController::configure(const DisplaySleepConfig& config) {
     m_use_hardware_blank = config.use_hardware_blank;
@@ -107,14 +169,12 @@ void DisplaySleepController::configure(const DisplaySleepConfig& config) {
     m_dim_brightness_percent = config.dim_brightness_percent;
 }
 
-// ============================================================================
 // Sleep entry
-// ============================================================================
 
 void DisplaySleepController::enter_sleep(int timeout_sec) {
     DisplayBackend* backend = m_host.backend.get();
     BacklightBackend* backlight = m_host.backlight.get();
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     // Stop screensaver before entering full sleep
     if (m_screensaver_active) {
         ScreensaverManager::instance().stop();
@@ -123,15 +183,21 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
 #endif
     m_display_sleeping = true;
 
+    // A kiosk tablet keeps Android awake on purpose, so host sleep would never darken it.
+    bool kiosk = false;
+#ifdef __ANDROID__
+    kiosk = android_is_kiosk_mode();
+#endif
     SleepMechanism mechanism =
         helix::select_sleep_mechanism(helix::platform_is_android(), m_use_hardware_blank,
-                                      m_use_power_off && backend != nullptr, timeout_sec);
+                                      m_use_power_off && backend != nullptr, timeout_sec, kiosk);
 
     switch (mechanism) {
     case SleepMechanism::HardwareBlank:
         if (backend) {
             backend->blank_display();
         }
+        hide_screen_for_dark_panel();
         break;
 
     case SleepMechanism::PanelPowerOff:
@@ -166,6 +232,7 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
         m_resume_seq_at_sleep = android_get_resume_seq();
 #endif
         set_keep_screen_on(false);
+        hide_screen_for_dark_panel();
         break;
 
     case SleepMechanism::SoftwareOverlay:
@@ -174,6 +241,12 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
         // before LVGL renders, leaving a black screen even after the overlay is
         // removed (#303).
         create_sleep_overlay();
+        // Kiosk tablet: the overlay is black and touch still wakes it, and the
+        // minimum window brightness makes the backlight as dark as Android allows.
+        // FLAG_KEEP_SCREEN_ON stays asserted so the panel keeps receiving touches.
+        if (helix::platform_is_android() && kiosk) {
+            set_window_dim(true);
+        }
         break;
     }
     m_last_sleep_mechanism = mechanism;
@@ -191,9 +264,7 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
     }
 }
 
-// ============================================================================
 // Host keep-screen-on (Android, #1245)
-// ============================================================================
 
 void DisplaySleepController::set_keep_screen_on(bool keep_on) {
 #ifdef __ANDROID__
@@ -210,9 +281,20 @@ void DisplaySleepController::set_keep_screen_on(bool keep_on) {
 #endif
 }
 
-// ============================================================================
+void DisplaySleepController::set_window_dim(bool dim) {
+#ifdef __ANDROID__
+    if (m_window_dimmed == dim) {
+        return;
+    }
+    m_window_dimmed = dim;
+    android_set_window_dim(dim);
+    spdlog::info("[DisplaySleep] Android window brightness override: {}", dim ? "minimum" : "none");
+#else
+    (void)dim;
+#endif
+}
+
 // Software sleep overlay
-// ============================================================================
 
 void DisplaySleepController::create_sleep_overlay() {
     if (m_sleep_overlay) {
@@ -224,7 +306,7 @@ void DisplaySleepController::create_sleep_overlay() {
     lv_obj_set_style_bg_opa(m_sleep_overlay, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(m_sleep_overlay, 0, 0);
     lv_obj_set_style_pad_all(m_sleep_overlay, 0, 0);
-    lv_obj_remove_flag(m_sleep_overlay, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_clickable(m_sleep_overlay, false);
     helix::active_screen_hide_hold().acquire(lv_screen_active());
     spdlog::debug("[DisplaySleep] Software sleep overlay created");
 }
@@ -239,9 +321,25 @@ void DisplaySleepController::destroy_sleep_overlay() {
     spdlog::debug("[DisplaySleep] Software sleep overlay destroyed");
 }
 
-// ============================================================================
+// A panel the controller or the OS has darkened still receives every frame LVGL draws.
+// Hiding the active screen drops those invalidations and skips the drawing.
+void DisplaySleepController::hide_screen_for_dark_panel() {
+    if (m_screen_hidden_for_dark_panel) {
+        return;
+    }
+    helix::active_screen_hide_hold().acquire(lv_screen_active());
+    m_screen_hidden_for_dark_panel = true;
+}
+
+void DisplaySleepController::show_screen_after_dark_panel() {
+    if (!m_screen_hidden_for_dark_panel) {
+        return;
+    }
+    m_screen_hidden_for_dark_panel = false;
+    helix::active_screen_hide_hold().release();
+}
+
 // Power-off flush suppression (#1049)
-// ============================================================================
 
 namespace {
 // No-op flush used while the panel is powered off: it must still signal "ready"
@@ -273,8 +371,13 @@ void DisplaySleepController::suppress_flush_for_sleep() {
     spdlog::debug("[DisplaySleep] Flush suppressed while panel powered off");
 }
 
+void DisplaySleepController::hold_flush_for_power_off() {
+    suppress_flush_for_sleep();
+    m_flush_held_for_power_off = true;
+}
+
 void DisplaySleepController::restore_flush_after_sleep() {
-    if (!m_flush_suppressed_for_sleep) {
+    if (!m_flush_suppressed_for_sleep || m_flush_held_for_power_off) {
         return;
     }
     m_flush_suppressed_for_sleep = false;
@@ -287,13 +390,11 @@ void DisplaySleepController::restore_flush_after_sleep() {
     spdlog::debug("[DisplaySleep] Flush restored on wake");
 }
 
-// ============================================================================
 // Idle tick
-// ============================================================================
 
 void DisplaySleepController::tick() {
     BacklightBackend* backlight = m_host.backlight.get();
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     ScreensaverManager::instance().on_idle_check_tick();
     // HELIX_SCREENSAVER_NOW: start a screensaver on the first tick. A registered saver name
     // picks that saver; any other value the configured one, or flying toasters.
@@ -314,25 +415,47 @@ void DisplaySleepController::tick() {
     }
 #endif
 
+    // A job taking the machine wakes the display once, whatever sleep-while-printing says:
+    // a print started from Mainsail, Fluidd or a slicer shows itself on the screen. The
+    // edge is the lifecycle leaving a state without a job, so later frames of the same
+    // print, pause and resume, and a reconnect that re-reports a job this screen already
+    // knew of (the lifecycle holds its value through a dropped connection) never wake it.
+    // The wake restarts the idle clock; after it the usual rules below apply.
+    const auto lifecycle = get_printer_state().print_state().get_print_lifecycle();
+    const bool print_started =
+        job_holds_machine(lifecycle) && !job_holds_machine(m_last_print_lifecycle);
+    m_last_print_lifecycle = lifecycle;
+    if (print_started) {
+        spdlog::info("[DisplaySleep] Print started ({}) while {}",
+                     helix::print_state_name(lifecycle),
+                     m_display_sleeping ? "sleeping; waking display"
+                     : m_display_dimmed ? "dimmed; waking display"
+                                        : "awake; idle clock restarted");
+        lv_display_trigger_activity(lv_display_get_default());
+    }
+
     // If sleep-while-printing is disabled, inhibit *entering* sleep/dim during
     // active prints. We still need to honor wake-from-sleep touches: the
     // display may have entered sleep BEFORE the print started, and bailing out
     // here would strand the user on a blank screen for the duration of the
-    // print (debug bundle RYAQGL6C: 8 touch events, 18-minute wake delay).
+    // print.
     bool inhibit_sleep_entry = false;
     if (!DisplaySettingsManager::instance().get_sleep_while_printing()) {
         // Lifecycle: a user who turned off sleep-while-printing wants the
         // screen up through the pre-print homing too, which is when they are
         // most likely to be watching.
-        const auto lifecycle = get_printer_state().print_state().get_print_lifecycle();
         if (job_holds_machine(lifecycle)) {
             // Reset LVGL activity timer so we don't immediately sleep when print ends
-            lv_display_trigger_activity(nullptr);
+            lv_display_trigger_activity(lv_display_get_default());
             inhibit_sleep_entry = true;
         }
     }
+    // A view waiting on the user mid-operation holds the screen up regardless.
+    if (helix::display_awake_hold().is_held()) {
+        lv_display_trigger_activity(lv_display_get_default());
+        inhibit_sleep_entry = true;
+    }
 
-    // Get configured sleep timeout from settings (0 = disabled)
     int sleep_timeout_sec = DisplaySettingsManager::instance().get_display_sleep_sec();
 
     // Get LVGL inactivity time (milliseconds since last touch/input)
@@ -384,7 +507,11 @@ void DisplaySleepController::tick() {
     in.can_dim = backlight && backlight->supports_dimming();
     in.wake_requested = m_wake_requested;
     in.host_resumed = resumed_from_host_sleep;
-#ifdef HELIX_ENABLE_SCREENSAVER
+    in.remote_viewer = m_host.remote_viewer_active && m_host.remote_viewer_active();
+    in.remote_viewer_arrived = in.remote_viewer && !m_remote_viewer_seen;
+    in.print_started = print_started;
+    m_remote_viewer_seen = in.remote_viewer;
+#if HELIX_ENABLE_SCREENSAVER
     in.has_screensaver = ScreensaverManager::configured_type() != ScreensaverType::OFF;
     in.saver_running = m_screensaver_active;
     in.is_preview = m_screensaver_is_preview;
@@ -395,18 +522,39 @@ void DisplaySleepController::tick() {
     // the wrapper is not installed because it breaks mouse device identification).
     // Two-stage idle (#1049): Dim lowers the backlight and/or starts the screensaver,
     // Sleep blanks or powers off. Both timeouts run from the same idle clock.
-    switch (helix::decide_idle(in).action) {
+    const helix::IdleDecision decision = helix::decide_idle(in);
+    if (decision.sleep_held != m_remote_sleep_held) {
+        m_remote_sleep_held = decision.sleep_held;
+        if (decision.sleep_held) {
+            // Holding at dim needs something to dim with, or a display already dimmed.
+            const bool can_hold_dim =
+                in.state == helix::IdleState::Dimmed || in.can_dim || in.has_screensaver;
+            spdlog::info("[DisplaySleep] Remote screen viewer present: holding {} instead of "
+                         "sleeping after {}s",
+                         can_hold_dim ? "at dim" : "awake", inactive_ms / 1000);
+        } else {
+            spdlog::info("[DisplaySleep] Remote screen sleep hold released ({})",
+                         in.remote_viewer ? "display active again" : "viewer gone");
+        }
+    }
+
+    switch (decision.action) {
     case helix::IdleAction::None:
         break;
     case helix::IdleAction::Wake:
+        if (in.remote_viewer_arrived && in.state == helix::IdleState::Sleeping) {
+            spdlog::info("[DisplaySleep] Remote screen viewer opened the screen; waking display");
+        }
         m_wake_requested = false;
+        m_wake_from_input = !print_started;
         wake();
+        m_wake_from_input = false;
         break;
     case helix::IdleAction::Sleep:
         enter_sleep(sleep_timeout_sec);
         break;
     case helix::IdleAction::StartSaver:
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
         m_display_dimmed = true;
         // Suspend the active panel lifecycle so widget timers (clock, etc.) do not
         // invalidate the UI underneath the screensaver.
@@ -419,7 +567,12 @@ void DisplaySleepController::tick() {
             // setting wins.
             backlight->set_brightness(std::max(m_dim_brightness_percent, 50));
         }
-        spdlog::info("[DisplaySleep] Screensaver started after {}s inactivity", m_dim_timeout_sec);
+        if (decision.sleep_held) {
+            spdlog::info("[DisplaySleep] Screensaver started in place of sleep (remote viewer)");
+        } else {
+            spdlog::info("[DisplaySleep] Screensaver started after {}s inactivity",
+                         m_dim_timeout_sec);
+        }
 #endif
         break;
     case helix::IdleAction::Dim:
@@ -427,8 +580,13 @@ void DisplaySleepController::tick() {
         if (backlight) {
             backlight->set_brightness(m_dim_brightness_percent);
         }
-        spdlog::info("[DisplaySleep] Display dimmed to {}% after {}s inactivity",
-                     m_dim_brightness_percent, m_dim_timeout_sec);
+        if (decision.sleep_held) {
+            spdlog::info("[DisplaySleep] Display dimmed to {}% in place of sleep (remote viewer)",
+                         m_dim_brightness_percent);
+        } else {
+            spdlog::info("[DisplaySleep] Display dimmed to {}% after {}s inactivity",
+                         m_dim_brightness_percent, m_dim_timeout_sec);
+        }
         break;
     }
 }
@@ -441,6 +599,7 @@ void DisplaySleepController::restore_display_output() {
     // back here, and on every other path (including all non-Android targets) this
     // is a no-op because the flag was never released.
     set_keep_screen_on(true);
+    set_window_dim(false);
 
     // Rendering comes back first, and unconditionally. enter_sleep() engages the
     // suppression on its own, so undoing it must not depend on which panel mechanism is
@@ -471,15 +630,26 @@ void DisplaySleepController::restore_display_output() {
         // Software path: remove the black overlay (no FBIOBLANK to undo).
         destroy_sleep_overlay();
     }
+    show_screen_after_dark_panel();
+
+    // Only after the power-on above: the panel this wake brings back was powered off.
+    if (m_stop_power_off_on_wake) {
+        m_stop_power_off_on_wake = false;
+        m_use_power_off = false;
+    }
 }
 
 void DisplaySleepController::wake() {
-    BacklightBackend* backlight = m_host.backlight.get();
     if (m_host.shutting_down) {
         return; // Shutdown in progress — avoid touching LVGL objects
     }
 
     if (!m_display_sleeping && !m_display_dimmed) {
+        // An owed first frame restores the panel itself; restoring the flush here
+        // would page-flip a stale frame onto a panel that is still powered off.
+        if (m_wake_frame_owed) {
+            return;
+        }
         // Reaching here means the display is meant to be awake, so a flush still
         // suppressed is a frozen panel that no later wake would clear.
         restore_flush_after_sleep();
@@ -491,13 +661,13 @@ void DisplaySleepController::wake() {
     m_display_sleeping = false;
     m_display_dimmed = false;
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     bool was_preview = m_screensaver_is_preview;
     m_screensaver_is_preview = false;
     m_preview_start_tick_ms = 0;
-    // Stop screensaver on wake
     if (m_screensaver_active) {
-        ScreensaverManager::instance().stop();
+        ScreensaverManager::instance().stop(m_wake_from_input ? helix::SaverRunEnd::TOUCH
+                                                              : helix::SaverRunEnd::OTHER);
         m_screensaver_active = false;
     }
     // Resume only a suspend this manager requested. enter_sleep() stops the
@@ -513,37 +683,32 @@ void DisplaySleepController::wake() {
     constexpr bool was_preview = false;
 #endif
 
-    // Gate input if waking from full sleep (not dim)
-    // This prevents the wake touch from triggering UI actions
-    if (was_sleeping) {
-        m_host.gate_input();
+    // Ends any press LVGL has already started on every pointer, so the wake touch cannot
+    // click, long-press or scroll whatever it landed on.
+    m_host.cancel_pointer_presses();
 
-        // Restore the panel output (unblank / power-on / remove overlay) BEFORE
-        // the synchronous render below so the framebuffer is ready when LVGL
-        // paints — honoring the #303 black-screen-on-wake race.
-        restore_display_output();
+    // A swallowed wake touch never reaches LVGL's activity clock, so without this the
+    // display would wake and dim or sleep again on the next tick.
+    lv_display_trigger_activity(lv_display_get_default());
 
-        // Force immediate full render after wake. lv_obj_invalidate() alone only
-        // marks dirty regions — the actual render happens on the next timer tick,
-        // which can race with framebuffer state changes and leave a black screen
-        // on some hardware (#303). lv_refr_now() renders synchronously.
-        lv_obj_invalidate(lv_screen_active());
-        lv_refr_now(nullptr);
-
-        // Reset LVGL's inactivity timer so we don't immediately go back to sleep.
-        // When touch is absorbed by sleep_aware_read_cb, LVGL doesn't register activity,
-        // so without this the display would wake and immediately sleep again.
-        lv_display_trigger_activity(nullptr);
+    const bool in_batch = helix::ui::UpdateQueue::instance().is_draining();
+    // A release of the widget hold is refused inside a subject notification, so a frame
+    // painted from in here would show held values and leave the hold on.
+    const bool in_notification = lv_subject_notifying();
+    if (was_sleeping && (in_batch || in_notification)) {
+        // The rest of this batch and status are not applied in here, so the first frame
+        // waits for the loop; the panel stays dark until then.
+        m_wake_frame_owed = true;
+        spdlog::info("[DisplaySleep] Display woken from sleep inside a {}; first frame owed",
+                     in_batch ? "batch" : "subject notification");
+    } else {
+        if (was_sleeping) {
+            render_first_wake_frame();
+        }
+        const int brightness = restore_user_brightness();
+        spdlog::info("[DisplaySleep] Display woken from {}, brightness restored to {}%",
+                     was_sleeping ? "sleep" : "dim", brightness);
     }
-
-    // Restore configured brightness from settings
-    const int brightness = DisplaySettingsManager::instance().user_brightness();
-
-    if (backlight) {
-        backlight->set_brightness(brightness);
-    }
-    spdlog::info("[DisplaySleep] Display woken from {}, brightness restored to {}%",
-                 was_sleeping ? "sleep" : "dim", brightness);
 
     // Auto-lock: show lock screen when waking from sleep or screensaver/dim.
     // Screensaver previews are user-initiated from settings — they didn't go
@@ -562,27 +727,99 @@ void DisplaySleepController::wake() {
     }
 }
 
-bool DisplaySleepController::note_press(int x, int y) {
-    // If sleeping or dimmed and touch detected, request wake.
-    // During sleep: absorb the touch so it doesn't trigger UI actions.
-    // During dim: let the touch pass through but still flag for wake.
-    // This is necessary because LVGL only updates last_activity_time on PRESSED,
-    // but evdev drains all buffered events in one read — if press+release both
-    // arrive in one poll (quick tap or slow main loop), the final state is
-    // RELEASED and LVGL never registers activity.
-    if (m_display_sleeping) {
-        m_wake_requested = true;
-        spdlog::info("[DisplaySleep] Wake touch absorbed at ({},{}) while sleeping", x, y);
-        return true;
+void DisplaySleepController::render_first_wake_frame() {
+    // Held status and queued observer work land before anything is painted, so the
+    // first frame shows current values.
+    if (m_host.settle_for_wake_frame) {
+        m_host.settle_for_wake_frame();
     }
-    if (m_display_dimmed) {
-        m_wake_requested = true;
-        spdlog::info("[DisplaySleep] Wake touch at ({},{}) while dim — passing through", x, y);
-    }
-    return false;
+
+    // Restore the panel output (unblank / power-on / remove overlay) BEFORE
+    // the synchronous render below so the framebuffer is ready when LVGL
+    // paints — honoring the #303 black-screen-on-wake race.
+    restore_display_output();
+
+    // Force immediate full render after wake. lv_obj_invalidate() alone only
+    // marks dirty regions — the actual render happens on the next timer tick,
+    // which can race with framebuffer state changes and leave a black screen
+    // on some hardware (#303). lv_refr_now() renders synchronously.
+    lv_obj_invalidate(lv_screen_active());
+    lv_refr_now(nullptr);
 }
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+int DisplaySleepController::restore_user_brightness() {
+    const int brightness = DisplaySettingsManager::instance().user_brightness();
+    if (BacklightBackend* backlight = m_host.backlight.get()) {
+        backlight->set_brightness(brightness);
+    }
+    return brightness;
+}
+
+void DisplaySleepController::finish_owed_wake_frame() {
+    if (!m_wake_frame_owed) {
+        return;
+    }
+    m_wake_frame_owed = false;
+    if (m_host.shutting_down || m_display_sleeping) {
+        return;
+    }
+    render_first_wake_frame();
+    const int brightness = restore_user_brightness();
+    spdlog::info("[DisplaySleep] Display woken from sleep, brightness restored to {}%", brightness);
+}
+
+bool DisplaySleepController::request_wake_for_press() {
+    // The caller hides this press from LVGL, so it never reaches LVGL's activity clock;
+    // m_wake_requested is how the next idle tick learns of it.
+    if (!m_display_sleeping && !m_display_dimmed) {
+        return false;
+    }
+    m_wake_requested = true;
+    return true;
+}
+
+bool DisplaySleepController::note_press(int x, int y) {
+    if (!request_wake_for_press()) {
+        return false;
+    }
+    spdlog::info("[DisplaySleep] Wake touch at ({},{}) while {}: swallowed until release", x, y,
+                 m_display_sleeping ? "sleeping" : "dimmed");
+    return true;
+}
+
+bool DisplaySleepController::note_key_press(const char* key) {
+    if (!request_wake_for_press()) {
+        return false;
+    }
+    spdlog::info("[DisplaySleep] Wake by {} while {}: swallowed until release", key,
+                 m_display_sleeping ? "sleeping" : "dimmed");
+    return true;
+}
+
+void DisplaySleepController::note_pointer_lost(bool power_off_explicit) {
+    if (!pointer_loss_ends_power_off(m_display_sleeping, m_last_sleep_mechanism)) {
+        return;
+    }
+    // The next tick wakes, as for a touch: the panel powers on and the touch device can
+    // come back for DisplayManager's pointer reopen.
+    m_wake_requested = true;
+    if (m_stop_power_off_on_wake) {
+        return;
+    }
+    m_stop_power_off_on_wake = true;
+    if (power_off_explicit) {
+        spdlog::warn("[DisplaySleep] Touch device lost while the panel was powered off: its "
+                     "touch controller drops when the panel powers off. Waking, and "
+                     "overriding /display/panel_power_off for this session; set it to 0 in "
+                     "settings.json to stop powering the panel off");
+    } else {
+        spdlog::warn("[DisplaySleep] Touch device lost while the panel was powered off; "
+                     "waking, and panel power-off is disabled for this session. Set "
+                     "/display/panel_power_off to 0 in settings.json to make it permanent");
+    }
+}
+
+#if HELIX_ENABLE_SCREENSAVER
 void DisplaySleepController::preview_screensaver(int type) {
     if (m_host.shutting_down || m_screensaver_active) {
         return;
@@ -596,7 +833,7 @@ void DisplaySleepController::preview_screensaver(int type) {
     // Suspend active panel so widget timers stop updating the background
     NavigationManager::instance().suspend_active();
     m_lifecycle_suspended = true;
-    ScreensaverManager::instance().start(ss_type);
+    ScreensaverManager::instance().start(ss_type, /*preview=*/true);
     // Mark display as dimmed so wake() runs on touch; is_preview
     // flag suppresses auto-lock on dismiss.
     m_display_dimmed = true;
@@ -630,8 +867,9 @@ void DisplaySleepController::set_dim_timeout(int seconds) {
 void DisplaySleepController::restore_on_shutdown() {
     DisplayBackend* backend = m_host.backend.get();
 
-    // Clean up software sleep overlay if active
     destroy_sleep_overlay();
+    show_screen_after_dark_panel();
+    set_window_dim(false);
 
     // Re-enable rendering before the framebuffer clear / final brightness below,
     // otherwise the clear is committed through the no-op flush and never reaches
@@ -645,8 +883,10 @@ void DisplaySleepController::restore_on_shutdown() {
     }
 
     // Clear framebuffer to black so the last rendered frame doesn't persist
-    // after the process exits (SIGTERM/SIGINT graceful shutdown)
-    if (backend) {
+    // after the process exits (SIGTERM/SIGINT graceful shutdown). A power-off
+    // hold has already painted opaque black, which this transparent clear
+    // would undo on panels that read the X byte as alpha.
+    if (backend && !m_flush_held_for_power_off) {
         backend->clear_framebuffer(0x00000000);
     }
 
@@ -657,6 +897,7 @@ void DisplaySleepController::restore_on_shutdown() {
         backlight->set_brightness(brightness);
     }
     m_display_sleeping = false;
+    m_wake_frame_owed = false;
     spdlog::debug("[DisplaySleep] Shutdown: restoring display to {}% brightness", brightness);
 }
 
@@ -668,12 +909,17 @@ void DisplaySleepController::abandon_lvgl_state() {
     if (m_sleep_overlay) {
         helix::active_screen_hide_hold().release();
     }
+    if (m_screen_hidden_for_dark_panel) {
+        helix::active_screen_hide_hold().release();
+        m_screen_hidden_for_dark_panel = false;
+    }
     if (m_flush_suppressed_for_sleep) {
         helix::active_screen_hide_hold().release();
         m_flush_suppressed_for_sleep = false;
         m_saved_flush_cb_for_sleep = nullptr;
     }
     m_sleep_overlay = nullptr;
+    m_wake_frame_owed = false;
     m_use_hardware_blank = false;
     m_use_power_off = false;
     // Back to the startup truth: SDL re-asserts FLAG_KEEP_SCREEN_ON the next time it

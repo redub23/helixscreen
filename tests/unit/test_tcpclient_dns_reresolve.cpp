@@ -12,7 +12,7 @@
  * the reported Android failure: mid-print WiFi drop, app never reconnected
  * until the tablet itself was restarted (a fresh process re-resolves).
  *
- * The fix is TcpClient::refresh_remote_addr(): re-run the resolution before
+ * TcpClient::refresh_remote_addr() handles it: re-run the resolution before
  * each dial attempt, keep the last known address when DNS cannot answer yet,
  * and never break the retry chain.
  */
@@ -37,9 +37,9 @@ bool is_loopback(const sockaddr_u& addr) {
     }
     if (addr.sa.sa_family == AF_INET6) {
         const auto& v6 = addr.sin6.sin6_addr;
-        static constexpr unsigned char V6_LOOPBACK[16] = {0, 0, 0, 0, 0, 0, 0, 0,
+        static constexpr unsigned char kV6Loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0,
                                                           0, 0, 0, 0, 0, 0, 0, 1};
-        return std::memcmp(&v6, V6_LOOPBACK, 16) == 0;
+        return std::memcmp(&v6, kV6Loopback, 16) == 0;
     }
     return false;
 }

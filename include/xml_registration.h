@@ -16,6 +16,16 @@
 namespace helix {
 
 /**
+ * @brief Register the C++ widgets that XML tags and components extend
+ *
+ * Every boot path calls this one list, desktop and firmware alike, before
+ * register_xml_components(): a widget registered on only one path leaves its
+ * XML unparsed on the other. A widget a firmware build excludes compiles to a
+ * stub there (HELIX_HAS_* gates) and stays in this list.
+ */
+void register_custom_widgets();
+
+/**
  * @brief Register XML components from ui_xml/ directory
  *
  * Registers the components that must exist before their first use and
@@ -23,6 +33,15 @@ namespace helix {
  * Must be called after AssetManager initialization and theme init.
  */
 void register_xml_components();
+
+/**
+ * @brief Resolve the responsive color preview size (color_preview_size_small in
+ *        globals) for the default display's current resolution
+ *
+ * register_xml_components() runs this at boot and hooks it onto every
+ * theme_manager_refresh_layout_constants().
+ */
+void refresh_color_picker_constants();
 
 /**
  * @brief Register each XML component the first time anything names it
@@ -65,6 +84,26 @@ bool is_xml_component_cpp_extended(const std::string& name);
  * scope borrowed keeps its registration.
  */
 void unregister_idle_xml_components();
+
+/**
+ * @brief Before rebuilding the views for a new geometry: drop every first-use
+ *        component a fresh copy can replace, live ones included, and register
+ *        the shared styles again
+ *
+ * Component styles resolve their tokens at registration, so a rebuild from the
+ * old registration would keep the old geometry. A live widget keeps the scope it
+ * was built from until it is deleted; the rebuilt views register each component
+ * again at the new tokens and layout variant. A component holding C++ state
+ * keeps its registration, as in unregister_idle_xml_components().
+ */
+void reregister_xml_components_for_rebuild();
+
+/**
+ * @brief Publish the subject that an empty subject attribute ("") binds to
+ *
+ * register_xml_components() calls it. Idempotent: a live subject keeps its observers.
+ */
+void register_xml_noop_subject();
 
 /**
  * @brief Deinitialize XML-related subjects

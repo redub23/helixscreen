@@ -289,6 +289,22 @@ Deriving both names from the worktree basename means two agents in two trees nev
 collide, and re-running in the same tree reuses the same paths instead of littering
 `/tmp` with pid-suffixed sockets.
 
+**An empty `HELIX_CONFIG_DIR` is isolated for the lock and socket, not for the printer
+address.** Finding no `settings.json` there, `Config` bootstraps one from
+`~/.helixscreen/settings.json.backup` (`[Config] Config missing — restoring from backup:` in
+the log). That inherits the real `moonraker_host`, so a run **without** `--test` opens a
+WebSocket to the actual printer. Keep `--test` (the mock client ignores the host entirely), or
+name the target with `--moonraker ws://HOST:7125`, which takes precedence over the saved host.
+The flag is `--moonraker`; there is no `--moonraker-url`.
+
+**A hand-written `settings.json` presets nothing unless it carries `config_version`.** A config
+whose `config_version` is absent or 0 is read as the packaged tarball default and replaced
+wholesale from the rolling backup (`[Config] Loaded config is a tarball default (no
+config_version) — restoring from backup:`), which is how a Moonraker web update recovers real
+settings after `rmtree()`. Every value you thought you set is then the backup's. Copy a real
+`settings.json` and edit it, or read the value back from the log rather than trusting the file
+you wrote.
+
 `HELIX_CONFIG_DIR` is documented in `ENVIRONMENT_VARIABLES.md`.
 
 ## Commands
@@ -309,7 +325,9 @@ live breadcrumb of the navigation stack, e.g. `controls / motion_panel_0 > `.
 | `current`, `pwd` | Show the panel, overlay stack, and working directory |
 | `resolve <target>` | Print the absolute locator a target resolves to |
 | `list_panels` | List the registered base panels (the fixed `PanelId` set) |
-| `wake`, `screensaver` | Reset the idle timer / dismiss the screensaver |
+| `perf` | What the UI has cost since start: `frames` (drawn, `render_ms_mean`, `slow` over `slow_over_ms`, `flushed_screens`), `rss_kb`, `peak_rss_kb`, and `overlays`, slowest last open first, each with `opens`, `builds` (opens that built the widget tree), `last_ms`, `max_ms`, `mean_ms`. An open is timed from `OverlayBase::show()` to the end of the first frame drawn after its queued push. The debug bundle carries the same object as `ui_perf` |
+| `wake`, `screensaver off` | Reset the idle timer / dismiss the screensaver |
+| `screensaver <name>` | Preview a saver by its stable registry name (`maze`, `flipclock`, `aqua`, `highfly`, ...) the way Test Screensaver does. The reply names what `runs` (a saver too heavy for the board runs its fallback), or says `started: false` when a saver is already up. `screensaver off`, in any case, is `wake` |
 
 ### The working directory
 
@@ -379,9 +397,9 @@ curl -s -X POST http://127.0.0.1:7130/rpc -d '{"jsonrpc":"2.0","id":1,
 | `ls`, `describe_screen` `[target]` | List on-screen widgets: name, `path`, `layer`, type, available actions. With a target, list only that widget's subtree (plus the widget itself); with no target, the working directory. The response also carries `topmost_layer` and `active_screen` — compare an entry's `layer` against `topmost_layer` to tell a frontmost widget from one stacked behind it — and `scope` whenever the listing was confined to a subtree. The REPL's rendering groups widgets by what you can do to them, with a final `(inert)` line for labels, icons and containers that carry no action (repeats collapsed as `name x6`) |
 | `list_components` | List the XML components registered so far (they register on first use): panels, overlays, modals, cards, rows |
 | `list_callbacks` | List every registered event-callback name (overlay/modal open-handlers, button callbacks). Names only — nothing is fired |
-| `click <target> [--force]` | Click a widget (also toggles switches/checkboxes) |
+| `click <target> [--force]` | Tap a widget: `short_clicked` then `clicked` (also toggles switches/checkboxes). A hold is `long_press` |
 | `set_value <target> <v> [--force]` | Set a value (slider, switch, dropdown, textarea) |
-| `scroll <target> [dx dy]` | Scroll a widget into view, or by a delta |
+| `scroll <target> [dx dy]` | Scroll a widget into view, or by a delta. Into view scrolls every scrollable ancestor, then fails naming the ancestor that still clips the widget if it is not visible |
 | `focus <target>` | Focus a widget through its input group. Fires the real `LV_EVENT_FOCUSED`, so a registered textarea raises the on-screen keyboard — `click` does not, and leaves it hidden. Fails if the widget is not in an input group |
 | `text <target>` | Read a widget's text: `lv_label`, `lv_textarea`, or `lv_dropdown` (its selected option). Descends into a composite (e.g. a button wrapping a label) the same way `click` descends to a value-control. Raises rather than returning `""` if the widget has no text concept at all — an empty label and "not a text widget" are different facts |
 | `state <target>` | Read a widget's LVGL states and flags: `checked`/`disabled`/`focused`/`pressed` as booleans plus an active-`states` array, and `hidden`/`clickable`/`scrollable` under `flags`. Descends a composite row to its control, matching what `click`/`set_value` act on; when it descends, a `target` subobject carries the named widget's own `path` + `flags` (a hidden row's inner switch carries no flag of its own). A HIDDEN widget still resolves by name (only `ls` filters hidden subtrees), so `bind_flag_if` and `disabled=`-prop contracts are assertable here |
@@ -392,8 +410,8 @@ curl -s -X POST http://127.0.0.1:7130/rpc -d '{"jsonrpc":"2.0","id":1,
 
 ### Synthetic pointer — testing gestures
 
-`click` is `lv_obj_send_event(obj, LV_EVENT_CLICKED)`: a widget-level event with no
-input device and no coordinates behind it. That is right for "press this button",
+`click` sends `SHORT_CLICKED` then `CLICKED` straight to the widget: widget-level
+events with no input device and no coordinates behind them. That is right for "press this button",
 but it cannot exercise anything gestural. Code that reads `lv_indev_active()` or
 `lv_indev_get_point()` sees nothing, long-press timers never start, and LVGL's
 scroll-versus-click arbitration never runs.
@@ -412,13 +430,22 @@ input pipeline**, so gestures behave exactly as they do under a finger.
 Each command returns only after LVGL has sampled the device twice, so sequences do
 not race the indev timer.
 
+Every pointer command counts as activity before it sets the pointer state, but the
+display wakes only on the main loop's next idle tick, after the pointer may already
+have been read. On a sleeping, dimmed or screensaver-covered display that first
+`press` or `tap` can therefore be taken as the wake touch and cancel without
+clicking, depending on whether LVGL's read timer runs before that tick. Send `wake`
+first when the display may be idle. `ctl` cannot reliably produce a wake touch either;
+the swallow of a real one (`SCREENSAVERS.md` § Waking) is covered by `[wake_swallow]`
+in the unit suite.
+
 The device is created lazily on the first pointer command and coexists with the
 real SDL/evdev pointer; LVGL supports multiple pointer indevs. Instances that never
 receive a pointer command never register it.
 
 **`press`, `sleep`, `release` assembles a long press too.** Every `ctl` invocation is its
 own process and connection, but the press stays latched between them: the synthetic
-pointer reports its latched state on every read (`src/remote/remote_pointer.cpp#read_cb`),
+pointer reports its latched state on every read (`src/application/remote_pointer.cpp#read_cb`),
 so LVGL keeps sampling a held press on its own timer while the shell sleeps - exactly as
 under a resting finger. Sleep past the configured long-press time with a margin (0.7s
 covers the default). `long_press` does the whole gesture in one request: it latches the
@@ -491,38 +518,49 @@ helix-screen ctl long_press 90 145      # centre of that rect
 # 2. Open the widget catalog - click the nav bar's "+", NOT a second long press
 helix-screen ctl click nav_btn_edit_add
 helix-screen ctl ls
+
+# A tile's actions: tap the tile to select it, tap it again to open its callout,
+# then click a row (tile_callout_configure, tile_callout_remove)
+helix-screen ctl click 90 145
+helix-screen ctl click 90 145
+helix-screen ctl click tile_callout_remove
 ```
+
+A row clicked by name acts at once: a click with no input device behind it skips the rows'
+300 ms tap lockout (`include/tap_lockout.h`). A row tapped by coordinates (`ctl tap <x> <y>`)
+goes through the synthetic pointer like a finger, so a tap within 300 ms of the card's first
+frame is dropped; the log says so at info (`Row tap ignored`).
 
 The grid handlers are registered on `carousel_host`, the grid's own container
 (`ui_xml/home_panel.xml#carousel_host`), and a press reaches them by bubbling. Page containers
 bubble by their component (`ui_xml/components/home_page_container.xml`),
 `set_event_bubble_recursive()` re-flags every descendant of a page container after its widgets
-are populated (`src/ui/ui_panel_home.cpp#populate_page`), and the carousel keeps its scroll
+are populated (`src/ui/home/ui_panel_home.cpp#populate_page`), and the carousel keeps its scroll
 container and tiles bubbling through every page-count change because `build_carousel` sets that
-as a carousel property (`src/ui/ui_carousel.cpp#carousel_set_bubble_events`). So aiming at a
+as a carousel property (`src/ui/components/ui_carousel.cpp#carousel_set_bubble_events`). So aiming at a
 tile is fine - it is not necessary to hit the gutter between tiles.
 
 **Open the catalog with `click nav_btn_edit_add`, not a second long press.** The long press
-that enters Edit Mode selects the widget under the press and does not start dragging it,
-however long it is held: `enter()` marks that hold inert (`src/ui/grid_edit_mode.cpp#enter`), and
+that enters Edit Mode selects nothing and does not start dragging the widget under it,
+however long it is held: `enter()` marks that hold inert (`src/ui/home/grid_edit_mode.cpp#enter`), and
 an inert hold's long press does nothing. Inside Edit Mode a long press grabs: it picks up the
 selected widget, or the widget under the press once it selects it, and opens the catalog only on
-empty grid with nothing selected (`src/ui/grid_edit_mode.cpp#handle_long_press`). The nav bar's `+`
+empty grid with nothing selected (`src/ui/home/grid_edit_mode.cpp#handle_long_press`). The nav bar's `+`
 (`ui_xml/navigation_bar.xml#nav_btn_edit_add`) goes straight to
 `HomePanel::open_widget_catalog()` (`src/xml_registration.cpp#register_xml_components`) with no
 such condition, so it is the case that always works.
 
-The recipes below enter Edit Mode with `long_press` and pick a widget up with `press`,
-`release`, `press`. A `press`, `sleep`, `release` is a hold like any other: on the grid outside
-Edit Mode it enters Edit Mode and only selects, however long the sleep; inside Edit Mode, on a
+The recipes below enter Edit Mode with `long_press` and pick a widget up with a `press` and
+short `move` steps. A `press`, `sleep`, `release` is a hold like any other: on the grid outside
+Edit Mode it enters Edit Mode and selects nothing, however long the sleep; inside Edit Mode, on a
 widget, it grabs that widget.
 
 **Swiping works in Edit Mode as it does outside it.** While no widget gesture owns the pointer (a
-press armed on the selected widget, a drag or a resize) and the widget catalog is closed, the
-carousel swipes when there is more than one page, and a swipe stops at the last page: the
-next-page slot past it is a drop target, within reach only while a drag is live
-(`src/ui/ui_panel_home.cpp#apply_edit_swipe_policy`). A single-page home has nothing to swipe to.
-Swipe on empty grid, or starting on a widget that is not selected:
+press armed on a widget, a drag or a resize) and the widget catalog is closed, the
+carousel swipes, and a swipe, or a flick that starts on a widget, reaches the next-page slot
+past the last page, whose + adds a page and which is a drag's drop target
+(`src/ui/home/ui_panel_home.cpp#apply_edit_swipe_policy`).
+Swipe on empty grid:
 
 ```bash
 helix-screen ctl press 620 160
@@ -531,19 +569,21 @@ helix-screen ctl move 180 160
 helix-screen ctl release 180 160
 ```
 
-**Moving a widget takes a second press.** A press on a widget that is not selected only selects
-it, however the pointer moves afterward. A fresh press on the selected widget arms a grab, and
-moving past the drag threshold starts the drag, or a resize when the press landed in a resizable
-widget's edge band (`src/ui/grid_edit_mode.cpp#handle_pressing`). The release commits. A
-release that lands away from its press never changes the selection, so a drop the grid rejects
-leaves the dragged widget selected (`src/ui/ui_panel_home.cpp#on_home_grid_clicked`):
+**A press on a widget moves it, unless it flicks.** A press on any widget, selected or not, holds
+the page swipe off until it lifts or grabs. Past the drag threshold, a release within 150 ms of
+the finger starting to move is a flick and turns the page; a pointer still down after that grabs
+(`src/ui/home/grid_edit_mode.cpp#resolve_pending_press`). Each ctl command is a separate process,
+and the gap between a `move` and the next command is often longer than that, so through ctl a
+press on a widget that moves is a drag; swipe from empty grid. A drag selects the widget and
+moves it under the pointer, or resizes it when the press landed in a resizable widget's edge
+band. The release commits. A release that lands away from its
+press never changes the selection, so a drop the grid rejects leaves the dragged widget selected
+(`src/ui/home/ui_panel_home.cpp#on_home_grid_clicked`):
 
 ```bash
 helix-screen ctl geom temp_graph                  # a tile's rect: aim at its centre, CX,CY
-helix-screen ctl press $CX $CY
-helix-screen ctl release $CX $CY                  # selects
-helix-screen ctl press $CX $CY                    # arms the grab
-helix-screen ctl move $((CX - 60)) $CY            # drags
+helix-screen ctl press $CX $CY                    # arms on the tile, selected or not
+for d in 20 40 60; do helix-screen ctl move $((CX - d)) $CY; done   # drags
 helix-screen ctl release $((CX - 60)) $CY         # drops
 ```
 
@@ -555,10 +595,8 @@ Releasing there creates the page, with the widget at the dropped cell; moving ba
 before the release creates nothing. On an 800px-wide window:
 
 ```bash
-helix-screen ctl press $CX $CY
-helix-screen ctl release $CX $CY                  # selects
 helix-screen ctl press $CX $CY                    # arms the grab
-for x in 730 760 785 795; do helix-screen ctl move $x $CY; done
+for x in $((CX + 20)) $((CX + 40)) 730 760 785 795; do helix-screen ctl move $x $CY; done
 sleep 1.5                                         # the push crosses, the page flips
 helix-screen ctl release 795 $CY
 helix-screen ctl get home_populated_pages         # one more than before, see below
@@ -569,13 +607,13 @@ of a page's last widget empties that page, which then stops counting: a page oth
 page is removed, and the main page stays but holds no placed widget, so the count stays the same.
 
 **When the long press appears to do nothing**, check the suppressors before suspecting the
-pointer. `should_suppress_edit_mode()` (`src/ui/ui_panel_home.cpp#should_suppress_edit_mode`) drops it when:
+pointer. `should_suppress_edit_mode()` (`src/ui/home/ui_panel_home.cpp#should_suppress_edit_mode`) drops it when:
 
 | Condition | How to check |
 |-----------|--------------|
 | Home edit mode is off in Touch & Input (#1245) | `ctl get settings_home_edit_mode_enabled` - check this first |
 | The lock screen is up | `ctl ls` shows the PIN pad as the topmost layer |
-| The press target is an arc or slider | those consume drags for value adjustment - aim at a different part of the tile |
+| The press target is a drag surface (an arc, a slider, or an object marked by `helix::ui::mark_drag_surface()`, such as a homed Toolhead plate) | those consume drags - aim at a different part of the tile |
 
 It also refuses while a scroll object is active on the indev, but that never stops a stationary
 long press: LVGL clears the scroll object on every new press and sends LONG_PRESSED only while
@@ -583,22 +621,22 @@ none is set (`indev_proc_press`: `lib/lvgl/src/indev/lv_indev.c#"if(indev->point
 
 The handler also ignores a long press while the carousel rests on a page it does not act on, one
 the arrow buttons paged to while the widget catalog is open
-(`src/ui/ui_panel_home.cpp#carousel_on_scoped_page`).
+(`src/ui/home/ui_panel_home.cpp#carousel_on_scoped_page`).
 
 Drift is not a factor with `long_press`: entering Edit Mode also requires a stationary
-hold (`src/ui/ui_panel_home.cpp#on_home_grid_long_press`), and the synthetic pointer never moves during it.
+hold (`src/ui/home/ui_panel_home.cpp#on_home_grid_long_press`), and the synthetic pointer never moves during it.
 
 **`home_edit_mode` is a read-only reflection - do not `set` it.** `ctl set home_edit_mode 1`
 returns success and does not enter Edit Mode. The subject is written by
-`GridEditMode::enter()` (`src/ui/grid_edit_mode.cpp#enter`) / `exit()`
-(`src/ui/grid_edit_mode.cpp#exit`); setting it by
+`GridEditMode::enter()` (`src/ui/home/grid_edit_mode.cpp#enter`) / `exit()`
+(`src/ui/home/grid_edit_mode.cpp#exit`); setting it by
 hand only changes what observes it: the nav bar's edit buttons unhide
 (`ui_xml/navigation_bar.xml#nav_btn_edit_add`) and its other buttons disable
 (`ui_xml/navigation_bar.xml#nav_btn_home` and the buttons after it), the page badge shows when
 more than one page is populated (`ui_xml/home_panel.xml`), and a camera widget drops its stream
 to 2 fps (`src/ui/panel_widgets/camera_widget.cpp#update_stream_fps`). Clicking the `+` then still does nothing, because
 `HomePanel::open_widget_catalog()` no-ops unless `grid_edit_mode_.is_active()`
-(`src/ui/ui_panel_home.cpp#open_widget_catalog`). A long press on the grid - `long_press`, or
+(`src/ui/home/ui_panel_home.cpp#open_widget_catalog`). A long press on the grid - `long_press`, or
 `press`, `sleep`, `release` - is the only way in.
 
 A **target** is one of:
@@ -640,9 +678,31 @@ ones). Overlays stay in the tree when another is pushed on top of them, so
 without this a name present in both would resolve to the one behind — a click
 that reports success and does nothing.
 
+Every command that takes a widget name uses this one lookup (`click`,
+`set_value`, `scroll`, `focus`, `state`, `text`, `geom`, `screenshot --target`,
+and `navigate <widget>`), so two commands given the same name land on the same
+widget. `navigate <widget>` therefore accepts the same glob, `name[n]` and
+resolved-name (`#` auto-indexed) forms as `click`. When a plain name matches
+more than one visible widget, `click` and
+`geom` list every match's path under `name_matches`; the reply's `path` (for
+`geom`, `resolved_path`) is the one acted on.
+
+**A sleeping display hides the whole screen.** While the display is asleep,
+dimmed under a screensaver or blanked, the active screen object itself is
+hidden, so every widget on it has a hidden ancestor. `click`, `set_value`,
+`scroll`, `focus`, `wake` and `navigate <widget>` (not `navigate <panel>`)
+therefore wake the display and wait up to about a second for the active screen to show again before they resolve
+anything. If it stays hidden, `click`'s refusal says the active screen is
+hidden rather than blaming the widget.
+
 Mutating responses echo `path` (the widget actually hit), `handlers` (its
-registered event count — `0` means the click cannot do anything), and
-`active_screen` (a `panel > overlay > overlay` breadcrumb). Check
+registered event count, of every kind), and
+`active_screen` (a `panel > overlay > overlay` breadcrumb). `click` also reports
+`tap_handled`: whether a `clicked` or `short_clicked` handler sits on the widget
+or on an ancestor its events bubble to. When none does, and the widget is not a
+value control whose class acts on a tap itself, the response carries a `warning`
+saying the tap does nothing there: the case of a widget whose only action is a
+hold, which `ctl long_press <x> <y>` drives. Check
 `active_screen` first when a command appears to do nothing: a first-run wizard
 or an unexpected modal swallows input while every response still reads as
 success.
@@ -688,6 +748,20 @@ exist the container is clicked and they are listed under `candidates`, so you
 can re-issue against a specific `@path`.
 
 
+### `click` delivers a quick tap
+
+`click` sends `SHORT_CLICKED` and then `CLICKED`, the two events a real quick
+tap ends with, so a handler on either one sees it. App taps bind `clicked`
+(`docs/devel/LVGL9_XML_GUIDE.md` § "Tap and hold"). If a handler deletes the
+widget (a tap that closes its screen), nothing more is sent to it. A switch or checkbox is toggled and gets `VALUE_CHANGED` only; any other
+checkable object is toggled, gets `VALUE_CHANGED`, and then the same two tap
+events. `navigate <widget>` sends the same tap.
+
+A hold is not a click: `ctl long_press <x> <y>` holds a real pointer past the
+long-press time. That pointer takes its long-press time, scroll throw and
+scroll limit from the Touch & Input settings when it is created, as the
+touchscreen does, so a hold or a slow tap times the same through it.
+
 ### `click` refuses what a finger could not reach
 
 `lv_obj_send_event(o, LV_EVENT_CLICKED)` lands on any object at all, so a
@@ -717,8 +791,8 @@ Occlusion is NOT checked: a target underneath a modal still clicks. That needs
 hit-testing against the layer stack rather than three flag reads.
 
 The descent is **bounded to scaffolding**, in two ways. A target that already
-carries a click handler of its own is acted on literally — never descended
-into — and the search never tunnels past a descendant that carries one either.
+carries a tap handler of its own (`clicked` or `short_clicked`) is acted on literally, never descended
+into, and the search never tunnels past a descendant that carries one either.
 Without those bounds a full-screen context-menu backdrop resolved onto whatever
 single visible control the menu happened to contain and dispatched its event:
 `click` on the AMS slot menu's backdrop reached the backup-slot dropdown and
@@ -744,8 +818,13 @@ helix-screen ctl geom details_view 2      # recurse 2 levels into children
 | `content_w`, `content_h` | Inner area, padding excluded |
 | `req_w`, `req_h` | The size **as authored**: `"content"`, `"50%"`, or a pixel count |
 | `flex_grow` | Flex grow factor |
-| `hidden`, `scrollable` | Flag state |
+| `hidden`, `scrollable` | The entry's own flags. `hidden: false` does not mean visible: see `hidden_by` |
 | `scroll` | `top`/`bottom`/`left`/`right` scrollable extents |
+
+Alongside `widgets`, the reply carries `resolved_path` (the widget measured,
+which `path` in the entries does not give for a name), `hidden_by` (the
+ancestor that hides it, when one does; `s` is the active screen hidden by a
+sleeping display) and, for an ambiguous name, `name_matches`.
 
 `req_*` reports the authored form rather than the raw coord, because LVGL packs
 `LV_SIZE_CONTENT` and percentages into the integer — printed raw they surface as
@@ -756,9 +835,9 @@ content-sized parent, which has no free space to distribute.
 #### `get_const` — what value the renderer actually resolved
 
 ```bash
-helix-screen ctl get_const color_swatch_grid grid_width   # scoped lookup
+helix-screen ctl get_const color_picker_view cpv_track    # scoped lookup
 helix-screen ctl get_const space_md                       # globals
-helix-screen ctl get_const @color_swatch_grid             # dump every const in a scope
+helix-screen ctl get_const @color_picker_view             # dump every const in a scope
 ```
 
 A scoped lookup falls back to `globals` when the name is not in the component's
@@ -777,21 +856,52 @@ reads the resolved value, so it shows which one is really in effect.
 
 `demo` covers screens that only appear on a real printer event or configured
 state, constructed with representative sample data and the real lifecycle:
-`preflight-check`, `color-mismatch`, `runout-modal`, `lock-screen`,
-`print-status`, `print-tune`, `ams`, `camera`, `ams-error-toast`,
-`action-prompt-worst`, `action-prompt-many`, `spaghetti-detection`.
+`preflight-check`, `preflight-material`, `color-mismatch`, `runout-modal`,
+`runout-switching` (the runout dialog while the printer switches to another toolhead, every
+action disabled; pause the mock print first for the paused button row),
+`runout-other-head` (the chooser for finishing a runout-paused print on another toolhead;
+U1 mock with `HELIX_MOCK_U1_EMPTY_PORTS=0`, so the runout head cannot refeed), `lock-screen`,
+`print-status`, `print-live` (starts the mock's sample print at 10x; `wait_for print_progress N`,
+then `freeze`, holds it at a fixed point for a stable capture; the next `demo` command restores
+the mock's previous speed), `print-tune`, `ams`, `camera`,
+`ams-error-toast`, `volume-up` and `volume-down` (one press of a hardware volume key:
+the volume steps and the volume HUD shows, then fades and saves the level 1.5 s later),
+`type-mismatch-toast`, `type-mismatch-toast-model`, `type-mismatch-review`,
+`action-prompt-worst`, `action-prompt-many`, `action-prompt-hex`, `action-prompt-zmod`,
+`action-prompt-afc-cal`, `recovery-fault-afc`, `recovery-fault-hh` (the filament fault
+dialog, with AFC's position diagram or all four of Happy Hare's recovery buttons),
+`recovery-fault-u1-load` (a U1 head's failed load during a print, worded from its fault code;
+`HELIX_MOCK_PRINTER=snapmaker_u1`),
+`recovery-fault-hub-blocked` (a tool change whose load the hub refuses, with the jog for the lane
+in the hub; `HELIX_MOCK_AMS=afc HELIX_MOCK_AMS_STATE=hubjam`),
+`spaghetti-detection`, `bed-check` (the modal a printer bed check raises when it stops a
+print), `guided-load` and `guided-load-confirm` (the steps a stock load wizard leaves to
+the screen, opened on the hand-push step or on the extrusion question), `manual-load` (the
+manual load on the active nozzle, heating on the mock's heater, then the hand push).
 `spaghetti-detection` fetches its camera still from the mock's unreachable webcam, so set
 `HELIX_DEMO_SNAPSHOT_URL` to a JPEG URL to see the preview.
 
 `action-prompt-many` raises a Klipper `action:prompt` carrying seven material
-presets, the case where the buttons cannot share one row and must wrap. Both
-`action-prompt-*` demos need a live `action:prompt_begin`, so no sequence of
-clicks reaches them in mock mode.
+presets, the case where the buttons cannot share one row and become a grid. The
+`action-prompt-*` demos all need a live `action:prompt_begin`, so no sequence of
+clicks reaches them in mock mode. `action-prompt-zmod` feeds the Z-Mod color
+picker's own `// action:` lines (one text line, three groups of eight swatches, a
+footer Cancel) through the app's `ActionPromptManager::process_line`, so it shows
+what that printer's macro would. `action-prompt-afc-cal` does the same with
+AFC_CALIBRATION's unit picker on a six-unit AFC.
 
 `ams-error-toast` raises the two-line AMS error toast (message plus
 `AmsError::suggestion`) using the longest suggestion any backend produces. The
 mock AMS backend has no print gate, so no sequence of clicks reaches that
 refusal — this is how the toast's layout gets checked on a 480x272 panel.
+
+`type-mismatch-toast` raises the printer-type mismatch toast and its history row
+through the session's `HardwareSetupPrompter`, for an AD5M Pro saved as stock and
+detected as its ForgeX variant (the longest base name a variant entry has).
+`type-mismatch-toast-model` shows the two-printers wording (K1 Max detected on an
+AD5M Pro), and `type-mismatch-review` raises the variant toast and opens its review
+modal. Detection never runs this check against a mock printer, so these are the only
+way to see either.
 
 ### Diagnostics & lifecycle
 | Command | Meaning |
@@ -799,6 +909,7 @@ refusal — this is how the toast's layout gets checked on a 480x272 panel.
 | `wait_idle [--timeout N]` | Block until `UpdateQueue`, `HttpExecutor`, and `ThumbnailProcessor` are all quiet (default 10s), so a script can gate on real async work instead of a fixed `sleep` |
 | `freeze` | Stop the moving parts for a reproducible capture: `lv_anim_delete_all()` plus `animations_enabled = 0`, pause every periodic `lv_timer` except two, and park the mock printer's simulation loop (see below). Returns `{"frozen": true, "timers_paused": N}` |
 | `unfreeze` | Reverse `freeze`: resume exactly the timers it paused, re-enable animations. Returns `{"frozen": false, "timers_resumed": N}` |
+| `resize <w> <h>` | Set the display resolution, the call the SDL driver makes on a window resize. The resize fan-out runs once the 250ms debounce settles; across a breakpoint or layout tier it rebuilds the views once no overlay, modal or keyboard is open (#1214). Returns `{"width": W, "height": H}` |
 | `log [-n N]` | Tail the app's in-memory log ring buffer (default 50 lines). Printed as raw lines, so it pipes to `grep`. **Gated**: same diagnostic-upload switch as the bundle/crash pipes — refused with a JSON-RPC error in any build that may not ship diagnostics (see below) |
 | `shutdown` | Ask the app to exit its main loop (`app_request_quit`), running the normal shutdown path |
 | `reset` | Return to the home panel with no overlays or modals open. Returns `{"panel": "home", "overlays_popped": N, "modals_cleared": N, "toasts_cleared": N}` |
@@ -905,7 +1016,7 @@ large and grows. Known gaps:
 | LVGL async list (`run_next_tick`, raw `lv_async_call`) | `panel_widget_manager.cpp` (home-panel widget-gate rebuild), `ui_nav_manager.cpp` (overlay-close), every `run_next_tick` caller | LVGL exposes only call/cancel — no count API |
 | GCode geometry build | `gcode_viewer_state.h` (`build_thread_`) | Same |
 | GCode layer/streaming | `gcode_layer_renderer.h`, `gcode_streaming_controller.h` | Same |
-| Mock backends | `moonraker_client_mock.cpp` (`simulation_thread_` + 3 timers), `moonraker_client_mock_print.cpp` (2 timers), `ams_backend_mock.cpp` (6 threads), `wifi_backend_mock.cpp` (2) | Mock mode **adds** nondeterminism |
+| Mock backends | `moonraker_client_mock_temperature.cpp` (`simulation_thread_`), `moonraker_client_mock.cpp` (3 timers), `moonraker_client_mock_print.cpp` (2 timers), `ams_backend_mock.cpp` (6 threads), `wifi_backend_mock.cpp` (2) | Mock mode **adds** nondeterminism |
 | Deferred deletion | `safe_delete_deferred` / `lv_obj_delete_async` / `safe_clean_children` sites | Escapes the queue by design — `pending == 0` does not mean the old subtree is gone |
 
 #### `freeze` / `unfreeze` — the other half of determinism
@@ -942,7 +1053,7 @@ frame doesn't change again a moment later. It combines four things:
 
 **The skip list, and why a global `lv_timer_enable(false)` cannot be used
 instead:** `UpdateQueue`'s processor is itself an `lv_timer`
-(`include/ui_update_queue.h`), and `RemoteControlServer::execute_on_ui_thread`
+(`include/core/update_queue.h`), and `RemoteControlServer::execute_on_ui_thread`
 dispatches every handler — including `unfreeze` itself — through
 `helix::ui::queue_update()`. A global timer disable stops that processor along
 with everything else, so the very next command blocks for the 10s UI-thread
@@ -971,7 +1082,7 @@ guard whether `freeze` actually ran first.
 **Issue `freeze` from a settled screen, not mid-transition.**
 `lv_anim_delete_all()` fires each animation's `deleted_cb`, not its
 `completed_cb` — and overlay teardown (`NavigationManager::overlay_slide_out_complete_cb`,
-`ui_nav_manager.cpp`) is wired to `completed_cb`, since that's what marks the
+`ui_nav_transitions.cpp`) is wired to `completed_cb`, since that's what marks the
 close as genuinely finished rather than merely interrupted. Freezing while an
 overlay's close animation is still in flight therefore deletes the animation
 without ever running its completion logic, stranding the overlay: never
@@ -1031,6 +1142,52 @@ handler) — is now a thin wrapper over the two.
 | `list_subjects` | List all registered subjects |
 | `wait_for <subject> <value> [--timeout N]` | Block until a subject matches |
 | `scenario <name>` / `list_scenarios` | Apply / list mock scenarios |
+
+## Lab smoke: a read-only walk of a running instance
+
+`scripts/lab-smoke.sh <socket>` walks one running instance and records a verdict per screen,
+for a rig or a lab printer where nobody should be sending commands.
+
+```bash
+scripts/lab-smoke.sh --out /tmp/smoke -- /tmp/helix-mytree.sock   # --bin <helix-screen> overrides the client
+```
+
+It visits `home`, `controls`, `filament`, `settings`, `advanced` and `print-select`, then opens
+the overlays behind the Controls, Advanced and Settings rows (motion, temperatures, bed mesh,
+cooling, calibration, display, appearance, touch input, sound). It first waits, up to `LAB_READY_WAIT` seconds (30), for `status` to read the printer connected and Klipper ready: the app reports Klipper in shutdown until Moonraker's first answer seeds it, which a slow Moonraker gives seconds after the connection is up. Per screen it checks that `current`
+reports the expected panel, that `ls` lists widgets, and that a PNG was written. `summary.tsv` in
+the output directory holds screen, verdict and reason. An overlay whose opener this device hides
+(the Sound row on a printer with no speaker, a probe row with no probe) is SKIP with that reason,
+read back through `state`, because the app gates a row on a capability by hiding it; an opener
+absent from the tree, or a visible one whose click is refused or opens nothing, is FAIL. Exit 0
+means every screen passed or was skipped, 1 a screen
+failed (the first is named on stderr, the walk continues), 2 no ctl server answered or a bad
+argument, 3 a printer that is not idle, 4 a foreign modal, 64 a refused verb.
+
+A dismissed modal can carry a printer-side action, and `reset` dismisses modals, so the walk
+runs only on an idle printer, judged by two sources that must both read `standby`, `complete`,
+`cancelled` or `error`: the app (`get print_state`) and Klipper through Moonraker
+(`print_stats.state`, one curl GET of `/printer/objects/query?print_stats=state`). The app's value
+can be stale, so a disagreement (say the app reads `complete` while Moonraker reads `printing`)
+refuses the walk and names both values. Both are read before the walk, at the start of every step,
+before every click and before every reset; an unreadable value counts as not idle (exit 3).
+
+The Moonraker check is required. The URL comes from `--moonraker http://HOST:7125`, else from the
+`settings.json` in `$HELIX_CONFIG_DIR` (default `~/helixscreen/config`) when it names exactly one
+`moonraker_host`. With neither, the script refuses to run (exit 2). A `--test` mock has no
+Moonraker, so a mock run needs a stub one behind `--moonraker`. Before each reset it also checks
+that the frontmost layer is still the screen the walk put up; a modal it did not open stops the
+walk with exit 4 and is left in place.
+
+It is read-only in code, not by convention: every call goes through `lab_ctl`, which refuses any
+verb outside `LAB_ALLOWED_VERBS` before the client runs, and permits `click` only on the
+overlay-opener names in `LAB_ALLOWED_CLICKS`. `lab-smoke.sh --check-verb <verb> [target]` asks
+the allowlist without an instance. Run it on the machine that owns the socket; the target needs a
+dev-feature build, so the run verifies that build, not the packaged one.
+
+Not yet built (#1910): deploying a build to each lab printer under a `device:<printer>` claim,
+restoring the previous build, RSS comparison against the telemetry `/performance` p95, and a
+policy for which printers may run unattended.
 
 ## Interactive REPL
 
@@ -1098,7 +1255,7 @@ apply — set them on the launch, then navigate to the panel with the client.
 
 The exact navigation recipe for each documentation screen lives in
 `scripts/screenshot-recipes.sh` (the single source of truth), used by both
-`scripts/screenshot.sh` (single shot) and `scripts/screenshot-all.sh` (batch).
+`scripts/screenshot.sh` (single shot) and `make doc-screenshots` (every doc image, from `docs/images/doc-screenshots.yml`).
 
 ## Screenshots
 

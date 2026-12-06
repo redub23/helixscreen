@@ -15,7 +15,7 @@
 
 WORKTREE_ROOT="$(cd "$BATS_TEST_DIRNAME/../.." && pwd)"
 HOOKS_DIR="$WORKTREE_ROOT/assets/config/platform"
-CACHE_DIR_CPP="$WORKTREE_ROOT/src/system/helix_cache_dir.cpp"
+CACHE_DIR_CPP="$WORKTREE_ROOT/src/settings/helix_cache_dir.cpp"
 
 setup() {
     load helpers
@@ -49,9 +49,11 @@ hook_cache_dir() {
     # of the same fact drifting on its own.
     local from_hook
     from_hook="$(hook_cache_dir cc1)"
-    run grep -A8 'defined(HELIX_PLATFORM_CC1)' "$CACHE_DIR_CPP"
+    # The rung is the state root; board_cache_candidates() appends /cache/<subdir>.
+    local root="${from_hook%/cache}"
+    run grep -A8 'case board::Board::Cc1:' "$CACHE_DIR_CPP"
     [ "$status" -eq 0 ] || fail "no CC1 rung in helix_cache_dir.cpp"
-    contains "$from_hook" "$output"
+    contains "$root" "$output"
 }
 
 @test "cc1 log and cache both land on the same writable partition" {
@@ -125,7 +127,7 @@ hook_cache_dir() {
 # re-opens the bug: a debug bundle from a CC1 or U1 with crash.txt silently
 # absent. These cases pin the wiring.
 
-CONSUMERS="src/system/log_collector.cpp src/system/debug_bundle_collector.cpp src/system/update_checker.cpp"
+CONSUMERS="src/diagnostics/log_collector.cpp src/diagnostics/debug_bundle_collector.cpp src/update/update_checker.cpp"
 
 @test "every install-root consumer reads the shared list" {
     for f in $CONSUMERS; do

@@ -9,6 +9,7 @@
  * into a single boolean for simpler XML bindings.
  */
 
+#include "../lvgl_test_fixture.h"
 #include "../test_helpers/printer_state_test_access.h"
 #include "../ui_test_utils.h"
 #include "printer_print_state.h"
@@ -17,32 +18,16 @@
 #include <spdlog/spdlog.h>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using namespace helix;
 using json = nlohmann::json;
 
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
-class PrintActiveTestFixture {
+class PrintActiveTestFixture : public LVGLTestFixture {
   public:
     PrintActiveTestFixture() {
-        // Initialize LVGL (safe version avoids "already initialized" warnings)
-        lv_init_safe();
-
-        // Create a headless display for testing
-        if (!display_created_) {
-            display_ = lv_display_create(480, 320);
-            alignas(64) static lv_color_t buf[480 * 10];
-            lv_display_set_buffers(display_, buf, nullptr, sizeof(buf),
-                                   LV_DISPLAY_RENDER_MODE_PARTIAL);
-            lv_display_set_flush_cb(display_, [](lv_display_t* disp, const lv_area_t*, uint8_t*) {
-                lv_display_flush_ready(disp);
-            });
-            display_created_ = true;
-        }
-
         // Reset PrinterState for test isolation
         PrinterStateTestAccess::reset(state_);
 
@@ -66,12 +51,10 @@ class PrintActiveTestFixture {
         state_.update_from_status(status);
     }
 
-    // Get current print_active value
     int get_print_active() {
         return lv_subject_get_int(state_.print_state().get_print_active_subject());
     }
 
-    // Get current print_state_enum value
     PrintJobState get_print_state_enum() {
         return static_cast<PrintJobState>(
             lv_subject_get_int(state_.print_state().get_print_state_enum_subject()));
@@ -79,16 +62,9 @@ class PrintActiveTestFixture {
 
   private:
     PrinterState state_;
-    static lv_display_t* display_;
-    static bool display_created_;
 };
 
-lv_display_t* PrintActiveTestFixture::display_ = nullptr;
-bool PrintActiveTestFixture::display_created_ = false;
-
-// ============================================================================
 // Test Cases
-// ============================================================================
 
 TEST_CASE_METHOD(PrintActiveTestFixture, "PrintActive: initial state is 0",
                  "[core][printer_state][print_active]") {
@@ -191,7 +167,6 @@ TEST_CASE_METHOD(PrintActiveTestFixture, "PrintActive: full lifecycle test",
     REQUIRE(get_print_active() == 0);
 }
 
-// ============================================================================
 // Pure predicate: PrinterPrintState::status_indicates_active_print
 //
 // This is the exact decision used by BOTH the print_active subject update and
@@ -199,7 +174,6 @@ TEST_CASE_METHOD(PrintActiveTestFixture, "PrintActive: full lifecycle test",
 // must consult the just-arrived status (the subject is stale at that point),
 // so this predicate is what blocks a reconfig wizard from launching over a live
 // print on a fresh connection. These cases lock that behavior down.
-// ============================================================================
 
 TEST_CASE("status_indicates_active_print: printing -> true",
           "[core][printer_state][print_active][print_state]") {

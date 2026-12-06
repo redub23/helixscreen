@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include "ui_widget_ref.h"
+
 #include "lvgl/lvgl.h"
 
 #include <cstdint>
-#include <vector>
+#include <functional>
 
 namespace helix::ui {
 
@@ -26,8 +28,8 @@ namespace helix::ui {
  * @param end_size Final diameter in pixels (default: 120)
  * @param duration_ms Animation duration in milliseconds (default: 400)
  */
-void create_ripple(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, int start_size = 20,
-                   int end_size = 120, int32_t duration_ms = 400);
+void create_ripple(lv_obj_t* parent, int32_t x, int32_t y, int start_size = 20, int end_size = 120,
+                   int32_t duration_ms = 400);
 
 /**
  * @brief Draw a touch marker: an expanding ripple plus a lingering center dot
@@ -47,7 +49,7 @@ void create_ripple(lv_obj_t* parent, lv_coord_t x, lv_coord_t y, int start_size 
  * @param x X coordinate relative to parent (touch point)
  * @param y Y coordinate relative to parent (touch point)
  */
-void create_touch_marker(lv_obj_t* parent, lv_coord_t x, lv_coord_t y);
+void create_touch_marker(lv_obj_t* parent, int32_t x, int32_t y);
 
 /**
  * @brief Create a fullscreen backdrop for modals and overlays
@@ -73,27 +75,29 @@ lv_obj_t* create_fullscreen_backdrop(lv_obj_t* parent, lv_opa_t opacity = 180);
  * @brief Register a screen object that stays in front of every backdrop
  *
  * The navbar's buttons (the E-stop, the spools-on-the-bed button):
- * they have to stay tappable above any overlay, modal or keypad backdrop.
+ * they have to stay tappable above any overlay or keypad backdrop. A modal
+ * covers them (set_chrome_covered()).
+ *
+ * @param raise How to bring @p obj to the front when the chrome is raised;
+ *        empty moves it to the foreground. A navbar button uses it to stay
+ *        under a keyboard that covers its slot.
  */
-void add_always_on_top(lv_obj_t* obj);
+void add_always_on_top(lv_obj_t* obj, std::function<void()> raise = {});
 
 /// Unregister @p obj; unknown objects are ignored.
 void remove_always_on_top(lv_obj_t* obj);
 
 /**
- * @brief Hides every always-on-top object while a screen snapshot is taken,
- *        so a dimmed copy is not baked into the image
+ * @brief While covered, always-on-top objects stay under whatever is raised
+ *
+ * ModalStack covers the chrome while any modal is open: a modal blocks the
+ * navbar, E-stop included, so a tap meant for the backdrop cannot land on it.
+ * Uncovering raises the chrome back to the front.
  */
-class ScopedHideChrome {
-  public:
-    ScopedHideChrome();
-    ~ScopedHideChrome();
-    ScopedHideChrome(const ScopedHideChrome&) = delete;
-    ScopedHideChrome& operator=(const ScopedHideChrome&) = delete;
+void set_chrome_covered(bool covered);
 
-  private:
-    std::vector<lv_obj_t*> hidden_;
-};
+/// True while a modal holds the chrome under its backdrop.
+bool chrome_covered();
 
 /**
  * @brief Bring @p obj to the front of its parent, keeping the always-on-top

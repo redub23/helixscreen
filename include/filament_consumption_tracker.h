@@ -3,9 +3,8 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
 #include "consumption_sink.h"
+#include "core/observer_guard.h"
 
 namespace helix {
 enum class PrintJobState;
@@ -21,10 +20,10 @@ namespace helix {
 class FilamentConsumptionTracker {
   public:
     /// Maximum number of per-extruder filament_used subjects the tracker
-    /// subscribes to. Aligns with `PrinterPrintState::MAX_EXTRUDER_SCAN` — the
+    /// subscribes to. Aligns with `PrinterPrintState::kMaxExtruderScan` — the
     /// pool of pre-populated dynamic subjects on PrinterState. Klipper
     /// toolchanger setups never come close to this.
-    static constexpr int MAX_TRACKED_EXTRUDERS = 16;
+    static constexpr int kMaxTrackedExtruders = 16;
 
     /// Opaque handle returned by register_sink() and consumed by unregister_sink().
     using SinkHandle = IConsumptionSink*;
@@ -65,6 +64,11 @@ class FilamentConsumptionTracker {
     /// **Thread safety**: main thread only. See register_sink().
     void unregister_sink(SinkHandle handle);
 
+    /// Persist the external spool's metered weight now, if it counted any past
+    /// its last persist. Teardown calls it, through AmsState::before_disconnect(),
+    /// while the client still reaches the printer the bypass record lives on.
+    void flush_external_sink();
+
   private:
     friend struct FilamentConsumptionTrackerTestAccess;
 
@@ -82,8 +86,8 @@ class FilamentConsumptionTracker {
     IConsumptionSink* external_sink_raw_ = nullptr;
 
     /// True when at least one sink successfully snapshotted on print start.
-    /// Preserved for backwards-compatible `is_active()` semantics and used to
-    /// decide whether on_filament_used_changed forwards deltas.
+    /// Backs `is_active()` and decides whether on_filament_used_changed
+    /// forwards deltas.
     bool active_ = false;
 
     /// True between the PRINTING transition and a terminal state transition.
@@ -97,13 +101,13 @@ class FilamentConsumptionTracker {
     /// Shared lifetime for every per-extruder filament_used subject observer.
     /// Per [L077]: must be reset BEFORE `extruder_obs_` in stop() so the
     /// weak_ptr held inside each ObserverGuard expires before the guard runs
-    /// lv_observer_remove() — otherwise the guard can try to remove an observer
+    /// lv_observer_delete() — otherwise the guard can try to remove an observer
     /// from a freed subject when PrinterState tears down.
     SubjectLifetime extruder_lifetime_;
 
     /// Per-extruder filament_used_mm observers. Index i observes Klipper's
     /// `extruder` (i=0) / `extruder1` / `extruder2` / ... filament_used field.
-    std::array<ObserverGuard, MAX_TRACKED_EXTRUDERS> extruder_obs_{};
+    std::array<ObserverGuard, kMaxTrackedExtruders> extruder_obs_{};
 
     void on_print_state_changed(helix::PrintJobState state);
     void on_filament_used_changed(int filament_mm);

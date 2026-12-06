@@ -10,9 +10,10 @@
  */
 
 #include "ui_breakpoint.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "active_theme.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml_component.h"
 #include "theme_manager.h"
 
@@ -140,6 +141,36 @@ TEST_CASE_METHOD(LVGLUITestFixture, "applying a theme forces the next init to re
     helix::ui::UpdateQueue::instance().drain();
 }
 
+/**
+ * Nothing applied is not an unchanged target.
+ *
+ * The skip path resyncs the palette manager from the active theme, so a repeat
+ * with no theme applied publishes empty palettes and leaves the styles on their
+ * old colors. The state exists between two cases of a process whose first theme
+ * init was a case's own theme_manager_init() call: the fixture's restore puts
+ * the empty theme back, and the C API's runtime stays initialized for the same
+ * display.
+ */
+TEST_CASE_METHOD(LVGLUITestFixture, "a repeat with nothing applied rebuilds", "[1526][theme]") {
+    lv_display_t* disp = lv_display_get_default();
+    REQUIRE(disp != nullptr);
+
+    // An untouched repeat skips.
+    const int before = theme_manager_full_init_count();
+    theme_manager_init(disp, false);
+    REQUIRE(theme_manager_full_init_count() == before);
+
+    // What that restore leaves: nothing applied, the runtime still initialized.
+    helix::set_active_theme(helix::ThemeData{});
+    REQUIRE_FALSE(theme_manager_get_active_theme().is_valid());
+
+    theme_manager_init(disp, false);
+    CHECK(theme_manager_full_init_count() == before + 1);
+    CHECK(theme_manager_get_active_theme().is_valid());
+
+    helix::ui::UpdateQueue::instance().drain();
+}
+
 // A live dark/light switch has to reach the XML color tokens, or everything
 // built after the switch (a modal, a lazily created panel) resolves
 // #text_muted and #card_bg to the startup mode's colors.
@@ -211,4 +242,27 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_on_primary reads on the primary fill i
     // either one fails the other.
     REQUIRE(light != dark);
     check_mode(false); // and back, which also restores the fixture's light mode
+}
+
+// #text_on_danger is the same token for a solid #danger fill (a faulted tool
+// switcher cell).
+TEST_CASE_METHOD(LVGLUITestFixture, "text_on_danger reads on the danger fill in both modes",
+                 "[theme]") {
+    REQUIRE(lv_xml_register_component_from_data(
+                "text_on_danger_probe",
+                "<component><view extends=\"lv_obj\" style_text_color=\"#text_on_danger\""
+                " style_bg_color=\"#danger\"/></component>") == LV_RESULT_OK);
+    for (const bool dark : {false, true, false}) {
+        CAPTURE(dark);
+        theme_manager_apply_theme(theme_manager_get_active_theme(), dark);
+        helix::ui::UpdateQueue::instance().drain();
+        lv_obj_t* probe = static_cast<lv_obj_t*>(
+            lv_xml_create(lv_screen_active(), "text_on_danger_probe", nullptr));
+        REQUIRE(probe != nullptr);
+        const lv_color_t fg = lv_obj_get_style_text_color(probe, LV_PART_MAIN);
+        const lv_color_t want = theme_manager_get_contrast_adjusted_text(
+            theme_manager_get_color("text"), theme_manager_get_color("danger"));
+        CHECK(lv_color_to_u32(fg) == lv_color_to_u32(want));
+        lv_obj_delete(probe);
+    }
 }

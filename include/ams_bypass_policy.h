@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include "ams_types.h"
+
 #include <string>
+#include <vector>
 
 namespace helix {
 
@@ -17,10 +20,25 @@ struct BypassMacros {
     std::string off; ///< Releases it again
 };
 
+/// Which of a backend's @p conventional wrapper names this printer defines; a
+/// name is empty when discovery did not see it.
+[[nodiscard]] BypassMacros detect_bypass_macros(const PrinterDiscovery& hw,
+                                                const BypassMacros& conventional);
+
+/// Choices for a bypass macro picker: kAutoMacro followed by every macro whose
+/// name mentions BYPASS, sorted. Empty when the printer has none.
+[[nodiscard]] std::vector<std::string> bypass_macro_options(const PrinterDiscovery& hw);
+
+/// resolve_bypass_macros() over an already-detected pair, for a caller that
+/// keeps detection and re-resolves when the user picks another macro.
+[[nodiscard]] BypassMacros resolve_bypass_macros(const BypassMacros& detected,
+                                                 const std::string& on_choice,
+                                                 const std::string& off_choice);
+
 /// Resolve the bypass macros for this printer, from discovery and the user's
 /// stored overrides.
 ///
-/// Auto-detection looks for the conventional names; a machine exposing neither
+/// Auto-detection looks for the backend's @p conventional names; a machine exposing neither
 /// resolves to empty, so no bypass is offered rather than a control with
 /// nothing safe behind it. An explicit override is honoured verbatim even when
 /// discovery has not seen it - the owner may know something discovery does not,
@@ -30,13 +48,9 @@ struct BypassMacros {
 /// would skip the unload-first and refuse-during-print guards the wrapper
 /// macros exist to enforce.
 [[nodiscard]] BypassMacros resolve_bypass_macros(const PrinterDiscovery& hw,
+                                                 const BypassMacros& conventional,
                                                  const std::string& on_override,
                                                  const std::string& off_override);
-
-/// Gather resolve_bypass_macros()'s overrides from settings. Split from the
-/// rule above so the rule is testable without standing up SettingsManager,
-/// matching the bypass_available() / bypass_available_for() split.
-[[nodiscard]] BypassMacros resolve_bypass_macros_for(const PrinterDiscovery& hw);
 
 /**
  * @brief Whether the bypass controls should be available on this machine.
@@ -56,10 +70,18 @@ struct BypassMacros {
  * @param force_override User setting: offer bypass despite a firmware "no"
  * @return true when bypass UI and operations should be offered
  */
-[[nodiscard]] constexpr bool bypass_available(bool firmware_supports_bypass, bool force_override) {
-    return firmware_supports_bypass || force_override;
+[[nodiscard]] constexpr bool bypass_available(bool firmware_supports_bypass, bool force_override,
+                                              bool overridable) {
+    return firmware_supports_bypass || (force_override && overridable);
 }
 
+/// Whether the "Enable Bypass Controls" override can change anything on this
+/// system: there is a filament system, its firmware says no, and its kind could
+/// act on a yes.
+[[nodiscard]] inline bool bypass_override_offered(const AmsSystemInfo& info) {
+    return info.presents_filament_system() && !info.supports_bypass &&
+           ams_type_traits(info.type).bypass_overridable;
+}
 /**
  * @brief Whether a bypass toggle should be offered at all on this machine.
  *
@@ -86,6 +108,6 @@ struct BypassMacros {
 /// Gather bypass_available()'s override input from settings. Split from the pure
 /// rule above so the rule is testable without standing up SettingsManager, which
 /// is the same split bypass_node_visible() / bypass_node_visible_for() uses.
-[[nodiscard]] bool bypass_available_for(bool firmware_supports_bypass);
+[[nodiscard]] bool bypass_available_for(const AmsSystemInfo& info);
 
 } // namespace helix

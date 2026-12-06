@@ -5,12 +5,13 @@
  * @file moonraker_history_api.h
  * @brief Print history operations via Moonraker
  *
- * Extracted from MoonrakerAPI to encapsulate all print history functionality
+ * A MoonrakerAPI sub-API that encapsulates all print history functionality
  * in a dedicated class. Uses MoonrakerClient for JSON-RPC transport.
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
 #include "moonraker_error.h"
 #include "print_history_data.h"
@@ -38,10 +39,10 @@ class IMoonrakerClient;
  *       [](const auto& jobs, uint64_t total) { ... },
  *       [](const auto& err) { ... });
  */
-class MoonrakerHistoryAPI : public IHistoryAPI {
+class MoonrakerHistoryAPI : public helix::IHistoryAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
     using HistoryListCallback =
         std::function<void(const std::vector<PrintHistoryJob>&, uint64_t total_count)>;
     using HistoryTotalsCallback = std::function<void(const PrintHistoryTotals&)>;
@@ -54,9 +55,7 @@ class MoonrakerHistoryAPI : public IHistoryAPI {
     explicit MoonrakerHistoryAPI(helix::IMoonrakerClient& client);
     virtual ~MoonrakerHistoryAPI() = default;
 
-    // ========================================================================
     // Print History Operations
-    // ========================================================================
 
     /**
      * @brief Get paginated list of print history jobs

@@ -1,0 +1,413 @@
+// include/afc_status_parse.h
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "ams_tag_reading.h"
+#include "ams_types.h"
+#include "json_fwd.h"
+#include "lane_translation.h"
+
+#include <cstddef>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+/**
+ * @file afc_status_parse.h
+ * @brief AFC's Moonraker status objects and lane_data records, read into plain
+ *        structs.
+ *
+ * Moonraker sends deltas, so a field a frame may omit is a std::optional and an
+ * omitted one reads as nullopt. Several AFC keys also go JSON null on purpose
+ * (an eject, a buffer with nothing loaded); those are Clearable, which keeps
+ * "said nothing" apart from "said it is gone". A parse decides nothing about
+ * slots, tools or actions; AmsBackendAfc applies the result under its lock.
+ * Pure: no I/O, no locks, no logging, no AmsState.
+ */
+namespace helix {
+
+/**
+ * @brief Per-extruder info for toolchanger configurations
+ *
+ * When AFC detects a toolchanger (num_extruders > 1), the webhook status
+ * includes per-extruder data: which lane is loaded and which lanes can
+ * feed each extruder.
+ */
+struct AfcExtruderInfo {
+    std::string name;                         ///< Extruder name ("extruder", "extruder1")
+    std::string lane_loaded;                  ///< Currently loaded lane (or empty)
+    std::vector<std::string> available_lanes; ///< Lanes that can feed this extruder
+    float tool_stn = 72.0f;                   ///< Sensor-to-nozzle distance (mm)
+    float tool_stn_unload = 100.0f;           ///< Unload retraction distance (mm)
+    float tool_sensor_after_extruder = 0.0f;  ///< Post-sensor clear distance (mm)
+};
+
+namespace afc {
+
+/// Highest tool number a lane may claim. Anything above this is treated as
+/// garbage rather than grown into, so a malformed field cannot size a vector.
+constexpr int kMaxToolNumber = 64;
+
+/// A key AFC publishes as a value or as JSON null. The outer nullopt is silence
+/// (absent, or a value of another type); an engaged empty inner is AFC stating
+/// the value is gone.
+template <typename T> using Clearable = std::optional<std::optional<T>>;
+
+/// Which AFC surface a lane record came from. The two spell some keys
+/// differently on purpose; see read_lane_identity().
+enum class LaneSurface {
+    Status,   ///< AFC_stepper / AFC_lane get_status()
+    LaneData, ///< the Moonraker `lane_data` database namespace
+};
+
+/// The spool identity fields both lane surfaces carry, read one way for both.
+struct LaneIdentity {
+    /// `color`, when it is a string: a colour, a clear ('' or '#'), or junk.
+    std::optional<ams::ColorReading> color;
+    std::optional<std::string> material;   ///< Empty is a deliberate clear (or a status null)
+    std::optional<std::string> spool_name; ///< Empty is a deliberate clear
+    /// `spool_id`: an integer link, or null (AFC unlinks on eject).
+    Clearable<int> spool_id;
+    /// The spool vendor (`vendor_name` or `spool_vendor`). Empty is AFC
+    /// stating the lane has no vendor.
+    std::optional<std::string> brand;
+};
+
+[[nodiscard]] LaneIdentity read_lane_identity(const nlohmann::json& lane, LaneSurface surface);
+
+/// One AFC_stepper / AFC_lane status object.
+struct LaneStatusDelta {
+    LaneIdentity identity;
+
+    std::optional<bool> prep;
+    std::optional<bool> load;
+    std::optional<bool> loaded_to_hub;
+    /// Published only by units with a selector sensor (HTLF, QuattroBox).
+    std::optional<bool> selector;
+    std::optional<std::string> buffer_status;
+    std::optional<std::string> filament_status;
+    std::optional<std::string> filament_status_led;
+    std::optional<std::string> endstops;
+    std::optional<float> dist_hub;
+
+    std::optional<ams::ColorReading> td1_color;
+    /// `td1_td`: the reading, or -1 when the key carries no number.
+    std::optional<float> td1_td;
+    std::optional<std::string> td1_scan_time;
+
+    /// `multi_color_hexes` as '#'-prefixed, comma-joined hex; empty clears.
+    std::optional<std::string> multi_color_hexes;
+    Clearable<int> bed_temp;      ///< Rounded to whole degrees
+    Clearable<int> extruder_temp; ///< One recommended temperature, rounded
+    std::optional<float> weight;
+    std::optional<float> initial_weight;
+    std::optional<bool> remember_spool;
+
+    std::optional<bool> tool_loaded;
+    std::optional<std::string> status;
+    /// Whether the frame says anything about where the filament is: tool_loaded,
+    /// status, or a prep/load key of any type.
+    bool presence_reading = false;
+
+    /// `map`, when present: the tools it lists, empty for an unmap.
+    std::optional<std::vector<int>> map;
+    /// `current_map`, when present: zero or one tool.
+    std::optional<std::vector<int>> current_map;
+    /// `lane`: the lane's 1-based position in its unit (`unit: <name>:<n>`),
+    /// which is the ACE slot an ACE lane draws from.
+    std::optional<int> unit_position;
+    std::optional<std::string> hub;      ///< "direct", "direct_load" or a hub name
+    std::optional<std::string> extruder; ///< AFC_extruder SECTION name
+    Clearable<std::string> runout_lane;
+};
+
+[[nodiscard]] LaneStatusDelta parse_lane_status(const nlohmann::json& data);
+
+/// A lane's status from what one status frame said, with the lane's latched
+/// prep and load sensors.
+[[nodiscard]] SlotStatus lane_slot_status(bool tool_loaded, const std::string& status, bool prep,
+                                          bool load);
+
+/// AFC's per-lane `map` grammar: `"T<digits>"`, or a list of them. Entries
+/// that are not all digits or exceed kMaxToolNumber are skipped one by one.
+[[nodiscard]] std::vector<int> parse_lane_map(const nlohmann::json& map_value);
+
+/// The tool a lane_data key names (`"T<digits>"` within kMaxToolNumber), or -1.
+[[nodiscard]] int lane_data_tool_key(const std::string& key);
+
+/// One object-valued record of a lane_data payload.
+struct LaneDataRecord {
+    std::string key;
+    int tool = -1; ///< lane_data_tool_key(key)
+    LaneIdentity identity;
+    /// The presence the record states, or nullopt when it carries no status
+    /// key (AFC's own records carry none).
+    std::optional<SlotStatus> status;
+};
+
+/// Every object-valued record but the bypass spool's, in the payload's key order.
+[[nodiscard]] std::vector<LaneDataRecord> parse_lane_data(const nlohmann::json& lane_data);
+
+/// The payload of a server.database.get_item JSON-RPC reply, at result.value;
+/// null when the envelope does not hold one.
+[[nodiscard]] const nlohmann::json& database_item_value(const nlohmann::json& response);
+
+/// The AFC object's `message`.
+struct Message {
+    std::string text; ///< Empty when AFC's queue is empty
+    std::string type; ///< "error", "warning" or empty
+};
+
+/// A flat-string `units` entry, "<type> <name>".
+struct UnitRef {
+    std::string type;
+    std::string name;
+    std::string klipper_key; ///< Status key of the unit-level object
+};
+
+/// One `units` entry of the object form, kept by position.
+struct UnitEntry {
+    std::optional<std::string> name;
+    std::optional<bool> connected;
+};
+
+struct UnitsDelta {
+    std::vector<UnitRef> refs;
+    /// Unit name -> lanes, from object entries naming both.
+    std::unordered_map<std::string, std::vector<std::string>> lane_map;
+    /// One per array element; nullopt where the element is not an object.
+    std::vector<std::optional<UnitEntry>> entries;
+};
+
+/// The Klipper status key AFC publishes a unit type's object under.
+[[nodiscard]] std::string unit_klipper_key(const std::string& type, const std::string& name);
+
+/// The `AFC` object.
+struct StateDelta {
+    std::optional<std::string> version; ///< Non-empty
+    /// current_lane, else current_load; empty when neither names a lane.
+    std::string loaded_lane;
+    bool mentions_lane = false; ///< current_lane present, any type
+    bool mentions_load = false; ///< current_load present, any type
+    std::optional<std::string> current_load;
+    std::optional<std::string> current_state;
+    /// 0-based index of the change in progress, -1 before the first.
+    std::optional<int> toolchange_index;
+    std::optional<int> number_of_toolchanges;
+    std::optional<Message> message;
+    std::optional<std::vector<LaneDataRecord>> lanes;
+    std::optional<UnitsDelta> units;
+    std::optional<std::vector<std::string>> hubs;
+    std::optional<std::vector<std::string>> buffers;
+    std::optional<std::vector<std::string>> extruders;
+    Clearable<std::string> next_lane;
+    std::optional<bool> position_saved;
+    std::optional<std::string> spoolman;
+    /// `spoolman` present: true for a URL, false for anything else.
+    std::optional<bool> spoolman_configured;
+    std::optional<std::vector<std::string>> maps;
+    bool multiple_tool_mapping = false; ///< Present, whatever its value
+    /// multiple_tool_mapping's value: AFC's enable_multiple_mapping opt-in.
+    std::optional<bool> multiple_tool_mapping_on;
+    std::optional<bool> quiet_mode;
+    std::optional<bool> led_state;
+    std::optional<int> num_extruders;
+    /// system.extruders, sorted by name.
+    std::optional<std::vector<AfcExtruderInfo>> system_extruders;
+    std::optional<bool> error_state;
+    std::optional<bool> bypass_state;
+};
+
+[[nodiscard]] StateDelta parse_state(const nlohmann::json& afc_data);
+
+/// One AFC_hub object.
+struct HubDelta {
+    std::optional<bool> state;
+    std::optional<float> bowden_length;
+    std::optional<bool> cut; ///< the hub's cutter is enabled
+};
+
+[[nodiscard]] HubDelta parse_hub(const nlohmann::json& data);
+
+/// One AFC_buffer object.
+struct BufferDelta {
+    std::optional<std::vector<std::string>> lanes;
+    std::optional<bool> fault_detection_enabled;
+    std::optional<float> distance_to_fault;
+    std::optional<float> error_sensitivity;
+    std::optional<std::string> state;
+    Clearable<std::string> active_lane;
+    Clearable<float> rotation_distance;
+    Clearable<float> fault_timer;
+    std::optional<float> multiplier;
+    std::optional<float> multiplier_high;
+    std::optional<float> multiplier_low;
+    std::optional<float> fps_value;
+    std::optional<float> smoothed_fps;
+    std::optional<float> set_point;
+};
+
+[[nodiscard]] BufferDelta parse_buffer(const nlohmann::json& data);
+
+/// AFC_buffer's `state` word as the buffer's shape. AFC names what its motor does
+/// about the shape: "Trailing" slows the feed of a compressed buffer, "Advancing"
+/// speeds the feed of an expanded one.
+[[nodiscard]] BufferMotion buffer_motion(const std::string& state);
+
+/// Overlays the fields @p delta carries onto @p health; an omitted field keeps
+/// its value and a cleared one returns to the not-reported sentinel.
+void apply_buffer_delta(BufferHealth& health, const BufferDelta& delta);
+
+/// One AFC_extruder object.
+struct ExtruderObjectDelta {
+    std::optional<bool> tool_start;
+    /// AFC_extruder.tool_start / tool_end: the sensors' pin options, null where unset.
+    Clearable<std::string> tool_start_pin;
+    Clearable<std::string> tool_end_pin;
+    std::optional<bool> tool_end;
+    std::optional<bool> on_shuttle;
+    Clearable<std::string> lane_loaded;
+    std::optional<std::string> status;
+    std::optional<bool> next_pickup;
+    std::optional<bool> is_standalone;
+};
+
+[[nodiscard]] ExtruderObjectDelta parse_extruder_object(const nlohmann::json& data);
+
+/// Whether an AFC_extruder pin option names a sensor at the toolhead, as the
+/// configfile's pin_tool_start / pin_tool_end and the status's tool_start /
+/// tool_end both spell it. "buffer" borrows the buffer's switch and registers
+/// none; empty, "none" and "unknown" name none.
+[[nodiscard]] bool toolhead_sensor_pin_fitted(std::string_view pin);
+
+/// The live hardware state an ACE Pro unit run through AFC publishes on its
+/// `AFC_ACE <name>` / `AFC_ACE2 <name>` object (AFC DEV, AFC_ACE.py get_status).
+/// A null value states nothing, the same as an absent key.
+struct AceUnitDelta {
+    /// `ace_dryer`: the dryer's status word ("drying", "heater_err", or one of
+    /// AFC's idle words such as "stop"). Its key is what says the unit has a
+    /// dryer AFC drives.
+    std::optional<std::string> dryer_status;
+    std::optional<float> dryer_target_c;    ///< `ace_dryer_target`
+    std::optional<int> dryer_remaining_min; ///< `ace_dryer_remain`
+    std::optional<int> dryer_duration_min;  ///< `ace_dryer_duration`
+    std::optional<float> temperature_c;     ///< `ace_temp`, the box's ambient reading
+    std::optional<float> humidity_pct;      ///< `ace_humidity` (ACE 2 only)
+    /// `ace_slots`, by ACE slot (0-based): each slot's tag, nullopt where the
+    /// ACE has no tag read for it (no tag, a read in progress, no spool).
+    std::optional<std::vector<std::optional<ams::TagReading>>> slot_tags;
+    /// `ace_status`: "busy" while the ACE moves filament, "ready" at rest.
+    std::optional<std::string> status;
+    /// `ace_action`: what the ACE is doing, "feeding(slot 0)" or "" at rest.
+    std::optional<std::string> action;
+};
+
+/// What an ACE's `ace_action` says it is doing: a verb ("feeding", "rollback",
+/// "preloading", "unwinding") and the ACE slot it works, -1 where it names none.
+struct AceAction {
+    std::string verb;
+    int slot = -1;
+};
+
+/// Read an `ace_action` value (AFC_ACE.py `_derive_action`: "verb(slot N)", a bare verb, or ""
+/// at rest). Empty for "" and for a value with no verb.
+[[nodiscard]] std::optional<AceAction> parse_ace_action(std::string_view action);
+
+/// What an AFC lane's own drive is doing (helix::lane_motion_for() turns it into motion): its
+/// @p lane_status `Ejecting` retracts and `HUB Loading` feeds; a busy ACE working the lane's ACE
+/// slot @p ace_slot feeds (feeding, preloading) or retracts (rollback, unwinding); and a lane
+/// motor @p prep_staging a spool just inserted (its prep sensor up, its load sensor not yet) feeds.
+[[nodiscard]] LaneDrive lane_drive(std::string_view lane_status, bool prep_staging,
+                                   const std::optional<AceAction>& ace_action, int ace_slot);
+
+/// Whether an action prompt titled @p title is one AFC raised.
+///
+/// AFC's prompts are plain `// action:prompt_begin <title>` lines (AFC_respond.py),
+/// with nothing marking where they came from, so the title is the only signal.
+/// Matches every title AFC v1.2.0 and DEV build: the ones naming AFC, the
+/// calibration and TD-1 flows (their titles name the unit, a lane or a
+/// `tool_stn` step), and the fixed toolhead-load titles.
+[[nodiscard]] bool is_afc_prompt_title(const std::string& title);
+
+/// Whether an ACE dryer status word means a cycle is running. The idle words
+/// are AFC_ACE.py's `_DRYER_IDLE`.
+[[nodiscard]] bool ace_dryer_running(const std::string& status);
+
+/// One unit-level object (AFC_BoxTurtle, AFC_OpenAMS, AFC_vivid, AFC_ACE, ...).
+struct UnitObjectDelta {
+    std::optional<std::vector<std::string>> lanes;
+    std::optional<std::vector<std::string>> extruders;
+    std::optional<std::vector<std::string>> hubs;
+    std::optional<std::vector<std::string>> buffers;
+    /// Set when the object carries any `ace_` hardware field.
+    std::optional<AceUnitDelta> ace;
+    /// A CFS unit's `cfs.lanes.<lane>.tag`, by lane name: the decoded tag, or
+    /// nullopt for a lane whose last read found none (AFC_CFS.py, AFC DEV).
+    std::optional<std::map<std::string, std::optional<ams::TagReading>>> cfs_lane_tags;
+};
+
+[[nodiscard]] UnitObjectDelta parse_unit_object(const nlohmann::json& data);
+
+/// Every field parse_unit_object() reads: the subscription for a unit object.
+/// Moonraker delivers only subscribed fields after the first snapshot.
+[[nodiscard]] std::vector<std::string> unit_object_fields();
+
+struct UnitTopology {
+    PathTopology topology = PathTopology::HUB;
+    std::vector<bool> lane_is_hub_routed; ///< Parallel to the unit's lanes
+};
+
+/// A unit's topology from its lanes' hub routing, decided by
+/// helix::printer::afc_unit_topology(); a lane with no routing yet counts as
+/// neither direct nor hub-routed. `printer_extruder_count` is AFC's
+/// `system.num_extruders`, 0 while unknown.
+[[nodiscard]] UnitTopology
+derive_unit_topology(const std::vector<std::string>& lanes, size_t extruder_count, size_t hub_count,
+                     size_t printer_extruder_count,
+                     const std::unordered_map<std::string, std::string>& lane_hub_routing);
+
+/// One OpenAMS humidity chip reading.
+struct OamsEnvironmentReading {
+    std::string unit; ///< The chip's object name, lowercased, without its prefix
+    std::optional<float> temperature_c;
+    std::optional<float> humidity_pct;
+};
+
+/// Every OpenAMS humidity chip object in a status frame.
+[[nodiscard]] std::vector<OamsEnvironmentReading>
+parse_oams_environment(const nlohmann::json& params);
+
+/// The `toolchanger` object, as the AFC backend reads it.
+struct ToolchangerDelta {
+    std::optional<int> tool_number; ///< Only an integer counts
+    std::string status;             ///< Empty when absent or not a string
+};
+
+/// Every object a status frame carries that the AFC backend reads, keyed by
+/// object name. The frame does not know which lanes, hubs or units the backend
+/// has; it parses every object of each kind and the backend picks the ones it
+/// knows.
+struct StatusFrame {
+    std::optional<StateDelta> afc;        ///< `AFC`
+    std::optional<StateDelta> afc_legacy; ///< `afc`, published by older AFC versions
+    /// The first object-valued `AFC_stepper ` or `AFC_lane ` key, in frame order.
+    std::optional<std::string> first_lane_key;
+    std::map<std::string, LaneStatusDelta> stepper_lanes; ///< `AFC_stepper <lane>`
+    std::map<std::string, LaneStatusDelta> lane_lanes;    ///< `AFC_lane <lane>` (OpenAMS)
+    std::map<std::string, HubDelta> hubs;                 ///< `AFC_hub <hub>`
+    std::map<std::string, ExtruderObjectDelta> extruders; ///< `AFC_extruder <extruder>`
+    std::map<std::string, BufferDelta> buffers;           ///< `AFC_buffer <buffer>`
+    /// Any other `AFC_<type> <name>` object, keyed by the whole status key
+    /// (unit_klipper_key()).
+    std::map<std::string, UnitObjectDelta> units;
+    std::vector<OamsEnvironmentReading> environment;
+    std::optional<ToolchangerDelta> toolchanger;
+};
+
+[[nodiscard]] StatusFrame parse_status_frame(const nlohmann::json& params);
+
+} // namespace afc
+} // namespace helix

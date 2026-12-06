@@ -11,10 +11,10 @@
 
 #include "ui_exclude_object_side_list.h"
 #include "ui_gcode_viewer.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/gcode_layer_renderer_test_access.h"
+#include "core/update_queue.h"
 #include "gcode_layer_renderer.h"
 #include "gcode_parser.h"
 #include "helix-xml/src/xml/lv_xml.h"
@@ -58,8 +58,7 @@ bool shows_text(lv_obj_t* row, const char* text) {
     const uint32_t n = lv_obj_get_child_count(row);
     for (uint32_t i = 0; i < n; ++i) {
         lv_obj_t* child = lv_obj_get_child(row, static_cast<int32_t>(i));
-        if (lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN) ||
-            lv_obj_get_style_opa(child, LV_PART_MAIN) == LV_OPA_TRANSP) {
+        if (lv_obj_is_hidden(child) || lv_obj_get_style_opa(child, LV_PART_MAIN) == LV_OPA_TRANSP) {
             continue;
         }
         if (lv_obj_check_type(child, &lv_label_class)) {
@@ -139,17 +138,17 @@ TEST_CASE_METHOD(SideListFixture, "Side list restyles an excluded row in place",
     REQUIRE(container != nullptr);
     const auto before = rows_of(container);
     REQUIRE(before.size() == 20);
-    REQUIRE(lv_obj_has_flag(before[3], LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE(lv_obj_is_clickable(before[3]));
     REQUIRE(lv_obj_get_style_opa(before[3], LV_PART_MAIN) == LV_OPA_COVER);
 
     objects().set_excluded_objects({"obj_3"});
     settle();
 
     REQUIRE(rows_of(container) == before);
-    CHECK_FALSE(lv_obj_has_flag(before[3], LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(before[3]));
     CHECK(lv_obj_get_style_opa(before[3], LV_PART_MAIN) == 150);
     CHECK(shows_text(before[3], "Excluded"));
-    CHECK(lv_obj_has_flag(before[4], LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(before[4]));
     CHECK_FALSE(shows_text(before[4], "Excluded"));
 }
 
@@ -167,6 +166,13 @@ TEST_CASE_METHOD(SideListFixture, "Side list rebuilds its rows when the defined 
     for (lv_obj_t* row : after) {
         CHECK(std::find(before.begin(), before.end(), row) == before.end());
     }
+    lv_obj_t* empty = lv_obj_find_by_name(list.root(), "empty_state");
+    CHECK(lv_obj_is_hidden(empty));
+
+    // No objects shows the empty state.
+    objects().set_defined_objects({});
+    settle();
+    CHECK_FALSE(lv_obj_is_hidden(empty));
 }
 
 namespace {
@@ -278,7 +284,7 @@ TEST_CASE_METHOD(SideListFixture, "Side list never publishes a new object's stat
     objects().set_excluded_objects({"new_d"});
     objects().set_defined_objects({"new_c", "new_d"});
     settle();
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
 
     REQUIRE_FALSE(watch.row_names_at_publish.empty());
     for (const auto& names : watch.row_names_at_publish) {
@@ -334,6 +340,24 @@ TEST_CASE_METHOD(SideListFixture, "A row tap hands the object's name to the tap 
     CHECK(taps[0] == "obj_4");
 }
 
+TEST_CASE_METHOD(SideListFixture,
+                 "A row whose name the font cannot draw reads Object <n> and taps the real name",
+                 "[exclude_side_list][object_display_name]") {
+    const std::string cjk = "\xE7\xAB\x8B\xE6\x96\xB9\xE4\xBD\x93"; // 立方体
+    objects().set_defined_objects({"Cube_id_0", cjk});
+    settle();
+    const auto rows = rows_of(container);
+    REQUIRE(rows.size() == 2);
+
+    CHECK(shows_text(rows[0], "Cube_id_0"));
+    CHECK(shows_text(rows[1], "Object 2"));
+    CHECK_FALSE(shows_text(rows[1], cjk.c_str()));
+
+    lv_obj_send_event(rows[1], LV_EVENT_CLICKED, nullptr);
+    REQUIRE(taps.size() == 1);
+    CHECK(taps[0] == cjk);
+}
+
 TEST_CASE_METHOD(SideListFixture, "In toggle mode a picked row reads Excluded and stays tappable",
                  "[exclude_side_list][pre_start_exclude]") {
     objects().set_current_object("");
@@ -344,7 +368,7 @@ TEST_CASE_METHOD(SideListFixture, "In toggle mode a picked row reads Excluded an
     settle();
 
     const auto rows = rows_of(container);
-    CHECK(lv_obj_has_flag(rows[3], LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(rows[3]));
     CHECK(lv_obj_get_style_opa(rows[3], LV_PART_MAIN) == 150);
     CHECK(shows_text(rows[3], "Excluded"));
     CHECK_FALSE(shows_text(rows[4], "Excluded"));
@@ -413,10 +437,10 @@ lv_obj_t* make_viewer_with_obj_4(helix::gcode::GCodeLayerRenderer*& renderer) {
     file->layers.push_back(std::move(layer));
     file->total_segments = 1;
 
-    lv_obj_t* viewer = ui_gcode_viewer_create(lv_screen_active());
+    lv_obj_t* viewer = helix::ui::gcode_viewer_create(lv_screen_active());
     lv_obj_set_size(viewer, 200, 200);
     lv_obj_update_layout(viewer);
-    ui_gcode_viewer_set_render_mode(viewer, helix::GcodeViewerRenderMode::Layer2D);
+    helix::ui::gcode_viewer_set_render_mode(viewer, helix::GcodeViewerRenderMode::Layer2D);
     renderer = helix::test_access::gcode_viewer_show_2d(viewer, std::move(file));
     return viewer;
 }

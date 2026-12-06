@@ -30,10 +30,10 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 | File | Purpose |
 |------|---------|
 | `include/label_printer.h` | `ILabelPrinter` interface, `LabelSize`, `LabelPreset`, `PrintCallback` |
-| `include/label_bitmap.h` | `LabelBitmap` — 1bpp monochrome bitmap (MSB first, black=1) |
-| `src/system/label_printer_utils.cpp` | `print_spool_label()` — transport routing and printer dispatch |
-| `src/system/label_renderer.cpp` | `LabelRenderer::render()` — renders spool info to LabelBitmap |
-| `include/label_printer_settings.h` | `LabelPrinterSettingsManager` — persisted config |
+| `include/label_bitmap.h` | `LabelBitmap` - 1bpp monochrome bitmap (MSB first, black=1) |
+| `src/label_printer/label_printer_utils.cpp` | `print_spool_label()` - transport routing and printer dispatch |
+| `src/label_printer/label_renderer.cpp` | `LabelRenderer::render()` - renders spool info to LabelBitmap |
+| `include/label_printer_settings.h` | `LabelPrinterSettingsManager` - persisted config |
 
 ### Protocol Implementations
 
@@ -42,27 +42,27 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 | `include/brother_ql_protocol.h` | Brother QL ESC/P raster building |
 | `include/phomemo_protocol.h` | Phomemo ESC/POS raster building |
 | `include/niimbot_protocol.h` | Niimbot custom BLE packet building |
-| `src/system/niimbot_protocol.cpp` | Niimbot packet framing, row encoding, print job builder |
+| `src/label_printer/niimbot_protocol.cpp` | Niimbot packet framing, row encoding, print job builder |
 | `include/makeid_protocol.h` | MakeID/Wewin 0x66 protocol: framing, bitmap encode, LZO compress |
-| `src/system/makeid_protocol.cpp` | MakeID frame building, response parsing, print job builder |
+| `src/label_printer/makeid_protocol.cpp` | MakeID frame building, response parsing, print job builder |
 | `include/ipp_protocol.h` | IPP binary encoding/decoding (operations, attributes, responses) |
-| `src/system/ipp_protocol.cpp` | IPP 2.0 message format, request builder, response parser |
+| `src/label_printer/ipp_protocol.cpp` | IPP 2.0 message format, request builder, response parser |
 | `include/pwg_raster.h` | PWG Raster format generation (PackBits compression) |
-| `src/system/pwg_raster.cpp` | PWG page header, 1bpp→8bpp conversion, scanline compression |
+| `src/label_printer/pwg_raster.cpp` | PWG page header, 1bpp→8bpp conversion, scanline compression |
 | `include/sheet_label_layout.h` | Sheet label template database + tiling engine |
-| `src/system/sheet_label_layout.cpp` | 10 Avery templates (A4 + Letter), page layout math |
+| `src/label_printer/sheet_label_layout.cpp` | 10 Avery templates (A4 + Letter), page layout math |
 
 ### Transport Backends
 
 | File | Transport |
 |------|-----------|
-| `src/system/brother_ql_printer.cpp` | Brother QL over TCP (network) |
-| `src/system/phomemo_printer.cpp` | Phomemo over USB (libusb detects, writes go to the `/dev/usb/lpN` node) |
-| `src/system/brother_ql_bt_printer.cpp` | Brother QL over BT Classic (RFCOMM) |
-| `src/system/phomemo_bt_printer.cpp` | Phomemo over BT Classic (RFCOMM) or BLE GATT |
-| `src/system/niimbot_bt_printer.cpp` | Niimbot over BLE GATT |
-| `src/system/makeid_bt_printer.cpp` | MakeID over BT Classic (RFCOMM) |
-| `src/system/ipp_printer.cpp` | IPP over HTTP POST (libhv, PWG Raster, sheet labels) |
+| `src/label_printer/brother_ql_printer.cpp` | Brother QL over TCP (network) |
+| `src/label_printer/phomemo_printer.cpp` | Phomemo over USB (libusb detects, writes go to the `/dev/usb/lpN` node) |
+| `src/label_printer/brother_ql_bt_printer.cpp` | Brother QL over BT Classic (RFCOMM) |
+| `src/label_printer/phomemo_bt_printer.cpp` | Phomemo over BT Classic (RFCOMM) or BLE GATT |
+| `src/label_printer/niimbot_bt_printer.cpp` | Niimbot over BLE GATT |
+| `src/label_printer/makeid_bt_printer.cpp` | MakeID over BT Classic (RFCOMM) |
+| `src/label_printer/ipp_printer.cpp` | IPP over HTTP POST (libhv, PWG Raster, sheet labels) |
 | `include/bt_print_utils.h` | Shared RFCOMM send helper (Brother + Phomemo BT) |
 | `include/bt_discovery_utils.h` | Brand detection table, BLE UUID matching |
 
@@ -71,7 +71,7 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 | File | Purpose |
 |------|---------|
 | `include/bluetooth_plugin.h` | C ABI for runtime-loaded BT plugin |
-| `include/bluetooth_loader.h` | `BluetoothLoader` singleton — dlopen wrapper |
+| `include/bluetooth_loader.h` | `BluetoothLoader` singleton - dlopen wrapper |
 | `src/bluetooth/bt_plugin.cpp` | Plugin core, sd-bus event loop |
 | `src/bluetooth/bt_discovery.cpp` | BlueZ D-Bus device discovery |
 | `src/bluetooth/bt_pairing.cpp` | BlueZ pairing, trust |
@@ -107,20 +107,20 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 - **DPI:** 203 (native)
 - **Connection initialization:**
   1. BLE GATT connect with 1-second settle delay (firmware may discard early writes)
-  2. `Connect` (0xC1) — printer-level session handshake that arms the thermal subsystem
+  2. `Connect` (0xC1) - printer-level session handshake that arms the thermal subsystem
   3. Read and log Connect response
 - **Print job sequence:**
-  1. `SetDensity` (0x21) — density 1-5
-  2. `SetLabelType` (0x23) — WithGaps/BlackMark/Continuous/Transparent
+  1. `SetDensity` (0x21) - density 1-5
+  2. `SetLabelType` (0x23) - WithGaps/BlackMark/Continuous/Transparent
   3. `PrintStart` (0x01)
-  4. `PrintClear` (0xF0) — required by D110 before PageStart
+  4. `PrintClear` (0xF0) - required by D110 before PageStart
   5. `PageStart` (0x03)
-  6. `SetPageSize` (0x13) — height + width as u16be
-  7. `SetQuantity` (0x15) — 1 copy (prevents D110 double-printing)
+  6. `SetPageSize` (0x13) - height + width as u16be
+  7. `SetQuantity` (0x15) - 1 copy (prevents D110 double-printing)
   8. Image rows: `PrintBitmapRow` (0x85) or `PrintEmptyRow` (0x84)
   9. `PageEnd` (0xE3)
   10. Poll `PrintStatus` (0xA3) until B3 response received
-  11. `PrintEnd` (0xF3) — sent at first B3 response to prevent auto-repeat
+  11. `PrintEnd` (0xF3) - sent at first B3 response to prevent auto-repeat
 - **Row encoding:** Per-row with 3-chunk or total black pixel count, repeat compression for identical consecutive rows
 - **Persistent connections:** BLE connection is kept alive across prints. Disconnect/reconnect causes blank output on the D110 unless the full initialization sequence (settle + Connect) is repeated.
 - **Models:** B21 (384px/48mm wide), D11/D110 (96px/12mm wide)
@@ -129,7 +129,7 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 
 - **Transport:** BT Classic RFCOMM (channel 1). Despite being a dual-mode BLE device, the E1 uses RFCOMM for print data transfer. Advertises as "YichipFPGA-XXXX" over Bluetooth.
 - **Protocol:** Custom binary frames with LZO1X-compressed bitmap data
-- **Frame format:** `[0x66 LEN_LO LEN_HI CMD PAYLOAD... CHECKSUM]` — checksum is negated sum
+- **Frame format:** `[0x66 LEN_LO LEN_HI CMD PAYLOAD... CHECKSUM]` - checksum is negated sum
 - **DPI:** 203 (native for E1, varies by model)
 - **Connection initialization:**
   1. RFCOMM connect to channel 1 (reuses existing connection if keepalive succeeds)
@@ -146,7 +146,7 @@ HelixScreen supports printing spool labels to thermal label printers via three t
 - **Response parsing:** 36-byte responses. byte[4] bits 0-5=error code (0 or 23=success), bit 6=resend, bit 7=wait. byte[35] bit 7=isPrinting, bits 5-6: 1=pause, 3=cancel
 - **LZO compression:** miniLZO compiled into BT plugin (`bt_lzo.cpp`), accessed via `BluetoothLoader::lzo_compress`. Falls back to raw data when plugin unavailable.
 - **Persistent connections:** Static globals + mutex, heartbeat liveness check via handshake poll
-- **Models:** E1 (also branded MakeID 2AUMQ-E1), L1, M1 — support 9mm, 12mm, and 16mm continuous tape (no die-cut labels)
+- **Models:** E1 (also branded MakeID 2AUMQ-E1), L1, M1 - support 9mm, 12mm, and 16mm continuous tape (no die-cut labels)
 - **Printhead:** 203 DPI, 96px width
 
 ## Brand Detection
@@ -164,18 +164,18 @@ struct PrinterBrand {
 ```
 
 Key helpers:
-- `find_brand(name)` — table lookup by name prefix
-- `is_brother_printer(name)` — Brother QL family
-- `is_niimbot_printer(name)` — Niimbot family (B21, D11, D110)
-- `is_makeid_printer(name)` — MakeID/Wewin family (E1, L1, M1)
-- `name_suggests_ble(name)` — device needs BLE transport
-- `is_label_printer_uuid(uuid)` — matches SPP, Phomemo BLE, Niimbot BLE, or MakeID service UUIDs
+- `find_brand(name)` - table lookup by name prefix
+- `is_brother_printer(name)` - Brother QL family
+- `is_niimbot_printer(name)` - Niimbot family (B21, D11, D110)
+- `is_makeid_printer(name)` - MakeID/Wewin family (E1, L1, M1)
+- `name_suggests_ble(name)` - device needs BLE transport
+- `is_label_printer_uuid(uuid)` - matches SPP, Phomemo BLE, Niimbot BLE, or MakeID service UUIDs
 
 ## Bluetooth Transport
 
 ### Plugin Architecture
 
-Bluetooth support is a runtime-loadable shared library (`libhelix-bluetooth.so`). Zero impact when BT hardware is absent — no libraries loaded, no threads started.
+Bluetooth support is a runtime-loadable shared library (`libhelix-bluetooth.so`). Zero impact when BT hardware is absent - no libraries loaded, no threads started.
 
 ```
 BluetoothLoader (dlopen) → libhelix-bluetooth.so (sd-bus, BlueZ D-Bus)
@@ -212,7 +212,7 @@ Each printer family defines its own label size table:
 
 ## Label Layouts
 
-`LabelRenderer::render()` (`src/system/label_renderer.cpp`) composes the label from the chosen
+`LabelRenderer::render()` (`src/label_printer/label_renderer.cpp`) composes the label from the chosen
 preset (`LabelPreset` in `include/label_printer.h`): `STANDARD`, `COMPACT` and `MINIMAL`,
 chosen in the label printer settings overlay (`ui_xml/label_printer_settings.xml`).
 
@@ -230,7 +230,7 @@ Every layout follows one reading order, because the label exists to be scanned a
 Untracked spools (id 0) have no QR payload and no number, so both are dropped and the remaining
 lines re-center rather than leaving a blank first line. `MINIMAL` is QR + number and nothing
 else, which would print a blank label for an untracked spool, so it falls back to COMPACT
-(`src/system/label_renderer.cpp`).
+(`src/label_printer/label_renderer.cpp`).
 
 Layout adapts to the physical stock:
 
@@ -241,7 +241,7 @@ Layout adapts to the physical stock:
 - The QR takes 40% of label width on STANDARD, 30% on COMPACT, both capped
   (`qr_max` 250 / 200 px) and shrunk further on narrow stock.
 - On `MINIMAL` the number scales to fill whatever space the QR leaves, bounded by
-  `ID_MIN_SCALE`/`ID_MAX_SCALE` (3..12), placed beside the QR when it stays legible there,
+  `kIdMinScale`/`kIdMaxScale` (3..12), placed beside the QR when it stays legible there,
   below otherwise.
 
 ## Testing
@@ -254,9 +254,9 @@ Layout adapts to the physical stock:
 ## Adding a New Printer Protocol
 
 1. Create `include/<brand>_protocol.h` with pure packet/raster building functions
-2. Create `src/system/<brand>_protocol.cpp` with implementation
+2. Create `src/label_printer/<brand>_protocol.cpp` with implementation
 3. Create `include/<brand>_bt_printer.h` implementing `ILabelPrinter`
-4. Create `src/system/<brand>_bt_printer.cpp` with BLE/RFCOMM transport
-5. Add brand entries to `KNOWN_BRANDS[]` in `bt_discovery_utils.h`
+4. Create `src/label_printer/<brand>_bt_printer.cpp` with BLE/RFCOMM transport
+5. Add brand entries to `kKnownBrands[]` in `bt_discovery_utils.h`
 6. Add routing in `label_printer_utils.cpp` (both size selection and print dispatch)
 7. Add unit tests for protocol in `tests/unit/test_<brand>_protocol.cpp`

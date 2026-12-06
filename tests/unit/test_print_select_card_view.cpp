@@ -14,6 +14,7 @@
 #include "ui_virtual_list.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/scoped_pointer_indev.h"
 #include "lvgl/src/display/lv_display_private.h" // inv_areas
 #include "lvgl/src/misc/lv_area_private.h"       // lv_area_is_in
 
@@ -27,73 +28,31 @@
 
 using helix::ui::PrintSelectCardView;
 
-// ============================================================================
-// is_placeholder_thumbnail
-// ============================================================================
+// Thumbnail paths
 
-TEST_CASE("CardView: is_placeholder_thumbnail treats empty path as placeholder",
-          "[ui][card_view]") {
-    REQUIRE(PrintSelectCardView::is_placeholder_thumbnail(""));
-}
-
-TEST_CASE("CardView: is_placeholder_thumbnail rejects real paths", "[ui][card_view]") {
-    REQUIRE_FALSE(PrintSelectCardView::is_placeholder_thumbnail(
+TEST_CASE("CardView: is_placeholder_thumbnail means an empty path", "[ui][card_view]") {
+    CHECK(PrintSelectCardView::is_placeholder_thumbnail(""));
+    CHECK_FALSE(PrintSelectCardView::is_placeholder_thumbnail(
         "A:/home/user/.cache/helix/abc123_160x160_ARGB8888.bin"));
-    REQUIRE_FALSE(PrintSelectCardView::is_placeholder_thumbnail("A:/tmp/thumb.png"));
+    CHECK_FALSE(PrintSelectCardView::is_placeholder_thumbnail("A:/tmp/thumb.png"));
 }
 
-// ============================================================================
-// has_real_thumbnail
-// ============================================================================
-
-TEST_CASE("CardView: has_real_thumbnail returns false for empty path", "[ui][card_view]") {
-    REQUIRE_FALSE(PrintSelectCardView::has_real_thumbnail(""));
-}
-
-TEST_CASE("CardView: has_real_thumbnail returns false for nonexistent file", "[ui][card_view]") {
-    REQUIRE_FALSE(
+TEST_CASE("CardView: has_real_thumbnail finds a file, with or without the A: prefix",
+          "[ui][card_view]") {
+    CHECK_FALSE(PrintSelectCardView::has_real_thumbnail(""));
+    CHECK_FALSE(
         PrintSelectCardView::has_real_thumbnail("A:/tmp/does_not_exist_helix_test_thumb.bin"));
-}
 
-TEST_CASE("CardView: has_real_thumbnail with A: prefix finds existing file", "[ui][card_view]") {
-    // Create a temporary file to test against
-    auto tmp = std::filesystem::temp_directory_path() / "helix_test_thumb.bin";
-    {
-        std::ofstream out(tmp);
-        out << "test";
-    }
-
-    REQUIRE(PrintSelectCardView::has_real_thumbnail("A:" + tmp.string()));
+    const auto tmp = std::filesystem::temp_directory_path() / "helix_test_thumb.bin";
+    std::ofstream(tmp) << "test";
+    CHECK(PrintSelectCardView::has_real_thumbnail("A:" + tmp.string()));
+    CHECK(PrintSelectCardView::has_real_thumbnail(tmp.string()));
 
     std::filesystem::remove(tmp);
+    CHECK_FALSE(PrintSelectCardView::has_real_thumbnail("A:" + tmp.string()));
 }
 
-TEST_CASE("CardView: has_real_thumbnail without A: prefix finds existing file", "[ui][card_view]") {
-    auto tmp = std::filesystem::temp_directory_path() / "helix_test_thumb2.bin";
-    {
-        std::ofstream out(tmp);
-        out << "test";
-    }
-
-    REQUIRE(PrintSelectCardView::has_real_thumbnail(tmp.string()));
-
-    std::filesystem::remove(tmp);
-}
-
-TEST_CASE("CardView: has_real_thumbnail returns false after file deleted", "[ui][card_view]") {
-    auto tmp = std::filesystem::temp_directory_path() / "helix_test_thumb3.bin";
-    {
-        std::ofstream out(tmp);
-        out << "test";
-    }
-    std::filesystem::remove(tmp);
-
-    REQUIRE_FALSE(PrintSelectCardView::has_real_thumbnail("A:" + tmp.string()));
-}
-
-// ============================================================================
 // Card pool sizing
-// ============================================================================
 
 namespace {
 
@@ -111,12 +70,35 @@ size_t window_cards(lv_obj_t* container, const CardDimensions& dims, int file_co
     const int rows = (file_count + dims.num_columns - 1) / dims.num_columns;
     const auto w =
         helix::ui::compute_window(lv_obj_get_scroll_y(container), lv_obj_get_height(container),
-                                  stride, rows, PrintSelectCardView::BUFFER_ROWS);
+                                  stride, rows, PrintSelectCardView::kBufferRows);
     return static_cast<size_t>(std::min(file_count, w.last * dims.num_columns) -
                                w.first * dims.num_columns);
 }
 
 } // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture, "CardView: a refresh skips a deleted pool card",
+                 "[ui][card_view][print_select]") {
+    lv_obj_t* container = lv_obj_create(test_screen());
+    lv_obj_set_size(container, 700, 400);
+    lv_obj_set_flex_flow(container, LV_FLEX_FLOW_ROW_WRAP);
+
+    PrintSelectCardView view;
+    REQUIRE(view.setup(container, [](size_t) {}, nullptr));
+    const CardDimensions dims{4, 2, 160, 200};
+    auto files = make_files(8);
+    view.populate(files, dims);
+    REQUIRE(view.pool_size() > 1);
+
+    // Child 0 is the leading spacer.
+    lv_obj_t* doomed = lv_obj_get_child(container, 1);
+    lv_obj_t* survivor = lv_obj_get_child(container, 2);
+    lv_obj_delete(doomed);
+    view.refresh_content(files, dims);
+
+    CHECK_FALSE(lv_obj_is_hidden(survivor));
+    view.cleanup();
+}
 
 TEST_CASE_METHOD(LVGLUITestFixture, "CardView: the pool holds the visible window, not a fixed 24",
                  "[ui][card_view][print_select]") {
@@ -145,8 +127,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "CardView: the pool holds the visible window
     // Shown cards are exactly the window; the two spacers are never hidden.
     int shown = 0;
     for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
-        if (!lv_obj_has_flag(lv_obj_get_child(container, static_cast<int32_t>(i)),
-                             LV_OBJ_FLAG_HIDDEN)) {
+        if (!lv_obj_is_hidden(lv_obj_get_child(container, static_cast<int32_t>(i)))) {
             ++shown;
         }
     }
@@ -184,7 +165,7 @@ TEST_CASE_METHOD(
     REQUIRE(gradient != nullptr);
     const auto* buf = static_cast<const lv_draw_buf_t*>(lv_image_get_src(gradient));
     REQUIRE(buf != nullptr);
-    CHECK(buf->header.cf == (graded ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_NATIVE));
+    CHECK(buf->header.cf == (graded ? LV_COLOR_FORMAT_ARGB8888 : LV_COLOR_FORMAT_DEFAULT));
 
     view.cleanup();
     lv_obj_delete(page);
@@ -203,7 +184,7 @@ std::string fixture_path(const char* name) {
 std::string card_thumb_src(lv_obj_t* container, size_t file_index) {
     for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
         lv_obj_t* card = lv_obj_get_child(container, static_cast<int32_t>(i));
-        if (lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN) ||
+        if (lv_obj_is_hidden(card) ||
             reinterpret_cast<size_t>(lv_obj_get_user_data(card)) != file_index) {
             continue;
         }
@@ -271,12 +252,12 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
         const auto w =
             helix::ui::compute_window(lv_obj_get_scroll_y(container), lv_obj_get_height(container),
-                                      stride, 15, PrintSelectCardView::BUFFER_ROWS);
+                                      stride, 15, PrintSelectCardView::kBufferRows);
         int expect = w.first * dims.num_columns;
         for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
             lv_obj_t* card = lv_obj_get_child(container, static_cast<int32_t>(i));
             lv_obj_t* label = lv_obj_find_by_name(card, "filename_label");
-            if (!label || lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN))
+            if (!label || lv_obj_is_hidden(card))
                 continue;
             CHECK(std::string(lv_label_get_text(label)) == "file_" + std::to_string(expect));
             ++expect;
@@ -308,7 +289,7 @@ void lend_prebuild_ticks(const PrintSelectCardView& view) {
 lv_obj_t* card_for(lv_obj_t* container, size_t file_index) {
     for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
         lv_obj_t* card = lv_obj_get_child(container, static_cast<int32_t>(i));
-        if (!lv_obj_has_flag(card, LV_OBJ_FLAG_HIDDEN) &&
+        if (!lv_obj_is_hidden(card) &&
             reinterpret_cast<size_t>(lv_obj_get_user_data(card)) == file_index) {
             return card;
         }
@@ -586,5 +567,56 @@ TEST_CASE_METHOD(LVGLUITestFixture, "CardView: a stopped prebuild builds no more
         process_lvgl(120);
     }
     CHECK(view.pool_size() == 0);
+    lv_obj_delete(container);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "CardView: a held file opens its hold action, a slow tap on a folder opens it",
+                 "[ui][card_view][print_select][tap_hold]") {
+    lv_obj_t* container = lv_obj_create(test_screen());
+    lv_obj_set_size(container, 700, 400);
+    lv_obj_set_flex_flow(container, LV_FLEX_FLOW_ROW_WRAP);
+
+    std::vector<size_t> taps;
+    std::vector<size_t> holds;
+    PrintSelectCardView view;
+    REQUIRE(view.setup(container, [&taps](size_t i) { taps.push_back(i); }, nullptr));
+    view.set_on_file_long_press([&holds](size_t i) { holds.push_back(i); });
+    const CardDimensions dims{4, 2, 160, 200};
+    auto files = make_files(8);
+    files[2].is_dir = true;
+    view.populate(files, dims);
+    lv_obj_update_layout(test_screen());
+
+    lv_obj_t* card = card_for(container, 1);
+    REQUIRE(card != nullptr);
+    lv_area_t a;
+    lv_obj_get_coords(card, &a);
+    const int x = (a.x1 + a.x2) / 2, y = (a.y1 + a.y2) / 2;
+    helix_test::ScopedPointerIndev finger;
+
+    finger.press(x, y);
+    finger.hold(finger.long_press_hold_ms());
+    finger.release(x, y);
+    CHECK(holds == std::vector<size_t>{1});
+    CHECK(taps.empty());
+
+    finger.press(x, y);
+    finger.release(x, y);
+    CHECK(taps == std::vector<size_t>{1});
+    CHECK(holds.size() == 1);
+
+    // A folder has no hold action, so a slow tap on it still opens it.
+    lv_obj_t* folder = card_for(container, 2);
+    REQUIRE(folder != nullptr);
+    lv_obj_get_coords(folder, &a);
+    const int fx = (a.x1 + a.x2) / 2, fy = (a.y1 + a.y2) / 2;
+    finger.press(fx, fy);
+    finger.hold(600);
+    finger.release(fx, fy);
+    CHECK(taps == std::vector<size_t>{1, 2});
+    CHECK(holds.size() == 1);
+
+    view.cleanup();
     lv_obj_delete(container);
 }

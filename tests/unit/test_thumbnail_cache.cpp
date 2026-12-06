@@ -148,7 +148,7 @@ TEST_CASE("ThumbnailCache size management", "[assets][cache]") {
     ThumbnailCache& cache = get_thumbnail_cache();
 
     SECTION("get_max_size returns positive value") {
-        REQUIRE(cache.get_max_size() >= ThumbnailCache::MIN_CACHE_SIZE);
+        REQUIRE(cache.get_max_size() >= ThumbnailCache::kMinCacheSize);
     }
 
     SECTION("set_max_size updates the limit") {
@@ -497,8 +497,7 @@ TEST_CASE("ThumbnailCache respects HELIX_CACHE_DIR via get_helix_cache_dir", "[a
     std::string orig_val = orig ? orig : "";
     bool had_orig = (orig != nullptr);
 
-    std::string tmpdir = std::string("/tmp/helix_test_thumb_env_") +
-                         std::to_string(static_cast<unsigned long>(time(nullptr)));
+    std::string tmpdir = helix::test::unique_temp_dir("helix_thumb_env");
     std::filesystem::create_directories(tmpdir);
 
     setenv("HELIX_CACHE_DIR", tmpdir.c_str(), 1);

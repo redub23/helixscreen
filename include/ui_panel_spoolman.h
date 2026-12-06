@@ -9,9 +9,10 @@
 #include "ui_spoolman_edit_modal.h"
 #include "ui_spoolman_list_view.h"
 
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "overlay_base.h"
 #include "spoolman_types.h" // For SpoolInfo
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
 #include <memory>
@@ -59,6 +60,9 @@ class SpoolmanPanel : public OverlayBase {
     const char* xml_component() const override {
         return "spoolman_panel";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
     // === Lifecycle hooks ===
     void on_activate() override;
@@ -81,12 +85,14 @@ class SpoolmanPanel : public OverlayBase {
     // ========== UI Widget Pointers ==========
     lv_obj_t* spool_list_ = nullptr;
 
+    void on_ui_destroyed() override;
+
     // ========== State ==========
     std::vector<SpoolInfo> cached_spools_;
     std::vector<SpoolInfo> filtered_spools_; ///< Filtered view of cached_spools_
     int active_spool_id_ = -1;
+    std::string currency_; ///< Spoolman's currency code, for the spool menu's price line
 
-    // ========== Search ==========
     std::string search_query_;
     std::string selected_location_;           ///< Currently selected location filter ("" = All)
     bool updating_location_dropdown_ = false; ///< Guard against dropdown event feedback loop
@@ -96,10 +102,11 @@ class SpoolmanPanel : public OverlayBase {
     helix::ui::SpoolmanListView list_view_;
     bool preserve_scroll_ = false; ///< Preserve scroll position on next populate
 
-    // ========== Subjects ==========
-    SubjectManager subjects_;            ///< RAII subject manager
-    lv_subject_t panel_state_subject_{}; ///< Panel display state (loading/empty/spools)
-    lv_subject_t header_title_subject_{};
+    SubjectManager subjects_;              ///< RAII subject manager
+    helix::Subject panel_state_subject_{}; ///< Panel display state (loading/empty/spools)
+    helix::Subject header_title_subject_{};
+    /// 1 = the location filter is offered: at least one spool names a location.
+    helix::Subject location_filter_shown_subject_{};
     char header_title_buf_[64];
 
     // ========== Private Methods ==========
@@ -117,7 +124,7 @@ class SpoolmanPanel : public OverlayBase {
     void show_spool_list();
     void update_spool_count();
 
-    void handle_spool_clicked(lv_obj_t* row, lv_point_t click_pt);
+    void handle_spool_clicked(lv_obj_t* row);
     void handle_context_action(helix::ui::SpoolmanContextMenu::MenuAction action, int spool_id);
     void set_active_spool(int spool_id);
     void duplicate_spool(int spool_id);
@@ -133,7 +140,6 @@ class SpoolmanPanel : public OverlayBase {
     void print_label_for_spool(int spool_id);
 #endif
 
-    // === Context Menu ===
     helix::ui::SpoolmanContextMenu context_menu_;
     helix::ui::SpoolEditModal edit_modal_;
 
@@ -145,9 +151,7 @@ class SpoolmanPanel : public OverlayBase {
     static void on_scroll(lv_event_t* e);
 };
 
-// ============================================================================
 // Global Instance Accessors
-// ============================================================================
 
 /**
  * @brief Get global SpoolmanPanel instance

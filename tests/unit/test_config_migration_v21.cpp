@@ -19,73 +19,23 @@
 // HELIX_CONFIG_DIR keeps backup-restore search paths inside the temp dir.
 
 #include "config.h"
-#include "test_helpers/unique_temp_dir.h"
+#include "test_helpers/config_migration_fixture.h"
 
 #include <algorithm>
-#include <cstdlib>
-#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
 
-namespace fs = std::filesystem;
 using namespace helix;
 
 namespace {
 
-class MigrationV21Fixture {
+class MigrationV21Fixture : public helix::test::ConfigMigrationFixture {
   protected:
-    Config config;
-    std::string temp_dir;
-    std::string config_path;
-    std::string saved_config_dir_;
-    bool had_config_dir_ = false;
-
-    void SetUp() {
-        temp_dir = helix::test::unique_temp_dir("helix_migration_v21_test");
-        fs::remove_all(temp_dir);
-        fs::create_directories(temp_dir);
-
-        if (const char* prev = std::getenv("HELIX_CONFIG_DIR")) {
-            saved_config_dir_ = prev;
-            had_config_dir_ = true;
-        }
-        setenv("HELIX_CONFIG_DIR", temp_dir.c_str(), 1);
-
-        config_path = temp_dir + "/settings.json";
-    }
-
-    void TearDown() {
-        fs::remove_all(temp_dir);
-        if (had_config_dir_) {
-            setenv("HELIX_CONFIG_DIR", saved_config_dir_.c_str(), 1);
-        } else {
-            unsetenv("HELIX_CONFIG_DIR");
-        }
-        config.clear_path();
-    }
-
-    /// Write a settings.json, then init Config from it so the real versioned
-    /// migrations run.
-    void write_and_init(const json& contents) {
-        std::ofstream f(config_path);
-        f << contents.dump(2);
-        f.close();
-        config.init(config_path);
-    }
-
     static std::string p(const char* printer, const std::string& leaf) {
         return std::string("/printers/") + printer + "/" + leaf;
-    }
-
-  public:
-    MigrationV21Fixture() {
-        SetUp();
-    }
-    ~MigrationV21Fixture() {
-        TearDown();
     }
 };
 
@@ -127,7 +77,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                  "[config][migration]") {
     write_and_init(v20_two_printers());
 
-    REQUIRE(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+    REQUIRE(config.get<int>("/config_version") == kCurrentConfigVersion);
 
     // 1. toolhead_style copied to EVERY printer, root key retired.
     CHECK(config.get<int>(p("voronv2", "appearance/toolhead_style"), -1) == 5);
@@ -280,7 +230,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                  "[config][migration]") {
     // A config that is already v21 must not have its per-printer values
     // clobbered by a stale root key, nor its scanner node re-collapsed.
-    json v21 = {{"config_version", CURRENT_CONFIG_VERSION},
+    json v21 = {{"config_version", kCurrentConfigVersion},
                 {"active_printer_id", "voronv2"},
                 {"appearance", {{"toolhead_style", 7}}}, // stale leftover; must be ignored
                 {"scanner", {{"keymap", "qwerty"}}},
@@ -332,7 +282,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                     {"appearance", {{"toolhead_style", 4}}},
                     {"detection", {{"policy_u1", 0}}}};
         REQUIRE_NOTHROW(write_and_init(v20));
-        CHECK(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+        CHECK(config.get<int>("/config_version") == kCurrentConfigVersion);
         // Nothing to fan out into, so the root values are kept for a later boot.
         CHECK(config.get<int>("/appearance/toolhead_style", -1) == 4);
     }
@@ -342,7 +292,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                     {"active_printer_id", "voronv2"},
                     {"printers", {{"voronv2", {{"moonraker_host", "192.168.1.112"}}}}}};
         REQUIRE_NOTHROW(write_and_init(v20));
-        CHECK(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+        CHECK(config.get<int>("/config_version") == kCurrentConfigVersion);
         CHECK_FALSE(config.exists("/scanner/keymap"));
         CHECK_FALSE(config.exists(p("voronv2", "appearance/toolhead_style")));
     }
@@ -354,7 +304,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                     {"detection", {{"policy_u1", nullptr}}},
                     {"printers", {{"voronv2", {{"scanner", {{"keymap", nullptr}}}}}}}};
         REQUIRE_NOTHROW(write_and_init(v20));
-        CHECK(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+        CHECK(config.get<int>("/config_version") == kCurrentConfigVersion);
         // A null is "absent", so nothing is copied and no null is propagated.
         CHECK_FALSE(config.exists(p("voronv2", "appearance/toolhead_style")));
         CHECK_FALSE(config.exists("/scanner/keymap"));
@@ -366,7 +316,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                     {"appearance", {{"toolhead_style", 4}}},
                     {"printers", json::array({"voronv2"})}};
         REQUIRE_NOTHROW(write_and_init(v20));
-        CHECK(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+        CHECK(config.get<int>("/config_version") == kCurrentConfigVersion);
     }
 
     SECTION("wrong-typed nodes where objects are expected") {
@@ -378,7 +328,7 @@ TEST_CASE_METHOD(MigrationV21Fixture,
                     {"detection", 42},
                     {"printers", {{"voronv2", {{"scanner", "not-an-object"}}}}}};
         REQUIRE_NOTHROW(write_and_init(v20));
-        CHECK(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+        CHECK(config.get<int>("/config_version") == kCurrentConfigVersion);
         // The junk scanner node is dropped along with the well-formed ones.
         CHECK_FALSE(config.exists(p("voronv2", "scanner")));
     }

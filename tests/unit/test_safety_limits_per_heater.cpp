@@ -31,7 +31,6 @@
  */
 
 #include "ui_panel_filament.h"
-#include "ui_update_queue.h"
 
 #include "../../src/api/moonraker_api_internal.h"
 #include "../lvgl_test_fixture.h"
@@ -40,6 +39,7 @@
 #include "../test_helpers/update_queue_test_access.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_types.h"
@@ -61,7 +61,7 @@ using moonraker_internal::is_safe_temperature;
 namespace {
 
 /// A 290C hotend and a 120C bed - the shape of nearly every real printer, and
-/// both below the 400C default that used to win.
+/// both below the 400C default, which must not win.
 SafetyLimits typical_printer() {
     SafetyLimits limits;
     limits.heater_max_temp_celsius["extruder"] = 290.0;
@@ -255,7 +255,7 @@ struct KeypadCeilingFixture {
         // subjects that died here (#1166, #1146). Drain before each owner dies.
         drain_update_queue();
         // The panel goes first, while the subjects it observes are still alive:
-        // an ObserverGuard whose subject already died skips lv_observer_remove().
+        // an ObserverGuard whose subject already died skips lv_observer_delete().
         panel.reset();
         helix::PanelWidgetManager::instance().clear_shared_resources();
         drain_update_queue();
@@ -273,18 +273,20 @@ struct KeypadCeilingFixture {
             if (helix::ui::UpdateQueueTestAccess::queue_empty(queue)) {
                 break;
             }
-            helix::ui::UpdateQueueTestAccess::drain_all(queue);
+            queue.drain_until_empty();
         }
     }
 
+    /// The ceiling every heater keypad is handed (the temperature graph's,
+    /// the thermistor tile's), asked of the printer's controller.
     float ceiling(helix::HeaterType type, int fallback) {
-        return helix::ui::FilamentPanelTestAccess::keypad_max_for(*panel, type, fallback);
+        return helix::keypad_ceiling(controller.get(), type, static_cast<float>(fallback));
     }
 };
 
 } // namespace
 
-TEST_CASE("A configured heater max beats the panel's compiled-in fallback",
+TEST_CASE("A configured heater max beats a surface's compiled-in fallback",
           "[safety_limits][1355]") {
     KeypadCeilingFixture f;
     using helix::HeaterType;
@@ -293,7 +295,7 @@ TEST_CASE("A configured heater max beats the panel's compiled-in fallback",
     TemperatureControllerTestAccess::set_max(*f.controller, HeaterType::Bed, 120);
     TemperatureControllerTestAccess::set_max(*f.controller, HeaterType::Chamber, 60);
 
-    // 150 is the member the panel used to hand the keypad unconditionally.
+    // 150 stands for a surface's compiled-in fallback.
     REQUIRE(f.ceiling(HeaterType::Bed, 150) == 120.0f);
     REQUIRE(f.ceiling(HeaterType::Chamber, 150) == 60.0f);
 }
@@ -304,7 +306,7 @@ TEST_CASE("An unknown heater max leaves the keypad on the heater default",
     using helix::HeaterType;
 
     // Nothing fetched, so keypad_range() reports the heater's own default (350
-    // for the nozzle) rather than the panel's 500 member or a zero.
+    // for the nozzle) rather than the 500 fallback or a zero.
     const float nozzle = f.ceiling(HeaterType::Nozzle, 500);
     REQUIRE(nozzle > 0.0f);
     REQUIRE(nozzle == 350.0f);
@@ -326,8 +328,8 @@ TEST_CASE("An unknown heater max leaves the keypad on the heater default",
 
 namespace {
 
-constexpr double HOTEND_MAX_TEMP = 290.0;   ///< The reported machine: below the 400 default.
-constexpr double MOCK_BED_MAX_TEMP = 120.0; ///< What the mock hardcodes for heater_bed.
+constexpr double HOTEND_MAX_TEMP = 290.0; ///< The reported machine: below the 400 default.
+constexpr double kMockBedMaxTemp = 120.0; ///< What the mock hardcodes for heater_bed.
 
 class ParseFixture : public LVGLTestFixture {
   public:
@@ -374,7 +376,7 @@ TEST_CASE("The config parse adopts a hotend ceiling below the compiled default",
 
     // The whole bug in one assertion: 290 < 400, and widen-only threw it away.
     REQUIRE(limits.max_temp_for("extruder") == HOTEND_MAX_TEMP);
-    REQUIRE(limits.max_temp_for("heater_bed") == MOCK_BED_MAX_TEMP);
+    REQUIRE(limits.max_temp_for("heater_bed") == kMockBedMaxTemp);
 }
 
 TEST_CASE("The parse leaves the global ceiling permissive", "[safety_limits][1355]") {

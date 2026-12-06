@@ -8,10 +8,13 @@
 // 1. Used frequently across many translation units
 // 2. Rarely change (external libraries, stable APIs)
 // 3. Heavy to parse (LVGL, STL containers)
+// spdlog and nlohmann json are heavy too, but a source that logs or builds a json
+// includes them itself, and one that does neither should not pay to parse them.
 
 #pragma once
 
 // LVGL core headers
+#include "helix_features.h"
 #include "lvgl/lvgl.h"
 
 // Helix XML engine (extracted from LVGL, standalone since v9.5 removed XML)
@@ -32,12 +35,3 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-// spdlog (used in nearly every file)
-#include "spdlog/fmt/fmt.h"
-#include "spdlog/spdlog.h"
-
-// nlohmann JSON (via libhv) — included transitively by 100+ files through
-// printer_state.h, tool_state.h, sensor_state.h, etc. Heavy template library
-// that benefits significantly from precompilation.
-#include "hv/json.hpp"

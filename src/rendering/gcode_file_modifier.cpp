@@ -4,19 +4,23 @@
 #include "gcode_file_modifier.h"
 
 #include "app_globals.h"
+#include "core/file_io.h"
+#include "core/text_io.h"
 #include "gcode_streaming_config.h"
 #include "helix_fs.h"
 #include "helix_regex.h"
-#include "text_io.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string_view>
 #include <unordered_map>
 
 namespace helix {
@@ -34,9 +38,25 @@ std::vector<std::string> split_lines(std::string_view text) {
 
 } // namespace
 
-// ============================================================================
 // GCodeFileModifier implementation
-// ============================================================================
+
+namespace {
+
+/// @p a and @p b with surrounding whitespace (and a CR) ignored.
+bool same_line(std::string_view a, std::string_view b) {
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
+            s.remove_prefix(1);
+        }
+        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
+            s.remove_suffix(1);
+        }
+        return s;
+    };
+    return trim(a) == trim(b);
+}
+
+} // namespace
 
 void GCodeFileModifier::add_modification(Modification mod) {
     modifications_.push_back(std::move(mod));
@@ -78,6 +98,12 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
         return;
     }
 
+    if (!mod.expected_line.empty() && !same_line(lines[idx], mod.expected_line)) {
+        result.error_message =
+            "line " + std::to_string(mod.line_number) + " is not the line the scan found there";
+        return;
+    }
+
     size_t end_idx = (mod.end_line_number > 0) ? mod.end_line_number - 1 : idx;
     if (end_idx >= lines.size()) {
         end_idx = lines.size() - 1;
@@ -85,9 +111,7 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
 
     switch (mod.type) {
     case ModificationType::COMMENT_OUT: {
-        // Comment out from idx to end_idx (inclusive)
         for (size_t i = idx; i <= end_idx; ++i) {
-            // Skip if already a comment
             if (!lines[i].empty() && lines[i][0] == ';') {
                 continue;
             }
@@ -100,7 +124,6 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
     }
 
     case ModificationType::DELETE: {
-        // Delete from idx to end_idx (inclusive)
         size_t count = end_idx - idx + 1;
         lines.erase(lines.begin() + static_cast<long>(idx),
                     lines.begin() + static_cast<long>(end_idx + 1));
@@ -111,10 +134,8 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
     }
 
     case ModificationType::INJECT_BEFORE: {
-        // Split the gcode to inject into lines
         std::vector<std::string> new_lines = split_lines(mod.gcode);
 
-        // Insert before idx
         lines.insert(lines.begin() + static_cast<long>(idx), new_lines.begin(), new_lines.end());
         result.lines_added += new_lines.size();
         spdlog::debug("[GCodeFileModifier] Injected {} lines before line {}", new_lines.size(),
@@ -123,10 +144,8 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
     }
 
     case ModificationType::INJECT_AFTER: {
-        // Split the gcode to inject into lines
         std::vector<std::string> new_lines = split_lines(mod.gcode);
 
-        // Insert after idx (at idx+1)
         lines.insert(lines.begin() + static_cast<long>(idx + 1), new_lines.begin(),
                      new_lines.end());
         result.lines_added += new_lines.size();
@@ -136,17 +155,13 @@ void GCodeFileModifier::apply_single_modification(std::vector<std::string>& line
     }
 
     case ModificationType::REPLACE: {
-        // Replace lines from idx to end_idx with new gcode
         size_t count = end_idx - idx + 1;
 
-        // Split the replacement gcode into lines
         std::vector<std::string> new_lines = split_lines(mod.gcode);
 
-        // Erase old lines
         lines.erase(lines.begin() + static_cast<long>(idx),
                     lines.begin() + static_cast<long>(end_idx + 1));
 
-        // Insert new lines
         lines.insert(lines.begin() + static_cast<long>(idx), new_lines.begin(), new_lines.end());
 
         result.lines_removed += count;
@@ -164,19 +179,15 @@ std::string GCodeFileModifier::apply_to_content(const std::string& content) {
         return content;
     }
 
-    // Split content into lines
     std::vector<std::string> lines = split_lines(content);
 
-    // Sort modifications by line number (descending)
     sort_modifications();
 
-    // Apply each modification
     ModificationResult result;
     for (const auto& mod : modifications_) {
         apply_single_modification(lines, mod, result);
     }
 
-    // Join lines back together
     std::string out;
     for (size_t i = 0; i < lines.size(); ++i) {
         out += lines[i];
@@ -212,7 +223,6 @@ ModificationResult GCodeFileModifier::apply(const std::string& filepath) {
 ModificationResult GCodeFileModifier::apply_buffered(const std::string& filepath) {
     ModificationResult result;
 
-    // Read original file
     helix::text_io::LineReader infile(filepath);
     if (!infile) {
         result.success = false;
@@ -221,12 +231,13 @@ ModificationResult GCodeFileModifier::apply_buffered(const std::string& filepath
         return result;
     }
 
-    // Read all lines
     std::vector<std::string> lines;
     std::string line;
+    bool ended_with_newline = false;
     while (infile.next(line)) {
         lines.push_back(line);
         result.original_size += line.size() + 1; // +1 for newline
+        ended_with_newline = infile.last_had_delimiter();
     }
 
     spdlog::info("[GCodeFileModifier] Loaded {} lines ({} bytes) from {}", lines.size(),
@@ -246,7 +257,7 @@ ModificationResult GCodeFileModifier::apply_buffered(const std::string& filepath
 
         for (size_t i = 0; i < lines.size(); ++i) {
             helix::text_io::write_all(outfile.get(), lines[i]);
-            if (i + 1 < lines.size()) {
+            if (i + 1 < lines.size() || ended_with_newline) {
                 std::fputc('\n', outfile.get());
             }
         }
@@ -254,21 +265,23 @@ ModificationResult GCodeFileModifier::apply_buffered(const std::string& filepath
         return result;
     }
 
-    // Sort modifications by line number (descending)
     sort_modifications();
 
     spdlog::info("[GCodeFileModifier] Applying {} modifications (buffered mode)",
                  modifications_.size());
 
-    // Apply each modification
     for (const auto& mod : modifications_) {
         apply_single_modification(lines, mod, result);
     }
+    if (!result.error_message.empty()) {
+        result.success = false;
+        spdlog::error("[GCodeFileModifier] Refusing to rewrite {}: {}", filepath,
+                      result.error_message);
+        return result;
+    }
 
-    // Generate temp file path
     result.modified_path = generate_temp_path(filepath);
 
-    // Write modified file
     auto outfile = helix::text_io::open_file(result.modified_path, "wb");
     if (!outfile) {
         result.success = false;
@@ -280,7 +293,7 @@ ModificationResult GCodeFileModifier::apply_buffered(const std::string& filepath
     for (size_t i = 0; i < lines.size(); ++i) {
         helix::text_io::write_all(outfile.get(), lines[i]);
         result.modified_size += lines[i].size();
-        if (i + 1 < lines.size()) {
+        if (i + 1 < lines.size() || ended_with_newline) {
             std::fputc('\n', outfile.get());
             result.modified_size++;
         }
@@ -312,7 +325,6 @@ std::unordered_map<size_t, Modification> GCodeFileModifier::build_streaming_look
         }
 
         for (size_t line = mod.line_number; line <= end_line; ++line) {
-            // Create a modified copy for each line in the range
             Modification line_mod = mod;
             line_mod.line_number = line;
             line_mod.end_line_number = 0; // Reset to single-line for streaming
@@ -326,7 +338,6 @@ std::unordered_map<size_t, Modification> GCodeFileModifier::build_streaming_look
 ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepath) {
     ModificationResult result;
 
-    // Open input file
     helix::text_io::LineReader infile(filepath);
     if (!infile) {
         result.success = false;
@@ -335,10 +346,8 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
         return result;
     }
 
-    // Generate output path
     result.modified_path = generate_temp_path(filepath);
 
-    // Open output file
     auto outfile = helix::text_io::open_file(result.modified_path, "wb");
     if (!outfile) {
         result.success = false;
@@ -353,23 +362,33 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
     spdlog::info("[GCodeFileModifier] Processing file in streaming mode ({} modifications)",
                  modifications_.size());
 
-    // Process line by line
     std::string line;
     size_t line_number = 0;
     bool first_line = true;
+    bool ended_with_newline = false;
 
     while (infile.next(line)) {
         line_number++;
         result.original_size += line.size() + 1;
+        ended_with_newline = infile.last_had_delimiter();
 
-        // Check if this line has a modification
         auto it = lookup.find(line_number);
         if (it != lookup.end()) {
             const auto& mod = it->second;
 
+            if (!mod.expected_line.empty() && !same_line(line, mod.expected_line)) {
+                helix::text_io::close(outfile);
+                std::remove(result.modified_path.c_str());
+                result.success = false;
+                result.error_message =
+                    "line " + std::to_string(line_number) + " is not the line the scan found there";
+                spdlog::error("[GCodeFileModifier] Refusing to rewrite {}: {}", filepath,
+                              result.error_message);
+                return result;
+            }
+
             switch (mod.type) {
             case ModificationType::COMMENT_OUT: {
-                // Skip if already a comment
                 if (!line.empty() && line[0] == ';') {
                     if (!first_line)
                         std::fputc('\n', outfile.get());
@@ -394,7 +413,6 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
             }
 
             case ModificationType::INJECT_BEFORE: {
-                // Write injected content first
                 for (std::string_view inject_line : helix::text_io::lines(mod.gcode)) {
                     if (!first_line)
                         std::fputc('\n', outfile.get());
@@ -403,7 +421,6 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
                     result.lines_added++;
                     first_line = false;
                 }
-                // Then write the original line
                 if (!first_line)
                     std::fputc('\n', outfile.get());
                 helix::text_io::write_all(outfile.get(), line);
@@ -413,13 +430,11 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
             }
 
             case ModificationType::INJECT_AFTER: {
-                // Write original line first
                 if (!first_line)
                     std::fputc('\n', outfile.get());
                 helix::text_io::write_all(outfile.get(), line);
                 result.modified_size += line.size() + (first_line ? 0 : 1);
                 first_line = false;
-                // Then write injected content
                 for (std::string_view inject_line : helix::text_io::lines(mod.gcode)) {
                     std::fputc('\n', outfile.get());
                     helix::text_io::write_all(outfile.get(), inject_line);
@@ -430,7 +445,6 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
             }
 
             case ModificationType::REPLACE: {
-                // Write replacement content instead of original
                 bool first_replace = true;
                 for (std::string_view replace_line : helix::text_io::lines(mod.gcode)) {
                     if (!first_line && !first_replace)
@@ -447,7 +461,6 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
             }
             }
         } else {
-            // No modification - write line as-is
             if (!first_line)
                 std::fputc('\n', outfile.get());
             helix::text_io::write_all(outfile.get(), line);
@@ -456,6 +469,12 @@ ModificationResult GCodeFileModifier::apply_streaming(const std::string& filepat
         }
     }
 
+    // Klipper's virtual_sdcard never runs a final line the file does not
+    // terminate, so the copy ends the way its source did.
+    if (!first_line && ended_with_newline) {
+        std::fputc('\n', outfile.get());
+        result.modified_size++;
+    }
     helix::text_io::close(outfile);
 
     result.success = true;
@@ -470,9 +489,8 @@ bool GCodeFileModifier::disable_operation(const DetectedOperation& op) {
     switch (op.embedding) {
     case OperationEmbedding::DIRECT_COMMAND:
     case OperationEmbedding::MACRO_CALL:
-        // Comment out the line containing the operation
-        add_modification(
-            Modification::comment_out(op.line_number, "Disabled " + op.display_name()));
+        add_modification(Modification::comment_out(op.line_number, "Disabled " + op.display_name())
+                             .expecting(op.raw_line));
         spdlog::debug("[GCodeFileModifier] Will disable {} at line {}", op.display_name(),
                       op.line_number);
         return true;
@@ -482,7 +500,6 @@ bool GCodeFileModifier::disable_operation(const DetectedOperation& op) {
         return disable_macro_parameter(op);
 
     case OperationEmbedding::NOT_FOUND:
-        // Nothing to disable
         return false;
     }
 
@@ -505,7 +522,6 @@ bool GCodeFileModifier::disable_macro_parameter(const DetectedOperation& op) {
     std::string pattern = op.param_name + R"(=\S+)";
     helix::Regex re(pattern, helix::Regex::ICase);
 
-    // Determine replacement value
     std::string replacement = op.param_name + "=0";
 
     // Check if original value was boolean-like
@@ -515,12 +531,11 @@ bool GCodeFileModifier::disable_macro_parameter(const DetectedOperation& op) {
         replacement = op.param_name + "=FALSE";
     }
 
-    // Build the modified line
     std::string modified_line = helix::regex_replace(op.raw_line, re, replacement);
 
-    // Add a replacement modification
     add_modification(
-        Modification::replace(op.line_number, modified_line, "Disabled " + op.param_name));
+        Modification::replace(op.line_number, modified_line, "Disabled " + op.param_name)
+            .expecting(op.raw_line));
 
     spdlog::debug("[GCodeFileModifier] Will replace {} param at line {} with value 0/FALSE",
                   op.param_name, op.line_number);
@@ -547,12 +562,11 @@ bool GCodeFileModifier::add_print_start_skip_params(
         return false;
     }
 
-    // Build the modified line with skip params appended
     std::string modified_line = scan_result.print_start.with_skip_params(skip_params);
 
-    // Create a REPLACE modification for the PRINT_START line
     add_modification(Modification::replace(scan_result.print_start.line_number, modified_line,
-                                           "HelixScreen: Added skip parameters"));
+                                           "HelixScreen: Added skip parameters")
+                         .expecting(scan_result.print_start.raw_line));
 
     spdlog::info("[GCodeFileModifier] Adding skip params to {} at line {}: {}",
                  scan_result.print_start.macro_name, scan_result.print_start.line_number,
@@ -573,7 +587,6 @@ std::string GCodeFileModifier::generate_temp_path(const std::string& original_pa
 
     std::string filename = std::string(helix::fs::filename(original_path));
 
-    // Generate random suffix
     std::random_device rd;
     std::mt19937 gen(rd());
     std::uniform_int_distribution<> dis(100000, 999999);
@@ -609,7 +622,6 @@ size_t GCodeFileModifier::cleanup_temp_files(int max_age_seconds) {
             continue; // Not our file
         }
 
-        // Check file age
         const auto mtime = helix::fs::mtime_ns(entry.path);
         if (!mtime) {
             continue; // Removed since the listing

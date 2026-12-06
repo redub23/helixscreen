@@ -21,6 +21,9 @@
 #include "ui_spool_canvas.h"
 
 #include "../test_fixtures.h"
+#include "translation_loader.h"
+
+#include <string>
 
 #include "../catch_amalgamated.hpp"
 
@@ -31,7 +34,7 @@ using helix::ui::BypassSpoolWidgets;
 namespace {
 
 /// The canvas's own pre-any-set_color() default (ui_spool_canvas.cpp).
-constexpr uint32_t CANVAS_DEFAULT = 0xE0E0E0;
+constexpr uint32_t kCanvasDefault = 0xE0E0E0;
 
 uint32_t canvas_rgb(const BypassSpoolWidgets& w) {
     lv_color_t c = ui_spool_canvas_get_color(w.spool_canvas);
@@ -49,7 +52,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "bypass swatch paints a black spool black",
 
     // Pre-condition: the canvas starts on its own light default, which is what
     // the user actually saw.
-    REQUIRE(canvas_rgb(w) == CANVAS_DEFAULT);
+    REQUIRE(canvas_rgb(w) == kCanvasDefault);
 
     bypass_spool_set_color(w, 0x000000);
 
@@ -78,4 +81,20 @@ TEST_CASE_METHOD(LVGLTestFixture, "bypass swatch still dedups a repeated colour"
     CHECK(w.color_painted);
 
     helix::ui::bypass_spool_destroy(w);
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "the bypass caption reads in the active language",
+                 "[ams][bypass][spool_widget][i18n]") {
+    REQUIRE(register_component("components/bypass_spool_box"));
+    REQUIRE(register_component("components/bypass_spool_label"));
+    helix::ui::ensure_translation_loaded("ru");
+    lv_translation_set_language("ru");
+
+    BypassSpoolWidgets w = bypass_spool_create(lv_screen_active(), nullptr, nullptr);
+    REQUIRE(w.valid());
+    REQUIRE(w.bypass_label != nullptr);
+    CHECK(std::string(lv_label_get_text(w.bypass_label)) == "Обход");
+
+    helix::ui::bypass_spool_destroy(w);
+    lv_translation_set_language(helix::ui::kIdentityLocale);
 }

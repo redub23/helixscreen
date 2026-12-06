@@ -5,10 +5,9 @@
 // asserting on lane records needs.
 #pragma once
 
-#include "ui_update_queue.h"
-
 #include "ams_backend.h"
 #include "ams_state.h"
+#include "core/update_queue.h"
 #include "lane_source_store.h"
 
 #include <memory>
@@ -19,7 +18,7 @@ namespace helix::test {
 /// Owns a backend through AmsState so that registration stamps its backend
 /// index, then hands it back for driving.
 ///
-/// Registration is not scenery. AmsBackend::lane_id() answers INVALID_LANE_ID
+/// Registration is not scenery. AmsBackend::lane_id() answers kInvalidLaneId
 /// until AmsState::add_backend() stamps an index, and the lane funnels drop
 /// what that id names, so an unregistered backend files nothing and every
 /// assertion against the store reads empty. set_backend() clears first, and
@@ -40,16 +39,29 @@ template <typename BackendT> class RegisteredBackend {
     }
 
     ~RegisteredBackend() {
+        // A started backend may still be polling on its own thread (ACE's REST
+        // fallback), and a poll landing after the drain would queue a callback
+        // the next test inherits. stop() joins those threads and is a no-op on a
+        // backend that never started. A test may already have cleared the
+        // backends, so only a backend AmsState still holds is stopped.
+        if (helix::AmsState::instance().get_backend() == backend_) {
+            backend_->stop();
+        }
         // Drain ahead of clear_backends(), not after. Driving the backend leaves
         // AmsState::on_backend_event callbacks queued, and each one resolves its
-        // work through get_backend(0); once the backends are gone that answers
+        // work through get_backend(); once the backends are gone that answers
         // nullptr, so every callback returns early and still bumps
         // ams_data_revision_, announcing a sync that did not happen. Draining
         // first runs them against the backend they were queued for and leaves
-        // nothing for the next test to inherit. clear_backends() writes its own
-        // subjects directly, so it queues nothing behind us.
-        helix::ui::UpdateQueue::instance().drain();
+        // nothing for the next test to inherit, including the toasts those
+        // callbacks queue in turn.
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        // clear_backends() puts the lane numbering back to the default of no
+        // filament system. A backend counting lanes from 0 (AFC, Happy Hare)
+        // changed it, so the language subject re-notifies and every
+        // observe_language_change() owner queues its re-render: drain those too.
         helix::AmsState::instance().clear_backends();
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     RegisteredBackend(const RegisteredBackend&) = delete;

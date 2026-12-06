@@ -29,6 +29,10 @@ struct ResolvedLane {
     std::optional<bool> tool_docked;
 
     std::optional<uint32_t> color_rgb;
+    /// A multi-color filament's colors and how they run; empty states one color.
+    std::optional<std::string> multi_color_hexes;
+    std::optional<std::string> color_mode;
+    std::optional<bool> translucent;
     std::optional<std::string> color_name;
     std::optional<std::string> material;
     std::optional<std::string> brand;
@@ -38,13 +42,24 @@ struct ResolvedLane {
     std::optional<int> spoolman_id;
     std::optional<int> spoolman_filament_id;
     std::optional<int> spoolman_vendor_id;
+    std::optional<std::string> spoolman_orca_filament_id;
 
     std::optional<float> remaining_weight_g;
     std::optional<float> total_weight_g;
 };
 
+/// The spool a lane is linked to: the id the strongest of Pending, Firmware
+/// and Record states, or 0 when none links one. Spoolman's own record never
+/// decides the link; it is a lookup keyed by this id.
+[[nodiscard]] int linked_spool_id(const LaneSources& sources);
+
 /// Apply the precedence table to a lane's sources. Pure: same inputs, same
 /// answer, no clock, no globals, no I/O.
+///
+/// Identity, strongest first: Pending, Firmware, Record, then Spoolman filling
+/// what the others leave unset. Weights, strongest first: Pending, Spoolman,
+/// Firmware, Record, Metered. A Spoolman record counts only while it describes
+/// the linked spool.
 [[nodiscard]] ResolvedLane resolve(const LaneSources& sources);
 
 } // namespace helix::ams

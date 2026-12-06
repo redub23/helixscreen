@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file printer_versions_state.cpp
- * @brief Software version state management extracted from PrinterState
+ * @brief Software version state management (a PrinterState sub-state)
  *
  * Manages Klipper and Moonraker version subjects for UI display in the
  * Settings panel About section.
- *
- * Extracted from PrinterState as part of god class decomposition.
  */
 
 #include "printer_versions_state.h"
 
+#include "core/text_io.h"
+#include "json_utils.h"
 #include "state/subject_macros.h"
-#include "text_io.h"
 #include "version.h"
 
 #include <spdlog/spdlog.h>
@@ -29,35 +28,59 @@ bool moonraker_history_is_degraded(const std::string& version) {
     // Moonraker ships git-describe versions ("v0.9.0-16-g0f1e2d3"). SemVer ranks
     // a prerelease below its own release, so the constraint check is the right
     // comparison: it answers on the core triple alone.
-    return !helix::version::check_version_constraint(std::string(">=") + MIN_MOONRAKER_VERSION,
+    return !helix::version::check_version_constraint(std::string(">=") + kMinMoonrakerVersion,
                                                      version);
 }
 
 namespace {
 
-// Some Moonraker forks (notably QIDI's on the Q2 / Max 4) report a literal "?"
-// placeholder for versions instead of omitting the field, and the discovery
-// parse layer substitutes "unknown" when a key is missing. Neither is meaningful
-// to show, so collapse them (and empty strings) to a translated "Unknown" label.
+std::string trim(const std::string& text) {
+    const auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    const auto first = std::find_if(text.begin(), text.end(), not_space);
+    const auto last = std::find_if(text.rbegin(), text.rend(), not_space).base();
+    return first < last ? std::string(first, last) : std::string();
+}
+
+// A placeholder collapses to a translated "Unknown" label: some forks (QIDI's
+// on the Q2 / Max 4) report "?" rather than omit the field.
 std::string display_version(const std::string& version) {
-    std::string trimmed = version;
-    trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
-                                                [](unsigned char c) { return !std::isspace(c); }));
-    trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(),
-                               [](unsigned char c) { return !std::isspace(c); })
-                      .base(),
-                  trimmed.end());
-
-    std::string lowered = trimmed;
-    lowered = helix::text_io::to_lower(lowered);
-
-    if (trimmed.empty() || trimmed == "?" || lowered == "unknown") {
+    if (is_placeholder_version(version)) {
         return lv_tr("Unknown");
     }
-    return trimmed;
+    return trim(version);
+}
+
+// update_manager's version for a git checkout with no release tags.
+bool is_untagged_checkout_version(const std::string& version) {
+    const auto parsed = helix::version::parse_version(version);
+    return parsed && parsed->major == 0 && parsed->minor == 0 && parsed->patch == 0;
 }
 
 } // namespace
+
+bool is_placeholder_version(const std::string& version) {
+    const std::string trimmed = trim(version);
+    return trimmed.empty() || trimmed == "?" || helix::text_io::to_lower(trimmed) == "unknown";
+}
+
+std::string version_from_update_status(const nlohmann::json& result, const std::string& app) {
+    const auto* version_info = helix::json_util::find_member(result, "version_info");
+    const auto* entry =
+        version_info ? helix::json_util::find_member(*version_info, app.c_str()) : nullptr;
+    if (!entry || !entry->is_object()) {
+        return {};
+    }
+    const std::string version = trim(helix::json_util::safe_string(*entry, "version"));
+    if (!is_placeholder_version(version) && !is_untagged_checkout_version(version)) {
+        return version;
+    }
+    constexpr size_t kShortHashLength = 7;
+    const std::string hash = trim(helix::json_util::safe_string(*entry, "current_hash"));
+    if (hash.size() >= kShortHashLength && !is_placeholder_version(hash)) {
+        return hash.substr(0, kShortHashLength);
+    }
+    return {};
+}
 
 void PrinterVersionsState::init_subjects(bool register_xml) {
     if (subjects_initialized_) {
@@ -67,10 +90,10 @@ void PrinterVersionsState::init_subjects(bool register_xml) {
 
     spdlog::trace("[PrinterVersionsState] Initializing subjects (register_xml={})", register_xml);
 
-    // Initialize string subjects with em dash default
     INIT_SUBJECT_STRING(klipper_version, "—", subjects_, register_xml);
     INIT_SUBJECT_STRING(moonraker_version, "—", subjects_, register_xml);
     INIT_SUBJECT_STRING(os_version, "—", subjects_, register_xml);
+    INIT_SUBJECT_STRING(klipper_firmware_name, "Klipper", subjects_, register_xml);
     // 0 until a version arrives: an unknown Moonraker is not a degraded one.
     INIT_SUBJECT_INT(moonraker_history_degraded, 0, subjects_, register_xml);
 
@@ -90,12 +113,12 @@ void PrinterVersionsState::deinit_subjects() {
 
 void PrinterVersionsState::set_klipper_version_internal(const std::string& version) {
     klipper_version_raw_ = version;
-    lv_subject_copy_string(&klipper_version_, display_version(version).c_str());
+    lv_subject_set_string(&klipper_version_, display_version(version).c_str());
     spdlog::debug("[PrinterVersionsState] Klipper version set: {}", version);
 }
 
 void PrinterVersionsState::set_moonraker_version_internal(const std::string& version) {
-    lv_subject_copy_string(&moonraker_version_, display_version(version).c_str());
+    lv_subject_set_string(&moonraker_version_, display_version(version).c_str());
     // Derived from the raw string, not the display form: display_version()
     // collapses placeholders to a translated label that no comparison can read.
     const bool degraded = moonraker_history_is_degraded(version);
@@ -104,8 +127,14 @@ void PrinterVersionsState::set_moonraker_version_internal(const std::string& ver
                   version, degraded);
 }
 
+void PrinterVersionsState::set_firmware_name_internal(const std::string& name) {
+    if (name != klipper_firmware_name_buf_) {
+        lv_subject_set_string(&klipper_firmware_name_, name.c_str());
+    }
+}
+
 void PrinterVersionsState::set_os_version_internal(const std::string& version) {
-    lv_subject_copy_string(&os_version_, display_version(version).c_str());
+    lv_subject_set_string(&os_version_, display_version(version).c_str());
     spdlog::debug("[PrinterVersionsState] OS version set: {}", version);
 }
 

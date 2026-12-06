@@ -12,24 +12,10 @@
 
 // Include LVGL for lv_obj_t and lv_obj_find_by_name
 // This ensures we get the correct type declarations
+#include "core/contract_breach.h"
 #include "lvgl/lvgl.h"
 
 namespace helix::ui {
-
-/**
- * @brief Make a breached UI contract fatal
- *
- * On in unit tests and under --test: a breach prints to stderr and aborts, so
- * the run fails where the XML and the C++ disagree. Off (the default) it only
- * logs. Release builds never abort.
- */
-void set_strict_ui_checks(bool enabled) noexcept;
-
-/// Whether set_strict_ui_checks() turned breaches fatal.
-[[nodiscard]] bool strict_ui_checks() noexcept;
-
-/// Log @p message at error, then abort when strict UI checks are on.
-void report_ui_contract_breach(const char* message);
 
 /**
  * @brief A widget the component's XML must contain
@@ -46,6 +32,17 @@ lv_obj_t* find_required(lv_obj_t* root, const char* name, const char* owner);
 /// variant, or in plugin-supplied XML). Never reports.
 inline lv_obj_t* find_optional(lv_obj_t* root, const char* name) {
     return root ? lv_obj_find_by_name(root, name) : nullptr;
+}
+
+/// Set @p obj's local text color unless it already holds that exact color. LVGL
+/// repaints the widget on every style set, equal value or not, so a caller that
+/// re-applies its color on each data update would otherwise repaint for nothing.
+inline void set_local_text_color(lv_obj_t* obj, lv_color_t color) {
+    lv_style_value_t cur;
+    if (lv_obj_get_local_style_prop(obj, LV_STYLE_TEXT_COLOR, &cur, LV_PART_MAIN) == LV_RESULT_OK &&
+        lv_color_eq(cur.color, color))
+        return;
+    lv_obj_set_style_text_color(obj, color, LV_PART_MAIN);
 }
 
 } // namespace helix::ui

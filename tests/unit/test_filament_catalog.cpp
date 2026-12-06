@@ -3,6 +3,7 @@
 #include "filament_catalog.h"
 #include "filament_product_form.h"
 #include "helix_test_fixture.h"
+#include "test_helpers/unique_temp_dir.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +26,7 @@ using helix::ui::validate_product_form;
 
 namespace {
 constexpr const char* FIX = "tests/fixtures/filaments_test.json";
-constexpr const char* USER_FIX = "tests/fixtures/user_filaments_test.json";
+constexpr const char* kUserFix = "tests/fixtures/user_filaments_test.json";
 } // namespace
 
 TEST_CASE_METHOD(HelixTestFixture, "resolve_code cfs hit and miss", "[filament_catalog]") {
@@ -64,6 +65,57 @@ TEST_CASE_METHOD(HelixTestFixture, "load_codes materializes only coded slice",
     CHECK(cat.resolve_id("polymaker-abs-pro") == nullptr);
 }
 
+TEST_CASE_METHOD(HelixTestFixture, "orca ids: only an id exactly one product carries",
+                 "[filament_catalog][orca]") {
+    constexpr const char* kBuiltin = "tests/fixtures/orca_ids_builtin.json";
+    constexpr const char* kOverlay = "tests/fixtures/orca_ids_overlay.json";
+
+    SECTION("built-ins alone") {
+        const auto ids = FilamentCatalog::orca_id_map_from(kBuiltin, "");
+        REQUIRE(ids.count("acme-pla") == 1);
+        CHECK(ids.at("acme-pla") == "UNIQUE01");
+        CHECK(ids.count("acme-pp") == 0); // SHARED01 names two products
+        CHECK(ids.count("acme-petg-cf") == 0);
+        CHECK(ids.count("acme-pc") == 0); // no orca_id
+        // A Bambu GF code matches no preset on the Moonraker path (Lane Status Surface §5).
+        CHECK(ids.count("acme-pla-matte") == 0);
+        REQUIRE(ids.count("acme-tpu") == 1);
+        CHECK(ids.at("acme-tpu") == "OVERLAY_TAKEN");
+    }
+
+    SECTION("with the user overlay") {
+        const auto ids = FilamentCatalog::orca_id_map_from(kBuiltin, kOverlay);
+        CHECK(ids.at("acme-pla") == "UNIQUE01");
+        // An override with no orca_id of its own carries none.
+        CHECK(ids.count("acme-abs") == 0);
+        // An override with its own orca_id carries that one.
+        REQUIRE(ids.count("acme-asa") == 1);
+        CHECK(ids.at("acme-asa") == "OVERLAY_ASA");
+        // A user product sharing a built-in's id makes it ambiguous for both.
+        CHECK(ids.count("acme-tpu") == 0);
+        CHECK(ids.count("user-tpu") == 0);
+    }
+}
+
+// OrcaSlicer 2.5 matches a lane's filament_id only against its OF* product
+// hashes; any other id falls back to type matching with a notice. Earlier Orca
+// versions never read the field.
+TEST_CASE_METHOD(HelixTestFixture, "orca ids: the shipped catalog carries Orca 2.5 product ids",
+                 "[filament_catalog][orca]") {
+    const auto ids = FilamentCatalog::orca_id_map_from("assets/filaments.json", "");
+    REQUIRE(ids.size() > 200);
+
+    // The example Orca's docs/HLSD/filament_id.md derives by hand.
+    REQUIRE(ids.count("polymaker-polylite-pla") == 1);
+    CHECK(ids.at("polymaker-polylite-pla") == "OF5CgdDq");
+
+    for (const auto& [product, orca_id] : ids) {
+        INFO(product << " -> " << orca_id);
+        CHECK(orca_id.size() == 8);
+        CHECK(orca_id.rfind("OF", 0) == 0);
+    }
+}
+
 TEST_CASE_METHOD(HelixTestFixture, "queries by brand and type", "[filament_catalog]") {
     auto cat = FilamentCatalog::load_from_file(FIX, false, "");
     CHECK(cat.products_for_brand("Polymaker").size() == 2);
@@ -86,10 +138,11 @@ TEST_CASE_METHOD(HelixTestFixture, "user overlay overrides and adds", "[filament
 TEST_CASE_METHOD(HelixTestFixture, "user overlay accepts legacy bare-array product form",
                  "[filament_catalog]") {
     // Backward-compat: a pre-#1120 overlay is a bare JSON array of products with
-    // no orca_type_map. The reader must still merge those products — this is the
-    // legacy read path #1120 explicitly preserves. Regression guard: the shared
-    // fixture moved to object form, which left this branch otherwise uncovered.
-    constexpr const char* TMP = "/tmp/helix_user_bare_array_products_test.json";
+    // no orca_type_map. The reader must still merge those products — the legacy
+    // read path #1120 preserves. The shared fixture is in object form, so this
+    // branch needs its own case.
+    helix::test::ScopedTempDir overlay("helix_user_bare_array_products_test");
+    const std::string TMP = overlay.file("overlay.json");
     {
         std::ofstream out(TMP);
         out << R"([{"id":"legacy-user-petg","brand":"Legacy","name":"Old PETG",)"
@@ -100,12 +153,11 @@ TEST_CASE_METHOD(HelixTestFixture, "user overlay accepts legacy bare-array produ
     REQUIRE(added != nullptr);
     CHECK(added->brand == "Legacy");
     CHECK(added->nozzle_recommended == 230);
-    std::remove(TMP);
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "load_user_orca_type_map_from reads object form",
                  "[filament_catalog]") {
-    auto m = FilamentCatalog::load_user_orca_type_map_from(USER_FIX);
+    auto m = FilamentCatalog::load_user_orca_type_map_from(kUserFix);
     REQUIRE(m.size() == 3);
     CHECK(m.at("PLA-BioTough") == "PLA");
     CHECK(m.at("CustomASA") == "ASA");
@@ -133,31 +185,31 @@ TEST_CASE_METHOD(HelixTestFixture, "load_user_orca_type_map_from bare array retu
                  "[filament_catalog]") {
     // A bare-array overlay is product-only (the historical minimum) and must
     // not be treated as an error — it simply carries no Orca hints.
-    constexpr const char* TMP = "/tmp/helix_user_bare_array_test.json";
+    helix::test::ScopedTempDir overlay("helix_user_bare_array_test");
+    const std::string TMP = overlay.file("overlay.json");
     {
         std::ofstream out(TMP);
         out << R"([{"id":"x","type":"PLA"}])";
     }
     auto m = FilamentCatalog::load_user_orca_type_map_from(TMP);
     CHECK(m.empty());
-    std::remove(TMP);
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "load_user_orca_type_map_from object without key returns empty",
                  "[filament_catalog]") {
-    // Object form but only filaments[] (the shape shipped Phase 1 expected) —
+    // Object form but only filaments[] (the first shipped overlay shape) —
     // valid overlay, just no Orca contribution. Not an error.
-    constexpr const char* TMP = "/tmp/helix_user_no_key_test.json";
+    helix::test::ScopedTempDir overlay("helix_user_no_key_test");
+    const std::string TMP = overlay.file("overlay.json");
     {
         std::ofstream out(TMP);
         out << R"({"filaments":[{"id":"x","type":"PLA"}]})";
     }
     auto m = FilamentCatalog::load_user_orca_type_map_from(TMP);
     CHECK(m.empty());
-    std::remove(TMP);
 }
 
-// ---- save_user_products_to ----
+// save_user_products_to
 
 namespace {
 // Helper: read a small file into a string (empty string on failure).
@@ -167,17 +219,12 @@ std::string read_small_file(const std::string& path) {
     ss << in.rdbuf();
     return ss.str();
 }
-
-constexpr const char* SAVE_TMP = "/tmp/helix_user_save_test.json";
-
-void remove_save_tmp() {
-    std::remove(SAVE_TMP);
-}
 } // namespace
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to round-trips through load_with_overlay",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     std::vector<nlohmann::json> products = {
         {{"id", "acme-test-pla"},
          {"brand", "Acme"},
@@ -194,10 +241,10 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to round-trips through lo
          {"source", "user"}},
     };
 
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
     // File exists, is parseable, carries the filaments section.
-    const std::string raw = read_small_file(SAVE_TMP);
+    const std::string raw = read_small_file(save_tmp);
     INFO("overlay content: " << raw);
     auto doc = nlohmann::json::parse(raw);
     REQUIRE(doc.is_object());
@@ -209,21 +256,20 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to round-trips through lo
 
     // Functional round-trip: load_with_overlay against the built-in fixture
     // merges the new entries over the existing ones.
-    auto cat = FilamentCatalog::load_with_overlay(FIX, SAVE_TMP);
+    auto cat = FilamentCatalog::load_with_overlay(FIX, save_tmp);
     const auto* added = cat.resolve_id("acme-test-pla");
     REQUIRE(added != nullptr);
     CHECK(added->brand == "Acme");
     CHECK(added->nozzle_recommended == 220); // "nozzle" key
-
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to preserves existing orca_type_map",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     // Seed the file with both sections.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"({"filaments":[{"id":"old-entry","type":"PLA"}],)"
             << R"("orca_type_map":{"MyResin":"PLA","WeirdResin":""}})";
     }
@@ -231,70 +277,66 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to preserves existing orc
     std::vector<nlohmann::json> fresh_products = {
         {{"id", "new-entry"}, {"type", "PETG"}, {"source", "user"}},
     };
-    REQUIRE(FilamentCatalog::save_user_products_to(fresh_products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(fresh_products, save_tmp));
 
     // Products were replaced (old-entry is gone, new-entry is present).
-    auto doc = nlohmann::json::parse(read_small_file(SAVE_TMP));
+    auto doc = nlohmann::json::parse(read_small_file(save_tmp));
     REQUIRE(doc["filaments"].size() == 1);
     CHECK(doc["filaments"][0]["id"] == "new-entry");
 
     // orca_type_map is preserved verbatim, including the "" suppress entry.
-    auto m = FilamentCatalog::load_user_orca_type_map_from(SAVE_TMP);
+    auto m = FilamentCatalog::load_user_orca_type_map_from(save_tmp);
     REQUIRE(m.size() == 2);
     CHECK(m.at("MyResin") == "PLA");
     CHECK(m.at("WeirdResin") == "");
-
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to migrates legacy bare-array overlay",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     // Seed with the legacy bare-array form (pre-#1120). Migration: keep the
     // products we're given (the caller is replacing them anyway), drop the
     // bare-array shape, write proper object form. The legacy form never
     // carried orca_type_map, so nothing is lost.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"([{"id":"legacy-entry","type":"PLA"}])";
     }
 
     std::vector<nlohmann::json> products = {
         {{"id", "post-migration"}, {"type", "PETG"}, {"source", "user"}},
     };
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
-    auto doc = nlohmann::json::parse(read_small_file(SAVE_TMP));
+    auto doc = nlohmann::json::parse(read_small_file(save_tmp));
     REQUIRE(doc.is_object()); // migrated to object form
     REQUIRE(doc["filaments"].size() == 1);
     CHECK(doc["filaments"][0]["id"] == "post-migration");
     // Reader accepts the new shape.
-    auto cat = FilamentCatalog::load_with_overlay(FIX, SAVE_TMP);
+    auto cat = FilamentCatalog::load_with_overlay(FIX, save_tmp);
     CHECK(cat.resolve_id("post-migration") != nullptr);
-
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to creates missing parent directories",
                  "[filament_catalog][user_save]") {
-    const std::string nested = "/tmp/helix_save_nested_dir_test/overlay.json";
-    std::remove(nested.c_str());
-    std::filesystem::remove_all("/tmp/helix_save_nested_dir_test");
+    helix::test::ScopedTempDir root("helix_save_nested_dir_test");
+    // The parent directory does not exist yet: saving has to make it.
+    const std::string nested = root.file("missing/overlay.json");
 
     std::vector<nlohmann::json> products = {
         {{"id", "nested-test"}, {"type", "PLA"}, {"source", "user"}},
     };
     REQUIRE(FilamentCatalog::save_user_products_to(products, nested));
     CHECK(std::filesystem::exists(nested));
-
-    std::filesystem::remove_all("/tmp/helix_save_nested_dir_test");
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to handles corrupt existing file",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"(this is not json)";
     }
 
@@ -302,31 +344,30 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to handles corrupt existi
         {{"id", "post-corrupt"}, {"type", "PLA"}, {"source", "user"}},
     };
     // Corrupt existing file must not block the save — start fresh, log a warn.
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
-    auto doc = nlohmann::json::parse(read_small_file(SAVE_TMP));
+    auto doc = nlohmann::json::parse(read_small_file(save_tmp));
     REQUIRE(doc["filaments"].size() == 1);
     CHECK(doc["filaments"][0]["id"] == "post-corrupt");
-
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to backs up a corrupt existing file",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
-    const std::string bak = std::string(SAVE_TMP) + ".bak";
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
+    const std::string bak = save_tmp + ".bak";
     std::remove(bak.c_str());
     // A hand-authored file that's been truncated mid-edit: the orca_type_map is
     // real data the user would want back, but the file no longer parses.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"({"orca_type_map":{"PreciousHint":"PLA"}, "filaments":[)"; // truncated
     }
 
     std::vector<nlohmann::json> products = {
         {{"id", "post-corrupt"}, {"type", "PLA"}, {"source", "user"}},
     };
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
     // The unparseable original is preserved to <path>.bak for hand-recovery,
     // with its content intact.
@@ -335,7 +376,6 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to backs up a corrupt exi
     CHECK(recovered.find("PreciousHint") != std::string::npos);
 
     std::remove(bak.c_str());
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "choose_overlay_write_path falls back to canonical path",
@@ -343,10 +383,8 @@ TEST_CASE_METHOD(HelixTestFixture, "choose_overlay_write_path falls back to cano
     // Fresh install: neither candidate exists on disk. The write target must
     // still resolve to a creatable path (the first candidate), not "" —
     // otherwise the first save from the edit modal has nowhere to write.
-    const std::vector<std::string> none = {"/tmp/helix_choose_path_a.json",
-                                           "/tmp/helix_choose_path_b.json"};
-    std::remove(none[0].c_str());
-    std::remove(none[1].c_str());
+    helix::test::ScopedTempDir root("helix_choose_path");
+    const std::vector<std::string> none = {root.file("path_a.json"), root.file("path_b.json")};
     CHECK(FilamentCatalog::choose_overlay_write_path(none) == none[0]);
 
     // When a later candidate already exists, it is preferred over the fallback.
@@ -355,7 +393,6 @@ TEST_CASE_METHOD(HelixTestFixture, "choose_overlay_write_path falls back to cano
         out << "[]";
     }
     CHECK(FilamentCatalog::choose_overlay_write_path(none) == none[1]);
-    std::remove(none[1].c_str());
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to empty path returns false",
@@ -368,53 +405,51 @@ TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to empty path returns fal
 
 TEST_CASE_METHOD(HelixTestFixture, "save_user_products_to empty product list writes valid overlay",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     // Seed with orca_type_map so we can verify it survives an empty-products save.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"({"filaments":[{"id":"will-be-replaced"}],"orca_type_map":{"X":"PLA"}})";
     }
 
-    REQUIRE(FilamentCatalog::save_user_products_to({}, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to({}, save_tmp));
 
-    auto doc = nlohmann::json::parse(read_small_file(SAVE_TMP));
+    auto doc = nlohmann::json::parse(read_small_file(save_tmp));
     REQUIRE(doc["filaments"].is_array());
     CHECK(doc["filaments"].empty());
     // orca_type_map preserved.
     CHECK(doc["orca_type_map"]["X"] == "PLA");
-
-    remove_save_tmp();
 }
 
-// ---- load_user_products + upsert/remove (read-modify-write for the edit UI) ----
+// load_user_products + upsert/remove (read-modify-write for the edit UI)
 
 TEST_CASE_METHOD(HelixTestFixture, "load_user_products_from reads authored products",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     // Object form: return the sparse authored entries verbatim, no inheritance.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"({"filaments":[{"id":"a","type":"PLA"},{"id":"b","nozzle":250}],)"
             << R"("orca_type_map":{"X":"PLA"}})";
     }
-    auto products = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    auto products = FilamentCatalog::load_user_products_from(save_tmp);
     REQUIRE(products.size() == 2);
     CHECK(products[0]["id"] == "a");
     CHECK(products[1]["nozzle"] == 250); // authored value, not resolved/inherited
 
     // Legacy bare-array form is accepted too.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"([{"id":"legacy","type":"ABS"}])";
     }
-    auto legacy = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    auto legacy = FilamentCatalog::load_user_products_from(save_tmp);
     REQUIRE(legacy.size() == 1);
     CHECK(legacy[0]["id"] == "legacy");
 
     // Missing file -> empty, no throw.
-    CHECK(FilamentCatalog::load_user_products_from("/tmp/helix_no_such_overlay.json").empty());
-
-    remove_save_tmp();
+    CHECK(FilamentCatalog::load_user_products_from(save_dir.file("no_such_overlay.json")).empty());
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "upsert_product replaces by id or appends",
@@ -458,54 +493,51 @@ TEST_CASE_METHOD(HelixTestFixture, "remove_product removes by id",
 
 TEST_CASE_METHOD(HelixTestFixture, "product edit round-trip preserves orca_type_map",
                  "[filament_catalog][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     // Seed as the modal will find it: existing user products + an orca_type_map.
     {
-        std::ofstream out(SAVE_TMP);
+        std::ofstream out(save_tmp);
         out << R"({"filaments":[{"id":"user-pla","type":"PLA","nozzle":215}],)"
             << R"("orca_type_map":{"CustomPLA":"PLA"}})";
     }
 
-    // --- Add a new product (the modal's "+ Add custom filament" flow) ---
-    auto products = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    // Add a new product (the modal's "+ Add custom filament" flow)
+    auto products = FilamentCatalog::load_user_products_from(save_tmp);
     CHECK_FALSE(FilamentCatalog::upsert_product(
         products, {{"id", "user-petg"}, {"type", "PETG"}, {"nozzle", 240}, {"source", "user"}}));
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
     // Both products present; orca_type_map survived the products-only write.
-    auto after_add = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    auto after_add = FilamentCatalog::load_user_products_from(save_tmp);
     REQUIRE(after_add.size() == 2);
-    auto map1 = FilamentCatalog::load_user_orca_type_map_from(SAVE_TMP);
+    auto map1 = FilamentCatalog::load_user_orca_type_map_from(save_tmp);
     CHECK(map1.at("CustomPLA") == "PLA");
 
-    // --- Edit an existing product (override-by-id) ---
+    // Edit an existing product (override-by-id)
     FilamentCatalog::upsert_product(
         after_add, {{"id", "user-pla"}, {"type", "PLA"}, {"nozzle", 225}, {"source", "user"}});
-    REQUIRE(FilamentCatalog::save_user_products_to(after_add, SAVE_TMP));
-    auto cat = FilamentCatalog::load_with_overlay(FIX, SAVE_TMP);
+    REQUIRE(FilamentCatalog::save_user_products_to(after_add, save_tmp));
+    auto cat = FilamentCatalog::load_with_overlay(FIX, save_tmp);
     const auto* edited = cat.resolve_id("user-pla");
     REQUIRE(edited != nullptr);
     CHECK(edited->nozzle_recommended == 225); // edit applied
 
-    // --- Delete / Restore-Defaults (remove the overlay entry) ---
-    auto after_edit = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    // Delete / Restore-Defaults (remove the overlay entry)
+    auto after_edit = FilamentCatalog::load_user_products_from(save_tmp);
     CHECK(FilamentCatalog::remove_product(after_edit, "user-petg"));
-    REQUIRE(FilamentCatalog::save_user_products_to(after_edit, SAVE_TMP));
-    auto final_products = FilamentCatalog::load_user_products_from(SAVE_TMP);
+    REQUIRE(FilamentCatalog::save_user_products_to(after_edit, save_tmp));
+    auto final_products = FilamentCatalog::load_user_products_from(save_tmp);
     REQUIRE(final_products.size() == 1);
     CHECK(final_products[0]["id"] == "user-pla");
     // orca_type_map still intact after the whole add/edit/delete cycle.
-    auto map2 = FilamentCatalog::load_user_orca_type_map_from(SAVE_TMP);
+    auto map2 = FilamentCatalog::load_user_orca_type_map_from(save_tmp);
     CHECK(map2.at("CustomPLA") == "PLA");
-
-    remove_save_tmp();
 }
 
-// ---------------------------------------------------------------------------
 // FilamentProductEditModal form logic (pure, LVGL-free): build_product_json,
 // derive_product_id, validate_product_form. Tag [user_save] with the rest of
 // the write-path tests.
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(HelixTestFixture, "build_product_json always emits id, type, source",
                  "[filament_catalog][user_save]") {
@@ -628,7 +660,7 @@ TEST_CASE_METHOD(HelixTestFixture, "validate_product_form rejects nozzle min gre
     CHECK(validate_product_form(one_bound, err));
 }
 
-// ---- load_codes_cached ----
+// load_codes_cached
 //
 // The CFS box parser calls this on every full box update. load_codes() re-parses
 // the whole 100 KB bundled catalog each time, so the cache is what keeps a spool
@@ -679,21 +711,20 @@ TEST_CASE_METHOD(HelixTestFixture, "separate schemes get separate snapshots",
 
 TEST_CASE_METHOD(HelixTestFixture, "a user-overlay save retires the snapshot",
                  "[filament_catalog][codes_cache][user_save]") {
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     auto before = FilamentCatalog::load_codes_cached("cfs");
     const uint64_t gen_before = FilamentCatalog::user_overlay_generation();
 
     std::vector<nlohmann::json> products = {
         {{"id", "acme-cache-pla"}, {"brand", "Acme"}, {"name", "Cache PLA"}, {"type", "PLA"}}};
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
 
     CHECK(FilamentCatalog::user_overlay_generation() > gen_before);
     auto after = FilamentCatalog::load_codes_cached("cfs");
     // A stale snapshot here is the bug this guards: a product the user just
     // added would stay invisible until restart.
     CHECK(after.get() != before.get());
-
-    remove_save_tmp();
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "a held snapshot outlives its retirement",
@@ -701,7 +732,8 @@ TEST_CASE_METHOD(HelixTestFixture, "a held snapshot outlives its retirement",
     // The CFS parser runs on the WebSocket thread while a save can land on the
     // main thread. Holding the shared_ptr must keep that catalog readable even
     // after the cache has moved on, or the parse reads freed memory.
-    remove_save_tmp();
+    helix::test::ScopedTempDir save_dir("helix_user_save_test");
+    const std::string save_tmp = save_dir.file("overlay.json");
     auto held = FilamentCatalog::load_codes_cached("cfs");
     REQUIRE(held != nullptr);
     const size_t count_before = held->all_products().size();
@@ -710,7 +742,7 @@ TEST_CASE_METHOD(HelixTestFixture, "a held snapshot outlives its retirement",
 
     std::vector<nlohmann::json> products = {
         {{"id", "acme-cache-pla2"}, {"brand", "Acme"}, {"name", "Cache PLA 2"}, {"type", "PLA"}}};
-    REQUIRE(FilamentCatalog::save_user_products_to(products, SAVE_TMP));
+    REQUIRE(FilamentCatalog::save_user_products_to(products, save_tmp));
     auto replacement = FilamentCatalog::load_codes_cached("cfs");
     REQUIRE(replacement.get() != held.get());
 
@@ -719,8 +751,6 @@ TEST_CASE_METHOD(HelixTestFixture, "a held snapshot outlives its retirement",
     if (!first_id.empty()) {
         CHECK(held->resolve_id(first_id) != nullptr);
     }
-
-    remove_save_tmp();
 }
 
 namespace {
@@ -802,4 +832,31 @@ TEST_CASE_METHOD(HelixTestFixture, "saving through a symlinked overlay keeps the
 
     CHECK(std::filesystem::is_symlink(link));
     CHECK(read_small_file(real.string()).find("link-probe-pla") != std::string::npos);
+}
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "orca ids: a Generic product with a plus is found by its own name",
+                 "[filament_catalog][orca][user_save]") {
+    // "Generic PLA+" is the bundled product "generic-pla-plus". Given an Orca
+    // id of its own it stands ahead of the PLA family's Generic preset, which
+    // is what looking it up without the plus would answer instead.
+    ScratchDir dir;
+    {
+        ConfigDirGuard guard(dir.path.string());
+        const std::vector<nlohmann::json> overlay = {{{"id", "generic-pla-plus"},
+                                                      {"brand", "Generic"},
+                                                      {"name", "PLA+"},
+                                                      {"type", "PLA+"},
+                                                      {"orca_id", "PLUS0001"}}};
+        REQUIRE(FilamentCatalog::save_user_products(overlay));
+        REQUIRE(FilamentCatalog::orca_id_for("generic-pla-plus") == "PLUS0001");
+        const std::string pla = FilamentCatalog::orca_id_for("generic-pla");
+        REQUIRE_FALSE(pla.empty());
+        REQUIRE(pla != "PLUS0001");
+
+        CHECK(FilamentCatalog::generic_orca_id_for("PLA+", "PLA") == "PLUS0001");
+    }
+    // The index was built against the scratch overlay, which the guard just
+    // took away: a save anywhere retires it.
+    REQUIRE(FilamentCatalog::save_user_products_to({}, (dir.path / "retire.json").string()));
 }

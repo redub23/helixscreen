@@ -12,6 +12,7 @@
 #include "../test_fixtures.h"
 #include "../test_helpers/wifi_manager_test_access.h"
 #include "../ui_test_utils.h"
+#include "core/log_redact.h"
 #include "wifi_backend.h"
 #include "wifi_backend_mock.h"
 #include "wifi_manager.h"
@@ -74,6 +75,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager still sends a join that displaces
         error = msg;
         result = r;
     });
+    REQUIRE(helix::WiFiManagerTestAccess::settle(manager));
 
     REQUIRE_FALSE(success);
     REQUIRE(result == WiFiResult::NETWORK_NOT_FOUND);
@@ -94,6 +96,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager stays silent when no wired link i
 
     helix::WiFiManager manager(std::move(backend), /*silent=*/true);
     manager.connect("NotInScanResults", "pw", [](bool, const std::string&, WiFiResult) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(manager));
 
     REQUIRE_FALSE(toasts.warned(lv_tr("Joining Wi-Fi disconnects the wired network.")));
 }
@@ -110,20 +113,20 @@ TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager reports the backend's own reason 
     std::string error;
     manager.connect("NotInScanResults", "",
                     [&](bool, const std::string& msg, WiFiResult) { error = msg; });
+    REQUIRE(helix::WiFiManagerTestAccess::settle(manager));
 
     // Whatever the mock said, it is not empty and it is not a canned message —
     // the reason is the only thing the user can act on.
     REQUIRE_FALSE(error.empty());
     REQUIRE(error != lv_tr("Connection failed. Check password."));
     REQUIRE(error != lv_tr("Connection failed. Check credentials."));
-    // The toast carries it too.
+    // The toast carries it too, with the network's name scrubbed, since the toast is logged.
     REQUIRE_FALSE(toasts.errors.empty());
-    REQUIRE(toasts.errors.front().find(error) != std::string::npos);
+    REQUIRE(toasts.errors.front().find(helix::redact::names_in_text(error, "NotInScanResults")) !=
+            std::string::npos);
 }
 
-// ============================================================================
 // The failure-message decision, shared by every consumer of connect().
-// ============================================================================
 
 TEST_CASE("connect_failure_message names the password only for a credential rejection",
           "[1542][wifi]") {
@@ -151,10 +154,8 @@ TEST_CASE("connect_failure_message names the password only for a credential reje
             lv_tr("Connection failed"));
 }
 
-// ============================================================================
 // The result a caller receives is what classifies the failure — the manager
 // must not leave every consumer sniffing the error string for a substring.
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager delivers AUTHENTICATION_FAILED as a result",
                  "[1542][wifi][slow]") {
@@ -177,7 +178,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager delivers AUTHENTICATION_FAILED as
     lv_timer_handler_safe(); // drain the queue → arms the grace timer
     REQUIRE(calls == 0);
 
-    lv_tick_inc(5000); // past AUTH_FAIL_GRACE_MS with no CONNECTED
+    lv_tick_inc(5000); // past kAuthFailGraceMs with no CONNECTED
     lv_timer_handler_safe();
 
     REQUIRE(calls == 1);
@@ -201,7 +202,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "WiFiManager delivers a watchdog timeout as TI
                                                 });
     helix::WiFiManagerTestAccess::arm_connect_watchdog(*manager);
 
-    lv_tick_inc(46000); // past CONNECT_TIMEOUT_MS
+    lv_tick_inc(46000); // past kConnectTimeoutMs
     lv_timer_handler_safe();
 
     REQUIRE(calls == 1);

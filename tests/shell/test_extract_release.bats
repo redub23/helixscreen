@@ -123,15 +123,13 @@ create_tarball_no_binary() {
 nounzip_path() {
     local b="$BATS_TEST_TMPDIR/nounzip"
     mkdir -p "$b"
+    # One ln per directory: without -f it skips names already linked, so the
+    # first directory holding a command wins, as on PATH.
     for d in /bin /usr/bin /usr/local/bin; do
         [ -d "$d" ] || continue
-        for f in "$d"/*; do
-            local n
-            n=$(basename "$f")
-            [ "$n" = unzip ] && continue
-            [ -e "$b/$n" ] || ln -sf "$f" "$b/$n" 2>/dev/null || true
-        done
+        ln -s "$d"/* "$b"/ 2>/dev/null || true
     done
+    rm -f "$b/unzip"
     echo "$b"
 }
 
@@ -487,6 +485,49 @@ echo "tmpfs       51200     48640  2560       95% /tmp"
     [ -d "$INSTALL_DIR/config/custom_images" ]
     [ -f "$INSTALL_DIR/config/custom_images/my_printer.png" ]
     grep -q "my_printer.png" "$INSTALL_DIR/config/custom_images/my_printer.png"
+}
+
+# A release tarball shipping default.json under assets/config/sounds.
+create_sounds_tarball() {
+    local staging="$BATS_TEST_TMPDIR/staging"
+    mkdir -p "$staging/helixscreen/bin" "$staging/helixscreen/config" \
+             "$staging/helixscreen/ui_xml" "$staging/helixscreen/assets/config/sounds"
+    create_fake_arm32_elf "$staging/helixscreen/bin/helix-screen"
+    chmod +x "$staging/helixscreen/bin/helix-screen"
+    echo '{"name":"default"}' > "$staging/helixscreen/assets/config/sounds/default.json"
+    echo '{"name":"newer"}' > "$staging/helixscreen/assets/config/sounds/newer.json"
+    tar -czf "$TMP_DIR/helixscreen.tar.gz" -C "$staging" helixscreen
+    rm -rf "$staging"
+}
+
+@test "extract_release: an old-layout install loses only the themes it shipped in config/sounds" {
+    setup_existing_install
+    mkdir -p "$INSTALL_DIR/config/sounds"
+    echo '{"name":"mine"}' > "$INSTALL_DIR/config/sounds/mine.json"
+    echo '{"old_shipped":true}' > "$INSTALL_DIR/config/sounds/default.json"
+    echo '{"name":"newer","user":true}' > "$INSTALL_DIR/config/sounds/newer.json"
+
+    create_sounds_tarball
+    extract_release "ad5m"
+
+    grep -q '"mine"' "$INSTALL_DIR/config/sounds/mine.json"
+    # The old release's own copy would shadow the theme this release ships.
+    [ ! -e "$INSTALL_DIR/config/sounds/default.json" ]
+    # A name no old release shipped is the user's, whatever this release ships.
+    grep -q '"user":true' "$INSTALL_DIR/config/sounds/newer.json"
+}
+
+@test "extract_release: a current-layout install keeps every theme in config/sounds" {
+    setup_existing_install
+    mkdir -p "$INSTALL_DIR/assets/config/sounds" "$INSTALL_DIR/config/sounds"
+    echo '{"name":"default"}' > "$INSTALL_DIR/assets/config/sounds/default.json"
+    # The user's own override of a shipped name (SOUND_SYSTEM.md "User drop-in themes").
+    echo '{"name":"default","user":true}' > "$INSTALL_DIR/config/sounds/default.json"
+
+    create_sounds_tarball
+    extract_release "ad5m"
+
+    grep -q '"user":true' "$INSTALL_DIR/config/sounds/default.json"
 }
 
 @test "extract_release: restores printer_database.d from previous install" {

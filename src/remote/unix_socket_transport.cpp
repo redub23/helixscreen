@@ -22,7 +22,7 @@
 #include <utility>
 #include <vector>
 
-static constexpr size_t MAX_CLIENT_BUFFER = 65536; // 64KB max per request line.
+static constexpr size_t kMaxClientBuffer = 65536; // 64KB max per request line.
 
 namespace helix {
 
@@ -113,16 +113,16 @@ ClientSocketResolution resolve_client_socket_path(const std::vector<std::string>
 
 namespace {
 
-constexpr const char* INSTANCE_PREFIX = "helixscreen-control-";
-constexpr const char* INSTANCE_SUFFIX = ".sock";
+constexpr const char* kInstancePrefix = "helixscreen-control-";
+constexpr const char* kInstanceSuffix = ".sock";
 
 /// The token between prefix and suffix in an instance socket name, if the name is
 /// one. Shared by discovery and the stale sweep so they can never disagree about
 /// what counts as an instance socket. Returns nullopt for the bare well-known
 /// `helixscreen-control.sock`, whose ownership is decided separately.
 std::optional<std::string> instance_token(const std::string& name) {
-    const std::string prefix(INSTANCE_PREFIX);
-    const std::string suffix(INSTANCE_SUFFIX);
+    const std::string prefix(kInstancePrefix);
+    const std::string suffix(kInstanceSuffix);
 
     // Strictly greater: at least one character has to sit between the two, which
     // is exactly what excludes the bare well-known socket.
@@ -233,8 +233,7 @@ int UnixSocketTransport::sweep_stale_instances(const std::string& dir) {
         // starting instance can be mid-bind on it either. Deciding by pid rather
         // than by a connect() probe matters: a probe cannot tell a crashed
         // instance from one that has bound but not yet called listen(), and
-        // unlinking that second one would strand it exactly the way the
-        // unconditional unlink this branch removed used to.
+        // unlinking that second one would strand it unreachable.
         const std::string full = dir + "/" + ent->d_name;
         if (unlink(full.c_str()) == 0) {
             spdlog::debug("[RemoteControl] Removed stale socket from dead pid {}: {}", *token,
@@ -248,8 +247,8 @@ int UnixSocketTransport::sweep_stale_instances(const std::string& dir) {
 
 int UnixSocketTransport::create_listener() {
     // Never take a path a running instance is serving. Unlinking unconditionally
-    // used to hand the path to whichever process started last, leaving the earlier
-    // one running but unreachable — and every subsequent client talking to the
+    // would hand the path to whichever process started last, leaving the earlier
+    // one running but unreachable, and every subsequent client talking to the
     // wrong app. Callers pick a different path (see resolve_socket_path) rather
     // than racing for this one.
     if (path_is_live(socket_path_)) {
@@ -322,7 +321,7 @@ void UnixSocketTransport::serve_client(int client_fd) {
         chunk[n] = '\0';
         buffer.append(chunk, static_cast<size_t>(n));
 
-        if (buffer.size() > MAX_CLIENT_BUFFER) {
+        if (buffer.size() > kMaxClientBuffer) {
             spdlog::warn("[RemoteControl] Client buffer overflow (>64KB), disconnecting");
             return;
         }

@@ -20,14 +20,16 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "helix_shared_callback.h"
 
 #include <functional>
 #include <string>
 
+namespace helix {
 class IMoonrakerAPI;
+}
 
 namespace helix::ui {
 
@@ -124,6 +126,12 @@ bool should_extend_save_timeout(bool restart_latched, unsigned extensions_used,
 /// suppression window is 15s, so anything window-based re-reports the error on
 /// slow boards.
 ///
+/// On a firmware whose SAVE_CONFIG takes RESTART=0, begin() first reads the
+/// pending config items and asks helix::save_config::restart_required()
+/// (include/save_config_live.h). Only when every item is already live does it
+/// save without a restart; then none of the restart half applies: no
+/// suppressions are armed, and the rpc's own success or error is the outcome.
+///
 /// Hold one of these as a member of the panel that saves. Main-thread only.
 class SaveConfigWatch {
   public:
@@ -141,8 +149,9 @@ class SaveConfigWatch {
     ///                            is known to have succeeded.
     /// @param on_failed           Called once, on the main thread, with a human
     ///                            message, when the save genuinely failed.
-    void begin(IMoonrakerAPI* api, const char* initiation_message, std::function<void()> on_saved,
-               std::function<void(const std::string&)> on_failed);
+    void begin(IMoonrakerAPI* api, const char* initiation_message,
+               helix::SharedCallback<void()> on_saved,
+               helix::SharedCallback<void(const std::string&)> on_failed);
 
     /// Same contract as begin(), callable from a background thread.
     ///
@@ -152,11 +161,27 @@ class SaveConfigWatch {
     /// thread. The hop is guarded by this watch's own lifetime, so a watch
     /// destroyed between the call and the hop simply never begins.
     void begin_from_background(IMoonrakerAPI* api, const char* initiation_message,
-                               std::function<void()> on_saved,
-                               std::function<void(const std::string&)> on_failed);
+                               helix::SharedCallback<void()> on_saved,
+                               helix::SharedCallback<void(const std::string&)> on_failed);
+
+    /// Whether a SAVE_CONFIG sent now would restart Klipper, decided as begin()
+    /// decides it. @p on_answer runs once, on the main thread, unless this watch
+    /// is destroyed first. A firmware that always restarts answers true without
+    /// asking; so does a pending-items read that fails.
+    ///
+    /// For wording a confirmation before the save: begin() asks again, so a
+    /// change staged in between still gets the restart it needs.
+    void query_restarts(IMoonrakerAPI* api, helix::SharedCallback<void(bool)> on_answer);
 
     /// Drop the klippy watch and forget any in-flight save. Safe to call twice.
     void end();
+
+    /// Whether the save begun last restarts Klipper. Valid from begin() until
+    /// the next begin(), including inside on_saved; on a firmware that can skip
+    /// the restart it turns false once the pending items have been read.
+    bool restarts_klipper() const {
+        return restarts_klipper_;
+    }
 
     /// True between begin() and the terminal callback.
     bool in_flight() const {
@@ -169,14 +194,28 @@ class SaveConfigWatch {
     }
 
   private:
+    /// SAVE_CONFIG and its restart: settled by Klipper coming back READY.
+    void begin_with_restart(IMoonrakerAPI* api, const std::string& initiation_message,
+                            unsigned save);
+    /// SAVE_CONFIG RESTART=0, when every pending item is already live: the
+    /// rpc's own reply settles it.
+    void begin_without_restart(IMoonrakerAPI* api, unsigned save);
+    /// Whether a callback from save @p save still speaks for the save in flight.
+    /// end() and the next begin() leave an older save's replies in the air.
+    bool current(unsigned save) const {
+        return in_flight_ && save == save_;
+    }
     void settle_saved();
     void settle_failed(const std::string& message);
 
     SaveRestartLatch latch_;
     ObserverGuard klippy_observer_;
-    std::function<void()> on_saved_;
-    std::function<void(const std::string&)> on_failed_;
+    helix::SharedCallback<void()> on_saved_;
+    helix::SharedCallback<void(const std::string&)> on_failed_;
     bool in_flight_ = false;
+    bool restarts_klipper_ = true;
+    /// Numbers each begin(); every callback a save sends carries its number.
+    unsigned save_ = 0;
 
     // The rpc callbacks land on the WebSocket thread. bg_cb() hops them to the
     // main thread and drops them if this watch died first, which is the guarded

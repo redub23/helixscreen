@@ -18,8 +18,6 @@
  * - Header displays total symbol count
  * - Proper theming via globals.xml constants
  *
- * ## Migration Notes:
- * Second panel migrated to class-based architecture (Phase 2).
  * Display-only panel with no subjects or printer connectivity.
  *
  * @see PanelBase for base class documentation
@@ -35,7 +33,7 @@ class GlyphsPanel : public PanelBase {
      * @note Dependencies are passed for interface consistency with PanelBase,
      *       but this panel doesn't require printer connectivity.
      */
-    GlyphsPanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    GlyphsPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
 
     ~GlyphsPanel() override = default;
 
@@ -51,8 +49,8 @@ class GlyphsPanel : public PanelBase {
     /**
      * @brief Setup the glyphs panel and populate with symbol entries
      *
-     * Updates the symbol count label and creates glyph display items
-     * for all LVGL symbols in the scrollable content area.
+     * Creates a glyph_item row for every MDI icon map entry in the
+     * panel's glyph_list slot.
      *
      * @param panel Root panel object from lv_xml_create()
      * @param parent_screen Parent screen (unused for this panel)
@@ -70,15 +68,14 @@ class GlyphsPanel : public PanelBase {
     /**
      * @brief Populate the content area with glyph display items
      *
-     * Creates a styled row for each LVGL symbol showing the icon
-     * and its constant name. Items are added to the scrollable
-     * content area found within the panel.
+     * Creates a glyph_item for each icon map entry, showing the glyph
+     * and its name, in the panel's glyph_list slot.
      */
     void populate_glyphs();
 };
 
-// Global instance accessor (needed by main.cpp)
+// Global instance accessor
 GlyphsPanel& get_global_glyphs_panel();
 
-// Legacy create wrapper (test panel - still used by main.cpp)
+// Build the panel from its XML under @p parent and run its setup()
 lv_obj_t* ui_panel_glyphs_create(lv_obj_t* parent);

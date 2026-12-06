@@ -4,9 +4,12 @@
 #pragma once
 
 #include "ui_container_delete_net.h"
-#include "ui_observer_guard.h"
-#include "ui_timer_guard.h"
 #include "ui_virtual_list.h"
+#include "ui_widget_ref.h"
+
+#include "core/observer_guard.h"
+#include "core/subject.h"
+#include "core/timer_guard.h"
 
 #if defined(HELIX_PLATFORM_ESP32)
 #include "esp_psram_thumbnail.h"
@@ -19,7 +22,6 @@
 #include <utility>
 #include <vector>
 
-// Forward declarations
 struct PrintFileData;
 struct CardDimensions;
 
@@ -41,8 +43,8 @@ namespace helix::ui {
  * ## Usage:
  * @code
  * PrintSelectCardView card_view;
- * card_view.setup(container, file_click_callback);
- * card_view.populate(file_list, calculate_dimensions_callback);
+ * card_view.setup(container, on_file_click, on_metadata_fetch);
+ * card_view.populate(file_list, dims);
  * // On scroll:
  * card_view.update_visible(file_list, dimensions);
  * @endcode
@@ -52,23 +54,23 @@ namespace helix::ui {
  * @brief Per-card widget data for declarative text binding
  *
  * Stored with each pooled card widget. Subjects are bound to labels once
- * at pool creation, then updated via lv_subject_copy_string() when card is recycled.
+ * at pool creation, then updated via lv_subject_set_string() when card is recycled.
  */
 struct CardWidgetData {
-    lv_subject_t filename_subject{};
+    helix::Subject filename_subject{};
     char filename_buf[128] = {0};
 
-    lv_subject_t time_subject{};
+    helix::Subject time_subject{};
     char time_buf[32] = {0};
 
-    lv_subject_t filament_subject{};
+    helix::Subject filament_subject{};
     char filament_buf[32] = {0};
 
     /// Folder type for declarative binding: 0=file, 1=directory, 2=parent directory (..)
-    lv_subject_t folder_type_subject{};
+    helix::Subject folder_type_subject{};
 
     /// Thumbnail state: 0=real thumbnail, 1=placeholder (show icon), 2=directory (hide both)
-    lv_subject_t thumbnail_state_subject{};
+    helix::Subject thumbnail_state_subject{};
 
     // Observer handles (saved for cleanup before DELETE)
     lv_observer_t* filename_observer = nullptr;
@@ -101,9 +103,10 @@ using FileClickCallback = std::function<void(size_t file_index)>;
  * @param file_index Index into file list
  *
  * Only fires for regular files (not directories or ".."). The card view
- * plays the `button_tap` sound before invoking the callback, and suppresses
- * the next LV_EVENT_CLICKED on the same card so the file is not also
- * selected when the user lifts their finger.
+ * plays the `button_tap` sound before invoking the callback, and ends the
+ * press (helix::ui::end_press) so the file is not also selected when the user
+ * lifts their finger. A hold on a directory or ".." declines and ends in the
+ * card's tap.
  */
 using FileLongPressCallback = std::function<void(size_t file_index)>;
 
@@ -122,7 +125,7 @@ class PrintSelectCardView : public ContainerDeleteNet {
     PrintSelectCardView();
     ~PrintSelectCardView();
 
-    // Non-copyable, movable
+    // Non-copyable
     PrintSelectCardView(const PrintSelectCardView&) = delete;
     PrintSelectCardView& operator=(const PrintSelectCardView&) = delete;
     // Non-movable: the container's LV_EVENT_DELETE net is keyed to this
@@ -134,14 +137,14 @@ class PrintSelectCardView : public ContainerDeleteNet {
 
     // === Configuration ===
 
-    static constexpr int BUFFER_ROWS = 0;        ///< Extra rows above/below viewport
-    static constexpr int MIN_WIDTH = 150;        ///< Minimum card width
-    static constexpr int MAX_WIDTH = 230;        ///< Maximum card width
-    static constexpr int DEFAULT_HEIGHT = 245;   ///< Default card height
-    static constexpr int ROW_3_MIN_HEIGHT = 520; ///< Min height for 3-row layout
+    static constexpr int kBufferRows = 0;      ///< Extra rows above/below viewport
+    static constexpr int MIN_WIDTH = 150;      ///< Minimum card width
+    static constexpr int MAX_WIDTH = 230;      ///< Maximum card width
+    static constexpr int kDefaultHeight = 245; ///< Default card height
+    static constexpr int kRow3MinHeight = 520; ///< Min height for 3-row layout
 
-    static constexpr const char* COMPONENT_NAME = "print_file_card";
-    static constexpr const char* FOLDER_ICON = "A:assets/images/folder.png";
+    static constexpr const char* kComponentName = "print_file_card";
+    static constexpr const char* kFolderIcon = "A:assets/images/folder.png";
 
     /**
      * @brief Sentinel thumbnail path for files without an embedded thumbnail
@@ -206,7 +209,8 @@ class PrintSelectCardView : public ContainerDeleteNet {
      * @param dims Card dimensions for layout
      * @param preserve_scroll If true, preserve scroll position; otherwise reset to top
      *
-     * Resets scroll position and visible range, then updates visible cards.
+     * Resets the visible range, updates visible cards, then restores the scroll
+     * position or resets it to the top.
      */
     void populate(const std::vector<PrintFileData>& file_list, const CardDimensions& dims,
                   bool preserve_scroll = false);
@@ -297,12 +301,12 @@ class PrintSelectCardView : public ContainerDeleteNet {
 
   private:
     // === Widget References ===
-    lv_obj_t* container_ = nullptr;
+    helix::ui::WidgetRef container_;
     lv_obj_t* leading_spacer_ = nullptr;
     lv_obj_t* trailing_spacer_ = nullptr;
 
     // === Pool State ===
-    std::vector<lv_obj_t*> card_pool_;
+    std::vector<helix::ui::WeakWidget> card_pool_;
     std::vector<ssize_t> card_pool_indices_;
     std::vector<std::unique_ptr<CardWidgetData>> card_data_pool_;
     bool pool_initialized_ = false; ///< Gradient + theme observer set up
@@ -337,10 +341,6 @@ class PrintSelectCardView : public ContainerDeleteNet {
     FileClickCallback on_file_click_;
     FileLongPressCallback on_file_long_press_;
     MetadataFetchCallback on_metadata_fetch_;
-
-    /// Set to true when a long-press fires; next CLICKED event on any card is skipped.
-    /// Single-shot: cleared the next time on_card_clicked() runs.
-    bool suppress_next_click_ = false;
 
     // === Internal Methods ===
 
@@ -387,27 +387,18 @@ class PrintSelectCardView : public ContainerDeleteNet {
   private:
 #endif
 
-    /**
-     * @brief Create spacers for virtualization
-     */
-    void create_spacers();
-
     // === Static Callbacks ===
     static void on_card_clicked(lv_event_t* e);
     static void on_card_long_pressed(lv_event_t* e);
-    static void on_card_press_lost(lv_event_t* e);
 
     /// Drop every cached pointer/counter WITHOUT touching any widget. Safe to
     /// run while the tree those pointers refer to is mid-deletion.
     void clear_cached_state();
 
-    /// ContainerDeleteNet: the watched tree died — drop the pool
-    /// before its pointers dangle.
+    /// ContainerDeleteNet: the tree the pool was built under is being deleted
+    /// (panel rebuild, teardown, shutdown). Drop the pool before its pointers
+    /// dangle; it must not outlive the tree (prestonbrown/helixscreen#1396).
     void on_netted_container_destroyed() override;
-
-    /// LV_EVENT_DELETE net on the container: the tree the pool was built under
-    /// is being deleted (panel rebuild, teardown, shutdown). The pool must not
-    /// outlive it (prestonbrown/helixscreen#1396).
 };
 
 } // namespace helix::ui

@@ -19,9 +19,10 @@ qc_design_pixels() {
 #
 # Ratcheting baseline. The remaining sites are real debt — mostly 2px hairline
 # gaps and two negative overlap margins with no token to name them. The number
-# may go DOWN (convert a site, then lower this baseline) but must never go up.
-# A reasoned exception is annotated SIZE_OK, the way ui_xml/color_picker.xml
-# walks its swatch-grid content floor.
+# should go DOWN (convert a site, then lower this baseline), and going over it
+# is a bookkeeping warning that blocks nothing; scripts/ratchet_report.py shows
+# the weekly trend. A reasoned exception is annotated SIZE_OK, the way
+# ui_xml/color_picker.xml walks its swatch-grid content floor.
 echo "📏 Checking design-token usage (hardcoded pixels)..."
 
 # Pre-commit: scan the post-commit tree (index + HEAD), not the dirty working
@@ -32,80 +33,13 @@ if [ "$STAGED_ONLY" = true ]; then
 else
   PIXELS_ARGS=""
 fi
+local pixels_rc=0
 # shellcheck disable=SC2086
-if python3 scripts/check_hardcoded_pixels.py --max-allowed 150 --summary $PIXELS_ARGS \
-    >/tmp/hardcoded_pixels.out 2>&1; then
-  tail -1 /tmp/hardcoded_pixels.out
-else
-  cat /tmp/hardcoded_pixels.out
+python3 scripts/check_hardcoded_pixels.py --max-allowed 120 --summary $PIXELS_ARGS \
+    >"$QC_TMP/hardcoded_pixels.out" 2>&1 || pixels_rc=$?
+if ! qc_ratchet_verdict "$pixels_rc" "$QC_TMP/hardcoded_pixels.out"; then
   echo "   Run: python3 scripts/check_hardcoded_pixels.py --list"
   echo "   Use a token; see .claude/rules/declarative-ui.md § Design Tokens."
-  EXIT_CODE=1
-fi
-
-echo ""
-
-echo "🪟 Checking layout-variant parity..."
-
-# A ui_xml/<variant>/ file replaces its base wholesale, so nothing else notices
-# when the base grows a binding the variant never gets. Those failures are
-# silent at runtime (prestonbrown/helixscreen#1203). Always whole-tree: parity
-# is a property of a file PAIR, so staging only one half still has to be checked.
-if python3 scripts/check_variant_parity.py >/tmp/variant_parity.out 2>&1; then
-  echo "✅ Layout variants match their base wiring"
-else
-  cat /tmp/variant_parity.out
-  EXIT_CODE=1
-fi
-
-echo ""
-
-echo "🎭 Checking layout-variant content drift (warning only)..."
-
-# Wiring parity (above) doesn't catch a font bump, an icon src= swap, or an
-# edited translation_tag= in a base file whose ui_xml/<variant>/ sibling
-# didn't get the same edit -- check_variant_parity.py deliberately does not
-# compare attributes. WARNING ONLY, never fails: additive divergence (e.g.
-# portrait's temperature section, absent from the landscape base) is
-# legitimate, and this gate cannot tell that apart from rot -- only a human
-# glancing at the named file/attribute can. Staged-diff scoped by design: a
-# base+variant pair staged TOGETHER is the human already keeping them in sync.
-python3 scripts/check_variant_content_drift.py
-# NOTE: intentionally not gating -- see docstring in the script.
-# EXIT_CODE=1
-
-echo ""
-
-echo "📏 Checking responsive token placement..."
-
-# theme_manager_find_xml_files() skips subdirectories, so a responsive token
-# declared below the top level of ui_xml/ is never registered and every #token
-# reading it resolves to nothing, silently (prestonbrown/helixscreen#1211).
-# Always whole-tree: the scan is a regex over ~330 small files, and the rule is
-# about where a file SITS, so a staged-only view buys nothing.
-if python3 scripts/check_responsive_token_scope.py >/tmp/responsive_token_scope.out 2>&1; then
-  echo "✅ Responsive tokens are all top-level"
-else
-  cat /tmp/responsive_token_scope.out
-  EXIT_CODE=1
-fi
-
-echo ""
-
-echo "📐 Checking modal chrome budget..."
-
-# #dialog_content_max is sized for ONE chrome shape: header + content + divider
-# + button row. A modal that pins an extra block below the scroll area overruns
-# the 85% card cap, and because the root is height="content" + scrollable=false
-# the overflow falls off the BOTTOM — the button row, leaving a modal the user
-# cannot dismiss (prestonbrown/helixscreen#1277). LVGL cannot rescue this in
-# layout: lv_flex.c has grow but no shrink. Whole-tree: the rule is about a
-# file's own element order, so a staged-only view would miss a modal whose
-# budget was broken by an edit to a component it embeds.
-if python3 scripts/check_modal_chrome_budget.py >/tmp/modal_chrome_budget.out 2>&1; then
-  echo "✅ Modal chrome budget: every pinned block is accounted for"
-else
-  cat /tmp/modal_chrome_budget.out
   EXIT_CODE=1
 fi
 
@@ -132,7 +66,7 @@ else
   PW_SCROLLABLE_ARGS=""
 fi
 # shellcheck disable=SC2086
-if python3 scripts/check_panel_widget_scrollable.py --max-allowed 21 --summary $PW_SCROLLABLE_ARGS \
+if python3 scripts/check_panel_widget_scrollable.py --max-allowed 5 --summary $PW_SCROLLABLE_ARGS \
     >/tmp/panel_widget_scrollable.out 2>&1; then
   tail -1 /tmp/panel_widget_scrollable.out
 else

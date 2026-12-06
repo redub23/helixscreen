@@ -2,19 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "ui_split_button.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
+#include "../test_helpers/log_capture.h"
 #include "../ui_test_utils.h"
+#include "core/update_queue.h"
 #include "lvgl/lvgl.h"
-
-#include <spdlog/sinks/ostream_sink.h>
-#include <spdlog/spdlog.h>
 
 #include <cstring>
 #include <memory>
-#include <sstream>
 #include <string>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 
@@ -160,47 +158,10 @@ class SplitButtonXmlFixture : public XMLTestFixture {
     }
 };
 
-/**
- * @brief Redirects the default spdlog logger into a string for its scope.
- *
- * Both halves of the #980 assertion below are log lines, because that is the
- * only place the widget-safe guard and the label-width body surface anything
- * observable.
- */
-namespace {
-class SplitButtonLogCapture {
-  public:
-    SplitButtonLogCapture() {
-        auto sink = std::make_shared<spdlog::sinks::ostream_sink_mt>(captured_);
-        sink->set_pattern("%v"); // message only
-        capture_logger_ = std::make_shared<spdlog::logger>("split_button_capture", sink);
-        capture_logger_->set_level(spdlog::level::trace);
-        original_logger_ = spdlog::default_logger();
-        spdlog::set_default_logger(capture_logger_);
-    }
-
-    ~SplitButtonLogCapture() {
-        spdlog::set_default_logger(original_logger_);
-    }
-
-    SplitButtonLogCapture(const SplitButtonLogCapture&) = delete;
-    SplitButtonLogCapture& operator=(const SplitButtonLogCapture&) = delete;
-
-    std::string text() const {
-        return captured_.str();
-    }
-
-  private:
-    std::ostringstream captured_;
-    std::shared_ptr<spdlog::logger> capture_logger_;
-    std::shared_ptr<spdlog::logger> original_logger_;
-};
-} // namespace
-
 // Teardown-safety guard for the #980 SIGSEGV: ui_split_button_create() schedules
 // a deferred callback that calls get_data()->lv_obj_get_child() on the widget.
 // During rapid panel teardown the widget is freed before that callback fires.
-// The fix routes the deferral through the widget-safe async_call (lv_obj_is_valid
+// The widget routes the deferral through the widget-safe async_call (widget liveness
 // guard) instead of a raw lv_async_call, so the callback is skipped once the
 // widget is gone.
 //
@@ -241,10 +202,10 @@ TEST_CASE_METHOD(SplitButtonXmlFixture,
     // and the UpdateQueue (fixed, widget-safe path).
     std::string captured;
     {
-        SplitButtonLogCapture capture;
+        helix::TextLogCapture capture;
         lv_timer_handler_safe();
         helix::ui::UpdateQueue::instance().drain();
-        captured = capture.text();
+        captured = capture.get_captured();
     }
 
     INFO("captured log:\n" << captured);
@@ -254,4 +215,35 @@ TEST_CASE_METHOD(SplitButtonXmlFixture,
 
     // ...and the callback body never ran against the freed widget.
     CHECK(captured.find("[ui_split_button] Label width set to") == std::string::npos);
+}
+
+TEST_CASE_METHOD(SplitButtonXmlFixture,
+                 "split_button: an open dropdown's overlay goes with the widget after a disarm",
+                 "[split_button][lifetime]") {
+    // The open dropdown puts a click-catching overlay on the screen, outside the
+    // widget's own tree, so only the widget's DELETE hook can remove it. A
+    // closing modal nulls user_data on every object in its dialog first; the
+    // hook must not depend on that slot to find what it owns.
+    lv_obj_t* screen = lv_screen_active();
+    const uint32_t before = lv_obj_get_child_count(screen);
+    const char* attrs[] = {"text", "Preheat", "options", "PLA\nPETG\nABS", nullptr};
+    auto* sb = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "ui_split_button", attrs));
+    REQUIRE(sb != nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+
+    const uint32_t closed_children = lv_obj_get_child_count(screen);
+    lv_obj_t* arrow_btn = lv_obj_get_child(sb, 2);
+    REQUIRE(arrow_btn != nullptr);
+    lv_obj_send_event(arrow_btn, LV_EVENT_CLICKED, nullptr);
+    REQUIRE(lv_obj_get_child_count(screen) > closed_children);
+
+    std::vector<lv_obj_t*> tree{sb};
+    for (size_t i = 0; i < tree.size(); ++i) {
+        lv_obj_set_user_data(tree[i], nullptr);
+        for (uint32_t c = 0; c < lv_obj_get_child_count(tree[i]); ++c) {
+            tree.push_back(lv_obj_get_child(tree[i], c));
+        }
+    }
+    lv_obj_delete(sb);
+    CHECK(lv_obj_get_child_count(screen) == before);
 }

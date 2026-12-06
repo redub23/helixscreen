@@ -3,6 +3,7 @@
 
 #include "calibration_types.h"
 #include "moonraker_api_mock.h"
+#include "screws_tilt_dialect.h"
 #include "screws_tilt_parser.h"
 
 #include <cstdlib>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 namespace {
 
@@ -33,7 +35,7 @@ std::vector<ScrewTiltResult> parse_lines(const std::vector<std::string>& lines) 
  * order). Corner-to-corner error is 0.11125 mm — 8x what the reporter reached
  * by levelling from the console — yet every screw is <= 5 minutes from the base.
  */
-const std::vector<std::string> OUT_OF_LEVEL_BED = {
+const std::vector<std::string> kOutOfLevelBed = {
     "// front_left (base) : x=30.0, y=30.0, z=-0.055125",
     "// front_right : x=200.0, y=30.0, z=-0.111375 : adjust CW 00:05",
     "// rear_right : x=200.0, y=200.0, z=-0.000125 : adjust CCW 00:05",
@@ -41,7 +43,7 @@ const std::vector<std::string> OUT_OF_LEVEL_BED = {
 };
 
 /// The reporter's follow-up console run: 0.01375 mm spread, genuinely level.
-const std::vector<std::string> LEVEL_BED = {
+const std::vector<std::string> kLevelBed = {
     "// front_left (base) : x=30.0, y=30.0, z=-0.067500",
     "// front_right : x=200.0, y=30.0, z=-0.055000 : adjust CCW 00:01",
     "// rear_right : x=200.0, y=200.0, z=-0.060000 : adjust CCW 00:01",
@@ -59,55 +61,12 @@ ScrewTiltResult make_screw(const std::string& name, const std::string& adjustmen
 
 } // namespace
 
-TEST_CASE("flip_screws_tilt_direction swaps CW and CCW tokens", "[calibration][screws_tilt]") {
-    SECTION("CW becomes CCW") {
-        std::string s = "CW 01:15";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "CCW 01:15");
-    }
-
-    SECTION("CCW becomes CW") {
-        std::string s = "CCW 00:30";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "CW 00:30");
-    }
-
-    SECTION("Zero-turn CW preserves magnitude") {
-        std::string s = "CW 00:00";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "CCW 00:00");
-    }
-
-    SECTION("Non-matching prefix is untouched") {
-        std::string s = "XW 01:00";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "XW 01:00");
-    }
-
-    SECTION("Empty string is a no-op") {
-        std::string s;
-        flip_screws_tilt_direction(s);
-        REQUIRE(s.empty());
-    }
-
-    SECTION("String without direction token is a no-op") {
-        std::string s = "00:00";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "00:00");
-    }
-
-    SECTION("Mid-string CW is not flipped") {
-        std::string s = "foo CW bar";
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "foo CW bar");
-    }
-
-    SECTION("Round-trip flip restores original") {
-        std::string s = "CW 02:45";
-        flip_screws_tilt_direction(s);
-        flip_screws_tilt_direction(s);
-        REQUIRE(s == "CW 02:45");
-    }
+TEST_CASE("An AD5X line parses as Klipper wrote it", "[calibration][screws_tilt]") {
+    const auto results =
+        parse_lines({"// Right Near : x=202.0, y=12.5, z=-4.59750 : adjust CW 01:24"});
+    REQUIRE(results.size() == 1);
+    REQUIRE(results[0].adjustment == "CW 01:24");
+    REQUIRE(results[0].signed_adjustment_minutes().value() == 84);
 }
 
 TEST_CASE("ScrewTiltResult::adjustment_minutes parses arc-minute totals",
@@ -201,30 +160,30 @@ TEST_CASE("Screw tolerance follows the configured thread pitch",
     }
 
     SECTION("Unknown or missing thread falls back to M3") {
-        REQUIRE(screw_thread_pitch_mm("") == Catch::Approx(SCREW_PITCH_M3_MM));
-        REQUIRE(screw_thread_pitch_mm("CW-M8") == Catch::Approx(SCREW_PITCH_M3_MM));
-        REQUIRE(screw_thread_pitch_mm("nonsense") == Catch::Approx(SCREW_PITCH_M3_MM));
+        REQUIRE(screw_thread_pitch_mm("") == Catch::Approx(kScrewPitchM3Mm));
+        REQUIRE(screw_thread_pitch_mm("CW-M8") == Catch::Approx(kScrewPitchM3Mm));
+        REQUIRE(screw_thread_pitch_mm("nonsense") == Catch::Approx(kScrewPitchM3Mm));
     }
 
     SECTION("A 0.05mm level window is a different minute count per pitch") {
         // 0.05mm / pitch * 60, rounded
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M3_MM) == 6);
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M4_MM) == 4);
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M5_MM) == 4);
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M6_MM) == 3);
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM3Mm) == 6);
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM4Mm) == 4);
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM5Mm) == 4);
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM6Mm) == 3);
     }
 
     SECTION("A coarser thread never gets a wider window than a finer one") {
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M3_MM) >=
-                screw_level_tolerance_minutes(SCREW_PITCH_M4_MM));
-        REQUIRE(screw_level_tolerance_minutes(SCREW_PITCH_M4_MM) >=
-                screw_level_tolerance_minutes(SCREW_PITCH_M6_MM));
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM3Mm) >=
+                screw_level_tolerance_minutes(kScrewPitchM4Mm));
+        REQUIRE(screw_level_tolerance_minutes(kScrewPitchM4Mm) >=
+                screw_level_tolerance_minutes(kScrewPitchM6Mm));
     }
 
     SECTION("Tolerance never collapses to an exact-match test") {
-        REQUIRE(screw_minutes_for_mm(0.0f, SCREW_PITCH_M6_MM) == 1);
-        REQUIRE(screw_minutes_for_mm(SCREW_LEVEL_TOLERANCE_MM, 0.0f) ==
-                screw_level_tolerance_minutes(SCREW_PITCH_DEFAULT_MM));
+        REQUIRE(screw_minutes_for_mm(0.0f, kScrewPitchM6Mm) == 1);
+        REQUIRE(screw_minutes_for_mm(kScrewLevelToleranceMm, 0.0f) ==
+                screw_level_tolerance_minutes(kScrewPitchDefaultMm));
     }
 }
 
@@ -232,7 +191,7 @@ TEST_CASE("parse_screws_tilt_line reads Klipper console output",
           "[calibration][screws_tilt][1225]") {
     SECTION("Base screw line") {
         ScrewTiltResult r;
-        REQUIRE(helix::parse_screws_tilt_line(OUT_OF_LEVEL_BED[0], r));
+        REQUIRE(helix::parse_screws_tilt_line(kOutOfLevelBed[0], r));
         REQUIRE(r.screw_name == "front_left");
         REQUIRE(r.is_reference);
         REQUIRE(r.z_height == Catch::Approx(-0.055125f));
@@ -241,7 +200,7 @@ TEST_CASE("parse_screws_tilt_line reads Klipper console output",
 
     SECTION("Adjusted screw line") {
         ScrewTiltResult r;
-        REQUIRE(helix::parse_screws_tilt_line(OUT_OF_LEVEL_BED[1], r));
+        REQUIRE(helix::parse_screws_tilt_line(kOutOfLevelBed[1], r));
         REQUIRE(r.screw_name == "front_right");
         REQUIRE_FALSE(r.is_reference);
         REQUIRE(r.x_pos == Catch::Approx(200.0f));
@@ -255,15 +214,25 @@ TEST_CASE("parse_screws_tilt_line reads Klipper console output",
         REQUIRE_FALSE(helix::parse_screws_tilt_line("ok", r));
         REQUIRE_FALSE(helix::parse_screws_tilt_line("// Klipper state: Ready", r));
     }
+
+    SECTION("A macro's action:prompt line is not a screw") {
+        // COSMOS's SCREWS_TILT_CALCULATE wrapper narrates its own measurement
+        // through a prompt dialog while Klipper's result lines arrive.
+        ScrewTiltResult r;
+        REQUIRE_FALSE(helix::parse_screws_tilt_line(
+            "// action:prompt_text Front right screw : x=231.0, y=24.0, z=0.000 : adjust CW 02:16",
+            r));
+        REQUIRE_FALSE(helix::parse_screws_tilt_line("//action:prompt_begin Manual Leveling", r));
+    }
 }
 
 TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
           "[calibration][screws_tilt][1225]") {
     SECTION("The #1225 bed is NOT level on its real M4 thread") {
-        auto results = parse_lines(OUT_OF_LEVEL_BED);
+        auto results = parse_lines(kOutOfLevelBed);
         REQUIRE(results.size() == 4);
 
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M4_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM4Mm);
         // +5 (CW) and -5 (CCW) about a mid-range base: 10 minutes corner to
         // corner even though no single screw exceeds 5.
         REQUIRE_FALSE(report.is_level());
@@ -273,8 +242,8 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
     }
 
     SECTION("The #1225 bed is NOT level on an M3 thread either") {
-        auto results = parse_lines(OUT_OF_LEVEL_BED);
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto results = parse_lines(kOutOfLevelBed);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE_FALSE(report.is_level());
         REQUIRE(report.spread_minutes == 10);
         REQUIRE(report.tolerance_minutes == 6);
@@ -290,8 +259,7 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
             make_screw("rear_left", "CW 00:00"),
         };
 
-        for (float pitch :
-             {SCREW_PITCH_M3_MM, SCREW_PITCH_M4_MM, SCREW_PITCH_M5_MM, SCREW_PITCH_M6_MM}) {
+        for (float pitch : {kScrewPitchM3Mm, kScrewPitchM4Mm, kScrewPitchM5Mm, kScrewPitchM6Mm}) {
             auto report = evaluate_screw_level(results, pitch);
             INFO("pitch " << pitch);
             REQUIRE(report.spread_minutes == 12);
@@ -300,10 +268,10 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
     }
 
     SECTION("A genuinely level bed still reports level") {
-        auto results = parse_lines(LEVEL_BED);
+        auto results = parse_lines(kLevelBed);
         REQUIRE(results.size() == 4);
 
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M4_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM4Mm);
         REQUIRE(report.spread_minutes == 1);
         REQUIRE(report.verdict == ScrewLevelVerdict::LEVEL);
         for (size_t i = 0; i < results.size(); i++) {
@@ -320,7 +288,7 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
             make_screw("rear_right", "CW 00:03"),
             make_screw("rear_left", "CW 00:01"),
         };
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.spread_minutes == 3);
         REQUIRE(report.is_level());
     }
@@ -333,7 +301,7 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
             make_screw("rear_right", "CCW 00:04"),
             make_screw("rear_left", "CW 00:00"),
         };
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.spread_minutes == 8); // > 6-minute M3 window
         REQUIRE_FALSE(report.is_level());
 
@@ -351,7 +319,7 @@ TEST_CASE("evaluate_screw_level judges the spread, not each screw's magnitude",
             make_screw("rear_right", "CCW 00:40"),
             make_screw("rear_left", "CW 00:02"),
         };
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.worst_index == 2);
         REQUIRE_FALSE(report.in_spec[2]);
     }
@@ -366,7 +334,7 @@ TEST_CASE("evaluate_screw_level fails loudly instead of reading as level",
             make_screw("rear_right", "adjust me"), // Klipper never emits this
             make_screw("rear_left", "CW 00:00"),
         };
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.verdict == ScrewLevelVerdict::PARSE_ERROR);
         REQUIRE_FALSE(report.is_level());
         REQUIRE(report.parse_error.find("rear_right") != std::string::npos);
@@ -377,13 +345,13 @@ TEST_CASE("evaluate_screw_level fails loudly instead of reading as level",
             make_screw("front_left", "", true),
             make_screw("front_right", ""), // ": adjust ..." never arrived
         };
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.verdict == ScrewLevelVerdict::PARSE_ERROR);
         REQUIRE_FALSE(report.is_level());
     }
 
     SECTION("An empty result set is not a level bed") {
-        auto report = evaluate_screw_level({}, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level({}, kScrewPitchM3Mm);
         REQUIRE_FALSE(report.is_level());
     }
 
@@ -394,40 +362,60 @@ TEST_CASE("evaluate_screw_level fails loudly instead of reading as level",
             "// front_right : x=200.0, y=30.0, z=-0.111375",
         });
         REQUIRE(results.size() == 2);
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M4_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM4Mm);
         REQUIRE(report.verdict == ScrewLevelVerdict::PARSE_ERROR);
     }
 }
 
-TEST_CASE("ScrewTiltResult::friendly_adjustment maps direction to verb",
+TEST_CASE("ScrewTiltResult::friendly_adjustment takes the verb from the corner's height",
           "[calibration][screws_tilt]") {
-    ScrewTiltResult r;
-    r.is_reference = false;
+    // A QIDI bed, Klipper's default CW-M3 thread. Klipper's CW raises a corner,
+    // which on a spring-mounted bed is loosening the screw.
+    const std::vector<ScrewTiltResult> screws = parse_lines({
+        "// front left screw (base) : x=30.0, y=30.0, z=-0.02265",
+        "// front right screw : x=240.0, y=30.0, z=0.00841 : adjust CCW 00:03",
+        "// rear right screw : x=240.0, y=240.0, z=-0.02877 : adjust CW 00:01",
+        "// rear left screw : x=30.0, y=240.0, z=-0.06507 : adjust CW 00:04",
+    });
+    const std::optional<float> ref_z = reference_screw_z(screws);
+    REQUIRE(ref_z);
+    REQUIRE(*ref_z == Catch::Approx(-0.02265f));
 
-    SECTION("CW output becomes Tighten") {
-        r.adjustment = "CW 00:18";
-        REQUIRE(r.friendly_adjustment(false) == "Tighten 1/4 turn");
+    SECTION("a corner above the reference tightens, whatever Klipper's direction") {
+        REQUIRE(screws[1].adjustment == "CCW 00:03");
+        REQUIRE(screws[1].friendly_adjustment(false, ref_z) == "Tighten 1/8 turn");
     }
 
-    SECTION("CCW output becomes Loosen") {
-        r.adjustment = "CCW 00:18";
-        REQUIRE(r.friendly_adjustment(false) == "Loosen 1/4 turn");
+    SECTION("a corner below the reference loosens") {
+        REQUIRE(screws[3].adjustment == "CW 00:04");
+        REQUIRE(screws[3].friendly_adjustment(false, ref_z) == "Loosen 1/8 turn");
     }
 
     SECTION("In-spec screw reports Level") {
-        r.adjustment = "CW 00:03";
-        REQUIRE(r.friendly_adjustment(true) == "Level");
+        REQUIRE(screws[2].friendly_adjustment(true, ref_z) == "Level");
     }
 
     SECTION("Reference screw reports Reference") {
-        r.is_reference = true;
-        REQUIRE(r.friendly_adjustment(false) == "Reference");
+        REQUIRE(screws[0].friendly_adjustment(false, ref_z) == "Reference");
     }
 
-    SECTION("Multi-turn magnitudes are described") {
-        r.adjustment = "CW 02:30";
-        REQUIRE(r.friendly_adjustment(false) == "Tighten 3 turns");
+    SECTION("without a reference height the raw Klipper advice is shown") {
+        REQUIRE(screws[3].friendly_adjustment(false, std::nullopt) == "CW 00:04");
     }
+}
+
+TEST_CASE("ScrewTiltResult::friendly_adjustment describes multi-turn magnitudes",
+          "[calibration][screws_tilt]") {
+    ScrewTiltResult r;
+    r.adjustment = "CW 02:30";
+    r.z_height = -1.0f;
+    REQUIRE(r.friendly_adjustment(false, 0.0f) == "Loosen 3 turns");
+}
+
+TEST_CASE("reference_screw_z is empty without a base screw", "[calibration][screws_tilt]") {
+    ScrewTiltResult r;
+    r.adjustment = "CW 00:18";
+    REQUIRE_FALSE(reference_screw_z({r}).has_value());
 }
 
 // ============================================================================
@@ -499,7 +487,7 @@ TEST_CASE("Mock SCREWS_TILT_CALCULATE output matches Klipper's console format",
         REQUIRE(results[0].screw_name == "front_left");
         REQUIRE(results[0].is_reference);
 
-        auto report = evaluate_screw_level(results, SCREW_PITCH_M3_MM);
+        auto report = evaluate_screw_level(results, kScrewPitchM3Mm);
         REQUIRE(report.spread_minutes == 28);
         REQUIRE(report.verdict == ScrewLevelVerdict::NEEDS_ADJUSTMENT);
     }
@@ -676,6 +664,10 @@ TEST_CASE("Re-centring fires when the datum is the lone outlier", "[calibration]
     SECTION("the datum moves the OPPOSITE way from the others") {
         REQUIRE(hint.signed_minutes == -150);
     }
+
+    SECTION("the datum sits above the others, so it tightens down to them") {
+        REQUIRE(hint.tighten);
+    }
 }
 
 TEST_CASE("Re-centring inverts correctly for CCW tilt", "[calibration][screws_tilt]") {
@@ -689,6 +681,8 @@ TEST_CASE("Re-centring inverts correctly for CCW tilt", "[calibration][screws_ti
     const ScrewRecenterHint hint = suggest_screw_recentering(screws, report);
     REQUIRE(hint.available);
     REQUIRE(hint.signed_minutes == 150);
+    // The datum sits below the others, so it loosens up to them.
+    REQUIRE_FALSE(hint.tighten);
 }
 
 TEST_CASE("Re-centring stays quiet when it would not save real work",
@@ -716,4 +710,44 @@ TEST_CASE("Re-centring stays quiet when it would not save real work",
         REQUIRE(report.verdict == ScrewLevelVerdict::LEVEL);
         REQUIRE_FALSE(suggest_screw_recentering(screws, report).available);
     }
+}
+
+TEST_CASE("signed_adjustment_minutes follows scanf's \"%7s %d:%d\" shape",
+          "[calibration][screws_tilt]") {
+    ScrewTiltResult r;
+    r.is_reference = false;
+    const auto minutes = [&r](const char* text) {
+        r.adjustment = text;
+        return r.signed_adjustment_minutes();
+    };
+
+    CHECK(minutes("CW 01:30") == 90);
+    CHECK(minutes("CCW 00:15") == -15);
+    CHECK(minutes("  CW   1: 5 trailing") == 65);
+    CHECK(minutes("CW 00:-5") == -5);
+
+    CHECK_FALSE(minutes("").has_value());
+    CHECK_FALSE(minutes("CW").has_value());
+    CHECK_FALSE(minutes("CW 01").has_value());
+    CHECK_FALSE(minutes("CW 01:").has_value());
+    CHECK_FALSE(minutes("CW 01-30").has_value());
+    CHECK_FALSE(minutes("cw 01:30").has_value());
+    CHECK_FALSE(minutes("UP 01:30").has_value());
+    CHECK_FALSE(minutes("CW01:30").has_value());
+    CHECK_FALSE(minutes("CW 99999999999:00").has_value());
+}
+
+TEST_CASE("config_screw_count counts the screwN entries of a settings section",
+          "[calibration][screws_tilt]") {
+    const auto settings = nlohmann::json::parse(R"({
+        "screw1": [30.0, 30.0], "screw1_name": "front left",
+        "screw2": [200.0, 30.0], "screw2_name": "front right",
+        "screw3": [200.0, 200.0],
+        "screw_thread": "CW-M4", "screw_factor": 1.0, "speed": 50.0
+    })",
+                                                nullptr, false);
+    REQUIRE(settings.is_object());
+    CHECK(helix::screws_tilt::config_screw_count(settings) == 3);
+    CHECK(helix::screws_tilt::config_screw_count(nlohmann::json::object()) == 0);
+    CHECK(helix::screws_tilt::config_screw_count(nlohmann::json::array({1, 2})) == 0);
 }

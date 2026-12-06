@@ -1,14 +1,19 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../test_helpers/log_capture.h"
 #include "../test_helpers/unique_temp_dir.h"
 #include "app_constants.h"
 #include "config_backup.h"
-#include "text_io.h"
+#include "core/file_io.h"
+
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <unistd.h>
 
 #include "../catch_amalgamated.hpp"
@@ -60,6 +65,24 @@ TEST_CASE("write_backup_file copies source to backup atomically", "[config_backu
 TEST_CASE("write_backup_file returns false when source does not exist", "[config_backup]") {
     TmpDir dir("nosrc");
     REQUIRE_FALSE(write_backup_file(dir.file("nonexistent"), dir.file("backup")));
+}
+
+TEST_CASE("write_backup_file names the failing step and errno", "[config_backup]") {
+    TmpDir dir("why");
+    std::string src = dir.file("source.txt");
+    write_file(src, "hello");
+    // A regular file where the backup's parent directory should be: mkdir fails.
+    write_file(dir.file("blocker"), "x");
+    std::string dst = (dir.path / "blocker" / "sub" / "backup.txt").string();
+
+    std::string why;
+    REQUIRE_FALSE(write_backup_file(src, dst, &why));
+    REQUIRE(why.rfind("mkdir: ", 0) == 0);
+    REQUIRE(why.size() > std::string("mkdir: ").size());
+
+    std::string untouched = "unchanged";
+    REQUIRE(write_backup_file(src, dir.file("ok.txt"), &untouched));
+    REQUIRE(untouched == "unchanged");
 }
 
 TEST_CASE("write_backup_file creates parent directories for backup path", "[config_backup]") {
@@ -165,6 +188,30 @@ TEST_CASE("write_rolling_backup handles both paths failing gracefully", "[config
     REQUIRE_FALSE(fs::exists(dir.file("b")));
 }
 
+TEST_CASE("write_rolling_backup warns only when an existing source could not be saved",
+          "[config_backup]") {
+    TmpDir dir("rolling_warn");
+    auto sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8);
+    sink->set_level(spdlog::level::warn);
+    auto attached = std::make_unique<helix::ScopedLogSink>(sink);
+
+    // helixscreen.env is optional, so a config without one has nothing to protect.
+    write_rolling_backup(dir.file("absent.env"), dir.file("a"), dir.file("b"));
+    const bool absent_source_silent = sink->last_formatted().empty();
+
+    // A plain file as the parent directory defeats both tiers for a real source.
+    const std::string src = dir.file("present.env");
+    write_file(src, "HELIX=1");
+    write_file(dir.file("blocker"), "");
+    write_rolling_backup(src, dir.file("blocker/a"), dir.file("blocker/b"));
+    const auto logged = sink->last_formatted();
+
+    attached.reset();
+    CHECK(absent_source_silent);
+    REQUIRE(logged.size() == 1);
+    CHECK(logged[0].find("failed at both") != std::string::npos);
+}
+
 // ─── find_backup ──────────────────────────────────────────────────────────────
 
 TEST_CASE("find_backup returns first existing path", "[config_backup]") {
@@ -267,19 +314,20 @@ TEST_CASE("backup_fallback_dir uses HOME env var", "[config_backup]") {
     // the test binary deliberately points this at its own sandbox, and
     // recomputing would silently aim every later test in the shard at the
     // developer's real backup directory.
-    const std::string prev_ref = AppConstants::Update::detail::backup_fallback_dir_ref();
+    const std::string prev_ref = helix::app_constants::update::detail::backup_fallback_dir_ref();
+    // FIXED_TMP_OK: read-only input: computed from HOME, the directory is never opened
     setenv("HOME", "/tmp/fake_home", 1);
-    AppConstants::Update::detail::backup_fallback_dir_ref() =
-        AppConstants::Update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
+    helix::app_constants::update::detail::backup_fallback_dir_ref() =
+        helix::app_constants::update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
 
-    std::string dir = AppConstants::Update::backup_fallback_dir();
+    std::string dir = helix::app_constants::update::backup_fallback_dir();
     REQUIRE(dir == "/tmp/fake_home/.helixscreen");
 
     if (has_original)
         setenv("HOME", original.c_str(), 1);
     else
         unsetenv("HOME");
-    AppConstants::Update::detail::backup_fallback_dir_ref() = prev_ref;
+    helix::app_constants::update::detail::backup_fallback_dir_ref() = prev_ref;
 }
 
 TEST_CASE("backup_fallback_dir falls back to /tmp when HOME unset", "[config_backup]") {
@@ -287,17 +335,17 @@ TEST_CASE("backup_fallback_dir falls back to /tmp when HOME unset", "[config_bac
     const char* original_raw = std::getenv("HOME");
     const bool has_original = original_raw != nullptr;
     const std::string original = has_original ? original_raw : "";
-    const std::string prev_ref = AppConstants::Update::detail::backup_fallback_dir_ref();
+    const std::string prev_ref = helix::app_constants::update::detail::backup_fallback_dir_ref();
     unsetenv("HOME");
-    AppConstants::Update::detail::backup_fallback_dir_ref() =
-        AppConstants::Update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
+    helix::app_constants::update::detail::backup_fallback_dir_ref() =
+        helix::app_constants::update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
 
-    std::string dir = AppConstants::Update::backup_fallback_dir();
+    std::string dir = helix::app_constants::update::backup_fallback_dir();
     REQUIRE(dir == "/tmp/.helixscreen");
 
     if (has_original)
         setenv("HOME", original.c_str(), 1);
-    AppConstants::Update::detail::backup_fallback_dir_ref() = prev_ref;
+    helix::app_constants::update::detail::backup_fallback_dir_ref() = prev_ref;
 }
 
 // ─── end-to-end: rolling backup + restore cycle ──────────────────────────────

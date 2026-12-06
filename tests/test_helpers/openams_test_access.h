@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ams_backend_openams.h"
+#include "core/update_queue.h"
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
 
@@ -21,6 +22,16 @@ class OpenAmsTestAccess {
                                       std::unique_ptr<helix::ams::FilamentSlotOverrideStore> s) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.override_store_ = std::move(s);
+    }
+
+    static void start(AmsBackendOpenAms& b) {
+        b.on_started();
+        // The store's first read lands through the update queue.
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
+    static void refresh_lane_records(AmsBackendOpenAms& b) {
+        b.refresh_lane_records();
     }
 
     static void seed_override(AmsBackendOpenAms& b, int slot_index,

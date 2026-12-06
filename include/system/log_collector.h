@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <ctime>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,16 +25,32 @@ namespace helix::logs {
 /// Default file-log search paths in resolution order, matching
 /// logging_init.cpp's `resolve_log_file_path()`. Includes env-dependent entries
 /// (XDG_DATA_HOME, HOME) resolved at call time. The AD5X mod_data entries are
-/// included only when helix::ad5x_mod_layout_present(probe_root)
-/// detects the mod tree; `probe_root` (default "/") is a test seam for feeding
+/// included only when helix::flashforge_mod_tree(probe_root)
+/// detects a mod tree; `probe_root` (default "/") is a test seam for feeding
 /// a fake layout.
 std::vector<std::string> default_file_paths(const std::string& probe_root = "/");
+
+/// Every place the launcher's stdout/stderr capture (helixscreen.init's
+/// LOGFILE) can live, @p install_root's first when given. That file records
+/// each helix-screen exit code and any stderr written after spdlog is gone.
+/// The AD5X mod-tree spelling is included only when @p probe_root carries that
+/// layout, as in default_file_paths().
+std::vector<std::string> launcher_log_paths(const std::string& install_root,
+                                            const std::string& probe_root = "/");
+
+/// The file tail_file() read: its path and last-modified time.
+struct TailSource {
+    std::string path;
+    std::time_t modified = 0;
+};
 
 /// Read the last `num_lines` lines from the most-recently-modified readable,
 /// non-empty path in `paths` (NOT first-in-list). The list is priority-ordered,
 /// but freshness wins so a stale leftover at a higher-priority path can't shadow
 /// the log being written now (#981). Returns empty if none exist/are readable.
-std::string tail_file(const std::vector<std::string>& paths, int num_lines);
+/// @p source, when given, receives the file that was read.
+std::string tail_file(const std::vector<std::string>& paths, int num_lines,
+                      TailSource* source = nullptr);
 
 /// Read the last `num_lines` helix-screen entries from /var/log/messages or
 /// /var/log/syslog. Filters for "helix-screen", "helix-watchdog", and
@@ -44,7 +61,16 @@ std::string tail_syslog(int num_lines);
 /// supplied `paths` list instead of /var/log. Same filter as `tail_syslog`.
 /// Production code should call `tail_syslog()` — this exists so tests can
 /// feed fake syslog files without touching /var/log.
-std::string tail_syslog_from(const std::vector<std::string>& paths, int num_lines);
+/// @p exclude_pid, when not -1, leaves out that process's "helix-screen[<pid>]"
+/// lines: the running app's, so what remains is the runs before it.
+std::string tail_syslog_from(const std::vector<std::string>& paths, int num_lines,
+                             long exclude_pid = -1);
+
+/// The last @p num_lines syslog or journal lines of helix-screen runs before this
+/// process, with the watchdog's and splash's lines. After a kill, the dead run's
+/// own log lived only there; this process's ring holds none of it. "" when the
+/// app logs to neither.
+std::string tail_previous_runs(int num_lines);
 
 /// Run `journalctl SYSLOG_IDENTIFIER=helix-screen -n NUM --no-pager -b 0` and
 /// return its output. Returns empty if journalctl isn't installed, the journal
@@ -58,11 +84,12 @@ std::string tail_journal(int num_lines);
 std::string run_capture_tail(const std::string& cmd, int max_lines, std::string_view source_tag,
                              int* exit_status = nullptr);
 
-/// Cascade: the app's own resolved log file (logging::effective_log_file_path)
+/// The in-memory ring buffer first, when this process holds log lines. Then a
+/// cascade: the app's own resolved log file (logging::effective_log_file_path)
 /// first, then the default file search (freshest wins), then syslog, then
-/// journal. First source with content wins. The authoritative-file step is
-/// skipped when the caller pins an explicit `paths` vector; pass an empty vector
-/// to use the default cascade.
+/// journal. First source with content wins. The ring and the authoritative-file
+/// step are skipped when the caller pins an explicit `paths` vector; pass an
+/// empty vector to use the ring and the default cascade.
 std::string tail_best(int num_lines, const std::vector<std::string>& paths = {});
 
 } // namespace helix::logs

@@ -25,7 +25,9 @@
 #include <string>
 
 // Forward declaration
+namespace helix {
 class IMoonrakerAPI;
+}
 struct MoonrakerError;
 
 namespace helix {
@@ -49,7 +51,9 @@ using AccelCheckCallback = std::function<void(float noise_level)>;
 /// Progress during a resonance run. The phase says whether the toolhead is
 /// still sweeping or Klipper has moved on to fitting shapers; it is reported
 /// explicitly because the percentage alone cannot distinguish the two.
-using ProgressCallback = std::function<void(int percent, ShaperCalibrationPhase phase)>;
+/// freq_hz is the sweep's latest "Testing frequency" value while Sweeping, 0 otherwise.
+using ProgressCallback =
+    std::function<void(int percent, ShaperCalibrationPhase phase, float freq_hz)>;
 using ResultCallback = std::function<void(const InputShaperResult& result)>;
 using SuccessCallback = std::function<void()>;
 using ErrorCallback = std::function<void(const std::string& message)>;
@@ -73,7 +77,7 @@ using ErrorCallback = std::function<void(const std::string& message)>;
  *   });
  *
  *   calibrator.run_calibration('X',
- *       [](int pct, ShaperCalibrationPhase phase) { update_progress(pct, phase); },
+ *       [](int pct, ShaperCalibrationPhase phase, float) { update_progress(pct, phase); },
  *       [](const InputShaperResult& r) { show_result(r); },
  *       [](const std::string& err) { show_error(err); });
  * @endcode
@@ -135,9 +139,6 @@ class InputShaperCalibrator {
      */
     explicit InputShaperCalibrator(IMoonrakerAPI* api);
 
-    /**
-     * @brief Destructor
-     */
     ~InputShaperCalibrator() = default;
 
     // Non-copyable, movable
@@ -160,8 +161,8 @@ class InputShaperCalibrator {
      * Klipper "Internal error on command" / shutdown faults halt the printer
      * mid-command. A real-world example is the Creality K2 `record_z_pos`
      * crash on a unit with a missing `z_pos.json`, which aborts any Z move
-     * (including the one inside G28) and shuts Klipper down (#1021, bundle
-     * 5LSSSKPX). These are printer firmware/config problems, not HelixScreen
+     * (including the one inside G28) and shuts Klipper down (#1021). These
+     * are printer firmware/config problems, not HelixScreen
      * issues; the user must restart the firmware — which the global
      * EmergencyStopOverlay recovery dialog already offers — before any
      * calibration can proceed.
@@ -184,6 +185,21 @@ class InputShaperCalibrator {
      * @param on_error Called with error message on failure
      */
     void check_accelerometer(AccelCheckCallback on_complete, ErrorCallback on_error = nullptr);
+
+    /// Progress of a two-axis run: the axis under test, then as ProgressCallback.
+    using AxisProgressCallback =
+        std::function<void(char axis, int percent, ShaperCalibrationPhase phase, float freq_hz)>;
+    using BothAxesCallback = std::function<void(const CalibrationResults& results)>;
+
+    /**
+     * @brief The whole two-axis calibration: the noise check, then X, then Y
+     *
+     * Each axis is run_calibration()'s; the next one starts from the main
+     * thread once the last has finished. on_complete gets both results.
+     * Callbacks fire off the main thread, as run_calibration()'s do.
+     */
+    void run_both_axes(AxisProgressCallback on_progress, BothAxesCallback on_complete,
+                       ErrorCallback on_error);
 
     /**
      * @brief Run resonance calibration on specified axis
@@ -245,6 +261,12 @@ class InputShaperCalibrator {
         return results_;
     }
 
+    /// Moonraker's untranslated error text behind the last on_error, for
+    /// classifying the failure; empty when the failure was the calibrator's own.
+    [[nodiscard]] const std::string& last_error_cause() const {
+        return last_error_cause_;
+    }
+
     /**
      * @brief Apply input shaper settings to printer
      *
@@ -272,6 +294,7 @@ class InputShaperCalibrator {
     IMoonrakerAPI* api_ = nullptr; ///< Non-owning pointer to API
     State state_ = State::IDLE;
     CalibrationResults results_;
+    std::string last_error_cause_;
 
     /**
      * @brief Async callback safety guard for ensure_homed_then().

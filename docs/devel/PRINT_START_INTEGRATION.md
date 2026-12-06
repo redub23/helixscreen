@@ -50,9 +50,9 @@ Detection uses a multi-signal system with these fallbacks for completion:
 ### Option 1: Install HelixScreen Macros (Recommended)
 
 The HelixScreen macro file provides:
-- **Instant detection**: `HELIX_READY` signal at the end of your PRINT_START
-- **Phase tracking**: Optional `HELIX_PHASE_*` macros for detailed progress display
-- **Pre-print helpers**: `HELIX_BED_LEVEL_IF_NEEDED`, `HELIX_CLEAN_NOZZLE`, `HELIX_START_PRINT`
+- **Instant detection**: `_HELIX_READY` signal at the end of your PRINT_START
+- **Phase tracking**: Optional `_HELIX_PHASE_*` macros for detailed progress display
+- **Pre-print helpers**: `HELIX_BED_MESH_IF_NEEDED`, `HELIX_CLEAN_NOZZLE`, `HELIX_START_PRINT`
 
 **Installation via the UI:**
 
@@ -69,7 +69,7 @@ The HelixScreen macro file provides:
 [include helix_macros.cfg]
 ```
 
-3. Add `HELIX_READY` at the end of your PRINT_START macro:
+3. Add `_HELIX_READY` at the end of your PRINT_START macro:
 
 ```gcode
 [gcode_macro PRINT_START]
@@ -83,7 +83,7 @@ gcode:
     BED_MESH_CALIBRATE
 
     # Signal HelixScreen that prep is done
-    HELIX_READY
+    _HELIX_READY
 
     # Purge line or first layer starts here
 ```
@@ -95,24 +95,64 @@ Phase display works out of the box: with no instrumentation at all, HelixScreen 
 ```gcode
 [gcode_macro PRINT_START]
 gcode:
-    HELIX_PHASE_HOMING
+    _HELIX_PHASE_HOMING
     G28
 
-    HELIX_PHASE_HEATING_BED
+    _HELIX_PHASE_HEATING_BED
     M190 S{BED_TEMP}
 
-    HELIX_PHASE_BED_MESH
+    _HELIX_PHASE_BED_MESH
     BED_MESH_CALIBRATE
 
-    HELIX_PHASE_HEATING_NOZZLE
+    _HELIX_PHASE_HEATING_NOZZLE
     M109 S{EXTRUDER_TEMP}
 
-    HELIX_PHASE_PURGING
+    _HELIX_PHASE_PURGING
     # Your purge line code here
 
     # Signal preparation complete
-    HELIX_READY
+    _HELIX_READY
 ```
+
+### Declaring Phase Durations
+
+An adaptive `PRINT_START` often knows exactly how long a soak or a chamber wait will take. Say so
+once and the countdown trusts it instead of pricing the phase from past prints:
+
+```
+[gcode_macro PRINT_START]
+gcode:
+    {% set bed = params.BED|int %}
+    {% set soak = 600 if bed >= 100 else 0 %}
+    {% set mesh = params.MESH|default(1)|int %}
+    _HELIX_PLAN SOAKING={soak} BED_MESH={90 if mesh else 0}
+    _HELIX_PHASE_HOMING
+    G28
+    _HELIX_PHASE_HEATING_BED
+    M190 S{bed}
+    {% if soak > 0 %}
+    _HELIX_PHASE_SOAKING
+    G4 P{soak * 1000}
+    {% endif %}
+    {% if mesh %}
+    _HELIX_PHASE_BED_MESH
+    BED_MESH_CALIBRATE
+    {% endif %}
+    _HELIX_READY
+```
+
+- `_HELIX_PLAN NAME=SECONDS ...` takes any phase name from the table above, without the
+  `_HELIX_PHASE_` prefix, or its alias (`SOAK`, `HEAT_CHAMBER`, `QUAD_GANTRY_LEVEL`). Durations are
+  per phase; there is no total, because the sum of the phases you declare is the total you know.
+- A value of 0 means the phase will not run. A phase you leave out keeps its usual estimate.
+- The most a phase may declare is 6 hours (21600); a larger value is dropped with a warning.
+- You may call it again from a sub-macro. A later value for a phase replaces the earlier one. For
+  the phase already running, the value means the seconds left from now, so a plan just before
+  `G4 P600000` is right whether it comes before or after the phase signal. A finished phase ignores it.
+- Also signal the phase with its `_HELIX_PHASE_*` macro, so the countdown knows when it starts. While a
+  declared phase runs, a silent macro will not trip the timeouts; if it runs past its declared length,
+  the time label says it is running over.
+- The plan is kept in `_HELIX_STATE`, so a screen that restarts mid-start picks it back up.
 
 ### Option 2: Add Variables to Existing Macro
 
@@ -144,38 +184,102 @@ If your slicer supports it, enable layer info in your G-code:
 
 When `helix_macros.cfg` is installed, these macros are available:
 
+The signal and phase macros below start with an underscore so Fluidd and Mainsail leave them out of their macro lists. Every printer gets the pack under the underscore names; a printer that still needs the old visible names gets forwarders, described in [Visible names and forwarders](#visible-names-and-forwarders). Copying `helix_macros.cfg` over by hand gives only the underscore names, so a printer that calls the old names needs those calls changed as well.
+
+### Visible names and forwarders
+
+A printer may call the visible spellings (`HELIX_READY`, `HELIX_PHASE_HOMING` and so on) from its own macros or its sliced files (#2006). When the app installs or updates the pack, `MacroManager::macro_content_for` appends one forwarder per visible name it keeps, after the pack in the same `helix_macros.cfg`, so a single upload carries both and no include has to agree with a second file:
+
+```
+[gcode_macro HELIX_READY]
+description: HelixScreen alias for _HELIX_READY
+gcode:
+    RESPOND TYPE=command MSG="HELIX:ALIAS:HELIX_READY"
+    _HELIX_READY
+```
+
+Which names a printer keeps is pure logic in `include/signal_macro_names.h` (`helix::signal_macros`):
+
+- **The scan.** `scan()` reads `configfile.settings` at discovery (`src/api/moonraker_discovery_sequence.cpp`, beside the other configfile analyzers). It looks at every string option of every section, so `[delayed_gcode]`, `[gcode_button]` and `[idle_timeout]` count as well as macro bodies, and it over-matches on purpose: a missed call answers `Unknown command`, a spurious one only keeps a name visible. A `[gcode_macro HELIX_*]` section is our forwarder by its description (`kAliasDescriptionPrefix`), an earlier pack's macro by that name's `kPackDescriptions` entry, and the user's own otherwise. The user's own lands in `foreign` and is never forwarded, since a forwarder would merge into it.
+- **All eleven or none.** `names_to_alias()` keeps all eleven when the visible names were loaded, the config calls one, or a sliced file was heard calling one, because the scan cannot see sliced files and a file may call any of them. A printer that never had them gets none.
+- **Dropping unused forwarders.** Each forwarder announces itself with `HELIX:ALIAS:<name>`. `SlicedSignalWatcher` (`include/sliced_signal_names.h`) counts, per printer, the completed prints each loaded forwarder went unheard; after `kAliasDropAfterPrints` (5) the name is retired and the next update drops it, unless the config still calls it. A print counts only if it completed, had run no more than 60 seconds when the app saw it start (the probes `src/application/gcode_response_routing.cpp` wires in), and had announcing forwarders loaded with `[respond]` present. Any hit clears the count. The console panel hides the announcement lines.
+- **Sliced files.** The same watcher reads `Unknown command:"HELIX_X"` responses during a print (`unknown_signal_command`), records the names under the printer's `helix_macros/sliced_signal_names` setting when the print ends, shows one toast per print, and the next update forwards them again (`extra_names`).
+- **Status.** `drift()` compares what is loaded with what an update would stage (the old visible pack, a called name with no forwarder, or a forwarder that would be dropped); anything but `None` reads the helper macros as outdated, so the update is offered. The helper macros row states the outcome through `signal_names_line()`.
+
+The HelixPrint plugin renames the visible calls the pre-1.1 instrumentation wrote inside `HELIX_TRACKING` marker blocks: [HELIXPRINT_PLUGIN.md § Signal Macro Migration](HELIXPRINT_PLUGIN.md#signal-macro-migration-signal_macro_migration-v1). `configfile.settings` carries no comments, so the app cannot see the blocks; a visible call in `PRINT_START`, `START_PRINT` or `_PRINT_START` stands in for them (`marker_callers_present`).
+
+**Known limit.** A pre-1.2 HelixScreen run against a printer the plugin has renamed sees the forwarders' `HELIX_READY`, so a helper macro update from that app writes the old visible pack, which defines no hidden names. The renamed calls then answer `Unknown command` until the app is updated again or the `.bak.<stamp>` backup is restored.
+
 ### Core Signals
 
 | Macro | Purpose |
 |-------|---------|
-| `HELIX_READY` | Signal that print preparation is complete |
-| `HELIX_ENDED` | Signal that print has ended (called in PRINT_END) |
-| `HELIX_RESET` | Reset state (for cancel/error recovery) |
+| `_HELIX_READY` | Signal that print preparation is complete |
+| `_HELIX_ENDED` | Signal that print has ended (called in PRINT_END) |
+| `_HELIX_RESET` | Reset state (for cancel/error recovery) |
 
 ### Phase Tracking (Optional)
 
 | Macro | Phase Displayed |
 |-------|-----------------|
-| `HELIX_PHASE_HOMING` | "Homing..." |
-| `HELIX_PHASE_HEATING_BED` | "Heating Bed..." |
-| `HELIX_PHASE_HEATING_NOZZLE` | "Heating Nozzle..." |
-| `HELIX_PHASE_BED_MESH` | "Loading Bed Mesh..." |
-| `HELIX_PHASE_QGL` | "Leveling Gantry..." |
-| `HELIX_PHASE_Z_TILT` | "Z Tilt Adjust..." |
-| `HELIX_PHASE_CLEANING` | "Cleaning Nozzle..." |
-| `HELIX_PHASE_PURGING` | "Purging..." |
+| `_HELIX_PHASE_HOMING` | "Homing..." |
+| `_HELIX_PHASE_HEATING_BED` | "Heating Bed..." |
+| `_HELIX_PHASE_HEATING_CHAMBER` | "Heating Chamber..." |
+| `_HELIX_PHASE_SOAKING` | "Heat Soaking..." |
+| `_HELIX_PHASE_HEATING_NOZZLE` | "Heating Nozzle..." |
+| `_HELIX_PHASE_BED_MESH` | "Loading Bed Mesh..." |
+| `_HELIX_PHASE_QGL` | "Leveling Gantry..." |
+| `_HELIX_PHASE_Z_TILT` | "Z Tilt Adjust..." |
+| `_HELIX_PHASE_CLEANING` | "Cleaning Nozzle..." |
+| `_HELIX_PHASE_PURGING` | "Purging..." |
 
 ### Pre-Print Helpers
 
 | Macro | Purpose |
 |-------|---------|
-| `HELIX_BED_LEVEL_IF_NEEDED` | Run bed mesh only if stale (configurable max age) |
+| `HELIX_BED_MESH_IF_NEEDED` | Run bed mesh only if stale (configurable max age) |
 | `HELIX_CLEAN_NOZZLE` | Nozzle cleaning sequence (configure brush position) |
 | `HELIX_START_PRINT` | Complete start print sequence with all options |
 
 ### Uninstalling
 
 The uninstall path (`moonraker-plugin/install.sh`) also runs `strip_phase_tracking.py` over the Klipper config tree. Each marker block is a pair of `HELIX_TRACKING` comment lines wrapped around a single `HELIX_PHASE_*`/`HELIX_READY` call; the script removes those blocks from inside `[gcode_macro ...]` bodies, writes a `.bak.<timestamp>` backup of every file it edits, and never touches a file whose markers look anomalous (unmatched, nested, or not exactly the three lines a marker block consists of). It does not restart Klipper - the edit takes effect at the next restart. Exit status: `0` all clean or stripped, `2` nothing failed but a file needs a human to look, `1` an edit failed.
+
+## Z Offset and Bed Mesh by Material
+
+A heated bed expands with temperature, so the first-layer offset that is right for PLA at 60°C is off for PETG at 80°C. HelixScreen can keep one Z offset per material, and optionally one stored bed mesh per material, and apply it at print start whichever program started the print. Turn it on in **Settings > Printing > Z Offset by Material**. How it works inside: [MATERIAL_Z_OFFSET.md](MATERIAL_Z_OFFSET.md).
+
+**Printers that already keep a table.** Jacobean's K2 Plus firmware, and any printer with a hand-made `[gcode_macro _START_PRINT_VARS]` holding `variable_offset_<MATERIAL>` lines that its start macro applies, need no setup: HelixScreen reads that table, and a Save writes the one line for the material in the file that defines the section. A material the section does not list yet gets its line added, and applies after the next Klipper restart.
+
+**Everyone else: HelixScreen's macro.** The helper macros (v2.3.0 and later) carry `HELIX_MATERIAL_OFFSET`, which keeps its values in `[save_variables]`.
+
+1. Install or update the helper macros (Advanced panel, **Helper Macros**). If the printer has no `[save_variables]` section, HelixScreen adds one to `helix_macros.cfg`, storing the values in `helix_variables.cfg` beside `printer.cfg`. A printer with its own `[save_variables]` keeps it.
+2. In `PRINT_START`, after homing and probing and before your own mesh step, call the macro with the material:
+
+   ```gcode
+   [gcode_macro PRINT_START]
+   gcode:
+       {% set MATERIAL = params.MATERIAL|default("") %}
+       G28
+       # ... heat, level ...
+       HELIX_MATERIAL_OFFSET MATERIAL={MATERIAL}
+       BED_MESH_CALIBRATE ADAPTIVE=1   # optional: replaces the stored mesh
+       _HELIX_READY
+   ```
+
+3. Have the slicer pass the material. OrcaSlicer and PrusaSlicer machine start G-code:
+
+   ```gcode
+   PRINT_START BED_TEMP=[first_layer_bed_temperature] EXTRUDER_TEMP=[first_layer_temperature] MATERIAL={filament_type[initial_extruder]}
+   ```
+
+`HELIX_MATERIAL_OFFSET` applies `helix_zoffset_<material>` (else `helix_zoffset_default`, else 0) as an absolute `SET_GCODE_OFFSET Z=`, on top of the probe's own `z_offset`, and loads the bed mesh profile `helix_<material>` when one exists. The material is lower-cased with `-`, ` `, `+` and `.` turned into `_`, so `PETG-CF` is `helix_zoffset_petg_cf`. A print the screen starts uses the material it prints the most of by weight, passed in `_HELIX_MATERIAL.next` just before the start together with the file name in `next_file`; the macro uses the hint only for that file. The macro applies nothing while `helix_material_offset_enabled` in `[save_variables]` is 0; HelixScreen's setting writes it.
+
+**Saving.** With the feature on, **Save Z-Offset** during or after a print writes the live offset into that print's material only, after a confirmation naming it ("Save +0.040 mm for PETG?"). It sends `SAVE_VARIABLE` (or `SET_GCODE_VARIABLE` and the one-line edit), never `Z_OFFSET_APPLY_PROBE` or `SAVE_CONFIG`, so Klipper does not restart and a running print is not interrupted. The Settings screen edits any material's value directly. With the feature off, Save works exactly as before.
+
+**Meshes.** After a bed mesh calibration on a heated bed, the Bed Mesh panel offers to keep the mesh as the material whose usual bed temperature is closest. Mesh profiles live in `printer.cfg`, so that save ends in the panel's usual SAVE_CONFIG prompt.
+
+**Pressure advance.** With the helper macros v2.4.0 and later, the same line also hands the material key to `_HELIX_MATERIAL_PA`, which sets the active extruder's pressure advance from `helix_pa_<material>_*` (the model and its parameters, written by a tuner's **Save for <material>**), else from the extruder's config section. It sends nothing while `helix_material_pa_enabled` is 0, and that switch is independent of the Z offset one. Turn pressure advance off in the slicer's filament profile: the slicer's `SET_PRESSURE_ADVANCE` runs after `PRINT_START` and wins. How it works: [PRESSURE_ADVANCE_TUNING.md](PRESSURE_ADVANCE_TUNING.md#per-material).
 
 ## Controllable Pre-Print Operations
 
@@ -185,7 +289,7 @@ HelixScreen can analyze your `PRINT_START` macro to detect which operations can 
 
 On printers whose stock firmware has no toggleable `PRINT_START` parameters, HelixScreen drives the operation itself: the print details toggle dispatches a **pre-start gcode block** to the printer before the job starts, and only then calls `start_print`. The block runs under a 20-minute ceiling with a busy→idle wait, so long operations (a full bed mesh) survive.
 
-This is how the shipped "Auto Bed Mesh" toggle works on the Creality K2 Plus / K2 Pro and K1C. The gcode comes from the printer's entry in `assets/config/printer_database.json` (`pre_print_options` → `strategy: pre_start_gcode`):
+This is how the shipped "Auto Bed Mesh" toggle works on the Creality K2, K2 Plus, K2 Pro and K1C (not the `creality_k2_plus_k2improvements` entry, which declares no `bed_mesh` option). The gcode comes from the printer's entry in `assets/config/printer_database.json` (`pre_print_options` → `strategy: pre_start_gcode`):
 
 | Token | Substitutes |
 |-------|-------------|
@@ -195,6 +299,12 @@ This is how the shipped "Auto Bed Mesh" toggle works on the Creality K2 Plus / K
 | `{?ext}…{/?}` | Segment emitted only when the extruder temperature is known - for firmwares whose commands reject a literal `EXTRUDER_TEMP=0` (Creality K1's Python `get_float(minval=...)` raises). `BED_TEMP=0` needs no marker: the firmware accepts it, and an unheated bed is a real configuration |
 
 An option with `emit_when_disabled: false` has no "off" gcode at all: unchecking it sends nothing and the firmware's own default sequence runs.
+
+`emit_when_disabled: false` has a second meaning (`include/pre_print_option.h#emit_when_disabled`): the line *is* the step, so it is not sent when the started file calls the same command itself. For an enabled option whose id maps to a file-embeddable operation (`bed_mesh`, `qgl`, `z_tilt`, `nozzle_clean`), `collect_pre_start_gcode_lines()` drops the line when `file_runs_command()` finds the rendered line's command word, under that operation type, in the scan's `operation_commands` (`src/ui/print/ui_print_preparation_manager.cpp#file_runs_command`). `GCodeOpsDetector` records there the command word of every line that matches an operation pattern, while `operations` keeps only the first line of each type for the file-modification path. On a K2 only a direct `BED_MESH_CALIBRATE_START_PRINT` call counts, wherever it sits among the file's `BED_MESH` lines; `BED_MESH_PROFILE LOAD`, `BED_MESH_CLEAR` and `START_PRINT` mesh parameters do not, and the line is still sent. The scan is `GCodeOpsDetector` with its default `DetectionConfig` (first 500 lines or 50 KB, thumbnail comments counted, stopping at the first extruding move or layer marker), so a call past that window is not seen and the line is sent. A start with no scan for its file skips nothing.
+
+The pre-start block exists only on starts HelixScreen makes (`PrintPreparationManager::start_print`): the file view's Print, the queue's file-view start and the Job Queue widget's Start next. A job started by a slicer upload, another web UI or Moonraker's `automatic_transition` never gets it.
+
+**Which option states a queued start uses.** Options picked at queue time live in the Moonraker database, namespace `helix-screen`, one key per job at `queued_job_options.<job_id>` (`include/queued_job_options.h`). A job queued elsewhere (Mainsail, Fluidd, a slicer) has no entry, and `load_queued_job_options()` answers an empty map for it, as it does for a read error. The Job Queue widget's Start next (`QueuedJobStarter`, `src/ui/print/queued_job_start.cpp`) installs `saved_option_state()` as the start's option override; an id with no saved state returns -1 and falls through to `option_state_provider_` (only bound while the detail view has rendered rows), then the option's `default_enabled` (`PrintPreparationManager::get_option_state`). The file-view path (`PrintSelectPanel::start_queued_job`) seeds the detail view's rows from the saved entry; rows it does not name keep their `default_enabled`. Either way a K2 job queued from another client starts with `bed_mesh` on.
 
 **K1C specifics.** The K1 firmware's `START_PRINT` runs its full preparation chain whenever its `prepare` variable is 0 (homing, nozzle wipe, accurate Z homing, then `CX_PRINT_LEVELING_CALIBRATE`). That command is a 4-corner bed check - it re-meshes the whole bed only when ≥2 corners drift beyond tolerance, and the whole decision is internal: none of it reaches the gcode console. The shipped toggle front-runs exactly what Creality's own app sends - heat, home, nozzle wipe, accurate home, `BED_MESH_CALIBRATE`, then `PRINT_PREPARED` (which makes the file's `START_PRINT` skip its now-redundant chain) - so one preparation pass runs, at print temperature, with a guaranteed mesh.
 
@@ -243,6 +353,39 @@ What keeps it safe to install:
 | The user later removes `[bed_mesh]`, `[quad_gantry_level]` or `[z_tilt]` while its wrapper is loaded | Klipper refuses to start: `Existing command '...' not found in gcode_macro rename`. Only the restart HelixScreen itself requests is watched, so this one is not rolled back. Remove the `[include helix_skips.cfg]` line, or reinstall the helper macros after restarting |
 | A Klipper error after HelixScreen's restart has another cause (a CAN board that did not come up) | The rollback still removes the file, since it cannot tell the causes apart; Update stages it again once Klipper is healthy |
 
+### How a choice reaches the sliced file
+
+A toggle that turns off a step the sliced file runs itself, or a skip parameter added to
+the file's `PRINT_START` line, means printing a rewritten copy.
+`PrintPreparationManager::modify_and_print` builds the edits once from the file's own
+ops scan (`GCodeFileModifier::disable_operations`, `add_print_start_skip_params`): a
+comment-out for a detected command, a replace for a `PRINT_START` line or a macro
+parameter. Every edit carries the line the scan saw, and a file whose line differs is
+refused rather than rewritten, wherever the rewrite runs. Filament Mapping's tool remap
+([FILAMENT_MANAGEMENT.md](FILAMENT_MANAGEMENT.md)) takes the same route.
+
+Where the rewrite runs is one pure decision, `gcode::choose_edit_transport`
+(`include/gcode_edit_list.h`):
+
+| HelixPrint `server_edits` feature | Route |
+|---|---|
+| Ready (`plugin_feature("server_edits", 1)`), the list can travel, not a `.3mf` plate | `server.helix.print_edited`: the app sends the edit list (`gcode::to_server_edits`) and the plugin rewrites beside the original, then starts the copy as `print_modified` does. Nothing is downloaded or uploaded. The plugin refuses with 507 when the copy would leave less than 100 MB free (`helix_storage.py`), as `print_modified` does |
+| Anything else | `rewrite_and_print`: download, `GCodeFileModifier::apply_streaming` (or `GcodeToolRemapper::apply_to_file`) file to file, upload, then `print_modified` (or a plain start without the plugin). The upload waits for `storage::check_upload_space`: a copy that would leave less than 100 MB free on the gcodes volume is not uploaded and the start is abandoned with a toast |
+
+A list cannot travel when it holds text that is not UTF-8, both edits and a tool remap,
+or a range on an edit kind that has none; it then rewrites on the screen. A `.3mf` plate
+always does, since the plate has to be extracted first. The plugin refusing a stale line
+ends the start with an error, as the screen's own rewrite would.
+
+The two rewriters are one grammar in two languages. `tests/fixtures/gcode_edits/` holds
+input, edit list and expected bytes for each case; `tests/unit/test_gcode_edit_list.cpp`
+and `moonraker-plugin/tests/test_helix_edits.py` both apply every case, and a new edit
+kind or line rule lands in both with a fixture.
+
+The copy ends with a newline exactly when the original does. Klipper's `virtual_sdcard`
+never runs an unterminated final line, so a copy that dropped the newline would skip
+the file's last command.
+
 ### Parameter Semantics
 
 HelixScreen recognizes two styles of parameter control:
@@ -288,7 +431,7 @@ gcode:
         BED_MESH_CALIBRATE
     {% endif %}
 
-    HELIX_READY
+    _HELIX_READY
 ```
 
 **Opt-OUT Style:**
@@ -304,7 +447,7 @@ gcode:
         BED_MESH_CALIBRATE
     {% endif %}
 
-    HELIX_READY
+    _HELIX_READY
 ```
 
 ### Using HELIX_START_PRINT
@@ -349,10 +492,10 @@ If the home panel stays on "Preparing Print" indefinitely:
 
 If detection falls all the way through to a timeout:
 
-1. **Add HELIX_READY**: The most reliable option
+1. **Add _HELIX_READY**: The most reliable option
 2. **Check if your slicer sets layer info**: Look for `SET_PRINT_STATS_INFO` in your G-code
 3. **Verify macro object subscriptions**: HelixScreen subscribes to `gcode_macro _HELIX_STATE`, `gcode_macro _START_PRINT`, and `gcode_macro START_PRINT`
-4. **ForgeX users**: Detection should be instant via the Forge-X profile (`// State:` signals) and `START_PRINT.preparation_done` macro variable
+4. **ForgeX users**: Detection should be instant via the Forge-X profile (the `operation_context` status object on 1.4.x, `// State:` lines on older versions), the `_START_PRINT.print_started` and `START_PRINT.preparation_done` macro variables
 
 ## Files
 

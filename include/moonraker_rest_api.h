@@ -5,21 +5,21 @@
  * @file moonraker_rest_api.h
  * @brief Generic REST endpoint and WLED control operations via Moonraker
  *
- * Extracted from MoonrakerAPI to encapsulate all REST endpoint operations
+ * A MoonrakerAPI sub-API that encapsulates all REST endpoint operations
  * and WLED control functionality in a dedicated class. Uses HTTP for
  * Moonraker extension plugins (e.g., ACE backend via ValgACE, WLED bridge).
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
+#include "json_fwd.h"
 #include "moonraker_error.h"
 #include "moonraker_types.h"
 
 #include <functional>
 #include <string>
-
-#include "hv/json.hpp"
 
 // Forward declarations
 namespace helix {
@@ -45,10 +45,10 @@ class IMoonrakerClient;
  *   rest.call_rest_get("/server/ace/status",
  *       [](const RestResponse& resp) { ... });
  */
-class MoonrakerRestAPI : public IRestAPI {
+class MoonrakerRestAPI : public helix::IRestAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
     using RestCallback = std::function<void(const RestResponse&)>;
 
     /**
@@ -60,9 +60,7 @@ class MoonrakerRestAPI : public IRestAPI {
     MoonrakerRestAPI(helix::IMoonrakerClient& client, const std::string& http_base_url);
     virtual ~MoonrakerRestAPI();
 
-    // ========================================================================
     // Generic REST Endpoint Operations (for Moonraker extensions)
-    // ========================================================================
 
     /**
      * @brief Call a Moonraker extension REST endpoint with GET
@@ -93,14 +91,13 @@ class MoonrakerRestAPI : public IRestAPI {
     void call_rest_post(const std::string& endpoint, const json& params,
                         RestCallback on_complete) override;
 
-    // ========================================================================
     // WLED Control Operations (Moonraker WLED Bridge)
-    // ========================================================================
 
     /**
      * @brief Get list of discovered WLED strips via Moonraker bridge
      *
-     * GET /machine/wled/strips - Returns WLED devices configured in moonraker.conf.
+     * GET /machine/wled/strips - Returns every WLED strip configured in moonraker.conf
+     * with its current status (on/off, brightness, active preset).
      *
      * @param on_success Callback with RestResponse containing strip data
      * @param on_error Error callback
@@ -122,17 +119,6 @@ class MoonrakerRestAPI : public IRestAPI {
      */
     void wled_set_strip(const std::string& strip, const std::string& action, int brightness,
                         int preset, SuccessCallback on_success, ErrorCallback on_error) override;
-
-    /**
-     * @brief Get WLED strip status via Moonraker bridge
-     *
-     * GET /machine/wled/strips - Returns current state of all WLED strips
-     * including on/off status, brightness, and active preset.
-     *
-     * @param on_success Callback with RestResponse containing status data
-     * @param on_error Error callback
-     */
-    void wled_get_status(RestCallback on_success, ErrorCallback on_error) override;
 
     /**
      * @brief Fetch server configuration from Moonraker

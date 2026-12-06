@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "ui_context_menu.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_fixtures.h"
 #include "../test_helpers/scoped_home_layout.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/static_subject_registry.h"
+#include "core/update_queue.h"
 #include "grid_layout.h"
 #include "led/led_controller.h"
 #include "led/led_devices.h"
@@ -18,6 +18,7 @@
 #include "panel_widget_manager.h"
 #include "printer_state.h"
 #include "src/ui/panel_widgets/led_widget.h"
+#include "src/ui/panel_widgets/printer_image_widget.h"
 
 #include <algorithm>
 
@@ -63,7 +64,7 @@ struct LedWidgetFixture : public LVGLTestFixture {
         ctrl.rebuild_macro_backend();
     }
     ~LedWidgetFixture() override {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
         LedController::instance().set_on_wled_settled(nullptr);
         LedController::instance().deinit();
     }
@@ -128,7 +129,7 @@ TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: a vanished device resolves to the
 
     client.clear_gcode_script_history();
     lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(scripts_naming(client, "chamber_light") > 0);
     w.detach_tile();
 }
@@ -172,9 +173,43 @@ TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: a fresh button names and toggles 
 
     client.clear_gcode_script_history();
     lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(scripts_naming(client, "chamber_light") > 0);
     CHECK(scripts_naming(client, "sb_leds") == 0);
+    w.detach_tile();
+}
+
+TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: a tile deleted under it ignores later light changes",
+                 "[led][light_button][lifetime]") {
+    // A layout <if> deletes its branch, cells and all, before the panel that
+    // attached this widget is rebuilt; the widget must let go of the icon then,
+    // not on its next detach.
+    LedWidget w("led", ps, api.get());
+    w.set_config(nlohmann::json::object());
+    lv_obj_t* branch = lv_obj_create(test_screen());
+    lv_obj_t* cell = lv_obj_create(branch);
+    lv_obj_t* icon = lv_label_create(cell);
+    lv_obj_set_name(icon, "light_icon");
+    w.attach_tile(cell, test_screen());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    lv_obj_delete(branch);
+    // A label made now usually lands in the icon's freed memory, so a stale
+    // write through the widget's old pointer shows up on it.
+    lv_obj_t* bystander = lv_label_create(test_screen());
+    lv_label_set_text(bystander, "bystander");
+    lv_obj_set_style_text_color(bystander, lv_color_hex(0x123456), LV_PART_MAIN);
+
+    auto& ctrl = LedController::instance();
+    for (lv_subject_t* version :
+         {ctrl.get_led_state_version_subject(), ctrl.get_led_config_version_subject()}) {
+        lv_subject_set_int(version, lv_subject_get_int(version) + 1);
+    }
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(std::string(lv_label_get_text(bystander)) == "bystander");
+    CHECK(lv_color_to_u32(lv_obj_get_style_text_color(bystander, LV_PART_MAIN)) ==
+          lv_color_to_u32(lv_color_hex(0x123456)));
+    CHECK(name_of("led") == "Chamber Light");
     w.detach_tile();
 }
 
@@ -199,7 +234,7 @@ TEST_CASE_METHOD(LedWidgetFixture,
     ScopedHomeLayout layout(
         nlohmann::json::array({placed_light("led", 0), placed_light("led:1", 2)}));
     auto* cfg = Config::get_instance();
-    cfg->set(cfg->df() + LIGHT_BUTTON_PENDING_PATH, std::string("neopixel sb_leds"));
+    cfg->set(cfg->df() + kLightButtonPendingPath, std::string("neopixel sb_leds"));
 
     LedWidget first("led", ps, api.get());
     LedWidget second("led:1", ps, api.get());
@@ -214,7 +249,7 @@ TEST_CASE_METHOD(LedWidgetFixture,
     CHECK(first.light_key() == "neopixel sb_leds");
     CHECK(second.light_key() == "neopixel sb_leds");
     CHECK(first.targets() == std::vector<std::string>{"neopixel sb_leds"});
-    CHECK(cfg->try_get_json(cfg->df() + LIGHT_BUTTON_PENDING_PATH)->is_null());
+    CHECK(cfg->try_get_json(cfg->df() + kLightButtonPendingPath)->is_null());
     first.detach_tile();
     second.detach_tile();
 }
@@ -235,10 +270,10 @@ TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: the name follows a change in the 
     LedWidget wled("led", ps, api.get());
     wled.set_config({{"led", "printer_led"}});
     wled.attach(lv_obj_create(test_screen()), test_screen());
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(name_of("led") == "Chamber Light");
     ctrl.discover_wled_strips();
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     REQUIRE_FALSE(name_for("printer_led").empty());
     CHECK(name_of("led") == name_for("printer_led"));
     wled.detach();
@@ -247,7 +282,7 @@ TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: the name follows a change in the 
     LedWidget macro("led:1", ps, api.get());
     macro.set_config({{"led", "macro:Lamp"}});
     macro.attach(lv_obj_create(test_screen()), test_screen());
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(name_of("led:1") == "Lamp");
     std::vector<LedMacroInfo> kept;
     for (const auto& m : ctrl.configured_macros()) {
@@ -257,7 +292,7 @@ TEST_CASE_METHOD(LedWidgetFixture, "LedWidget: the name follows a change in the 
     }
     ctrl.set_configured_macros(kept);
     ctrl.rebuild_macro_backend();
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     CHECK(name_of("led:1") == "Chamber Light");
     macro.detach();
 }
@@ -268,10 +303,10 @@ TEST_CASE_METHOD(LedWidgetFixture,
                  "[led][light_button]") {
     ScopedHomeLayout layout(nlohmann::json::array());
     auto* cfg = Config::get_instance();
-    cfg->set(cfg->df() + LIGHT_BUTTON_PENDING_PATH, std::string("neopixel sb_leds"));
+    cfg->set(cfg->df() + kLightButtonPendingPath, std::string("neopixel sb_leds"));
 
     settle_light_buttons();
-    CHECK(cfg->try_get_json(cfg->df() + LIGHT_BUTTON_PENDING_PATH)->is_null());
+    CHECK(cfg->try_get_json(cfg->df() + kLightButtonPendingPath)->is_null());
 
     // A light button added to home later defaults to the chamber light.
     ScopedHomeLayout later(nlohmann::json::array({placed_light("led", 0)}));
@@ -300,7 +335,7 @@ struct LedPickerFixture : public XMLTestFixture {
         add_strips({"neopixel chamber_light", "neopixel sb_leds"});
     }
     ~LedPickerFixture() override {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
         LedController::instance().deinit();
     }
     static void add_strips(const std::vector<std::string>& ids) {
@@ -323,6 +358,10 @@ TEST_CASE_METHOD(LedPickerFixture, "LedWidget: a picker tap picks the row the us
     w.on_edit_configure();
     lv_obj_t* row = lv_obj_find_by_name(test_screen(), "led_picker_row_1");
     REQUIRE(row != nullptr);
+    lv_obj_t* title = lv_obj_find_by_name(test_screen(), "card_title");
+    REQUIRE(title != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(title));
+    CHECK(lv_label_get_text(title)[0] != '\0');
 
     // The device list reorders while the picker is open.
     LedController::instance().native().clear();
@@ -331,7 +370,31 @@ TEST_CASE_METHOD(LedPickerFixture, "LedWidget: a picker tap picks the row the us
     process_lvgl(50);
 
     CHECK(w.light_key() == "neopixel sb_leds");
+
+    // Its subjects drop their names at deinit and come back on the next open.
+    REQUIRE(StaticSubjectRegistry::instance().deinit_one("LedPicker"));
+    CHECK(lv_xml_get_subject(nullptr, "led_picker_count") == nullptr);
+    CHECK(lv_xml_get_subject(nullptr, "led_picker_name_0") == nullptr);
+    w.on_edit_configure();
+    CHECK(lv_xml_get_subject(nullptr, "led_picker_count") != nullptr);
+    CHECK(lv_obj_find_by_name(test_screen(), "led_picker_row_1") != nullptr);
     w.detach_tile();
+}
+
+TEST_CASE_METHOD(LedPickerFixture, "PrinterImageWidget: detaching closes its light picker",
+                 "[led][printer_image]") {
+    helix::PanelWidgetManager::instance().init_widget_subjects();
+    lv_obj_t* widget_obj = lv_obj_create(test_screen());
+    lv_obj_set_name(lv_image_create(widget_obj), "printer_image");
+    helix::PrinterImageWidget w;
+    w.attach(widget_obj, test_screen());
+    w.on_edit_configure();
+    REQUIRE(lv_obj_find_by_name(test_screen(), "led_picker_row_1") != nullptr);
+
+    w.detach();
+    process_lvgl(50);
+
+    CHECK(lv_obj_find_by_name(test_screen(), "led_picker_row_1") == nullptr);
 }
 
 namespace {
@@ -343,7 +406,7 @@ nlohmann::json wled_bound_light() {
 }
 
 void drain_queue() {
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 }
 } // namespace
 
@@ -400,7 +463,7 @@ TEST_CASE_METHOD(LedWidgetFixture,
     drain_queue();
     REQUIRE(scripts_naming(client, "chamber_light") == 0);
 
-    process_lvgl(LedController::WLED_DISCOVERY_TIMEOUT_MS + 100);
+    process_lvgl(LedController::kWledDiscoveryTimeoutMs + 100);
     drain_queue();
     CHECK(scripts_naming(client, "chamber_light") > 0);
 }
@@ -470,4 +533,90 @@ TEST_CASE_METHOD(LedWidgetFixture,
     const auto look = all.icon_look();
     CHECK(look.brightness > 0);
     CHECK_FALSE(look.has_rgb);
+}
+
+TEST_CASE_METHOD(LedWidgetFixture, "toggle_lights: switches its ids and reports the state sent",
+                 "[led][light_button]") {
+    client.clear_gcode_script_history();
+    CHECK(toggle_lights({}, "test").outcome == LightToggle::NoTarget);
+    CHECK(client.gcode_script_history().empty());
+
+    CHECK(toggle_lights({"neopixel sb_leds"}, "test").outcome == LightToggle::On);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(scripts_naming(client, "sb_leds") == 1);
+    CHECK(scripts_naming(client, "chamber_light") == 0);
+}
+
+TEST_CASE_METHOD(LedWidgetFixture,
+                 "toggle_lights: unconfirmed only when no target reports its power",
+                 "[led][light_button]") {
+    auto& ctrl = LedController::instance();
+    // A TOGGLE macro has no readable state; a native strip has none until Klipper reports it.
+    const auto lamp = toggle_lights({"macro:Lamp"}, "test");
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(lamp.outcome == LightToggle::On);
+    CHECK(lamp.unconfirmed);
+
+    ctrl.update_from_status({{"neopixel sb_leds", {{"color_data", {{0.0, 0.0, 0.0, 0.0}}}}}});
+    REQUIRE(ctrl.device_state("neopixel sb_leds").power == PowerState::Off);
+    const auto mixed = toggle_lights({"macro:Lamp", "neopixel sb_leds"}, "test");
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK_FALSE(mixed.unconfirmed);
+
+    CHECK_FALSE(toggle_lights({}, "test").unconfirmed);
+}
+
+TEST_CASE_METHOD(LedWidgetFixture,
+                 "toggle_lights: refuses while a light command awaits its ACK, for every button",
+                 "[led][light_button]") {
+    LedWidget w("led", ps, api.get());
+    w.set_config(nlohmann::json::object());
+    lv_obj_t* root = lv_obj_create(test_screen());
+    lv_obj_t* button = lv_obj_create(root);
+    lv_obj_add_event_cb(button, LedWidget::light_toggle_cb, LV_EVENT_CLICKED, nullptr);
+    w.attach_tile(root, test_screen());
+
+    // Not drained: its ACK has not landed.
+    LedController::instance().set_power({"neopixel sb_leds"}, true);
+    REQUIRE(LedController::instance().light_command_in_flight());
+    client.clear_gcode_script_history();
+    CHECK(toggle_lights({"neopixel chamber_light"}, "test").outcome == LightToggle::Busy);
+    lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
+    CHECK(client.gcode_script_history().empty());
+
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE_FALSE(LedController::instance().light_command_in_flight());
+    lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(scripts_naming(client, "chamber_light") > 0);
+    w.detach_tile();
+}
+
+TEST_CASE_METHOD(
+    LedWidgetFixture,
+    "toggle_lights: All lights alternates on and off with a stateless device in the set",
+    "[led][light_button]") {
+    auto& ctrl = LedController::instance();
+    const auto all = ctrl.light_targets(kLightButtonAll);
+    REQUIRE(std::find(all.begin(), all.end(), "macro:Lamp") != all.end());
+    REQUIRE(ctrl.device_state("macro:Lamp").power == PowerState::Unknown);
+
+    // Klipper reports every strip after each send; the TOGGLE macro never reports.
+    const auto report = [&](bool on) {
+        const double v = on ? 1.0 : 0.0;
+        ctrl.update_from_status({{"neopixel chamber_light", {{"color_data", {{v, v, v, 0.0}}}}},
+                                 {"neopixel sb_leds", {{"color_data", {{v, v, v, 0.0}}}}}});
+    };
+    report(false);
+    REQUIRE_FALSE(lights_lit(all));
+
+    for (int tap = 0; tap < 4; ++tap) {
+        const bool expect_on = tap % 2 == 0;
+        INFO("tap " << tap);
+        const auto result = toggle_lights(all, "test");
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        CHECK(result.outcome == (expect_on ? LightToggle::On : LightToggle::Off));
+        report(expect_on);
+        CHECK(lights_lit(all) == expect_on);
+    }
 }

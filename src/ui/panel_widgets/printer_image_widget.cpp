@@ -7,34 +7,46 @@
 #include "ui_fan_control_overlay.h"
 #include "ui_icon_codepoints.h"
 #include "ui_overlay_temp_graph.h"
+#include "ui_plate_glow.h"
 #include "ui_printer_manager_overlay.h"
 #include "ui_temperature_utils.h"
-#include "ui_timer_guard.h"
+#include "ui_utils.h"
 
+#include "ams_state.h"
 #include "app_globals.h"
 #include "callout_chip.h"
+#include "callout_presenter.h"
 #include "config.h"
+#include "core/http_executor.h"
+#include "core/observer_factory.h"
+#include "core/subject.h"
+#include "core/temp_unit_subject.h"
+#include "core/timer_guard.h"
 #include "display_settings_manager.h"
 #include "grid_layout.h"
 #include "helix_fs.h"
-#include "http_executor.h"
+#include "json_utils.h"
 #include "led/led_controller.h"
 #include "led/ui_led_control_overlay.h"
-#include "observer_factory.h"
+#include "led_widget.h"
+#include "light_button_config.h"
+#include "lock_manager.h"
 #include "panel_widget_registry.h"
+#include "plate_glow.h"
 #include "prerendered_images.h"
 #include "printer_detector.h"
 #include "printer_image_manager.h"
 #include "printer_image_regions.h"
 #include "printer_images.h"
 #include "printer_state.h"
-#include "static_subject_registry.h"
 #include "subject_debug_registry.h"
 #include "subject_managed_panel.h"
 #include "text_measure.h"
 #include "theme_manager.h"
 #include "tool_state.h"
 #include "ui/fan_spin_animation.h"
+#include "ui/opa_pulse.h"
+#include "widget_subjects.h"
 #include "wizard_config_paths.h"
 
 #include <lvgl/src/misc/cache/lv_cache.h>
@@ -43,35 +55,38 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 // Subjects owned by PrinterImageWidget module — created before XML bindings resolve
-static lv_subject_t s_printer_type_subject;
+static helix::Subject s_printer_type_subject;
 static char s_printer_type_buffer[64];
-static lv_subject_t s_printer_info_visible;
+static helix::Subject s_printer_info_visible;
 
 // Live callout subjects (printer image overlay chips), driven from PrinterState
 // by PrinterImageWidget::update_callouts() and apply_callout_layout().
-static lv_subject_t s_printer_callout_mode;
-static lv_subject_t s_callout_toolhead_merged;
-static lv_subject_t s_callout_nozzle_shown;
-static lv_subject_t s_callout_bed_shown;
-static lv_subject_t s_callout_chamber_shown;
-static lv_subject_t s_callout_fan_shown;
-static lv_subject_t s_callout_light_shown;
-static lv_subject_t s_callout_bed_heating;
-static lv_subject_t s_callout_nozzle_text;
+static helix::Subject s_printer_callout_mode;
+static helix::Subject s_callout_toolhead_merged;
+static helix::Subject s_callout_nozzle_shown;
+static helix::Subject s_callout_bed_shown;
+static helix::Subject s_callout_chamber_shown;
+static helix::Subject s_callout_fan_shown;
+static helix::Subject s_callout_light_shown;
+static helix::Subject s_callout_light_on;
+static helix::Subject s_callout_bed_heating;
+static helix::Subject s_callout_bed_glow_level;
+static helix::Subject s_callout_chamber_glow_level;
+static helix::Subject s_callout_nozzle_text;
 static char s_callout_nozzle_text_buf[32];
-static lv_subject_t s_callout_bed_text;
+static helix::Subject s_callout_bed_text;
 static char s_callout_bed_text_buf[32];
-static lv_subject_t s_callout_chamber_text;
+static helix::Subject s_callout_chamber_text;
 static char s_callout_chamber_text_buf[32];
-static lv_subject_t s_callout_fan_text;
+static helix::Subject s_callout_fan_text;
 static char s_callout_fan_text_buf[32];
-static lv_subject_t s_callout_toolhead_text;
+static helix::Subject s_callout_toolhead_text;
 static char s_callout_toolhead_text_buf[32];
 
-static bool s_subjects_initialized = false;
-static SubjectManager s_subjects;
+static helix::WidgetSubjects s_subjects{"PrinterImageWidgetSubjects"};
 
 namespace {
 
@@ -80,131 +95,124 @@ constexpr const char* kLineNames[] = {"callout_line_nozzle", "callout_line_bed",
                                       "callout_line_chamber", "callout_line_fan",
                                       "callout_line_light"};
 
-constexpr lv_opa_t GLOW_OPA_LOW = 30;
-constexpr lv_opa_t GLOW_OPA_HIGH = 70;
-constexpr uint32_t GLOW_PULSE_MS = 900;
-
-void glow_opa_anim_cb(void* glow, int32_t opa) {
-    lv_obj_set_style_bg_opa(static_cast<lv_obj_t*>(glow), static_cast<lv_opa_t>(opa), 0);
-}
-
-/// Writes a chip's text, compact while the chips are pinned. True on a change.
+/// Writes a chip's text, compact while the chips draw compact. True on a change.
 bool publish_callout_text(lv_subject_t* text, const std::string& full) {
-    const bool pinned =
-        lv_subject_get_int(&s_printer_callout_mode) == static_cast<int>(helix::CalloutMode::Pinned);
-    const std::string t = pinned ? helix::ui::compact_callout_text(full) : full;
+    const bool compact = helix::callout_mode_is_compact(
+        static_cast<helix::CalloutMode>(lv_subject_get_int(&s_printer_callout_mode)));
+    const std::string t = compact ? helix::ui::compact_callout_text(full) : full;
     if (t == lv_subject_get_string(text))
         return false;
-    lv_subject_copy_string(text, t.c_str());
+    lv_subject_set_string(text, t.c_str());
     return true;
 }
 
-/// The text chips, indexed like PrinterImageWidget::callout_full_text_.
+/// The text chips, indexed like PrinterImageWidget::callout_full_text_. It holds the
+/// Subjects, not their nodes: a node does not exist until the first init.
 struct CalloutTextSubject {
     helix::CalloutKind kind;
-    lv_subject_t* subject;
+    helix::Subject* subject;
 };
 const CalloutTextSubject kCalloutTexts[] = {
-    {helix::CalloutKind::Nozzle, &s_callout_nozzle_text},
-    {helix::CalloutKind::Bed, &s_callout_bed_text},
-    {helix::CalloutKind::Chamber, &s_callout_chamber_text},
-    {helix::CalloutKind::Fan, &s_callout_fan_text},
-    {helix::CalloutKind::Toolhead, &s_callout_toolhead_text},
+    {helix::CalloutKind::Nozzle, std::addressof(s_callout_nozzle_text)},
+    {helix::CalloutKind::Bed, std::addressof(s_callout_bed_text)},
+    {helix::CalloutKind::Chamber, std::addressof(s_callout_chamber_text)},
+    {helix::CalloutKind::Fan, std::addressof(s_callout_fan_text)},
+    {helix::CalloutKind::Toolhead, std::addressof(s_callout_toolhead_text)},
 };
 
 } // namespace
 
 static void printer_image_widget_init_subjects() {
-    if (s_subjects_initialized) {
-        return;
-    }
+    s_subjects.ensure_init([] {
+        s_printer_type_subject.init_string(s_printer_type_buffer, nullptr,
+                                           sizeof(s_printer_type_buffer), "");
+        s_subjects.publish("printer_type_text", &s_printer_type_subject);
+        HELIX_SUBJECT_DEBUG_REGISTER(&s_printer_type_subject, "printer_type_text",
+                                     LV_SUBJECT_TYPE_STRING);
 
-    // String subject for printer model name
-    lv_subject_init_string(&s_printer_type_subject, s_printer_type_buffer, nullptr,
-                           sizeof(s_printer_type_buffer), "");
-    s_subjects.publish("printer_type_text", &s_printer_type_subject);
-    SubjectDebugRegistry::instance().register_subject(&s_printer_type_subject, "printer_type_text",
-                                                      LV_SUBJECT_TYPE_STRING, __FILE__, __LINE__);
+        // Integer subject: 0=hidden, 1=visible
+        s_printer_info_visible.init_int(0);
+        s_subjects.publish("printer_info_visible", &s_printer_info_visible);
+        HELIX_SUBJECT_DEBUG_REGISTER(&s_printer_info_visible, "printer_info_visible",
+                                     LV_SUBJECT_TYPE_INT);
 
-    // String subject for hostname/IP
-
-    // Integer subject: 0=hidden, 1=visible
-    lv_subject_init_int(&s_printer_info_visible, 0);
-    s_subjects.publish("printer_info_visible", &s_printer_info_visible);
-    SubjectDebugRegistry::instance().register_subject(
-        &s_printer_info_visible, "printer_info_visible", LV_SUBJECT_TYPE_INT, __FILE__, __LINE__);
-
-    // Live callout subjects. Every int starts at 0 (CalloutMode::ImageOnly for
-    // the mode subject, "not shown" for the rest) so the callout layer and
-    // every chip parse hidden, matching the widget's default idle state. A
-    // callout_<kind>_shown int is 0 hidden, 1 active, 2 residual (a heater off
-    // but still hot, its chip text greyed).
-    static const struct {
-        lv_subject_t* subject;
-        const char* name;
-    } int_subjects[] = {
-        {&s_printer_callout_mode, "printer_callout_mode"},
-        {&s_callout_toolhead_merged, "callout_toolhead_merged"},
-        {&s_callout_nozzle_shown, "callout_nozzle_shown"},
-        {&s_callout_bed_shown, "callout_bed_shown"},
-        {&s_callout_chamber_shown, "callout_chamber_shown"},
-        {&s_callout_fan_shown, "callout_fan_shown"},
-        {&s_callout_light_shown, "callout_light_shown"},
-        {&s_callout_bed_heating, "callout_bed_heating"},
-    };
-    for (const auto& s : int_subjects) {
-        // 0 doubles as CalloutMode::ImageOnly for the mode subject and as
-        // "not shown"/"not merged"/"not heating" for the rest.
-        lv_subject_init_int(s.subject, 0);
-        s_subjects.publish(s.name, s.subject);
-        SubjectDebugRegistry::instance().register_subject(s.subject, s.name, LV_SUBJECT_TYPE_INT,
-                                                          __FILE__, __LINE__);
-    }
-
-    static const struct {
-        lv_subject_t* subject;
-        char* buf;
-        size_t buf_size;
-        const char* name;
-    } text_subjects[] = {
-        {&s_callout_nozzle_text, s_callout_nozzle_text_buf, sizeof(s_callout_nozzle_text_buf),
-         "callout_nozzle_text"},
-        {&s_callout_bed_text, s_callout_bed_text_buf, sizeof(s_callout_bed_text_buf),
-         "callout_bed_text"},
-        {&s_callout_chamber_text, s_callout_chamber_text_buf, sizeof(s_callout_chamber_text_buf),
-         "callout_chamber_text"},
-        {&s_callout_fan_text, s_callout_fan_text_buf, sizeof(s_callout_fan_text_buf),
-         "callout_fan_text"},
-        {&s_callout_toolhead_text, s_callout_toolhead_text_buf, sizeof(s_callout_toolhead_text_buf),
-         "callout_toolhead_text"},
-    };
-    for (const auto& s : text_subjects) {
-        lv_subject_init_string(s.subject, s.buf, nullptr, s.buf_size, "");
-        s_subjects.publish(s.name, s.subject);
-        SubjectDebugRegistry::instance().register_subject(s.subject, s.name, LV_SUBJECT_TYPE_STRING,
-                                                          __FILE__, __LINE__);
-    }
-
-    s_subjects_initialized = true;
-
-    // Self-register cleanup with StaticSubjectRegistry (co-located with init)
-    StaticSubjectRegistry::instance().register_deinit("PrinterImageWidgetSubjects", []() {
-        if (s_subjects_initialized && lv_is_initialized()) {
-            s_subjects.deinit_all();
-            s_subjects_initialized = false;
-            spdlog::trace("[PrinterImageWidget] Subjects deinitialized");
+        // Live callout subjects. Every int starts at 0 (CalloutMode::ImageOnly for
+        // the mode subject, "not shown" for the rest) so the callout layer and
+        // every chip parse hidden, matching the widget's default idle state. A
+        // callout_<kind>_shown int is 0 hidden, 1 active, 2 residual (a heater off
+        // but still hot, its chip text greyed).
+        static const struct {
+            helix::Subject* subject;
+            const char* name;
+        } int_subjects[] = {
+            {std::addressof(s_printer_callout_mode), "printer_callout_mode"},
+            {std::addressof(s_callout_toolhead_merged), "callout_toolhead_merged"},
+            {std::addressof(s_callout_nozzle_shown), "callout_nozzle_shown"},
+            {std::addressof(s_callout_bed_shown), "callout_bed_shown"},
+            {std::addressof(s_callout_chamber_shown), "callout_chamber_shown"},
+            {std::addressof(s_callout_fan_shown), "callout_fan_shown"},
+            {std::addressof(s_callout_light_shown), "callout_light_shown"},
+            {std::addressof(s_callout_light_on), "callout_light_on"},
+            {std::addressof(s_callout_bed_heating), "callout_bed_heating"},
+            {std::addressof(s_callout_bed_glow_level), "callout_bed_glow_level"},
+            {std::addressof(s_callout_chamber_glow_level), "callout_chamber_glow_level"},
+        };
+        for (const auto& s : int_subjects) {
+            // 0 doubles as CalloutMode::ImageOnly for the mode subject and as
+            // "not shown"/"not merged"/"not heating" for the rest.
+            s.subject->init_int(0);
+            s_subjects.publish(s.name, s.subject->get());
+            HELIX_SUBJECT_DEBUG_REGISTER(s.subject->get(), s.name, LV_SUBJECT_TYPE_INT);
         }
-    });
 
-    spdlog::debug(
-        "[PrinterImageWidget] Subjects initialized (type + host + info_visible + callouts)");
+        static const struct {
+            helix::Subject* subject;
+            char* buf;
+            size_t buf_size;
+            const char* name;
+        } text_subjects[] = {
+            {std::addressof(s_callout_nozzle_text), s_callout_nozzle_text_buf,
+             sizeof(s_callout_nozzle_text_buf), "callout_nozzle_text"},
+            {std::addressof(s_callout_bed_text), s_callout_bed_text_buf,
+             sizeof(s_callout_bed_text_buf), "callout_bed_text"},
+            {std::addressof(s_callout_chamber_text), s_callout_chamber_text_buf,
+             sizeof(s_callout_chamber_text_buf), "callout_chamber_text"},
+            {std::addressof(s_callout_fan_text), s_callout_fan_text_buf,
+             sizeof(s_callout_fan_text_buf), "callout_fan_text"},
+            {std::addressof(s_callout_toolhead_text), s_callout_toolhead_text_buf,
+             sizeof(s_callout_toolhead_text_buf), "callout_toolhead_text"},
+        };
+        for (const auto& s : text_subjects) {
+            s.subject->init_string(s.buf, nullptr, s.buf_size, "");
+            s_subjects.publish(s.name, s.subject->get());
+            HELIX_SUBJECT_DEBUG_REGISTER(s.subject->get(), s.name, LV_SUBJECT_TYPE_STRING);
+        }
+
+        spdlog::debug("[PrinterImageWidget] Subjects initialized (type + info_visible + callouts)");
+    });
 }
 
 namespace helix {
+
+namespace ui {
+
+PrinterImageChange classify_printer_image_change(const PrinterImageStamp& shown,
+                                                 const PrinterImageStamp& next) {
+    if (shown.source.empty() || shown.source != next.source ||
+        shown.fingerprint != next.fingerprint)
+        return PrinterImageChange::NewPixels;
+    if (shown.area_w != next.area_w || shown.area_h != next.area_h)
+        return PrinterImageChange::Resized;
+    return PrinterImageChange::None;
+}
+
+} // namespace ui
+
 void register_printer_image_widget() {
     register_widget_factory(
         "printer_image", [](const std::string&) { return std::make_unique<PrinterImageWidget>(); });
     register_widget_subjects("printer_image", printer_image_widget_init_subjects);
+    register_light_target_picker();
 
     // Register XML event callbacks at startup (before any XML is parsed)
     lv_xml_register_event_cb(nullptr, "printer_manager_clicked_cb",
@@ -219,8 +227,9 @@ void register_printer_image_widget() {
                              PrinterImageWidget::printer_callout_fan_cb);
     lv_xml_register_event_cb(nullptr, "printer_callout_light_cb",
                              PrinterImageWidget::printer_callout_light_cb);
+    lv_xml_register_event_cb(nullptr, "printer_callout_light_hold_cb",
+                             PrinterImageWidget::printer_callout_light_hold_cb);
 
-    // Prune old cached printer images on startup
     prune_printer_image_cache();
 }
 } // namespace helix
@@ -247,11 +256,8 @@ void PrinterImageWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     auto* container = lv_obj_find_by_name(widget_obj_, "printer_container");
     if (container) {
         lv_obj_set_user_data(container, this);
-        // Pressed feedback: dim on touch
-        lv_obj_set_style_opa(container, LV_OPA_70, LV_PART_MAIN | LV_STATE_PRESSED);
     }
 
-    // Load printer image and info from config
     reload_from_config();
 
     // attach() runs on every rebuild of a recycled instance, so re-arming here
@@ -261,21 +267,34 @@ void PrinterImageWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
         [](PrinterImageWidget* w, const char* /*type*/) { w->schedule_image_refresh(); },
         get_printer_state().get_subjects_lifetime());
 
-    // A recycled instance's mode is the last tree's; hide the layer until the
-    // timer has positioned this tree's chips.
+    hardware_observers_.clear();
+    for (const auto& in : helix::PrinterImageManager::detection_inputs()) {
+        hardware_observers_.push_back(helix::ui::observe<int>(
+            in.subject, this,
+            [](PrinterImageWidget* w, int /*value*/) { w->refresh_if_detected_image_changed(); },
+            in.lifetime));
+    }
+
+    // A recycled instance's mode is the last tree's; hide the layer until this
+    // tree's chips are positioned, which the deferred refresh does before the
+    // first frame draws them.
     lv_subject_set_int(&s_printer_callout_mode, static_cast<int>(CalloutMode::ImageOnly));
     arm_callout_observers();
+    callouts_unplaced_ = true;
     schedule_callout_layout();
 
     spdlog::debug("[PrinterImageWidget] Attached");
 }
 
 void PrinterImageWidget::detach() {
+    light_picker_.hide();
     // Drop the type observer first: any handler it has queued on the
     // UpdateQueue holds a weak alive token that this reset expires, so a
     // deferred refresh can't land on a detached tree.
     printer_type_observer_.reset();
+    hardware_observers_.clear();
     callout_observers_.clear();
+    helix::ui::temperature::stop_viewer_leaves(widget_obj_);
     bed_temp_lt_.reset();
     bed_target_lt_.reset();
     chamber_temp_lt_.reset();
@@ -294,8 +313,11 @@ void PrinterImageWidget::detach() {
                 lv_line_set_points(line, nullptr, 0);
         }
     }
-    set_glow_pulse(false);
-    callout_glow_pulsing_ = false; // a dead tree took its pulse with it
+    if (widget_obj_) {
+        for (const char* name : {"callout_bed_glow", "callout_chamber_glow"})
+            helix::ui::heat_glow_update_pulse(lv_obj_find_by_name(widget_obj_, name),
+                                              helix::ui::temperature::HeatState::Off, false);
+    }
     cancel_callout_timer();
 
     // Cancel any pending timers. detach() runs from the destructor, so cancelling
@@ -313,8 +335,7 @@ void PrinterImageWidget::detach() {
     // Expire the cache-generation continuation before the tree it targets goes
     // away. The worker keeps running to completion and still writes its entry, so
     // the next attach finds a cache hit.
-    lifetime_.invalidate();
-    cache_job_inflight_ = false;
+    exact_image_.cancel();
 
     uninstall_delete_hook();
 
@@ -341,10 +362,36 @@ void PrinterImageWidget::on_hooked_root_deleted() {
     // widget_obj_ before any widget call, the icon binders' animators drop
     // their icons as the children die, and LVGL deletes each icon's fan spin
     // with the icon, so nothing here reaches the freed tree.
-    lifetime_.invalidate();
-    cache_job_inflight_ = false;
+    exact_image_.cancel();
     widget_obj_ = nullptr;
     parent_screen_ = nullptr;
+    // The next tree's image holds no src; nothing must count as already shown.
+    current_source_path_.clear();
+}
+
+void PrinterImageWidget::set_config(const nlohmann::json& config) {
+    light_key_ = json_util::safe_string(config, "led");
+}
+
+std::vector<std::string> PrinterImageWidget::light_targets() const {
+    return helix::led::LedController::instance().light_targets(light_key_);
+}
+
+bool PrinterImageWidget::on_edit_configure() {
+    light_picker_.show_for(parent_screen_, widget_obj_, light_key_,
+                           lv_tr("This light chip controls"),
+                           [this](const std::string& key) { select_light(key); });
+    return false; // no rebuild: the chip rereads its lights in place
+}
+
+void PrinterImageWidget::select_light(const std::string& key) {
+    light_key_ = key;
+    save_widget_config({{"led", key}});
+    // The chip shows and reads lit from the new set; a set with nothing to
+    // switch takes the chip out of the layout.
+    update_callouts();
+    schedule_callout_layout();
+    spdlog::info("[PrinterImageWidget] light chip now controls '{}'", key);
 }
 
 void PrinterImageWidget::on_activate() {
@@ -368,23 +415,28 @@ void PrinterImageWidget::reload_from_config() {
     // Defer the image work to a later tick so it never runs inside the rebuild.
     schedule_image_refresh();
 
-    // Update printer info overlay
+    // Update printer info overlay: the display name, which is the printer name
+    // if set, else the printer type, then the Moonraker host, then " ".
+    const std::string display_name = helix::get_printer_display_name(" ");
+    lv_subject_set_string(&s_printer_type_subject, display_name.c_str());
+
     // Always visible to maintain consistent flex layout (hidden flag removes from flex).
-    std::string host = config->get<std::string>(config->df() + helix::wizard::MOONRAKER_HOST, "");
-
-    // Show printer name if set, otherwise fall back to printer type, then " " for layout
-    std::string display_name = helix::get_printer_display_name(" ");
-    lv_subject_copy_string(&s_printer_type_subject, display_name.c_str());
-
-    if (!host.empty() && host != "127.0.0.1" && host != "localhost") {
-    }
-
     lv_subject_set_int(&s_printer_info_visible, 1);
 }
 
 void PrinterImageWidget::refresh_printer_image() {
+    apply_printer_image(/*force=*/true);
+}
+
+void PrinterImageWidget::apply_printer_image(bool force) {
     if (!widget_obj_)
         return;
+
+    // Never inside a rebuild: attach() and on_activate() reach this through a
+    // timer, so a layout pass is safe here (#983/#1025). A freshly built tree
+    // has had none, and both the exact-size copy and the callouts are sized
+    // from it.
+    lv_obj_update_layout(widget_obj_);
 
     lv_display_t* disp = lv_display_get_default();
     int screen_width = disp ? lv_display_get_horizontal_resolution(disp) : 800;
@@ -392,37 +444,62 @@ void PrinterImageWidget::refresh_printer_image() {
     const std::string source_path =
         helix::PrinterImageManager::instance().get_displayed_image_path(screen_width);
 
-    // LVGL keys its decoded copy on the path alone, and an import can rewrite an
-    // image in place under that same path, so the decoded copy and the natural
-    // size read from it are dropped on every refresh. The scaled entries on disk
-    // need no such sweep: their names carry the source's mtime and size, so the
-    // entry holding the old pixels is never named again.
-    if (!current_source_path_.empty()) {
-        lv_image_cache_drop(current_source_path_.c_str());
+    lv_obj_t* area = lv_obj_find_by_name(widget_obj_, "printer_container");
+    if (!area)
+        area = widget_obj_;
+    const helix::ui::PrinterImageStamp next{source_path,
+                                            helix::printer_image_source_fingerprint(source_path),
+                                            static_cast<int>(lv_obj_get_content_width(area)),
+                                            static_cast<int>(lv_obj_get_content_height(area))};
+    const helix::ui::PrinterImageChange change =
+        force ? helix::ui::PrinterImageChange::NewPixels
+              : helix::ui::classify_printer_image_change(shown_stamp_, next);
+
+    if (change == helix::ui::PrinterImageChange::NewPixels) {
+        // LVGL keys its decoded copy on the path alone, and an import can rewrite
+        // an image in place under that same path, so new pixels drop the decoded
+        // copy and the natural size read from it. The stamp names that path even
+        // on a freshly attached tree, where nothing has been shown on it yet. The
+        // scaled entries on disk need no such sweep: their names carry the
+        // source's mtime and size, so the entry holding the old pixels is never
+        // named again.
+        if (!shown_stamp_.source.empty())
+            lv_image_cache_drop(shown_stamp_.source.c_str());
+        natural_size_path_.clear();
     }
-    natural_size_path_.clear();
-    // A new source, or new pixels under the same path, can have other tagged
-    // points and another aspect.
-    schedule_callout_layout();
+    shown_stamp_ = next;
 
     if (current_source_path_ != source_path)
-        current_displayed_path_.clear();
+        exact_image_.forget_displayed();
     current_source_path_ = source_path;
 
-    // Set source with CONTAIN alignment — displays immediately (with runtime scaling)
-    lv_obj_t* img = lv_obj_find_by_name(widget_obj_, "printer_image");
-    if (img && !try_set_exact_size_source(img)) {
+    // New pixels can have other tagged points and another aspect, a new area
+    // other room, and a new tree has no chips placed. Laid out now, the image
+    // below is cut for the rect the callouts leave it.
+    if (change != helix::ui::PrinterImageChange::None || callouts_unplaced_) {
+        callouts_unplaced_ = false;
+        cancel_callout_timer();
+        apply_callout_layout();
+    }
+
+    if (!exact_image_.show_cached(source_path)) {
         // No exact-size copy for this size yet. The tier image costs a decode plus a
         // CONTAIN scale on every paint and is replaced as soon as one is generated,
         // so this path is the first display at a given size, not the steady state.
-        lv_image_set_src(img, source_path.c_str());
-        lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CONTAIN);
-        current_displayed_path_ = source_path;
-        spdlog::debug("[PrinterImageWidget] Source image: '{}'", source_path);
+        exact_image_.show_scaled(source_path);
     }
 
-    // Schedule cache check after layout resolves
     schedule_cache_check();
+}
+
+void PrinterImageWidget::refresh_if_detected_image_changed() {
+    // Hardware subjects change on every connect; redrawing an unchanged image
+    // would drop its decoded copy for nothing.
+    if (!widget_obj_ || !detection_watch_.changed() ||
+        helix::PrinterImageManager::instance().get_displayed_image_path(
+            printer_images::current_screen_width()) == current_source_path_)
+        return;
+    schedule_image_refresh();
 }
 
 void PrinterImageWidget::schedule_image_refresh() {
@@ -431,21 +508,25 @@ void PrinterImageWidget::schedule_image_refresh() {
         refresh_timer_ = nullptr;
     }
 
+    // Period 0: a new timer goes to the head of LVGL's list and the handler
+    // restarts from the head after a create, so this runs once the rebuild has
+    // returned but before the display refresh of the same pass. The first frame
+    // of a rebuilt tree then already shows its picture.
     refresh_timer_ = lv_timer_create(
         [](lv_timer_t* timer) {
-            // Guard the C/C++ boundary: refresh_printer_image() sets the image
-            // source and forces an alignment-driven layout; an exception escaping
-            // into lv_timer_handler() (C) would terminate the process.
+            // Guard the C/C++ boundary: apply_printer_image() sets the image
+            // source and forces a layout; an exception escaping into
+            // lv_timer_handler() (C) would terminate the process.
             LVGL_SAFE_EVENT_CB_BEGIN("[PrinterImageWidget] refresh_timer");
             auto* self = static_cast<PrinterImageWidget*>(lv_timer_get_user_data(timer));
             if (self) {
                 self->refresh_timer_ = nullptr;
-                self->refresh_printer_image();
+                self->apply_printer_image(/*force=*/false);
             }
             lv_timer_delete(timer);
             LVGL_SAFE_EVENT_CB_END();
         },
-        1, this);
+        0, this);
     lv_timer_set_repeat_count(refresh_timer_, 1);
 }
 
@@ -475,157 +556,10 @@ void PrinterImageWidget::schedule_cache_check() {
     lv_timer_set_repeat_count(cache_timer_, 1);
 }
 
-namespace {
-
-/// The size the image takes at the next layout pass. A callout move declares a
-/// pixel rect whose coords only follow once layout runs, and this is read from
-/// timers that may fire before it, so the declared size wins over the coords;
-/// the XML's 100% resolves against the container's content box.
-void declared_image_size(lv_obj_t* img, int32_t& w, int32_t& h) {
-    lv_obj_t* parent = lv_obj_get_parent(img);
-    const auto resolve = [](int32_t v, int32_t full) -> int32_t {
-        if (LV_COORD_IS_PCT(v))
-            return full * LV_COORD_GET_PCT(v) / 100;
-        // LV_SIZE_CONTENT and the other special values carry no pixel size.
-        return LV_COORD_IS_SPEC(v) ? 0 : v;
-    };
-    w = resolve(lv_obj_get_style_width(img, LV_PART_MAIN), lv_obj_get_content_width(parent));
-    h = resolve(lv_obj_get_style_height(img, LV_PART_MAIN), lv_obj_get_content_height(parent));
-}
-
-/// Shows an exact-size copy 1:1. LVGL keeps the scale CONTAIN computed when the
-/// align leaves CONTAIN (lv_image_set_scale refuses while CONTAIN is still set),
-/// so the scale is reset after the align changes, and before the src so no
-/// CONTAIN pass runs on the new copy.
-void show_exact_copy(lv_obj_t* img, const std::string& lvgl_path) {
-    lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CENTER);
-    lv_image_set_scale(img, LV_SCALE_NONE);
-    lv_image_set_src(img, lvgl_path.c_str());
-}
-
-} // namespace
-
-bool PrinterImageWidget::try_set_exact_size_source(lv_obj_t* img) {
-    if (!img || current_source_path_.empty())
-        return false;
-
-    int32_t w = 0, h = 0;
-    declared_image_size(img, w, h);
-    if (w <= 0 || h <= 0)
-        return false;
-
-    const std::string cache_path = helix::get_cached_printer_image_path(current_source_path_, w, h);
-
-    // Any stat failure reads as "not found": the ESP32 VFS reports missing
-    // paths as ENODATA, which must not surface as an error.
-    if (!helix::fs::exists(cache_path))
-        return false;
-
-    const std::string lvgl_path = "A:" + cache_path;
-    if (lvgl_path == current_displayed_path_)
-        return true; // already showing it; re-setting would invalidate for nothing
-
-    show_exact_copy(img, lvgl_path);
-    current_displayed_path_ = lvgl_path;
-    spdlog::debug("[PrinterImageWidget] Exact-size image: {} ({}x{})", cache_path, w, h);
-    return true;
-}
-
 void PrinterImageWidget::check_or_generate_cache() {
     if (!widget_obj_ || current_source_path_.empty())
         return;
-
-    lv_obj_t* img = lv_obj_find_by_name(widget_obj_, "printer_image");
-    if (!img)
-        return;
-
-    if (try_set_exact_size_source(img))
-        return;
-
-    int32_t w = 0, h = 0;
-    declared_image_size(img, w, h);
-    if (w <= 0 || h <= 0) {
-        spdlog::debug("[PrinterImageWidget] Not laid out yet ({}x{}), skipping cache", w, h);
-        return;
-    }
-
-    const std::string cache_path = helix::get_cached_printer_image_path(current_source_path_, w, h);
-
-    // Cache miss — generate off the UI thread. Decoding and resizing an image is
-    // half a second per entry on a two-core MIPS board, and every navigation back
-    // to this panel reaches here.
-    //
-    // Nothing blanks while the job runs: the widget keeps the CONTAIN-scaled source
-    // refresh_printer_image() set, which is the same state a generation failure
-    // leaves behind.
-    if (cache_job_inflight_) {
-        spdlog::debug("[PrinterImageWidget] Cache generation already running, skipping {}x{}", w,
-                      h);
-        return;
-    }
-
-    const std::string source = current_source_path_;
-    spdlog::debug("[PrinterImageWidget] Cache miss, generating {}x{} from '{}'", w, h, source);
-
-    // Idempotent; covers unit tests and any call site reached before Application
-    // starts the pools.
-    helix::http::HttpExecutor::fast().start();
-    if (!helix::http::HttpExecutor::fast().running()) {
-        // No worker pool on this build (the ESP32 firmware): keep the scaled
-        // source, the same state a generation failure leaves.
-        spdlog::debug("[PrinterImageWidget] No background worker, using scaled source");
-        return;
-    }
-
-    cache_job_inflight_ = true;
-    auto tok = lifetime_.token();
-    const int gen_w = static_cast<int>(w);
-    const int gen_h = static_cast<int>(h);
-
-    helix::http::HttpExecutor::fast().submit([this, tok, source, cache_path, gen_w, gen_h]() {
-        // Worker thread: no `this` access and no lv_* call. The generation reads
-        // and writes files and returns a plain bool.
-        const bool generated =
-            helix::generate_cached_printer_image(source, gen_w, gen_h, cache_path);
-
-        tok.defer("PrinterImageWidget::cache_generated", [this, source, cache_path, gen_w, gen_h,
-                                                          generated]() {
-            cache_job_inflight_ = false;
-
-            if (!widget_obj_ || current_source_path_ != source) {
-                // The widget resolved elsewhere while the worker ran. The
-                // entry stays on disk for whenever this source comes back.
-                spdlog::debug("[PrinterImageWidget] Cache for '{}' is no longer the "
-                              "displayed source, discarding result",
-                              source);
-                return;
-            }
-            if (!generated) {
-                spdlog::warn("[PrinterImageWidget] Cache generation failed, using scaled source");
-                return;
-            }
-
-            // Re-find the child: a rebuild between launch and completion
-            // replaces the tree under a recycled widget instance.
-            lv_obj_t* cached_img = lv_obj_find_by_name(widget_obj_, "printer_image");
-            if (!cached_img) {
-                return;
-            }
-            // The image was resized while the worker ran (a callout layout
-            // moved it); this copy is cut for the old rect.
-            int32_t now_w = 0, now_h = 0;
-            declared_image_size(cached_img, now_w, now_h);
-            if (now_w != gen_w || now_h != gen_h) {
-                schedule_cache_check();
-                return;
-            }
-            std::string lvgl_path = "A:" + cache_path;
-            show_exact_copy(cached_img, lvgl_path);
-            this->current_displayed_path_ = lvgl_path;
-            spdlog::debug("[PrinterImageWidget] Cached and loaded: {} ({}x{})", cache_path, gen_w,
-                          gen_h);
-        });
-    });
+    exact_image_.generate_if_missing(current_source_path_);
 }
 
 void PrinterImageWidget::handle_printer_manager_clicked() {
@@ -649,12 +583,20 @@ void PrinterImageWidget::printer_manager_clicked_cb(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
-void PrinterImageWidget::route_callout_click(lv_event_t* e, CalloutKind kind) {
-    // The home panel makes every descendant bubble, so an unstopped chip tap also
-    // reaches printer_container and opens Printer Manager over the chip's control.
-    // Only CLICKED stops here; PRESSED and LONG_PRESSED still reach grid edit mode.
-    lv_event_stop_bubbling(e);
+namespace {
 
+/// The light chip switches a real light, so a touch that reaches it behind the
+/// lock screen (a resting finger on wake) does nothing.
+bool light_chip_locked() {
+    if (!helix::LockManager::instance().is_locked())
+        return false;
+    spdlog::debug("[PrinterImageWidget] light chip touch ignored: screen locked");
+    return true;
+}
+
+} // namespace
+
+PrinterImageWidget* PrinterImageWidget::widget_from_chip(lv_event_t* e) {
     // chip -> callout_layer -> printer_container, whose user_data attach() set.
     auto* chip = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
     lv_obj_t* layer = chip ? lv_obj_get_parent(chip) : nullptr;
@@ -662,11 +604,21 @@ void PrinterImageWidget::route_callout_click(lv_event_t* e, CalloutKind kind) {
     auto* self =
         container ? static_cast<PrinterImageWidget*>(lv_obj_get_user_data(container)) : nullptr;
     if (!self) {
-        spdlog::warn("[PrinterImageWidget] callout click: could not recover widget instance");
-        return;
+        spdlog::warn("[PrinterImageWidget] callout event: could not recover widget instance");
     }
-    self->record_interaction();
-    self->handle_callout_clicked(kind);
+    return self;
+}
+
+void PrinterImageWidget::route_callout_click(lv_event_t* e, CalloutKind kind) {
+    // The home panel makes every descendant bubble, so an unstopped chip tap also
+    // reaches printer_container and opens Printer Manager over the chip's control.
+    // Only CLICKED stops here; PRESSED and LONG_PRESSED still reach grid edit mode,
+    // except on the light chip, whose hold has its own action.
+    lv_event_stop_bubbling(e);
+    if (auto* self = widget_from_chip(e)) {
+        self->record_interaction();
+        self->handle_callout_clicked(kind);
+    }
 }
 
 void PrinterImageWidget::printer_callout_nozzle_cb(lv_event_t* e) {
@@ -699,6 +651,22 @@ void PrinterImageWidget::printer_callout_light_cb(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
+void PrinterImageWidget::printer_callout_light_hold_cb(lv_event_t* e) {
+    LVGL_SAFE_EVENT_CB_BEGIN("[PrinterImageWidget] printer_callout_light_hold_cb");
+    // A hold on the bulb opens the light's controls rather than grid edit mode,
+    // and ends the press so its release does not also toggle the light.
+    lv_event_stop_bubbling(e);
+    auto* self = widget_from_chip(e);
+    if (light_chip_locked())
+        return; // inside the SAFE_EVENT_CB try block; END closes it below
+    if (self) {
+        helix::ui::end_press(e);
+        self->record_interaction();
+        open_led_control_overlay(self->parent_screen_, light_overlay_device(self->light_key_));
+    }
+    LVGL_SAFE_EVENT_CB_END();
+}
+
 void PrinterImageWidget::handle_callout_clicked(CalloutKind kind) {
     switch (kind) {
     case CalloutKind::Nozzle:
@@ -714,16 +682,24 @@ void PrinterImageWidget::handle_callout_clicked(CalloutKind kind) {
     case CalloutKind::Fan:
         open_fan_control_overlay(parent_screen_);
         break;
-    case CalloutKind::Light:
-        open_led_control_overlay(parent_screen_,
-                                 helix::led::LedController::instance().chamber_light());
+    case CalloutKind::Light: {
+        if (light_chip_locked())
+            break;
+        const auto result = toggle_lights(light_targets(), "PrinterImage");
+        // The dark bulb shows while the state is unknown, so it takes the flash.
+        if (result.unconfirmed && widget_obj_)
+            flash_light_icon(lv_obj_find_by_name(widget_obj_, "callout_light_dark"));
         break;
+    }
+    case CalloutKind::HotendFan:
+    case CalloutKind::AuxFan:
+    case CalloutKind::SpeedFlow:
+    case CalloutKind::OtherTools:
+        break; // the home widget has no such chips
     }
 }
 
-// ---------------------------------------------------------------------------
 // Live callouts
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -737,10 +713,19 @@ int read_int_or_zero(lv_subject_t* s) {
     return s ? lv_subject_get_int(s) : 0;
 }
 
+/// The light chip shows, lit or dark, whenever it has a light to switch.
+bool light_chip_capable(const std::vector<std::string>& targets) {
+    return read_int_or_zero(printer_has_led_subject()) && !targets.empty();
+}
+
 } // namespace
 
 void PrinterImageWidget::arm_callout_observers() {
     callout_observers_.clear();
+    helix::ui::temperature::stop_viewer_leaves(widget_obj_);
+    helix::ui::temperature::on_viewer_leaves(
+        widget_obj_, [](void* self) { static_cast<PrinterImageWidget*>(self)->update_callouts(); },
+        this);
     auto& ps = get_printer_state();
     const auto on_change = [](PrinterImageWidget* w, int) { w->update_callouts(); };
     const SubjectLifetime life = ps.get_subjects_lifetime();
@@ -759,7 +744,7 @@ void PrinterImageWidget::arm_callout_observers() {
         w->schedule_callout_layout();
     };
     for (lv_subject_t* s :
-         {printer_has_led_subject(), ps.capabilities_state().subject(Capability::HasChamberHeater)})
+         {printer_has_led_subject(), ps.capabilities_state().subject(Capability::HasChamber)})
         callout_observers_.push_back(helix::ui::observe<int>(s, this, on_capability, life));
     const auto observe_dynamic = [&](lv_subject_t* s, SubjectLifetime& lt) {
         callout_observers_.push_back(helix::ui::observe<int>(s, this, on_change, lt));
@@ -783,13 +768,18 @@ void PrinterImageWidget::arm_callout_observers() {
     callout_observers_.push_back(helix::ui::observe<const char*>(
         lv_xml_get_subject(nullptr, "tool_badge_text"), this,
         [](PrinterImageWidget* w, const char*) { w->schedule_callout_layout(); }, tools_life));
+    // The heater chips read in the display unit, and their width with it.
+    callout_observers_.push_back(
+        helix::ui::observe_temp_unit_change(this, [](PrinterImageWidget* w) {
+            w->update_callouts();
+            w->schedule_callout_layout();
+        }));
 
     const auto chip = [&](const char* name) { return lv_obj_find_by_name(widget_obj_, name); };
-    callout_spin_pct_ = -1;        // fresh icons: the next update sets their spin
-    callout_glow_pulsing_ = false; // fresh glow: nothing animates it yet
-    nozzle_binder_.bind(chip("callout_chip_nozzle"), ps, HeaterType::Nozzle);
-    bed_binder_.bind(chip("callout_chip_bed"), ps, HeaterType::Bed);
-    chamber_binder_.bind(chip("callout_chip_chamber"), ps, HeaterType::Chamber);
+    callout_spin_pct_ = -1; // fresh icons: the next update sets their spin
+    nozzle_binder_.bind_required(chip("callout_chip_nozzle"), ps, HeaterType::Nozzle);
+    bed_binder_.bind_required(chip("callout_chip_bed"), ps, HeaterType::Bed);
+    chamber_binder_.bind_required(chip("callout_chip_chamber"), ps, HeaterType::Chamber);
     update_callouts();
 }
 
@@ -819,32 +809,54 @@ void PrinterImageWidget::update_callouts() {
         publish(shown, value, k, text, value ? heater_display(cur, tgt).temp : std::string());
     };
 
-    heater(read_int_or_zero(ps.temperature_state().get_active_extruder_temp_subject()),
+    heater(displayed_reading_deci(ps.temperature_state().get_active_extruder_temp_subject()),
            read_int_or_zero(ps.temperature_state().get_active_extruder_target_subject()), true,
            &s_callout_nozzle_shown, CalloutKind::Nozzle, &s_callout_nozzle_text);
-    const int bed_cur = read_int_or_zero(ps.temperature_state().get_bed_temp_subject());
+    const int bed_cur = displayed_reading_deci(ps.temperature_state().get_bed_temp_subject());
     const int bed_tgt = read_int_or_zero(ps.temperature_state().get_bed_target_subject());
     heater(bed_cur, bed_tgt, true, &s_callout_bed_shown, CalloutKind::Bed, &s_callout_bed_text);
-    const int bed_heating = heater_display(bed_cur, bed_tgt).state == HeatState::Heating ? 1 : 0;
+    const HeatState bed_heat = heater_display(bed_cur, bed_tgt).state;
+    const int bed_heating = heater_region_glows(bed_heat) ? 1 : 0;
     lv_subject_set_int(&s_callout_bed_heating, bed_heating);
-    heater(read_int_or_zero(ps.temperature_state().get_chamber_temp_subject()),
-           read_int_or_zero(ps.temperature_state().get_chamber_effective_target_subject()),
-           read_int_or_zero(ps.capabilities_state().subject(Capability::HasChamberHeater)) != 0,
-           &s_callout_chamber_shown, CalloutKind::Chamber, &s_callout_chamber_text);
+    const int glow_level = bed_glow_level(bed_cur);
+    if (lv_subject_get_int(&s_callout_bed_glow_level) != glow_level) {
+        lv_subject_set_int(&s_callout_bed_glow_level, glow_level);
+        changed = true;
+    }
+    const int chamber_cur =
+        displayed_reading_deci(ps.temperature_state().get_chamber_temp_subject());
+    const int chamber_tgt =
+        read_int_or_zero(ps.temperature_state().get_chamber_effective_target_subject());
+    const bool has_chamber =
+        read_int_or_zero(ps.capabilities_state().subject(Capability::HasChamber)) != 0;
+    heater(chamber_cur, chamber_tgt, has_chamber, &s_callout_chamber_shown, CalloutKind::Chamber,
+           &s_callout_chamber_text);
+    const int chamber_level = has_chamber ? chamber_glow_level(chamber_cur) : 0;
+    if (lv_subject_get_int(&s_callout_chamber_glow_level) != chamber_level) {
+        lv_subject_set_int(&s_callout_chamber_glow_level, chamber_level);
+        changed = true;
+    }
 
     const int fan = read_int_or_zero(ps.fan_state().get_fan_speed_subject());
     char fan_buf[8];
     snprintf(fan_buf, sizeof(fan_buf), "%d%%", fan);
     publish(&s_callout_fan_shown, fan > 0 ? 1 : 0, CalloutKind::Fan, &s_callout_fan_text,
             fan > 0 ? fan_buf : "");
-    const int light_shown =
-        read_int_or_zero(printer_has_led_subject()) && helix::led::chamber_light_on() ? 1 : 0;
-    publish(&s_callout_light_shown, light_shown, CalloutKind::Light, nullptr, {});
+    const auto lights = light_targets();
+    const bool light_capable = light_chip_capable(lights);
+    publish(&s_callout_light_shown, light_capable ? 1 : 0, CalloutKind::Light, nullptr, {});
+    // Lit or dark is the same chip size, so it needs no relayout.
+    const int light_on = light_capable && lights_lit(lights) ? 1 : 0;
+    if (lv_subject_get_int(&s_callout_light_on) != light_on)
+        lv_subject_set_int(&s_callout_light_on, light_on);
     set_text(CalloutKind::Toolhead, &s_callout_toolhead_text,
-             callout_full_text_[static_cast<size_t>(CalloutKind::Nozzle)] + "  " + fan_buf);
+             ui::toolhead_chip_text(callout_full_text_[static_cast<size_t>(CalloutKind::Nozzle)],
+                                    fan_buf));
 
     const bool animate = DisplaySettingsManager::instance().get_animations_enabled();
-    set_glow_pulse(bed_heating && animate);
+    callout_bed_heat_ = bed_heat;
+    callout_chamber_heat_ = heater_display(chamber_cur, chamber_tgt).state;
+    update_glow_pulses();
     // Restarting a spin resets its rotation, so only a speed or preference
     // change touches it, never a temperature tick.
     const int spin = animate ? fan : 0;
@@ -902,12 +914,10 @@ void PrinterImageWidget::apply_callout_layout() {
         place_printer_image(nullptr);
     };
 
-    CalloutLayoutInput in;
-    in.area_w = lv_obj_get_content_width(container);
-    in.area_h = lv_obj_get_content_height(container);
-    in.single_cell = callout_colspan_ <= GridLayout::TRACKS_PER_CELL &&
-                     callout_rowspan_ <= GridLayout::TRACKS_PER_CELL;
-    if (in.area_w <= 0 || in.area_h <= 0) {
+    helix::ui::CalloutPresenter::Config cfg;
+    cfg.single_cell = callout_colspan_ <= GridLayout::TRACKS_PER_CELL &&
+                      callout_rowspan_ <= GridLayout::TRACKS_PER_CELL;
+    if (lv_obj_get_content_width(container) <= 0 || lv_obj_get_content_height(container) <= 0) {
         image_only(); // the next size change reschedules
         return;
     }
@@ -925,50 +935,26 @@ void PrinterImageWidget::apply_callout_layout() {
     }
     const ImageRegions* r = lookup_image_regions(printer_image_region_key(current_source_path_),
                                                  natural_w_, natural_h_);
-    in.tagged = r != nullptr;
-    in.image_w = r ? r->src_w : natural_w_;
-    in.image_h = r ? r->src_h : natural_h_;
 
-    // Measure in the fonts the chips render: chip_text is a text_small
-    // (font_small) and every chip icon is size="xs" (icon_font_xs). Padding and
-    // border come from the live chip's own style, so they follow the theme.
     lv_obj_t* probe = lv_obj_find_by_name(widget_obj_, "callout_chip_bed");
     if (!probe)
         return;
-    const lv_font_t* text_font = theme_manager_get_font("font_small");
-    const lv_font_t* icon_font = theme_manager_get_font("icon_font_xs");
-    const int border = lv_obj_get_style_border_width(probe, LV_PART_MAIN);
-    const int chrome_w = lv_obj_get_style_pad_left(probe, LV_PART_MAIN) +
-                         lv_obj_get_style_pad_right(probe, LV_PART_MAIN) + 2 * border;
-    const int col_gap = lv_obj_get_style_pad_column(probe, LV_PART_MAIN);
-    const int comfort = theme_manager_get_spacing("space_md");
-    const auto icon_px = [&](const char* name) {
-        return helix::ui::measure_text_px(helix::ui::icon::lookup_codepoint(name), icon_font);
-    };
-    // Measured text and rendered text disagree by a few pixels, so a chip with
-    // text gets a comfort margin; an icon-only chip is exactly its glyph.
-    // Everything in a text chip but its text: chrome, icons, and the gap before
-    // the label. Sizes the chip here and bounds its label in the apply loop.
-    const auto around_text = [&](int icons) { return chrome_w + icons + col_gap; };
+    const helix::ui::CalloutChipMetrics metrics = helix::ui::measure_callout_chip(probe);
+    const auto icon_px = [&](const char* name) { return metrics.icon_px(name); };
     const auto chip_w = [&](int icons, const std::string& text) {
-        if (text.empty())
-            return chrome_w + icons;
-        return around_text(icons) + helix::ui::measure_text_px(text.c_str(), text_font) + comfort;
+        return metrics.chip_w(icons, text);
     };
-    // Pinned chips drop their icons and set chip_text in font_xs (the
-    // printer_callout_mode binding in panel_widget_printer_image.xml).
+    // Pinned chips drop their icons and set chip_text in font_callout_compact (the
+    // printer_callout_mode binding in panel_widget_printer_image.xml); an
+    // icon-only chip keeps its icon.
     const auto compact_w = [&](int icons, const std::string& text) {
-        return helix::ui::compact_callout_chip_w(probe, text, icons);
+        return helix::ui::compact_callout_chip_w(probe, text, text.empty() ? icons : 0);
     };
-    in.chip_h = std::max(lv_font_get_line_height(text_font), lv_font_get_line_height(icon_font)) +
-                lv_obj_get_style_pad_top(probe, LV_PART_MAIN) +
-                lv_obj_get_style_pad_bottom(probe, LV_PART_MAIN) + 2 * border;
-    in.gap = theme_manager_get_spacing("space_xs");
-    in.min_line = theme_manager_get_spacing("space_md");
-
-    const auto anchor = [&](CalloutKind k) -> std::optional<NormPoint> {
-        return r ? region_anchor(*r, k) : std::nullopt;
-    };
+    cfg.chip_h = metrics.chip_h;
+    cfg.compact_chip_h =
+        helix::ui::compact_callout_chip_h(probe, lv_subject_get_int(&s_callout_light_shown));
+    cfg.gap = theme_manager_get_spacing("space_xs");
+    cfg.min_line = theme_manager_get_spacing("space_md");
 
     const std::string widest_heater = helix::ui::temperature::heater_display(9990, 9990).temp;
     // The tool badge sits in the nozzle glyph's own row, after its column gap,
@@ -976,7 +962,7 @@ void PrinterImageWidget::apply_callout_layout() {
     int nozzle_icons = icon_px("heater");
     if (lv_obj_t* nozzle = lv_obj_find_by_name(widget_obj_, "callout_chip_nozzle")) {
         lv_obj_t* badge = lv_obj_find_by_name(nozzle, "tool_badge");
-        if (badge && !lv_obj_has_flag(badge, LV_OBJ_FLAG_HIDDEN)) {
+        if (badge && !lv_obj_is_hidden(badge)) {
             nozzle_icons +=
                 lv_obj_get_style_pad_column(lv_obj_get_parent(badge), LV_PART_MAIN) +
                 helix::ui::measure_text_px(lv_label_get_text(badge),
@@ -1002,7 +988,7 @@ void PrinterImageWidget::apply_callout_layout() {
          text(CalloutKind::Bed), widest_heater, true},
         {CalloutKind::Chamber, "callout_chip_chamber", &s_callout_chamber_shown,
          icon_px("fridge_industrial"), text(CalloutKind::Chamber), widest_heater,
-         read_int_or_zero(ps.capabilities_state().subject(Capability::HasChamberHeater)) != 0},
+         read_int_or_zero(ps.capabilities_state().subject(Capability::HasChamber)) != 0},
         {CalloutKind::Fan, "callout_chip_fan", &s_callout_fan_shown, icon_px("fan"),
          text(CalloutKind::Fan), "100%", true},
         {CalloutKind::Light,
@@ -1011,164 +997,70 @@ void PrinterImageWidget::apply_callout_layout() {
          icon_px("lightbulb_on"),
          {},
          {},
-         read_int_or_zero(printer_has_led_subject()) != 0},
+         light_chip_capable(light_targets())},
     };
+    helix::ui::CalloutPresenter::Parts parts;
+    parts.area = container;
+    parts.image = lv_obj_find_by_name(widget_obj_, "printer_image");
     for (const Chip& c : chips) {
-        if (c.capable)
-            in.budget.push_back({c.kind, chip_w(c.icons, c.worst), anchor(c.kind)});
-        if (lv_subject_get_int(c.shown))
-            in.active.push_back({c.kind, chip_w(c.icons, c.now), anchor(c.kind)});
+        const auto k = static_cast<size_t>(c.kind);
+        helix::ui::CalloutPresenter::Chip part;
+        part.kind = c.kind;
+        part.chip = lv_obj_find_by_name(widget_obj_, c.name);
+        part.line =
+            k < std::size(kLineNames) ? lv_obj_find_by_name(widget_obj_, kLineNames[k]) : nullptr;
+        if (c.kind == CalloutKind::Bed) {
+            part.glow = lv_obj_find_by_name(widget_obj_, "callout_bed_glow");
+            part.glowing = lv_subject_get_int(&s_callout_bed_glow_level) != 0;
+        } else if (c.kind == CalloutKind::Chamber) {
+            part.glow = lv_obj_find_by_name(widget_obj_, "callout_chamber_glow");
+            part.glowing = lv_subject_get_int(&s_callout_chamber_glow_level) != 0;
+        }
+        part.in_budget = c.capable;
+        part.active = lv_subject_get_int(c.shown) != 0;
+        part.icons = c.icons;
+        part.w_budget = c.capable ? chip_w(c.icons, c.worst) : 0;
+        part.w_full = part.active ? chip_w(c.icons, c.now) : 0;
+        part.w_compact = part.active ? compact_w(c.icons, c.now) : 0;
+        part.w_compact_budget = c.capable ? compact_w(c.icons, c.worst) : 0;
+        parts.chips.push_back(part);
     }
-    CalloutLayout out = compute_callout_layout(in);
-    if (spdlog::should_log(spdlog::level::trace)) {
-        int widest = 0;
-        for (const auto& c : in.budget)
-            widest = std::max(widest, c.w);
-        spdlog::trace("[PrinterImageWidget] callouts: area {}x{}, image {}x{} at {},{}, widest "
-                      "budget chip {}, mode {}",
-                      in.area_w, in.area_h, out.image.w, out.image.h, out.image.x, out.image.y,
-                      widest, static_cast<int>(out.mode));
+    {
+        helix::ui::CalloutPresenter::Chip th;
+        th.kind = CalloutKind::Toolhead;
+        th.chip = lv_obj_find_by_name(widget_obj_, "callout_chip_toolhead");
+        th.w_compact = compact_w(0, text(CalloutKind::Toolhead));
+        parts.toolhead = th;
     }
-    if (out.mode == CalloutMode::Pinned) {
-        // The budget decided the mode; the chips placed on the picture are
-        // compact. Without the budget the second pass cannot pick another mode.
-        in.budget.clear();
-        in.chip_h =
-            helix::ui::compact_callout_chip_h(probe, lv_subject_get_int(&s_callout_light_shown));
-        in.active.clear();
-        for (const Chip& c : chips)
-            if (lv_subject_get_int(c.shown))
-                in.active.push_back({c.kind, compact_w(c.icons, c.now), anchor(c.kind)});
-        in.toolhead =
-            CalloutChipIn{CalloutKind::Toolhead, compact_w(0, text(CalloutKind::Toolhead)),
-                          anchor(CalloutKind::Toolhead)};
-        out = compute_callout_layout(in);
-    }
-    spdlog::trace("[PrinterImageWidget] callouts: placed {} chips, chip_h {}", out.chips.size(),
-                  in.chip_h);
-    const bool compact = out.mode == CalloutMode::Pinned;
+    const CalloutLayout out = presenter_.apply(parts, r, natural_w_, natural_h_, cfg);
+
     lv_subject_set_int(&s_callout_toolhead_merged, out.toolhead_merged ? 1 : 0);
     lv_subject_set_int(&s_printer_callout_mode, static_cast<int>(out.mode));
+    update_glow_pulses();
     for (const auto& t : kCalloutTexts)
-        publish_callout_text(t.subject, callout_full_text_[static_cast<size_t>(t.kind)]);
-    // A one-side or shrunk image leaves the container's contain-fit rect.
-    const bool fitted = out.image.w == fit_image(in.area_w, in.area_h, in.image_w, in.image_h).w;
-    place_printer_image(out.mode == CalloutMode::OneSide || !fitted ? &out.image : nullptr);
+        publish_callout_text(t.subject->get(), callout_full_text_[static_cast<size_t>(t.kind)]);
+    if (presenter_.image_changed())
+        schedule_image_refresh();
+}
 
-    // The glow is an ellipse over the bed's near edge, as wide as the edge.
-    lv_obj_t* glow = lv_obj_find_by_name(widget_obj_, "callout_bed_glow");
-    if (r && glow) {
-        using callout_detail::px;
-        const int x0 = px(std::min(r->bed_left.x, r->bed_right.x), out.image.x, out.image.w);
-        const int w = px(std::max(r->bed_left.x, r->bed_right.x), out.image.x, out.image.w) - x0;
-        const int h = w / 4;
-        const int y = px((r->bed_left.y + r->bed_right.y) / 2, out.image.y, out.image.h) - h / 2;
-        if (lv_obj_get_style_x(glow, LV_PART_MAIN) != x0 ||
-            lv_obj_get_style_y(glow, LV_PART_MAIN) != y) {
-            // DECLARATIVE_OK: measured callout layout
-            lv_obj_set_pos(glow, x0, y);
-        }
-        if (lv_obj_get_style_width(glow, LV_PART_MAIN) != w ||
-            lv_obj_get_style_height(glow, LV_PART_MAIN) != h) {
-            // DECLARATIVE_OK: measured callout layout
-            lv_obj_set_size(glow, w, h);
-        }
-    }
-    static_assert(std::size(kLineNames) == std::tuple_size_v<decltype(callout_line_pts_)>,
-                  "one leader line and one point set per CalloutKind that draws a line");
-    for (const CalloutChipOut& c : out.chips) {
-        const char* name = "callout_chip_toolhead";
-        int icons = 0;
-        for (const Chip& k : chips) {
-            if (k.kind == c.kind) {
-                name = k.name;
-                icons = k.icons;
-            }
-        }
-        const auto k = static_cast<size_t>(c.kind);
-        lv_obj_t* line = c.has_line && k < std::size(kLineNames)
-                             ? lv_obj_find_by_name(widget_obj_, kLineNames[k])
-                             : nullptr;
-        if (line) {
-            auto& pts = callout_line_pts_[k];
-            const auto v = [](int n) { return static_cast<lv_value_precise_t>(n); };
-            const std::array<lv_point_precise_t, 3> want = {{{v(c.line_x0), v(c.line_y0)},
-                                                             {v(c.line_xm), v(c.line_ym)},
-                                                             {v(c.line_x1), v(c.line_y1)}}};
-            const bool same =
-                lv_line_get_points(line) == pts.data() &&
-                std::equal(pts.begin(), pts.end(), want.begin(),
-                           [](const auto& p, const auto& q) { return p.x == q.x && p.y == q.y; });
-            if (!same) {
-                pts = want;
-                // DECLARATIVE_OK: measured callout layout
-                lv_line_set_points(line, pts.data(), pts.size());
-            }
-        }
-        lv_obj_t* obj = lv_obj_find_by_name(widget_obj_, name);
-        if (!obj)
-            continue;
-        // Temperatures relayout every tick while heating; an unchanged chip is
-        // not rewritten, since every style write invalidates it.
-        if (lv_obj_get_style_x(obj, LV_PART_MAIN) != c.rect.x ||
-            lv_obj_get_style_y(obj, LV_PART_MAIN) != c.rect.y) {
-            // DECLARATIVE_OK: measured callout layout
-            lv_obj_set_pos(obj, c.rect.x, c.rect.y);
-        }
-        if (lv_obj_get_style_width(obj, LV_PART_MAIN) != c.rect.w) {
-            // DECLARATIVE_OK: measured callout layout
-            lv_obj_set_width(obj, c.rect.w);
-        }
-        // The label keeps its content width up to what the icons leave, so a
-        // chip clamped narrower than its text ends in dots instead of spilling.
-        lv_obj_t* label = lv_obj_find_by_name(obj, "chip_text");
-        const int label_max = std::max(0, c.rect.w - (compact ? chrome_w : around_text(icons)));
-        if (label && lv_obj_get_style_max_width(label, LV_PART_MAIN) != label_max) {
-            // DECLARATIVE_OK: measured callout layout
-            lv_obj_set_style_max_width(label, label_max, 0);
-        }
-    }
+void PrinterImageWidget::update_glow_pulses() {
+    if (!widget_obj_)
+        return;
+    // The XML hides a glow at level 0 and in the modes with nothing to draw on.
+    const auto mode = static_cast<CalloutMode>(lv_subject_get_int(&s_printer_callout_mode));
+    const bool drawable = mode != CalloutMode::ImageOnly && mode != CalloutMode::Docked;
+    helix::ui::heat_glow_update_pulse(
+        lv_obj_find_by_name(widget_obj_, "callout_bed_glow"), callout_bed_heat_,
+        drawable && lv_subject_get_int(&s_callout_bed_glow_level) != 0);
+    helix::ui::heat_glow_update_pulse(
+        lv_obj_find_by_name(widget_obj_, "callout_chamber_glow"), callout_chamber_heat_,
+        drawable && lv_subject_get_int(&s_callout_chamber_glow_level) != 0);
 }
 
 void PrinterImageWidget::place_printer_image(const CalloutRect* moved) {
     lv_obj_t* img = widget_obj_ ? lv_obj_find_by_name(widget_obj_, "printer_image") : nullptr;
-    if (!img)
-        return;
-    const int32_t x = moved ? moved->x : 0;
-    const int32_t y = moved ? moved->y : 0;
-    const int32_t w = moved ? moved->w : LV_PCT(100);
-    const int32_t h = moved ? moved->h : LV_PCT(100);
-    if (lv_obj_get_style_x(img, LV_PART_MAIN) == x && lv_obj_get_style_y(img, LV_PART_MAIN) == y &&
-        lv_obj_get_style_width(img, LV_PART_MAIN) == w &&
-        lv_obj_get_style_height(img, LV_PART_MAIN) == h)
-        return;
-    // DECLARATIVE_OK: measured callout layout
-    lv_obj_set_pos(img, x, y);
-    // DECLARATIVE_OK: measured callout layout
-    lv_obj_set_size(img, w, h);
     // The exact-size copy on screen was cut for the old rect. The refresh
-    // relayouts, and that relayout finds the rect unchanged and returns above,
-    // so this cannot loop.
-    schedule_image_refresh();
-}
-
-void PrinterImageWidget::set_glow_pulse(bool on) {
-    lv_obj_t* glow = widget_obj_ ? lv_obj_find_by_name(widget_obj_, "callout_bed_glow") : nullptr;
-    if (!glow || on == callout_glow_pulsing_)
-        return;
-    callout_glow_pulsing_ = on;
-    // The anim runs on the glow object, so LVGL deletes it with the object.
-    lv_anim_delete(glow, glow_opa_anim_cb);
-    if (!on)
-        return;
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, glow);
-    lv_anim_set_values(&a, GLOW_OPA_LOW, GLOW_OPA_HIGH);
-    lv_anim_set_duration(&a, GLOW_PULSE_MS);
-    lv_anim_set_playback_duration(&a, GLOW_PULSE_MS);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_set_path_cb(&a, lv_anim_path_ease_in_out);
-    lv_anim_set_exec_cb(&a, glow_opa_anim_cb);
-    lv_anim_start(&a);
+    // relayouts, and that relayout finds the rect unchanged, so this cannot loop.
+    if (presenter_.place_image(img, moved))
+        schedule_image_refresh();
 }

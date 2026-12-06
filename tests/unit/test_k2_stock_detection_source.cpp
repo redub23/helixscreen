@@ -2,7 +2,8 @@
 #include "../test_fixtures.h"
 #include "../test_helpers/config_test_access.h"
 #include "../test_helpers/log_capture.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "../test_helpers/unique_temp_dir.h"
+#include "core/update_queue.h"
 #include "k2_stock_detection_source.h"
 #include "printer_state.h"
 #include "settings_manager.h"
@@ -91,7 +92,7 @@ struct PollHarness {
             out = runner_stdout;
             return runner_exit;
         });
-        src.set_submitter([](std::function<void()> work) { work(); });
+        src.set_submitter([](helix::SharedCallback<void()> work) { work(); });
         src.set_callback([this](const DetectionEvent& e) { events.push_back(e); });
         if (!config_path.empty())
             src.set_config_path_for_test(config_path);
@@ -102,13 +103,13 @@ struct PollHarness {
 
     void poll() {
         src.poll_tick();
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 };
 
 void set_print_state(helix::PrinterState& state, const char* s) {
     state.update_from_status(json{{"print_stats", {{"state", s}}}});
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 }
 
 } // namespace
@@ -133,7 +134,7 @@ TEST_CASE_METHOD(XMLTestFixture, "K2StockSource gates polling on the detection t
                  "[detection][k2]") {
     // SettingsManager subjects start uninitialized in the unit suite (an
     // uninitialized subject reads as the true fallback and ignores setters),
-    // so rebuild them from Config the way test_detection_settings.cpp does.
+    // so rebuild them from Config.
     ConfigTestAccess::data(*Config::get_instance()).erase("detection");
     SettingsManager::instance().deinit_subjects();
     SettingsManager::instance().init_subjects();
@@ -251,7 +252,8 @@ TEST_CASE_METHOD(XMLTestFixture, "K2StockSource reports the printer's ai_control
                  "[detection][k2]") {
     // start() reads the ai_control file once, so each section writes the value
     // it exercises and builds the source against that file.
-    static constexpr const char* AI_JSON = "/tmp/helix_k2_aicontrol_test.json";
+    helix::test::ScopedTempDir dir("helix_k2_aicontrol_test");
+    const std::string kAiJson = dir.file("ai_control.json");
     auto make_harness = [&](std::optional<int> ai_switch, std::optional<int> pause_print) {
         json ai{{"pastaTime", 25}, {"pastaTruth", 77}};
         if (ai_switch.has_value())
@@ -261,10 +263,10 @@ TEST_CASE_METHOD(XMLTestFixture, "K2StockSource reports the printer's ai_control
         // Closed before the source is built: start() reads the file in the
         // PollHarness constructor, and an unflushed ofstream is an empty file.
         {
-            std::ofstream f(AI_JSON);
+            std::ofstream f(kAiJson);
             f << json{{"ai_control", ai}}.dump();
         }
-        return std::make_unique<PollHarness>(&state(), AI_JSON);
+        return std::make_unique<PollHarness>(&state(), kAiJson);
     };
 
     SECTION("switch 0: preference says detection off") {
@@ -287,19 +289,18 @@ TEST_CASE_METHOD(XMLTestFixture, "K2StockSource reports the printer's ai_control
         CHECK(pref->enabled);
         CHECK(pref->pause);
     }
-
-    std::remove(AI_JSON);
 }
 
 TEST_CASE_METHOD(XMLTestFixture, "K2StockSource reports, never pauses the print itself",
                  "[detection][k2]") {
-    static constexpr const char* AI_JSON = "/tmp/helix_k2_aicontrol_test.json";
+    helix::test::ScopedTempDir dir("helix_k2_aicontrol_test");
+    const std::string kAiJson = dir.file("ai_control.json");
     {
-        std::ofstream f(AI_JSON);
+        std::ofstream f(kAiJson);
         f << json{{"ai_control", {{"pastaTime", 25}, {"pastaTruth", 77}, {"pausePrint", 1}}}}
                  .dump();
     }
-    PollHarness h(&state(), AI_JSON);
+    PollHarness h(&state(), kAiJson);
     h.runner_stdout = "label: 1 prob: 0.903177 x:1 y:2 w:3 h:4\n";
     set_print_state(state(), "printing");
     // The pause decision belongs to the settings and the presenter above the
@@ -312,7 +313,6 @@ TEST_CASE_METHOD(XMLTestFixture, "K2StockSource reports, never pauses the print 
     // HelixScreen does the pausing for this source, so the pause-on-detect
     // setting governs it (drives the settings row's visibility subject).
     CHECK_FALSE(h.src.self_pauses());
-    std::remove(AI_JSON);
 }
 
 TEST_CASE("K2StockSource refresh_capability re-probes without a restart", "[detection][k2]") {

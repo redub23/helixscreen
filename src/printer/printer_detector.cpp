@@ -3,37 +3,46 @@
 
 #include "printer_detector.h"
 
-#include "ui_error_reporting.h"
-
 #include "app_globals.h"
 #include "config.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
+#include "core/error_reporting.h"
+#include "core/file_io.h"
+#include "core/text_io.h"
+#include "filament_sensor_manager.h"
 #include "helix_fs.h"
 #include "json_utils.h"
 #include "klipper_extruder_naming.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
+#include "memory_utils.h"
 #include "print_start_analyzer.h"
+#include "printer_database_merge.h"
 #include "printer_discovery.h"
+#include "printer_image_variants.h"
 #include "printer_state.h"
 #include "probe_preparation.h"
-#include "text_io.h"
+#include "probe_sensor_manager.h"
+#include "sort_small.h"
 #include "thermal_rate_model.h"
+#include "width_sensor_manager.h"
 #include "wizard_config_paths.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#ifdef __GLIBC__
-#include <malloc.h> // malloc_trim() — see PrinterDatabase::compact()
-#endif
 
 #include "hv/json.hpp"
 
@@ -41,6 +50,31 @@ using json = nlohmann::json;
 using namespace helix;
 
 namespace hfs = helix::fs;
+
+float helix::printable_axis_span(float min, float max) {
+    if (min < 0.0f && -min * 2.0f < max) {
+        return max;
+    }
+    return max - min;
+}
+
+float BuildVolume::printable_x() const {
+    if (declared_bed_x > 0.0f) {
+        return declared_bed_x;
+    }
+    return nominal_x > 0.0f ? nominal_x : printable_axis_span(x_min, x_max);
+}
+
+float BuildVolume::printable_y() const {
+    if (declared_bed_y > 0.0f) {
+        return declared_bed_y;
+    }
+    return nominal_y > 0.0f ? nominal_y : printable_axis_span(y_min, y_max);
+}
+
+float BuildVolume::printable_z() const {
+    return nominal_z > 0.0f ? nominal_z : z_max;
+}
 
 // ============================================================================
 // JSON Database Loader with User Extensions Support
@@ -59,10 +93,44 @@ namespace {
  * - Add new printers (unique ID)
  * - Override bundled printers (same ID replaces bundled)
  * - Disable bundled printers ("enabled": false)
+ * The per-entry rules, id_aliases included: printer_database_merge.h.
+ *
+ * Detection heuristics are most of the parsed tree (~1 MB parsed on x86-64,
+ * ~640 kB on armv7, against ~280 / ~180 kB without them) and only detect()
+ * reads them. So the resident database drops them as it loads, and detect()
+ * matches against a transient copy that keeps them.
+ *
+ * The resident copy then keeps each entry msgpack-encoded, back to back in one
+ * buffer (~48 kB against ~220 kB parsed on x86-64, ~140 kB on armv7), and
+ * decodes an entry on lookup. The last few decoded entries stay cached, so the
+ * configured printer, which is nearly every lookup, decodes once.
  */
+using EntryPtr = std::shared_ptr<const json>;
+
+// Load problems already reported this session. detect() loads its own copy
+// of the same files, so a broken file would otherwise toast or warn once per
+// detection. PrinterDetector::reload(), the user's explicit retry, forgets
+// them.
+std::mutex g_reported_mutex;
+std::set<std::string> g_reported_load_problems;
+
+/// True the first time @p key is reported this session.
+bool first_report(const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_reported_mutex);
+    return g_reported_load_problems.insert(key).second;
+}
+
+void forget_reported_load_problems() {
+    std::lock_guard<std::mutex> lock(g_reported_mutex);
+    g_reported_load_problems.clear();
+}
+
 struct PrinterDatabase {
+    explicit PrinterDatabase(bool keep_heuristics = false) : keep_heuristics(keep_heuristics) {}
+
     json data;
     bool loaded = false;
+    const bool keep_heuristics;
     std::vector<std::string> loaded_files;
     std::vector<std::string> load_errors;
     int user_overrides = 0;
@@ -70,6 +138,12 @@ struct PrinterDatabase {
     // The file, and its mtime, that last failed to load. Every lookup calls
     // load(), so retrying an unchanged broken file would toast once per lookup.
     std::optional<std::pair<std::string, std::optional<std::int64_t>>> failed_file;
+    // Lowercased printer name -> entry index, first entry wins. Draw code asks
+    // for a printer's fields every frame, so a lookup must not walk and
+    // lowercase the whole array.
+    std::unordered_map<std::string, std::size_t> name_index;
+    // Lowercased entry id -> entry index, first entry wins.
+    std::unordered_map<std::string, std::size_t> id_index;
 
     bool load() {
         if (loaded)
@@ -82,10 +156,13 @@ struct PrinterDatabase {
             return false;
         }
         const auto db_text = helix::text_io::read_file(db_path);
+        const std::string file_key = fmt::format("{}@{}", db_path, db_mtime.value_or(-1));
         if (!db_text) {
             failed_file.emplace(db_path, db_mtime);
-            NOTIFY_ERROR(lv_tr("Could not load printer database"));
-            LOG_ERROR_INTERNAL("[PrinterDetector] Failed to open {}", db_path);
+            if (first_report("open " + file_key)) {
+                NOTIFY_ERROR(lv_tr("Could not load printer database"));
+                LOG_ERROR_INTERNAL("[PrinterDetector] Failed to open {}", db_path);
+            }
             return false;
         }
 
@@ -97,10 +174,12 @@ struct PrinterDatabase {
         if (printers == nullptr || !printers->is_array()) {
             data = json();
             failed_file.emplace(db_path, db_mtime);
-            NOTIFY_ERROR(lv_tr("Printer database format error"));
-            LOG_ERROR_INTERNAL(
-                "[PrinterDetector] Printer database is not an object with a 'printers' array: {}",
-                db_path);
+            if (first_report("format " + file_key)) {
+                NOTIFY_ERROR(lv_tr("Printer database format error"));
+                LOG_ERROR_INTERNAL("[PrinterDetector] Printer database is not an object with a "
+                                   "'printers' array: {}",
+                                   db_path);
+            }
             return false;
         }
         failed_file.reset();
@@ -113,38 +192,135 @@ struct PrinterDatabase {
 
         // Phase 2: Merge user extensions from config/printer_database.d/
         merge_user_extensions();
+        for (const auto& problem : load_errors) {
+            if (first_report(problem)) {
+                spdlog::warn("[PrinterDetector] {}", problem);
+            }
+        }
 
+        build_name_index();
+        if (!keep_heuristics) {
+            strip_heuristics();
+            encode_entries();
+            // Freeing the parsed entries only hands scattered small chunks back
+            // to glibc's free lists, which never reach the top of the arena;
+            // the trim is what returns those pages to the OS.
+            helix::release_free_heap();
+        }
         loaded = true;
         return true;
+    }
+
+    /// Whether any entry still carries a heuristics array.
+    bool holds_heuristics() const {
+        bool found = false;
+        for_each_printer([&found](const json& printer) {
+            found = helix::json_util::find_member(printer, "heuristics") != nullptr;
+            return found;
+        });
+        return found;
+    }
+
+    std::size_t printer_count() const {
+        return keep_heuristics ? data["printers"].size() : entry_offsets.size();
+    }
+
+    /// Entry @p index of a resident database, decoded. Shared so that a field
+    /// a caller holds outlives the entry's eviction from the cache.
+    EntryPtr entry(std::size_t index) const {
+        std::lock_guard<std::mutex> lock(decoded_mutex);
+        for (std::size_t k = 0; k < decoded.size(); ++k) {
+            if (decoded[k].second && decoded[k].first == index) {
+                std::rotate(decoded.begin(), decoded.begin() + static_cast<std::ptrdiff_t>(k),
+                            decoded.begin() + static_cast<std::ptrdiff_t>(k) + 1);
+                return decoded.front().second;
+            }
+        }
+        auto fresh = std::make_shared<const json>(decode(index));
+        std::rotate(decoded.rbegin(), decoded.rbegin() + 1, decoded.rend());
+        decoded.front() = {index, fresh};
+        return fresh;
+    }
+
+    /// Calls @p fn with every entry in database order until it returns true.
+    /// Decodes each entry in turn, bypassing the cache.
+    template <typename Fn> void for_each_printer(Fn&& fn) const {
+        if (keep_heuristics) {
+            for (const auto& printer : data["printers"]) {
+                if (fn(printer)) {
+                    return;
+                }
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < entry_offsets.size(); ++i) {
+            if (fn(decode(i))) {
+                return;
+            }
+        }
+    }
+
+    void build_name_index() {
+        name_index.clear();
+        id_index.clear();
+        const json& printers = data["printers"];
+        for (std::size_t i = 0; i < printers.size(); ++i) {
+            name_index.emplace(
+                helix::text_io::to_lower(helix::json_util::safe_string(printers[i], "name")), i);
+            id_index.emplace(
+                helix::text_io::to_lower(helix::json_util::safe_string(printers[i], "id")), i);
+        }
+        // Former names resolve to their entry too, so a type saved under one
+        // still finds its picture and presets. Current names were indexed
+        // first and win a collision.
+        for (std::size_t i = 0; i < printers.size(); ++i) {
+            const json* aliases = helix::json_util::find_member(printers[i], "aliases");
+            if (aliases == nullptr || !aliases->is_array()) {
+                continue;
+            }
+            for (const auto& alias : *aliases) {
+                if (alias.is_string()) {
+                    name_index.emplace(helix::text_io::to_lower(alias.get<std::string>()), i);
+                }
+            }
+        }
     }
 
     void reload() {
         loaded = false;
         failed_file.reset();
-        compacted = false;
         loaded_files.clear();
         load_errors.clear();
         user_overrides = 0;
         user_additions = 0;
+        name_index.clear();
+        id_index.clear();
+        entries.clear();
+        entries.shrink_to_fit();
+        entry_offsets.clear();
+        {
+            std::lock_guard<std::mutex> lock(decoded_mutex);
+            decoded.fill({});
+        }
         data = json();
         load();
     }
 
-    // Strip heuristics arrays after detection to reclaim memory.
-    // Heuristics are the bulk of the database and only needed during detect().
-    // Preserves kinematics info needed for filtered list building.
-    void compact() {
-        if (compacted || !loaded)
-            return;
+  private:
+    // Keeps each entry's kinematics as "_kinematics" (the filtered printer list
+    // reads it) and drops the heuristics arrays.
+    void strip_heuristics() {
         for (auto& printer : data["printers"]) {
             // erase() throws on a non-object, and a stray entry is the user's typo.
             if (!printer.is_object()) {
                 continue;
             }
-            // Extract kinematics before stripping heuristics (needed for filtered lists)
-            if (!printer.contains("_kinematics") && printer.contains("heuristics") &&
-                printer["heuristics"].is_array()) {
-                for (const auto& h : printer["heuristics"]) {
+            const json* heuristics = helix::json_util::find_array(printer, "heuristics");
+            if (heuristics == nullptr) {
+                continue;
+            }
+            if (!printer.contains("_kinematics")) {
+                for (const auto& h : *heuristics) {
                     if (helix::json_util::safe_string(h, "type") == "kinematics_match") {
                         printer["_kinematics"] = helix::json_util::safe_string(h, "pattern");
                         break;
@@ -153,46 +329,47 @@ struct PrinterDatabase {
             }
             printer.erase("heuristics");
         }
-        compacted = true;
-
-#ifdef __GLIBC__
-        // Erasing the heuristics only hands those nodes back to glibc's free
-        // lists — they are small scattered chunks that never reach the top of
-        // the arena, so brk() never moves and RSS is completely unchanged.
-        // Measured in-app: the free alone gives back 0 kB every time, and the
-        // trim is what actually returns pages to the OS. Without this line,
-        // compaction reclaims nothing at all.
-        //
-        // This runs once per boot, right after detection, so the cost of
-        // walking the arena is paid at the point where the boot transients are
-        // also free — which is why the trim gives back more than the
-        // heuristics themselves.
-        malloc_trim(0);
-#endif
-
-        spdlog::debug("[PrinterDetector] Database compacted (heuristics stripped)");
     }
 
-    bool compacted = false;
+    // Moves data["printers"] into the encoded buffer.
+    void encode_entries() {
+        json printers = std::move(data["printers"]);
+        data.erase("printers");
+        entry_offsets.reserve(printers.size());
+        for (const auto& printer : printers) {
+            entry_offsets.push_back(static_cast<std::uint32_t>(entries.size()));
+            json::to_msgpack(printer, entries);
+        }
+        entries.shrink_to_fit();
+    }
 
-  private:
+    json decode(std::size_t index) const {
+        const auto begin = entries.begin() + entry_offsets[index];
+        const auto end = index + 1 < entry_offsets.size()
+                             ? entries.begin() + entry_offsets[index + 1]
+                             : entries.end();
+        json printer = json::from_msgpack(begin, end, /*strict=*/true, /*allow_exceptions=*/false);
+        return printer.is_discarded() ? json() : printer;
+    }
+
+    static constexpr std::size_t kDecodedCacheSize = 4;
+    std::vector<std::uint8_t> entries;
+    // Start of entry i in `entries`; it ends where entry i + 1 starts.
+    std::vector<std::uint32_t> entry_offsets;
+    // Most recently used first.
+    mutable std::array<std::pair<std::size_t, EntryPtr>, kDecodedCacheSize> decoded{};
+    // Lookups may come from any thread; the cache is the state they share.
+    mutable std::mutex decoded_mutex;
+
     void merge_user_extensions() {
         const std::string extensions_dir = helix::writable_path("printer_database.d");
 
-        // Check if extensions directory exists
         if (!hfs::exists(extensions_dir) || !hfs::is_directory(extensions_dir)) {
             spdlog::debug("[PrinterDetector] No user extensions directory at {}", extensions_dir);
             return;
         }
 
-        // Build index of bundled printers by ID for fast lookup
-        std::map<std::string, size_t> bundled_index;
-        for (size_t i = 0; i < data["printers"].size(); ++i) {
-            std::string id = helix::json_util::safe_string(data["printers"][i], "id");
-            if (!id.empty()) {
-                bundled_index[id] = i;
-            }
-        }
+        printer_db::BundledIds bundled = printer_db::index_bundled(data["printers"]);
 
         // Scan for JSON files in extensions directory
         std::vector<std::string> extension_files;
@@ -200,7 +377,6 @@ struct PrinterDatabase {
         if (!entries) {
             load_errors.push_back(
                 fmt::format("Failed to scan {}: {}", extensions_dir, std::strerror(errno)));
-            spdlog::warn("[PrinterDetector] {}", load_errors.back());
             return;
         }
         for (const auto& e : *entries) {
@@ -212,9 +388,8 @@ struct PrinterDatabase {
         // Sort for consistent ordering
         std::sort(extension_files.begin(), extension_files.end());
 
-        // Process each extension file
         for (const auto& file_path : extension_files) {
-            merge_extension_file(file_path, bundled_index);
+            merge_extension_file(file_path, bundled);
         }
 
         if (user_overrides > 0 || user_additions > 0) {
@@ -223,19 +398,16 @@ struct PrinterDatabase {
         }
     }
 
-    void merge_extension_file(const std::string& file_path,
-                              std::map<std::string, size_t>& bundled_index) {
+    void merge_extension_file(const std::string& file_path, printer_db::BundledIds& bundled) {
         const auto extension_text = helix::text_io::read_file(file_path);
         if (!extension_text) {
             load_errors.push_back(fmt::format("Could not open {}", file_path));
-            spdlog::warn("[PrinterDetector] {}", load_errors.back());
             return;
         }
 
         json extension_data = json::parse(*extension_text, nullptr, /*allow_exceptions=*/false);
         if (extension_data.is_discarded()) {
             load_errors.push_back(fmt::format("{}: JSON parse error", file_path));
-            spdlog::warn("[PrinterDetector] {}", load_errors.back());
             return;
         }
         loaded_files.push_back(file_path);
@@ -245,9 +417,8 @@ struct PrinterDatabase {
         // or replace a bundled one by name. Same override rule as printers:
         // last writer wins, and files are processed in sorted order.
         bool merged_sets = false;
-        if (extension_data.contains("console_filter_sets") &&
-            extension_data["console_filter_sets"].is_object()) {
-            if (!data.contains("console_filter_sets") || !data["console_filter_sets"].is_object()) {
+        if (helix::json_util::find_object(extension_data, "console_filter_sets")) {
+            if (!helix::json_util::find_object(data, "console_filter_sets")) {
                 data["console_filter_sets"] = json::object();
             }
             auto& incoming = extension_data["console_filter_sets"];
@@ -260,59 +431,18 @@ struct PrinterDatabase {
 
         // Validate structure. A file that only contributes filter sets is
         // legitimate, so only complain when it carried nothing at all.
-        if (!extension_data.contains("printers") || !extension_data["printers"].is_array()) {
+        if (!helix::json_util::find_array(extension_data, "printers")) {
             if (!merged_sets) {
                 load_errors.push_back(fmt::format("{}: missing 'printers' array", file_path));
-                spdlog::warn("[PrinterDetector] {}", load_errors.back());
             }
             return;
         }
 
-        // Process each printer in the extension
-        for (const auto& printer : extension_data["printers"]) {
-            std::string id = helix::json_util::safe_string(printer, "id");
-            if (id.empty()) {
-                load_errors.push_back(fmt::format("{}: printer missing 'id' field", file_path));
-                spdlog::warn("[PrinterDetector] {}", load_errors.back());
-                continue;
-            }
-
-            // Check if printer is disabled
-            bool enabled = helix::json_util::safe_bool(printer, "enabled", true);
-
-            // Check if this overrides a bundled printer
-            auto it = bundled_index.find(id);
-            if (it != bundled_index.end()) {
-                // Override bundled printer
-                if (!enabled) {
-                    // Mark as disabled (will be filtered out in list)
-                    data["printers"][it->second]["enabled"] = false;
-                    spdlog::debug("[PrinterDetector] Disabled bundled printer '{}'", id);
-                } else {
-                    // Replace bundled definition
-                    data["printers"][it->second] = printer;
-                    spdlog::debug("[PrinterDetector] User override for '{}'", id);
-                }
-                user_overrides++;
-            } else {
-                // Add new printer
-                if (enabled) {
-                    // Validate required fields for new printers
-                    std::string name = helix::json_util::safe_string(printer, "name");
-                    if (name.empty()) {
-                        load_errors.push_back(
-                            fmt::format("{}: printer '{}' missing 'name' field", file_path, id));
-                        spdlog::warn("[PrinterDetector] {}", load_errors.back());
-                        continue;
-                    }
-
-                    data["printers"].push_back(printer);
-                    bundled_index[id] = data["printers"].size() - 1;
-                    spdlog::debug("[PrinterDetector] Added user printer '{}'", name);
-                    user_additions++;
-                }
-            }
-        }
+        printer_db::MergeCounts counts;
+        printer_db::merge_extension_printers(data["printers"], extension_data["printers"], bundled,
+                                             file_path, counts, load_errors);
+        user_overrides += counts.overrides;
+        user_additions += counts.additions;
 
         spdlog::debug("[PrinterDetector] Processed extension file: {}", file_path);
     }
@@ -320,9 +450,9 @@ struct PrinterDatabase {
 
 PrinterDatabase g_database;
 
-/// The database's "printers" array, or nullptr when the database cannot load.
-const json* database_printers() {
-    return g_database.load() ? &g_database.data["printers"] : nullptr;
+/// The resident database, or nullptr when it cannot load.
+const PrinterDatabase* resident_database() {
+    return g_database.load() ? &g_database : nullptr;
 }
 } // namespace
 
@@ -363,7 +493,6 @@ bool has_pattern(const std::vector<std::string>& objects, const std::string& pat
 
 namespace {
 
-// Check if all patterns in array are present
 bool has_all_patterns(const std::vector<std::string>& objects, const json& patterns) {
     for (const auto& pattern : patterns) {
         if (!pattern.is_string())
@@ -490,7 +619,6 @@ bool check_build_volume_range(const BuildVolume& volume, const json& heuristic) 
             return false;
     }
 
-    // Check Y range
     if (heuristic.contains("min_y")) {
         float min_y = helix::json_util::safe_float(heuristic, "min_y", 0.0f);
         if (y_size < min_y)
@@ -512,7 +640,7 @@ bool check_build_volume_range(const BuildVolume& volume, const json& heuristic) 
 
 namespace {
 // Special return value: -1 means "exclude this printer entirely"
-constexpr int HEURISTIC_EXCLUDE = -1;
+constexpr int kHeuristicExclude = -1;
 
 // Execute a single heuristic and return confidence (0 = no match, -1 = exclude)
 int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware) {
@@ -545,7 +673,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         if (!has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {}: '{}' absent from {}", type, pattern,
                           field);
-            return HEURISTIC_EXCLUDE;
+            return kHeuristicExclude;
         }
     } else if (type == "led_exclude" || type == "sensor_exclude" || type == "fan_exclude" ||
                type == "object_exclude") {
@@ -557,7 +685,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         if (has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {}: '{}' present in {}", type, pattern,
                           field);
-            return HEURISTIC_EXCLUDE;
+            return kHeuristicExclude;
         }
     } else if (type == "hostname_exclude") {
         // If hostname matches this pattern, exclude this printer entirely
@@ -565,13 +693,13 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
         if (has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {} pattern '{}'", type, pattern);
-            return HEURISTIC_EXCLUDE;
+            return kHeuristicExclude;
         }
     } else if (type == "fan_combo") {
         // Multiple patterns must all be present
         auto field_data = get_field_data(hardware, field);
-        if (heuristic.contains("patterns") && heuristic["patterns"].is_array()) {
-            if (has_all_patterns(field_data, heuristic["patterns"])) {
+        if (const json* patterns = helix::json_util::find_array(heuristic, "patterns")) {
+            if (has_all_patterns(field_data, *patterns)) {
                 spdlog::debug("[PrinterDetector] Matched fan combo (confidence: {})", confidence);
                 return confidence;
             }
@@ -600,7 +728,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
             std::string pattern_lower = helix::text_io::to_lower(pattern);
             if (kinematics_lower.find(pattern_lower) != std::string::npos) {
                 spdlog::debug("[PrinterDetector] Excluded by kinematics '{}'", pattern);
-                return HEURISTIC_EXCLUDE;
+                return kHeuristicExclude;
             }
         }
     } else if (type == "object_exists") {
@@ -643,7 +771,6 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
             }
         }
     } else if (type == "build_volume_range") {
-        // Check if build volume is within specified range
         if (check_build_volume_range(hardware.build_volume, heuristic)) {
             spdlog::debug("[PrinterDetector] Matched build volume range (confidence: {})",
                           confidence);
@@ -726,7 +853,6 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         std::string pattern_lower = helix::text_io::to_lower(pattern);
 
         for (const auto& obj : hardware.printer_objects) {
-            // Check if object is a G-code macro
             if (obj.rfind("gcode_macro ", 0) == 0) {
                 // Extract macro name (everything after "gcode_macro ")
                 std::string macro_name = obj.substr(12);
@@ -735,7 +861,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
                 if (macro_lower.find(pattern_lower) != std::string::npos) {
                     if (type == "macro_exclude") {
                         spdlog::debug("[PrinterDetector] Excluded by macro '{}' ", macro_name);
-                        return HEURISTIC_EXCLUDE;
+                        return kHeuristicExclude;
                     }
                     spdlog::debug("[PrinterDetector] Matched macro '{}' (confidence: {})",
                                   macro_name, confidence);
@@ -756,7 +882,8 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
     std::string printer_id = helix::json_util::safe_string(printer, "id");
     std::string printer_name = helix::json_util::safe_string(printer, "name");
 
-    if (!printer.contains("heuristics") || !printer["heuristics"].is_array()) {
+    const json* heuristics = helix::json_util::find_array(printer, "heuristics");
+    if (!heuristics) {
         return {"", 0, "", 0};
     }
 
@@ -772,13 +899,13 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
     bool declares_kinematics = false;
     bool kinematics_matched = false;
 
-    for (const auto& heuristic : printer["heuristics"]) {
+    for (const auto& heuristic : *heuristics) {
         const bool is_kinematics =
             helix::json_util::safe_string(heuristic, "type") == "kinematics_match";
         declares_kinematics = declares_kinematics || is_kinematics;
 
         int confidence = execute_heuristic(heuristic, hardware);
-        if (confidence == HEURISTIC_EXCLUDE) {
+        if (confidence == kHeuristicExclude) {
             spdlog::debug("[PrinterDetector] {} excluded by heuristic: {}", printer_name,
                           helix::json_util::safe_string(heuristic, "reason"));
             return {"", 0, "", 0};
@@ -832,8 +959,8 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
 
     // Combined scoring: base + bonus for additional matches
     // 3 points per extra match, capped at 12 (4 extra matches worth)
-    constexpr int BONUS_PER_EXTRA_MATCH = 3;
-    constexpr int MAX_BONUS = 12;
+    constexpr int kBonusPerExtraMatch = 3;
+    constexpr int kMaxBonus = 12;
 
     int base_confidence = identifying->confidence;
     // The bonus stacks identifying evidence only. Corroborating evidence
@@ -843,7 +970,7 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
     // tiebreak in another form.
     const int identifying_matches = static_cast<int>(std::count_if(
         matches.begin(), matches.end(), [](const auto& m) { return !m.corroborating; }));
-    const int bonus = std::min((identifying_matches - 1) * BONUS_PER_EXTRA_MATCH, MAX_BONUS);
+    const int bonus = std::min((identifying_matches - 1) * kBonusPerExtraMatch, kMaxBonus);
     int combined = std::min(base_confidence + bonus, 100);
 
     // A separator volume names the model inside a family the entry's other
@@ -856,7 +983,7 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
     // did not earn (prestonbrown/helixscreen#1606). A window leading as
     // identifying evidence already carries its weight and adds nothing here.
     int separation = 0;
-    if (!identifying->volume_based && base_confidence >= PrinterDetector::AUTOSAVE_MIN_CONFIDENCE) {
+    if (!identifying->volume_based && base_confidence >= PrinterDetector::kAutosaveMinConfidence) {
         for (const auto& m : matches) {
             if (m.separator) {
                 separation = m.confidence;
@@ -893,21 +1020,24 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
     spdlog::info("[PrinterDetector]   printer_objects: {}, steppers: {}, kinematics: '{}'",
                  hardware.printer_objects.size(), hardware.steppers.size(), hardware.kinematics);
 
-    // A prior detection compacts the in-memory database to reclaim memory,
-    // stripping every printer's heuristics array. Detection needs those
-    // heuristics, so restore them from disk before matching. This is the path
-    // hit when a second printer is added in the same process session: the first
-    // printer's detection (or startup auto-detect) already compacted the shared
-    // database, which would otherwise leave detect() with nothing to match
-    // against and misclassify the new printer as "Unknown".
-    if (g_database.compacted) {
-        g_database.reload();
-    }
-    const json* printers = database_printers();
-    if (printers == nullptr) {
+    // The resident database holds no heuristics, so detection matches against
+    // a copy that keeps them and is freed on return. The resident load comes
+    // first: it reports a missing or broken file once, not on every detection.
+    if (resident_database() == nullptr) {
         LOG_ERROR_INTERNAL("[PrinterDetector] Cannot perform detection without database");
         return {"", 0, "Failed to load printer database"};
     }
+    struct ReleaseOnReturn {
+        ~ReleaseOnReturn() {
+            helix::release_free_heap();
+        }
+    } release_on_return;
+    PrinterDatabase with_heuristics(/*keep_heuristics=*/true);
+    if (!with_heuristics.load()) {
+        LOG_ERROR_INTERNAL("[PrinterDetector] Cannot perform detection without database");
+        return {"", 0, "Failed to load printer database"};
+    }
+    const json* printers = &with_heuristics.data["printers"];
 
     PrinterDetectionResult best_match{"", 0, "No distinctive hardware detected"};
 
@@ -956,13 +1086,13 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
 
     // Equal on every tiebreaker leaves database order deciding, so the sort
     // has to be stable to keep answering the way the loop that fed it did.
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const ScoredCandidate& a, const ScoredCandidate& b) {
-                         return std::tie(b.result.confidence, b.result.best_single_confidence,
-                                         b.result.match_count) <
-                                std::tie(a.result.confidence, a.result.best_single_confidence,
-                                         a.result.match_count);
-                     });
+    helix::sort_small(candidates.begin(), candidates.end(),
+                      [](const ScoredCandidate& a, const ScoredCandidate& b) {
+                          return std::tie(b.result.confidence, b.result.best_single_confidence,
+                                          b.result.match_count) <
+                                 std::tie(a.result.confidence, a.result.best_single_confidence,
+                                          a.result.match_count);
+                      });
 
     if (!candidates.empty()) {
         const ScoredCandidate& winner = candidates.front();
@@ -995,7 +1125,7 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
             for (auto it = candidates.begin() + 1; it != candidates.end(); ++it) {
                 const bool separated =
                     best_match.lead_over(it->result.confidence, it->result.uncapped_confidence) >=
-                    DETECT_MIN_MARGIN;
+                    kDetectMinMargin;
                 const bool same_machine =
                     std::any_of(listed.begin(), listed.end(),
                                 [&](const ScoredCandidate* c) { return it->same_outcome_as(*c); });
@@ -1022,45 +1152,59 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
 
 namespace {
 /// The database entry named `printer_name` (case-insensitive), or nullptr.
-/// `match_id` also accepts the entry's "id" in place of its name.
-const json* find_printer_entry(const std::string& printer_name, bool match_id = false) {
+/// `match_id` also accepts the entry's "id" in place of its name; an id match
+/// earlier in the database outranks a later name match.
+EntryPtr find_printer_entry(const std::string& printer_name, bool match_id = false) {
     if (printer_name.empty()) {
         return nullptr;
     }
-    const json* printers = database_printers();
-    if (printers == nullptr) {
+    const PrinterDatabase* db = resident_database();
+    if (db == nullptr) {
         spdlog::warn("[PrinterDetector] Cannot look up '{}' without the printer database",
                      printer_name);
         return nullptr;
     }
     const std::string wanted = helix::text_io::to_lower(printer_name);
-    for (const auto& printer : *printers) {
-        if (helix::text_io::to_lower(helix::json_util::safe_string(printer, "name")) == wanted ||
-            (match_id &&
-             helix::text_io::to_lower(helix::json_util::safe_string(printer, "id")) == wanted)) {
-            return &printer;
+    constexpr std::size_t kNone = static_cast<std::size_t>(-1);
+    const auto by_name = db->name_index.find(wanted);
+    const std::size_t name_hit = by_name == db->name_index.end() ? kNone : by_name->second;
+    std::size_t hit = name_hit;
+    if (match_id) {
+        const auto by_id = db->id_index.find(wanted);
+        if (by_id != db->id_index.end() && by_id->second < hit) {
+            hit = by_id->second;
         }
     }
-    return nullptr;
+    if (hit == kNone) {
+        return nullptr;
+    }
+    EntryPtr printer = db->entry(hit);
+    if (hit == name_hit &&
+        helix::text_io::to_lower(helix::json_util::safe_string(*printer, "name")) != wanted) {
+        spdlog::debug("[PrinterDetector] '{}' is a former name of '{}'", printer_name,
+                      helix::json_util::safe_string(*printer, "name"));
+    }
+    return printer;
 }
 
 /// Member `field` of the entry named `printer_name`, or nullptr when either is absent.
-const json* printer_member(const std::string& printer_name, const char* field) {
-    const json* printer = find_printer_entry(printer_name);
-    return printer ? helix::json_util::find_member(*printer, field) : nullptr;
+EntryPtr printer_member(const std::string& printer_name, const char* field) {
+    EntryPtr printer = find_printer_entry(printer_name);
+    const json* member = printer ? helix::json_util::find_member(*printer, field) : nullptr;
+    return member ? EntryPtr(printer, member) : nullptr;
 }
 
-/// A boolean field of the entry named `printer_name`, false when either is absent.
-bool printer_flag(const std::string& printer_name, const char* field) {
-    const json* printer = find_printer_entry(printer_name);
-    return printer != nullptr && helix::json_util::safe_bool(*printer, field, false);
+/// A boolean field of the entry named `printer_name`, @p fallback when either is absent.
+bool printer_flag(const std::string& printer_name, const char* field, bool fallback = false) {
+    const EntryPtr printer = find_printer_entry(printer_name);
+    return printer ? helix::json_util::safe_bool(*printer, field, fallback) : fallback;
 }
 
 /// One string field of the entry named `printer_name`, or "" when either is absent.
 std::string printer_field(const std::string& printer_name, const char* field) {
-    const json* printer = find_printer_entry(printer_name);
+    const EntryPtr printer = find_printer_entry(printer_name);
     std::string value = printer ? helix::json_util::safe_string(*printer, field) : std::string();
-    spdlog::debug("[PrinterDetector] {} for '{}': '{}'", field, printer_name, value);
+    spdlog::trace("[PrinterDetector] {} for '{}': '{}'", field, printer_name, value);
     return value;
 }
 } // namespace
@@ -1070,7 +1214,19 @@ std::string printer_field(const std::string& printer_name, const char* field) {
 // ============================================================================
 
 std::string PrinterDetector::get_image_for_printer(const std::string& printer_name) {
-    return printer_field(printer_name, "image");
+    return get_image_for_printer(printer_name, helix::printer_images::HardwareFacts{});
+}
+
+std::string
+PrinterDetector::get_image_for_printer(const std::string& printer_name,
+                                       const helix::printer_images::HardwareFacts& facts) {
+    const EntryPtr printer = find_printer_entry(printer_name);
+    std::string image = printer ? helix::printer_images::select_image(*printer, facts) : "";
+    spdlog::debug("[PrinterDetector] image for '{}' ({} filament system(s), enclosure top {}, "
+                  "chamber heater {}): '{}'",
+                  printer_name, facts.filament_systems.size(), facts.enclosure_top,
+                  facts.has_chamber_heater, image);
+    return image;
 }
 
 namespace {
@@ -1100,12 +1256,13 @@ void collect_filter_set(const json* sets, const std::string& set_name,
         spdlog::warn("[PrinterDetector] Unknown console filter set '{}', ignoring", set_name);
         return;
     }
-    if (!it->is_object() || !it->contains("patterns") || !(*it)["patterns"].is_array()) {
+    const json* patterns = helix::json_util::find_array(*it, "patterns");
+    if (!patterns) {
         spdlog::warn("[PrinterDetector] Console filter set '{}' has no 'patterns' array, ignoring",
                      set_name);
         return;
     }
-    for (const auto& spec : (*it)["patterns"]) {
+    for (const auto& spec : *patterns) {
         if (spec.is_string()) {
             append_unique_spec(out, spec.get<std::string>());
         } else {
@@ -1121,7 +1278,7 @@ void collect_filter_set(const json* sets, const std::string& set_name,
 std::vector<std::string>
 PrinterDetector::get_console_filter_patterns(const std::string& printer_name) {
     std::vector<std::string> patterns;
-    const json* printer = find_printer_entry(printer_name, /*match_id=*/true);
+    const EntryPtr printer = find_printer_entry(printer_name, /*match_id=*/true);
     if (printer == nullptr) {
         return patterns;
     }
@@ -1163,8 +1320,8 @@ PrinterDetector::get_console_filter_patterns(const std::string& printer_name) {
 }
 
 std::string PrinterDetector::get_name_for_preset(const std::string& preset_name) {
-    const json* printers = preset_name.empty() ? nullptr : database_printers();
-    if (printers == nullptr) {
+    const PrinterDatabase* db = preset_name.empty() ? nullptr : resident_database();
+    if (db == nullptr) {
         return "";
     }
 
@@ -1174,18 +1331,24 @@ std::string PrinterDetector::get_name_for_preset(const std::string& preset_name)
     // "preset_default" names the family when nothing narrower is known; a
     // family without one answers with its first entry.
     std::string first_match;
-    for (const auto& printer : *printers) {
+    std::optional<std::string> family_default;
+    db->for_each_printer([&](const json& printer) {
         std::string db_preset = helix::json_util::safe_string(printer, "preset");
         std::string db_preset_lower = helix::text_io::to_lower(db_preset);
 
         if (db_preset_lower == preset_lower) {
             if (helix::json_util::safe_bool(printer, "preset_default", false)) {
-                return helix::json_util::safe_string(printer, "name");
+                family_default = helix::json_util::safe_string(printer, "name");
+                return true;
             }
             if (first_match.empty()) {
                 first_match = helix::json_util::safe_string(printer, "name");
             }
         }
+        return false;
+    });
+    if (family_default) {
+        return *family_default;
     }
 
     return first_match;
@@ -1193,6 +1356,20 @@ std::string PrinterDetector::get_name_for_preset(const std::string& preset_name)
 
 std::string PrinterDetector::get_preset_for_name(const std::string& printer_name) {
     return printer_field(printer_name, "preset");
+}
+
+namespace {
+// The firmware variants apply_preset_with_variants() tries ahead of a base preset.
+constexpr const char* kOpenCreatorPresetSuffix = "_opencreator";
+constexpr const char* kZmodPresetSuffix = "_zmod";
+} // namespace
+
+bool PrinterDetector::is_preset_or_variant(const std::string& candidate, const std::string& base) {
+    if (base.empty()) {
+        return false;
+    }
+    return candidate == base || candidate == base + kOpenCreatorPresetSuffix ||
+           candidate == base + kZmodPresetSuffix;
 }
 
 std::string PrinterDetector::apply_preset_with_variants(helix::Config* config,
@@ -1217,11 +1394,11 @@ std::string PrinterDetector::apply_preset_with_variants(helix::Config* config,
     // Match the variant suffix exactly (preset name ends with `_forgex`) rather
     // than substring — a future preset whose name happens to contain "_forgex"
     // for unrelated reasons should not silently disable ZMOD detection.
-    static constexpr const char* FORGE_X_SUFFIX = "_forgex";
-    constexpr size_t FORGE_X_LEN = 7; // strlen("_forgex")
+    static constexpr const char* kForgeXSuffix = "_forgex";
+    constexpr size_t kForgeXLen = 7; // strlen("_forgex")
     bool preset_is_forgex =
-        preset.size() >= FORGE_X_LEN &&
-        preset.compare(preset.size() - FORGE_X_LEN, FORGE_X_LEN, FORGE_X_SUFFIX) == 0;
+        preset.size() >= kForgeXLen &&
+        preset.compare(preset.size() - kForgeXLen, kForgeXLen, kForgeXSuffix) == 0;
     auto has_object = [&objects](const char* name) {
         return std::find(objects.begin(), objects.end(), name) != objects.end();
     };
@@ -1234,26 +1411,53 @@ std::string PrinterDetector::apply_preset_with_variants(helix::Config* config,
                                   : nullptr;
     bool is_zmod = !preset_is_forgex && zmod_signal != nullptr;
 
+    // OpenCreator (Kalico with AFC standalone on the Creator 5 line) publishes
+    // its own changer extra. Its runout switches are AFC's tool_start sensors
+    // and its chamber heater fan a heater_fan_throttled, not the stock names.
+    static constexpr const char* kOpenCreatorSignal = "creator5_toolchanger";
+    const char* variant_suffix = nullptr;
+    const char* variant_signal = nullptr;
+    if (has_object(kOpenCreatorSignal)) {
+        variant_suffix = kOpenCreatorPresetSuffix;
+        variant_signal = kOpenCreatorSignal;
+    } else if (is_zmod) {
+        variant_suffix = kZmodPresetSuffix;
+        variant_signal = zmod_signal;
+    }
+
+    // A printer this preset was already merged into has nothing to fill, which
+    // apply_preset_file() reports as false; the preset is still the one in force.
+    auto apply = [config](const std::string& name) {
+        return config->apply_preset_file(name) || config->preset_already_applied(name);
+    };
     std::string applied = preset;
-    if (is_zmod) {
-        std::string zmod_preset = preset + "_zmod";
-        spdlog::info("[PrinterDetector] ZMOD firmware detected ({}), trying preset '{}'",
-                     zmod_signal, zmod_preset);
-        if (config->apply_preset_file(zmod_preset)) {
-            applied = zmod_preset;
+    if (variant_suffix != nullptr) {
+        std::string variant_preset = preset + variant_suffix;
+        spdlog::info("[PrinterDetector] Firmware variant detected ({}), trying preset '{}'",
+                     variant_signal, variant_preset);
+        // Only a missing variant file falls back to the base. A false from an apply that
+        // found nothing to fill on a provisioned printer must not, or the base's stock
+        // names would be merged over a variant printer.
+        if (helix::Config::preset_file_exists(variant_preset)) {
+            if (!apply(variant_preset)) {
+                return "";
+            }
+            applied = variant_preset;
         } else {
-            spdlog::info("[PrinterDetector] No ZMOD preset variant, using '{}'", preset);
-            if (!config->apply_preset_file(preset)) {
+            spdlog::info("[PrinterDetector] No '{}' preset variant, using '{}'", variant_suffix,
+                         preset);
+            if (!apply(preset)) {
                 return "";
             }
         }
     } else {
-        if (!config->apply_preset_file(preset)) {
+        if (!apply(preset)) {
             return "";
         }
     }
 
     config->set_preset(applied);
+    helix::reload_settings_after_preset();
     return applied;
 }
 
@@ -1263,13 +1467,13 @@ std::string PrinterDetector::apply_preset_with_variants(helix::Config* config,
 
 namespace {
 
-// Extract kinematics type from a printer's heuristics array or compacted _kinematics field
+// Extract kinematics type from a printer's heuristics array or its stripped _kinematics field
 // Returns the pattern value from the first kinematics_match heuristic, or ""
 std::string extract_kinematics(const json& printer) {
-    // Check compacted field first (available after compact())
-    const std::string compacted = helix::json_util::safe_string(printer, "_kinematics");
-    if (!compacted.empty()) {
-        return helix::text_io::to_lower(compacted);
+    // The resident database carries only the stripped field.
+    const std::string stripped = helix::json_util::safe_string(printer, "_kinematics");
+    if (!stripped.empty()) {
+        return helix::text_io::to_lower(stripped);
     }
 
     const json* heuristics = helix::json_util::find_member(printer, "heuristics");
@@ -1304,10 +1508,9 @@ struct ListCache {
         if (built)
             return;
 
-        const json* printers = database_printers();
-        if (printers == nullptr) {
+        const PrinterDatabase* db = resident_database();
+        if (db == nullptr) {
             spdlog::warn("[PrinterDetector] Cannot build list without database");
-            // Fallback to just Custom/Other and Unknown
             names = {"Custom/Other", "Unknown"};
             entries = {{"Custom/Other", ""}, {"Unknown", ""}};
             options = "Custom/Other\nUnknown";
@@ -1316,24 +1519,25 @@ struct ListCache {
         }
 
         // Collect all printers that should appear in list
-        for (const auto& printer : *printers) {
+        db->for_each_printer([this](const json& printer) {
             // Check enabled flag (defaults to true if missing) - allows user to hide bundled
             bool enabled = helix::json_util::safe_bool(printer, "enabled", true);
             if (!enabled) {
-                continue;
+                return false;
             }
 
             // Check show_in_list flag (defaults to true if missing)
             bool show = helix::json_util::safe_bool(printer, "show_in_list", true);
             if (!show) {
-                continue;
+                return false;
             }
 
             std::string name = helix::json_util::safe_string(printer, "name");
             if (!name.empty()) {
                 entries.push_back({name, helix::json_util::safe_string(printer, "manufacturer")});
             }
-        }
+            return false;
+        });
 
         // Sort alphabetically for consistent ordering, then derive names from
         // entries so the two vectors can never disagree.
@@ -1350,7 +1554,6 @@ struct ListCache {
         entries.push_back({"Custom/Other", ""});
         entries.push_back({"Unknown", ""});
 
-        // Build newline-separated string for list display
         for (size_t i = 0; i < names.size(); ++i) {
             options += names[i];
             if (i < names.size() - 1) {
@@ -1376,8 +1579,8 @@ void build_filtered_list(const std::string& kinematics_filter) {
     g_filtered_list_cache.reset();
     g_filtered_kinematics = kinematics_filter;
 
-    const json* printers = database_printers();
-    if (printers == nullptr) {
+    const PrinterDatabase* db = resident_database();
+    if (db == nullptr) {
         g_filtered_list_cache.names = {"Custom/Other", "Unknown"};
         g_filtered_list_cache.entries = {{"Custom/Other", ""}, {"Unknown", ""}};
         g_filtered_list_cache.options = "Custom/Other\nUnknown";
@@ -1387,28 +1590,29 @@ void build_filtered_list(const std::string& kinematics_filter) {
 
     std::string filter_lower = helix::text_io::to_lower(kinematics_filter);
 
-    for (const auto& printer : *printers) {
+    db->for_each_printer([&filter_lower](const json& printer) {
         if (!helix::json_util::safe_bool(printer, "enabled", true))
-            continue;
+            return false;
         if (!helix::json_util::safe_bool(printer, "show_in_list", true))
-            continue;
+            return false;
 
         std::string name = helix::json_util::safe_string(printer, "name");
         if (name.empty())
-            continue;
+            return false;
 
         // Apply kinematics filter (contains-match to handle variants like
         // limited_corexy, hybrid_corexz, generic_cartesian, etc.)
         std::string printer_kin = extract_kinematics(printer);
         if (!filter_lower.empty() && !printer_kin.empty() &&
             filter_lower.find(printer_kin) == std::string::npos) {
-            continue; // Kinematics doesn't match filter, skip
+            return false; // Kinematics doesn't match filter, skip
         }
         // Printers with no kinematics heuristic are always included
 
         g_filtered_list_cache.entries.push_back(
             {name, helix::json_util::safe_string(printer, "manufacturer")});
-    }
+        return false;
+    });
 
     std::sort(g_filtered_list_cache.entries.begin(), g_filtered_list_cache.entries.end(),
               [](const PrinterListEntry& a, const PrinterListEntry& b) { return a.name < b.name; });
@@ -1458,7 +1662,6 @@ int PrinterDetector::find_list_index(const std::string& printer_name) {
         }
     }
 
-    // Return Unknown index if not found
     return get_unknown_list_index();
 }
 
@@ -1525,7 +1728,6 @@ int PrinterDetector::find_list_index(const std::string& printer_name,
         }
     }
 
-    // Return Unknown index in filtered list
     return get_unknown_list_index(kinematics);
 }
 
@@ -1556,7 +1758,7 @@ int PrinterDetector::get_unknown_list_index(const std::string& kinematics) {
 
 PrePrintOptionSet PrinterDetector::get_pre_print_option_set(const std::string& printer_name) {
     PrePrintOptionSet result;
-    const json* options = printer_member(printer_name, "pre_print_options");
+    const EntryPtr options = printer_member(printer_name, "pre_print_options");
     if (options == nullptr) {
         spdlog::debug("[PrinterDetector] No pre_print_options for printer '{}'", printer_name);
         return result;
@@ -1579,6 +1781,18 @@ bool PrinterDetector::hide_manual_z_calibration(const std::string& printer_name)
     return printer_flag(printer_name, "hide_manual_z_calibration");
 }
 
+bool PrinterDetector::z_offset_persists(const std::string& printer_name) {
+    return printer_flag(printer_name, "z_offset_persists", true);
+}
+
+bool PrinterDetector::tool_change_resets_z_offset(const std::string& printer_name) {
+    return printer_flag(printer_name, "tool_change_resets_z_offset");
+}
+
+std::string PrinterDetector::z_offset_save(const std::string& printer_name) {
+    return printer_field(printer_name, "z_offset_save");
+}
+
 // ============================================================================
 // Probe Type Lookup
 // ============================================================================
@@ -1587,9 +1801,51 @@ std::string PrinterDetector::get_probe_type(const std::string& printer_name) {
     return printer_field(printer_name, "probe_type");
 }
 
+namespace {
+
+/// `calibration.<key>` as a string, empty when the entry, its calibration object
+/// or the key is absent.
+std::string calibration_string(const std::string& printer_name, const char* key) {
+    const EntryPtr calibration = printer_member(printer_name, "calibration");
+    return calibration ? helix::json_util::safe_string(*calibration, key) : "";
+}
+
+/// `calibration.<key>` is literally true.
+bool calibration_flag(const std::string& printer_name, const char* key) {
+    const EntryPtr calibration = printer_member(printer_name, "calibration");
+    const json* flag = calibration ? helix::json_util::find_member(*calibration, key) : nullptr;
+    return flag != nullptr && flag->is_boolean() && flag->get<bool>();
+}
+
+} // namespace
+
 std::string PrinterDetector::get_bed_mesh_calibrate_gcode(const std::string& printer_name) {
-    const json* calibration = printer_member(printer_name, "calibration");
-    return calibration ? helix::json_util::safe_string(*calibration, "bed_mesh_gcode") : "";
+    return calibration_string(printer_name, "bed_mesh_gcode");
+}
+
+std::string PrinterDetector::get_screws_tilt_gcode(const std::string& printer_name) {
+    return calibration_string(printer_name, "screws_tilt_gcode");
+}
+
+bool PrinterDetector::get_screws_tilt_self_prepares(const std::string& printer_name) {
+    return calibration_flag(printer_name, "screws_tilt_self_prepares");
+}
+
+std::vector<std::pair<std::string, std::string>>
+PrinterDetector::get_calibration_step_tiers(const std::string& printer_name) {
+    std::vector<std::pair<std::string, std::string>> out;
+    const EntryPtr calibration = printer_member(printer_name, "calibration");
+    const json* steps =
+        calibration ? helix::json_util::find_member(*calibration, "steps") : nullptr;
+    if (steps == nullptr || !steps->is_object()) {
+        return out;
+    }
+    for (const auto& [id, tier] : steps->items()) {
+        if (tier.is_string()) {
+            out.emplace_back(id, tier.get<std::string>());
+        }
+    }
+    return out;
 }
 
 // ============================================================================
@@ -1597,11 +1853,7 @@ std::string PrinterDetector::get_bed_mesh_calibrate_gcode(const std::string& pri
 // ============================================================================
 
 bool PrinterDetector::get_bed_mesh_self_prepares(const std::string& printer_name) {
-    const json* calibration = printer_member(printer_name, "calibration");
-    const json* flag = calibration
-                           ? helix::json_util::find_member(*calibration, "bed_mesh_self_prepares")
-                           : nullptr;
-    return flag != nullptr && flag->is_boolean() && flag->get<bool>();
+    return calibration_flag(printer_name, "bed_mesh_self_prepares");
 }
 
 std::string PrinterDetector::get_print_start_profile(const std::string& printer_name) {
@@ -1611,7 +1863,7 @@ std::string PrinterDetector::get_print_start_profile(const std::string& printer_
 std::map<int, int>
 PrinterDetector::get_print_start_default_phases(const std::string& printer_name) {
     std::map<int, int> result;
-    const json* phases = printer_member(printer_name, "print_start_default_phases");
+    const EntryPtr phases = printer_member(printer_name, "print_start_default_phases");
     if (phases == nullptr || !phases->is_object()) {
         return result;
     }
@@ -1639,11 +1891,11 @@ PrinterDetector::get_print_start_default_phases(const std::string& printer_name)
 
 std::map<std::string, float> PrinterDetector::get_thermal_rates(const std::string& printer_name) {
     std::map<std::string, float> rates;
-    const json* configured = printer_member(printer_name, "thermal_rates");
+    const EntryPtr configured = printer_member(printer_name, "thermal_rates");
     if (configured == nullptr || !configured->is_object()) {
         return rates;
     }
-    const auto& persisted = ThermalRateManager::PERSISTED_HEATERS;
+    const auto& persisted = ThermalRateManager::kPersistedHeaters;
     for (const auto& [heater, rate] : configured->items()) {
         if (std::find(persisted.begin(), persisted.end(), heater) == persisted.end()) {
             spdlog::warn("[PrinterDetector] Ignoring thermal rate for '{}' on '{}': not a heater "
@@ -1674,20 +1926,71 @@ bool PrinterDetector::is_enclosed(const std::string& printer_name) {
     return printer_flag(printer_name, "enclosed");
 }
 
-// ============================================================================
-// Memory Management
-// ============================================================================
+helix::maintenance::ModelDefaults
+PrinterDetector::get_maintenance_defaults(const std::string& printer_name) {
+    const EntryPtr printer = find_printer_entry(printer_name);
+    if (!printer)
+        return {};
+    const json* field = json_util::find_member(*printer, "maintenance");
+    return field ? helix::maintenance::model_defaults_from_json(*field)
+                 : helix::maintenance::ModelDefaults{};
+}
 
-void PrinterDetector::compact_database() {
-    g_database.compact();
+helix::calibration::BeltTensionerKind
+PrinterDetector::get_belt_tensioner(const std::string& printer_name) {
+    using helix::calibration::BeltTensionerKind;
+    const std::string kind = printer_field(printer_name, "belt_tensioner");
+    if (kind == "screw")
+        return BeltTensionerKind::SCREW;
+    if (kind == "spring")
+        return BeltTensionerKind::SPRING;
+    return BeltTensionerKind::UNKNOWN;
+}
+
+bool PrinterDetector::klipper_hides_dot_dirs(const std::string& printer_name) {
+    return printer_flag(printer_name, "klipper_hides_dot_dirs");
+}
+
+void PrinterDetector::apply_nominal_build_volume(const std::string& printer_name,
+                                                 BuildVolume& volume) {
+    const EntryPtr block = printer_member(printer_name, "build_volume");
+    if (block == nullptr || !block->is_object()) {
+        return;
+    }
+    const float x = helix::json_util::safe_float(*block, "x");
+    const float y = helix::json_util::safe_float(*block, "y");
+    const float z = helix::json_util::safe_float(*block, "z");
+    if (x <= 0.0f || y <= 0.0f || z <= 0.0f) {
+        spdlog::warn("[PrinterDetector] Ignoring build_volume for '{}': x, y and z must all be "
+                     "positive",
+                     printer_name);
+        return;
+    }
+    volume.nominal_x = x;
+    volume.nominal_y = y;
+    volume.nominal_z = z;
+}
+
+bool PrinterDetector::firmware_owns_error_heaters(const std::string& printer_name) {
+    return printer_flag(printer_name, "firmware_owns_error_heaters");
+}
+
+std::optional<helix::PlrDbBlock> PrinterDetector::get_plr_block(const std::string& printer_name) {
+    const EntryPtr printer = find_printer_entry(printer_name);
+    return printer ? helix::plr_parse_db_block(*printer) : std::nullopt;
 }
 
 // ============================================================================
 // Reload and Status Functions
 // ============================================================================
 
+bool PrinterDetector::resident_holds_heuristics() {
+    return resident_database() != nullptr && g_database.holds_heuristics();
+}
+
 void PrinterDetector::reload() {
     spdlog::info("[PrinterDetector] Reloading printer database and extensions");
+    forget_reported_load_problems();
     g_list_cache.reset();
     g_filtered_list_cache.reset();
     g_filtered_kinematics.clear();
@@ -1695,7 +1998,7 @@ void PrinterDetector::reload() {
 }
 
 PrinterDetector::LoadStatus PrinterDetector::get_load_status() {
-    const json* printers = database_printers();
+    const PrinterDatabase* db = resident_database();
 
     LoadStatus status;
     status.loaded = g_database.loaded;
@@ -1706,12 +2009,13 @@ PrinterDetector::LoadStatus PrinterDetector::get_load_status() {
     status.load_errors = g_database.load_errors;
 
     // Count enabled printers
-    if (printers != nullptr) {
-        for (const auto& printer : *printers) {
+    if (db != nullptr) {
+        db->for_each_printer([&status](const json& printer) {
             if (helix::json_util::safe_bool(printer, "enabled", true)) {
                 status.total_printers++;
             }
-        }
+            return false;
+        });
     }
 
     return status;
@@ -1722,7 +2026,6 @@ PrinterDetector::LoadStatus PrinterDetector::get_load_status() {
 // ============================================================================
 
 PrinterDetectionResult PrinterDetector::auto_detect(const helix::PrinterDiscovery& discovery) {
-    // Build PrinterHardwareData from discovery
     PrinterHardwareData hw_data;
     hw_data.heaters = discovery.heaters();
     hw_data.sensors = discovery.sensors();
@@ -1781,6 +2084,20 @@ bool preset_in_family(const std::string& candidate, const std::string& family) {
     return candidate.size() > family.size() && candidate.compare(0, family.size(), family) == 0 &&
            candidate[family.size()] == '_';
 }
+
+/// The preset a saved type's boot migration reads. A firmware variant names
+/// different hardware from its base (Z-Mod's `fan_generic fanM106` for stock's
+/// `fan`), so the installed preset wins when it is @p base_preset or one of its
+/// variants and still ships; anything else migrates from the base
+/// (prestonbrown/helixscreen#2064).
+std::string boot_migration_preset(const std::string& base_preset,
+                                  const std::string& installed_preset) {
+    if (preset_in_family(installed_preset, base_preset) &&
+        Config::preset_file_exists(installed_preset)) {
+        return installed_preset;
+    }
+    return base_preset;
+}
 } // namespace
 
 bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discovery,
@@ -1790,7 +2107,6 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
         return false;
     }
 
-    // Check if printer type is already set
     std::string saved_type =
         config->get<std::string>(config->df() + helix::wizard::PRINTER_TYPE, "");
     if (!saved_type.empty()) {
@@ -1800,12 +2116,15 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
         // preset migration path. apply_preset_file checks wizard_completed and
         // only writes filament_sensors when the user's block is empty/missing —
         // a no-op for fully-configured installs, a one-shot fix for users whose
-        // older preset didn't seed the block (Snapmaker U1 shipped pre-2026-05
-        // with role=none on e1/e2/e3; tonight's preset fix only helped fresh
-        // installs without this hook).
-        std::string saved_preset = get_preset_for_name(saved_type);
+        // saved preset did not seed the block (Snapmaker U1 presets shipped
+        // before 2026-05 with role=none on e1/e2/e3, and a fresh install is
+        // the only other path that reads the current preset).
+        std::string saved_preset =
+            boot_migration_preset(get_preset_for_name(saved_type), config->get_preset());
         if (!saved_preset.empty()) {
-            config->apply_preset_file(saved_preset);
+            if (config->apply_preset_file(saved_preset)) {
+                helix::reload_settings_after_preset();
+            }
         }
         // Apply the saved type to PrinterState for the same reason the
         // detected-type path does: it is what resolves the pre-print option
@@ -1815,8 +2134,6 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
         // so a user who takes that tile off the home screen silently gets a
         // different calibration surface from one who keeps it.
         get_printer_state().set_printer_type_sync(saved_type);
-        // Still compact if database was loaded (e.g., by list building)
-        compact_database();
         return false;
     }
 
@@ -1828,7 +2145,7 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
                      "runner-up '{}' at {}%, margin {}, {} tied; need >={}% and margin >={})",
                      result.type_name, result.confidence, result.runner_up_type_name,
                      result.runner_up_confidence, result.margin(), result.tied_count,
-                     AUTOSAVE_MIN_CONFIDENCE, DETECT_MIN_MARGIN);
+                     kAutosaveMinConfidence, kDetectMinMargin);
 
         // Handing an ambiguous field back to the user assumes a step that asks.
         // A platform package seeds its preset into settings.json, and the wizard
@@ -1865,10 +2182,6 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
             // Custom/Other default for the user to correct, and a later reconnect
             // with a fuller discovery snapshot gets another chance instead of
             // being locked out by a non-empty saved type.
-            //
-            // Deliberately NOT compacting: compact_database() strips the heuristics,
-            // and without them a later attempt could never match anything. Holding
-            // them is the cost of staying open to a better answer.
             spdlog::info("[PrinterDetector] Leaving printer type unset for the user to choose");
             return false;
         }
@@ -1883,7 +2196,6 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
                      result.type_name, result.confidence, result.reason);
     }
 
-    // Save to config
     config->set<std::string>(config->df() + helix::wizard::PRINTER_TYPE, result.type_name);
     if (!result.preset.empty()) {
         std::string applied = apply_preset_with_variants(config, result.preset, discovery);
@@ -1896,9 +2208,6 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
 
     // Update PrinterState so home panel gets correct image and capabilities
     get_printer_state().set_printer_type_sync(result.type_name);
-
-    // Strip heuristics to reclaim memory — the type is settled now.
-    compact_database();
 
     return true;
 }
@@ -1938,8 +2247,8 @@ nlohmann::json database_rules() {
     if (!g_database.load()) {
         return nlohmann::json::array();
     }
-    const auto it = g_database.data.find("probe_preparation");
-    if (it == g_database.data.end() || !it->is_array()) {
+    auto* it = helix::json_util::find_array(g_database.data, "probe_preparation");
+    if (it == nullptr) {
         return nlohmann::json::array();
     }
     return *it;
@@ -1947,22 +2256,10 @@ nlohmann::json database_rules() {
 
 } // namespace helix::probe_prep
 
-std::string PrinterDetector::screws_tilt_direction_override() {
-    Config* config = Config::get_instance();
-    std::string printer_name =
-        config->get<std::string>(config->df() + helix::wizard::PRINTER_TYPE, "");
-    if (printer_name.empty()) {
-        return "";
-    }
-    const std::string value =
-        helix::text_io::to_lower(printer_field(printer_name, "screws_tilt_direction"));
-    return (value == "cw" || value == "ccw") ? value : "";
-}
-
 bool PrinterDetector::meets_autosave_threshold(const PrinterDetectionResult& result) {
     if (result.type_name.empty() || !result.detected())
         return false;
-    return result.confidence >= AUTOSAVE_MIN_CONFIDENCE && !result.ambiguous();
+    return result.confidence >= kAutosaveMinConfidence && !result.ambiguous();
 }
 
 const char* PrinterDetector::mismatch_decision_name(MismatchDecision decision) {
@@ -1980,14 +2277,14 @@ const char* PrinterDetector::mismatch_decision_name(MismatchDecision decision) {
     case MismatchDecision::SavedTypeNotSpecific:
         return "saved type is unset or not specific";
     case MismatchDecision::AlreadyDismissed:
-        return "already answered for this saved type";
+        return "already answered for this saved and detected pair";
     }
     return "unknown";
 }
 
 std::string PrinterDetector::canonical_type_name(const std::string& printer_name) {
-    const json* printers = printer_name.empty() ? nullptr : database_printers();
-    if (printers == nullptr) {
+    const PrinterDatabase* db = printer_name.empty() ? nullptr : resident_database();
+    if (db == nullptr) {
         // No database is not an error here — without one there is nothing to
         // rename against, and the caller's own name is the best answer.
         return printer_name;
@@ -1996,54 +2293,82 @@ std::string PrinterDetector::canonical_type_name(const std::string& printer_name
     // Current names win outright. Checked in a separate pass so an entry that
     // still publishes a name another entry lists as a former one cannot be
     // rewritten out from under itself.
-    for (const auto& printer : *printers) {
-        if (helix::json_util::safe_string(printer, "name") == printer_name) {
-            return printer_name;
-        }
+    bool current_name = false;
+    db->for_each_printer([&](const json& printer) {
+        current_name = helix::json_util::safe_string(printer, "name") == printer_name;
+        return current_name;
+    });
+    if (current_name) {
+        return printer_name;
     }
 
-    for (const auto& printer : *printers) {
+    std::string renamed_to;
+    db->for_each_printer([&](const json& printer) {
         const json* aliases = helix::json_util::find_member(printer, "aliases");
         if (aliases == nullptr || !aliases->is_array()) {
-            continue;
+            return false;
         }
         for (const auto& alias : *aliases) {
             if (alias.is_string() && alias.get<std::string>() == printer_name) {
-                std::string current = helix::json_util::safe_string(printer, "name");
-                if (current.empty()) {
-                    continue;
+                renamed_to = helix::json_util::safe_string(printer, "name");
+                if (!renamed_to.empty()) {
+                    return true;
                 }
-                spdlog::info("[PrinterDetector] Printer type '{}' was renamed to '{}' — "
-                             "resolving to the current name",
-                             printer_name, current);
-                return current;
             }
         }
+        return false;
+    });
+    if (!renamed_to.empty()) {
+        spdlog::info("[PrinterDetector] Printer type '{}' was renamed to '{}' — "
+                     "resolving to the current name",
+                     printer_name, renamed_to);
+        return renamed_to;
     }
 
     return printer_name;
 }
 
+namespace {
+/// The contender of an ambiguous @p detected that is the saved type or one of
+/// its variant family (relate_types), or nullptr when the result separated or
+/// no tied candidate is the saved machine. A shared picture is not enough: one
+/// image can stand for a whole model line of different sizes.
+const std::string* contender_for_saved_machine(const std::string& saved_type,
+                                               const PrinterDetectionResult& detected) {
+    if (!detected.ambiguous() || saved_type.empty()) {
+        return nullptr;
+    }
+    for (const auto& contender : detected.contenders) {
+        if (contender == saved_type ||
+            PrinterDetector::relate_types(saved_type, contender).relation !=
+                PrinterDetector::TypeRelation::DifferentModel) {
+            return &contender;
+        }
+    }
+    return nullptr;
+}
+} // namespace
+
 PrinterDetector::MismatchDecision
 PrinterDetector::classify_type_mismatch(const std::string& saved_type,
                                         const std::string& detected_type, int detected_confidence,
-                                        const std::string& flag_value, int detected_margin) {
+                                        const MismatchAnswer& answered, int detected_margin) {
     // Emptiness is checked before confidence so a no-detection pass is
     // distinguishable in the log from a real candidate that scored short.
     if (detected_type.empty())
         return MismatchDecision::NoDetection;
-    if (detected_confidence < MISMATCH_MIN_CONFIDENCE)
+    if (detected_confidence < kMismatchMinConfidence)
         return MismatchDecision::ConfidenceTooLow;
     // Ordered after the confidence test and before everything else: "scored 92
     // and so did four other models" is a different diagnosis from "scored 68",
     // and a debug bundle has to be able to tell them apart.
-    if (detected_margin < DETECT_MIN_MARGIN)
+    if (detected_margin < kDetectMinMargin)
         return MismatchDecision::Ambiguous;
     if (detected_type == saved_type)
         return MismatchDecision::MatchesSavedType;
     if (saved_type.empty() || saved_type == "Custom/Other" || saved_type == "Unknown")
         return MismatchDecision::SavedTypeNotSpecific;
-    if (flag_value == saved_type)
+    if (answered.saved == saved_type && answered.detected == detected_type)
         return MismatchDecision::AlreadyDismissed;
     return MismatchDecision::Warn;
 }
@@ -2051,10 +2376,100 @@ PrinterDetector::classify_type_mismatch(const std::string& saved_type,
 PrinterDetector::MismatchDecision
 PrinterDetector::classify_type_mismatch(const std::string& saved_type,
                                         const PrinterDetectionResult& detected,
-                                        const std::string& flag_value) {
+                                        const MismatchAnswer& answered) {
     if (!detected.detected()) {
         return MismatchDecision::NoDetection;
     }
-    return classify_type_mismatch(saved_type, detected.type_name, detected.confidence, flag_value,
-                                  detected.margin());
+    const std::string* settled = contender_for_saved_machine(saved_type, detected);
+    if (settled == nullptr) {
+        return classify_type_mismatch(saved_type, detected.type_name, detected.confidence, answered,
+                                      detected.margin());
+    }
+    // A contender is not separated from the winner, so it carries the winner's
+    // confidence; the saved type is what separated it from the other machines.
+    return classify_type_mismatch(saved_type, *settled, detected.confidence, answered,
+                                  kDetectMinMargin);
+}
+
+std::string PrinterDetector::mismatch_subject(const std::string& saved_type,
+                                              const PrinterDetectionResult& detected) {
+    const std::string* settled = contender_for_saved_machine(saved_type, detected);
+    return settled != nullptr ? *settled : detected.type_name;
+}
+
+std::string PrinterDetector::saved_type_contender(const std::string& saved_type,
+                                                  const PrinterDetectionResult& detected) {
+    const std::string* settled = contender_for_saved_machine(saved_type, detected);
+    return settled != nullptr ? *settled : std::string();
+}
+
+PrinterDetector::TypeRelationResult
+PrinterDetector::relate_types(const std::vector<VariantEntry>& entries,
+                              const std::string& saved_type, const std::string& detected_type) {
+    auto by_name = [&](const std::string& name) -> const VariantEntry* {
+        for (const auto& entry : entries) {
+            if (entry.name == name) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    };
+    // The base entry's name for a usable variant, "" for a base entry or a
+    // variant whose link does not resolve or that names nothing to show.
+    auto base_of = [&](const VariantEntry* entry) -> std::string {
+        if (entry == nullptr || entry->variant_of.empty() || entry->variant_label.empty()) {
+            return {};
+        }
+        for (const auto& candidate : entries) {
+            if (candidate.id == entry->variant_of && candidate.variant_of.empty()) {
+                return candidate.name;
+            }
+        }
+        return {};
+    };
+
+    TypeRelationResult result;
+    const VariantEntry* saved = by_name(saved_type);
+    const VariantEntry* detected = by_name(detected_type);
+    if (saved == nullptr || detected == nullptr || saved == detected) {
+        return result;
+    }
+    const std::string saved_base = base_of(saved);
+    const std::string detected_base = base_of(detected);
+
+    if (saved_base.empty() && detected_base == saved->name) {
+        result.relation = TypeRelation::DetectedVariant;
+        result.base = saved->name;
+    } else if (detected_base.empty() && saved_base == detected->name) {
+        result.relation = TypeRelation::SavedVariant;
+        result.base = detected->name;
+    } else if (!saved_base.empty() && saved_base == detected_base) {
+        result.relation = TypeRelation::SiblingVariants;
+        result.base = saved_base;
+    } else {
+        return result;
+    }
+    if (!saved_base.empty()) {
+        result.saved_label = saved->variant_label;
+    }
+    if (!detected_base.empty()) {
+        result.detected_label = detected->variant_label;
+    }
+    return result;
+}
+
+PrinterDetector::TypeRelationResult
+PrinterDetector::relate_types(const std::string& saved_type, const std::string& detected_type) {
+    std::vector<VariantEntry> entries;
+    if (const PrinterDatabase* db = resident_database()) {
+        entries.reserve(db->printer_count());
+        db->for_each_printer([&entries](const json& printer) {
+            entries.push_back({helix::json_util::safe_string(printer, "id"),
+                               helix::json_util::safe_string(printer, "name"),
+                               helix::json_util::safe_string(printer, "variant_of"),
+                               helix::json_util::safe_string(printer, "variant_label")});
+            return false;
+        });
+    }
+    return relate_types(entries, saved_type, detected_type);
 }

@@ -22,7 +22,8 @@ on:
 # leaves one completing result and one pending rather than a queue of 2-hour
 # runs. Cancelling instead means a busy hour completes nothing and main reads
 # green because it was never measured. tests/shell/test_workflow_concurrency_gate.bats
-# pins both halves.
+# pins both halves. main relies on batched landings (CLAUDE.md "Main lands on a
+# train") so each batch's Build completes instead of being replaced while pending.
 #
 # cancel-in-progress needs fromJSON to get an actual boolean: a bare
 # `${{ github.ref != 'refs/heads/main' }}` yields the STRING "false", which is
@@ -47,15 +48,52 @@ env:
   DBGLEVEL: "0"
 
 jobs:
+  # Decides whether the push touched only documentation, by the same rule as
+  # the land gate (scripts/gate_select.py docs-only), and only over a base whose
+  # own Build run succeeded (scripts/ci-docs-only.sh). A docs-only push skips the
+  # compile, test, macOS, Android and link jobs; the shell, plugin and telemetry
+  # suites still run, and Code Quality runs the doc gates in its own workflow.
+  # Only pushes qualify: a pull request always builds. The range is the whole
+  # push (event.before to the new tip), so a docs commit stacked on a code
+  # commit in one push still builds. scripts/latest-green-sha.sh applies the
+  # same rule to its candidates, so a docs-only tip never reads as a build.
+  changes:
+    name: Detect docs-only push
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      docs_only: ${{ steps.detect.outputs.docs_only }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        submodules: false
+    - name: Classify the push
+      id: detect
+      env:
+        BEFORE: ${{ github.event.before }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        docs_only=false
+        if [ "${{ github.event_name }}" = push ] && git fetch --no-tags --depth=1 origin "$BEFORE"; then
+          docs_only=$(scripts/ci-docs-only.sh "$BEFORE") || docs_only=false
+        fi
+        echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+        echo "docs_only=$docs_only"
+
   compile-ubuntu:
     name: Compile (Ubuntu 22.04)
     runs-on: ubuntu-22.04
-    # Gated on the two jobs that need no build. A shell, gate or lint failure is
-    # knowable in minutes; this job runs for well over an hour, so starting it
-    # anyway spends a runner to re-learn what the fast suite already said. The
-    # cost is that a green run's long pole starts after the shell suite, and the
-    # benefit is that a red one reports in minutes instead of two hours.
-    needs: [test-shell, test-telemetry-worker]
+    # Starts at once, beside the shell and telemetry suites. The compile is the
+    # run's critical path at about 16 minutes, and the shell suite fails on only
+    # a few percent of pushes, so waiting for it adds minutes to every push to
+    # save one runner on the rare red one. Build Status still requires the shell
+    # result. The jobs below, which run far longer, wait for the cheap suites.
+    needs: [changes]
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
     # Sized to cover the step budgets below plus setup, rather than silently
     # undercutting them: a job cap shorter than the sum kills the job before
     # either step reaches its own timeout.
@@ -158,24 +196,16 @@ jobs:
         git submodule status
         echo "Submodules initialized"
 
-    - name: Cache npm downloads
-      uses: actions/cache@v5
-      with:
-        path: ~/.npm
-        key: npm-${{ runner.os }}-${{ hashFiles('package.json') }}
-        restore-keys: |
-          npm-${{ runner.os }}-
-
-    - name: Install Node.js dependencies
-      uses: nick-fields/retry@v4
-      with:
-        timeout_minutes: 6
-        max_attempts: 3
-        command: npm install
-
+    # The app and test objects of one commit fill about 1.8G compressed. When a
+    # run's misses push the cache past its ceiling, ccache evicts the entries
+    # oldest by mtime, and mid-build those are the restored test objects the
+    # app build has not reached yet. 4G holds the restored generation plus a
+    # run's misses; "Trim ccache" below cuts the saved cache back to what this
+    # run used, so the saved generation does not grow.
     - name: Configure ccache
       run: |
-        ccache --set-config=max_size=2G
+        echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+        ccache --set-config=max_size=4G
         ccache --set-config=compression=true
         # Depend mode: resolve cache entries from the compiler's own -MMD
         # dependency output instead of preprocessing each TU first. Worth
@@ -219,6 +249,18 @@ jobs:
     # crowds out the entries every push restores from. A work branch still gets a
     # warm start: the `ccache-ubuntu-22.04-` prefix above resolves to the default
     # branch's generation, which is readable from every ref.
+    # A hit refreshes an entry's mtime, so everything older than this job is
+    # an entry no compile of this commit used. Only a passing build trims: a
+    # build that stopped early touched only part of the tree, and trimming to
+    # that part would save a generation smaller than the one restored, which
+    # every later run would then start from. Untrimmed, a failed run's save is
+    # the restored generation plus whatever it compiled, never less.
+    - name: Trim ccache
+      if: success()
+      run: |
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+        ccache -s | grep -i 'cache size'
+
     - name: Save ccache
       if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
       uses: actions/cache/save@v5
@@ -240,20 +282,21 @@ jobs:
       timeout-minutes: 5
       run: ./scripts/smoke-headless.sh
 
-    # The shell suite is the only place installer/download/bats behavior is
-    # verified; without this step those changes ride to the release gate
-    # untested (two CI-green reds landed that way on 2026-09-01). Same recipe
-    # release.yml runs: bats via npm, suite via make test-shell. Runs here in
-    # compile-ubuntu because the patched submodules the gate tests read are
-    # already in place after the build steps above.
-    - name: Apply submodule patches
-      run: make apply-patches
-
+    # The whole shell suite runs in the test-shell job, before this one starts.
+    # Only the files that drive the built app skip there (each calls
+    # require_app, tests/shell/helpers.bash), so they run here, against the
+    # binary this job just linked.
     - name: Install bats
       run: sudo npm install -g bats
 
-    - name: Run shell tests
-      run: make test-shell
+    - name: Run shell tests that need the built app
+      run: |
+        files=$(grep -lE '^[[:space:]]*require_app[[:space:]]' tests/shell/*.bats)
+        if [ -z "$files" ]; then
+          echo "::error::no shell test file needs the built app; this step would run nothing"
+          exit 1
+        fi
+        bats $files
 
     - name: Upload build artifacts
       uses: actions/upload-artifact@v7
@@ -264,11 +307,19 @@ jobs:
           build/bin/helix-tests
         retention-days: 7
 
+  # The unit suite is CPU-bound: 8 shards on one 4-core runner kept every core
+  # busy to the end, so each leg runs half of the same 8-shard layout, one shard
+  # per core. The layout stays 8 because which tests share a process decides
+  # what a use-after-free corrupts, and land-gate's CI_SHARDS reproduces it.
   test-ubuntu:
-    name: Test (Ubuntu 22.04)
+    name: Test (Ubuntu 22.04, leg ${{ matrix.leg }})
     runs-on: ubuntu-22.04
     needs: compile-ubuntu
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [0, 1]
 
     steps:
     - name: Checkout repository
@@ -318,10 +369,11 @@ jobs:
     - name: Run unit tests
       timeout-minutes: 10
       run: |
-        NPROCS=$(( $(nproc) * 2 ))
-        echo "Running $NPROCS test shards in parallel..."
+        NPROCS=8
+        LEGS=2
+        echo "Running shards ${{ matrix.leg }}, $(( ${{ matrix.leg }} + LEGS )), ... of $NPROCS in parallel..."
         pids=""
-        for i in $(seq 0 $((NPROCS-1))); do
+        for i in $(seq ${{ matrix.leg }} $LEGS $((NPROCS-1))); do
           # Subshell + pipefail: without both, $! is the sed at the end of the
           # pipeline and `wait` collects sed's status, so a failing shard exits 0.
           (set -o pipefail; ./build/bin/helix-tests "~[.] ~[slow]" --shard-count $NPROCS --shard-index $i 2>&1 | sed "s/^/[shard $i] /") &
@@ -337,12 +389,15 @@ jobs:
         fi
         echo "All tests passed"
 
+    # The Python suites run once, on leg 1; the unit shards are what is split.
     - name: Setup Python
+      if: matrix.leg == 1
       uses: actions/setup-python@v6
       with:
         python-version: '3.11'
 
     - name: Install Python test dependencies
+      if: matrix.leg == 1
       run: |
         python -m pip install --upgrade pip
         pip install pytest
@@ -370,11 +425,13 @@ jobs:
     # all, and moonraker-plugin/install.sh sat pointing at a config file that had
     # been deleted for months (prestonbrown/helixscreen#1268).
     - name: Run Moonraker plugin tests (pytest)
+      if: matrix.leg == 1
       timeout-minutes: 2
       run: pytest moonraker-plugin/tests/ -v
 
     # -m "not slow" leaves the minutes-long screen sweeps to nightly.yml.
     - name: Run out-of-process UI tests (pytest, excluding goldens)
+      if: matrix.leg == 1
       timeout-minutes: 5
       run: pytest tests/ui/ -v --ignore=tests/ui/test_screens.py -m "not slow"
 
@@ -391,14 +448,15 @@ jobs:
         retention-days: 7
 
   build-macos:
-    name: Build (macOS 14)
-    runs-on: macos-14
+    name: Build (macOS 15)
+    runs-on: macos-15
     # Gated on the two jobs that need no build. A shell, gate or lint failure is
     # knowable in minutes; this job runs for well over an hour, so starting it
     # anyway spends a runner to re-learn what the fast suite already said. The
     # cost is that a green run's long pole starts after the shell suite, and the
     # benefit is that a red one reports in minutes instead of two hours.
-    needs: [test-shell, test-telemetry-worker]
+    needs: [changes, test-shell, test-telemetry-worker]
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
     timeout-minutes: 65
 
     steps:
@@ -412,7 +470,10 @@ jobs:
 
     - name: Install dependencies
       run: |
-        brew install sdl2 libusb ccache
+        brew install sdl2 libusb ccache make
+        # The Makefile needs GNU make >= 4.2; the runner's /usr/bin/make is Apple's 3.81.
+        # gnubin puts GNU make first as plain `make` for every later step and script.
+        echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
         # node/npm usually pre-installed on GitHub Actions macOS runners
 
     - name: Cache compiled dependencies
@@ -424,22 +485,22 @@ jobs:
           lib/libhv/lib/
           lib/libhv/include/hv/
 
-        key: deps-macos-14-${{ hashFiles('lib/libhv/**/*.c', 'lib/libhv/**/*.cpp', 'lib/libhv/**/*.h') }}
+        key: deps-macos-15-${{ hashFiles('lib/libhv/**/*.c', 'lib/libhv/**/*.cpp', 'lib/libhv/**/*.h') }}
         restore-keys: |
-          deps-macos-14-
+          deps-macos-15-
 
-    # Restore and save are split so the save can be limited to one ref. macOS is
-    # a development platform, never a deployment target, so this job is a
-    # portability check rather than something a release depends on - it does not
-    # earn a slice of the shared 10 GB cache on every long-lived branch. A
-    # release/** run still restores the default branch's generation.
+    # Restore and save are split so the save can be limited to the refs that
+    # restore it: main and release/**, as in compile-ubuntu. A release line's
+    # tree differs from main's, so main's generation hits only the handful of
+    # objects the two still share; each line has to keep its own. Trimmed to
+    # this run's entries, a generation is about 0.1 GB.
     - name: Restore ccache
       uses: actions/cache/restore@v5
       with:
         path: ~/Library/Caches/ccache
-        key: ccache-macos-14-${{ github.sha }}
+        key: ccache-macos-15-${{ github.sha }}
         restore-keys: |
-          ccache-macos-14-
+          ccache-macos-15-
 
     - name: Verify submodules
       run: |
@@ -447,23 +508,9 @@ jobs:
         git submodule status
         echo "Submodules initialized"
 
-    - name: Cache npm downloads
-      uses: actions/cache@v5
-      with:
-        path: ~/.npm
-        key: npm-${{ runner.os }}-${{ hashFiles('package.json') }}
-        restore-keys: |
-          npm-${{ runner.os }}-
-
-    - name: Install Node.js dependencies
-      uses: nick-fields/retry@v4
-      with:
-        timeout_minutes: 6
-        max_attempts: 3
-        command: npm install
-
     - name: Configure ccache
       run: |
+        echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
         ccache --set-config=max_size=2G
         ccache --set-config=compression=true
         ccache -z  # Reset stats for this run
@@ -483,12 +530,19 @@ jobs:
         echo "HelixScreen built successfully"
         ccache -s
 
+    # Trimmed after a passing build only, saved either way (see compile-ubuntu).
+    - name: Trim ccache
+      if: success()
+      run: |
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+        ccache -s | grep -i 'cache size'
+
     - name: Save ccache
-      if: always() && github.ref == 'refs/heads/main'
+      if: always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
       uses: actions/cache/save@v5
       with:
         path: ~/Library/Caches/ccache
-        key: ccache-macos-14-${{ github.sha }}
+        key: ccache-macos-15-${{ github.sha }}
 
     - name: Verify binary
       run: |
@@ -498,7 +552,7 @@ jobs:
     - name: Upload binary
       uses: actions/upload-artifact@v7
       with:
-        name: helix-screen-macos-14
+        name: helix-screen-macos-15
         path: build/bin/helix-screen
         retention-days: 7
 
@@ -510,15 +564,17 @@ jobs:
     # anyway spends a runner to re-learn what the fast suite already said. The
     # cost is that a green run's long pole starts after the shell suite, and the
     # benefit is that a red one reports in minutes instead of two hours.
-    needs: [test-shell, test-telemetry-worker]
-    # The job itself runs 26-29 minutes with a warm Gradle cache, so a 30-minute
-    # cap is a coin flip: it timed out at exactly 30:02 on one commit and passed
-    # in 26 on the next. The ceiling is for a hung Gradle or NDK fetch, not for
-    # the build, so it sits well clear of the build's own spread.
-    # The build is narrowed to the two 64-bit ABIs: armeabi-v7a is a third full
-    # native build, roughly half again on the job, and only the release workflow
-    # builds it.
-    timeout-minutes: 50
+    needs: [changes, test-shell, test-telemetry-worker]
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
+    # The job runs 26-29 minutes with a warm cache and about an hour cold. The
+    # ceiling is for a hung Gradle or NDK fetch, so it sits well clear of a cold
+    # build: the cache is saved only after the build finishes, so a timeout
+    # would leave it empty and the next run cold again.
+    # Two of the three release ABIs, one per pointer width: arm64-v8a, and
+    # armeabi-v7a for the 32-bit userland of Fire tablets and LineageOS Echo
+    # Shows. x86_64 is a third full native build, roughly half again on the job,
+    # and is 64-bit like arm64, so only the release workflow builds it.
+    timeout-minutes: 90
 
     steps:
     - name: Checkout repository
@@ -539,8 +595,13 @@ jobs:
       run: |
         yes | sudo ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;29.0.14206865" || true
 
-    - name: Cache Gradle
-      uses: actions/cache@v5
+    # Gradle's cache is downloaded dependencies, about 0.4 GB, and a release
+    # line needs nearly the same ones as main, so only main saves; every other
+    # ref restores main's newest and fetches the difference. A combined
+    # actions/cache would save a copy per ref whenever the gradle files differ.
+    - name: Restore Gradle cache
+      id: gradle-cache
+      uses: actions/cache/restore@v5
       with:
         path: |
           ~/.gradle/caches
@@ -552,9 +613,66 @@ jobs:
     - name: Apply submodule patches
       run: make apply-patches
 
+    # The two ABIs compile one after the other, 17-20 minutes each with no
+    # cache. Restored from main's newest generation on every ref, saved from
+    # main only, and trimmed to the entries this job used. A release line's
+    # tree and ABI list differ from main's, so main's generation hits nothing
+    # there, but a generation is about 1.1 GB and the shared 10 GB budget has
+    # no room for a second one per line. The key is not release.yml's: that
+    # cache holds release objects, which share nothing with a debug build.
+    # The ccache action runs `apt-get install` without an update, so the mirrors are
+    # set and the index refreshed against them first: the runner image's cached index
+    # names the sources apt-prepare just replaced, and the install fails with exit 100.
+    - name: Prepare apt
+      uses: ./.github/actions/apt-prepare
+
+    - name: Refresh the apt index
+      run: sudo apt-get update
+
+    # The action restores ccache-android-debug-ubuntu-22.04-* and never saves:
+    # its save is a post step, which trims after a failed build too (see
+    # compile-ubuntu for why that shrinks the cache). The steps after the build
+    # trim on success only and save from main either way.
+    - name: Set up ccache
+      uses: hendrikmuhs/ccache-action@v1.2.22
+      with:
+        key: android-debug-ubuntu-22.04
+        max-size: 3G
+        save: "false"
+
+    - name: Note the build's start for the trim
+      run: echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+
     - name: Build Android APK (debug)
       working-directory: android
-      run: ./gradlew assembleDebug -PhelixAbis=arm64-v8a,x86_64
+      run: ./gradlew assembleDebug -PhelixAbis=arm64-v8a,armeabi-v7a -PuseCcache -PhelixNoDebugInfo
+
+    - name: Trim ccache
+      if: success() && github.ref == 'refs/heads/main'
+      run: |
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+        ccache -s
+
+    # The path is the action's cache_dir, the one its restore reads, and the
+    # key carries the prefix that restore and cache-prune.yml match on.
+    - name: Save ccache
+      if: always() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-android-debug-ubuntu-22.04-${{ github.run_id }}-${{ github.run_attempt }}
+
+    # Saved only after a passing build, so a Gradle killed mid-download never
+    # becomes the entry every ref restores. A primary-key hit means the entry
+    # already exists, and a second save of the same key fails.
+    - name: Save Gradle cache
+      if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
 
     - name: Upload APK
       uses: actions/upload-artifact@v7
@@ -590,7 +708,8 @@ jobs:
     # anyway spends a runner to re-learn what the fast suite already said. The
     # cost is that a green run's long pole starts after the shell suite, and the
     # benefit is that a red one reports in minutes instead of two hours.
-    needs: [test-shell, test-telemetry-worker]
+    needs: [changes, test-shell, test-telemetry-worker]
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
     timeout-minutes: 60
 
     steps:
@@ -638,21 +757,6 @@ jobs:
         restore-keys: |
           ccache-x86-fbdev-
 
-    - name: Cache npm downloads
-      uses: actions/cache@v5
-      with:
-        path: ~/.npm
-        key: npm-${{ runner.os }}-${{ hashFiles('package.json') }}
-        restore-keys: |
-          npm-${{ runner.os }}-
-
-    - name: Install Node.js dependencies
-      uses: nick-fields/retry@v4
-      with:
-        timeout_minutes: 6
-        max_attempts: 3
-        command: npm install
-
     - name: Configure ccache
       run: |
         ccache --set-config=max_size=2G
@@ -686,7 +790,7 @@ jobs:
   test-shell:
     name: Shell Tests (BATS)
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
     - name: Checkout repository
@@ -694,10 +798,9 @@ jobs:
       with:
         submodules: false
 
-    # test_lvgl_event_code_gate.bats reads lib/lvgl/src/misc/lv_event.h, and it
-    # needs the PATCHED enum: lvgl_display_sync_cb.patch inserts four values
-    # (LV_EVENT_SYNC_{,WAIT_}{START,FINISH}) and renumbers everything after
-    # them, so the committed worker table only matches a patched checkout.
+    # test_lvgl_event_code_gate.bats reads lib/lvgl/include/lvgl/core/lv_event.h,
+    # and the committed worker table mirrors the enum of the checkout the app
+    # builds from, patches applied, so a patch that touches the enum stays covered.
     # Without these steps setup() died on a missing header and took the whole
     # file down. Skipping instead would make the "committed table is up to
     # date" case green-by-skip, the exact failure the venv note below exists
@@ -721,8 +824,72 @@ jobs:
     - name: Setup Python venv for translation and XML gates
       run: make venv-setup
 
+    # test_release_health.bats runs scripts/release-health.sh, which runs
+    # `npx vite-node` in server/telemetry-worker. Without that directory's
+    # node_modules, npx downloads vite-node from npm in the middle of the test,
+    # and a slow registry holds the whole suite's output behind it.
+    - uses: actions/setup-node@v6
+      with:
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: server/telemetry-worker/package-lock.json
+
+    - name: Install telemetry worker dependencies
+      working-directory: server/telemetry-worker
+      run: npm ci --no-audit --no-fund
+
+    # make test-shell runs every product file and each build-tooling file whose
+    # trigger paths (tests/shell/tooling-triggers.tsv) the change touches,
+    # measured from BATS_BASE: the PR's base, or what the branch held before
+    # this push. The checkout is one commit deep, so that commit is fetched on
+    # its own. With nothing to measure from (a new branch) every file runs, and
+    # the nightly runs every file regardless.
+    - name: Fetch the commit the change is measured from
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      run: |
+        if [ -n "$BASE" ] && [ "$BASE" != 0000000000000000000000000000000000000000 ] \
+           && git fetch --no-tags --depth=1 origin "$BASE"; then
+          echo "BATS_BASE=$BASE" >> "$GITHUB_ENV"
+        else
+          echo "BATS_ALL=1" >> "$GITHUB_ENV"
+        fi
+
+    # make test-shell runs the files in parallel, one per slot of
+    # `helix-claim jobs`; bare bats runs them one after another, which on this
+    # 4-core runner takes most of the job's timeout. Under BATS_REQUIRED=1 it
+    # fails rather than run serially when GNU parallel is missing.
     - name: Run shell tests
-      run: bats tests/shell/
+      run: make test-shell BATS_REQUIRED=1
+
+  # The plugin runs inside each printer's own Moonraker, on Python 3.8 (K1C,
+  # Buildroot 2020.02) up to 3.13; test-ubuntu runs the suite on 3.11. This
+  # job runs it on the floor, which is what catches a 3.9+ stdlib call. Its
+  # dependencies are unpinned so pip picks the last releases that support 3.8.
+  test-plugin-py38:
+    name: Moonraker Plugin Tests (Python 3.8)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        submodules: false
+
+    - name: Setup Python 3.8
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.8'
+
+    - name: Install test dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install pytest pytest-asyncio
+
+    - name: Run Moonraker plugin tests (pytest)
+      timeout-minutes: 2
+      run: pytest moonraker-plugin/tests/ -v
 
   test-telemetry-worker:
     name: Telemetry Worker Tests (vitest)
@@ -735,25 +902,47 @@ jobs:
       with:
         submodules: false
 
-    - uses: actions/setup-node@v4
+    # npm ci from the committed lockfile, with setup-node caching the
+    # downloads keyed on it, so a slow registry does not stall the install.
+    - uses: actions/setup-node@v6
       with:
-        node-version: '20'
+        node-version: '24'
+        cache: npm
+        cache-dependency-path: server/telemetry-worker/package-lock.json
 
-    # `npm install`, not `npm ci`: package-lock.json is gitignored repo-wide
-    # (.gitignore "Dependencies" block), so there is no lockfile to install
-    # from and nothing to key a cache on.
     - name: Install dependencies
       working-directory: server/telemetry-worker
-      run: npm install
+      run: npm ci --no-audit --no-fund
 
     - name: Run worker tests
       working-directory: server/telemetry-worker
       run: npm test
 
+  # Drop the generations this push superseded, as soon as its own are saved.
+  # Every save above lands in a job end post-step, so the prune has to be a job
+  # that needs them. Left to GitHub's LRU, the 10 GB budget evicts the
+  # ccache-release-* caches instead: they are read only by the nightly warm
+  # and a release, while these are read on every push. Keeps the newest
+  # generation per (ref, family) and never touches ccache-release-*.
+  # always(): a failed build still saved its partial cache, and the prune never
+  # deletes a family's newest entry.
+  prune-ccache:
+    name: Prune superseded ccaches
+    needs: [changes, compile-ubuntu, build-macos, build-android, link-aux-binaries]
+    if: >-
+      ${{ always() && needs.changes.outputs.docs_only != 'true' && github.event_name == 'push'
+      && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}
+    uses: ./.github/workflows/cache-prune.yml
+    permissions:
+      actions: write
+
+  # build-macos is deliberately not in needs: macOS is a development platform,
+  # so a Mac compile break shows as its own red job and a runner shortage there
+  # never turns the Build verdict red.
   build-status:
     name: Build Status
     runs-on: ubuntu-latest
-    needs: [compile-ubuntu, test-ubuntu, build-macos, build-android, link-aux-binaries, test-shell, test-telemetry-worker]
+    needs: [changes, compile-ubuntu, test-ubuntu, build-android, link-aux-binaries, test-shell, test-plugin-py38, test-telemetry-worker]
     if: always()
 
     steps:
@@ -767,15 +956,21 @@ jobs:
     - name: Check build results
       env:
         TOLERATE: ${{ startsWith(github.ref, 'refs/heads/devel/') || startsWith(github.base_ref, 'devel/') }}
+        DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
       run: |
         failed=()
-        [ "${{ needs.compile-ubuntu.result }}" = "success" ]        || failed+=("Ubuntu compile")
-        [ "${{ needs.test-ubuntu.result }}" = "success" ]           || failed+=("Ubuntu tests")
-        [ "${{ needs.build-macos.result }}" = "success" ]           || failed+=("macOS build")
-        [ "${{ needs.build-android.result }}" = "success" ]         || failed+=("Android build")
+        # A docs-only push skips the compile and link jobs on purpose; any other
+        # result than success is a failure everywhere else, and a failed
+        # `changes` job (docs_only empty) skips nothing.
+        built() { [ "$1" = "success" ] || { [ "$DOCS_ONLY" = "true" ] && [ "$1" = "skipped" ]; }; }
+        built "${{ needs.compile-ubuntu.result }}"        || failed+=("Ubuntu compile")
+        built "${{ needs.test-ubuntu.result }}"           || failed+=("Ubuntu tests")
+        built "${{ needs.build-android.result }}"         || failed+=("Android build")
         [ "${{ needs.test-shell.result }}" = "success" ]            || failed+=("Shell tests")
+        [ "${{ needs.test-plugin-py38.result }}" = "success" ]      || failed+=("Plugin tests on Python 3.8")
         [ "${{ needs.test-telemetry-worker.result }}" = "success" ] || failed+=("Telemetry worker tests")
-        [ "${{ needs.link-aux-binaries.result }}" = "success" ]     || failed+=("splash/watchdog link check")
+        built "${{ needs.link-aux-binaries.result }}"     || failed+=("splash/watchdog link check")
+        [ "${{ needs.changes.result }}" = "success" ]               || failed+=("Docs-only detection")
 
         if [ ${#failed[@]} -eq 0 ]; then
           echo "All builds passed"

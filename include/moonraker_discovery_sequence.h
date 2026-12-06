@@ -3,15 +3,19 @@
 
 #pragma once
 
-#include "json_fwd.h"
+#include "helix_shared_callback.h"
+#include "i_moonraker_client.h"
 #include "printer_discovery.h"
 #include "webcam_selection.h"
 
 #include <atomic>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
+
+#include "hv/json.hpp" // JSON_HPP_OK: json members held by value
 
 namespace helix {
 
@@ -33,6 +37,9 @@ class MoonrakerClient; // Forward declaration
 class MoonrakerDiscoverySequence {
   public:
     explicit MoonrakerDiscoverySequence(MoonrakerClient& client);
+    /// Retires any webcam probe still running, so a printer switch never shows
+    /// the old printer's cameras.
+    ~MoonrakerDiscoverySequence();
 
     // Non-copyable (has mutex, references)
     MoonrakerDiscoverySequence(const MoonrakerDiscoverySequence&) = delete;
@@ -48,14 +55,14 @@ class MoonrakerDiscoverySequence {
      * @param on_complete Called when discovery finishes successfully
      * @param on_error Called if discovery fails (e.g., Klippy not connected)
      */
-    void start(std::function<void()> on_complete,
-               std::function<void(const std::string& reason)> on_error = nullptr);
+    void start(helix::SharedCallback<void()> on_complete,
+               helix::SharedCallback<void(const std::string& reason)> on_error = nullptr);
 
     /**
      * @brief Parse Klipper object list into typed hardware vectors
      *
      * Categorizes objects into heaters, sensors, fans, LEDs, steppers,
-     * AFC objects, and filament sensors.
+     * filament sensors and MCUs.
      *
      * @param objects JSON array of object name strings
      */
@@ -108,6 +115,19 @@ class MoonrakerDiscoverySequence {
     /** @brief Clear all cached discovery data (vectors + hardware) */
     void clear_cache();
 
+    /**
+     * @brief Extruders that are not tools, for every later parse_objects().
+     *
+     * Any thread. Stored under hardware_mutex_ and handed to hardware_ there, so a
+     * parse on the WebSocket thread sees the whole list or none of it; clear_cache()
+     * hands it to the fresh PrinterDiscovery.
+     */
+    void set_non_tool_extruders(std::vector<std::string> names) {
+        std::lock_guard<std::mutex> lock(hardware_mutex_);
+        non_tool_extruders_ = std::move(names);
+        hardware_.set_non_tool_extruders(non_tool_extruders_);
+    }
+
     /** @brief Get a thread-safe snapshot of discovered hardware data */
     [[nodiscard]] PrinterDiscovery hardware() const {
         std::lock_guard<std::mutex> lock(hardware_mutex_);
@@ -133,13 +153,12 @@ class MoonrakerDiscoverySequence {
      * subsystems (e.g., init_fans) to avoid race conditions where status updates are
      * processed before fan/sensor subjects exist.
      */
-    void set_on_discovery_complete(
-        std::function<void(const PrinterDiscovery&, const nlohmann::json& initial_status)> cb) {
+    void set_on_discovery_complete(DiscoveryCompleteCallback cb) {
         on_discovery_complete_ = std::move(cb);
     }
 
     /** @brief Set callback for bed mesh updates */
-    void set_bed_mesh_callback(std::function<void(const json&)> cb) {
+    void set_bed_mesh_callback(helix::SharedCallback<void(const json&)> cb) {
         std::lock_guard<std::mutex> lock(callbacks_mutex_);
         bed_mesh_callback_ = std::move(cb);
     }
@@ -161,7 +180,7 @@ class MoonrakerDiscoverySequence {
     /** @brief Invoke the on_discovery_complete callback with current hardware (mock use) */
     void invoke_discovery_complete();
 
-    // ======== Hardware vector accessors (for mock to populate directly) ========
+    // ======== Mock-owned hardware lists (real discovery reads PrinterDiscovery) ========
     // Thread safety: mutable accessors must only be called before start() or
     // from the same thread as discovery callbacks. Not safe for concurrent use.
 
@@ -171,20 +190,11 @@ class MoonrakerDiscoverySequence {
     std::vector<std::string>& sensors() {
         return sensors_;
     }
-    std::vector<std::string>& load_cells() {
-        return load_cells_;
-    }
     std::vector<std::string>& fans() {
         return fans_;
     }
     std::vector<std::string>& leds() {
         return leds_;
-    }
-    std::vector<std::string>& steppers() {
-        return steppers_;
-    }
-    std::vector<std::string>& afc_objects() {
-        return afc_objects_;
     }
     std::vector<std::string>& filament_sensors() {
         return filament_sensors_;
@@ -192,9 +202,6 @@ class MoonrakerDiscoverySequence {
 
     const std::vector<std::string>& heaters() const {
         return heaters_;
-    }
-    const std::vector<std::string>& load_cells() const {
-        return load_cells_;
     }
     const std::vector<std::string>& sensors() const {
         return sensors_;
@@ -204,12 +211,6 @@ class MoonrakerDiscoverySequence {
     }
     const std::vector<std::string>& leds() const {
         return leds_;
-    }
-    const std::vector<std::string>& steppers() const {
-        return steppers_;
-    }
-    const std::vector<std::string>& afc_objects() const {
-        return afc_objects_;
     }
     const std::vector<std::string>& filament_sensors() const {
         return filament_sensors_;
@@ -227,6 +228,19 @@ class MoonrakerDiscoverySequence {
     /** @brief Check if a captured sequence number matches the current discovery */
     bool is_current_sequence(uint64_t seq) const;
 
+    /// The identify failed because Moonraker refused the login: every later request would
+    /// fail the same way, so discovery stops and the refusal is reported once. False for
+    /// any other error, which discovery carries on past.
+    bool stop_for_refused_login(const MoonrakerError& err);
+
+    /// Hand @p reason to the stored on_error callback, once, and drop on_complete with it.
+    void report_discovery_error(const std::string& reason);
+
+    // The identify reply: a refused login stops discovery, anything else carries on to the
+    // Klippy gate.
+    void on_identified(uint64_t seq, const json& identify_response);
+    void on_identify_failed(uint64_t seq, const MoonrakerError& err);
+
     /**
      * @brief Continue discovery after server.connection.identify
      *
@@ -234,6 +248,11 @@ class MoonrakerDiscoverySequence {
      * or shutdown, proceeds to continue_discovery_objects(). Otherwise aborts.
      */
     void continue_discovery(uint64_t seq);
+
+    // The gate's server.info reply: ready or shutdown goes on to the object list; any other
+    // state runs the partial discovery and defers, and a failed request aborts.
+    void on_klippy_gate(uint64_t seq, const json& server_info_response);
+    void on_klippy_gate_failed(uint64_t seq, const MoonrakerError& err);
 
     /**
      * @brief Discover Moonraker-managed power devices (fire-and-forget)
@@ -251,6 +270,33 @@ class MoonrakerDiscoverySequence {
      * Called alongside discover_power_devices() during both partial and full discovery.
      */
     void discover_sensors();
+
+    /**
+     * @brief Read @p app's version from update_manager (fire-and-forget)
+     *
+     * For a placeholder version, Moonraker's from server.info (@p app
+     * "moonraker") or Klipper's from printer.info (@p app "klipper"), as a
+     * checkout without tags or an install outside git reports:
+     * machine.update.status may still know its tag or commit. Publishes to
+     * hardware_ (for the discovery snapshot) and PrinterState (for a reply
+     * landing after it).
+     */
+    void fetch_update_manager_version(uint64_t seq, const std::string& app);
+
+    /// fetch_update_manager_version() for @p app when @p version is a
+    /// placeholder and the server lists update_manager.
+    void fetch_version_if_placeholder(uint64_t seq, const std::string& app,
+                                      const std::string& version);
+
+    /**
+     * @brief Publish both software versions while Klippy is not ready
+     *
+     * Versions need only Moonraker: @p server_info (the gate's server.info
+     * result) names Moonraker's, and printer.info answers with Klipper's even
+     * while Klippy is in error or starting up. The rest of discovery waits for
+     * Klippy; this keeps the Printer Manager from showing no versions meanwhile.
+     */
+    void publish_versions_without_klippy(uint64_t seq, const json& server_info);
 
     /**
      * @brief Record the hardware fields carried by a machine.system_info reply
@@ -285,8 +331,11 @@ class MoonrakerDiscoverySequence {
      * @param service_state `service_state` out of machine.system_info, or an
      *        empty object when that query failed — which reads as "assume
      *        available" (prestonbrown/helixscreen#1351).
+     * @param probe_local_endpoints Fall back to probing loopback camera ports
+     *        when the registry has nothing usable; see
+     *        helix::board::Info::local_camera_probe_safe for where that is allowed.
      */
-    void detect_webcam(json service_state);
+    void detect_webcam(json service_state, bool probe_local_endpoints);
 
     /**
      * @brief Continue discovery after Klippy readiness gate passes
@@ -294,6 +343,42 @@ class MoonrakerDiscoverySequence {
      * Chains: objects.list → server.info → printer.info → MCU queries → subscribe
      */
     void continue_discovery_objects(uint64_t seq);
+
+    struct McuQueryState;
+
+    // One step per reply of the discovery chain. Every step taking a sequence number drops
+    // a reply from a superseded pass or a recycled connection before touching anything.
+    void on_objects_listed(uint64_t seq, const json& response);
+    void on_objects_list_failed(uint64_t seq, const MoonrakerError& err);
+    void report_objects_list_failure(const std::string& reason);
+    void query_status_claims(uint64_t seq, const json& claim_query);
+    void on_status_claims(uint64_t seq, const json& status);
+    void on_server_info(uint64_t seq, const json& info_response);
+    void apply_server_info(uint64_t seq, const json& result);
+    void apply_server_components(uint64_t seq, const json& component_list,
+                                 const std::string& moonraker_version);
+    void query_spoolman_status(uint64_t seq);
+    void query_timelapse_settings(uint64_t seq);
+    void query_system_info(uint64_t seq);
+    void on_printer_info(uint64_t seq, const json& printer_response);
+    void publish_printer_info(const json& result);
+    void query_configfile(uint64_t seq);
+    void on_configfile(uint64_t seq, const json& config_response);
+    void apply_configfile_config(const json& cfg);
+
+    /// Everything configfile.settings decides about hardware_, written under one
+    /// hardware_mutex_ hold so a snapshot never sees half of it. The caller must not hold
+    /// hardware_mutex_.
+    void apply_configfile_settings(const json& settings);
+
+    void query_mcu_info(uint64_t seq);
+    void on_mcu_reply(uint64_t seq, const std::string& mcu_obj,
+                      const std::shared_ptr<McuQueryState>& state, const json& mcu_response);
+    void on_mcu_query_failed(uint64_t seq, const std::string& mcu_obj,
+                             const std::shared_ptr<McuQueryState>& state,
+                             const MoonrakerError& err);
+    void settle_mcu_query(uint64_t seq, McuQueryState& state);
+    void publish_mcu_results(McuQueryState& state);
 
     /**
      * @brief Complete discovery by subscribing to printer objects
@@ -332,50 +417,46 @@ class MoonrakerDiscoverySequence {
      * narrowing each object to just the fields HelixScreen parsers actually
      * read. Exposed publicly so unit tests can lock the field lists against
      * regression — production code calls it from
-     * complete_discovery_subscription() with the live discovery vectors.
+     * complete_discovery_subscription() with the discovery snapshot.
      *
-     * Pure (no I/O, no logging, no member access) — depends only on its args.
+     * Every object PrinterDiscovery classified is subscribed with
+     * hw::status_fields(kind). Pure aside from the active print-start profile
+     * lookup; no member access.
      */
-    static nlohmann::json build_subscription_objects(
-        const PrinterDiscovery& hw, const std::vector<std::string>& heaters,
-        const std::vector<std::string>& sensors, const std::vector<std::string>& load_cells,
-        const std::vector<std::string>& fans, const std::vector<std::string>& leds,
-        const std::vector<std::string>& afc_objects,
-        const std::vector<std::string>& filament_sensors, const std::vector<std::string>& mcus);
+    static nlohmann::json build_subscription_objects(const PrinterDiscovery& hw);
 
   private:
     MoonrakerClient& client_;
 
     // Discovery sequence callbacks (stored once in start(), used by chained methods)
-    std::function<void()> on_complete_discovery_;
-    std::function<void(const std::string&)> on_error_discovery_;
+    helix::SharedCallback<void()> on_complete_discovery_;
+    helix::SharedCallback<void(const std::string&)> on_error_discovery_;
     uint64_t discovery_generation_{0};
     uint64_t discovery_sequence_{0}; // Monotonic counter to invalidate prior discoveries
+    /// Bumped by each webcam detection and by clear_cache(): an HTTP worker's probe
+    /// result publishes only while it still matches the value it started under.
+    /// Shared so the worker can outlive this object.
+    std::shared_ptr<std::atomic<uint64_t>> webcam_generation_ =
+        std::make_shared<std::atomic<uint64_t>>(0);
 
     // Hardware vectors
     std::vector<std::string> heaters_;
-    std::vector<std::string> load_cells_;
     std::vector<std::string> sensors_;
     std::vector<std::string> fans_;
     std::vector<std::string> leds_;
-    std::vector<std::string> steppers_;
-    std::vector<std::string> afc_objects_;
     std::vector<std::string> filament_sensors_;
-    // MCUs (matches "mcu" and "mcu <name>" — e.g. "mcu host", "mcu e0").
-    // Subscribed alongside the rest so PerformanceState gets live
-    // last_stats/bytes_retransmit via the single union subscription. Moonraker
-    // replaces the subscription on every printer.objects.subscribe call, so
-    // PerformanceSource cannot subscribe separately without wiping ours.
-    std::vector<std::string> mcus_;
 
     PrinterDiscovery hardware_;
     mutable std::mutex hardware_mutex_; // Protects hardware_ from concurrent read/write (#777)
+    std::vector<std::string> non_tool_extruders_; // Guarded by hardware_mutex_
     // Identity strings as each reply reports them, kept apart from the resolved
     // hostname so a late reply cannot undo the precedence rule.
     std::string reported_hostname_;     // printer.info "hostname"
     std::string reported_machine_name_; // machine.system_info "machine_name"
     std::atomic<bool> identified_{false};
     std::atomic<bool> discovery_completed_{false};
+    /// server.info listed the update_manager component this sequence.
+    std::atomic<bool> update_manager_listed_{false};
 
     // Plugin objects merged into the union subscription. The provider is called while
     // extras_mutex_ is held, so clearing it waits out a call in progress.
@@ -394,23 +475,25 @@ class MoonrakerDiscoverySequence {
 
     // Callbacks
     std::function<void(const PrinterDiscovery&)> on_hardware_discovered_;
-    std::function<void(const PrinterDiscovery&, const nlohmann::json& initial_status)>
-        on_discovery_complete_;
-    std::function<void(const json&)> bed_mesh_callback_;
+    DiscoveryCompleteCallback on_discovery_complete_;
+    helix::SharedCallback<void(const json&)> bed_mesh_callback_;
     std::mutex callbacks_mutex_;
 };
 
 /// Seconds allowed for the TCP connect phase of a snapshot reachability probe.
 /// This is the budget that decides "is anything listening at this address" —
 /// the stale-DHCP / wrong-subnet case the probe exists to catch.
-inline constexpr int SNAPSHOT_PROBE_CONNECT_TIMEOUT_SEC = 2;
+inline constexpr int kSnapshotProbeConnectTimeoutSec = 2;
 
 /// Seconds allowed for the whole snapshot reachability probe.
 /// Deliberately longer than the connect budget: a go2rtc-style endpoint that
 /// transcodes H.264 must wait for the next keyframe before it can emit a JPEG,
 /// measured at up to ~2.9s on a Pi 5. Raising this does not slow the dead-address
 /// case down — that one loses on the connect budget above.
-inline constexpr int SNAPSHOT_PROBE_TOTAL_TIMEOUT_SEC = 6;
+inline constexpr int kSnapshotProbeTotalTimeoutSec = 6;
+
+/// Redirects a reachability probe follows before it gives up on the URL.
+inline constexpr int kProbeMaxRedirects = 3;
 
 /**
  * @brief Probe an absolute snapshot URL to decide whether the webcam is live.
@@ -430,5 +513,17 @@ inline constexpr int SNAPSHOT_PROBE_TOTAL_TIMEOUT_SEC = 6;
  * @return true if the endpoint answered 200 within the budget.
  */
 [[nodiscard]] bool probe_snapshot_reachable(const std::string& snapshot_url);
+
+/// True when @p url answers 200 within the snapshot probe's two budgets, after
+/// any redirects, and with an `image/*` Content-Type when @p require_image. Reads
+/// the status line and headers and closes, so it also serves a never-ending stream.
+[[nodiscard]] bool probe_status_is_ok(const std::string& url, bool require_image = false);
+
+/// probe_status_is_ok() wanting an image: is a snapshot this app never registered
+/// really a picture, and not a web page that answers every path.
+[[nodiscard]] bool probe_image_reachable(const std::string& url);
+
+/// probe_status_is_ok() of an MJPEG stream URL: is the camera's stream live.
+[[nodiscard]] bool probe_stream_reachable(const std::string& stream_url);
 
 } // namespace helix

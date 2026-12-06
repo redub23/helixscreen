@@ -1,21 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ota_health.h"
 
+#include "asset_recovery_esp.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 
 static const char* TAG = "ota";
 
+static bool s_assets_ready = true;
+
+void ota_health_set_assets_ready(bool ready) {
+    s_assets_ready = ready;
+}
+
+static bool running_image_pending(void) {
+    esp_ota_img_states_t state;
+    return esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
+           state == ESP_OTA_IMG_PENDING_VERIFY;
+}
+
 void ota_health_confirm(void) {
     const esp_partition_t* running = esp_ota_get_running_partition();
     const esp_app_desc_t* desc = esp_app_get_description();
     ESP_LOGI(TAG, "running slot=%s version=%s", running->label, desc->version);
 
-    esp_ota_img_states_t state;
-    if (esp_ota_get_state_partition(running, &state) == ESP_OK &&
-        state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
-        ESP_LOGI(TAG, "OTA image confirmed valid (rollback cancelled)");
+    // Matching assets end whatever stop the recovery history caused, and a later app never
+    // inherits its count. Here rather than at the boot check: NVS starts after the boot's
+    // internal-RAM gates have passed.
+    if (s_assets_ready) {
+        asset_recovery_forget_history();
     }
+    if (!running_image_pending()) {
+        return;
+    }
+    if (!s_assets_ready) {
+        ESP_LOGW(TAG, "OTA image left pending: its assets are not mounted yet");
+        return;
+    }
+    ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+    ESP_LOGI(TAG, "OTA image confirmed valid (rollback cancelled)");
+}
+
+void ota_health_assets_unusable(void) {
+    if (!running_image_pending()) {
+        ESP_LOGE(TAG, "assets do not mount and there is no previous image to return to");
+        return;
+    }
+    ESP_LOGE(TAG, "assets do not mount; rolling back to the previous image");
+    esp_ota_mark_app_invalid_rollback_and_reboot();
 }

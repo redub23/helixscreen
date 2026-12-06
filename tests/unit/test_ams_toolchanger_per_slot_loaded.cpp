@@ -79,9 +79,7 @@ class ToolChangerLoadHelper : public helix::AmsBackendToolChanger {
 
 } // namespace
 
-// ============================================================================
 // The authority seam — deliberately NOT claimed
-// ============================================================================
 
 TEST_CASE("Toolchanger stays on the aggregate load rule", "[ams][toolchanger][1199]") {
     // Not a style choice: there is no per-tool filament signal for a per-slot
@@ -90,9 +88,7 @@ TEST_CASE("Toolchanger stays on the aggregate load rule", "[ams][toolchanger][11
     CHECK_FALSE(backend.has_per_slot_loaded_authority());
 }
 
-// ============================================================================
 // toolchanger.tool_number is the one authority
-// ============================================================================
 
 TEST_CASE("Toolchanger reports only the carriage tool actively loaded",
           "[ams][toolchanger][1199]") {
@@ -156,9 +152,7 @@ TEST_CASE("Toolchanger out-of-range slots are false, not a crash", "[ams][toolch
     CHECK_FALSE(backend.can_unload_from_toolhead(99));
 }
 
-// ============================================================================
 // `mounted` is not that authority
-// ============================================================================
 
 TEST_CASE("Toolchanger with mounted true on every tool still names one loaded",
           "[ams][toolchanger][1199]") {
@@ -195,9 +189,9 @@ TEST_CASE("Toolchanger tool objects alone never name a loaded tool", "[ams][tool
 
 TEST_CASE("Toolchanger keeps the carriage tool loaded across a tool-only delta",
           "[ams][toolchanger][1199]") {
-    // toolchanger and `tool T<n>` arrive in independent deltas — the staleness
-    // hole that bit Happy Hare (599c13365). A tool-only frame must not demote
-    // the tool the carriage frame named.
+    // toolchanger and `tool T<n>` arrive in independent deltas, the same
+    // staleness hole Happy Hare has. A tool-only frame must not demote the tool
+    // the carriage frame named.
     ToolChangerLoadHelper backend(4);
     backend.feed(json{{"toolchanger", {{"tool_number", 2}}}});
     REQUIRE(backend.get_slot_info(2).status == helix::SlotStatus::LOADED);
@@ -209,9 +203,7 @@ TEST_CASE("Toolchanger keeps the carriage tool loaded across a tool-only delta",
     CHECK(backend.can_unload_from_toolhead(2));
 }
 
-// ============================================================================
 // Unmount is offered for the carriage tool only
-// ============================================================================
 
 TEST_CASE("Toolchanger offers Unload only for the tool on the carriage",
           "[ams][toolchanger][1199]") {
@@ -258,5 +250,4 @@ TEST_CASE("Toolchanger unmount is a toolhead unload with no cold alternative",
 
     CHECK_FALSE(backend.supports_lane_eject());
     CHECK_FALSE(backend.supports_force_eject());
-    CHECK_FALSE(backend.can_recover_lane_position(0));
 }

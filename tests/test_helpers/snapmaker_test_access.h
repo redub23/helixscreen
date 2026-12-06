@@ -4,8 +4,11 @@
 #pragma once
 
 #include "ams_backend_snapmaker.h"
+#include "core/update_queue.h"
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
+#include "json_fwd.h"
+#include "print_start_inputs.h"
 #include "test_helpers/seeded_override.h"
 
 #include <memory>
@@ -13,8 +16,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-
-#include "hv/json.hpp"
 
 namespace helix {
 
@@ -25,20 +26,19 @@ namespace helix {
 // obscure what the internal maps actually hold).
 class SnapmakerTestAccess {
   public:
-    /// Takes a notify frame or a bare status object (a query result).
-    static void handle_status(AmsBackendSnapmaker& b, const nlohmann::json& n) {
-        if (n.contains("params")) {
-            b.handle_status_update(n);
-        } else {
-            b.handle_status(n);
-        }
-    }
     /// Drive the boot path a live backend runs: construct the override store
     /// from the DB, load its records, and publish them. A unit test skips
     /// discovery, so without this the store an injected fixture installed is
     /// all a backend ever has.
     static void call_on_started(AmsBackendSnapmaker& b) {
         b.on_started();
+        // The store's first read lands through the update queue.
+        helix::ui::UpdateQueue::instance().drain();
+    }
+    /// Whether Resume is holding @p head for a load nothing has confirmed.
+    static bool load_unconfirmed(AmsBackendSnapmaker& b, int head) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        return b.load_unconfirmed_[static_cast<size_t>(head)];
     }
     static void seed_override(AmsBackendSnapmaker& b, int slot_index,
                               const helix::ams::FilamentSlotOverride& ovr) {
@@ -49,6 +49,13 @@ class SnapmakerTestAccess {
         // The backend's own init files both stores together; a fixture that
         // wrote only this map would leave the lane reading empty.
         helix::test::file_override_as_lane_records(b, slot_index, ovr);
+    }
+    /// Replace the stored record alone, leaving the lane as it was filed: the
+    /// shape of a record that moved on after the lane loaded it.
+    static void replace_override_record(AmsBackendSnapmaker& b, int slot_index,
+                                        const helix::ams::FilamentSlotOverride& ovr) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.overrides_[slot_index] = ovr;
     }
     static std::optional<helix::ams::FilamentSlotOverride>
     get_override(const AmsBackendSnapmaker& b, int slot_index) {
@@ -61,6 +68,9 @@ class SnapmakerTestAccess {
     static void inject_override_store(AmsBackendSnapmaker& b,
                                       std::unique_ptr<helix::ams::FilamentSlotOverrideStore> s) {
         b.override_store_ = std::move(s);
+        // A backend that never started has bound no sink for the tracker's
+        // baseline writes; one that did already follows this pointer.
+        helix::ams::bind_fingerprint_persistence(b.rfid_tracker_, b.override_store_, b.overrides_);
     }
     /// Put a whole Spoolman link on the live slot — the shape a linked slot
     /// carries. The persisted override record has no filament-id field, so
@@ -82,6 +92,34 @@ class SnapmakerTestAccess {
     static std::optional<std::string> last_rfid_uid(const AmsBackendSnapmaker& b, int slot_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.rfid_tracker_.baseline(slot_index);
+    }
+    /// End a refeed's wait for its head's frame, as its timer does.
+    static void expire_refeed_wait(AmsBackendSnapmaker& b) {
+        b.finish_refeed_wait();
+    }
+    /// Age every record write-back past the settle time, as wall time
+    /// passing does.
+    static void age_record_restores(AmsBackendSnapmaker& b) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        for (auto& at : b.record_restore_sent_at_) {
+            at -= AmsBackendSnapmaker::kRecordRestoreSettle;
+        }
+    }
+    /// Forget the print state, as a reconnect's on_started() does.
+    static void forget_print_state(AmsBackendSnapmaker& b) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.print_state_.reset();
+    }
+    /// What start() sets once the subscription is up; filament ops refuse
+    /// until it is.
+    static void set_running(AmsBackendSnapmaker& b, bool running) {
+        b.running_ = running;
+    }
+    /// Answer the print-file tools read without reading a file.
+    static void set_file_tools_probe(
+        AmsBackendSnapmaker& b,
+        std::function<void(const std::string&, std::function<void(std::set<int>)>)> probe) {
+        b.file_tools_probe_ = std::move(probe);
     }
     static void set_sensor_present(AmsBackendSnapmaker& b, int slot_index, bool present) {
         std::lock_guard<std::mutex> lock(b.mutex_);
@@ -125,10 +163,6 @@ class SnapmakerTestAccess {
     static bool loaded_at_toolhead(const AmsBackendSnapmaker& b, int slot_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.loaded_at_toolhead_[slot_index];
-    }
-    static void set_loaded_at_toolhead(AmsBackendSnapmaker& b, int slot_index, bool loaded) {
-        std::lock_guard<std::mutex> lock(b.mutex_);
-        b.loaded_at_toolhead_[slot_index] = loaded;
     }
     static ExtruderToolState extruder_state(const AmsBackendSnapmaker& b, int tool) {
         std::lock_guard<std::mutex> lock(b.mutex_);

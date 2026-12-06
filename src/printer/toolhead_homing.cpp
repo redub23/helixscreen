@@ -5,10 +5,12 @@
 #include "async_lifetime_guard.h"
 #include "i_moonraker_api.h"
 #include "moonraker_error.h"
+#include "printer_discovery.h"
 #include "printer_state.h"
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -45,9 +47,34 @@ bool axis_is_homed(const PrinterState& ps, Axis axis) {
     return std::string(axes).find(c) != std::string::npos;
 }
 
-void ensure_homed_then(IMoonrakerAPI* api, AsyncLifetimeGuard& guard, std::function<void()> then,
-                       std::function<void(const MoonrakerError&)> on_error) {
-    if (toolhead_is_homed(get_printer_state())) {
+bool declares_z_home_position(const PrinterDiscovery& hw) {
+    const auto& objects = hw.printer_objects();
+    return std::any_of(objects.begin(), objects.end(), [](const std::string& name) {
+        return name == "safe_z_home" || name == "homing_override";
+    });
+}
+
+const char* homing_gcode(HomingPolicy policy, bool all_homed, bool z_home_declared) {
+    switch (policy) {
+    case HomingPolicy::IfNeeded:
+        return all_homed ? nullptr : "G28";
+    case HomingPolicy::Always:
+        return "G28";
+    case HomingPolicy::RehomeZ:
+        // A bare G28 Z homes where the toolhead stands. Only a declared Z home
+        // position (safe_z_home, homing_override) moves it over the bed first.
+        return all_homed && z_home_declared ? "G28 Z" : "G28";
+    }
+    return "G28";
+}
+
+void ensure_homed_then(IMoonrakerAPI* api, AsyncLifetimeGuard& guard,
+                       helix::SharedCallback<void()> then,
+                       helix::SharedCallback<void(const MoonrakerError&)> on_error,
+                       HomingPolicy policy) {
+    const char* gcode = homing_gcode(policy, toolhead_is_homed(get_printer_state()),
+                                     declares_z_home_position(get_printer_state().get_discovery()));
+    if (gcode == nullptr) {
         spdlog::debug("[ensure_homed_then] Already homed, proceeding");
         if (then) {
             then();
@@ -57,7 +84,7 @@ void ensure_homed_then(IMoonrakerAPI* api, AsyncLifetimeGuard& guard, std::funct
 
     if (!api) {
         spdlog::error(
-            "[ensure_homed_then] Not homed and no IMoonrakerAPI available — cannot send G28");
+            "[ensure_homed_then] Homing needed and no IMoonrakerAPI available — cannot send G28");
         if (on_error) {
             MoonrakerError err;
             err.type = MoonrakerErrorType::CONNECTION_LOST;
@@ -67,7 +94,8 @@ void ensure_homed_then(IMoonrakerAPI* api, AsyncLifetimeGuard& guard, std::funct
         return;
     }
 
-    spdlog::info("[ensure_homed_then] Not fully homed, sending G28");
+    spdlog::info("[ensure_homed_then] {}, sending {}",
+                 policy == HomingPolicy::IfNeeded ? "Not fully homed" : "Homing required", gcode);
 
     // Capture the caller's error-reporting intent BEFORE on_error is moved into
     // the wrapper below. The wrapper is non-null for every call — including the
@@ -77,31 +105,32 @@ void ensure_homed_then(IMoonrakerAPI* api, AsyncLifetimeGuard& guard, std::funct
     // include/rpc_error_policy.h.
     const bool caller_surfaces = (on_error != nullptr);
 
-    api->execute_gcode("G28",
-                       guard.bg_cb("ensure_homed_then::g28_done",
-                                   [then = std::move(then)]() {
-                                       spdlog::info("[ensure_homed_then] G28 complete, proceeding");
-                                       // A homing macro can still be moving when G28
-                                       // acks, so idle_timeout reads "Printing". That
-                                       // busy is ours: without this stamp the motion
-                                       // guard refuses the continuation's move as an
-                                       // external operation.
-                                       get_printer_state().app_motion_activity().note_done();
-                                       if (then) {
-                                           then();
-                                       }
-                                   }),
-                       guard.bg_cb("ensure_homed_then::g28_error",
-                                   [on_error = std::move(on_error)](const MoonrakerError& err) {
-                                       spdlog::warn("[ensure_homed_then] G28 failed: {}",
-                                                    err.message);
-                                       if (on_error) {
-                                           on_error(err);
-                                       }
-                                   }),
-                       IMoonrakerAPI::HOMING_TIMEOUT_MS, /*silent=*/false,
-                       /*on_queued=*/nullptr,
-                       /*caller_surfaces_errors=*/caller_surfaces);
+    // A homing macro can still be moving when G28 acks, so idle_timeout reads
+    // "Printing" into the continuation. That episode is ours: without this the
+    // motion guard refuses the continuation's move as an external operation.
+    get_printer_state().app_motion_activity().note_episode_send();
+    api->execute_gcode(
+        gcode,
+        guard.bg_cb("ensure_homed_then::g28_done",
+                    [then = std::move(then)]() {
+                        spdlog::info("[ensure_homed_then] G28 complete, proceeding");
+                        // Restarts the ownership lapse, which a long
+                        // homing macro would otherwise run out.
+                        get_printer_state().app_motion_activity().note_still_active();
+                        if (then) {
+                            then();
+                        }
+                    }),
+        guard.bg_cb("ensure_homed_then::g28_error",
+                    [on_error = std::move(on_error)](const MoonrakerError& err) {
+                        spdlog::warn("[ensure_homed_then] G28 failed: {}", err.message);
+                        if (on_error) {
+                            on_error(err);
+                        }
+                    }),
+        IMoonrakerAPI::kHomingTimeoutMs, /*silent=*/false,
+        /*on_queued=*/nullptr,
+        /*caller_surfaces_errors=*/caller_surfaces);
 }
 
 } // namespace helix

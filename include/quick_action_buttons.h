@@ -2,15 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h"
+#include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "i_moonraker_api.h"
 #include "lvgl/lvgl.h"
 #include "quick_action_slots.h"
 #include "standard_macros.h"
 #include "subject_managed_panel.h"
-#include "ui/ui_modal_guard.h"
 
 #include <array>
 #include <map>
@@ -22,6 +23,23 @@ namespace helix {
 
 class LedWidget;
 class PrinterState;
+
+/// What a button bound to a standard macro slot shows.
+enum class MacroButtonState {
+    Hidden,      ///< The slot resolves to nothing: no button
+    Unavailable, ///< The user named a macro this printer does not define
+    Ready,       ///< The slot resolves to a macro or sequence the printer runs
+};
+
+/// Classify @p info for a button that runs it.
+[[nodiscard]] MacroButtonState macro_button_state(const StandardMacroInfo& info);
+
+/// Run @p slot from a button: refuse a macro the printer does not define, ask
+/// first when the Safety setting wants a run confirmed, and report the result
+/// in a toast. @p confirmation holds the dialog while it is up and must live as
+/// long as @p owner, which scopes the dialog's callbacks.
+void run_macro_button(StandardMacroSlot slot, IMoonrakerAPI* api, const LifetimeToken& owner,
+                      ui::WidgetRef& confirmation);
 
 /// The four Quick Actions slots on the Controls panel: each shows a standard
 /// macro, the light toggle, or nothing, and publishes the subjects the panel's
@@ -63,7 +81,6 @@ class QuickActionButtons {
     void load_config();
     void update_button(StandardMacros& macros, const std::optional<StandardMacroSlot>& slot,
                        size_t index);
-    void run(size_t index, IMoonrakerAPI* api, const std::map<std::string, std::string>& params);
 
     std::array<std::optional<StandardMacroSlot>, 4> slots_;
 
@@ -74,13 +91,13 @@ class QuickActionButtons {
     // A slot the user configured against a macro this printer lacks stays
     // visible and goes disabled, so the button that stopped working is still
     // where they left it instead of silently vanishing.
-    std::array<lv_subject_t, 4> visible_{};
-    std::array<lv_subject_t, 4> available_{};
-    std::array<lv_subject_t, 4> name_{};
+    std::array<helix::Subject, 4> visible_{};
+    std::array<helix::Subject, 4> available_{};
+    std::array<helix::Subject, 4> name_{};
     std::array<std::array<char, 64>, 4> name_buf_{};
     /// 1 while a slot shows the light toggle instead of a macro
-    std::array<lv_subject_t, 4> light_{};
-    lv_subject_t header_visible_{};
+    std::array<helix::Subject, 4> light_{};
+    helix::Subject header_visible_{};
 
     /// The slots as stored; a never-written slot may take the light by default
     /// (see resolve_quick_slots).
@@ -93,7 +110,7 @@ class QuickActionButtons {
 
     ObserverGuard macros_version_observer_;
     ObserverGuard led_controllable_observer_;
-    ui::ModalGuard run_confirmation_dialog_;
+    ui::WidgetRef run_confirmation_dialog_;
 };
 
 } // namespace helix

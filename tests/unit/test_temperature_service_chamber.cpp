@@ -3,9 +3,10 @@
 
 /**
  * @file test_temperature_service_chamber.cpp
- * @brief The filament mini graph charts the chamber sensor PrinterState resolved.
+ * @brief The filament mini graph charts the chamber sensor PrinterState resolved,
+ *        and each heater's display text renders an unset target as "—".
  *
- * The rule itself is pinned in test_chamber_heater_assignment.cpp.
+ * The chamber sensor rule itself is pinned in test_chamber_heater_assignment.cpp.
  */
 
 #include "../lvgl_test_fixture.h"
@@ -21,6 +22,7 @@
 
 #include <initializer_list>
 #include <memory>
+#include <string>
 
 #include "../catch_amalgamated.hpp"
 #include "hv/json.hpp"
@@ -72,6 +74,21 @@ struct MiniGraphHarness {
 } // namespace
 
 TEST_CASE_METHOD(LVGLTestFixture,
+                 "Switching extruder keeps the mini graph once its container is deleted",
+                 "[temperature_service][chamber]") {
+    MiniGraphHarness h;
+    h.service->init_subjects();
+    h.discover("auto", {"extruder", "extruder1", "heater_bed"});
+    lv_obj_t* container = lv_obj_create(test_screen());
+    const auto& graph = h.build(container);
+
+    lv_obj_delete(container);
+    h.service->switch_active_extruder("extruder1");
+
+    CHECK(TemperatureServiceTestAccess::mini_graph(*h.service) == &graph);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
                  "The filament mini graph charts the chamber sensor PrinterState resolved",
                  "[temperature_service][chamber]") {
     MiniGraphHarness h;
@@ -101,4 +118,54 @@ TEST_CASE_METHOD(LVGLTestFixture,
         CHECK(graph.series_id_for("temperature_sensor chamber") != SeriesId::None);
         CHECK(graph.series_id_for("temperature_sensor box") == SeriesId::None);
     }
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "TemperatureService: an unset target reads as a dash from the first frame",
+                 "[temperature_service][temp_format]") {
+    MiniGraphHarness h;
+    h.service->init_subjects();
+
+    for (auto type :
+         {helix::HeaterType::Nozzle, helix::HeaterType::Bed, helix::HeaterType::Chamber}) {
+        auto& heater = h.service->heater(type);
+        const std::string initial = lv_subject_get_string(&heater.display_subject);
+        CHECK(initial.find("—") != std::string::npos);
+        CHECK(initial.find("/ 0") == std::string::npos);
+
+        // The first update must not change the text for the same state: init and
+        // update render through one formatter.
+        h.service->set_heater(type, heater.current, heater.target);
+        CHECK(std::string(lv_subject_get_string(&heater.display_subject)) == initial);
+    }
+
+    h.service->set_heater(helix::HeaterType::Nozzle, 2100, 0);
+    CHECK(std::string(lv_subject_get_string(
+              &h.service->heater(helix::HeaterType::Nozzle).display_subject)) == "210 / —");
+    h.service->set_heater(helix::HeaterType::Nozzle, 2100, 2150);
+    CHECK(std::string(lv_subject_get_string(
+              &h.service->heater(helix::HeaterType::Nozzle).display_subject)) == "210 / 215");
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "The filament mini graph charts the extruder the panel aims at",
+                 "[temperature_service][target_tool]") {
+    MiniGraphHarness h;
+    h.discover("auto", {"extruder", "extruder1", "extruder2", "heater_bed"});
+    h.state.temperature_state().init_extruders({"extruder", "extruder1", "extruder2"});
+    lv_obj_t* container = lv_obj_create(test_screen());
+    const auto& first = h.build(container);
+    REQUIRE(first.series_id_for("extruder") != SeriesId::None);
+
+    h.service->set_mini_graph_extruder("extruder2");
+    const auto* aimed = TemperatureServiceTestAccess::mini_graph(*h.service);
+    REQUIRE(aimed != nullptr);
+    CHECK(aimed->series_id_for("extruder2") != SeriesId::None);
+    CHECK(aimed->series_id_for("extruder") == SeriesId::None);
+    // The shared active extruder is untouched: other screens keep the mounted tool.
+    CHECK(h.state.temperature_state().active_extruder_name() == "extruder");
+
+    h.service->set_mini_graph_extruder("");
+    const auto* back = TemperatureServiceTestAccess::mini_graph(*h.service);
+    REQUIRE(back != nullptr);
+    CHECK(back->series_id_for("extruder") != SeriesId::None);
 }

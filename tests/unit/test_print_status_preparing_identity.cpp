@@ -5,32 +5,32 @@
  * @file test_print_status_preparing_identity.cpp
  * @brief PrintStatusPanel tracks WHICH print it is showing (#1339).
  *
- * Two independent holes, both in the panel's own copy of the print identity:
+ * Two independent requirements, both on the panel's own copy of the print identity:
  *
- * 1. adac6f7eb gave ActivePrintMediaManager a preparing-epoch observer and gave
- *    the panel none, so between commit and confirmation the panel's `desired`
- *    still named the PREVIOUS print. ensure_preview_current() therefore compared
- *    the viewer against a print that had already finished, found no mismatch,
- *    and the clear_gcode that 921200ab1 added never fired in the window it was
- *    written for.
+ * 1. The panel observes the preparing epoch, as ActivePrintMediaManager does.
+ *    Without it, between commit and confirmation the panel's `desired` still
+ *    names the PREVIOUS print, so ensure_preview_current() compares the viewer
+ *    against a print that already finished, finds no mismatch, and its
+ *    clear_gcode never fires in the window it is written for.
  *
- * 2. Nothing retired thumbnail_source_filename_ when a print ended. A print
- *    started outside the app opens no preparing epoch, so the panel resolved it
- *    through the previous print's name indefinitely.
+ * 2. thumbnail_source_filename_ is retired when a print ends. A print started
+ *    outside the app opens no preparing epoch, so without that the panel would
+ *    resolve it through the previous print's name indefinitely.
  */
 
-#include "ui_filename_utils.h"
 #include "ui_panel_print_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/print_status_panel_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "core/gcode_filename.h"
+#include "core/update_queue.h"
+#include "format_utils.h"
 #include "printer_state.h"
 
 #include <memory>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using namespace helix;
 using Access = PrintStatusPanelTestAccess;
@@ -50,11 +50,9 @@ struct PreparingIdentityFixture : public LVGLTestFixture {
         // those lv_subject_t members hold construction garbage, and
         // lv_subject_set_int() reads `type` from it: usually a dropped write
         // and a warning, but when the garbage reads as LV_SUBJECT_INT it walks
-        // the garbage `subs` list and SIGSEGVs. That is the isolated-run crash
-        // behind the 08-31/09-01 nightly order-dependence findings on this
-        // file — invisible in the suite, where earlier tests leave different
-        // bytes in the recycled allocation, and caught by valgrind as
-        // uninitialised reads at ui_panel_print_status.cpp:3367 and :1469.
+        // the garbage `subs` list and SIGSEGVs. That crash shows only in an
+        // isolated run: in the full suite earlier tests leave different bytes in
+        // the recycled allocation. Valgrind reports it as uninitialized reads.
         panel_->init_subjects();
         Access::set_thumbnail_widget(*panel_, lv_image_create(test_screen()));
     }
@@ -72,7 +70,7 @@ struct PreparingIdentityFixture : public LVGLTestFixture {
     }
 
     void drain() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// Drive the filename through update_from_status(), where the identity is
@@ -149,8 +147,8 @@ TEST_CASE_METHOD(PreparingIdentityFixture,
     REQUIRE(Access::identity_override(panel()) == "printA.gcode");
 
     // Print B started from Mainsail: no preparing epoch, nothing re-points the
-    // identity. Before the fix the panel resolved B through printA for the
-    // whole job and never reloaded a thing.
+    // identity. Otherwise the panel resolves B through printA for the
+    // whole job and never reloads a thing.
     report_filename("printB.gcode");
     drain();
 
@@ -230,4 +228,53 @@ TEST_CASE_METHOD(PreparingIdentityFixture,
 
         REQUIRE(Access::reprint_filename(panel()) == "parts/benchy.gcode");
     }
+}
+
+TEST_CASE("reprint_target extracts a staged archive plate again, and starts a conversion as is",
+          "[print_status][reprint][three_mf]") {
+    using helix::gcode::reprint_target;
+    const std::string staged = helix::gcode::make_extracted_plate_path("parts/Door.gcode.3mf", 5);
+
+    auto t = reprint_target("parts/Door.gcode.3mf", staged);
+    CHECK(t.file == "parts/Door.gcode.3mf");
+    CHECK(t.archive_plate == 5);
+    // After a restart, the report alone still places archive and plate.
+    t = reprint_target("", staged);
+    CHECK(t.file == "parts/Door.gcode.3mf");
+    CHECK(t.archive_plate == 5);
+    // The printer's own conversion printed: that G-code starts as it is.
+    t = reprint_target("parts/Door.gcode.3mf", "parts/Door_plate5.gcode");
+    CHECK(t.file == "parts/Door_plate5.gcode");
+    CHECK(t.archive_plate == 0);
+    // A printer that runs the .3mf itself reprints the .3mf.
+    t = reprint_target("parts/Door.gcode.3mf", "parts/Door.gcode.3mf");
+    CHECK(t.file == "parts/Door.gcode.3mf");
+    CHECK(t.archive_plate == 0);
+    // Plain G-code is unaffected.
+    t = reprint_target("", helix::gcode::make_rewritten_gcode_path("parts/benchy.gcode"));
+    CHECK(t.file == "parts/benchy.gcode");
+    CHECK(t.archive_plate == 0);
+}
+
+TEST_CASE_METHOD(PreparingIdentityFixture,
+                 "Preparing remaining is pre-print plus the slicer estimate, counted once",
+                 "[print_status][preprint_eta]") {
+    // While preparing, print_time_left already carries the pre-print remaining
+    // plus the whole job; the panel must not add the pre-print to it again.
+    constexpr int kSlicerSeconds = 3600;
+    constexpr int kPreprintSeconds = 900;
+    auto& print = state().print_state();
+    print.begin_preparing(PrintJobRef{"part.gcode", "", ""});
+    print.set_estimated_print_time(kSlicerSeconds);
+    print.set_print_start_state(PrintStartPhase::HEATING_BED, "Heating bed", 10);
+    drain();
+    lv_subject_set_int(print.get_print_time_left_subject(), kPreprintSeconds + kSlicerSeconds);
+    drain();
+    print.set_preprint_remaining_seconds(kPreprintSeconds);
+    drain();
+
+    lv_subject_t* shown = lv_xml_get_subject(nullptr, "print_remaining");
+    REQUIRE(shown != nullptr);
+    REQUIRE(std::string(lv_subject_get_string(shown)) ==
+            helix::format::duration_padded(kPreprintSeconds + kSlicerSeconds));
 }

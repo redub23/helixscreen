@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/subject.h"
 #include "lvgl/lvgl.h"
 #include "persisted_setting.h"
 #include "subject_managed_panel.h"
@@ -17,14 +18,20 @@ namespace helix {
  * Owns all system-related LVGL subjects and persistence:
  * - language (index into language list)
  * - update_channel (Stable=0, Beta=1, Dev=2)
+ * - auto_update_mode (Off=0, Download and ask=1, Install overnight=2)
  * - telemetry_enabled (opt-in toggle)
  * - wifi_enabled (radio on/off choice, survives restarts)
+ * - wifi_country (regulatory country, "" = leave it to the system)
+ * - wifi_country_last_seen (last real country the radio reported)
  *
  * Thread safety: Single-threaded, main LVGL thread only.
  */
 class SystemSettingsManager {
   public:
     static SystemSettingsManager& instance();
+
+    /// The static PersistedSetting table this manager is built from.
+    static settings::TableView persisted_table();
 
     // Non-copyable
     SystemSettingsManager(const SystemSettingsManager&) = delete;
@@ -36,9 +43,7 @@ class SystemSettingsManager {
     /** @brief Deinitialize LVGL subjects (called by StaticSubjectRegistry) */
     void deinit_subjects();
 
-    // =========================================================================
     // LANGUAGE SETTINGS
-    // =========================================================================
 
     /**
      * @brief Get current language code
@@ -58,7 +63,7 @@ class SystemSettingsManager {
 
     /**
      * @brief Set language by dropdown index
-     * @param index Index in language options dropdown (0=English, 1=German, etc.)
+     * @param index Index in the language options dropdown, in kLanguageCodes order
      */
     void set_language_by_index(int index);
 
@@ -80,9 +85,7 @@ class SystemSettingsManager {
     /** @brief Get dropdown index for language code */
     static int language_code_to_index(const std::string& code);
 
-    // =========================================================================
     // UPDATE CHANNEL SETTINGS
-    // =========================================================================
 
     /** @brief Get current update channel (0=Stable, 1=Beta, 2=Dev) */
     int get_update_channel() const {
@@ -92,9 +95,17 @@ class SystemSettingsManager {
     /** @brief Set update channel, persist, and clear update cache */
     void set_update_channel(int channel);
 
-    // =========================================================================
+    /** @brief Stored automatic updates mode (helix::update::AutoUpdateMode: 0=Off,
+     *  1=Download and ask, 2=Install overnight). The scheduler runs
+     *  helix::update::effective_auto_update_mode() of this, not the raw value. */
+    int get_auto_update_mode() const {
+        return settings_.get(Key::AutoUpdateMode);
+    }
+
+    /** @brief Set and persist the automatic updates mode */
+    void set_auto_update_mode(int mode);
+
     // TELEMETRY SETTINGS
-    // =========================================================================
 
     bool get_telemetry_enabled() const {
         return settings_.get_bool(Key::TelemetryEnabled);
@@ -103,9 +114,7 @@ class SystemSettingsManager {
     /** @brief Set telemetry enabled state (persists to config + notifies TelemetryManager) */
     void set_telemetry_enabled(bool enabled);
 
-    // =========================================================================
     // WIFI SETTINGS
-    // =========================================================================
 
     /**
      * @brief Stored WiFi radio on/off choice (default true, also before init_subjects())
@@ -128,9 +137,50 @@ class SystemSettingsManager {
         settings_.set(Key::WifiEnabled, enabled);
     }
 
-    // =========================================================================
+    /**
+     * @brief The user's WiFi regulatory country (ISO 3166-1 alpha-2), "" when
+     *        never chosen. Readable before init_subjects().
+     *
+     * "" means HelixScreen leaves the radio's country to the system.
+     */
+    std::string get_wifi_country() const;
+
+    /**
+     * @brief Persist the WiFi country choice ("" clears it)
+     *
+     * Persists only, like set_wifi_enabled(): WiFiManager applies it.
+     */
+    void set_wifi_country(const std::string& code);
+
+    /**
+     * @brief The last real country the radio reported (ISO 3166-1 alpha-2),
+     *        "" when it never reported one. Readable before init_subjects().
+     *
+     * Not a choice: WiFiManager records it, and sends it back when the radio
+     * comes up in the world domain with no saved choice.
+     */
+    std::string get_wifi_country_last_seen() const;
+
+    /// Persist the last real country the radio reported.
+    void set_wifi_country_last_seen(const std::string& code);
+
+    // PLUGIN INSTALL PROMPT
+
+    /// The user asked never to be offered the HelixPrint plugin again.
+    /// Readable before init_subjects(), like the rest of this group.
+    bool get_plugin_install_declined() const;
+    void set_plugin_install_declined();
+
+    /// Seconds since the epoch the prompt was last snoozed; 0 when never. See
+    /// decide_plugin_prompt_snooze() in helix_plugin_installer.h.
+    int64_t get_plugin_prompt_snoozed_at() const;
+
+    /// Starts since the snooze on which the clock could not measure it.
+    int get_plugin_prompt_unmeasured_starts() const;
+
+    void set_plugin_prompt_snooze(int64_t snoozed_at_s, int unmeasured_starts);
+
     // LOG LEVEL SETTINGS
-    // =========================================================================
 
     /** @brief Get current log level index (0=Warn, 1=Info, 2=Debug, 3=Trace) */
     int get_log_level_index() const;
@@ -138,9 +188,7 @@ class SystemSettingsManager {
     /** @brief Set log level by dropdown index, apply immediately, and persist */
     void set_log_level_by_index(int index);
 
-    // =========================================================================
     // SUBJECT ACCESSORS (for XML binding)
-    // =========================================================================
 
     /** @brief Language subject (integer: index into language options) */
     lv_subject_t* subject_language() {
@@ -155,6 +203,11 @@ class SystemSettingsManager {
     /** @brief Update channel subject (integer: 0=Stable, 1=Beta, 2=Dev) */
     lv_subject_t* subject_update_channel() {
         return settings_.subject(Key::UpdateChannel);
+    }
+
+    /** @brief Automatic updates mode subject (integer, see get_auto_update_mode()) */
+    lv_subject_t* subject_auto_update_mode() {
+        return settings_.subject(Key::AutoUpdateMode);
     }
 
     /** @brief Telemetry enabled subject (integer: 0=off, 1=on) */
@@ -176,13 +229,22 @@ class SystemSettingsManager {
     SystemSettingsManager();
     ~SystemSettingsManager() = default;
 
-    enum class Key : uint8_t { UpdateChannel, TelemetryEnabled, WifiEnabled, COUNT };
+    enum class Key : uint8_t {
+        UpdateChannel,
+        TelemetryEnabled,
+        WifiEnabled,
+        AutoUpdateMode,
+        COUNT
+    };
 
     SubjectManager subjects_;
     settings::PersistedSettings<Key, static_cast<size_t>(Key::COUNT)> settings_;
 
-    lv_subject_t language_subject_{};
-    lv_subject_t log_level_subject_{};
+    helix::Subject language_subject_{};
+    /// The language dropdown's options, in language-index order (bind_options).
+    helix::Subject language_options_subject_{};
+    char language_options_buf_[192] = {};
+    helix::Subject log_level_subject_{};
 
     bool subjects_initialized_ = false;
 };

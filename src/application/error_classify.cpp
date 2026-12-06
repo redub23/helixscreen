@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "error_classify.h"
 
+#include "error_wording.h"
 #include "gcode_error_router.h" // clean_error_text
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "klipper_error_table.h"
+#include "lvgl.h"
 
 namespace helix::error_classify {
-
-namespace {
-
-ErrorSource source_for_code(const std::string& code) {
-    if (code.rfind("key", 0) == 0)
-        return ErrorSource::CFS; // Creality CFS codes
-    return ErrorSource::GENERIC;
-}
-
-} // namespace
 
 std::optional<ErrorEvent> classify(const std::string& raw_line, const ClassifyContext& ctx) {
     const GcodeErrorLine parsed = parse_gcode_error_line(raw_line);
@@ -31,60 +23,69 @@ std::optional<ErrorEvent> classify(const std::string& raw_line, const ClassifyCo
     e.raw_detail = text;
 
     std::string code;
-    GcodeErrorRouter::clean_error_text(text, code);
+    FirmwareCodeScheme scheme = FirmwareCodeScheme::Opaque;
+    GcodeErrorRouter::clean_error_text(text, code, &scheme);
     e.detail = text;
     e.code = code;
 
-    if (!is_bang) { // "Error:" command error
+    // Klipper's own prose: a row that knows the message leads with its
+    // summary and says what went wrong and what to do. An error-table code is
+    // the identity when there is one; an opaque code's envelope carries prose
+    // (FlashForge's `coded` errors quote Klipper's own sentence), so that
+    // prose asks too.
+    const bool prose = code.empty() || scheme == FirmwareCodeScheme::Opaque;
+    const auto known = prose ? error_wording::classify(code.empty() ? e.raw_detail : text, ctx.hw)
+                             : std::optional<error_wording::Classification>{};
+    if (known) {
+        e.firmware_prompt = error_wording::firmware_prompt_title(*known);
+        if (const auto w = error_wording::word(*known)) {
+            e.title = w->summary;
+            e.detail = w->detail();
+            // A config error's wording points at the option, line or file
+            // Klipper's own text names.
+            if (known->category == error_wording::Category::Config) {
+                e.detail += "\n\n" + e.raw_detail;
+            }
+        }
+    }
+
+    // Only error-table codes carry severity rules, and the table owns them
+    // (klipper_error_classify). Any other firmware code is shown to the user
+    // but classifies like an uncoded `!!`, so a fault raised mid-print still
+    // blocks rather than reading as a transient toast.
+    // An interrupt this host asked for is answered, not failed.
+    const bool requested_interrupt =
+        known && known->severity == error_wording::Severity::Interrupt && ctx.interrupt_requested;
+    if ((known && known->severity == error_wording::Severity::Quiet) || requested_interrupt) {
+        // A firmware's own bookkeeping: logged and journaled, never shown.
+        e.source = ErrorSource::KLIPPER;
+        e.severity = ErrorSeverity::INFO;
+    } else if (!is_bang) { // "Error:" command error
         e.source = ErrorSource::KLIPPER;
         e.severity = ErrorSeverity::WARNING;
-    } else if (!code.empty()) {
-        e.source = source_for_code(code);
-        if (code.rfind("key8", 0) == 0) {
-            e.severity = ErrorSeverity::CRITICAL;
-            if (code == "key840") {
-                // key840 is "command not supported in the current scenario": the
-                // box is already running something else and clears when it
-                // finishes. CRITICAL would block on a decision about a healthy
-                // unit, so this stays a toast and keeps the reset reachable for
-                // the case where the box really is wedged.
-                e.severity = ErrorSeverity::WARNING;
-                e.recovery_actions.push_back(
-                    {lv_tr("Reset CFS"), "BOX_ERROR_CLEAR", "error_classify::key840_reset"});
-            } else if (code == "key843") {
-                // key843 is the RFID-read failure: most often the box answering
-                // busy while mid-operation rather than a broken tag (#1387). It
-                // self-resolves when the box frees (the deferred insert probe
-                // lands) or the user re-seats a genuinely bad tag, so the key8xx
-                // blanket CRITICAL promotion is wrong here: CRITICAL without
-                // actions routes to a blocking modal whose advice would assert
-                // one cause for all of them. A toast needs no action.
-                e.severity = ErrorSeverity::WARNING;
-            } else if (code == "key839") {
-                // key839 is "no filament at the CFS extrude position": the
-                // firmware restating the slot's emptiness that the runout flow
-                // is already prompting about (#1388). It offers no action that
-                // prompt lacks, so the blanket CRITICAL promotion just stacks a
-                // second blocking modal on one runout. WARNING routes it to a
-                // deduped toast instead.
-                e.severity = ErrorSeverity::WARNING;
-            }
-        } else if (code == "key298") {
-            e.severity = ErrorSeverity::WARNING;
-            e.recovery_actions.push_back({lv_tr("Recover"), "", "error_classify::key298_recover"});
-        } else {
-            e.severity = ErrorSeverity::WARNING;
-        }
+    } else if (!code.empty() && scheme == FirmwareCodeScheme::ErrorTable) {
+        printer::KlipperErrorClassification table = printer::klipper_error_classify(code);
+        e.source = table.source;
+        e.severity = table.severity;
+        e.title = std::move(table.title);
+        e.recovery_actions = std::move(table.recovery_actions);
+    } else if (known && (known->severity == error_wording::Severity::Warning ||
+                         known->severity == error_wording::Severity::Interrupt)) {
+        // A `!!` the firmware sends for a warning, or the answer to an interrupt
+        // another client or macro asked for: it stops nothing.
+        e.source = ErrorSource::KLIPPER;
+        e.severity = ErrorSeverity::WARNING;
     } else { // uncoded `!!` — no Klipper error code to key off
-        e.source = ErrorSource::GENERIC;
+        e.source = (known && known->worded) ? ErrorSource::KLIPPER : ErrorSource::GENERIC;
         e.severity =
             (ctx.is_paused || ctx.is_printing) ? ErrorSeverity::CRITICAL : ErrorSeverity::WARNING;
 
         // A CRITICAL event with no recovery action renders as a text-only modal
         // over a stopped job -- the user reads the error and has nothing to tap
         // (#1152). Offer the one action that is always meaningful on a paused
-        // printer. It attributes NOTHING: source stays GENERIC and the title
-        // stays empty, so the modal reads "Printer Error". A filament backend
+        // printer. It attributes nothing beyond what the wording table named:
+        // an unknown line keeps source GENERIC and an empty title, so the
+        // modal reads "Printer Error". A filament backend
         // that recognizes the fault has already returned its own richer event
         // before the router falls through to this classifier, so this only ever
         // fills the hole nobody claimed.

@@ -4,11 +4,10 @@
  * @brief UpgradeBanner's XML dismiss callback reaches the banner that owns it.
  */
 
-#include "ui_update_queue.h"
-
 #include "../test_fixtures.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "printer_state.h"
 #include "system/update_checker.h"
 #include "test_helpers/printer_state_test_access.h"
@@ -38,7 +37,7 @@ class UpgradeBannerFixture : public XMLTestFixture {
     ~UpgradeBannerFixture() override {
         banner.shutdown();
         set_nudge("off", "");
-        UpdateCheckerTestAccess::clear(UpdateChecker::instance());
+        UpdateChecker::instance().clear_cache();
         helix::ui::UpdateQueue::instance().drain();
         PrinterStateTestAccess::reset(get_printer_state());
         get_printer_state().init_subjects(false);
@@ -67,11 +66,59 @@ TEST_CASE_METHOD(UpgradeBannerFixture, "upgrade banner: dismiss hides the banner
     banner.init();
     lv_obj_t* root = find("upgrade_banner");
     REQUIRE(root != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(root, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(root));
 
     lv_obj_t* dismiss = find("upgrade_banner_dismiss_btn");
     REQUIRE(dismiss != nullptr);
     lv_obj_send_event(dismiss, LV_EVENT_CLICKED, nullptr);
 
-    CHECK(lv_obj_has_flag(root, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(root));
+}
+
+namespace {
+
+int badge_value() {
+    auto* subject = lv_xml_get_subject(nullptr, "upgrade_settings_badge");
+    REQUIRE(subject != nullptr);
+    return lv_subject_get_int(subject);
+}
+
+} // namespace
+
+TEST_CASE_METHOD(UpgradeBannerFixture,
+                 "upgrade banner: settings badge is 1 for an update at Normal",
+                 "[upgrade-banner][updates]") {
+    set_nudge("normal", "");
+    banner.init();
+    CHECK(badge_value() == 1);
+}
+
+TEST_CASE_METHOD(UpgradeBannerFixture, "upgrade banner: settings badge is 0 at Off",
+                 "[upgrade-banner][updates]") {
+    set_nudge("off", "");
+    banner.init();
+    CHECK(badge_value() == 0);
+}
+
+TEST_CASE_METHOD(UpgradeBannerFixture, "upgrade banner: settings badge is 0 with no update",
+                 "[upgrade-banner][updates]") {
+    set_nudge("normal", "");
+    UpdateChecker::instance().clear_cache();
+    banner.init();
+    CHECK(badge_value() == 0);
+}
+
+TEST_CASE_METHOD(UpgradeBannerFixture, "upgrade banner: settings badge follows intensity changes",
+                 "[upgrade-banner][updates]") {
+    set_nudge("off", "");
+    banner.init();
+    REQUIRE(badge_value() == 0);
+
+    set_nudge("normal", "");
+    banner.refresh();
+    CHECK(badge_value() == 1);
+
+    set_nudge("off", "");
+    banner.refresh();
+    CHECK(badge_value() == 0);
 }

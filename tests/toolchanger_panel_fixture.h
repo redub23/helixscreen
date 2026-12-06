@@ -22,9 +22,10 @@
  */
 
 #include "ui_test_utils.h"
-#include "ui_update_queue.h"
 
 #include "app_globals.h"
+#include "core/update_queue.h"
+#include "json_fwd.h"
 #include "lvgl_test_fixture.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
@@ -35,8 +36,6 @@
 
 #include <functional>
 #include <optional>
-
-#include "hv/json.hpp"
 
 namespace helix::test {
 
@@ -89,17 +88,24 @@ template <typename Base> struct ToolchangerPanelFixture : Base {
     ~ToolchangerPanelFixture() override {
         helix::ui::UpdateQueue::instance().drain();
         set_moonraker_api(nullptr);
+        // The discovery is process-global: left in place, every later case sees a
+        // four-tool toolchanger. HelixTestFixture puts ToolState's tools back.
+        get_printer_state().set_hardware(helix::PrinterDiscovery{});
+        helix::ui::UpdateQueue::instance().drain();
     }
 
     /// Pumps the mock's calibration timer (600 ms per tick), LVGL, and the
     /// UpdateQueue the run's bg_cb callbacks land on.
     bool pump_until(const std::function<bool()>& done, int max_ticks = 200) {
-        for (int i = 0; i < max_ticks && !done(); ++i) {
-            lv_tick_inc(100);
-            lv_timer_handler_safe();
-            helix::ui::UpdateQueue::instance().drain();
+        if (done() || max_ticks <= 0) {
+            return done();
         }
-        return done();
+        return UITest::advance_until(
+            [&done] {
+                helix::ui::UpdateQueue::instance().drain();
+                return done();
+            },
+            static_cast<uint32_t>(max_ticks) * 100, 100);
     }
 };
 

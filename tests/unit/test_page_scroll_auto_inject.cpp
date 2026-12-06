@@ -1,5 +1,8 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "ui_obj_flags.h"
+#include "ui_settings_touch.h"
+
 #include "../lvgl_ui_test_fixture.h"
 #include "display_settings_manager.h"
 #include "page_scroll_auto_inject.h"
@@ -13,7 +16,7 @@ namespace {
 lv_obj_t* add_vscroll(lv_obj_t* parent, int n) {
     lv_obj_t* c = lv_obj_create(parent);
     lv_obj_set_size(c, 400, 200);
-    lv_obj_add_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(c, true);
     lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
     for (int i = 0; i < n; ++i) {
         lv_obj_t* r = lv_obj_create(c);
@@ -101,8 +104,8 @@ TEST_CASE_METHOD(LVGLUITestFixture, "AutoInject cuts the walk at a home widget t
     // the tile would therefore miss this entirely — only the mark catches it.
     lv_obj_t* tile = lv_obj_create(root);
     lv_obj_set_size(tile, 240, 200);
-    lv_obj_remove_flag(tile, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(tile, helix::PANEL_WIDGET_TILE_FLAG);
+    lv_obj_set_scrollable(tile, false);
+    helix::ui::obj_set_flags(tile, helix::kPanelWidgetTileFlag, true);
     lv_obj_t* inner = add_vscroll(tile, 20);
 
     // A page-level container beside the tile must still qualify, or the cut is
@@ -136,7 +139,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "AutoInject skips a tile whose own root scro
     lv_obj_set_size(root, 480, 320);
 
     lv_obj_t* tile = add_vscroll(root, 20); // overflows; would qualify unmarked
-    lv_obj_add_flag(tile, helix::PANEL_WIDGET_TILE_FLAG);
+    helix::ui::obj_set_flags(tile, helix::kPanelWidgetTileFlag, true);
 
     lv_obj_update_layout(root);
     inj.on_root_shown(root);
@@ -236,7 +239,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "AutoInject does not re-walk for a list fill
     inj.on_root_shown(root);
     REQUIRE(inj.managed_count() == 0);
 
-    lv_obj_add_flag(root, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(root, true);
     for (int i = 0; i < 20; ++i) {
         lv_obj_t* r = lv_obj_create(list);
         lv_obj_set_size(r, lv_pct(100), 60);
@@ -250,11 +253,68 @@ TEST_CASE_METHOD(LVGLUITestFixture, "AutoInject does not re-walk for a list fill
     CHECK(inj.late_rewalk_count() == before);
     CHECK(inj.managed_count() == 0);
 
-    lv_obj_remove_flag(root, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(root, false);
     inj.on_root_shown(root);
     CHECK(inj.managed_count() == 1);
     CHECK(lv_obj_find_by_name(list, "up") != nullptr);
 
     inj.shutdown();
     process_lvgl(20);
+}
+
+// An lv_image is scrollable by default and reports its SOURCE size as its content,
+// so a 200px picture shown at 160px "overflows" by 40px. It draws scaled to its box
+// and ignores the scroll offset, so a gutter there would page nothing and sit on top
+// of the picture (the Printer Manager image on an 800x480 panel).
+TEST_CASE_METHOD(LVGLUITestFixture, "AutoInject skips an image larger than its box",
+                 "[page_scroll_buttons][ui]") {
+    auto& dsm = helix::DisplaySettingsManager::instance();
+    dsm.init_subjects();
+    auto& inj = PageScrollAutoInject::instance();
+    inj.shutdown();
+    inj.init();
+    dsm.set_page_scroll_buttons(true);
+
+    lv_draw_buf_t* src = lv_draw_buf_create(200, 200, LV_COLOR_FORMAT_RGB565, 0);
+    REQUIRE(src != nullptr);
+
+    lv_obj_t* root = lv_obj_create(test_screen());
+    lv_obj_set_size(root, 480, 320);
+    lv_obj_t* img = lv_image_create(root);
+    lv_image_set_src(img, src);
+    lv_obj_set_size(img, 160, 160);
+    lv_image_set_inner_align(img, LV_IMAGE_ALIGN_CONTAIN);
+    lv_obj_update_layout(root);
+    REQUIRE(lv_obj_get_scroll_bottom(img) > 0); // the overflow the walk must ignore
+
+    inj.on_root_shown(root);
+    CHECK(lv_obj_find_by_name(img, "up") == nullptr);
+    CHECK(inj.managed_count() == 0);
+
+    inj.shutdown();
+    lv_obj_delete(root);
+    process_lvgl(20);
+    lv_draw_buf_destroy(src);
+}
+
+// The Touch page's toggle and Web Setup apply the setting to the screen already showing.
+TEST_CASE_METHOD(LVGLUITestFixture, "turning page scroll buttons on equips the current screen",
+                 "[page_scroll_buttons][ui]") {
+    auto& dsm = helix::DisplaySettingsManager::instance();
+    dsm.init_subjects();
+    auto& inj = PageScrollAutoInject::instance();
+    inj.shutdown();
+    inj.init();
+    add_vscroll(test_screen(), 20);
+    lv_obj_update_layout(test_screen());
+
+    helix::settings::apply_page_scroll_buttons(true);
+    const std::size_t on = inj.managed_count();
+    helix::settings::apply_page_scroll_buttons(false);
+    process_lvgl(20);
+    const std::size_t off = inj.managed_count();
+    inj.shutdown();
+
+    CHECK(on == 1);
+    CHECK(off == 0);
 }

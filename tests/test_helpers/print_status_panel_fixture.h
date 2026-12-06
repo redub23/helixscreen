@@ -5,14 +5,15 @@
 // A real PrintStatusPanel built from production XML on an LVGL UI fixture.
 
 #include "ui_panel_print_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "ams_state.h"
+#include "core/update_queue.h"
 #include "filament_sensor_manager.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "printer_state.h"
 #include "test_helpers/print_status_panel_test_access.h"
+#include "widget_in_tree.h"
 
 #include <functional>
 #include <lvgl.h>
@@ -37,19 +38,26 @@ class PrintStatusPanelFixture : public LVGLUITestFixture {
 
     /// @p before_create runs before the panel is built; what it returns lives
     /// until the panel is gone (e.g. a layout scope the panel was built under).
-    explicit PrintStatusPanelFixture(const std::function<std::shared_ptr<void>()>& before_create) {
+    /// @p drain_before_create delivers the constructor's deferred observer
+    /// fires before the widget tree exists, the order the app runs them in
+    /// when the panel is built lazily.
+    explicit PrintStatusPanelFixture(const std::function<std::shared_ptr<void>()>& before_create,
+                                     bool drain_before_create = false) {
         heal_global_print_status_panel_subjects();
         if (before_create) {
             setup_ = before_create();
         }
         panel_ = std::make_unique<PrintStatusPanel>(state(), nullptr);
         panel_->init_subjects();
+        if (drain_before_create) {
+            UpdateQueue::instance().drain();
+        }
         root_ = panel_->create(test_screen());
         REQUIRE(root_ != nullptr);
     }
 
     ~PrintStatusPanelFixture() override {
-        if (root_ && lv_obj_is_valid(root_)) {
+        if (root_ && helix::test::widget_in_tree(root_)) {
             lv_obj_delete(root_);
         }
         root_ = nullptr;

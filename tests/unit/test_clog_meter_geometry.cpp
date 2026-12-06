@@ -84,7 +84,7 @@ TEST_CASE("clog_meter_tint: a negative reading tints by magnitude", "[clog][tint
 // clog_meter_is_safe
 // ===========================================================================
 
-TEST_CASE("clog_meter_is_safe: only the buffer mode reports nothing", "[clog][safe][1017]") {
+TEST_CASE("clog_meter_is_safe: a buffer at zero reports nothing", "[clog][safe][1017]") {
     CHECK(clog_meter_is_safe(kMode_Buffer, 0));
 
     // A buffer reading of any size is a measurement, so it draws.
@@ -310,26 +310,27 @@ TEST_CASE("clog_bar_geometry: out-of-range values are clamped, not wrapped", "[c
 // Buffer reading bands
 // ===========================================================================
 
-TEST_CASE("pressure_status: the bands, by magnitude", "[clog][status][pressure]") {
+TEST_CASE("pressure_status: off center is normal; only an end stop warns, nothing faults",
+          "[clog][status][pressure]") {
     CHECK(pressure_status(0) == ClogMeterStatus::Ok);
-    CHECK(pressure_status(kPressureWarningPct - 1) == ClogMeterStatus::Ok);
-    CHECK(pressure_status(kPressureWarningPct) == ClogMeterStatus::Warning);
-    CHECK(pressure_status(-kPressureWarningPct) == ClogMeterStatus::Warning);
-    CHECK(pressure_status(kPressureFaultPct - 1) == ClogMeterStatus::Warning);
-    CHECK(pressure_status(kPressureFaultPct) == ClogMeterStatus::Fault);
-    CHECK(pressure_status(-100) == ClogMeterStatus::Fault);
+    CHECK(pressure_status(45) == ClogMeterStatus::Ok);
+    CHECK(pressure_status(-45) == ClogMeterStatus::Ok);
+    CHECK(pressure_status(89) == ClogMeterStatus::Ok);
+    CHECK(pressure_status(-89) == ClogMeterStatus::Ok);
+    CHECK(pressure_status(90) == ClogMeterStatus::Warning);
+    CHECK(pressure_status(-90) == ClogMeterStatus::Warning);
+    CHECK(pressure_status(100) == ClogMeterStatus::Warning);
+    CHECK(pressure_status(-100) == ClogMeterStatus::Warning);
 }
 
-TEST_CASE("pressure_status_of_bias: the bands at their edges", "[clog][status][pressure]") {
-    CHECK(pressure_status_of_bias(-0.71f) == ClogMeterStatus::Fault);
-    CHECK(pressure_status_of_bias(-0.70f) == ClogMeterStatus::Fault);
-    CHECK(pressure_status_of_bias(-0.30f) == ClogMeterStatus::Warning);
-    CHECK(pressure_status_of_bias(-0.29f) == ClogMeterStatus::Ok);
+TEST_CASE("pressure_status_of_bias: the end-stop band at its edges", "[clog][status][pressure]") {
+    CHECK(pressure_status_of_bias(-0.89f) == ClogMeterStatus::Ok);
+    CHECK(pressure_status_of_bias(-0.90f) == ClogMeterStatus::Warning);
+    CHECK(pressure_status_of_bias(-0.45f) == ClogMeterStatus::Ok);
     CHECK(pressure_status_of_bias(0.0f) == ClogMeterStatus::Ok);
-    CHECK(pressure_status_of_bias(0.29f) == ClogMeterStatus::Ok);
-    CHECK(pressure_status_of_bias(0.30f) == ClogMeterStatus::Warning);
-    CHECK(pressure_status_of_bias(0.70f) == ClogMeterStatus::Fault);
-    CHECK(pressure_status_of_bias(5.0f) == ClogMeterStatus::Fault);
+    CHECK(pressure_status_of_bias(0.89f) == ClogMeterStatus::Ok);
+    CHECK(pressure_status_of_bias(0.90f) == ClogMeterStatus::Warning);
+    CHECK(pressure_status_of_bias(5.0f) == ClogMeterStatus::Warning);
     CHECK(pressure_status_of_bias(std::nanf("")) == ClogMeterStatus::Ok);
 }
 
@@ -342,7 +343,7 @@ TEST_CASE("buffer_lean: tension is tight, compression loose, a deadband between"
     CHECK(buffer_lean(0.15f) == BufferLean::Loose);
 }
 
-TEST_CASE("buffer_status_token: neutral on target, warning off it, danger at an end stop",
+TEST_CASE("buffer_status_token: neutral in use, warning at an end stop, danger on a fault",
           "[clog][status][buffer]") {
     CHECK(std::string(buffer_status_token(ClogMeterStatus::Ok)) == "text_muted");
     CHECK(std::string(buffer_status_token(ClogMeterStatus::Warning)) == "warning");
@@ -357,4 +358,88 @@ TEST_CASE("clog_meter_note: a trip reason outranks tangle prevention, which outr
     CHECK(clog_meter_note(false, false, true, false) == ClogNote::TangleActive);
     CHECK(clog_meter_note(true, false, false, false) == ClogNote::None);
     CHECK(clog_meter_note(false, false, false, false) == ClogNote::None);
+}
+
+TEST_CASE("fill_pressure_status: only a reading at either rail warns, and none faults",
+          "[clog-meter][buffer][fill]") {
+    using helix::ui::ClogMeterStatus;
+    using helix::ui::fill_pressure_status;
+    CHECK(fill_pressure_status(50, true) == ClogMeterStatus::Ok);
+    CHECK(fill_pressure_status(89, true) == ClogMeterStatus::Ok);
+    CHECK(fill_pressure_status(90, false) == ClogMeterStatus::Warning);
+    CHECK(fill_pressure_status(100, false) == ClogMeterStatus::Warning);
+    CHECK(fill_pressure_status(10, true) == ClogMeterStatus::Warning);
+    CHECK(fill_pressure_status(11, true) == ClogMeterStatus::Ok);
+    CHECK(fill_pressure_status(10, false) == ClogMeterStatus::Ok);
+}
+
+TEST_CASE("pressure_target_side: a deadband of five points either way",
+          "[clog-meter][buffer][fill]") {
+    using helix::ui::pressure_target_side;
+    using helix::ui::PressureTargetSide;
+    CHECK(pressure_target_side(50, 50) == PressureTargetSide::At);
+    CHECK(pressure_target_side(45, 50) == PressureTargetSide::At);
+    CHECK(pressure_target_side(55, 50) == PressureTargetSide::At);
+    CHECK(pressure_target_side(44, 50) == PressureTargetSide::Below);
+    CHECK(pressure_target_side(56, 50) == PressureTargetSide::Above);
+}
+
+// ===========================================================================
+// Motion: a filament motion sensor's state (#1823)
+// ===========================================================================
+
+namespace {
+constexpr int kMode_Motion = static_cast<int>(ClogMeterMode::Motion);
+}
+
+TEST_CASE("motion sensor: moving, jammed and disarmed severities", "[clog][status][motion][1823]") {
+    CHECK(clog_meter_status(kMode_Motion, kMotionMovingValue, 0, 0) == ClogMeterStatus::Ok);
+    CHECK(clog_meter_status(kMode_Motion, kMotionJammedValue, 1, 0) == ClogMeterStatus::Fault);
+    CHECK(clog_meter_status(kMode_Motion, kMotionDisarmedValue, 0, 0) == ClogMeterStatus::Off);
+    // Off is a motion-sensor state only: a negative Flowguard reading is a tangle.
+    CHECK(clog_meter_status(kMode_Flowguard, -1, 0, 80) == ClogMeterStatus::Ok);
+}
+
+TEST_CASE("motion sensor: moving is the check icon, disarmed is not",
+          "[clog][safe][motion][1823]") {
+    CHECK(clog_meter_is_safe(kMode_Motion, kMotionMovingValue));
+    CHECK_FALSE(clog_meter_is_safe(kMode_Motion, kMotionJammedValue));
+    CHECK_FALSE(clog_meter_is_safe(kMode_Motion, kMotionDisarmedValue));
+}
+
+TEST_CASE("motion sensor: a state draws a fill and nothing else", "[clog][bar][motion][1823]") {
+    CHECK(clog_meter_is_state(kMode_Motion));
+    CHECK_FALSE(clog_meter_is_state(kMode_Encoder));
+
+    const auto jam = clog_bar_geometry(kMode_Motion, kMotionJammedValue, 0, 0, 200);
+    CHECK(jam.fill_x == 0);
+    CHECK(jam.fill_w == 200);
+    CHECK(jam.danger_hi_w == 0);
+    CHECK(jam.danger_lo_w == 0);
+
+    const auto moving = clog_bar_geometry(kMode_Motion, kMotionMovingValue, 0, 0, 200);
+    CHECK(moving.fill_w == 0);
+    CHECK(moving.danger_hi_w == 0);
+
+    const auto off = clog_bar_geometry(kMode_Motion, kMotionDisarmedValue, 0, 0, 200);
+    CHECK(off.fill_w == 0);
+}
+
+TEST_CASE("motion_sensor_value: armed, moving, print running", "[clog][motion][1823]") {
+    struct Row {
+        bool armed, moving, running;
+        int value;
+    };
+    const Row rows[] = {
+        {true, true, true, kMotionMovingValue},    // printing, moving
+        {true, false, true, kMotionJammedValue},   // printing or paused, stopped: jam
+        {true, true, false, kMotionMovingValue},   // idle, filament present
+        {true, false, false, kMotionMovingValue},  // idle, empty head: not a jam
+        {false, true, true, kMotionDisarmedValue}, // disarmed wins while printing
+        {false, false, true, kMotionDisarmedValue}, {false, false, false, kMotionDisarmedValue},
+    };
+    for (const auto& r : rows) {
+        CAPTURE(r.armed, r.moving, r.running);
+        CHECK(motion_sensor_value(r.armed, r.moving, r.running) == r.value);
+    }
 }

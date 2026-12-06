@@ -16,22 +16,23 @@
  * the dialog is lying. Klipper returning to READY is that signal.
  *
  * These drive helix::ui::track_fault_modal() / dismiss_fault_modals() directly
- * rather than going through ui_notification_printer_fault(), because
- * ui_notification.o is excluded from the test link (mk/tests.mk) and its stub
- * builds no modal at all. The registry is where the logic lives and it IS
- * linked, so this is the real code — but note the consequence: the one-line
- * track_fault_modal() call inside ui_notification.cpp is wiring these tests
- * cannot reach.
+ * rather than going through ui_notification_printer_fault(), which builds a
+ * modal only after ToastManager::init(). The registry is where the logic
+ * lives, so the one-line track_fault_modal() call inside ui_notification.cpp is
+ * wiring these tests do not reach.
  */
 
 #include "ui_emergency_stop.h"
 #include "ui_modal.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
+#include "../test_helpers/print_state_test_drivers.h"
+#include "audio_settings_manager.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "fault_modal_registry.h"
 #include "moonraker_api.h"
+#include "print_completion.h"
 #include "printer_state.h"
 
 #include "../catch_amalgamated.hpp"
@@ -69,10 +70,7 @@ class FaultModalFixture : public XMLTestFixture {
     /// it touches any modal), so a single drain leaves work in flight — which
     /// showed up as a sweep firing in the middle of a later test step.
     void settle() {
-        for (int i = 0; i < 16 && UpdateQueue::instance().pending_count() > 0; i++) {
-            UpdateQueue::instance().drain();
-        }
-        UpdateQueue::instance().drain();
+        UpdateQueue::instance().drain_until_empty(16);
     }
 
     /// A fault alert exactly as ui_notification_printer_fault() builds it:
@@ -161,9 +159,12 @@ TEST_CASE_METHOD(FaultModalFixture, "A fault modal the user already acknowledged
     REQUIRE(Modal::get_top() == nullptr);
 
     // The registry must not still hold the handle and count it as a dismissal —
-    // that is how "dismissed 2 modals" gets logged for a single dialog.
-    CHECK(dismiss_fault_modals() == 0);
+    // that is how "dismissed 2 modals" gets logged for a single dialog. Counted
+    // before the sweep, which empties the registry whatever it held, once the
+    // closed dialog's widgets are gone.
+    process_lvgl(1000);
     CHECK(helix::ui::tracked_fault_modal_count() == 0);
+    CHECK(dismiss_fault_modals() == 0);
 }
 
 TEST_CASE_METHOD(FaultModalFixture, "Cascading fault modals all clear in one sweep",
@@ -404,9 +405,10 @@ TEST_CASE_METHOD(KlippyRecoveryFixture,
     lv_obj_t* message = lv_obj_find_by_name(recovery, "recovery_message");
     REQUIRE(message != nullptr);
     CHECK(std::string(lv_label_get_text(message)).find("dragonbreath") != std::string::npos);
+    // The restarts stay on offer: with Klippy gone they run the recovery chain.
     lv_obj_t* restart_row = lv_obj_find_by_name(recovery, "recovery_restart_actions");
     REQUIRE(restart_row != nullptr);
-    CHECK(lv_obj_has_flag(restart_row, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(restart_row));
     CHECK(fault_carrier_showing());
 }
 
@@ -486,4 +488,68 @@ TEST_CASE_METHOD(KlippyRecoveryFixture, "A shutdown frame carrying its reason sh
     settle();
     settle();
     CHECK(recovery_message_text().find(kM112Reason) != std::string::npos);
+}
+
+namespace {
+
+/// The app's print-lifecycle observer, with no completion dialog of its own to
+/// stack over the fault under test.
+class NewPrintFixture : public FaultModalFixture {
+  public:
+    NewPrintFixture()
+        : saved_mode_(helix::AudioSettingsManager::instance().get_completion_alert_mode()) {
+        helix::AudioSettingsManager::instance().set_completion_alert_mode(
+            helix::CompletionAlertMode::OFF);
+        completion_ = helix::init_print_completion_observer();
+    }
+
+    ~NewPrintFixture() override {
+        completion_.reset();
+        helix::test::set_wire_state(state(), helix::PrintJobState::STANDBY);
+        settle();
+        helix::AudioSettingsManager::instance().set_completion_alert_mode(saved_mode_);
+    }
+
+    void print_state(helix::PrintJobState s) {
+        helix::test::set_wire_state(state(), s);
+        settle();
+    }
+
+    static bool on_screen(lv_obj_t* dialog) {
+        return ModalStack::instance().backdrop_for(dialog) != nullptr;
+    }
+
+  private:
+    helix::CompletionAlertMode saved_mode_;
+    ObserverGuard completion_;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(NewPrintFixture, "A fault dialog from the last print is gone when the next starts",
+                 "[2249][faultmodal]") {
+    print_state(helix::PrintJobState::PRINTING);
+    print_state(helix::PrintJobState::CANCELLED);
+    lv_obj_t* stale = raise_fault("Printer Error", "!! Command interrupted");
+    REQUIRE(on_screen(stale));
+
+    print_state(helix::PrintJobState::PRINTING);
+    process_lvgl(400);
+    CHECK_FALSE(on_screen(stale));
+    CHECK(helix::ui::tracked_fault_modal_count() == 0);
+}
+
+TEST_CASE_METHOD(NewPrintFixture, "A fault raised once the next print began stays up",
+                 "[2249][faultmodal]") {
+    print_state(helix::PrintJobState::CANCELLED);
+    print_state(helix::PrintJobState::PRINTING);
+    lv_obj_t* current =
+        raise_fault("Printer Error", "Heater extruder not heating at expected rate");
+    REQUIRE(on_screen(current));
+
+    // Pausing and resuming continue the same job.
+    print_state(helix::PrintJobState::PAUSED);
+    print_state(helix::PrintJobState::PRINTING);
+    process_lvgl(400);
+    CHECK(on_screen(current));
 }

@@ -25,7 +25,6 @@
  */
 
 #include "ui_panel_print_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/active_print_media_manager_test_access.h"
@@ -33,6 +32,7 @@
 #include "../test_helpers/print_status_panel_test_access.h"
 #include "../test_helpers/update_queue_test_access.h"
 #include "active_print_media_manager.h"
+#include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
@@ -54,8 +54,8 @@ namespace {
 // logging a miss. Deliberately NOT benchy_thumbnail_white.png, which is the
 // no-thumbnail placeholder — a test that used it could not tell "print A's
 // image" apart from "nothing to show".
-constexpr const char* THUMB_A = "A:assets/images/printer_400.png";
-constexpr const char* THUMB_B = "A:assets/images/folder.png";
+constexpr const char* kThumbA = "A:assets/images/printer_400.png";
+constexpr const char* kThumbB = "A:assets/images/folder.png";
 
 /// File API that answers metadata inline with a record carrying no
 /// thumbnails — the customized-Moonraker condition (a fork whose metadata
@@ -193,7 +193,7 @@ struct ActivePrintThumbnailFixture : public LVGLTestFixture {
         panel_.reset();
         media_.reset();
         api_.reset();
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     void start_consumers() {
@@ -226,7 +226,7 @@ struct ActivePrintThumbnailFixture : public LVGLTestFixture {
     /// Async work (the panel's deferred filename observer, queued subject
     /// writes) only lands on a queue tick [L048].
     void drain() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// Settle every hop a self-serve thumbnail load takes: the prescale pool
@@ -243,7 +243,7 @@ struct ActivePrintThumbnailFixture : public LVGLTestFixture {
                 helix::ui::UpdateQueueTestAccess::queue_empty(queue)) {
                 break;
             }
-            helix::ui::UpdateQueueTestAccess::drain_all(queue);
+            queue.drain_until_empty();
         }
     }
 
@@ -289,12 +289,12 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     set_print_filename("model_a.gcode");
     // Stands in for the resolved thumbnail (PrintStartController's USB pre-set
     // takes this exact route; a Moonraker fetch lands on the same subject).
-    media().set_thumbnail_path("model_a.gcode", THUMB_A);
+    media().set_thumbnail_path("model_a.gcode", kThumbA);
     drain();
 
     REQUIRE(state().print_state().get_print_thumbnail_file() == "model_a.gcode");
-    REQUIRE(subject_path() == THUMB_A);
-    REQUIRE(panel_src() == THUMB_A);
+    REQUIRE(subject_path() == kThumbA);
+    REQUIRE(panel_src() == kThumbA);
     REQUIRE(PrintStatusPanelTestAccess::displayed_file(panel()) == "model_a.gcode");
 
     // --- Print A ends: the display is deliberately preserved ---------------
@@ -303,8 +303,8 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     // print flash to a blank card before the user could read it.
     set_print_filename("");
 
-    CHECK(subject_path() == THUMB_A);
-    CHECK(panel_src() == THUMB_A);
+    CHECK(subject_path() == kThumbA);
+    CHECK(panel_src() == kThumbA);
 
     // --- Print B starts, thumbnail not resolved yet ------------------------
     set_print_filename("model_b.gcode");
@@ -313,29 +313,29 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     // and A's path is gone. Whatever stands in for "nothing yet" (empty string
     // or an explicit placeholder), it is not A's image.
     CHECK(state().print_state().get_print_thumbnail_file() == "model_b.gcode");
-    CHECK(subject_path() != THUMB_A);
+    CHECK(subject_path() != kThumbA);
     // "Nothing yet" is the placeholder, published explicitly, so the panel
     // actually repaints instead of leaving A's pixels on B's card.
     CHECK(subject_path() == ActivePrintMediaManager::no_thumbnail_placeholder());
     CHECK(panel_src() == ActivePrintMediaManager::no_thumbnail_placeholder());
-    CHECK(PrintStatusPanelTestAccess::cached_thumbnail_path(panel()) != THUMB_A);
+    CHECK(PrintStatusPanelTestAccess::cached_thumbnail_path(panel()) != kThumbA);
 
     // --- Print B's thumbnail resolves --------------------------------------
-    media().set_thumbnail_path("model_b.gcode", THUMB_B);
+    media().set_thumbnail_path("model_b.gcode", kThumbB);
     drain();
 
-    CHECK(subject_path() == THUMB_B);
-    CHECK(panel_src() == THUMB_B);
+    CHECK(subject_path() == kThumbB);
+    CHECK(panel_src() == kThumbB);
     CHECK(PrintStatusPanelTestAccess::displayed_file(panel()) == "model_b.gcode");
 
     // --- A stale in-flight result for A lands late -------------------------
     // A fetch started for A can still complete after B took over. The panel
     // compares the identity the subject carries against the file it is showing,
     // so this must not repaint B's card with A's image.
-    state().print_state().set_print_thumbnail("model_a.gcode", THUMB_A);
+    state().print_state().set_print_thumbnail("model_a.gcode", kThumbA);
     drain();
 
-    CHECK(panel_src() == THUMB_B);
+    CHECK(panel_src() == kThumbB);
     CHECK(PrintStatusPanelTestAccess::displayed_file(panel()) == "model_b.gcode");
 }
 
@@ -346,16 +346,16 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     // print's path and identity, but this manager has no history of its own.
     // The clear must key off the path's identity, not off whether THIS manager
     // has loaded anything before.
-    state().print_state().set_print_thumbnail("model_a.gcode", THUMB_A);
+    state().print_state().set_print_thumbnail("model_a.gcode", kThumbA);
 
     start_consumers();
-    REQUIRE(subject_path() == THUMB_A);
+    REQUIRE(subject_path() == kThumbA);
 
     set_print_filename("model_b.gcode");
 
     CHECK(state().print_state().get_print_thumbnail_file() == "model_b.gcode");
-    CHECK(subject_path() != THUMB_A);
-    CHECK(panel_src() != THUMB_A);
+    CHECK(subject_path() != kThumbA);
+    CHECK(panel_src() != kThumbA);
 }
 
 TEST_CASE_METHOD(ActivePrintThumbnailFixture,
@@ -365,9 +365,9 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     start_consumers();
 
     set_print_filename("model_a.gcode");
-    media().set_thumbnail_path("model_a.gcode", THUMB_A);
+    media().set_thumbnail_path("model_a.gcode", kThumbA);
     drain();
-    REQUIRE(panel_src() == THUMB_A);
+    REQUIRE(panel_src() == kThumbA);
 
     // Print B has no thumbnail: nothing pre-set, and no API to fetch one.
     set_print_filename("no_thumb.gcode");
@@ -530,9 +530,11 @@ TEST_CASE_METHOD(ActivePrintThumbnailFixture,
     REQUIRE(ActivePrintMediaManagerTestAccess::thumbnail_loaded(media()));
     REQUIRE(api.transfers().partial_downloads() == 1);
 
-    // Upstream-gated routes (pin those guards too).
+    // Upstream-gated routes (pin those guards too). A change to the file
+    // itself is a re-upload and reloads by design, so the filelist route here
+    // is a root rescan.
     fire_notification("notify_filelist_changed",
-                      {{"params", json::array({{{"action", "modify_file"},
+                      {{"params", json::array({{{"action", "root_update"},
                                                 {"item", {{"path", "3DBenchy.gcode"}}}}})}});
     settle();
     fire_notification("notify_klippy_ready", {{"params", json::array({})}});

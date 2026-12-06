@@ -5,6 +5,7 @@
 #include "backlight_backend.h"
 #include "display_backend.h"
 #include "display_idle_decision.h"
+#include "print_lifecycle_state.h"
 
 #include <functional>
 #include <lvgl.h>
@@ -23,10 +24,15 @@ struct DisplaySleepHost {
     const std::unique_ptr<BacklightBackend>& backlight;
     lv_display_t* const& display;
     const bool& shutting_down;
-    /// Swallows the wake touch so it cannot trigger UI actions.
-    std::function<void()> gate_input;
+    /// Ends the press LVGL is tracking on every pointer and makes each wait for its release.
+    std::function<void()> cancel_pointer_presses;
     /// Re-installs a flush callback on the display and forces a full upload.
     std::function<void(lv_display_flush_cb_t)> restore_flush_cb;
+    /// Someone is watching through the remote screen server; empty means nobody can.
+    std::function<bool()> remote_viewer_active;
+    /// Brings every subject and queued observer up to date before the first frame after a
+    /// sleep: applies held status, ends the hold, drains the UpdateQueue. Empty: nothing to do.
+    const std::function<void()>& settle_for_wake_frame;
 };
 
 /// How the panel is darkened and dimmed, resolved by the owner at init.
@@ -52,20 +58,35 @@ struct DisplaySleepConfig {
 class DisplaySleepController {
   public:
     explicit DisplaySleepController(DisplaySleepHost host);
+    ~DisplaySleepController();
+
+    DisplaySleepController(const DisplaySleepController&) = delete;
+    DisplaySleepController& operator=(const DisplaySleepController&) = delete;
 
     void configure(const DisplaySleepConfig& config);
 
     /// One idle-check tick: reads the idle clock and applies helix::decide_idle().
     void tick();
 
-    /// Wakes from sleep, dim or a screensaver. A no-op when already awake.
+    /// Wakes from sleep, dim or a screensaver. A no-op when already awake. Inside an
+    /// UpdateQueue batch or a subject notification the first frame after a sleep is owed to
+    /// finish_owed_wake_frame().
     void wake();
+
+    /// Settles, restores the panel and renders the first frame a wake inside a batch owed,
+    /// then restores the brightness. Main loop, outside any batch; a no-op when none is owed.
+    void finish_owed_wake_frame();
 
     /// Forces the display awake at startup whatever the previous run left behind.
     void ensure_on();
 
     /// Leaves the panel usable for the next process.
     void restore_on_shutdown();
+
+    /// Stops LVGL from drawing for the rest of this process: no wake, touch or
+    /// shutdown path turns the flush back on. For a host power-off already under
+    /// way, so the black frame written after it holds until init stops us.
+    void hold_flush_for_power_off();
 
     /// Drops state that points into LVGL objects lv_deinit() is about to free.
     void abandon_lvgl_state();
@@ -86,11 +107,22 @@ class DisplaySleepController {
         return m_use_hardware_blank;
     }
 
-    /// A press arrived. While asleep or dimmed it requests a wake; returns true when the
-    /// press must be absorbed (asleep) so LVGL never sees it.
+    /// A press arrived. While asleep, dimmed or showing a screensaver it requests a wake and
+    /// returns true: the press is the wake touch, which the caller hides from LVGL until it
+    /// lifts (helix::WakeTouchLatch).
     bool note_press(int x, int y);
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+    /// A hardware key outside LVGL's input (a volume key) was pressed: the key
+    /// counterpart of note_press(), which @p key names in the log.
+    bool note_key_press(const char* key);
+
+    /// LVGL deleted the touch pointer. Under panel power-off that asks for a wake, so the
+    /// panel powers on and a touch controller it powers can return, and the wake ends
+    /// power-off for the session (helix::pointer_loss_ends_power_off).
+    /// @p power_off_explicit only words the warning.
+    void note_pointer_lost(bool power_off_explicit);
+
+#if HELIX_ENABLE_SCREENSAVER
     /// Starts @p type as a settings preview; the next touch dismisses it without auto-lock.
     void preview_screensaver(int type);
 #endif
@@ -100,9 +132,16 @@ class DisplaySleepController {
 
     void enter_sleep(int timeout_sec);
 
+    /// While asleep or dimmed: asks the next tick to wake and returns true.
+    bool request_wake_for_press();
+
     /// Undoes enter_sleep()'s panel output (unblank / power on / overlay removal), before
     /// the post-wake repaint so the framebuffer is ready when LVGL paints.
     void restore_display_output();
+
+    /// Settles state, restores the panel output and renders synchronously, then lights it.
+    void render_first_wake_frame();
+    int restore_user_brightness();
 
     /// Disables invalidation and swaps the flush callback for a no-op while the panel is
     /// powered off, so no page-flip re-asserts DPMS-on. Idempotent.
@@ -114,15 +153,33 @@ class DisplaySleepController {
     void create_sleep_overlay();
     void destroy_sleep_overlay();
 
+    /// Hides the active screen while the hardware blank or the host has the panel dark,
+    /// and shows it again. Each is idempotent.
+    void hide_screen_for_dark_panel();
+    void show_screen_after_dark_panel();
+
     /// Asserts or releases the host window's keep-screen-on request. Android only, and
     /// transition-guarded so JNI is crossed only on a real change.
     void set_keep_screen_on(bool keep_on);
+
+    /// Android: drop the window brightness override to its minimum (true) or back to
+    /// the system value (false). Transition-guarded; a no-op elsewhere.
+    void set_window_dim(bool dim);
 
     DisplaySleepHost m_host;
 
     bool m_display_sleeping = false;
     bool m_display_dimmed = false;
-    bool m_wake_requested = false; // set by note_press() while asleep or dimmed
+    bool m_wake_requested = false;     // set by note_press() while asleep or dimmed
+    bool m_remote_sleep_held = false;  // a remote viewer is keeping an overdue sleep at dim
+    bool m_remote_viewer_seen = false; // the previous tick saw a remote viewer
+    bool m_wake_from_input = false;    // wake() is running for the user's touch or activity
+    bool m_wake_frame_owed = false; // a wake inside a batch or notification owes the loop a frame
+    /// The print lifecycle the previous tick read. Idle at construction, before any
+    /// connection, so a job the screen first hears of mid-print counts as a start.
+    PrintState m_last_print_lifecycle = PrintState::Idle;
+    // The next wake ends panel power-off for this session: touch was lost under it.
+    bool m_stop_power_off_on_wake = false;
     int m_dim_timeout_sec = 600;
     int m_dim_brightness_percent = 30;
 
@@ -130,6 +187,7 @@ class DisplaySleepController {
     bool m_use_power_off = false;
     bool m_sleep_backlight_off = true;
     lv_obj_t* m_sleep_overlay = nullptr;
+    bool m_screen_hidden_for_dark_panel = false;
 
     /// The branch the most recent enter_sleep() actually took, which can differ from the
     /// selector's answer: power_off() may refuse at runtime and degrade to the overlay.
@@ -139,14 +197,17 @@ class DisplaySleepController {
     /// Mirror of the Android window's FLAG_KEEP_SCREEN_ON. SDL asserts it at video init, so
     /// true is the startup truth. Always true off Android.
     bool m_keep_screen_on = true;
+    /// Android window brightness override is at its minimum (kiosk overlay sleep).
+    bool m_window_dimmed = false;
 
     /// HelixActivity.onResume() counter captured at host-sleep entry.
     int m_resume_seq_at_sleep = 0;
 
     lv_display_flush_cb_t m_saved_flush_cb_for_sleep = nullptr;
     bool m_flush_suppressed_for_sleep = false;
+    bool m_flush_held_for_power_off = false;
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     bool m_screensaver_active = false;
     bool m_screensaver_is_preview = false;
     /// Tick the preview started at, so the click that launched it cannot dismiss it.

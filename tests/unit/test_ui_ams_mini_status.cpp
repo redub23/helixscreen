@@ -8,16 +8,20 @@
 
 #include "ui_ams_lane_bar.h"
 #include "ui_ams_mini_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/backend_user_edit.h"
+#include "../test_helpers/log_capture.h"
+#include "../test_helpers/zero_lane_numbering.h"
 #include "../ui_test_utils.h"
 #include "ams_backend_mock.h"
+#include "ams_mini_test_helpers.h"
 #include "ams_state.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "grid_layout.h"
 #include "panel_widget_registry.h"
+#include "spool_remaining_format.h"
 #include "theme_manager.h"
 
 #include "../catch_amalgamated.hpp"
@@ -32,10 +36,50 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams registry: scalable to 4x wide",
     REQUIRE(def->max_colspan == 4 * helix::GridLayout::TRACKS_PER_CELL);
 }
 
+// The Filament panel embeds the strip with clickable="false" inside a row whose
+// own handler opens the AMS panel. A press on the bars bubbles through the
+// frame to that row, so only one of the two may open the panel.
+TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: one tap on an embedded strip is one open",
+                 "[ui][ams_mini][tap]") {
+    ui_ams_mini_status_init();
+    helix::AmsState::instance().clear_backends();
+
+    lv_obj_t* host = lv_obj_create(test_screen());
+    int host_taps = 0;
+    lv_obj_add_event_cb(
+        host, [](lv_event_t* e) { ++*static_cast<int*>(lv_event_get_user_data(e)); },
+        LV_EVENT_CLICKED, &host_taps);
+    const char* embedded[] = {"clickable", "false", "event_bubble", "true", nullptr};
+    auto* strip = static_cast<lv_obj_t*>(lv_xml_create(host, "ams_mini_status", embedded));
+    REQUIRE(strip != nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_t* bars = UITest::find_by_name(strip, "ams_bars_container");
+    REQUIRE(bars != nullptr);
+    REQUIRE(lv_obj_has_flag(bars, LV_OBJ_FLAG_CLICKABLE));
+
+    {
+        helix::LogCapture capture;
+        lv_obj_send_event(bars, LV_EVENT_CLICKED, nullptr);
+        CHECK(host_taps == 1);
+        CHECK(capture.count_containing("[AmsMiniStatus] Clicked") == 0);
+    }
+
+    // A strip standing on its own still opens the panel itself.
+    auto* standalone =
+        static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "ams_mini_status", nullptr));
+    REQUIRE(standalone != nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_t* own_bars = UITest::find_by_name(standalone, "ams_bars_container");
+    REQUIRE(own_bars != nullptr);
+    helix::LogCapture capture;
+    lv_obj_send_event(own_bars, LV_EVENT_CLICKED, nullptr);
+    CHECK(capture.count_containing("[AmsMiniStatus] Clicked") == 1);
+}
+
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: set_width applies its width argument",
                  "[ui][ams_mini]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 40);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     REQUIRE(w != nullptr);
     // Flush the AmsState auto-sync queued at create time before seeding slots
     // (see the mode test below for why).
@@ -54,26 +98,25 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: set_width applies its width argum
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_t* spools = UITest::find_by_name(w, "ams_spools_container");
     REQUIRE(spools != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(spools, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(spools));
 
     // Dropping below w_normal() hides the spool view rather than deleting it (the
     // container is built once and recycled), so assert on the flag.
     ui_ams_mini_status_set_width(w, 130);
     helix::ui::UpdateQueue::instance().drain();
     REQUIRE(UITest::find_by_name(w, "ams_spools_container") == spools);
-    REQUIRE(lv_obj_has_flag(spools, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(spools));
 
     // Bar mode renders ams_lane_bar widgets, each bound to its slot.
-    lv_obj_t* bars = UITest::find_by_name(w, "ams_bars_container");
-    REQUIRE(bars != nullptr);
-    lv_obj_t* bar0 = lv_obj_get_child(bars, 0);
+    REQUIRE(UITest::find_by_name(w, "ams_bars_container") != nullptr);
+    lv_obj_t* bar0 = ams_mini_test::lane_bar_for_slot(w, 0);
     REQUIRE(bar0 != nullptr);
     REQUIRE(helix::ui::ams_lane_bar_slot_index(bar0) == 0);
 
     // ...and coming back up shows it again.
     ui_ams_mini_status_set_width(w, 260);
     helix::ui::UpdateQueue::instance().drain();
-    REQUIRE_FALSE(lv_obj_has_flag(spools, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(spools));
 
     lv_obj_delete(w);
 }
@@ -81,7 +124,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: set_width applies its width argum
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: width_px >= w_normal() selects spool mode",
                  "[ui][ams_mini][mode]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     // Flush any initial AmsState auto-sync queued at create time (a prior test in
     // the shard may have left AmsState with slots). The widget auto-binds to
     // AmsState and sync_from_ams_state() would otherwise clobber slot_count below.
@@ -98,7 +141,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: width_px >= w_normal() selects sp
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_t* spools = UITest::find_by_name(w, "ams_spools_container");
     REQUIRE(spools != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(spools, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(spools));
     lv_obj_delete(w);
 }
 
@@ -106,7 +149,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: cell has spool + mater
                  "[ui][ams_mini][spool]") {
     helix::Config::get_instance()->set<std::string>("/ams/spool_style", "3d");
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     helix::ui::UpdateQueue::instance().drain(); // flush stray auto-sync
     ui_ams_mini_status_set_slot_count(w, 1);
     ui_ams_mini_status_set_slot_label(w, 0, "PLA", 73);
@@ -123,11 +166,11 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: cell has spool + mater
 }
 
 // An empty lane with no assigned identity names its purpose ("Empty"), matching
-// the ams_slot material label — "--" reads as "assigned, unknown material".
+// the ams_slot material label: "--" reads as "assigned, unknown material".
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: unassigned empty slot reads Empty",
                  "[ui][ams_mini][spool]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     helix::ui::UpdateQueue::instance().drain();
     ui_ams_mini_status_set_slot_count(w, 1);
     ui_ams_mini_status_set_slot_label(w, 0, "", -1);
@@ -142,17 +185,18 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: unassigned empty slot 
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: all slots present incl multi-unit",
                  "[ui][ams_mini][spool]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     helix::ui::UpdateQueue::instance().drain();
-    ui_ams_mini_status_set_slot_count(w, 12); // > MAX_VISIBLE(8): uncapped vector
+    ui_ams_mini_status_set_slot_count(w, 12); // > kMaxVisible(8): uncapped vector
     for (int i = 0; i < 12; ++i)
         ui_ams_mini_status_set_slot_label(w, i, "PLA", 50);
     ui_ams_mini_status_set_width(w, 520);
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_t* spools = UITest::find_by_name(w, "ams_spools_container");
     REQUIRE(spools != nullptr);
-    REQUIRE(lv_obj_get_child_count(spools) == 12); // single row, all slots; overflow scrolls
-    REQUIRE(UITest::find_by_name(w, "spool_cell_11") != nullptr);
+    // Every slot has its cell; the ones that do not fit scroll.
+    for (int i = 0; i < 12; ++i)
+        CHECK(UITest::find_by_name(w, ("spool_cell_" + std::to_string(i)).c_str()) != nullptr);
     lv_obj_delete(w);
 }
 
@@ -172,23 +216,23 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: sync_from_ams_state fe
     ams.set_backend(std::move(mock));
     mock_ptr->start();
 
-    // Deterministic known data: slot 0 = PETG @ 60%, slot 1 = ABS @ 25%.
+    // Deterministic known data: slot 0 = PETG with 600 g left, slot 1 = ABS with 250 g.
     helix::SlotInfo s0 = mock_ptr->get_slot_info(0);
     s0.status = helix::SlotStatus::AVAILABLE;
     s0.material = "PETG";
     s0.total_weight_g = 1000.0f;
-    s0.remaining_weight_g = 600.0f; // -> 60%
+    s0.remaining_weight_g = 600.0f;
     helix::test::apply_edit(*mock_ptr, 0, s0);
 
     helix::SlotInfo s1 = mock_ptr->get_slot_info(1);
     s1.status = helix::SlotStatus::AVAILABLE;
     s1.material = "ABS";
     s1.total_weight_g = 1000.0f;
-    s1.remaining_weight_g = 250.0f; // -> 25%
+    s1.remaining_weight_g = 250.0f;
     helix::test::apply_edit(*mock_ptr, 1, s1);
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260);       // spool mode
     helix::ui::UpdateQueue::instance().drain(); // flush create-time auto-sync
 
@@ -205,9 +249,10 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: sync_from_ams_state fe
     REQUIRE(mat1 != nullptr);
     REQUIRE(pct1 != nullptr);
     REQUIRE(std::string(lv_label_get_text(mat0)) == "PETG");
-    REQUIRE(std::string(lv_label_get_text(pct0)) == "60%");
+    // Grams left, the lane knowing them.
+    REQUIRE(std::string(lv_label_get_text(pct0)) == helix::format_spool_grams(600.0f));
     REQUIRE(std::string(lv_label_get_text(mat1)) == "ABS");
-    REQUIRE(std::string(lv_label_get_text(pct1)) == "25%");
+    REQUIRE(std::string(lv_label_get_text(pct1)) == helix::format_spool_grams(250.0f));
 
     lv_obj_delete(w);
     mock_ptr->stop();
@@ -245,7 +290,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: active lane badge uses
     helix::test::apply_edit(*mock_ptr, 1, s1);
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260); // spool mode
     helix::ui::UpdateQueue::instance().drain();
 
@@ -270,6 +315,30 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: active lane badge uses
     ams.deinit_subjects();
 }
 
+TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: a pooled badge follows the numbering",
+                 "[ui][ams_mini][spool][zero-numbering]") {
+    helix::AmsState::instance().set_backend(nullptr); // only then does the widget number a badge
+    ui_ams_mini_status_init();
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
+    helix::ui::UpdateQueue::instance().drain(); // flush stray auto-sync
+    ui_ams_mini_status_set_slot_count(w, 2);
+    ui_ams_mini_status_set_slot_label(w, 0, "PLA", 70);
+    ui_ams_mini_status_set_width(w, 260);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_t* badge = UITest::find_by_name(w, "spool_badge_0");
+    REQUIRE(badge != nullptr);
+    CHECK(std::string(lv_label_get_text(lv_obj_get_child(badge, 0))) == "1");
+
+    {
+        ScopedZeroLaneNumbering zero;
+        ui_ams_mini_status_refresh(w);
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(UITest::find_by_name(w, "spool_badge_0") == badge);
+        CHECK(std::string(lv_label_get_text(lv_obj_get_child(badge, 0))) == "0");
+    }
+    lv_obj_delete(w);
+}
+
 // Cells are pooled: created once per lane and updated in place, so a sync that
 // changes only lane DATA keeps the same cell objects (only a lane-count change
 // may recreate). Guards both the churn the pooling exists for and the in-place
@@ -277,7 +346,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: active lane badge uses
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: data changes update cells in place",
                  "[ui][ams_mini][spool]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     helix::ui::UpdateQueue::instance().drain();
     ui_ams_mini_status_set_slot_count(w, 2);
     ui_ams_mini_status_set_slot_label(w, 0, "PLA", 70);
@@ -309,7 +378,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini spool mode: data changes update ce
 
 TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: 2x->1x restores bar view", "[ui][ams_mini][mode]") {
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     helix::ui::UpdateQueue::instance().drain();
     ui_ams_mini_status_set_slot_count(w, 2);
     ui_ams_mini_status_set_slot_label(w, 0, "PLA", 70);
@@ -322,10 +391,10 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: 2x->1x restores bar view", "[ui][
 
     lv_obj_t* spools = UITest::find_by_name(w, "ams_spools_container");
     REQUIRE(spools != nullptr);
-    REQUIRE(lv_obj_has_flag(spools, LV_OBJ_FLAG_HIDDEN)); // spools hidden in bar mode
+    REQUIRE(lv_obj_is_hidden(spools)); // spools hidden in bar mode
     lv_obj_t* bars = UITest::find_by_name(w, "ams_bars_container");
     REQUIRE(bars != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(bars, LV_OBJ_FLAG_HIDDEN)); // bars visible again
+    REQUIRE_FALSE(lv_obj_is_hidden(bars)); // bars visible again
     lv_obj_delete(w);
 }
 
@@ -348,7 +417,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: observers survive AmsState's subj
     REQUIRE(helix::AmsState::instance().get_current_slot_subject() != nullptr);
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     REQUIRE(w != nullptr);
     helix::ui::UpdateQueue::instance().drain();
 
@@ -366,9 +435,18 @@ class UnitSplitMock : public AmsBackendMock {
   public:
     explicit UnitSplitMock(int slot_count) : AmsBackendMock(slot_count) {}
     std::vector<int> unit_sizes;
+    int current = -1; ///< the lane loaded into the toolhead; -1 none
 
+    [[nodiscard]] bool is_filament_loaded() const override {
+        return current >= 0;
+    }
+    [[nodiscard]] int get_current_slot() const override {
+        return current;
+    }
     [[nodiscard]] AmsSystemInfo get_system_info() const override {
         AmsSystemInfo info = AmsBackendMock::get_system_info();
+        info.current_slot = current;
+        info.filament_loaded = current >= 0;
         std::vector<SlotInfo> all;
         for (const auto& unit : info.units)
             all.insert(all.end(), unit.slots.begin(), unit.slots.end());
@@ -403,7 +481,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a condemned unit row keeps its po
     ams.sync_from_backend();
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 130);
     helix::ui::UpdateQueue::instance().drain();
 
@@ -431,7 +509,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a condemned unit row keeps its po
     process_lvgl(50);
     lv_obj_t* bar7 = bar_for_slot(7);
     REQUIRE(bar7 != nullptr);
-    CHECK(lv_obj_has_flag(bar7, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(bar7));
 
     // ...and come back when the unit does.
     raw->unit_sizes = {3, 3, 2};
@@ -441,9 +519,91 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a condemned unit row keeps its po
     process_lvgl(50);
     bar7 = bar_for_slot(7);
     REQUIRE(bar7 != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(bar7, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(bar7));
 
     lv_obj_delete(w);
+    ams.clear_backends();
+    ams.deinit_subjects();
+}
+
+// The bar view boxes each unit and checks the box of the unit feeding the
+// toolhead; the check moves with the active lane.
+TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: the active unit's box follows the active lane",
+                 "[ui][ams_mini]") {
+    auto& ams = AmsState::instance();
+    ams.init_subjects(false);
+    auto mock = std::make_unique<UnitSplitMock>(8);
+    auto* raw = mock.get();
+    raw->unit_sizes = {4, 4};
+    raw->current = 1;
+    ams.set_backend(std::move(mock));
+    ams.sync_from_backend();
+
+    ui_ams_mini_status_init();
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
+    ui_ams_mini_status_set_width(w, 130);
+    helix::ui::UpdateQueue::instance().drain();
+
+    auto box_of = [&](int slot) {
+        lv_obj_t* bar = ams_mini_test::lane_bar_for_slot(w, slot);
+        REQUIRE(bar != nullptr);
+        return lv_obj_get_parent(lv_obj_get_parent(bar)); // lanes -> unit box
+    };
+    REQUIRE(box_of(0) != box_of(4));
+    CHECK(lv_obj_has_state(box_of(0), LV_STATE_CHECKED));
+    CHECK_FALSE(lv_obj_has_state(box_of(4), LV_STATE_CHECKED));
+
+    raw->current = 6;
+    ams.sync_from_backend();
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(50);
+    CHECK_FALSE(lv_obj_has_state(box_of(0), LV_STATE_CHECKED));
+    CHECK(lv_obj_has_state(box_of(4), LV_STATE_CHECKED));
+
+    lv_obj_delete(w);
+    ams.clear_backends();
+    ams.deinit_subjects();
+}
+
+// A unit too wide for its tile shows only the lanes that fit; the active lane
+// is always among them.
+TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a cut unit shows its active lane",
+                 "[ui][ams_mini]") {
+    auto& ams = AmsState::instance();
+    ams.init_subjects(false);
+    auto mock = std::make_unique<UnitSplitMock>(12);
+    auto* raw = mock.get();
+    raw->unit_sizes = {12};
+    raw->current = 10;
+    ams.set_backend(std::move(mock));
+    ams.sync_from_backend();
+
+    // A micro tile's cell: 64px across.
+    lv_obj_t* cell = lv_obj_create(test_screen());
+    lv_obj_set_size(cell, 64, 60);
+    lv_obj_set_style_pad_all(cell, 0, LV_PART_MAIN);
+    lv_obj_set_style_border_width(cell, 0, LV_PART_MAIN);
+    ui_ams_mini_status_init();
+    lv_obj_t* w = ui_ams_mini_status_create(cell, 60);
+    ui_ams_mini_status_set_width(w, 64);
+    lv_obj_update_layout(test_screen());
+    ui_ams_mini_status_refresh(w);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_update_layout(test_screen());
+
+    lv_obj_t* active = ams_mini_test::lane_bar_for_slot(w, 10);
+    REQUIRE(active != nullptr);
+    CHECK(ams_mini_test::shown_within(active, w));
+    lv_obj_t* first = ams_mini_test::lane_bar_for_slot(w, 0);
+    CHECK((first == nullptr || !ams_mini_test::shown_within(first, w)));
+    lv_obj_t* overflow = UITest::find_by_name(w, "ams_overflow_label");
+    REQUIRE(overflow != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(overflow));
+    const size_t shown = ams_mini_test::shown_lane_bars(w, 12).size();
+    REQUIRE(shown > 0);
+    CHECK(std::string(lv_label_get_text(overflow)) == "+" + std::to_string(12 - shown));
+
+    lv_obj_delete(cell);
     ams.clear_backends();
     ams.deinit_subjects();
 }
@@ -463,11 +623,11 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     helix::ui::UpdateQueue::instance().drain();
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     ui_ams_mini_status_set_width(w, 260); // spool mode sizes from width_px, not layout
 
     CHECK(UITest::find_by_name(w, "spool_material_0") != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(w, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(w));
 
     lv_obj_delete(w);
     mock_ptr->stop();
@@ -495,7 +655,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a sync that reads nothing new rep
     ams.sync_from_backend();
 
     ui_ams_mini_status_init();
-    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 60);
+    lv_obj_t* w = ui_ams_mini_status_create(test_screen(), 100);
     lv_obj_set_width(w, 200); // bar mode, sized by layout
     lv_obj_update_layout(test_screen());
     helix::ui::UpdateQueue::instance().drain();
@@ -514,4 +674,38 @@ TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: a sync that reads nothing new rep
     mock_ptr->stop();
     ams.clear_backends();
     ams.deinit_subjects();
+}
+
+// Both create paths build the one ams_mini_status_frame: the same named parts,
+// the same pressed feedback, and their own sizing (the C++ factory is content-tall
+// around fixed-height bars, the XML widget fills its parent).
+TEST_CASE_METHOD(LVGLUITestFixture, "ams_mini: both create paths share the frame",
+                 "[ui][ams_mini]") {
+    ui_ams_mini_status_init();
+    lv_obj_t* host = lv_obj_create(test_screen());
+    lv_obj_set_size(host, 200, 80);
+    lv_obj_t* from_cpp = ui_ams_mini_status_create(host, 40);
+    lv_obj_t* from_xml = static_cast<lv_obj_t*>(lv_xml_create(host, "ams_mini_status", nullptr));
+    REQUIRE(from_cpp != nullptr);
+    REQUIRE(from_xml != nullptr);
+    helix::ui::UpdateQueue::instance().drain();
+
+    for (lv_obj_t* w : {from_cpp, from_xml}) {
+        CHECK(ui_ams_mini_status_is_valid(w));
+        CHECK(lv_obj_is_clickable(w));
+        CHECK(UITest::find_by_name(w, "ams_bars_container") != nullptr);
+        lv_obj_t* overflow = UITest::find_by_name(w, "ams_overflow_label");
+        REQUIRE(overflow != nullptr);
+        CHECK(lv_obj_check_type(overflow, &lv_label_class));
+        CHECK(lv_obj_get_style_opa(w, LV_PART_MAIN) == LV_OPA_COVER);
+        lv_obj_add_state(w, LV_STATE_PRESSED);
+        CHECK(lv_obj_get_style_opa(w, LV_PART_MAIN) == LV_OPA_70);
+        lv_obj_remove_state(w, LV_STATE_PRESSED);
+    }
+    CHECK(lv_obj_get_style_height(from_cpp, LV_PART_MAIN) == LV_SIZE_CONTENT);
+    CHECK(lv_obj_get_style_height(UITest::find_by_name(from_cpp, "ams_bars_container"),
+                                  LV_PART_MAIN) == 40);
+    CHECK(lv_obj_get_style_height(from_xml, LV_PART_MAIN) == lv_pct(100));
+
+    lv_obj_delete(host);
 }

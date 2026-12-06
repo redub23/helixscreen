@@ -13,7 +13,7 @@
  * 1. RAM detection - Parsing /proc/meminfo content
  * 2. CPU core detection - Parsing /proc/cpuinfo content
  * 3. Tier classification - EMBEDDED/BASIC/STANDARD based on hardware
- * 4. Derived capabilities - charts, animations, max_chart_points
+ * 4. Derived capabilities - animations
  */
 
 #include "../../include/platform_capabilities.h"
@@ -136,6 +136,69 @@ BogoMIPS	: 270.00
     REQUIRE(cpu_info.bogomips >= 250.0f);
 }
 
+// One cpuinfo block per core, each naming its implementer and part.
+static std::string arm_cpuinfo(std::initializer_list<std::pair<const char*, const char*>> list) {
+    std::string s;
+    int n = 0;
+    for (const auto& [implementer, part] : list) {
+        s += "processor\t: " + std::to_string(n++) + "\nCPU implementer\t: " + implementer +
+             "\nCPU part\t: " + part + "\n\n";
+    }
+    return s;
+}
+
+TEST_CASE("CPU detection: only an all in-order Arm core set counts as efficiency cores",
+          "[platform][cpuinfo]") {
+    const auto cores = [](std::initializer_list<std::pair<const char*, const char*>> list) {
+        return parse_cpuinfo(arm_cpuinfo(list)).efficiency_cores_only;
+    };
+    CHECK(cores({{"0x41", "0xd03"}, {"0x41", "0xd03"}, {"0x41", "0xd03"}, {"0x41", "0xd03"}}));
+    CHECK(cores({{"0x41", "0xd05"}, {"0x41", "0xd05"}}));
+    // Big and little cores together (four A55 and four A76), an A72, another implementer.
+    CHECK_FALSE(cores({{"0x41", "0xd05"},
+                       {"0x41", "0xd05"},
+                       {"0x41", "0xd05"},
+                       {"0x41", "0xd05"},
+                       {"0x41", "0xd0b"},
+                       {"0x41", "0xd0b"},
+                       {"0x41", "0xd0b"},
+                       {"0x41", "0xd0b"}}));
+    CHECK_FALSE(cores({{"0x41", "0xd08"}}));
+    CHECK_FALSE(cores({{"0x51", "0xd03"}}));
+    CHECK_FALSE(parse_cpuinfo("processor\t: 0\nmodel name\t: x86\nbogomips\t: 4800.00\n")
+                    .efficiency_cores_only);
+}
+
+TEST_CASE("CPU detection: mixed cores name their fast cores when the parts tell them apart",
+          "[platform][cpuinfo]") {
+    // MT8183: four A53 (cpu0-3) and four A73 (cpu4-7).
+    const CpuInfo mt8183 = parse_cpuinfo(arm_cpuinfo({{"0x41", "0xd03"},
+                                                      {"0x41", "0xd03"},
+                                                      {"0x41", "0xd03"},
+                                                      {"0x41", "0xd03"},
+                                                      {"0x41", "0xd09"},
+                                                      {"0x41", "0xd09"},
+                                                      {"0x41", "0xd09"},
+                                                      {"0x41", "0xd09"}}));
+    CHECK(mt8183.mixed_cores);
+    CHECK(mt8183.fast_cpus == std::vector<int>{4, 5, 6, 7});
+    // One design throughout: not mixed, nothing to pick.
+    const CpuInfo pi4 = parse_cpuinfo(arm_cpuinfo({{"0x41", "0xd08"}, {"0x41", "0xd08"}}));
+    CHECK_FALSE(pi4.mixed_cores);
+    CHECK(pi4.fast_cpus.empty());
+    // Mixed, but neither kind is a known efficiency design (an A78 and an X1), or a core is
+    // another implementer's: mixed with no fast cores named.
+    const CpuInfo unranked = parse_cpuinfo(arm_cpuinfo({{"0x41", "0xd41"}, {"0x41", "0xd44"}}));
+    CHECK(unranked.mixed_cores);
+    CHECK(unranked.fast_cpus.empty());
+    const CpuInfo kryo = parse_cpuinfo(arm_cpuinfo({{"0x51", "0x801"}, {"0x41", "0xd03"}}));
+    CHECK(kryo.mixed_cores);
+    CHECK(kryo.fast_cpus.empty());
+    CHECK_FALSE(parse_cpuinfo("processor\t: 0\nmodel name\t: x86\n\nprocessor\t: 1\nmodel "
+                              "name\t: x86\n")
+                    .mixed_cores);
+}
+
 TEST_CASE("CPU detection: parse single-core ARM (AD5M)", "[platform][cpuinfo]") {
     // Typical /proc/cpuinfo from AD5M printer (single-core ARM)
     const std::string cpuinfo_content = R"(processor	: 0
@@ -231,23 +294,6 @@ TEST_CASE("CPU detection: handle empty content", "[platform][cpuinfo][edge]") {
     REQUIRE(cpu_info.bogomips == 0.0f);
 }
 
-TEST_CASE("CPU detection: parse cpu MHz field when no BogoMIPS", "[platform][cpuinfo]") {
-    // Some systems report cpu MHz instead of BogoMIPS
-    const std::string cpuinfo_content = R"(processor	: 0
-model name	: Intel CPU
-cpu MHz		: 2400.000
-
-processor	: 1
-model name	: Intel CPU
-cpu MHz		: 2400.000
-)";
-
-    auto cpu_info = parse_cpuinfo(cpuinfo_content);
-    REQUIRE(cpu_info.core_count == 2);
-    // Should extract MHz as approximate speed indicator
-    REQUIRE(cpu_info.cpu_mhz >= 2300);
-}
-
 // ============================================================================
 // Tier Classification Tests
 // ============================================================================
@@ -256,16 +302,13 @@ TEST_CASE("Tier classification: EMBEDDED for very low RAM", "[platform][tier]") 
     // Less than 512MB RAM = EMBEDDED, regardless of cores
     auto caps = PlatformCapabilities::from_metrics(256, 4, 1000.0f);
     REQUIRE(caps.tier == PlatformTier::EMBEDDED);
-    REQUIRE(caps.supports_charts);
     REQUIRE_FALSE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 50);
 }
 
 TEST_CASE("Tier classification: EMBEDDED for single core", "[platform][tier]") {
     // Single core = EMBEDDED, even with lots of RAM
     auto caps = PlatformCapabilities::from_metrics(4096, 1, 1000.0f);
     REQUIRE(caps.tier == PlatformTier::EMBEDDED);
-    REQUIRE(caps.supports_charts);
 }
 
 TEST_CASE("Tier classification: EMBEDDED for zero cores (parse failure)",
@@ -273,16 +316,13 @@ TEST_CASE("Tier classification: EMBEDDED for zero cores (parse failure)",
     // Zero cores indicates cpuinfo parse failure - should default to EMBEDDED
     auto caps = PlatformCapabilities::from_metrics(4096, 0, 0.0f);
     REQUIRE(caps.tier == PlatformTier::EMBEDDED);
-    REQUIRE(caps.supports_charts);
 }
 
 TEST_CASE("Tier classification: BASIC for mid-range hardware", "[platform][tier]") {
     // 512MB or more RAM with fewer than 4 cores = BASIC
     auto caps = PlatformCapabilities::from_metrics(1024, 2, 500.0f);
     REQUIRE(caps.tier == PlatformTier::BASIC);
-    REQUIRE(caps.supports_charts);
     REQUIRE_FALSE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 50);
 }
 
 TEST_CASE("Tier classification: BASIC for dual-core with good RAM", "[platform][tier]") {
@@ -301,9 +341,7 @@ TEST_CASE("Tier classification: STANDARD for high-end hardware", "[platform][tie
     // 768MB+ RAM AND 4+ cores = STANDARD
     auto caps = PlatformCapabilities::from_metrics(4096, 4, 1000.0f);
     REQUIRE(caps.tier == PlatformTier::STANDARD);
-    REQUIRE(caps.supports_charts);
     REQUIRE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 200);
 }
 
 TEST_CASE("Tier classification: STANDARD for desktop hardware", "[platform][tier]") {
@@ -332,7 +370,6 @@ TEST_CASE("Tier classification: a 1GB quad-core Pi 3B is STANDARD", "[platform][
     auto caps = PlatformCapabilities::from_metrics(856, 4, 1000.0f);
     REQUIRE(caps.tier == PlatformTier::STANDARD);
     REQUIRE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == PlatformCapabilities::STANDARD_CHART_POINTS);
 }
 
 TEST_CASE("Tier classification: boundary at exactly 4 cores", "[platform][tier][boundary]") {
@@ -353,7 +390,6 @@ TEST_CASE("Tier classification: tiers have different capabilities", "[platform][
 
     REQUIRE(embedded.tier != standard.tier);
     REQUIRE(embedded.supports_animations != standard.supports_animations);
-    REQUIRE(embedded.max_chart_points != standard.max_chart_points);
 }
 
 // ============================================================================
@@ -364,27 +400,7 @@ TEST_CASE("Derived capabilities: EMBEDDED tier settings", "[platform][capabiliti
     auto caps = PlatformCapabilities::from_metrics(256, 1, 200.0f);
 
     REQUIRE(caps.tier == PlatformTier::EMBEDDED);
-    REQUIRE(caps.supports_charts);
     REQUIRE_FALSE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 50);
-}
-
-TEST_CASE("Derived capabilities: BASIC tier settings", "[platform][capabilities]") {
-    auto caps = PlatformCapabilities::from_metrics(1024, 2, 500.0f);
-
-    REQUIRE(caps.tier == PlatformTier::BASIC);
-    REQUIRE(caps.supports_charts);
-    REQUIRE_FALSE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 50);
-}
-
-TEST_CASE("Derived capabilities: STANDARD tier settings", "[platform][capabilities]") {
-    auto caps = PlatformCapabilities::from_metrics(4096, 4, 1000.0f);
-
-    REQUIRE(caps.tier == PlatformTier::STANDARD);
-    REQUIRE(caps.supports_charts);
-    REQUIRE(caps.supports_animations);
-    REQUIRE(caps.max_chart_points == 200);
 }
 
 // ============================================================================
@@ -415,6 +431,14 @@ TEST_CASE("Tier to string: STANDARD", "[platform][string]") {
     REQUIRE(platform_tier_to_string(PlatformTier::STANDARD) == "standard");
 }
 
+TEST_CASE("detect_from carries the efficiency-core flag from cpuinfo", "[platform][cpuinfo]") {
+    const auto caps = PlatformCapabilities::detect_from(
+        "",
+        arm_cpuinfo({{"0x41", "0xd03"}, {"0x41", "0xd03"}, {"0x41", "0xd03"}, {"0x41", "0xd03"}}));
+    CHECK(caps.efficiency_cores_only);
+    CHECK(caps.cpu_cores == 4);
+}
+
 // ============================================================================
 // Integration Test (on supported platforms: Linux and macOS)
 // ============================================================================
@@ -432,13 +456,4 @@ TEST_CASE("detect(): returns valid capabilities on supported platforms",
     // Tier should be one of the valid values
     REQUIRE((caps.tier == PlatformTier::EMBEDDED || caps.tier == PlatformTier::BASIC ||
              caps.tier == PlatformTier::STANDARD));
-
-    // max_chart_points should match tier
-    if (caps.tier == PlatformTier::EMBEDDED) {
-        REQUIRE(caps.max_chart_points == 50);
-    } else if (caps.tier == PlatformTier::BASIC) {
-        REQUIRE(caps.max_chart_points == 50);
-    } else {
-        REQUIRE(caps.max_chart_points == 200);
-    }
 }

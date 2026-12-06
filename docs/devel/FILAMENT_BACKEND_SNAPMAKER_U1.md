@@ -55,22 +55,21 @@ which is why it is spelled out per row rather than folded into either column.
   It is **not** the print routing, and nothing may read it as such. Which head prints
   logical tool N is a separate question answered by `print_task_config.extruder_map_table`
   and published by `get_tool_mapping()`. The two coincide only when nothing is remapped.
-  (The identity seed was originally added so the gcode viewer would stop falling back to
-  a single palette color; the viewer read it as routing, which painted a whole
-  4-tool model in one head's filament. The viewer now resolves through
-  `get_tool_mapping()` instead, so this map has no display job.)
+  The gcode viewer resolves colours through `get_tool_mapping()`, so this map has no
+  display job (read as routing, it would paint a whole 4-tool model in one head's
+  filament).
 - A slot select IS a physical tool change: `do_select_slot()` forwards to
   `do_change_tool()`, which emits `T{n}` and moves the carriage
-  (`select_slot_moves_toolhead() = true`, `src/printer/ams_backend_snapmaker.cpp#do_select_slot`).
+  (`kTraits.select_slot_moves_toolhead = true`, `src/printer/ams_backend_snapmaker.cpp#do_select_slot`).
 
 ### Detection
 
 **Wired to one object.** `PrinterDiscovery::parse_objects()` sets `has_snapmaker_` when
 the Klipper object list contains `filament_detect` — unique to U1 firmware
-(`include/printer_discovery.h#parse_objects`). Registration order matters: a real aftermarket
+(`src/printer/printer_discovery_parse.cpp#parse_objects`). Registration order matters: a real aftermarket
 MMU (AFC, Happy Hare, …) wins even on U1 hardware that also reports
 `filament_detect`; the Snapmaker backend is the fallback for a stock U1 with no MMU,
-and a bare `toolchanger` object alone is not enough (`include/printer_discovery.h#parse_objects`).
+and a bare `toolchanger` object alone is not enough (`src/printer/printer_discovery_parse.cpp#parse_objects`).
 
 `AmsType::ACE` is the one exception to that precedence. An `ace` object beside
 `filament_detect` is [multiACE](FILAMENT_BACKEND_ACE.md), whose slots are nested per unit
@@ -93,13 +92,21 @@ its AFC backend.
 
 ### Status the Backend Reads
 
-The subscription is the standing whole-frame `notify_status_update` hook every
-`AmsSubscriptionBackend` gets (`src/printer/ams_subscription_backend.cpp#start`); the
-parse keys off whatever objects the frame carries:
+The backend reads the standing whole-frame `notify_status_update` hook every
+`AmsSubscriptionBackend` gets (`src/printer/ams_subscription_backend.cpp#start`), and the
+parse keys off whatever objects the frame carries. What the frames carry is what
+`AmsBackendSnapmaker::required_status_objects` asks for
+(`src/printer/ams_backend_snapmaker.cpp#required_status_objects`),
+merged by discovery onto its own map. For each extruder that adds `state`, `park_pin`,
+`active_pin` and `activating_move` to the heater and nozzle fields discovery already
+subscribes, never the whole object, which would stream every internal field on each
+temperature tick. `extruder_offset` comes from a one-shot `objects.query` in the nozzle
+offset flow; `switch_count`, `retry_count` and `error_count` parse when a frame carries
+them, but nothing reads them and they are not subscribed.
 
 | Klipper object | Fields used | Meaning |
 |----------------|-------------|---------|
-| `extruder`, `extruder1`-`extruder3` | `state`, `park_pin`, `active_pin`, `activating_move`, `extruder_offset`, `switch_count`, `retry_count`, `error_count` | Per-tool toolchanger state (`ExtruderToolState`) |
+| `extruder`, `extruder1`-`extruder3` | `state`, `park_pin`, `active_pin`, `activating_move`, `extruder_offset`, `switch_count`, `retry_count`, `error_count`, `nozzle_diameter`, `nozzle_volume_type` | Per-tool toolchanger state and fitted nozzle (`ExtruderToolState`) |
 | `toolhead` | `extruder` | Which extruder the carriage holds — authority for the active tool |
 | `filament_detect` | `info` (per-channel RFID array), `state` (`[int x4]`) | Spool metadata per channel; `state` is the entrance/tag reading, which reads 0 once filament is fed through to the toolhead — it is not a lane-presence signal |
 | `filament_feed left` / `filament_feed right` | per-`extruder{N}`: `filament_detected`, `channel_state`, `channel_error` | Port/buffer presence, the feed state machine, per-channel errors |
@@ -120,8 +127,8 @@ The active tool is detected from extruder pin state or `toolhead.extruder`, and
 
 | Tag field | Maps to | Notes |
 |-----------|---------|-------|
-| `MAIN_TYPE` | `material` | e.g. "PLA", "PETG"; `"NONE"` skips the whole slot's RFID apply |
-| `SUB_TYPE` | `spool_name` | Snapmaker product line, e.g. "SnapSpeed" |
+| `MAIN_TYPE` | `material` | e.g. "PLA", "PETG"; `"NONE"` skips the whole slot's RFID apply, and with `SUB_TYPE` also absent or `NONE` drops the lane's vendor-cache record |
+| `SUB_TYPE` | `spool_name` | Snapmaker product line, e.g. "SnapSpeed"; blank beside a brand other than Snapmaker or empty, where it is firmware's placeholder |
 | `MANUFACTURER` (fallback `VENDOR`) | `brand` | |
 | `ARGB_COLOR` | `color_rgb` | masked to the low 24 bits |
 | `HOTEND_MIN_TEMP` / `HOTEND_MAX_TEMP` / `BED_TEMP` | `nozzle_temp_min` / `nozzle_temp_max` / `bed_temp` | |
@@ -131,14 +138,44 @@ The active tool is detected from extruder pin state or `toolhead.extruder`, and
 The RFID tag exposes no color *name* — `color_name` stays firmware-unset and is
 user-editable only. `SUB_TYPE` is recognized as a product line only when it matches one
 of eight known literals ("Basic", "Matte", "SnapSpeed", "Silk", "Support", "HF", "95A",
-"95A HF"); a free-form user `spool_name` is never round-tripped to firmware as a
-SUB_TYPE (`src/printer/ams_backend_snapmaker.cpp`, `src/printer/ams_backend_snapmaker.cpp#apply_user_edit`).
+"95A HF"), and those lines name Snapmaker spools: a free-form user `spool_name` is never
+round-tripped to firmware as a SUB_TYPE, and neither is a product line beside another
+vendor's brand: `build_filament_config_gcode` writes `Basic` instead
+(`src/printer/ams_backend_snapmaker.cpp#build_filament_config_gcode`). Nothing this backend
+sends reaches `filament_detect.info`, so whatever the reader reports there is the tag's
+(`src/printer/ams_backend_snapmaker.cpp#apply_rfid_entry_locked`). Every path that names
+the spool from the tag (the read itself, a user clear, a swap-detected clear) goes
+through `tag_spool_name`, which blanks a known product line beside a non-Snapmaker brand:
+`build_filament_config_gcode` writes `Basic` for any slot that names no product line, so
+"Generic" + "Basic" names no line.
+The vendor-cache record mirrors `filament_detect.info`, so an entry that names no tag
+(`MAIN_TYPE` NONE, `SUB_TYPE` absent or NONE) drops it: a clear then cannot restate the
+product line, material, brand or colour of a tag the reader no longer reports. A slot
+field still holding the dropped record's value falls back to what `print_task_config`
+last said for that head, or blank/default where it never spoke; the tag's nozzle and
+bed temperatures and spool weight go back to SlotInfo's defaults, unless the lane holds a
+user's declaration or a bound Spoolman spool. A field something else has written since stays. A `print_task_config` `filament_type` of `NONE` or empty is no
+material, never the literal. A repeat of the same silence finds nothing to drop and reports
+no change (`src/printer/ams_backend_snapmaker.cpp#retract_tag_reading_locked`).
 
 Every row above is code-verified against `parse_rfid_info()` and the apply loop
 (`src/printer/snapmaker_status_parse.cpp#parse_rfid_info`, `src/printer/ams_backend_snapmaker.cpp#apply_rfid_entry_locked`): tag identity rides
 `filament_detect.info[ch].CARD_UID`, and a `MAIN_TYPE == "NONE"` tag skips the field
-apply while its UID is still captured for swap detection (`:1173-1182`). Physical reads
-from real RFID spools remain rig-pending; code-verified is not field-verified.
+apply (dropping the cached reading, above) while its UID is still captured for swap
+detection (`src/printer/ams_backend_snapmaker.cpp#apply_rfid_entry_locked`). Physical
+reads from real RFID spools remain rig-pending; code-verified is not field-verified. In
+particular, a reader that is disabled, or a restart that does not re-read while a tagged
+spool stays loaded, reports `NONE` for that spool: the lane then drops its spool name,
+temperatures and weight, and material, brand and colour fall back to
+`print_task_config`.
+
+**Tag reading.** `tag_reading()` answers the channel's last entry that a real card stands
+behind (`has_card`, a nonzero `CARD_UID`): the vendor-cache fields, the temperatures and
+weight the tag states (a `0` is one it left out), and the multi-colour from `COLOR_NUMS`
+and `RGB_1..RGB_5` as `#RRGGBB,#RRGGBB`. A filled entry with no card was written over the
+API, not read off a spool, and is no reading. The multi-colour is laid onto
+`SlotInfo::multi_color_hexes` only while the lane declares no colour, so a colour the user
+picks survives the next read (`src/printer/ams_backend_snapmaker.cpp#record_tag_reading_locked`).
 
 ### Commands the Backend Emits
 
@@ -150,8 +187,130 @@ from real RFID spools remain rig-pending; code-verified is not field-verified.
 | `T<n>` | Tool change / slot select (`do_change_tool`, `:532-538`) |
 | `SET_PRINT_EXTRUDER_MAP CONFIG_EXTRUDER=<l> MAP_EXTRUDER=<p>` | Pre-print logical->physical remap (`build_preprint_gcode`, `:1887-1889`) |
 | `SET_PRINT_USED_EXTRUDERS EXTRUDERS=<csv>` | Pre-print feed gating — always sent, remap or not (`src/printer/ams_backend_snapmaker.cpp#build_preprint_gcode`) |
+| `SET_PRINT_PREFERENCES END_UNLOAD_FILAMENT=[...]` | The saved unload-at-end choice, ahead of every print start (`src/printer/ams_backend_snapmaker.cpp#end_unload_gcode`; see [`SET_PRINT_PREFERENCES`](#set_print_preferences)) |
 | `AUTO_FEEDING_BATCH ACTION=START / DOING EXTRUDER=<n> / END` | Batch load/unload when the firmware macro is present (see Batch Load/Unload) |
-| `POST /printer/filament_detect/set` | Slot-metadata writeback (paxx12 Extended Firmware REST, `:854-924`) |
+| `SET_PRINT_FILAMENT_CONFIG CONFIG_EXTRUDER=<head> VENDOR=… FILAMENT_TYPE=… FILAMENT_SUBTYPE=…` + `FILAMENT_COLOR_RGBA=…` | The head's `print_task_config` record, which RESUME requires (below) |
+| `FEED_AUTO MODULE=<left\|right> CHANNEL=<0\|1> AUTO=<0\|1>` | A head's Auto loading, from its row (`src/printer/ams_backend_snapmaker.cpp#build_preference_gcode`; see [Auto Loading](#auto-loading)) |
+| JSON-RPC `printer.control.nozzle_properties` `{extruder, diameter \| volume_type}` | A head's fitted nozzle, from the Toolhead settings overlay (`src/printer/ams_backend_snapmaker.cpp#send_nozzle_change`; see [Fitted Nozzles](#fitted-nozzles)) |
+
+The firmware refuses RESUME with `e<N> not edit filament` while a head the task uses has
+no `print_task_config.filament_type`. An RFID spool or `SET_PRINT_FILAMENT_CONFIG` fills it.
+
+A user edit writes the head's record with `SET_PRINT_FILAMENT_CONFIG`, the command the stock
+screen sends, which leaves `filament_official` False. Only the lines that differ go out:
+the identity line when the record names a different type, vendor or subtype, the colour
+line when it names a different colour, both when the record has not been seen and the edit
+declared a material, nothing when it already agrees, since every send runs `FLOW_RESET_K`
+on the head. VENDOR is `Snapmaker` or `Generic`, FILAMENT_SUBTYPE a known product line or
+`Basic` (`src/printer/ams_backend_snapmaker.cpp#write_task_filament_record`).
+
+The firmware forgets a head's record whenever filament leaves its toolhead. The
+toolhead switch's remove event (an unload, unload-at-end, a runout), and a feeder port
+that empties while the toolhead holds nothing, call `filament_detect`'s
+`request_clear_filament_info`, which resets the head's `print_task_config` record to
+`NONE` / `FFFFFFFF` without a log line. A
+tagless spool resting in the feeder after an unload-at-end therefore reads `NONE` to
+every other client while its lane record still names it. The backend writes the lane
+record's type and colour back when the firmware's record reads unset, the lane record holds a
+type and names the spool (a link, brand or name, which only an edit or a Spoolman link puts
+there; a record that only copied the firmware's type is not written back, since every write
+resets the head's flow calibration), the port or
+the nozzle latch holds filament, no spool has gone into the port since the declaration,
+no feed is moving the head, and the heads are free (the same hold as an edit). It sends
+once per drop: the record naming a type re-arms it, and an edit's own write counts as the
+restore until the firmware echoes it. A clear the firmware queued before the write
+(the toolhead switches' remove events at a print's end) can land just after it, inside one
+status tick, so the record never reads the write: one still unset 5 seconds after it went
+out is written again, three writes per drop at most. A spool inserted after the declaration is one
+nobody has named, so it waits for the next edit
+(`src/printer/ams_backend_snapmaker.cpp#record_restores_locked`).
+
+The Extended Firmware's `POST /printer/filament_detect/set` is not used. It fills the same
+record, but it also sets `filament_official` True for the head (measured on a rig: the flag
+rises within a second of the HTTP 200, a plain `SET_PRINT_FILAMENT_CONFIG` is then refused
+with `official filament, not configurable!`, and `FORCE=1` clears it), and nothing the
+endpoint accepts clears the flag. The `filament_detect.info` entry it also writes is read by
+nothing on the machine but the endpoint itself and spoollink (which looks only at
+`CARD_UID` and `CARD_EVENT_TIME`); the stock screen and OrcaSlicer read identity from
+`print_task_config`, and OrcaSlicer takes only `BED_TEMP` and `FIRST_LAYER_TEMP` from
+`filament_detect`. Temperatures from an edit live in `lane_data`.
+
+Every record write runs `FLOW_RESET_K` on its head, which resets its pressure advance,
+and the firmware never refuses one mid-print (Snapmaker's print_task_config.py,
+cmd_SET_PRINT_FILAMENT_CONFIG).
+An edit that would rewrite the record is refused, and the editor says so ("Printer is busy
+with a print"), while the print state (the backend's own `print_stats.state`, else the
+app's print job state) reads `printing`; while it reads `paused` and the firmware still
+holds a type for the head; while no print state has been read at all; and while the offset
+calibration holds the heads. The one paused edit that goes out is the runout reload: the
+firmware reset the head's record when the filament left, and the resume must write one
+before `RESUME` runs, so naming the new spool costs no reset the resume would not make.
+Nothing is held for later, so the lane never shows a type the firmware has not taken. An
+edit that leaves the record alone (a spool link, weights, a name) still saves
+(`src/printer/ams_backend_snapmaker.cpp#record_writes_held_locked`). A save the record
+already agrees with sends nothing, forced head or not. On an official head with no card
+behind it the write goes with FORCE=1 (both lines); on a head whose official flag a real
+tag backs, nothing is sent (`record_write_needs_force_locked`).
+
+**Lane identity.** Type, vendor, subtype and colour are the firmware's
+(`print_task_config`), filed as the lane's Firmware reading over the tag's
+(`src/printer/ams_backend_snapmaker.cpp#file_head_firmware_locked`): its type and colour.
+Its vendor (Snapmaker or the placeholder Generic) is a category, not the spool's brand, so
+the brand stays the tag's or the record's. It outranks the record, so a change from the stock screen or a slicer shows at
+once, and an edit stands as pending until it echoes. A record reset to `NONE` states
+nothing, and the tag's reading or the record shows. The `lane_data` record (`T<n>`, writer `helixscreen`) holds the
+spool id, name, brand, weights and temperatures from an edit, and copies type and colour
+from `print_task_config` (else the tag the reader names) on every frame for a head that
+holds filament, never from the painted slot, so it never names an edit still on its way
+(`src/printer/ams_backend_snapmaker.cpp#converge_lanes_locked`). Nothing is copied before
+the first record read lands. A head whose record the firmware reset to `NONE` is not
+copied: the record keeps the last type, which the write-back above restores (the
+write-back sends the record's type and colour).
+
+A head an earlier endpoint write left official is repaired once per session: official,
+its `filament_detect` entry filled with `CARD_UID` known to be no card, no card seen on
+the channel this session, and a record whose type (and colour, when both are known)
+matches the edit this session last wrote gets a `FORCE=1` rewrite of that edit. It waits for a
+`print_stats.state` the backend has read itself that is neither `printing` nor `paused`.
+An empty entry (what a reader that is off reports for a real spool), a real card, a
+record naming anything else, or a head this session wrote no edit to is never touched
+(`src/printer/ams_backend_snapmaker.cpp#official_flag_repairs_locked`).
+
+A filled entry with no card behind it was written over the API, not read off a spool, so
+it files no vendor-cache reading and retracts one an earlier tag left
+(`src/printer/ams_backend_snapmaker.cpp#apply_rfid_entry_locked`).
+
+**hw-verify:** what a `filament_detect/set` written by a 1.0.x build leaves on a head
+holding a real Snapmaker RFID spool is unmeasured. The endpoint builds the entry fresh
+from the POST body, which carried no `CARD_UID`, so the entry may read as filled with no
+card until the reader next reads the spool: a vendor-cache retraction, and an
+official-flag repair if the record matches the edit this session wrote and no card was seen this
+session. Needs a real RFID spool to check. A `SET_PRINT_FILAMENT_CONFIG` was measured on
+the rig to change `print_task_config` only, leaving `filament_detect.info` and
+`filament_official` untouched.
+
+`filament_official` therefore does not mean an RFID tag. The backend decides that from
+`filament_detect.info[ch].CARD_UID`: the firmware reports it either as a plain integer
+(`0` for no card, on every head of a rig with its reader off) or as a byte array. A nonzero
+integer or a nonzero byte is a real card; `0` or an all-zero array is known to be none (an
+untagged channel, an endpoint write, a reader that is off); an entry with no `CARD_UID` is
+unknown (`include/snapmaker_status_parse.h#SnapmakerRfidInfo`). A head with a real card is
+never written. A head that is official with no card is written with `FORCE=1`, which the
+firmware requires there; with the reader off a real Snapmaker spool also reads `0`, so its
+record is overwritten too. A head that is official with no card reading is left alone (`src/printer/ams_backend_snapmaker.cpp#record_write_needs_force_locked`).
+
+A record filled once can still be blank by the time a print pauses (a later firmware
+filament operation can clear it). `prepare_for_resume` classifies the pause first on every
+path, so a Terminal pause writes nothing. A pause that is not a runout then writes the same
+record, under the same card rule, for every used head whose record is blank while the slot
+knows its material and the record has been seen; each head goes out as its own request, in
+order, and a refused one does not stop the rest. The used heads are the union of
+`extruders_used` (which can read all false mid-print), the heads the task's snapshotted
+extruder map routes to, and the head paused on. A runout pause writes nothing: the user may
+have loaded a different spool, so the material remembered for the old one would be recorded
+against it, and the refeed runs alone. A head left blank gets RESUME's refusal, which
+`classify_error` explains by naming the head and saying it needs a material
+(`src/printer/ams_backend_snapmaker.cpp#resume_record_repairs_locked`).
 
 Why `AUTO_FEEDING ... LOAD=1` and not the obvious alternatives — the source records the
 trail (`src/printer/ams_backend_snapmaker.cpp#do_load_filament`): bare `T{n}` is a no-op when the target tool
@@ -166,14 +325,13 @@ ACE-Pro adapter, #974).
 
 ### Batch Load/Unload
 
-The U1 is the only backend whose sidebar offers multi-slot Load/Unload All: its `kTraits`
-sets `supports_batch_filament_ops` (`include/ams_backend_snapmaker.h#AmsBackendSnapmaker`;
-the default is false and no other backend sets it; the mock's Snapmaker persona copies the
-U1's `kTraits`). The sidebar opens
-`BatchFilamentModal` (`include/ui_batch_filament_modal.h`), which dispatches the whole ticked
-set in one call; `load_filament_batch()` / `unload_filament_batch()` route it through the shared
-`run_filament_op()` executor, so the operation bar, error surfacing and skip handling are the
-same as a single-slot op.
+The U1 answers `max_heads_per_filament_op()` 4 (`include/ams_backend_snapmaker.h#AmsBackendSnapmaker`;
+the default is 1, and the mock's Snapmaker persona answers the same). The sidebar's Load and
+Unload open the head picker (`BatchFilamentModal`, `include/ui_batch_filament_modal.h`) with
+up to four heads tickable; several ticked run as one call, where `load_filament_batch()` /
+`unload_filament_batch()` route through the shared `run_filament_op()` executor, so the
+operation bar, error surfacing and skip handling are the same as a single-slot op. One
+ticked head takes the per-slot path.
 
 `do_filament_batch()` (`src/printer/ams_backend_snapmaker.cpp#do_filament_batch`) builds one gcode
 script per batch in two shapes:
@@ -196,7 +354,7 @@ Two recovery paths keep a firmware batch from being stranded half-done:
   `ACTION=END` at connect when the `doing` interlock is set, no print is in flight, and no local
   batch is active (`filament_batch_in_flight() == false`).
 
-The batch's single RPC gets `slots.size() * BATCH_FEED_OP_TIMEOUT_MS` (150 s per head, the same
+The batch's single RPC gets `slots.size() * kBatchFeedOpTimeoutMs` (150 s per head, the same
 headroom one feed gets): a four-head cold batch heats every nozzle from ambient. The backend
 tracks the dispatched heads in its `BatchPlan`, whose cursor advances only as a head reaches the
 direction's terminal channel state; a head that hits a `*_fail` state clears the firmware batch
@@ -206,13 +364,19 @@ Not yet verified on hardware; both script shapes and both recovery paths are sou
 
 ### Per-Filament Load/Unload Temperatures
 
-The firmware can answer load and unload temperatures per spool identity. The provider table has
-one row for the U1: detect object `filament_parameters`, query `FILAMENT_PARA_GET_ALL_INFO`
-(`include/filament_temperature_source.h`). The response arrives as `// `-prefixed console lines
-carrying flat Python dict literals keyed `{vendor}_{main_type}_{sub_type}_{field}`;
-`helix::filament_temps` parses them into `FilamentTemperatures{load_c, unload_c}`.
-`capture_on_connect()` runs from the discovery sequence, and
-`lookup_filament_temperatures()` feeds the result into
+The firmware keeps load and unload temperatures per spool identity. The provider table has
+one row for the U1: detect object `filament_parameters`, files under the `config` root
+(`include/filament_temperature_source.h`). The firmware's `filament_parameters` module writes
+one JSON file per nozzle config into its snapmaker config dir, `snapmaker/filament_para_<nozzle>.json`
+for `standard_02`, `standard_04`, `standard_06`, `standard_08` and `high_flow_04`, once Klipper
+is ready, each a flat object keyed
+`{vendor}_{main_type}_{sub_type}_{field}`. `capture_on_connect()` runs as the
+`filament_temperatures` discovery step, downloads every file through `ITransfersAPI::download_file`,
+and publishes the merge of the files that parse as `FilamentTemperatures{load_c, unload_c}`;
+the 0.4 standard file leads, so its values win a leaf several files list. A missing or
+unparseable file is skipped, and with none readable nothing is published. It never sends
+`FILAMENT_PARA_GET_ALL_INFO`: that prints the same tables, about 43 KB, into every client's
+console. `lookup_filament_temperatures()` feeds the result into
 `ActiveMaterialProvider` as `result.firmware_temps`
 (`src/printer/active_material_provider.cpp`). The load temperature wins over the
 database-derived preheat when the firmware publishes one
@@ -237,7 +401,18 @@ conservative prefix/suffix fallback for unknown future states
   Feed and preload stops at Feed. UNLOAD uses 4 steps (Home -> Select -> Heat ->
   Retract). The Heat step shows a live nozzle temperature. The current index is published through the
   shared `ams_operation_phase` subject, which the sidebar consumes generically
-  (`src/printer/ams_backend_snapmaker.cpp`).
+  (`src/printer/ams_backend_snapmaker.cpp`). Two traits keep the bar on the right list:
+  `holds_optimistic_action`, because `channel_state` stays idle between the firmware
+  accepting `AUTO_FEEDING` and its first homing step, and `unloads_stand_alone`, because
+  an unload started anywhere else (Filament panel, batch picker, a macro) would otherwise
+  read as the first half of a swap and draw the 6-step load list. A single-head
+  `AUTO_FEEDING` blocks until the feed is over, so its answer ends the held action: OK
+  raises `kEventLoadComplete` / `kEventUnloadComplete`, an error raises `kEventError`,
+  and a timeout raises nothing (`src/printer/ams_backend_snapmaker.cpp#"dispatch_feed(std::string gcode, const char* complete_event"`).
+  That covers the loads `FEED_AUTO` declines with an OK and no frame; the ones visible in
+  the channel snapshot (already loaded, feeder not in automatic mode, motion sensor
+  disabled) are refused before sending
+  (`src/printer/ams_backend_snapmaker.cpp#do_load_filament`).
 - **The per-tool "loaded at toolhead" latch.** Set on `load_finish`; cleared on
   `unload_finish` / `wait_insert` / `preload_finish`; left unchanged on transient and
   fail states. This latch — not the motion sensor — is the authority for
@@ -254,6 +429,18 @@ conservative prefix/suffix fallback for unknown future states
   idle, and not the active feeder — the firmware reports `no_filament` for any empty
   feeder, which must not latch a spurious error modal on a deliberately unloaded head in a
   multi-color print (`src/printer/ams_backend_snapmaker.cpp#friendly_channel_error`, `1321-1354`).
+- **Resume refusal.** RESUME is refused while a used extruder's `filament_type` in
+  `print_task_config` is empty or `NONE` (a tagless third-party spool), with
+  `!! e<N> not edit filament`. `classify_error()` turns it, while paused or printing, into a
+  "Filament not set" modal naming the 1-based slot, with a lone OK: no single gcode fixes it,
+  and offering Resume would loop. It reaches the user only for a head whose material
+  HelixScreen does not know either, or after a runout: on any other pause
+  `prepare_for_resume` first writes the record of every used head the slot can answer for
+  (see "Commands the Backend Emits"). The event sets
+  `command_refusal`, so the resume caller's raw
+  "Failed to resume:" toast stands down for it and runs only if the explanation never
+  arrives (`RPC_ERROR_OWNERSHIP.md` § "A refusal the classifier explains";
+  `src/printer/ams_backend_snapmaker.cpp#classify_error`).
 - **`preload_finish` is terminal-for-latch but does not end the operation** — a re-unload
   of a staged feeder keeps that state while the nozzle heats, and dropping to Idle there
   killed the unload step display mid-heat (`src/printer/ams_backend_snapmaker.cpp#handle_status`).
@@ -287,6 +474,117 @@ recorded as live-verified (#991) is the `AUTO_FEEDING` command itself - it block
 (`src/printer/ams_backend_snapmaker.cpp#prepare_for_resume`, `:722-724`). The full chain - runout pause ->
 runout dialog -> refeed -> RESUME -> print continues - is **not field-tested**.
 
+**A failed load explains itself.** The feeder raises every load, unload and hand-feed failure
+as module 525 with the head as index and the failure point as code (`<klipper>/klippy/extras/filament_feed.py`
+sets `exception_code[ch]`: 10-15 preload, 30-35 reaching the head, 50-51 at the nozzle, 70
+unload, 90 hand feed). `include/snapmaker_exceptions.h#word_fault` gives the cause and fix
+for each code (the full map is in `docs/devel/printers/SNAPMAKER_U1_SUPPORT.md`), with a generic load failure for a code it does not know, and the backend
+(`src/printer/ams_backend_snapmaker.cpp#classify_coded_fault`) titles it with the head
+("Toolhead 1 didn't load"). During a print it is a dialog with the way on, Cancel Print
+and Close; idle, a toast with the same words. The feeder's status line meanwhile reads "Feeder N: Load failed"
+rather than the firmware's `channel_error` token.
+
+The way on is the failed operation again, on the fault's head, chosen by
+`snapmaker::feed_retry()` (`src/printer/snapmaker_exceptions.cpp#feed_retry`): **Load** for a
+preload, load or purge failure and for an unknown 525 code; **Unload** for a failed unload (70)
+and for filament already in the feed path (15), which has to come out first; **Open Filament**
+for the auto-feed setting (0), a hand feed (90) and a fault naming no head. Load and Unload are
+guided flows, not gcode: the action carries `guided_flow = kLoadLaneFlowId` / `kUnloadLaneFlowId`
+and `lane = <head>`, and `RecoveryModalPresenter` starts the flow's `start_on_lane(lane)`
+(`src/ui/filament/ui_guided_device_flow.cpp#register_recovery_flows`), which runs
+`execute_filament_load()` / `execute_filament_unload()`, the same executors as the Filament
+panel's buttons. The backend's own refusals (an already loaded head, a feeder out of automatic
+mode, Auto loading off, a disabled sensor) and its feed tracking therefore apply, and a load that runs for minutes reports
+through the feed's completion instead of timing out a raw gcode send. Cancel Print runs the
+`cancel_print` flow (the Stop button's confirmation).
+
+**A head whose load failed holds something.** A channel in `load_fail` whose lane still detects
+filament (`load_failed_into_head_locked()`) may have filament the feed pushed into the head,
+sometimes a broken stub the toolhead switch cannot see. `slot_filament_parked_in_toolhead()`
+(`src/printer/ams_backend_snapmaker.cpp#slot_filament_parked_in_toolhead`) answers true for it,
+so the Filament panel, the head picker and the unload executor offer Unload and Purge for that
+head. Load is unchanged.
+
+**The fault's text during a pause.** A load the user runs in a runout pause fails on its own head,
+which the runout's stop reason does not name. `AmsState` notes the stop reason standing when a
+filament operation starts during a pause (`track_pause_operation()`,
+`src/printer/ams_state.cpp#track_pause_operation`); a fault after that operation is the
+operation's, so `standing_fault_cause()` (`include/ams_standing_fault.h#standing_fault_cause`)
+gives no cause and the backend's own text shows ("Toolhead 4: Load failed"), or the recent `!!`
+line when the backend has none. The fault that caused the pause, and a new stop reason in the
+same pause, still take the stop reason. Operations already running when the pause began do not
+count as started in it.
+
+**A runout left over from an ended print.** The U1 keeps a head runout standing in
+`exception_manager` after the print it paused is cancelled, and replays it on every reconnect.
+`classify_coded_fault()` marks a runout with no job waiting as `ErrorEvent::leftover`, and
+`GcodeErrorRouter::process_line()` logs and drops it, so no later classifier shows it in the
+firmware's raw words. A job waits while `print_stats` reads printing or paused, or
+`pause_resume.is_paused` is set: `ClassifyContext::is_job_paused` carries `print_stats` paused,
+which Klipper reports before `pause_resume` while a PAUSE is still running, so a runout raised in
+that gap is not a leftover. A live idle runout is the filament sensor's own "Filament removed"
+notice.
+
+**Resume waits for a confirmed load.** `FEED_AUTO` answers OK without feeding when the
+port reads empty under `PRINTING=1`, and raises 525 (`extruder[N]: state: ..., error: ...!`)
+when its own test, `channel_state == load_finish` with `channel_error == ok`, fails at the
+end. The head presence switch reads present for filament that reached the toolhead and
+stopped short of the nozzle, so it vouches for nothing. A load that errors, times out, or
+answers OK with the feeder short of that test (the refeed, a Load from the filament panel),
+and a feeder frame naming a `*_fail` state or a channel_error fault from any source, mark
+the head's load unconfirmed for the current print. The refeed's OK can arrive before the
+frame naming `load_finish`, so it is judged on the head's next decisive frame (loaded with
+no error, or a failure; `load_finish` can land a frame before its error reads `ok`), or
+after 3 s without one. One refeed runs at a time: another Resume meanwhile is answered busy.
+A feeder still mid-load or mid-hand-feed on the head (a `load_*` or `manual_sta_*` state in
+progress, e.g. started from the printer's own screen) refuses Resume outright. While a head is marked, `prepare_for_resume` never reaches RESUME: on the head
+it resumes on it retries the refeed, and on another head the print uses (`extruders_used`)
+it refuses, since loading that head would leave it picked up when RESUME runs; a head the
+print does not use holds nothing. A Resume after a failed load is the
+dangerous action: `INNER_RESUME` extrudes 20 mm (`_CLIENT_EXTRUDE LENGTH=20`) into
+whatever jammed. The refusal names the head and points at the hardware ("Toolhead 2 (T1)
+didn't load. Check that its hotend is seated and do a test extrude before resuming."),
+with tapping Resume to retry the load as the way forward. Even with nothing marked, a head
+an automatic feeder serves whose feeder reports a failure runs the refeed first, the motion
+sensor's present reading notwithstanding. Settled states that are no failure resume as they
+are: `load_finish`, `unload_finish` (filament back at the feeder), `manual_sta_finish` (a hand
+load), `preload_finish`. The mark clears when that feeder reaches `load_finish`, or finishes a
+hand feed (`manual_sta_finish`), with no error, and when the print leaves printing/paused.
+A bare sensor reading never clears it: `FEED_AUTO` returns OK without feeding on an empty
+port, and filament stopped at the head switch reads present. For a head already loaded,
+`<klipper>/klippy/extras/filament_feed.py`'s `cmd_FEED_AUTO` returns OK at once when
+`channel_state` is `load_finish` and `channel_error` is `ok`, changing nothing and sending
+no frame, so the refeed judges it on the snapshot it already holds; a hand-loaded head
+(`manual_sta_finish`) is not that early return, and its own frame clears the mark before
+Resume refeeds anything. The marks live in the app: after the app restarts (not a websocket
+drop), a mark from an `AUTO_FEEDING` error or an OK with no `load_finish` is gone, and only
+a feeder still reporting a `*_fail` state or an error fault marks the head again. A restart
+from the beginning reads the file's tools from Moonraker's metadata, the tools cache and at
+most the footer's one range read (`FileRead::Footer`), never downloading the file: Orca's U1
+profile leaves `filament_weights` out of the metadata but writes `; filament used [g] = ...`
+per filament in the footer. A printer switch during that read drops the restart It survives a reconnect to a print still
+running, since the first print state a connection reads is no change of print, and the
+subscription's first frame marks any head whose feeder still reports a failure
+(`src/printer/ams_backend_snapmaker.cpp#mark_load_unconfirmed_locked`).
+
+**A print started without the task setup.** Orca's upload-and-print (Moonraker's
+`/server/files/upload` with `print=true`) and a Fluidd start reach the firmware as a plain
+`SDCARD_PRINT_FILE` with no parameters, so `extruders_used` stays all false: the firmware's
+prestart feed (`sm_print_auto_feed`), pre-extrude (`SM_PRINT_PREEXTRUDE_FILAMENT`), switch
+check and end-of-print unload (`SM_PRINT_END_AUTO_UNLOAD_FILAMENT`) all skip every head.
+`SET_PRINT_USED_EXTRUDERS` is refused while printing or paused (`id=531, code=16`), so it
+cannot be repaired mid-print. The stock screen says nothing about it, and with its heads
+loaded such a print runs fine. What fails is a head the print uses that is not loaded: the
+print pauses when it first needs it. So on a print's first printing frame the backend reads
+the file's tools (`FileStartFactsLoader`, footer at most) and, for each head they route to
+whose feeder reports it not loaded (`feeder_reports_loaded()` false, no load under way) and
+that the task does not name in `extruders_used` (the firmware loads those itself), raises
+one warning naming the head ("Toolhead 3 (T2) isn't loaded. The print will pause when it
+needs it."). Once per print per connection, on the
+first frame naming the print's state or file; after a restart that never left the print it
+waits for the frame naming the new file, so it reads the file that starts (a restart of the
+same file is not checked again); silent when every used head is loaded or the tools cannot be read (`src/printer/ams_backend_snapmaker.cpp#warn_unloaded_used_heads`).
+
 Related capability flags: `recovers_filament_on_resume() = true` (Resume re-feeds, so
 the runout dialog presents Resume as primary) and
 `should_suppress_idle_runout_modal() = true` (the U1 drives load/unload itself, so an
@@ -307,12 +605,12 @@ so the config must land before `PRINT_START`. `requires_preprint_send() = true` 
 **always-on, even with no remap**: `SET_PRINT_USED_EXTRUDERS` suppresses the spurious
 auto-feed of unused heads baked into every Orca-sliced file, which otherwise feeds an
 empty head and cancels the print on runout (`include/ams_backend_snapmaker.h#AmsBackendSnapmaker`,
-`src/ui/ui_print_start_controller.cpp#execute_print_start`).
+`src/ui/print/ui_print_start_controller.cpp#execute_print_start`).
 
 Send ordering is guaranteed on our side of the wire. Both start paths gate on
 `requires_preprint_send()` and hand the real start step to
-`send_snapmaker_preprint_then()` as its completion continuation, then `return` - the
-start cannot fire first (`src/ui/ui_print_start_controller.cpp#execute_print_start`, reprint
+`send_backend_preprint_then()` as its completion continuation, then `return` - the
+start cannot fire first (`src/ui/print/ui_print_start_controller.cpp#execute_print_start`, reprint
 `:454-471`). The built gcode goes out as a single `printer.gcode.script` JSON-RPC with a
 15 s timeout (`:355-404`, dispatched at `src/api/moonraker_api_controls.cpp#execute_gcode`); the
 print-start request is issued only from that request's success callback, and an error or
@@ -322,11 +620,18 @@ firmware-side: whether the ack means `print_task_config` is already mutated - an
 mutated - by the time the baked `PRINT_START` block executes. That stays in the config
 doc's "Still UNCERTAIN" list.
 
-`build_preprint_gcode(tools_used, remap)` is pure (no API access; unit-tested directly):
-one `SET_PRINT_EXTRUDER_MAP` per user remap entry, then one
+The routing half is the static `preprint_gcode(tools_used, remap)`, which is pure (no API
+access; unit-tested directly): one `SET_PRINT_EXTRUDER_MAP` per user remap entry, then one
 `SET_PRINT_USED_EXTRUDERS` with the deduplicated, ascending physical-head CSV resolved
 through the remap. Logical tools 4-31 without an explicit remap fall to head 0, matching
-the firmware's default map (`src/printer/ams_backend_snapmaker.cpp#build_preprint_gcode`). Full command
+the firmware's default map (`src/printer/ams_backend_snapmaker.cpp#preprint_gcode`).
+`build_preprint_gcode(tools_used, remap)` appends the per-print preferences to it, today
+the unload-at-end list (`end_unload_gcode()`), which needs no routing. So an empty
+`tools_used` still sends the preferences, and the two callers that have no routing use
+exactly that: a reprint with no recorded task map
+(`src/ui/print/ui_print_start_controller.cpp#reprint_impl`) and a restart from the beginning,
+which appends them after its `CANCEL_PRINT_BASE`
+(`src/ui/print/ui_resume_dispatch.cpp#restart_print_from_beginning`). Full command
 semantics — logical (0-31) vs physical (0-3) index rules, persistence behavior, the
 `filament_official` FORCE gate — live in
 [Firmware API: `print_task_config`](#firmware-api-print_task_config) below.
@@ -338,6 +643,22 @@ remaps happen per-print through the pre-print path above. Routing is not fixed �
 firmware's `extruder_map_table` holds the live logical-to-physical answer for the current
 print, and `get_tool_mapping()` publishes it (read-only; the write side is the pre-print
 gcode).
+
+**A reprint with no known routing.** A reprint replays the routing the backend saw the
+last print configured with (`last_print_tool_mapping()`). When it saw none (a slicer or
+Fluidd start, or the app restarted since), no map is written: an identity map is a wrong
+answer for a crossover print. The used heads still go out. `<klipper>/klippy/extras/print_task_config.py`'s
+`reset_print_info()` sets `extruder_map_table` back to its default at every print end
+(complete, cancel, error), so a print whose start writes no map runs tool n on head n, and
+`build_unrouted_preprint_gcode()` sends `SET_PRINT_USED_EXTRUDERS` for the file's tools at
+those heads, plus the unload choice (`print_routing_resets_to_identity()`). The file's tools
+come from `file_tools_used()` (scanned tools, else per-tool weights). Nothing goes when the
+tools cannot be read, or when the firmware's live map reads other than its default for a
+used tool (a map a start that never printed left behind). A file cannot set its own
+routing: `SET_PRINT_EXTRUDER_MAP`, `SET_PRINT_USED_EXTRUDERS` and
+`SET_PRINT_TASK_PARAMETERS` all refuse while `print_stats.state` is printing or paused
+(`id=531`), which is when a file's lines run
+(`src/ui/print/ui_print_start_controller.cpp#reprint_impl`).
 
 ### Slot Overrides and lane_data
 
@@ -354,33 +675,126 @@ observation only sets the baseline), then `mirror_firmware_to_lane_data()` under
 Because the UID is a hardware identifier the UI cannot write, this backend registers no
 expected-echo value with the fingerprint tracker — user edits can never masquerade as a
 hardware swap (`include/ams_backend_snapmaker.h#AmsBackendSnapmaker`). Clears preserve
-firmware-populated fields (`brand`, `spool_name`, `total_weight_g`) and reset only
-override-exclusive ones (`spoolman_*`, `remaining_weight_g`, `color_name`, catalog
-identity) (`src/printer/ams_backend_snapmaker.cpp#clear_override_fields`).
+firmware-populated fields (`brand`, `total_weight_g`) and reset override-exclusive ones
+(`spoolman_*`, `remaining_weight_g`, `color_name`, catalog identity)
+(`src/printer/ams_backend_snapmaker.cpp#clear_override_fields`); `spool_name` is reset to
+the product line the tag itself states, or blank.
 
-User edits round-trip to firmware through `POST /printer/filament_detect/set`
-(`channel` + `info` with `VENDOR`/`MAIN_TYPE`/`SUB_TYPE`/`RGB_1`/`ALPHA`/temps) — an
-Extended Firmware endpoint that 404s on stock firmware; the override still persists to
-`lane_data`, so HelixScreen's UI is correct either way
-(`src/printer/ams_backend_snapmaker.cpp#apply_user_edit`).
+User edits round-trip to firmware through `SET_PRINT_FILAMENT_CONFIG` (see "Commands the
+Backend Emits"); the override persists to `lane_data` whatever the firmware takes
+(`src/printer/ams_backend_snapmaker.cpp#apply_user_edit`), and a record the firmware
+later drops to `NONE` is written back from it while the spool stays in the lane.
 
 ### Capabilities
 
 | Feature | Supported | Notes |
 |---------|-----------|-------|
-| Endless Spool | `Unsupported` | No `get_endless_spool_capabilities()` override — base default |
+| Endless Spool | Once `print_task_config.auto_replenish_filament` is reported | The firmware's auto-replenish picks the backup head itself: `FirmwareManaged`, no per-slot backup, but switchable on/off (written with the print preferences' `AUTO_REPLENISH_FILAMENT=<0/1>`, `src/printer/ams_backend_snapmaker.cpp#get_endless_spool_capabilities`) |
 | Tool Mapping | Per-print only | Physical attachment fixed 1:1 and non-editable (`set_tool_mapping()` = `not_supported`); per-print ROUTING is set via `PrePrintSend` pre-print gcode and read back from `extruder_map_table` by `get_tool_mapping()` |
 | Bypass | No | `supports_bypass = false`; both entry points `not_supported` — no external spool on a toolchanger (`src/printer/ams_backend_snapmaker.cpp#AmsSubscriptionBackend`, `src/printer/ams_backend_snapmaker.cpp#enable_bypass`) |
 | Dryer | No | Not supported |
 | Recover / Reset / Cancel | No | All three return `not_supported` (`src/printer/ams_backend_snapmaker.cpp#recover`) |
 | Operation step bar | Yes | Firmware-driven per-direction steps via `ams_operation_phase`; Heat step live |
 | Homing and heating | Firmware | `FEED_AUTO` homes and sets its own nozzle target (`load_homing` / `load_heating`, `unload_homing` / `unload_heating`), so `delegates_homing_to_printer()` and `supports_auto_heat_on_load()` are true: no G28 and no UI preheat from us |
-| Batch load/unload | Yes | The only backend with `supports_batch_filament_ops() = true`; see Batch Load/Unload above |
+| Batch load/unload | Yes | `max_heads_per_filament_op()` = 4; see Batch Load/Unload above |
 | Per-slot loaded authority | Override | `slot_is_actively_loaded()` returns `status == LOADED` verbatim (hub table, `src/printer/ams_backend_snapmaker.cpp#slot_is_actively_loaded`) |
-| Path visualization | Yes | NOZZLE when the latch is set, OUTPUT when port/motion sensor still sees filament, NONE otherwise (`src/printer/ams_backend_snapmaker.cpp#get_slot_filament_segment`) |
+| Path visualization | Yes | NOZZLE when the latch is set or the toolhead switch reads filament, PREP when only the feeder's port sensor does (it is each lane's entry sensor, `slot_has_prep_sensor()`), OUTPUT when only an unreported toolhead switch's default says so, NONE otherwise (`src/printer/ams_backend_snapmaker.cpp#slot_segment_locked`). The system segment is the mounted tool's own lane, NONE with no tool on the carriage |
 | RFID | Yes | Per-channel tag read; UID change clears the slot override |
 | Spoolman | Fields only | `spoolman_id`/`spoolman_vendor_id` persist in slot overrides; no Snapmaker-specific Spoolman wiring exists in the backend |
+| Active spool switching | Firmware with SpoolLink, else HelixPrint | See below |
 | Mock mode | Yes | `HELIX_MOCK_AMS=snapmaker` (aliases `snapswap`, `u1`): 4 slots, PARALLEL, non-editable mapping ([MOCK_ENVIRONMENT_VARIABLES.md](MOCK_ENVIRONMENT_VARIABLES.md)) |
+
+### Active Spool and SpoolLink
+
+Moonraker charges filament to one active spool, so a four-head print is right only when the
+active spool follows the extruder. The paxx extended firmware's SpoolLink feature
+(`overlays/firmware-extended/38-feature-spoollink` in paxx12/SnapmakerU1-Extended-Firmware)
+does that itself: a Moonraker component `[spoollink]` plus a Klipper extra `[spoollink]`
+(webhook `spoollink/set`, macro `SET_SPOOL_ID`) that sets Moonraker's active spool on every
+extruder change. It is installed only while Spoolman is configured.
+
+HelixScreen reads a `spoollink` object in `printer.objects.list`, or a `[spoollink]` section in
+`configfile.settings`, as "the printer already switches spools"
+(`include/filament_accounting.h#printer_switches_active_spool`, from
+`PrinterDiscovery::has_spoollink()`). The filament accounting ownership rule then answers
+`printer`, and no HelixScreen path switches it: not the plugin, not the app's fallback, and not the lane-load sync (`active_spool_owner_now()`). On stock
+firmware the owner is `helix`: the plugin switches the active spool from `toolhead.extruder`
+with the spools linked to each head, when the user opted in (`HELIXPRINT_PLUGIN.md`, filament
+accounting). Either way the plugin's per-job spool record still counts what Moonraker charged.
+
+### Toolhead Offset Calibration
+
+The stock firmware's multi-toolhead offset calibration is the `snapmaker_nozzle_offset` guided flow, started from Controls > Calibration > Tool Offsets: `helix::tool_offset_calibration::resolve_procedure()` returns it as a `GuidedFlow` for a U1, so the generic entry opens it instead of the macro panel, with no beta gate. It is offered only when `snapmaker::nozzle_offset::supported()` finds `_EXTRUDER_OFFSET_ACTION_PRESTART`, `_EXTRUDER_OFFSET_ACTION_EXIT` and the five per-head hook macros for T0..T3 in the objects list (`include/snapmaker_nozzle_offset.h`); the Calibration tile is `moves_machine`, so it greys out while a print, running or paused, holds the printer.
+
+The commands are registered in Python by `ExtruderOffsetCalibration` in `<klipper>/klippy/extras/probe_inductance_coil.py` (status object `extruder_offset_calibration`), with no `desc=`, so they never appear in `printer.gcode.help`. Each `EXTRUDER_OFFSET_ACTION_<STEP>` is one blocking step that runs the matching `_EXTRUDER_OFFSET_ACTION_<STEP>[_Tn]` macro from `xyz_offset_calibration.cfg`. Every step but PRESTART refuses with coded fault `0003-0530-0000-0009` unless `machine_state_manager.main_state` is `XYZ_OFFSET_CALIBRATE`, which PRESTART enters and EXIT leaves. The stock screen (`/usr/bin/gui`, view source cali_extruders_offset.c) sequences them; its step table and its Next-button handler fix this order:
+
+| # | Command | Who waits |
+|---|---------|-----------|
+| 1 | `EXTRUDER_OFFSET_ACTION_PRESTART` | enters the state, cavity LED on, bed 55 C and all nozzles 140 C, `G28` |
+| 2 | per head n: `HEAT TOOL_ID=Tn` | heats to the loaded filament's print temperature minus 20 C (`HEAT_TEMP` overrides) |
+| 3 | `AUTO_CLEAN TOOL_ID=Tn SAFE_MOVE_Y_POS=250` | purges 30 mm (5 mm for soft filament) and wipes at the discard position |
+| 4 | `MANUAL_CLEAN TOOL_ID=Tn` | parks the head at X135 Y5 Z150 |
+| 5 | user brushes the hot nozzle, taps Next | stock text: "Clean the nozzle with the provided wire brush and maintain a clean docking position." |
+| 6 | `WAIT_COOL TOOL_ID=Tn TEMP=140` | fans on until the nozzle reaches probing temperature |
+| 7 | user removes the PEI sheet, taps Next | |
+| 8 | `DETECT_PLATE PRESENCE=0` | probes a solid and a hole point; fault `0003-0530-0000-0011` while the sheet is on (`screws_tilt::plate_still_on_bed`) |
+| 9 | per head n: `PROBE_CALIBRATE TOOL_ID=Tn` | `XYZ_OFFSET_CALIBRATE` against the bed's reference hole; the step that completes the fourth result runs `SAVE_RESULT FORCE_SAVE=0` itself |
+| 10 | `EXTRUDER_OFFSET_ACTION_EXIT` | heaters off, idle timeout restored, Z to 150, state back to IDLE |
+
+`snapmaker::nozzle_offset::Runner` walks that plan one RPC at a time. A plate refusal asks for the sheet again; any other failure sends EXIT and stops. A cancel sends EXIT once, after the webhook `printer.extruder_offset_calibration.probe_abort` when a probe pass is in flight, because a Klipper command blocks the queue until it ends and EXIT would wait behind it. The overlay (`ui_snapmaker_nozzle_offset_overlay`) cancels on `NavigateAway` only: a screensaver must not end a 20-minute run. After EXIT it reads each head's `extruder_offset` back for the result screen.
+
+**A run whose driver died.** The state lives in `machine_state_manager.main_state` (`MachineMainState.XYZ_OFFSET_CALIBRATE` = 2 in `<klipper>/klippy/extras/machine_state_manager.py`; IDLE is 0, SCREWS_TILT_ADJUST is 8). If HelixScreen exits mid-run, the firmware keeps the state, the heaters at the run's targets and the idle timeout at its pause value. `AmsBackendSnapmaker::on_started()` therefore calls `snapmaker::nozzle_offset::reconcile_on_connect()`: one fresh `objects.query` of `main_state` (the discovery subscription does not always carry the object), then one EXIT, logged, when the state is held and `run_live()` says no Runner in this process owns it. A websocket reconnect during a live run restarts the backend too, and the live check is what keeps the reconcile from ending that run. The decision is made when the query answers, not when it is sent. A firmware restart clears the state on its own, since `main_state` is not persisted.
+
+**A head with no filament.** Stock runs every step on all four heads regardless: the screen's controller calls HEAT and AUTO_CLEAN with fixed tool indices 0 to 3 and reads no filament sensor or `filament_detect` field anywhere in the offset calibration, and the macro purges `G1 E30` unconditionally (5 mm for soft filament). An empty head just turns its extruder over air. HelixScreen does the same. The heat target comes from the head's `print_task_config` filament record minus 20 C; how the firmware resolves an empty record there has not been checked on hardware.
+
+`EXTRUDER_OFFSET_ACTION_CHECK_TARGET_TEMP` is also called by the stock screen; where in the sequence is not established, and the flow works without it.
+
+Mock: the `snapmaker_u1` persona lists the hook macros, and `MoonrakerClientMock::simulate_nozzle_offset_calibration` answers each step after a beat, models the state gate, and moves the probed head's `extruder_offset`. `HELIX_MOCK_NOZZLE_CAL_PLATE_REFUSE=<n>` refuses the first n plate checks; `HELIX_MOCK_NOZZLE_CAL_FAIL=<n>` fails head n's probe.
+
+### Auto Loading
+
+Each feeder channel has an automatic mode, the stock screen's Settings > Print Preferences >
+Auto Loading toggle per toolhead. With it on, a spool pushed into the port is preloaded and
+`FEED_AUTO ... LOAD=1` feeds the head. With it off the firmware ignores the port, answers a load
+OK without feeding, and leaves that head out of auto-replenish (`<klipper>/klippy/extras/filament_feed.py`
+`_port_event_handler`, `cmd_FEED_AUTO`; `<klipper>/klippy/extras/print_task_config.py`). Each channel reports it as
+`disable_auto` in its `filament_feed left|right` entry.
+
+The only setter is `FEED_AUTO MODULE=<module> CHANNEL=<channel> AUTO=<0|1>`. It saves the
+mode to `<config>/snapmaker/<module>_filament_feed.json` (`SAVE=1` is the default), so it
+survives a reboot. It is refused unless the machine's main state is idle, printing, or an
+auto load or unload, and it waits behind a feed already running on the module's other channel.
+Turning it off sets the channel state to `none` unless the head is loaded, and turning it on
+sets `wait_insert` or `preload_finish`. The head's module and channel come from
+`gcode_macro _FILAMENT_FEED_VARIABLE` (`module_sequence`, `channel_sequence`), which HelixScreen
+subscribes when the printer has it. A head it does not state, or states unusably, takes the stock
+wiring: left/1, left/0, right/0, right/1 for heads 0 to 3 (`src/printer/snapmaker_feed_mode.cpp`).
+
+The Print Behavior section shows an **Auto loading** toggle per head whose feeder has reported
+`disable_auto`, and the rows open the section by themselves. A head whose feeder reports
+`module_exist: false` gets the row disabled with "No feeder attached", and a head mid-load or
+mid-unload gets it disabled until the feed ends. A load on a head with Auto loading off is refused
+before sending, naming the setting, and the head's Load offers the guided manual load with the
+same pointer (`do_load_filament`, `head_filament_ops`). The mock's U1 feeder takes the command and
+ignores `AUTO_FEEDING` loads on a head with it off; `HELIX_MOCK_AMS=multiace` answers both feeder
+sides in its query and subscribe, so the rows show from the start.
+
+What the stock screen sends for its toggle has not been captured; `FEED_AUTO ... AUTO=` is read
+from Snapmaker's open-source `u1-klipper`, where nothing else changes the mode. Not yet run on a U1.
+
+### Fitted Nozzles
+
+The U1's heads take swappable nozzles, and the firmware keeps each head's fitted nozzle outside `printer.cfg`: `PrinterExtruder.__init__` in `<klipper>/klippy/kinematics/extruder.py` loads a per-extruder file from the persistent Snapmaker config directory (`diameter`, `volume_type`; default 0.4 and `standard`) and lets it replace the config's `nozzle_diameter`. `get_status()` reports both as `nozzle_diameter` and `nozzle_volume_type` (`standard` or `high_flow`), while `configfile.settings` keeps the config's value, so a printer with a 0.2, two 0.4 High Flow and a 0.6 nozzle reads 0.4 four times there. The firmware's own check (`<klipper>/klippy/extras/print_task_config.py`, run only for the `SET_PRINT_TASK_PARAMETERS` Snapmaker's Orca writes) refuses a used head whose diameter differs (code 14) or whose file flow type differs while the head is not `high_flow` (code 19).
+
+HelixScreen subscribes both extruder fields for every printer (stock Klipper has neither and answers null), and the fit check prefers them to the config's (`src/printer/print_start_inputs.cpp#current_fit_machine`, `fit_machine_with_live_nozzles()`); the plugin queries the same fields before it checks a slicer's upload-and-print. The file's flow types come from Orca's `; nozzle_volume_type = Standard,High Flow,...` config comment, else from the `filament_volume_type` list Snapmaker's Moonraker adds to the metadata, beside `nozzle_diameter_list`. File tool i is compared with head i; a Filament Mapping remap is not followed. The mock persona reports 0.4 mm `standard` on all four heads.
+
+#### Changing a Head's Nozzle
+
+The firmware takes a nozzle change through the webhook `control/nozzle_properties` (`_handle_control_nozzle_properties` in `<klipper>/klippy/kinematics/extruder.py`), which Moonraker proxies as `printer.control.nozzle_properties` with `{"extruder": <head>, "diameter": <mm>, "volume_type": "standard" | "high_flow"}`. `diameter` is required even to change only the flow type: without it the handler's `get_float` fails and the call is refused with `float() argument must be a string or a real number, not 'NoneType'`. `volume_type` is optional. It refuses while `print_stats.state` is `printing` or `paused`, and accepts only the diameters 0.2, 0.4, 0.6 and 0.8 and the two flow types, compared exactly. A refusal is not a JSON-RPC error: the reply is a successful one whose result is `{"state": "error", "message": "..."}`, so `{"state": "success"}` is the only answer that means the change was made. Setting 0.2 mm on a head whose loaded filament the firmware will not print through that nozzle clears the head's `print_task_config` filament info (`_set_nozzle_diameter`, `FilamentParameters.is_allow_to_print` in `<klipper>/klippy/extras/filament_parameters.py`: a type starting `PA` or `PC`, TPU, PVA, PEBA, any `-CF` or `-GF` type, or the Glow, Marble, Wood, Starlight and Aero sub-types). The firmware has High Flow parameters only for 0.4 mm: `FilamentParameters` uses the standard table at every other diameter, whatever the flow type says.
+
+The **Toolhead settings** overlay (Settings > Printing > Toolhead, also a row in the Multi-Filament settings; `src/ui/settings/ui_settings_toolhead.cpp`) shows a card per head with a **Nozzle size** dropdown of the firmware's list and a **Flow type** dropdown. The card never names the firmware: `helix::nozzle_size` (`src/printer/nozzle_size.cpp`) reports the head as a vendor-call head with `flow_variants`, and `plan_change()` / `plan_flow_change()` build the call from `snapmaker::nozzle::change_params`. The overlay executes a vendor plan through `AmsBackend::change_nozzle()`, which `AmsBackendSnapmaker` sends in `send_nozzle_change`. The rows are disabled while a print is printing or paused, a plan is refused with "Finish or cancel the print first", and the flow type is read-only with "High Flow needs a 0.4 mm nozzle" on any other diameter, unless the head is on High Flow and needs to leave it. A change away from 0.4 mm sets a High Flow head back to standard (`snapmaker::nozzle::flow_selectable`, `change_params` in `src/printer/snapmaker_nozzle_properties.cpp`). Every change names a diameter, the head's own for a flow change, and a pick of the reported value sends nothing. The 0.2 mm option asks for confirmation first (`nozzle_size::confirm_message`). The reply is read by `snapmaker::nozzle::read_reply`; a refusal, an unrecognised reply or a failed send shows "Nozzle not changed: ...", no answer shows a timeout, and a head with a change out takes no second one. An accepted change moves the card when the firmware's extruder status update arrives.
+
+Mock: `MoonrakerClientMock::set_nozzle_properties` keeps the firmware's checks and their order (a call with no diameter is refused, and a bad flow type is refused after a good diameter in the same call is already applied, as the firmware does in memory), stores the result per head, pushes it as an extruder status update and reports it in the objects query. It does not model the 0.2 mm filament-info reset. Other personas answer "Method not found".
 
 ### Key Files
 
@@ -388,15 +802,18 @@ Extended Firmware endpoint that 404s on stock firmware; the override still persi
 |------|---------|
 | `include/ams_backend_snapmaker.h` | Backend class, `ExtruderToolState` / `SnapmakerRfidInfo`, capability overrides, per-slot state arrays |
 | `src/printer/ams_backend_snapmaker.cpp` | Full implementation: status parse, channel_state table, gcode, overrides, pre-print builder |
-| `include/printer_discovery.h` | `filament_detect` detection + registration order (MMU wins over stock U1) |
+| `src/printer/printer_discovery_parse.cpp` | `filament_detect` detection + registration order (MMU wins over stock U1) |
 | `include/snapmaker_resume.h` + `src/printer/snapmaker_resume.cpp` | Terminal-pause matchers (dirty bed vs runout) and coded-error `msg` extraction |
+| `include/snapmaker_nozzle_offset.h` + `src/printer/snapmaker_nozzle_offset.cpp` | Toolhead offset calibration: capability check, step plan, `Runner` |
+| `include/ui_snapmaker_nozzle_offset_overlay.h` + `src/ui/calibration/ui_snapmaker_nozzle_offset_overlay.cpp` | The guided flow's overlay, registered by `src/ui/filament/ui_snapmaker_device_flows.cpp` |
 | `include/batch_feed_reconcile.h` | Connect-time cleanup of a firmware batch left in the `doing` state |
-| `include/snapmaker_print_preferences.h` | `PrintPreferences` read/write model for the firmware prefs surfaced as device actions |
+| `include/snapmaker_print_preferences.h` | `PrintPreferences` read/write model for the firmware prefs surfaced as device actions, plus each head's `filament_soft` |
+| `include/snapmaker_nozzle_properties.h` + `src/printer/snapmaker_nozzle_properties.cpp` | The Nozzle rows' options, the `nozzle_properties` params a pick sends, and the reading of its reply |
 | `include/filament_temperature_source.h` + `src/printer/filament_temperature_source.cpp` | Per-filament load/unload temperature capture (see above) |
 | [Firmware API: `print_task_config`](#firmware-api-print_task_config) | The firmware-native remap/feed-gate API this backend's pre-print path emits, in this file |
-| `tests/unit/test_ams_backend_snapmaker.cpp` | 54 cases: parsers, status handling, latch, overrides |
-| `tests/unit/test_snapmaker_preprint_gcode.cpp` | 8 cases: the pure `build_preprint_gcode` builder |
-| `tests/unit/test_snapmaker_resume.cpp` | 4 cases: pause classification / resume prep |
+| `tests/unit/test_ams_backend_snapmaker.cpp` and its numbered parts, from `tests/unit/test_ams_backend_snapmaker_2.cpp` to `tests/unit/test_ams_backend_snapmaker_4.cpp` (one file split in its own order; their fixtures in `tests/test_helpers/snapmaker_test_fixtures.h`) | Parsers, status handling, latch, overrides |
+| `tests/unit/test_snapmaker_preprint_gcode.cpp` | The pure `build_preprint_gcode` builder |
+| `tests/unit/test_snapmaker_resume.cpp` | Pause classification / resume prep |
 
 ### Follow-up Work
 
@@ -405,6 +822,11 @@ Extended Firmware endpoint that 404s on stock firmware; the override still persi
    (#991, firmware 20260608) cover the `AUTO_FEEDING` load/unload commands and pause
    classification, not the RFID read path, the resume-after-runout chain, or the
    pre-print send timing.
+   Open checks for the filament record: does the official-flag repair's log line
+   ("flagged official with no card behind it") appear at an idle start? It depends on
+   the backend seeing `print_stats` in the initial status frame; without it the repair
+   waits for the next print-state change. And a save held across a print should
+   write once at `complete`/`standby`, not at a runout pause.
 2. `is_stuck_motion_sensor_runout()` has no caller — revive when a verifiable
    "filament at the gear" signal exists (`src/printer/ams_backend_snapmaker.cpp`). Checked
    2026-08-21: the status model carries **no dedicated feeder/gear-presence field** -
@@ -428,12 +850,15 @@ Extended Firmware endpoint that 404s on stock firmware; the override still persi
    the baked `PRINT_START` block runs — flagged in
    [Firmware API: `print_task_config`](#firmware-api-print_task_config) § "Still
    UNCERTAIN".
-4. The `prepare_for_resume` doc comment in `include/ams_backend_snapmaker.h#AmsBackendSnapmaker`
-   still describes the retired sensor-disable chain; the implementation drives
-   `AUTO_FEEDING` (see Runout and Resume above). Comment is stale, code is right.
-5. Batch load/unload (both script shapes, the dispatch-id END recovery, and
+4. Batch load/unload (both script shapes, the dispatch-id END recovery, and
    `batch_feed_reconcile`) and the per-filament temperature capture are source-derived only -
    none of it has run on the rig yet.
+5. The Nozzle rows are source-derived and mock-tested only: the reply shape through
+   Moonraker's proxy, the refusal while printing, and the extruder status update after a
+   change have not been checked on the rig.
+6. The extruder toolchanger fields (`state`, `park_pin`, `active_pin`, `activating_move`)
+   are subscribed from source and mock tests only: no frame sequence across a real tool
+   change or park has been captured on the rig.
 
 ---
 
@@ -594,17 +1019,48 @@ END_LED_TURN_OFF=<0/1>  END_UNLOAD_FILAMENT=<python-list-literal>  FORCE=<0/1>
 - During `printing`/`paused`, setting `BED_LEVEL`/`FLOW_CALIBRATE`/`SHAPER_CALIBRATE`/`TIME_LAPSE_CAMERA`/`END_UNLOAD_FILAMENT`
   is rejected (id 531, code 16) **unless** `FORCE=1`. The replenish/entangle/LED prefs are always allowed.
 - `END_UNLOAD_FILAMENT` is parsed with `ast.literal_eval` and must be a Python list (e.g. `[1,0,1,0]`).
+- The values are stored in `<printer_data>/config/snapmaker/print_task.json` on the printer and survive a
+  reboot. When a print ends, `reset_print_info()` clears `flow_calibrate`, `auto_bed_leveling`,
+  `time_lapse_camera` and `end_unload_filament`, but **not** `shaper_calibrate`: a 1 written once
+  stays stored for every print after it.
+
+**Input shaping is never a pre-print option in HelixScreen**, and HelixScreen never sends
+`SHAPER_CALIBRATE`. The firmware stores the field and keeps it across prints, but nothing on the
+printer consumes it: no macro (`PRINT_START` included) and no klippy extra other than
+the `print_task_config` module, which only sets it, reads `shaper_calibrate`. Bed leveling, flow
+calibration and timelapse are the U1's pre-print toggles, each sending its own
+`SET_PRINT_PREFERENCES` line whether on or off.
 
 HelixScreen surfaces the filament-side subset of these prefs as device actions in the printer's
-settings: `get_device_sections()` publishes one "Print Behaviour" section and
+settings: `get_device_sections()` publishes one "Print Behavior" section (`print_prefs`) and
 `get_device_actions()` one row per pref the firmware has actually reported
 (`src/printer/ams_backend_snapmaker.cpp#get_device_actions`) - auto-replenish, replenish-ignores-colour,
 tangle detect, tangle sensitivity (dropdown low/medium/high), end-of-print LED, and one
-"Unload at end" toggle per tool. A pref with no reported value renders no row at all: a toggle
-whose state is unknown would render off and invite "changing" it to its own value. Toggles are
-written back through `build_preference_gcode()`, which emits `SET_PRINT_PREFERENCES` with only the
-changed parameter (omitted parameters keep their firmware value); the per-tool unload toggles are
-always written as the whole `END_UNLOAD_FILAMENT` list.
+"Unload at end" toggle per toolhead, carrying its `tool_index` so the UI names it ("Unload at end - Toolhead 1 (T0)"). A pref with no reported value
+renders no row at all: a toggle whose state is unknown would render off and invite "changing" it
+to its own value. Toggles are written back through `build_preference_gcode()`, which emits
+`SET_PRINT_PREFERENCES` with only the changed parameter (omitted parameters keep their firmware
+value).
+
+**Unload at end is HelixScreen's setting, not the firmware's.** The firmware clears
+`end_unload_filament` when every print ends, and its echo of the list lags a tap behind, so
+neither can be the record of the user's choice. The record is the per-printer setting
+`ams/end_of_print_unload_tools`, a bitmask with bit N for tool N
+(`include/settings_manager.h#get_end_of_print_unload_tools`). The toggles read it, and a toggle
+writes it first and then sends the whole `END_UNLOAD_FILAMENT` list built from it
+(`src/printer/ams_backend_snapmaker.cpp#do_execute_device_action`). While printing or paused the
+firmware refuses that list without `FORCE=1`, which a toggle never passes, so the send is skipped and the
+saved choice goes out with the next start. Every print start from this screen carries the list through
+`build_preprint_gcode()` (above). A print some other client started gets it through
+`standing_print_gcode()`, the same list with `FORCE=1`, sent just after the job starts by the
+HelixPrint plugin's `print_hooks` feature or by the screen (`include/standing_print_options.h`).
+That forced write mid-print has not been checked on hardware.
+
+A head whose `filament_soft` is set (TPU and the like) is never unloaded: the firmware's
+`SM_PRINT_END_AUTO_UNLOAD_FILAMENT` skips it, as the stock screen does. Its toggle is disabled
+with "Soft filament is never unloaded", reads off whatever is saved, and refuses to be turned on.
+The list still carries the saved bit for that head and leaves the skip to the firmware, so the
+choice reads on again once the head holds rigid filament.
 
 #### `SET_PRINT_TASK_PARAMETERS` — the bulk one-shot
 The "do everything" command. Accepts a superset:
@@ -639,6 +1095,142 @@ FILAMENT_USED_G  FILAMENT_USED_MM
   own live-remap-on-runout path and is the clearest proof the map is the routing authority.
 - `INNER_PRINT_END` — sets `is_exec_print_end_action=True`.
 
+##### Continuing a runout on another head
+
+The firmware takes no tool map while paused and has no "resume on head N", so HelixScreen
+steers its Auto-Replenish instead (`src/printer/runout_other_head.cpp#u1_plan`). Auto-Replenish
+first checks whether the runout head itself can still be fed (feeder present, Auto loading on,
+filament at the port, runout sensor enabled); if so it resumes on that head and never looks
+further, so no other head is offered then. Otherwise it compares each candidate head's vendor,
+type, subtype and `filament_color_multi` exactly against `filament_info_backup` for the empty
+head, and `SET_PRINT_FILAMENT_CONFIG` on a head refreshes that backup (`backup_filament_info`).
+The plan therefore writes the chosen head's record onto the empty head (multi-colour form, the
+vendor always quoted, `FORCE=1`), then sends `INNER_AUTO_REPLENISH_FILAMENT EXTRUDER=<empty>`,
+wrapped in `AUTO_REPLENISH_FILAMENT=1` and back to `0` when the switch was off. While the
+switch state is unreported nothing is offered. The firmware walks the heads in index order and
+takes the first that its feeder loaded, whose nozzle diameter and volume type match and whose
+record matches exactly, so a lower head holding the identical spool record wins over the choice.
+The plan names that head (`continues_on`), passing over only a head whose nozzle is known to
+differ: the firmware knows every nozzle, HelixScreen sometimes does not.
+
+Nothing is offered or sent while the firmware is busy inside the pause:
+`machine_state_manager.action_code` other than IDLE (0) while paused, which INNER_RESUME holds at
+PRINT_RESUMING (130) or PRINT_REPLENISHING (131) through its heat, purge and clean, and which
+`RESUME` itself refuses. The firmware's own Auto-Replenish runs in that window. A routing that
+already moved every logical tool off the runout head counts the same, since its map write lands
+before the action code is set.
+
+The chooser's own material check is stricter than the shared Endless Spool rule: a material the
+filament database does not know, on either side, is not eligible, and a different type or
+subtype in the same group (PLA Silk for PLA Matte) is eligible with a warning that names both.
+The new head prints at the runout head's `last_extruder_temp`, not its own. A head whose record
+the plan cannot write (an unsafe vendor, an 8-character `RRGGBBAA` color as `FILAMENT_COLOR=`
+stores it, more than five colors) and every head while another one is active are listed with
+the reason, never as a tap that does nothing.
+
+`filament_info_backup` is not in the firmware's status, and by the frame reporting the pause the
+runout head's published record already reads `NONE` (`filament_exist` false). So the backend keeps
+each head's last record that named a filament while the print ran, freezes it when the pause
+begins (`src/printer/ams_backend_snapmaker.cpp#note_pause_records_locked`) and compares against
+that: a spool swapped in during the pause changes the live record only. The print ending forgets it.
+The records are also kept in the printer's settings (`snapmaker/running_records`) with the print's
+file and `print_stats.total_duration`, so a HelixScreen restarted during the pause still has them. A
+new process trusts them only for the same file with a `total_duration` that has not gone back, and
+clears them when it sees no print in progress.
+
+Every refusal inside `INNER_AUTO_REPLENISH_FILAMENT` is log-and-return, so a clean reply proves
+nothing, and the pause ending proves nothing either (the firmware also resumes on the runout head
+when it refeeds in place). After sending, a `SwitchWatch` (`src/ui/modals/ui_runout_other_head_modal.cpp`)
+re-reads the backend's facts (`IRunoutOtherHead::runout_other_head_facts()`) every second and asks
+`runout_other_head::judge_switch()` (`src/printer/runout_other_head.cpp#judge_switch`), which judges
+the switch by its target: `extruder_map_table` moved every logical tool of the runout head onto
+`continues_on`, and the print left the pause. The firmware writes the routing before its RESUME,
+and the print stays paused through the heat, load and purge, so a moved routing alone settles
+nothing.
+
+| `SwitchStep` | When | What the watch does |
+|--------------|------|---------------------|
+| `Wait` | Nothing decisive yet; or the routing moved and the firmware is still busy inside the pause (`printer_busy`, below) and less than `kSwitchBusyGiveUpMs` (15 min) has passed since sending | Keeps watching |
+| `Done` | Routing moved onto `continues_on` and the print left the pause | Clears the borrowed label, closes the runout dialog (`on_moved`) |
+| `Diverted` | Routing moved onto another head (the firmware found an identical record first) | Warning toast naming both heads; clears the label, closes the runout dialog |
+| `Stranded` | Routing moved onto `continues_on`, the firmware no longer busy, the print still paused, and the reply was refused, or settled `kSwitchSettleMs` (5 s) ago, or `kSwitchGiveUpMs` (3 min) passed | Clears the label, closes the runout dialog, then offers Resume on the new head (below) |
+| `Fail` | Routing never moved, and the reply settled or 3 min passed. Without a routing reported before sending, only the pause ending counts | Puts the empty head's record back, error toast ("did not switch ... still paused" or "... continued without switching"), restores the runout dialog's guidance (`on_not_moved`) |
+
+`printer_busy` is `machine_state_manager.action_code` other than IDLE while paused
+(`src/printer/ams_backend_snapmaker.cpp#runout_other_head_facts`). A load that retries and cleans
+the nozzle inside the firmware's replenish can run about five minutes, past both the send's own
+150 s timeout and the 3 min give-up, so a busy firmware with the routing moved is waited out
+rather than called stranded. The switch send is `silent=true` with
+`caller_surfaces_errors=false`, and the stranded Resume is silent too: a timeout is no outcome,
+the watch reports the outcome, and the printer's own `!!` line goes to the router. A silent timeout also does not end
+the label's life early: the label is cleared only on a decisive step, never mid-load.
+
+**While the switch runs.** From the send (`SwitchHooks::on_sent`) until the outcome, the runout
+dialog stays up in its switching state: `RunoutGuidanceModal::set_switch_progress()`
+(`include/ui_runout_guidance_modal.h#set_switch_progress`) sets `runout_switch_in_progress` and
+`runout_switch_message` ("Switching to Toolhead 3. The printer heats and purges it, then resumes
+the print."), which swap the guidance for a spinner row and disable every button, Close and Cancel
+Print included; ESC and the backdrop do not close it. The firmware busy inside the pause on its
+own (its own resume or Auto-Replenish, `printer_busy` with no switch sent) shows the same state
+with "The printer is working on the paused print. Wait for it to finish." and Cancel Print left
+live, for up to `kSwitchGiveUpMs`; past that the guidance comes back. Throughout, the guidance's
+Resume gate and port reading stay frozen on the runout head (`FilamentRunoutHandler::guidance_current()`):
+once the printer is busy or has moved off it, the active tool's port sensor describes another
+head. The handler re-reads the printer every second while the dialog is up, so the
+**Use Another Toolhead** offer follows the printer (`RunoutOtherHeadModal::available()`:
+`worth_offering()`). Whatever closes the dialog ends its state with it (`end_guidance()` on the
+dialog's `on_hidden`), since the subjects it drives are shared with every runout dialog.
+
+**Stranded, or a failed load.** A routing that moved while the RESUME after it failed (its
+preconditions, `CHECK_FILAMENT_RUNOUT` on the new head) leaves the print paused on the new head.
+The runout dialog, whose advice is about the old head, closes first, so the next dialog opens over
+the print rather than over one on its way out. Then:
+
+- **Stranded:** "Print Did Not Resume" (`show_stranded_dialog()`) names the new head and offers
+  `RESUME REPLENISH=1 REPLENISH_EXTRUDER=<new>` (`resume_on_gcode()`), the step the firmware's own
+  replenish runs, sent silent.
+- **A load that failed during the switch:** the new head's feeder reports `load_fail` and
+  `load_failed_by_switch()` (`src/printer/runout_other_head.cpp#load_failed_by_switch`) is true,
+  so no stranded dialog shows: the feeder's own 525 fault already reports it, with Load in place
+  (§ "A failed load explains itself"). A failure the head already showed when the switch was sent
+  is not this switch's and still gets the stranded dialog.
+
+The runout handler applies the same stranded test without a switch of ours: a print whose routing
+left the runout head, firmware idle, still paused for more than `kSwitchSettleMs`
+(`runout_other_head::stranded_on()`; the firmware writes the routing before it marks itself busy)
+closes the runout guidance and offers the same Resume (`RunoutOtherHeadModal::show_stranded()`).
+
+The label does not outlive the switch. The firmware replaces a head's record only on an official
+RFID read or an edit (a tagless spool is ignored while the vendor is not `NONE`), so a borrowed
+label left on the empty head would match a later runout of the chosen head, or the next print.
+Once the print has moved off it, the chooser writes the firmware's own clear shape back (`NONE`
+vendor, type and subtype, one `FFFFFF` color), which no Auto-Replenish search matches and which
+leaves the backup alone. A switch that did not happen writes the original record back first, so
+the backup a later Resume compares is the original again, then the head's own record as it read
+before (usually `NONE`). Both are sent only while the head still carries the label;
+`SET_PRINT_FILAMENT_CONFIG` has no print-state check.
+
+When the plan turned Auto-Replenish on for the switch, the restore is stored in the printer's
+settings (`runout_other_head/pending_restore`) before sending, and settled whenever no switch is
+in flight: sent while the setting still reads on, forgotten once it reads off. The chooser settles
+it when a switch ends, at every print state change, and whenever the setting is re-reported (a
+reconnect), so a restart or a lost link mid-switch cannot leave it on. A switch started while one
+is pending plans from the user's own value (off), so it restores it too.
+
+The end-of-print unload follows the heads, not the switch: `SM_PRINT_END_AUTO_UNLOAD_FILAMENT`
+unloads a head the print used whose own "Unload at end" is ticked, and the switch moves
+`extruders_used` to the new head. A user who ticked it only for the head the print started on
+keeps the replacement loaded.
+
+**hw-verify** (none of this has run on a real U1 yet):
+- the record write and `INNER_AUTO_REPLENISH_FILAMENT` accepted while paused, sent by hand
+  rather than from the firmware's runout handler;
+- whether `SET_PRINT_PREFERENCES` persists the Auto-Replenish setting across a reboot;
+- how long `RESUME REPLENISH=1` really takes (heat, prime, clean) against the 150 s wait;
+- whether a filament-entangle pause opens the runout dialog, and so offers the switch;
+- that `machine_state_manager.action_code` reaches the subscription during PRINT_REPLENISHING;
+- that the `NONE` record write is accepted while printing, as the source reads.
+
 #### Error-id convention
 Blocked-during-print errors all use `id=531` with a distinguishing `code` (15 = set map, 16 = used/prefs/params,
 17 = params generic, 14 = nozzle mismatch, 18 = flow-calib not allowed). The runout "no filament edited"
@@ -662,12 +1254,12 @@ pause uses `id=523, code=39`. These ids match the U1 exception-object scheme doc
 | `filament_color` | `int[4]` | `0xAARRGGBB` |
 | `filament_color_rgba` | `str[4]` | 8-char `"RRGGBBAA"` |
 | `filament_color_multi` | `dict[4]` | `{nums, alpha, mode, colors:[…]}` for multicolor spools |
-| `filament_official` | `bool[4]` | true = Snapmaker RFID spool (locks `SET_PRINT_FILAMENT_CONFIG` w/o FORCE) |
-| `filament_sku`, `filament_soft`, `filament_edit` | per-head | SKU id; "soft" flag; UI-editable flag |
+| `filament_official` | `bool[4]` | true = Snapmaker RFID spool, or any Extended Firmware `filament_detect/set` write (locks `SET_PRINT_FILAMENT_CONFIG` w/o FORCE) |
+| `filament_sku`, `filament_soft`, `filament_edit` | per-head | SKU id; "soft" flag (the end-of-print unload skips that head); UI-editable flag |
 | `flow_calibrate`, `flow_calib_extruders[4]`, `auto_bed_leveling`, `time_lapse_camera`, `shaper_calibrate` | prefs | task prefs |
 | `auto_replenish_filament`, `replenish_ignore_color` | prefs | runout auto-replenish behaviour |
 | `filament_entangle_detect`, `filament_entangle_sen` | prefs | tangle detection |
-| `end_led_turn_off`, `end_unload_filament[4]` | prefs | end-of-print actions |
+| `end_led_turn_off`, `end_unload_filament[4]` | prefs | end-of-print actions. `end_unload_filament` is reset when each print ends |
 | `reprint_info` | dict | snapshot of `{extruder_map_table, extruders_used, flow_*, time_lapse, bed_level, end_unload}` for re-print |
 
 A second file print_task_2.json (`DEFAULT_PRINT_TASK_CONFIG_2`) holds **per-logical-tool gcode params**
@@ -846,7 +1438,9 @@ which sets the map and derives `extruders_used` from per-tool usage in one comma
    are **physical** (0–3).
 3. **Respect `filament_official`.** A slot holding a Snapmaker RFID spool rejects
    `SET_PRINT_FILAMENT_CONFIG` unless `FORCE=1` is passed. Do not blindly overwrite
-   official slots.
+   official slots. The flag is also set by any Extended Firmware `filament_detect/set`
+   write and never cleared by it, so tell a real tag by its nonzero `CARD_UID` (see
+   "Commands the Backend Emits").
 4. **Read state from `printer.print_task_config`.** A standard Klipper status object,
    subscribed wholesale by the discovery sequence. Fields of interest:
    `extruder_map_table`, `extruders_used`, `filament_exist`,

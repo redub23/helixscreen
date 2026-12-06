@@ -5,13 +5,13 @@
  * @file test_socket_discovery.cpp
  * @brief Control-socket liveness detection and multi-instance discovery
  *
- * The remote-control server used to unlink its socket path unconditionally before
- * binding, to clear a file left by an unclean exit. That cannot tell a stale file
- * from one a running instance is serving, so a second instance silently stole the
- * path: the first kept its listener open but became unreachable, and every later
- * client talked to the newest process instead.
+ * Unlinking the socket path unconditionally before binding, to clear a file
+ * left by an unclean exit, cannot tell a stale file from one a running instance
+ * is serving: a second instance would silently steal the path, the first would
+ * keep its listener open but become unreachable, and every later client would
+ * talk to the newest process instead.
  *
- * These cover the two functions that replaced it. Real AF_UNIX sockets are created
+ * These cover the two functions that decide instead. Real AF_UNIX sockets are created
  * on disk, because the entire distinction under test — live listener versus
  * leftover file — is invisible to stat() and cannot be faked.
  */
@@ -112,10 +112,10 @@ class Listener {
 /// well be in use, which would silently invert the assertion.
 pid_t reaped_pid() {
     pid_t pid = fork();
-    REQUIRE(pid >= 0);
     if (pid == 0) {
         _exit(0);
     }
+    REQUIRE(pid > 0);
     int status = 0;
     REQUIRE(waitpid(pid, &status, 0) == pid);
     return pid;
@@ -323,6 +323,7 @@ TEST_CASE("Socket discovery: ignores unrelated files", "[remote][socket_discover
 }
 
 TEST_CASE("Socket discovery: unreadable directory yields nothing", "[remote][socket_discovery]") {
+    // FIXED_TMP_OK: read-only input: the directory does not exist
     REQUIRE(UnixSocketTransport::discover_instances("/tmp/helix-does-not-exist-xyz").empty());
     REQUIRE(UnixSocketTransport::discover_instances("").empty());
 }

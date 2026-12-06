@@ -1,11 +1,9 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_error_reporting.h"
-#include "ui_notification.h"
-#include "ui_temperature_utils.h"
-
 #include "app_globals.h"
+#include "core/error_reporting.h"
+#include "core/temperature_units.h"
 #include "fan_gcode.h"
 #include "gcode_classify.h"
 #include "gcode_homing.h"
@@ -15,9 +13,11 @@
 #include "moonraker_api.h"
 #include "moonraker_api_internal.h"
 #include "moonraker_gcode_guards.h"
+#include "moonraker_liveness.h"
 #include "printer_state.h"
 #include "sensor_state.h"
 #include "spdlog/spdlog.h"
+#include "temperature_rules.h"
 
 #include <algorithm>
 #include <cctype>
@@ -32,8 +32,9 @@ using namespace moonraker_internal;
 void MoonrakerAPI::set_temperature(const std::string& heater, double temperature,
                                    SuccessCallback on_success, ErrorCallback on_error,
                                    bool caller_surfaces_errors) {
-    // Reject NaN/Inf before any G-code generation
-    if (reject_non_finite({temperature}, "set_temperature", on_error)) {
+    // NaN, Inf and targets outside the heater's limits never reach a G-code line
+    if (reject_unsafe_temperature(temperature, safety_limits_, heater, "set_temperature",
+                                  on_error)) {
         return;
     }
 
@@ -45,29 +46,16 @@ void MoonrakerAPI::set_temperature(const std::string& heater, double temperature
         return;
     }
 
-    // Validate temperature range
-    if (!is_safe_temperature(temperature, safety_limits_, heater)) {
-        report_validation_error(
-            on_error, "set_temperature",
-            "Temperature " + std::to_string(static_cast<int>(temperature)) +
-                "°C exceeds safety limits (" +
-                std::to_string(static_cast<int>(safety_limits_.min_temperature_celsius)) + "-" +
-                std::to_string(static_cast<int>(safety_limits_.max_temp_for(heater))) + "°C)",
-            fmt::format("Temperature {:.0f}°C is out of range. Valid: {:.0f}°C to {:.0f}°C.",
-                        temperature, safety_limits_.min_temperature_celsius,
-                        safety_limits_.max_temp_for(heater)));
-        return;
-    }
-
     // Route a chamber set through M141 S{temp} when the printer defines that macro.
     // The safety-limit validation above still bounds the target — M141 is just an
     // alternate transport for the same already-validated temperature.
-    const bool use_m141 = helix::ui::temperature::chamber_uses_m141(
-        heater, state_.temperature_state().chamber_heater_name(),
-        helix::MacroParamCache::instance().has_macro("m141"));
+    const auto& macros = helix::MacroParamCache::instance();
+    const bool use_m141 = helix::temperature_rules::chamber_uses_m141(
+        heater, state_.temperature_state().chamber_heater_name(), macros.has_macro("m141"),
+        macros.macro_sets_target("m141", heater));
 
     char gcode_buf[128];
-    const char* gcode = helix::ui::temperature::build_heater_gcode(
+    const char* gcode = helix::temperature_rules::build_heater_gcode(
         heater, helix::units::to_decidegrees(temperature), gcode_buf, sizeof(gcode_buf), use_m141);
     if (!gcode) {
         report_validation_error(on_error, "set_temperature", "Empty heater name",
@@ -111,6 +99,12 @@ void MoonrakerAPI::set_fan_speed(const std::string& fan, double speed, SuccessCa
     }
 
     std::string gcode = helix::fan_gcode(fan, speed);
+    if (gcode.empty()) {
+        report_validation_error(
+            on_error, "set_fan_speed", "This fan is driven by the firmware",
+            fmt::format("Fan '{}' is firmware-driven and not commandable.", fan));
+        return;
+    }
     spdlog::debug("[MoonrakerAPI] set_fan_speed('{}', {:.0f}%) -> {}", fan, speed, gcode);
 
     execute_gcode(gcode, on_success, on_error);
@@ -127,10 +121,9 @@ void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_erro
             std::vector<helix::SensorInfo> sensors;
             nlohmann::json initial_values;
 
-            if (response.contains("result") && response["result"].contains("sensors") &&
-                response["result"]["sensors"].is_object()) {
-                for (auto it = response["result"]["sensors"].begin();
-                     it != response["result"]["sensors"].end(); ++it) {
+            const json* sensors_json = helix::json_util::find_path(response, "result", "sensors");
+            if (sensors_json && sensors_json->is_object()) {
+                for (auto it = sensors_json->begin(); it != sensors_json->end(); ++it) {
                     const std::string& sensor_id = it.key();
                     const auto& sensor_data = it.value();
                     if (!sensor_data.is_object())
@@ -143,14 +136,13 @@ void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_erro
                     info.type = helix::json_util::safe_string(sensor_data, "type", "unknown");
 
                     // Extract value keys and initial values from the "values" object
-                    if (sensor_data.contains("values") && sensor_data["values"].is_object()) {
+                    if (const json* values = helix::json_util::find_object(sensor_data, "values")) {
                         nlohmann::json sensor_values;
-                        for (auto vit = sensor_data["values"].begin();
-                             vit != sensor_data["values"].end(); ++vit) {
+                        for (auto vit = values->begin(); vit != values->end(); ++vit) {
                             info.value_keys.push_back(vit.key());
-                            if (vit.value().is_object() && vit.value().contains("value") &&
-                                vit.value()["value"].is_number()) {
-                                sensor_values[vit.key()] = vit.value()["value"].get<double>();
+                            if (auto value =
+                                    helix::json_util::read_field<double>(vit.value(), "value")) {
+                                sensor_values[vit.key()] = *value;
                             }
                         }
                         if (!sensor_values.empty()) {
@@ -330,12 +322,24 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
         // latch stays armed and a genuinely external op later in the same
         // episode can still announce itself.
         //
-        // The blocking-op predicates deliberately do not read app_macro_activity():
-        // narrowing them would let a late jog through during a filament op (#1108).
-        if (!silent && !state_.app_macro_activity().recently_active() &&
+        // The same goes for an episode the user's own commands began: light taps
+        // 0.2 s apart each read "Printing" for most of a second, which holds a
+        // settled busy episode up on an idle printer for as long as the burst
+        // lasts. Ownership is decided on the first ask, from the sends before
+        // this one, so it is asked before this send is stamped and on every
+        // pass, never behind a short-circuit.
+        //
+        // The blocking-op predicates deliberately read neither app_macro_activity()
+        // nor app_command_episode(): narrowing them would let a late jog through
+        // during a filament op or an external bed mesh (#1108).
+        const bool app_episode = state_.is_busy_episode_app_initiated();
+        if (!silent && !app_episode && !state_.app_macro_activity().recently_active() &&
             state_.calibration_state().claim_busy_queue_toast()) {
             NOTIFY_INFO("Printer is busy — your {} will run when it's ready.",
                         helix::discretionary_gcode_noun(gcode));
+        }
+        if (!silent) {
+            state_.app_command_episode().note_untracked_send();
         }
         json queued_params = {{"script", gcode}};
         // "Sending", not "queuing": the command goes to Klipper NOW and Klipper runs
@@ -391,6 +395,12 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
     if (stamp) {
         ps->app_macro_activity().note_sent();
     }
+    // A silent send is the app's own housekeeping (LedAutoState reacting to a
+    // printer state change), so it may follow an external op's start closely
+    // and must not claim that episode for the user.
+    if (!silent) {
+        ps->app_command_episode().note_untracked_send();
+    }
 
     // Guard: only wrap on_success in lambda if non-null, otherwise pass nullptr.
     // A lambda wrapping a null std::function would bypass send_jsonrpc's null check
@@ -405,7 +415,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
     // failure, or connection loss — so one of the two wrappers runs. The
     // AppMacroActivity in-flight age ceiling covers the residual paths that
     // settle nothing at all (client destructor, cancel_request).
-    std::function<void(const json&)> success_wrapper;
+    helix::SharedCallback<void(const json&)> success_wrapper;
     if (on_success || stamp) {
         success_wrapper = [on_success, ps, stamp](json) {
             if (stamp) {
@@ -464,8 +474,8 @@ void MoonrakerAPI::exclude_object(const std::string& object_name, SuccessCallbac
     // the object. Pass silent=true so any late timeout does not emit a user-facing event;
     // truth comes from the `exclude_object.excluded_objects` status subscription. A 15-minute
     // ceiling still catches genuinely stuck requests without aborting legitimate pre-prints.
-    constexpr uint32_t EXCLUDE_OBJECT_TIMEOUT_MS = 15 * 60 * 1000;
-    execute_gcode(gcode, on_success, on_error, EXCLUDE_OBJECT_TIMEOUT_MS, /*silent=*/true);
+    constexpr uint32_t kExcludeObjectTimeoutMs = 15 * 60 * 1000;
+    execute_gcode(gcode, on_success, on_error, kExcludeObjectTimeoutMs, /*silent=*/true);
 }
 
 void MoonrakerAPI::emergency_stop(SuccessCallback on_success, ErrorCallback on_error) {
@@ -536,6 +546,7 @@ void MoonrakerAPI::restart_service(const std::string& service_name, SuccessCallb
 
 void MoonrakerAPI::restart_moonraker(SuccessCallback on_success, ErrorCallback on_error) {
     spdlog::info("[Moonraker API] Restarting Moonraker");
+    helix::moonraker_liveness::note_restart_requested("server.restart");
 
     client_.send_jsonrpc(
         "server.restart", json::object(),
@@ -590,14 +601,15 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
     }
 
     // Query printer configuration for safety limits
-    json params = {{"objects", json::object({{"configfile", json::array({"settings"})}})}};
+    json params = {
+        {"objects", json::object({{"configfile", helix::json_util::string_array({"settings"})}})}};
 
     client_.send_jsonrpc(
         "printer.objects.query", params,
-        [this, on_success](const json& response) {
-            if (!response.contains("result") || !response["result"].contains("status") ||
-                !response["result"]["status"].contains("configfile") ||
-                !response["result"]["status"]["configfile"].contains("settings")) {
+        [this, on_success, tok = async_lifetime_.token()](const json& response) {
+            const json* settings_json =
+                helix::json_util::find_path(response, "result", "status", "configfile", "settings");
+            if (!settings_json) {
                 spdlog::warn("[Moonraker API] Printer configuration not available, using "
                              "default safety limits");
                 if (on_success) {
@@ -606,17 +618,18 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                 return;
             }
 
-            const json& settings = response["result"]["status"]["configfile"]["settings"];
+            const json& settings = *settings_json;
             bool updated = false;
 
             // Extract max_velocity from printer settings.
             // Every read in this callback is is_number()-guarded on purpose: one
             // wrong-typed field must not abort every limit parsed after it (see
             // the position_endstop note below).
-            if (settings.contains("printer") && settings["printer"].is_object() &&
-                settings["printer"].contains("max_velocity") &&
-                settings["printer"]["max_velocity"].is_number()) {
-                double max_velocity_mm_s = settings["printer"]["max_velocity"].get<double>();
+            const json* printer = helix::json_util::find_object(settings, "printer");
+            if (auto max_velocity =
+                    printer ? helix::json_util::read_field<double>(*printer, "max_velocity")
+                            : std::nullopt) {
+                double max_velocity_mm_s = *max_velocity;
                 safety_limits_.max_feedrate_mm_min = max_velocity_mm_s * 60.0;
                 updated = true;
                 spdlog::debug("[Moonraker API] Updated max_feedrate from printer config: {} mm/min",
@@ -624,15 +637,14 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
             }
 
             // Extract axis limits from stepper configurations
-            // Also populate build_volume from stepper_x/y for accurate bed dimensions
-            BuildVolume build_vol = hardware().build_volume();
-            bool build_volume_updated = false;
+            // Also take the build volume's travel from stepper_x/y/z
+            helix::StepperTravel travel;
 
             for (const auto& stepper : {"stepper_x", "stepper_y", "stepper_z"}) {
-                if (settings.contains(stepper) && settings[stepper].is_object()) {
-                    if (settings[stepper].contains("position_max") &&
-                        settings[stepper]["position_max"].is_number()) {
-                        double pos_max = settings[stepper]["position_max"].get<double>();
+                if (const json* stepper_cfg = helix::json_util::find_object(settings, stepper)) {
+                    if (auto position_max =
+                            helix::json_util::read_field<double>(*stepper_cfg, "position_max")) {
+                        double pos_max = *position_max;
                         // Use the largest axis max as absolute position limit
                         if (pos_max > safety_limits_.max_absolute_position_mm) {
                             safety_limits_.max_absolute_position_mm = pos_max;
@@ -640,19 +652,16 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                         }
                         // Update build_volume for X/Y axes
                         if (std::string(stepper) == "stepper_x") {
-                            build_vol.x_max = static_cast<float>(pos_max);
-                            build_volume_updated = true;
+                            travel.x_max = static_cast<float>(pos_max);
                         } else if (std::string(stepper) == "stepper_y") {
-                            build_vol.y_max = static_cast<float>(pos_max);
-                            build_volume_updated = true;
+                            travel.y_max = static_cast<float>(pos_max);
                         } else if (std::string(stepper) == "stepper_z") {
-                            build_vol.z_max = static_cast<float>(pos_max);
-                            build_volume_updated = true;
+                            travel.z_max = static_cast<float>(pos_max);
                         }
                     }
-                    if (settings[stepper].contains("position_min") &&
-                        settings[stepper]["position_min"].is_number()) {
-                        double pos_min = settings[stepper]["position_min"].get<double>();
+                    if (auto position_min =
+                            helix::json_util::read_field<double>(*stepper_cfg, "position_min")) {
+                        double pos_min = *position_min;
                         // Use the smallest (most negative) axis min as absolute position limit
                         if (pos_min < safety_limits_.min_absolute_position_mm) {
                             safety_limits_.min_absolute_position_mm = pos_min;
@@ -660,55 +669,37 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                         }
                         // Update build_volume for X/Y axes
                         if (std::string(stepper) == "stepper_x") {
-                            build_vol.x_min = static_cast<float>(pos_min);
-                            build_volume_updated = true;
+                            travel.x_min = static_cast<float>(pos_min);
                         } else if (std::string(stepper) == "stepper_y") {
-                            build_vol.y_min = static_cast<float>(pos_min);
-                            build_volume_updated = true;
+                            travel.y_min = static_cast<float>(pos_min);
                         }
                     }
                 }
             }
 
-            // Update build_volume if we found stepper configs
-            if (build_volume_updated) {
-                hardware().set_build_volume(build_vol);
-                notify_build_volume_changed();
-                spdlog::debug("[Moonraker API] Build volume from stepper config: "
-                              "X[{:.0f},{:.0f}] Y[{:.0f},{:.0f}] Z[0,{:.0f}]",
-                              build_vol.x_min, build_vol.x_max, build_vol.y_min, build_vol.y_max,
-                              build_vol.z_max);
+            // The discovery belongs to the main thread, so the travel is applied there.
+            // Queued ahead of on_success, whose own queued work reads the volume.
+            if (travel.any()) {
+                tok.defer("MoonrakerAPI::build_volume_from_config", [this, travel]() {
+                    state_.apply_stepper_travel(travel);
+                    notify_build_volume_changed();
+                });
             }
 
-            // Extract stepper_z position_endstop for non-probe Z-offset reference.
-            //
-            // Klipper emits `position_endstop: null` for any printer using
-            // `endstop_pin: probe:z_virtual_endstop` — i.e. most probe-equipped
-            // machines. is_number() is a PRESENCE test, not a default: 0.0 is a
-            // legal endstop, so there is no value we could substitute that the
-            // reader could tell apart from a real reading. Leaving the setter
-            // uncalled keeps stepper_z_endstop_microns_ at its "not set" 0.
-            //
-            // The guard is load-bearing: a bare .get<double>() on that null
-            // throws type_error.302 (an abort on targets built without
-            // exceptions) and skips the temperature-limit loop below —
-            // max/min temp and min_extrude_temp would silently keep their
-            // compiled defaults.
-            if (settings.contains("stepper_z") && settings["stepper_z"].is_object() &&
-                settings["stepper_z"].contains("position_endstop")) {
-                const json& endstop_val = settings["stepper_z"]["position_endstop"];
-                if (endstop_val.is_number()) {
-                    double endstop = endstop_val.get<double>();
-                    int microns = static_cast<int>(endstop * 1000.0);
-                    state_.capabilities_state().set_stepper_z_endstop_microns(microns);
-                    spdlog::debug(
-                        "[Moonraker API] stepper_z position_endstop: {:.3f}mm ({} microns)",
-                        endstop, microns);
-                } else {
-                    spdlog::debug("[Moonraker API] stepper_z position_endstop is not a "
-                                  "number (virtual endstop / probe) — leaving unset");
-                }
+            // stepper_z position_endstop, the non-probe Z-offset reference. A
+            // virtual endstop reports none; leaving the setter uncalled keeps
+            // stepper_z_endstop_microns_ at its "not set" 0. Reading through the
+            // presence-checked helper keeps a null from throwing type_error.302
+            // and skipping the temperature-limit loop below.
+            const auto endstop = helix::PrinterDiscovery::read_z_position_endstop(settings);
+            if (endstop) {
+                const int microns = static_cast<int>(*endstop * 1000.0);
+                state_.capabilities_state().set_stepper_z_endstop_microns(microns);
+                spdlog::debug("[Moonraker API] stepper_z position_endstop: {:.3f}mm ({} microns)",
+                              *endstop, microns);
             }
+            // Picks the Z-offset strategy when discovery's configfile read missed it.
+            state_.set_z_position_endstop_known(endstop.has_value());
 
             // Extract temperature limits from heater configurations
             for (const auto& [key, value] : settings.items()) {
@@ -717,8 +708,9 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                      key.find("heater_") != std::string::npos ||
                      key.rfind("temperature_fan ", 0) == 0) &&
                     value.is_object()) {
-                    if (value.contains("max_temp") && value["max_temp"].is_number()) {
-                        double max_temp = value["max_temp"].get<double>();
+                    if (auto max_temp_field =
+                            helix::json_util::read_field<double>(value, "max_temp")) {
+                        double max_temp = *max_temp_field;
                         // Keyed on the section header, because that IS the
                         // name a send arrives with:
                         // TemperatureController::resolved_name() hands
@@ -738,8 +730,9 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                             safety_limits_.max_temperature_celsius = max_temp;
                         }
                     }
-                    if (value.contains("min_temp") && value["min_temp"].is_number()) {
-                        double min_temp = value["min_temp"].get<double>();
+                    if (auto min_temp_field =
+                            helix::json_util::read_field<double>(value, "min_temp")) {
+                        double min_temp = *min_temp_field;
                         // Use the lowest heater min_temp as temperature limit
                         if (min_temp < safety_limits_.min_temperature_celsius) {
                             safety_limits_.min_temperature_celsius = min_temp;
@@ -749,9 +742,12 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                     // Every extruder section carries its own min_extrude_temp;
                     // the primary one's is also the global floor for callers
                     // with no extruder name to hand.
-                    if (helix::is_extruder_name(key) && value.contains("min_extrude_temp") &&
-                        value["min_extrude_temp"].is_number()) {
-                        double min_extrude = value["min_extrude_temp"].get<double>();
+                    const auto min_extrude_field =
+                        helix::is_extruder_name(key)
+                            ? helix::json_util::read_field<double>(value, "min_extrude_temp")
+                            : std::nullopt;
+                    if (min_extrude_field) {
+                        double min_extrude = *min_extrude_field;
                         safety_limits_.set_min_extrude_temp_for(key, min_extrude);
                         if (key == "extruder") {
                             safety_limits_.min_extrude_temp_celsius = min_extrude;

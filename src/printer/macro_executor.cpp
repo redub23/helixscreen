@@ -3,17 +3,22 @@
 
 #include "macro_executor.h"
 
-#include "ui_emergency_stop.h"
-#include "ui_toast_manager.h"
-#include "ui_update_queue.h"
-
+#include "app_globals.h"
+#include "async_lifetime_guard.h"
+#include "core/text_io.h"
+#include "core/update_queue.h"
 #include "device_display_name.h"
 #include "filament_database.h"
 #include "i_moonraker_api.h"
+#include "json_utils.h"
+#include "lvgl.h"
 #include "moonraker_error.h"
+#include "notice.h"
 #include "printer_discovery.h"
-#include "text_io.h"
+#include "printer_state.h"
+#include "toolhead_homing.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -22,26 +27,28 @@
 #include <unordered_set>
 #include <vector>
 
+#include "hv/json.hpp"
+
 namespace helix {
 
 namespace {
 
 // Split by what the host does afterwards, because that is what the user is told.
 // A restart comes back on its own; a halt sits there until someone intervenes.
-const std::unordered_set<std::string> RESTARTING_MACROS = {
+const std::unordered_set<std::string> kRestartingMacros = {
     "SAVE_CONFIG",
     "FIRMWARE_RESTART",
     "RESTART",
 };
 
-const std::unordered_set<std::string> HALTING_MACROS = {
+const std::unordered_set<std::string> kHaltingMacros = {
     "SHUTDOWN",
     "M112",
     "EMERGENCY_STOP",
 };
 
 // Klipper's own LED commands (SET_LED) and the klipper-led_effect plugin's.
-const std::unordered_set<std::string> LED_COMMANDS = {
+const std::unordered_set<std::string> kLedCommands = {
     "SET_LED",
     "SET_LED_EFFECT",
     "STOP_LED_EFFECTS",
@@ -50,22 +57,11 @@ const std::unordered_set<std::string> LED_COMMANDS = {
 // The union, and still the set that decides whether to confirm before running:
 // both families are equally worth a confirmation, they differ only in what is
 // said once the rpc comes back dropped.
-const std::unordered_set<std::string> DANGEROUS_MACROS = [] {
-    std::unordered_set<std::string> all = RESTARTING_MACROS;
-    all.insert(HALTING_MACROS.begin(), HALTING_MACROS.end());
+const std::unordered_set<std::string> kDangerousMacros = [] {
+    std::unordered_set<std::string> all = kRestartingMacros;
+    all.insert(kHaltingMacros.begin(), kHaltingMacros.end());
     return all;
 }();
-
-/// Does this error message name a Klippy disconnect?
-///
-/// Moonraker's wording is "Klippy Disconnected"; matching the two words
-/// independently, uppercased, keeps a "klippy has disconnected" phrasing from
-/// slipping past while still refusing Klipper's own G-code complaints.
-bool contains_klippy_disconnect(const std::string& message) {
-    const std::string upper = helix::text_io::to_upper(message);
-    return upper.find("KLIPPY") != std::string::npos &&
-           upper.find("DISCONNECT") != std::string::npos;
-}
 
 /// Commands a macro body issues, uppercased, in command position only.
 ///
@@ -134,34 +130,56 @@ std::string build_macro_gcode(const std::string& macro_name, const MacroParamRes
     return gcode;
 }
 
-void execute_macro_gcode(IMoonrakerAPI* api, const std::string& macro_name,
-                         const MacroParamResult& result, const char* caller_tag,
-                         const PrinterDiscovery& hw) {
-    if (!api) {
-        spdlog::warn("{} No API available — cannot execute macro", caller_tag);
-        return;
-    }
+namespace {
 
-    std::string gcode = build_macro_gcode(macro_name, result);
-    spdlog::info("{} Executing: {}", caller_tag, gcode);
-
+/// One gcode send that runs @p macro_name, with the reporting every macro send shares.
+MachineGcode macro_gcode_command(const std::string& macro_name, const MacroParamResult& result,
+                                 const PrinterDiscovery& hw) {
+    MachineGcode cmd;
+    cmd.gcode = build_macro_gcode(macro_name, result);
+    cmd.log_name = macro_name;
+    cmd.display_name = helix::get_display_name(macro_name, helix::DeviceType::MACRO);
     // Resolved before the send, not inside the callback: the callback runs on
     // the WebSocket thread, and PrinterDiscovery is not ours to read from there.
-    const MacroHostEffect host_effect = macro_host_effect(macro_name, hw);
+    cmd.host_effect = macro_host_effect(macro_name, hw);
+    return cmd;
+}
 
-    std::string macro_copy = macro_name;
-    std::string tag_copy = caller_tag;
-    std::string display_name = helix::get_display_name(macro_name, helix::DeviceType::MACRO);
+} // namespace
+
+void execute_machine_gcode(IMoonrakerAPI* api, const MachineGcode& cmd, const char* caller_tag) {
+    if (!api) {
+        spdlog::warn("{} No API available — cannot execute {}", caller_tag, cmd.log_name);
+        if (cmd.on_finished) {
+            cmd.on_finished();
+        }
+        return;
+    }
+    spdlog::info("{} Executing: {}", caller_tag, cmd.gcode);
+
+    const std::string gcode = cmd.gcode;
+    const std::string macro_copy = cmd.log_name;
+    const std::string tag_copy = caller_tag;
+    const std::string display_name = cmd.display_name;
+    const MacroHostEffect host_effect = cmd.host_effect;
+    const auto finished = [on_finished = cmd.on_finished]() {
+        if (on_finished) {
+            helix::ui::queue_update("macro_executor::on_finished", on_finished);
+        }
+    };
     api->execute_gcode(
         gcode,
-        [tag_copy, macro_copy, display_name]() {
+        [tag_copy, macro_copy, display_name, finished]() {
             spdlog::info("{} {} executed successfully", tag_copy, macro_copy);
             std::string msg = display_name + " sent";
             helix::ui::queue_update("macro_executor::execute_macro_gcode", [msg]() {
-                ToastManager::instance().show(ToastSeverity::SUCCESS, msg.c_str(), 2000);
+                publish_notice({NoticeSeverity::SUCCESS, msg, 2000});
             });
+            finished();
         },
-        [tag_copy, macro_copy, display_name, host_effect](const MoonrakerError& err) {
+        [api, tag_copy, macro_copy, display_name, host_effect, long_running = cmd.long_running,
+         finished](const MoonrakerError& err) {
+            finished();
             const MacroFailureReport report = classify_macro_rpc_failure(host_effect, err);
             if (report == MacroFailureReport::ExpectedHalt) {
                 // The macro did what it said: the printer is stopped. Absorbed
@@ -186,34 +204,110 @@ void execute_macro_gcode(IMoonrakerAPI* api, const std::string& macro_name,
                 // Klipper went down and suppressed nothing. Also completes the
                 // contract: the klippy-READY observer says "Printer ready" when
                 // it comes back, and the recovery dialog still appears if it
-                // does not. The literal is the one the PID and input-shaper
-                // saves already use for this event, so it costs no new
-                // translation key.
-                helix::ui::begin_expected_klippy_restart("Firmware restarting...");
+                // does not.
+                publish_ui_request({UiRequestKind::ExpectKlippyRestart, -1, api});
                 return;
             }
-            spdlog::error("{} {} failed: {}", tag_copy, macro_copy, err.message);
+            // A long macro's limit expiring with the printer still busy is the
+            // macro still running. The busy flag is a subject, so it is read
+            // on the main thread, where the notice would be published.
+            const bool timed_out = long_running && err.type == MoonrakerErrorType::TIMEOUT;
+            spdlog::log(timed_out ? spdlog::level::warn : spdlog::level::err, "{} {} {}: {}",
+                        tag_copy, macro_copy, timed_out ? "reached its time limit" : "failed",
+                        err.message);
             std::string msg = display_name + " failed";
-            helix::ui::queue_update("macro_executor::execute_macro_gcode", [msg]() {
-                ToastManager::instance().show(ToastSeverity::ERROR, msg.c_str(), 4000);
-            });
+            helix::ui::queue_update(
+                "macro_executor::execute_macro_gcode", [msg, tag_copy, macro_copy, timed_out]() {
+                    if (timed_out &&
+                        lv_subject_get_int(get_printer_state()
+                                               .calibration_state()
+                                               .get_idle_timeout_printing_subject()) == 1) {
+                        spdlog::info("{} {} is still running past its limit", tag_copy, macro_copy);
+                        return;
+                    }
+                    publish_notice({NoticeSeverity::ERROR, msg, 4000});
+                });
         },
-        IMoonrakerAPI::MACRO_TIMEOUT_MS);
+        cmd.timeout_ms ? cmd.timeout_ms : IMoonrakerAPI::kMacroTimeoutMs);
+}
+
+void execute_macro_gcode(IMoonrakerAPI* api, const std::string& macro_name,
+                         const MacroParamResult& result, const char* caller_tag,
+                         const PrinterDiscovery& hw) {
+    execute_machine_gcode(api, macro_gcode_command(macro_name, result, hw), caller_tag);
+}
+
+void start_calibration_gcode(IMoonrakerAPI* api, const MachineGcode& cmd, bool needs_home,
+                             const char* caller_tag) {
+    // A print can start while a confirmation is open (Mainsail, the job queue).
+    if (lv_subject_get_int(
+            get_printer_state().print_state().get_machine_motion_blocked_subject()) != 0) {
+        publish_notice({NoticeSeverity::WARNING, lv_tr("Cannot calibrate while printing"), 3000});
+        if (cmd.on_finished) {
+            cmd.on_finished();
+        }
+        return;
+    }
+    if (!api) {
+        spdlog::warn("{} No API available — cannot start {}", caller_tag, cmd.log_name);
+        if (cmd.on_finished) {
+            cmd.on_finished();
+        }
+        return;
+    }
+    if (!needs_home) {
+        execute_machine_gcode(api, cmd, caller_tag);
+        return;
+    }
+    // The homing continuation can outlive any caller, so it is owned here.
+    static AsyncLifetimeGuard homing_lifetime;
+    const std::string tag = caller_tag;
+    ensure_homed_then(
+        api, homing_lifetime, [api, cmd, tag]() { execute_machine_gcode(api, cmd, tag.c_str()); },
+        [cmd, tag](const MoonrakerError& err) {
+            spdlog::error("{} Homing before {} failed: {}", tag, cmd.log_name, err.message);
+            publish_notice({NoticeSeverity::ERROR, cmd.display_name + " failed", 4000});
+            if (cmd.on_finished) {
+                cmd.on_finished();
+            }
+        });
 }
 
 MaterialPreheatPlan plan_material_preheat(const filament::MaterialOverride* override,
-                                          const PrinterDiscovery& hw) {
-    const std::string macro = override ? override->preheat_macro.value_or("") : "";
-    if (macro.empty()) {
+                                          const PrinterDiscovery& hw, PrintState lifecycle) {
+    if (!override || !override->names_a_macro()) {
         return {MaterialPreheatMode::TEMPERATURES, ""};
+    }
+    const std::string& macro = *override->preheat_macro;
+    // Until the printer reports its objects, an empty macro list is no
+    // observation: the preset cannot be judged yet.
+    if (!hw.objects_reported()) {
+        return {MaterialPreheatMode::MACRO_UNCONFIRMED, macro};
     }
     if (!hw.has_macro(macro)) {
         return {MaterialPreheatMode::MACRO_MISSING, macro};
     }
-    return {override->macro_handles_heating.value_or(true)
-                ? MaterialPreheatMode::MACRO_ONLY
-                : MaterialPreheatMode::TEMPERATURES_THEN_MACRO,
+    if (job_holds_machine(lifecycle)) {
+        return {MaterialPreheatMode::MACRO_HELD_BY_JOB, macro};
+    }
+    return {override->macro_heats() ? MaterialPreheatMode::MACRO_ONLY
+                                    : MaterialPreheatMode::TEMPERATURES_THEN_MACRO,
             macro};
+}
+
+namespace {
+
+/// The preheat macros sent and not yet answered, each under the number of
+/// the send that put it there. UI thread only.
+std::unordered_map<std::string, uint64_t>& preheat_macros_in_flight() {
+    static std::unordered_map<std::string, uint64_t> in_flight;
+    return in_flight;
+}
+
+} // namespace
+
+void MaterialPreheatTestAccess::forget_macros_in_flight() {
+    preheat_macros_in_flight().clear();
 }
 
 void execute_material_preheat(IMoonrakerAPI* api, const MaterialPreheatPlan& plan,
@@ -224,15 +318,48 @@ void execute_material_preheat(IMoonrakerAPI* api, const MaterialPreheatPlan& pla
         return;
     }
 
+    const bool sends_macro = plan.mode == MaterialPreheatMode::MACRO_ONLY ||
+                             plan.mode == MaterialPreheatMode::TEMPERATURES_THEN_MACRO;
+    // A tap while the macro is still running would send it a second time. The
+    // hold lasts until the send is over: at the pre-start limit, twenty
+    // minutes, it lifts even if the macro is still running, and a tap after
+    // that sends the macro again.
+    uint64_t send = 0;
+    if (sends_macro && preheat_macros_in_flight().count(plan.macro) != 0) {
+        spdlog::info("{} Preheat macro '{}' is still running; not sent again", caller_tag,
+                     plan.macro);
+        return;
+    }
+    if (sends_macro) {
+        static uint64_t sends = 0;
+        send = ++sends;
+        preheat_macros_in_flight().emplace(plan.macro, send);
+    }
+
     switch (plan.mode) {
     case MaterialPreheatMode::TEMPERATURES:
         set_temperatures();
         return;
     case MaterialPreheatMode::MACRO_MISSING:
-        spdlog::warn("{} Preheat macro '{}' not found on this printer; setting temperatures "
-                     "directly",
+        spdlog::warn("{} Preheat macro '{}' is not on this printer; nothing was sent", caller_tag,
+                     plan.macro);
+        publish_notice(
+            {NoticeSeverity::WARNING,
+             fmt::format(lv_tr("Macro {} is not on this printer, so the preset did not run"),
+                         plan.macro)});
+        return;
+    case MaterialPreheatMode::MACRO_UNCONFIRMED:
+        spdlog::info("{} Preheat macro '{}' not judged yet: the printer has not reported its "
+                     "objects; nothing was sent",
                      caller_tag, plan.macro);
+        publish_notice({NoticeSeverity::WARNING, lv_tr("Printer is not ready")});
+        return;
+    case MaterialPreheatMode::MACRO_HELD_BY_JOB:
+        spdlog::info("{} Preheat macro '{}' not sent: a job holds the machine", caller_tag,
+                     plan.macro);
         set_temperatures();
+        publish_notice(
+            {NoticeSeverity::INFO, lv_tr("Macro skipped while a job holds the printer"), 3000});
         return;
     case MaterialPreheatMode::TEMPERATURES_THEN_MACRO:
         set_temperatures();
@@ -240,13 +367,23 @@ void execute_material_preheat(IMoonrakerAPI* api, const MaterialPreheatPlan& pla
     case MaterialPreheatMode::MACRO_ONLY:
         break;
     }
-    execute_macro_gcode(api, plan.macro, {}, caller_tag, hw);
+    MachineGcode cmd = macro_gcode_command(plan.macro, MacroParamResult{}, hw);
+    cmd.timeout_ms = IMoonrakerAPI::kPreStartMacroTimeoutMs;
+    cmd.long_running = true;
+    // The send is over, however it ended: the macro may be sent again.
+    cmd.on_finished = [macro = plan.macro, send]() {
+        auto& in_flight = preheat_macros_in_flight();
+        if (const auto it = in_flight.find(macro); it != in_flight.end() && it->second == send) {
+            in_flight.erase(it);
+        }
+    };
+    execute_machine_gcode(api, cmd, caller_tag);
     spdlog::info("{} Preheat via macro '{}' (handles_heating={})", caller_tag, plan.macro,
                  plan.mode == MaterialPreheatMode::MACRO_ONLY);
 }
 
 const std::unordered_set<std::string>& dangerous_command_names() {
-    return DANGEROUS_MACROS;
+    return kDangerousMacros;
 }
 
 namespace {
@@ -270,12 +407,12 @@ analyze_macros_reaching(const nlohmann::json& config_settings,
         if (section.rfind(PREFIX, 0) != 0 || !values.is_object()) {
             continue;
         }
-        auto gcode = values.find("gcode");
-        if (gcode == values.end() || !gcode->is_string()) {
+        const auto gcode = helix::json_util::read_field<std::string>(values, "gcode");
+        if (!gcode) {
             continue;
         }
         std::string name = helix::text_io::to_upper(section.substr(PREFIX_LEN));
-        std::vector<std::string> tokens = command_tokens(gcode->get<std::string>());
+        std::vector<std::string> tokens = command_tokens(*gcode);
         for (const auto& token : tokens) {
             if (seed.count(token) > 0) {
                 flagged.insert(name);
@@ -315,27 +452,27 @@ analyze_macros_reaching(const nlohmann::json& config_settings,
 
 std::unordered_set<std::string>
 analyze_host_restarting_macros(const nlohmann::json& config_settings) {
-    return analyze_macros_reaching(config_settings, RESTARTING_MACROS);
+    return analyze_macros_reaching(config_settings, kRestartingMacros);
 }
 
 std::unordered_set<std::string> analyze_host_halting_macros(const nlohmann::json& config_settings) {
-    return analyze_macros_reaching(config_settings, HALTING_MACROS);
+    return analyze_macros_reaching(config_settings, kHaltingMacros);
 }
 
 std::unordered_set<std::string> analyze_led_driving_macros(const nlohmann::json& config_settings) {
-    return analyze_macros_reaching(config_settings, LED_COMMANDS);
+    return analyze_macros_reaching(config_settings, kLedCommands);
 }
 
 const std::unordered_set<std::string>& host_restarting_command_names() {
-    return RESTARTING_MACROS;
+    return kRestartingMacros;
 }
 
 const std::unordered_set<std::string>& host_halting_command_names() {
-    return HALTING_MACROS;
+    return kHaltingMacros;
 }
 
 bool is_dangerous_macro(const std::string& name) {
-    return DANGEROUS_MACROS.count(helix::text_io::to_upper(name)) > 0;
+    return kDangerousMacros.count(helix::text_io::to_upper(name)) > 0;
 }
 
 bool is_dangerous_macro(const std::string& name, const PrinterDiscovery& hw) {
@@ -348,10 +485,16 @@ namespace {
 /// caller's known_values — the computed one wins where both name a parameter —
 /// each filtered to the names this macro declares. Saved and known keys are
 /// spelled the way the macro declares them, so an exact-name match is the
-/// filter; undeclared names belong to some other macro's signature.
+/// filter; undeclared names belong to some other macro's signature. An
+/// UNKNOWN macro declares nothing to filter by, so it sends its saved values
+/// as typed and no known_values: those were computed for a declared name.
 std::map<std::string, std::string> plain_run_params(const CachedMacroInfo& cached,
                                                     const MacroRunRequest& req) {
     std::map<std::string, std::string> out;
+    if (cached.knowledge == MacroParamKnowledge::UNKNOWN) {
+        // Nothing to filter against: the user typed these for this macro.
+        return req.saved_values;
+    }
     if (cached.knowledge != MacroParamKnowledge::KNOWN_PARAMS) {
         return out;
     }
@@ -410,7 +553,12 @@ MacroRunDecision decide_macro_run(const CachedMacroInfo& cached, const MacroRunR
         return {MacroRunAction::Prompt, std::move(prefill)};
     }
 
-    return {MacroRunAction::PromptUnknown, {}};
+    return {MacroRunAction::PromptUnknown, req.saved_values};
+}
+
+bool macro_takes_saved_defaults(MacroParamKnowledge knowledge) {
+    return knowledge == MacroParamKnowledge::KNOWN_PARAMS ||
+           knowledge == MacroParamKnowledge::UNKNOWN;
 }
 
 MacroParamResult macro_param_result_from_values(const std::vector<MacroParam>& params,
@@ -434,10 +582,10 @@ MacroHostEffect macro_host_effect(const std::string& name, const PrinterDiscover
     const std::string upper = helix::text_io::to_upper(name);
     // Halts first: a macro reaching both leaves the host down, and that is the
     // answer the user has to be given.
-    if (HALTING_MACROS.count(upper) > 0 || hw.macro_halts_host(name)) {
+    if (kHaltingMacros.count(upper) > 0 || hw.macro_halts_host(name)) {
         return MacroHostEffect::Halts;
     }
-    if (RESTARTING_MACROS.count(upper) > 0 || hw.macro_restarts_host(name)) {
+    if (kRestartingMacros.count(upper) > 0 || hw.macro_restarts_host(name)) {
         return MacroHostEffect::Restarts;
     }
     return MacroHostEffect::None;
@@ -468,7 +616,7 @@ MacroFailureReport classify_macro_rpc_failure(MacroHostEffect effect, const Moon
     // like any other. Klipper's OWN rejections come through the same channel
     // carrying its complaint ("Unknown command", "Must home axis first"), so the
     // text is what separates them.
-    if (err.code == 503 || contains_klippy_disconnect(err.message)) {
+    if (err.is_klippy_disconnect()) {
         return expected;
     }
     return MacroFailureReport::Error;

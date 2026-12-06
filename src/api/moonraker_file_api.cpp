@@ -3,13 +3,14 @@
 
 #include "moonraker_file_api.h"
 
-#include "ui_error_reporting.h"
-
+#include "core/error_reporting.h"
+#include "core/gcode_filename.h"
+#include "core/text_io.h"
 #include "i_moonraker_client.h"
 #include "json_utils.h"
 #include "moonraker_api_internal.h"
 #include "spdlog/spdlog.h"
-#include "text_io.h"
+#include "three_mf_conversions.h"
 #include "try_reserve.h"
 
 using namespace moonraker_internal;
@@ -26,9 +27,8 @@ std::vector<FileRoot> parse_file_roots(const json& response) {
     const json* list = nullptr;
     if (response.is_array()) {
         list = &response;
-    } else if (response.is_object() && response.contains("result") &&
-               response["result"].is_array()) {
-        list = &response["result"];
+    } else {
+        list = helix::json_util::find_array(response, "result");
     }
     if (!list)
         return roots;
@@ -37,12 +37,10 @@ std::vector<FileRoot> parse_file_roots(const json& response) {
         if (!entry.is_object())
             continue;
         FileRoot r;
-        if (entry.contains("name") && entry["name"].is_string())
-            r.name = entry["name"].get<std::string>();
-        if (entry.contains("path") && entry["path"].is_string())
-            r.path = entry["path"].get<std::string>();
-        if (entry.contains("permissions") && entry["permissions"].is_string())
-            r.permissions = entry["permissions"].get<std::string>();
+        r.name = helix::json_util::read_field<std::string>(entry, "name").value_or(r.name);
+        r.path = helix::json_util::read_field<std::string>(entry, "path").value_or(r.path);
+        r.permissions =
+            helix::json_util::read_field<std::string>(entry, "permissions").value_or(r.permissions);
         // A root with no name cannot be asked for, and one with no path cannot be
         // compared against a config path. Either way it tells us nothing.
         if (r.name.empty() || r.path.empty())
@@ -147,8 +145,12 @@ void MoonrakerFileAPI::get_directory(const std::string& root, const std::string&
             on_success(*files);
         },
         [full_path, on_error](const MoonrakerError& error) {
-            spdlog::error("[FileAPI] get_directory FAILED for '{}': {} ({})", full_path,
-                          error.message, error.get_type_string());
+            if (moonraker_directory_missing(error)) {
+                spdlog::debug("[FileAPI] get_directory: '{}' does not exist", full_path);
+            } else {
+                spdlog::error("[FileAPI] get_directory FAILED for '{}': {} ({})", full_path,
+                              error.message, error.get_type_string());
+            }
             if (on_error) {
                 on_error(error);
             }
@@ -192,6 +194,32 @@ void MoonrakerFileAPI::prune_expired_metascan_cooldown_locked(
     }
 }
 
+void MoonrakerFileAPI::get_archive_conversions(ArchiveConversionsCallback on_success,
+                                               ErrorCallback on_error) {
+    client_.send_jsonrpc(
+        "server.helix.3mf_conversions", json::object(),
+        [on_success](const json& response) {
+            const auto it = response.find("result");
+            const auto conversions =
+                helix::three_mf::parse_conversions(it != response.end() ? *it : json::object());
+            if (on_success) {
+                on_success(conversions);
+            }
+        },
+        on_error,
+        0,     // timeout_ms: use default
+        true); // silent: a printer without the converter answers an error
+}
+
+void MoonrakerFileAPI::set_metascan_clock(MetascanClock clock) {
+    std::lock_guard<std::mutex> lock(metascan_gate_mutex_);
+    metascan_clock_ = clock;
+}
+
+std::chrono::steady_clock::time_point MoonrakerFileAPI::metascan_now_locked() const {
+    return metascan_clock_ ? metascan_clock_() : std::chrono::steady_clock::now();
+}
+
 void MoonrakerFileAPI::metascan_file(const std::string& filename, FileMetadataCallback on_success,
                                      ErrorCallback on_error, bool silent) {
     // Validate filename path
@@ -204,14 +232,14 @@ void MoonrakerFileAPI::metascan_file(const std::string& filename, FileMetadataCa
     bool suppressed = false;
     {
         std::lock_guard<std::mutex> lock(metascan_gate_mutex_);
-        prune_expired_metascan_cooldown_locked(std::chrono::steady_clock::now());
+        const auto now = metascan_now_locked();
+        prune_expired_metascan_cooldown_locked(now);
         if (metascan_in_flight_.count(key) != 0) {
             spdlog::debug("[FileAPI] Metascan already in flight for {}, dropping duplicate",
                           filename);
             suppressed = true;
         } else if (auto it = metascan_cooldown_until_.find(key);
-                   it != metascan_cooldown_until_.end() &&
-                   std::chrono::steady_clock::now() < it->second) {
+                   it != metascan_cooldown_until_.end() && now < it->second) {
             spdlog::debug("[FileAPI] Metascan for {} inside completion cooldown, skipping",
                           filename);
             suppressed = true;
@@ -242,7 +270,7 @@ void MoonrakerFileAPI::metascan_file(const std::string& filename, FileMetadataCa
     auto finish = [this, key]() {
         std::lock_guard<std::mutex> lock(metascan_gate_mutex_);
         metascan_in_flight_.erase(key);
-        metascan_cooldown_until_[key] = std::chrono::steady_clock::now() + kMetascanRescanCooldown;
+        metascan_cooldown_until_[key] = metascan_now_locked() + kMetascanRescanCooldown;
     };
 
     json params = {{"filename", filename}};
@@ -268,7 +296,7 @@ void MoonrakerFileAPI::metascan_file(const std::string& filename, FileMetadataCa
         0,     // timeout_ms: use default
         silent // silent: suppress RPC_ERROR events (default true)
     );
-    if (id == helix::INVALID_REQUEST_ID) {
+    if (id == helix::kInvalidRequestId) {
         // The tracker's duplicate-id registration branch returns invalid
         // without invoking any callback; every other invalid return has
         // already delivered a CONNECTION_LOST error (and cleared above).
@@ -281,6 +309,8 @@ void MoonrakerFileAPI::delete_file(const std::string& filename, SuccessCallback 
                                    ErrorCallback on_error) {
     // Validate filename path
     if (reject_invalid_path(filename, "delete_file", on_error))
+        return;
+    if (reject_supervised_config_write(on_error, "delete_file", "", filename))
         return;
 
     json params = {{"path", filename}};
@@ -305,6 +335,9 @@ void MoonrakerFileAPI::move_file(const std::string& source, const std::string& d
     // Validate destination path
     if (reject_invalid_path(dest, "move_file", on_error))
         return;
+    if (reject_supervised_config_write(on_error, "move_file", "", source) ||
+        reject_supervised_config_write(on_error, "move_file", "", dest))
+        return;
 
     spdlog::info("[FileAPI] Moving file from {} to {}", source, dest);
 
@@ -328,6 +361,8 @@ void MoonrakerFileAPI::copy_file(const std::string& source, const std::string& d
     // Validate destination path
     if (reject_invalid_path(dest, "copy_file", on_error))
         return;
+    if (reject_supervised_config_write(on_error, "copy_file", "", dest))
+        return;
 
     spdlog::info("[FileAPI] Copying file from {} to {}", source, dest);
 
@@ -347,6 +382,8 @@ void MoonrakerFileAPI::create_directory(const std::string& path, SuccessCallback
     // Validate path
     if (reject_invalid_path(path, "create_directory", on_error))
         return;
+    if (reject_supervised_config_write(on_error, "create_directory", "", path))
+        return;
 
     spdlog::info("[FileAPI] Creating directory: {}", path);
 
@@ -365,6 +402,8 @@ void MoonrakerFileAPI::delete_directory(const std::string& path, bool force,
                                         SuccessCallback on_success, ErrorCallback on_error) {
     // Validate path
     if (reject_invalid_path(path, "delete_directory", on_error))
+        return;
+    if (reject_supervised_config_write(on_error, "delete_directory", "", path))
         return;
 
     spdlog::info("[FileAPI] Deleting directory: {} (force: {})", path, force);
@@ -387,19 +426,20 @@ void MoonrakerFileAPI::delete_directory(const std::string& path, bool force,
 std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const json& response) {
     std::vector<FileInfo> files;
 
-    if (!response.contains("result")) {
+    const json* reply = helix::json_util::find_member(response, "result");
+    if (!reply) {
         return files;
     }
 
-    const json& result = response["result"];
+    const json& result = *reply;
 
     size_t entries = 0;
     if (result.is_array()) {
         entries = result.size();
     } else if (result.is_object()) {
         for (const char* key : {"dirs", "files"}) {
-            if (result.contains(key) && result[key].is_array()) {
-                entries += result[key].size();
+            if (const json* list = helix::json_util::find_array(result, key)) {
+                entries += list->size();
             }
         }
     }
@@ -415,10 +455,7 @@ std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const jso
     // single wrong-typed entry from a Moonraker fork would otherwise throw and
     // abort the entire listing rather than degrading that one row.
     auto get_string = [](const json& obj, const char* key) -> std::string {
-        if (obj.contains(key) && obj[key].is_string()) {
-            return obj[key].get<std::string>();
-        }
-        return {};
+        return helix::json_util::safe_string(obj, key);
     };
 
     // Moonraker returns a flat array of file/directory objects in "result"
@@ -433,9 +470,7 @@ std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const jso
             info.path = get_string(item, "path");
             if (!info.path.empty()) {
                 // filename is the last component of the path
-                size_t last_slash = info.path.rfind('/');
-                info.filename = (last_slash != std::string::npos) ? info.path.substr(last_slash + 1)
-                                                                  : info.path;
+                info.filename = helix::gcode::get_filename_basename(info.path);
             } else {
                 info.filename = get_string(item, "filename");
             }
@@ -450,8 +485,8 @@ std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const jso
 
     // Legacy format: result is an object with "dirs" and "files" arrays
     // (may be used by server.files.get_directory or older Moonraker versions)
-    if (result.contains("dirs") && result["dirs"].is_array()) {
-        for (const auto& dir : result["dirs"]) {
+    if (const json* dirs = helix::json_util::find_array(result, "dirs")) {
+        for (const auto& dir : *dirs) {
             if (!dir.is_object()) {
                 continue;
             }
@@ -471,8 +506,8 @@ std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const jso
         }
     }
 
-    if (result.contains("files") && result["files"].is_array()) {
-        for (const auto& file : result["files"]) {
+    if (const json* file_list = helix::json_util::find_array(result, "files")) {
+        for (const auto& file : *file_list) {
             if (!file.is_object()) {
                 continue;
             }
@@ -496,18 +531,16 @@ std::optional<std::vector<FileInfo>> MoonrakerFileAPI::parse_file_list(const jso
 FileMetadata MoonrakerFileAPI::parse_file_metadata(const json& response) {
     FileMetadata metadata;
 
-    if (!response.contains("result")) {
+    const json* reply = helix::json_util::find_member(response, "result");
+    if (!reply) {
         return metadata;
     }
 
-    const json& result = response["result"];
+    const json& result = *reply;
 
     // Helper lambdas to safely extract values (Moonraker returns null for missing metadata)
     auto get_string = [&result](const char* key) -> std::string {
-        if (result.contains(key) && result[key].is_string()) {
-            return result[key].get<std::string>();
-        }
-        return {};
+        return helix::json_util::safe_string(result, key);
     };
 
     // Numbers go through json_util, which also coerces the JSON strings ("0.2")
@@ -531,7 +564,12 @@ FileMetadata MoonrakerFileAPI::parse_file_metadata(const json& response) {
 
     // Filament info
     metadata.filament_total = helix::json_util::safe_double(result, "filament_total");
-    metadata.filament_weight_total = helix::json_util::safe_double(result, "filament_weight_total");
+    // A Cura file's weight total sums its spool weights, so it stays unset and the
+    // weight comes from the length at the material's density.
+    if (helix::weights_are_filament_used(result)) {
+        metadata.filament_weight_total =
+            helix::json_util::safe_double(result, "filament_weight_total");
+    }
 
     // Per-tool filament weights / usage. Multi-format parser handles slicer
     // variance. Empty result means "unknown" — caller must NOT treat as all-zero.
@@ -556,8 +594,8 @@ FileMetadata MoonrakerFileAPI::parse_file_metadata(const json& response) {
 
     // Filament colors (array of hex strings from slicer metadata)
     // Newer Moonraker versions return "filament_colors" as a JSON array.
-    if (result.contains("filament_colors") && result["filament_colors"].is_array()) {
-        for (const auto& color : result["filament_colors"]) {
+    if (const json* colors = helix::json_util::find_array(result, "filament_colors")) {
+        for (const auto& color : *colors) {
             if (color.is_string()) {
                 metadata.filament_colors.push_back(color.get<std::string>());
             }
@@ -592,6 +630,28 @@ FileMetadata MoonrakerFileAPI::parse_file_metadata(const json& response) {
     // Temperature info
     metadata.first_layer_bed_temp = helix::json_util::safe_double(result, "first_layer_bed_temp");
     metadata.first_layer_extr_temp = helix::json_util::safe_double(result, "first_layer_extr_temp");
+    metadata.nozzle_diameter = helix::json_util::safe_double(result, "nozzle_diameter");
+
+    // Per-extruder nozzles and per-filament nozzle flow types, which only some
+    // Moonraker forks add. A diameter list with an entry that is not a positive
+    // number says nothing: the fit check compares every diameter it holds.
+    if (const json* list = helix::json_util::find_member(result, "nozzle_diameter_list");
+        list != nullptr && list->is_array()) {
+        for (const auto& d : *list) {
+            const double v = helix::json_util::as_double(d, -1.0);
+            if (v <= 0.0) {
+                metadata.nozzle_diameter_list.clear();
+                break;
+            }
+            metadata.nozzle_diameter_list.push_back(v);
+        }
+    }
+    if (const json* types = helix::json_util::find_member(result, "filament_volume_type");
+        types != nullptr && types->is_array()) {
+        for (const auto& t : *types) {
+            metadata.filament_volume_types.push_back(t.is_string() ? t.get<std::string>() : "");
+        }
+    }
 
     // G-code info
     metadata.gcode_start_byte = helix::json_util::safe_uint64(result, "gcode_start_byte");
@@ -600,12 +660,26 @@ FileMetadata MoonrakerFileAPI::parse_file_metadata(const json& response) {
     // UUID for history matching (slicer-generated unique identifier)
     metadata.uuid = get_string("uuid");
 
+    // A .3mf's plates, from a Moonraker that starts the plate it is given.
+    if (const json* plates = helix::json_util::find_member(result, "sliced_plates");
+        plates != nullptr && plates->is_array()) {
+        std::vector<int> listed;
+        for (const auto& p : *plates) {
+            if (const int n = helix::json_util::as_int(p, 0); n > 0) {
+                listed.push_back(n);
+            }
+        }
+        metadata.sliced_plates = std::move(listed);
+    }
+    metadata.plate_index = std::max(helix::json_util::safe_int(result, "plate_index"), 0);
+
     // Thumbnails - parse with dimensions for selecting largest
-    if (result.contains("thumbnails") && result["thumbnails"].is_array()) {
-        for (const auto& thumb : result["thumbnails"]) {
-            if (thumb.contains("relative_path") && thumb["relative_path"].is_string()) {
+    if (const json* thumbnails = helix::json_util::find_array(result, "thumbnails")) {
+        for (const auto& thumb : *thumbnails) {
+            if (auto relative_path =
+                    helix::json_util::read_field<std::string>(thumb, "relative_path")) {
                 ThumbnailInfo info;
-                info.relative_path = thumb["relative_path"].get<std::string>();
+                info.relative_path = std::move(*relative_path);
                 info.width = helix::json_util::safe_int(thumb, "width");
                 info.height = helix::json_util::safe_int(thumb, "height");
                 metadata.thumbnails.push_back(info);

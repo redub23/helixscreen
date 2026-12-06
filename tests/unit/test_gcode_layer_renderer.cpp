@@ -13,11 +13,13 @@
 #include "test_helpers/gcode_layer_renderer_test_access.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <glm/glm.hpp>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -219,233 +221,99 @@ TEST_CASE("the ghost silhouette skips auxiliary geometry too", "[layer_renderer]
     CHECK(with_tower == part_only);
 }
 
-TEST_CASE("set_excluded_objects stores names and can be cleared", "[layer_renderer][exclude]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    SECTION("setting excluded objects does not crash") {
-        std::unordered_set<std::string> excluded = {"cube1"};
-        REQUIRE_NOTHROW(renderer.set_excluded_objects(excluded));
+TEST_CASE("the exclude and highlight setters take any name set, with or without a file",
+          "[layer_renderer][exclude][highlight]") {
+    // What the sets do to the drawing is pinned by the colour cases below.
+    const std::unordered_set<std::string> sets[] = {
+        {"cube1"}, {"cube1", "cube2"}, {}, {"nonexistent_object"}};
+    SECTION("no file") {
+        GCodeLayerRenderer renderer;
+        REQUIRE_NOTHROW(renderer.set_excluded_objects({"cube1"}));
+        REQUIRE_NOTHROW(renderer.set_highlighted_objects({"cube1"}));
     }
-
-    SECTION("clearing excluded objects does not crash") {
-        std::unordered_set<std::string> excluded = {"cube1", "cube2"};
-        renderer.set_excluded_objects(excluded);
-
-        std::unordered_set<std::string> empty;
-        REQUIRE_NOTHROW(renderer.set_excluded_objects(empty));
-    }
-
-    SECTION("setting excluded objects with unknown name does not crash") {
-        std::unordered_set<std::string> excluded = {"nonexistent_object"};
-        REQUIRE_NOTHROW(renderer.set_excluded_objects(excluded));
+    SECTION("a fitted file") {
+        GCodeLayerRenderer renderer;
+        auto gcode = make_test_gcode();
+        renderer.set_gcode(&gcode);
+        renderer.set_canvas_size(200, 200);
+        GCodeLayerRendererTestAccess::set_view_mode(renderer,
+                                                    GCodeLayerRenderer::ViewMode::TOP_DOWN);
+        renderer.auto_fit();
+        renderer.set_current_layer(0);
+        for (const auto& set : sets) {
+            REQUIRE_NOTHROW(renderer.set_excluded_objects(set));
+            REQUIRE_NOTHROW(renderer.set_highlighted_objects(set));
+        }
     }
 }
 
 // =============================================================================
-// Highlight Object Support
+// Pick Object At - the top-down fixture
 // =============================================================================
 
-TEST_CASE("set_highlighted_objects stores names and can be cleared",
-          "[layer_renderer][highlight]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    SECTION("setting highlighted objects does not crash") {
-        std::unordered_set<std::string> highlighted = {"cube2"};
-        REQUIRE_NOTHROW(renderer.set_highlighted_objects(highlighted));
+TEST_CASE("pick_object_at returns the named object under the tap, and nothing elsewhere",
+          "[layer_renderer][pick][exclude]") {
+    // In TOP_DOWN with auto_fit on (10,20)-(50,80) in a 200x200 canvas the
+    // scale is ~3.03 about (30, 50): cube1's midpoint lands at (100, ~191),
+    // cube2's at (100, ~9), and the unnamed segment's at the centre.
+    struct Row {
+        const char* what;
+        int x, y;
+        std::optional<std::string> name;
+        bool may_miss = false; // nearer one object, but maybe past the pick reach
+        std::unordered_set<std::string> excluded = {};
+    };
+    const Row rows[] = {
+        {"cube1's midpoint", 100, 191, "cube1"},
+        {"cube2's midpoint", 100, 9, "cube2"},
+        {"a far corner", 0, 0, std::nullopt},
+        {"the other corner", 199, 199, std::nullopt},
+        {"an unnamed segment is not an object", 100, 100, std::nullopt},
+        {"nearer cube1", 100, 180, "cube1", true},
+        {"nearer cube2", 100, 20, "cube2", true},
+        // An excluded object stays pickable, so a tap can un-exclude it.
+        {"an excluded cube1", 100, 191, "cube1", false, {"cube1"}},
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.what);
+        GCodeLayerRenderer renderer;
+        auto gcode = make_test_gcode();
+        renderer.set_gcode(&gcode);
+        renderer.set_canvas_size(200, 200);
+        GCodeLayerRendererTestAccess::set_view_mode(renderer,
+                                                    GCodeLayerRenderer::ViewMode::TOP_DOWN);
+        renderer.auto_fit();
+        renderer.set_current_layer(0);
+        renderer.set_excluded_objects(row.excluded);
+        const auto picked = renderer.pick_object_at(row.x, row.y);
+        if (!row.name) {
+            CHECK_FALSE(picked.has_value());
+        } else if (picked || !row.may_miss) {
+            REQUIRE(picked.has_value());
+            CHECK(*picked == *row.name);
+        }
     }
 
-    SECTION("clearing highlighted objects does not crash") {
-        std::unordered_set<std::string> highlighted = {"cube1"};
-        renderer.set_highlighted_objects(highlighted);
-
-        std::unordered_set<std::string> empty;
-        REQUIRE_NOTHROW(renderer.set_highlighted_objects(empty));
+    SECTION("no file") {
+        GCodeLayerRenderer renderer;
+        renderer.set_canvas_size(200, 200);
+        GCodeLayerRendererTestAccess::set_view_mode(renderer,
+                                                    GCodeLayerRenderer::ViewMode::TOP_DOWN);
+        CHECK_FALSE(renderer.pick_object_at(100, 100).has_value());
     }
-
-    SECTION("setting highlighted objects with unknown name does not crash") {
-        std::unordered_set<std::string> highlighted = {"nonexistent_object"};
-        REQUIRE_NOTHROW(renderer.set_highlighted_objects(highlighted));
+    SECTION("an empty layer") {
+        ParsedGCodeFile gcode;
+        Layer empty_layer;
+        empty_layer.z_height = 0.2f;
+        gcode.layers.push_back(empty_layer);
+        GCodeLayerRenderer renderer;
+        renderer.set_gcode(&gcode);
+        renderer.set_canvas_size(200, 200);
+        GCodeLayerRendererTestAccess::set_view_mode(renderer,
+                                                    GCodeLayerRenderer::ViewMode::TOP_DOWN);
+        renderer.set_current_layer(0);
+        CHECK_FALSE(renderer.pick_object_at(100, 100).has_value());
     }
-}
-
-// =============================================================================
-// Pick Object At - Core algorithmic tests
-// =============================================================================
-
-TEST_CASE("pick_object_at returns object name for segment under cursor", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    // In TOP_DOWN mode with auto_fit on bounding box (10,20)-(50,80):
-    //   center = (30, 50), range_x = 40, range_y = 60
-    //   scale = min(200/(40*1.1), 200/(60*1.1)) ~= min(4.54, 3.03) ~= 3.03
-    //   offset_x = 30, offset_y = 50
-    //
-    // world_to_screen(x, y):
-    //   sx = (x - 30) * scale + 100
-    //   sy = 100 - (y - 50) * scale
-    //
-    // For cube1 midpoint (30, 20):
-    //   sx = 0 * 3.03 + 100 = 100
-    //   sy = 100 - (-30) * 3.03 = 100 + 90.9 = ~191
-    //
-    // For cube2 midpoint (30, 80):
-    //   sx = 100
-    //   sy = 100 - 30 * 3.03 = 100 - 90.9 = ~9
-
-    // Pick near cube1's midpoint (bottom of screen in top-down, since Y is flipped)
-    auto result_cube1 = renderer.pick_object_at(100, 191);
-    REQUIRE(result_cube1.has_value());
-    CHECK(result_cube1.value() == "cube1");
-
-    // Pick near cube2's midpoint (top of screen in top-down)
-    auto result_cube2 = renderer.pick_object_at(100, 9);
-    REQUIRE(result_cube2.has_value());
-    CHECK(result_cube2.value() == "cube2");
-}
-
-TEST_CASE("pick_object_at returns nullopt for empty space", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    // Pick at far corner where no segments exist
-    auto result = renderer.pick_object_at(0, 0);
-    REQUIRE_FALSE(result.has_value());
-
-    // Another empty spot
-    auto result2 = renderer.pick_object_at(199, 199);
-    REQUIRE_FALSE(result2.has_value());
-}
-
-TEST_CASE("pick_object_at skips segments without object_name", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    // The unnamed segment is at y=50 (world), which maps to sy=100 (screen center).
-    // Picking at screen center should NOT return a result since the unnamed
-    // segment has an empty object_name.
-    auto result = renderer.pick_object_at(100, 100);
-    REQUIRE_FALSE(result.has_value());
-}
-
-TEST_CASE("pick_object_at with multiple objects picks closest", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    // cube1 is at y=20 (screen ~191), cube2 is at y=80 (screen ~9)
-    // Pick slightly closer to cube1 than cube2
-    auto near_cube1 = renderer.pick_object_at(100, 180);
-    if (near_cube1.has_value()) {
-        CHECK(near_cube1.value() == "cube1");
-    }
-
-    // Pick slightly closer to cube2 than cube1
-    auto near_cube2 = renderer.pick_object_at(100, 20);
-    if (near_cube2.has_value()) {
-        CHECK(near_cube2.value() == "cube2");
-    }
-}
-
-TEST_CASE("pick_object_at with no gcode returns nullopt", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-
-    // No gcode set - should return nullopt
-    auto result = renderer.pick_object_at(100, 100);
-    REQUIRE_FALSE(result.has_value());
-}
-
-TEST_CASE("pick_object_at with empty layer returns nullopt", "[layer_renderer][pick]") {
-    GCodeLayerRenderer renderer;
-    ParsedGCodeFile gcode;
-    Layer empty_layer;
-    empty_layer.z_height = 0.2f;
-    gcode.layers.push_back(empty_layer);
-    gcode.total_segments = 0;
-
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.set_current_layer(0);
-
-    auto result = renderer.pick_object_at(100, 100);
-    REQUIRE_FALSE(result.has_value());
-}
-
-// =============================================================================
-// Exclude + Pick interaction
-// =============================================================================
-
-TEST_CASE("excluded objects are still pickable", "[layer_renderer][exclude][pick]") {
-    // Excluded objects should still be pickable (user needs to be able to
-    // un-exclude them by tapping on them)
-    GCodeLayerRenderer renderer;
-    auto gcode = make_test_gcode();
-    renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(200, 200);
-    GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
-    renderer.auto_fit();
-    renderer.set_current_layer(0);
-
-    // Exclude cube1
-    std::unordered_set<std::string> excluded = {"cube1"};
-    renderer.set_excluded_objects(excluded);
-
-    // Should still be able to pick cube1
-    auto result = renderer.pick_object_at(100, 191);
-    REQUIRE(result.has_value());
-    CHECK(result.value() == "cube1");
-}
-
-// =============================================================================
-// Exclude/Highlight with no data source
-// =============================================================================
-
-TEST_CASE("set_excluded_objects with no gcode does not crash", "[layer_renderer][exclude]") {
-    GCodeLayerRenderer renderer;
-
-    std::unordered_set<std::string> excluded = {"cube1"};
-    REQUIRE_NOTHROW(renderer.set_excluded_objects(excluded));
-}
-
-TEST_CASE("set_highlighted_objects with no gcode does not crash", "[layer_renderer][highlight]") {
-    GCodeLayerRenderer renderer;
-
-    std::unordered_set<std::string> highlighted = {"cube1"};
-    REQUIRE_NOTHROW(renderer.set_highlighted_objects(highlighted));
 }
 
 // =============================================================================
@@ -454,7 +322,7 @@ TEST_CASE("set_highlighted_objects with no gcode does not crash", "[layer_render
 
 // Verifies the breadcrumb added to GCodeLayerRenderer::render_layers_to_cache
 // actually fires on the real render path. A SIGBUS was seen inside that path on
-// AD5X (bundle YZQ47HQ6); the crumb gives the crash handler the gcode subsystem
+// AD5X; the crumb gives the crash handler the gcode subsystem
 // + target layer even when the stack is too corrupt to scan. render() reaches
 // render_layers_to_cache only in FRONT view after warmup, so we drive several
 // frames against an offscreen canvas layer with ghost mode off (deterministic,
@@ -476,7 +344,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "render_layers_to_cache emits gcode breadcrumb
     lv_canvas_set_buffer(canvas, canvas_buf, 200, 200, LV_COLOR_FORMAT_ARGB8888);
     lv_area_t clip = {0, 0, 199, 199};
 
-    // The first WARMUP_FRAMES (2) render() calls skip heavy caching; loop past
+    // The first kWarmupFrames (2) render() calls skip heavy caching; loop past
     // them so the solid-cache path (render_layers_to_cache) runs at least once.
     for (int i = 0; i < 5; ++i) {
         lv_layer_t layer;
@@ -516,7 +384,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "render_layers_to_cache emits gcode breadcrumb
 
 namespace {
 
-constexpr int PICK_CANVAS = 200;
+constexpr int kPickCanvas = 200;
 
 // Mirror of the renderer's own projection so these tests can name a click point
 // in world millimetres instead of hard-coded pixels. auto_fit() feeds
@@ -526,15 +394,15 @@ constexpr int PICK_CANVAS = 200;
 // coordinate, so only FRONT can show the drawn-Z clamp moving a footprint.
 glm::ivec2 project_expected(const AABB& fit_box, float x, float y, float z = 0.0f,
                             ViewMode view = ViewMode::TOP_DOWN) {
-    auto fit = compute_auto_fit(fit_box, view, PICK_CANVAS, PICK_CANVAS);
+    auto fit = compute_auto_fit(fit_box, view, kPickCanvas, kPickCanvas);
     ProjectionParams params;
     params.view_mode = view;
     params.scale = fit.scale;
     params.offset_x = fit.offset_x;
     params.offset_y = fit.offset_y;
     params.offset_z = fit.offset_z;
-    params.canvas_width = PICK_CANVAS;
-    params.canvas_height = PICK_CANVAS;
+    params.canvas_width = kPickCanvas;
+    params.canvas_height = kPickCanvas;
     return project(params, x, y, z);
 }
 
@@ -544,7 +412,7 @@ bool xy_inside(const AABB& box, float x, float y) {
 
 // Topmost (smallest) screen y over a box's 8 projected corners - the same
 // reduction the picker's stage 1 does. Derived rather than hand-picked because
-// which corner wins is not obvious: FRONT's SIN_H is sin(-45°), so the vertical
+// which corner wins is not obvious: FRONT's kSinH is sin(-45°), so the vertical
 // term peaks at MAX x and MAX y, and guessing min y silently produces a point
 // that is still inside the box.
 int projected_top_y(const AABB& fit_box, const AABB& box, ViewMode view) {
@@ -670,7 +538,7 @@ class TempPickGCodeFile {
 void configure(GCodeLayerRenderer& renderer, const ParsedGCodeFile& gcode, int layer,
                GCodeLayerRenderer::ViewMode view = GCodeLayerRenderer::ViewMode::TOP_DOWN) {
     renderer.set_gcode(&gcode);
-    renderer.set_canvas_size(PICK_CANVAS, PICK_CANVAS);
+    renderer.set_canvas_size(kPickCanvas, kPickCanvas);
     GCodeLayerRendererTestAccess::set_view_mode(renderer, view);
     renderer.auto_fit();
     renderer.set_current_layer(layer);
@@ -735,10 +603,9 @@ ParsedGCodeFile make_support_object_gcode() {
 
 } // namespace
 
-// THE REGRESSION. current_layer_ is the top layer, whose only segments sit at
-// y=90; the click is in the middle of the object's body, 20mm clear of every
-// rail on every layer. Before the projected-AABB stage existed this returned
-// nullopt, which is exactly what a real tap on a 3-object plate did.
+// current_layer_ is the top layer, whose only segments sit at y=90; the click is
+// in the middle of the object's body, 20mm clear of every rail on every layer,
+// so only the projected-box stage can find it.
 TEST_CASE("pick_object_at picks an object whose body is below the current layer",
           "[layer_renderer][pick]") {
     GCodeLayerRenderer renderer;
@@ -845,11 +712,11 @@ TEST_CASE("pick_object_at in streaming mode walks past uncached layers",
 
     GCodeLayerRenderer renderer;
     renderer.set_streaming_controller(&controller);
-    renderer.set_canvas_size(PICK_CANVAS, PICK_CANVAS);
+    renderer.set_canvas_size(kPickCanvas, kPickCanvas);
     GCodeLayerRendererTestAccess::set_view_mode(renderer, GCodeLayerRenderer::ViewMode::TOP_DOWN);
     renderer.auto_fit();
 
-    // Cache only the bottom of the file. DEFAULT_PREFETCH_RADIUS is 3, so
+    // Cache only the bottom of the file. kDefaultPrefetchRadius is 3, so
     // everything above layer 3 stays uncached and try_get_layer_segments()
     // returns null there - the downward walk has to skip it, never seek.
     (void)controller.get_layer_segments(0);
@@ -1017,6 +884,35 @@ TEST_CASE("pick_object_at honors the support visibility toggle",
         REQUIRE(widget_hit.has_value());
         CHECK(widget_hit.value() == "widget");
     }
+}
+
+// The solid cache and the ghost each draw through the support rule, so a
+// hidden support object must leave no pixel in either, while the part beside it
+// still draws.
+TEST_CASE_METHOD(LVGLTestFixture, "hidden supports stay out of the solid cache and the ghost",
+                 "[layer_renderer][support]") {
+    GCodeLayerRenderer renderer;
+    auto gcode = make_support_object_gcode();
+    configure(renderer, gcode, 0);
+    renderer.set_show_supports(false);
+
+    const AABB& fit_box = gcode.global_bounding_box;
+    const glm::ivec2 on_support = project_expected(fit_box, 90.0f, 10.0f);
+    const glm::ivec2 on_widget = project_expected(fit_box, 30.0f, 10.0f);
+    auto alpha = [](uint32_t argb) { return argb >> 24; };
+
+    GCodeLayerRendererTestAccess::render_solid_batch(renderer, 0, 0, kPickCanvas, kPickCanvas);
+    CHECK(alpha(GCodeLayerRendererTestAccess::cache_pixel(renderer, on_widget.x, on_widget.y)) !=
+          0);
+    CHECK(alpha(GCodeLayerRendererTestAccess::cache_pixel(renderer, on_support.x, on_support.y)) ==
+          0);
+
+    GCodeLayerRendererTestAccess::run_ghost_pass(renderer);
+    REQUIRE(GCodeLayerRendererTestAccess::ghost_completed(renderer));
+    CHECK(alpha(GCodeLayerRendererTestAccess::ghost_pixel(renderer, on_widget.x, on_widget.y)) !=
+          0);
+    CHECK(alpha(GCodeLayerRendererTestAccess::ghost_pixel(renderer, on_support.x, on_support.y)) ==
+          0);
 }
 
 // ===========================================================================
@@ -1191,9 +1087,8 @@ TEST_CASE("FRONT: a tap within reach of two objects picks the nearer segment",
 //
 // Selection is classified by interned object index through SelectionState, which
 // only answers correctly once rebuild_index_map() has been fed the object-name
-// table. Miss a wiring site and selection silently stops working while every
-// unit test above stays green -- the pre-existing exclude tests assert only
-// REQUIRE_NOTHROW on the setters, so they cannot catch it.
+// table. Miss a wiring site and selection silently stops working while the
+// setter cases above, which only check that the setters accept a set, stay green.
 //
 // These assert the rendered colour, which is the end of the chain.
 // ===========================================================================
@@ -1293,7 +1188,7 @@ TEST_CASE("swapping to a different file with the same object count re-maps",
 
 namespace {
 
-// Drive enough frames to get past WARMUP_FRAMES and run the solid cache path,
+// Drive enough frames to get past kWarmupFrames and run the solid cache path,
 // then report how many canvas pixels are near-white and how many are painted.
 // Drive frames until the progressive solid cache reports it is complete.
 //
@@ -1317,7 +1212,7 @@ void drive_until_cached(GCodeLayerRenderer& renderer, lv_obj_t* canvas) {
         lv_canvas_finish_layer(canvas, &layer);
         lv_timer_handler_safe();
     };
-    // WARMUP_FRAMES deliberately skips heavy caching; get past it first.
+    // kWarmupFrames deliberately skips heavy caching; get past it first.
     for (int i = 0; i < 3; ++i) {
         frame();
     }
@@ -1376,24 +1271,8 @@ RenderCounts render_and_count(const std::unordered_set<std::string>& highlighted
 
 } // namespace
 
-TEST_CASE_METHOD(LVGLTestFixture, "an unselected plate draws no white pixels",
-                 "[layer_renderer][halo]") {
-    // Baseline. The default filament colour is teal (0x26A69A) and depth shading
-    // only darkens it, so nothing should read as white without a selection. If
-    // this fails the white-detection threshold is wrong, not the halo.
-    auto gcode = make_test_gcode();
-    lv_obj_t* canvas = lv_canvas_create(test_screen());
-    REQUIRE(canvas != nullptr);
-    static uint8_t buf[200 * 200 * 4];
-    lv_canvas_set_buffer(canvas, buf, 200, 200, LV_COLOR_FORMAT_ARGB8888);
-
-    const auto counts = render_and_count({}, gcode, buf, canvas);
-    INFO("painted=" << counts.painted << " white=" << counts.white);
-    REQUIRE(counts.painted > 0); // the plate did render
-    REQUIRE(counts.white == 0);
-}
-
-TEST_CASE_METHOD(LVGLTestFixture, "selecting an object draws a white rim without growing it",
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "a selection draws a white rim inside each selected object and nowhere else",
                  "[layer_renderer][halo]") {
     auto gcode = make_test_gcode();
     lv_obj_t* canvas = lv_canvas_create(test_screen());
@@ -1402,42 +1281,25 @@ TEST_CASE_METHOD(LVGLTestFixture, "selecting an object draws a white rim without
     lv_canvas_set_buffer(canvas, buf, 200, 200, LV_COLOR_FORMAT_ARGB8888);
 
     const auto plain = render_and_count({}, gcode, buf, canvas);
-    const auto selected = render_and_count({"cube1"}, gcode, buf, canvas);
-
-    INFO("plain: painted=" << plain.painted << " white=" << plain.white);
-    INFO("selected: painted=" << selected.painted << " white=" << selected.white);
-
-    // The rim is the only source of white.
-    REQUIRE(selected.white > 0);
-
-    // And the object occupies exactly the same pixels it did unselected. This
-    // assertion used to be the other way round - the halo was painted wider than
-    // the object and the footprint grew - which is precisely why it flooded: the
-    // white it laid down outside the object had to be covered by something, and
-    // on a sloped wall nothing ever covered it.
-    REQUIRE(selected.painted == plain.painted);
-
-    // A rim is a boundary, so it is a minority of the object's pixels. A flood
-    // still satisfies "white > 0".
-    REQUIRE(selected.white * 2 < selected.painted);
-}
-
-TEST_CASE_METHOD(LVGLTestFixture, "the halo covers only the selected object",
-                 "[layer_renderer][halo]") {
-    // Selecting both objects must produce strictly more halo than selecting one.
-    // A halo keyed on the wrong thing (say, drawn for every segment whenever any
-    // selection exists) would give identical counts.
-    auto gcode = make_test_gcode();
-    lv_obj_t* canvas = lv_canvas_create(test_screen());
-    REQUIRE(canvas != nullptr);
-    static uint8_t buf[200 * 200 * 4];
-    lv_canvas_set_buffer(canvas, buf, 200, 200, LV_COLOR_FORMAT_ARGB8888);
-
     const auto one = render_and_count({"cube1"}, gcode, buf, canvas);
     const auto both = render_and_count({"cube1", "cube2"}, gcode, buf, canvas);
+    INFO("plain: painted=" << plain.painted << " white=" << plain.white);
+    INFO("one: painted=" << one.painted << " white=" << one.white);
+    INFO("both: white=" << both.white);
 
-    INFO("one=" << one.white << " both=" << both.white);
+    // The default teal only darkens with depth, so nothing is white unselected;
+    // if this fails the white threshold is wrong, not the halo.
+    REQUIRE(plain.painted > 0);
+    REQUIRE(plain.white == 0);
+    // The rim is the only source of white.
     REQUIRE(one.white > 0);
+    // The object covers the same pixels selected: a rim painted wider than the
+    // object grows the footprint and floods sloped walls with white nothing covers.
+    REQUIRE(one.painted == plain.painted);
+    // A rim is a boundary, so a minority of the object's pixels; a flood would
+    // still satisfy "white > 0".
+    REQUIRE(one.white * 2 < one.painted);
+    // A halo keyed on anything but the selected objects would not grow with them.
     REQUIRE(both.white > one.white);
 }
 
@@ -1532,7 +1394,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "a new extrusion color repaints a completed so
     CHECK(second.second > 0);
 }
 
-TEST_CASE_METHOD(LVGLTestFixture, "a new extrusion color drops the built ghost",
+TEST_CASE_METHOD(LVGLTestFixture, "a new extrusion colour or a tool palette drops the built ghost",
                  "[layer_renderer][color][ghost]") {
     auto gcode = make_test_gcode();
     GCodeLayerRenderer renderer;
@@ -1544,27 +1406,17 @@ TEST_CASE_METHOD(LVGLTestFixture, "a new extrusion color drops the built ghost",
     renderer.pump_offscreen_build(200, 200);
     REQUIRE(renderer.has_ghost_output());
 
-    // The same color is not a change, so a healthy ghost survives it.
-    renderer.set_extrusion_color(lv_color_hex(0xFF0000));
-    CHECK(renderer.has_ghost_output());
-
-    renderer.set_extrusion_color(lv_color_hex(0x0000FF));
-    CHECK_FALSE(renderer.has_ghost_output());
-}
-
-TEST_CASE_METHOD(LVGLTestFixture, "installing a tool palette drops the built ghost",
-                 "[layer_renderer][color][ghost]") {
-    auto gcode = make_test_gcode();
-    GCodeLayerRenderer renderer;
-    renderer.set_gcode(&gcode);
-
-    renderer.pump_offscreen_build(200, 200);
-    GCodeLayerRendererTestAccess::join_ghost_build(renderer);
-    renderer.pump_offscreen_build(200, 200);
-    REQUIRE(renderer.has_ghost_output());
-
-    renderer.set_tool_color_palette({"#112233", "#445566"});
-    CHECK_FALSE(renderer.has_ghost_output());
+    SECTION("extrusion colour") {
+        // The same color is not a change, so a healthy ghost survives it.
+        renderer.set_extrusion_color(lv_color_hex(0xFF0000));
+        CHECK(renderer.has_ghost_output());
+        renderer.set_extrusion_color(lv_color_hex(0x0000FF));
+        CHECK_FALSE(renderer.has_ghost_output());
+    }
+    SECTION("tool palette") {
+        renderer.set_tool_color_palette({"#112233", "#445566"});
+        CHECK_FALSE(renderer.has_ghost_output());
+    }
 }
 
 // ===========================================================================
@@ -1623,9 +1475,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "scrubbing back down the stack keeps the selec
     // Layer 0 is the destination that makes the loss permanent rather than
     // self-healing. The rebuild finishes inside a single frame there, so no later
     // frame takes the forward-growth branch — which has its own copy of the reset
-    // and would clear a stale flag on the way past. Scrub to the middle of the
-    // stack instead and the rim comes back a frame or two later, which is why
-    // this went unnoticed.
+    // and would clear a stale flag on the way past. Scrubbed to the middle of the
+    // stack, the rim comes back a frame or two later on its own.
     auto gcode = make_stacked_gcode(8);
     lv_obj_t* canvas = lv_canvas_create(test_screen());
     REQUIRE(canvas != nullptr);
@@ -1799,8 +1650,8 @@ TEST_CASE_METHOD(LVGLTestFixture,
     frame();
 
     // The pending pre-invalidate build must be gone: one frame after
-    // invalidation there is no ghost output. (Before the fix, this frame
-    // copied the stale buffer and reported output.) Whether the replacement
+    // invalidation there is no ghost output (not the stale buffer copied
+    // and reported as output). Whether the replacement
     // build is still running at this instant is timing - a 120-layer ghost
     // finishes in well under a frame - so the invariant is "no stale output",
     // not "mid-build".
@@ -1819,6 +1670,116 @@ TEST_CASE_METHOD(LVGLTestFixture,
     REQUIRE(renderer.has_ghost_output());
 }
 
+// The ghost is one canvas-sized buffer for its whole life: the worker draws
+// into it and LVGL blits from it. A second buffer for LVGL, allocated before the
+// build and filled by a copy after it, held the ghost twice through every build.
+TEST_CASE_METHOD(LVGLTestFixture, "the ghost is published from the buffer it was drawn in",
+                 "[layer_renderer][ghost][memory]") {
+    constexpr int kPx = 200;
+    GCodeLayerRenderer renderer;
+    auto gcode = make_support_object_gcode();
+    renderer.set_gcode(&gcode);
+
+    renderer.pump_offscreen_build(kPx, kPx);
+    GCodeLayerRendererTestAccess::join_ghost_build(renderer);
+    REQUIRE(renderer.is_ghost_build_complete());
+    CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer) == nullptr);
+
+    renderer.pump_offscreen_build(kPx, kPx);
+    REQUIRE(renderer.has_ghost_output());
+    const lv_draw_buf_t* published = GCodeLayerRendererTestAccess::published_ghost(renderer);
+    REQUIRE(published != nullptr);
+    CHECK(published->data == GCodeLayerRendererTestAccess::ghost_pixels(renderer));
+    CHECK(published->header.w == static_cast<uint32_t>(kPx));
+    CHECK(published->header.h == static_cast<uint32_t>(kPx));
+    CHECK(published->header.stride == GCodeLayerRendererTestAccess::ghost_stride(renderer));
+    CHECK(renderer.memory_report().bytes_for("ghost_cache") == static_cast<size_t>(kPx) * kPx * 4);
+    CHECK(renderer.memory_report().bytes_for("ghost_raw") == 0);
+}
+
+// Ownership of the one ghost buffer: ghost_raw_buffer_ owns the pixels and the
+// published header only points at them. Every way the ghost goes away (a
+// replacement build, a cancel mid-build, the renderer's end) must drop the
+// header before the pixels are freed or rewritten. Run under ASAN this also
+// catches a leak or a read of freed pixels.
+TEST_CASE_METHOD(LVGLTestFixture, "a ghost replaced, cancelled or torn down drops its view first",
+                 "[layer_renderer][ghost][memory]") {
+    constexpr int kPx = 200;
+    auto gcode = make_support_object_gcode();
+    auto publish = [&](GCodeLayerRenderer& r) {
+        r.pump_offscreen_build(kPx, kPx);
+        GCodeLayerRendererTestAccess::join_ghost_build(r);
+        r.pump_offscreen_build(kPx, kPx);
+    };
+
+    SECTION("a replacement build unpublishes the old ghost before drawing") {
+        GCodeLayerRenderer renderer;
+        renderer.set_gcode(&gcode);
+        publish(renderer);
+        REQUIRE(renderer.has_ghost_output());
+
+        renderer.set_tool_color_overrides({0xFF0000u}); // invalidates both caches
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer) == nullptr);
+        CHECK_FALSE(renderer.has_ghost_output());
+
+        publish(renderer);
+        REQUIRE(renderer.has_ghost_output());
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer)->data ==
+              GCodeLayerRendererTestAccess::ghost_pixels(renderer));
+    }
+
+    SECTION("a build cancelled before it finishes publishes nothing") {
+        GCodeLayerRenderer renderer;
+        renderer.set_gcode(&gcode);
+        publish(renderer);
+        REQUIRE(renderer.has_ghost_output());
+
+        // Restart the build, then cancel it by swapping the data source.
+        renderer.set_tool_color_overrides({0x00FF00u});
+        renderer.pump_offscreen_build(kPx, kPx);
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer) == nullptr);
+        renderer.set_gcode(nullptr);
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer) == nullptr);
+        CHECK_FALSE(renderer.has_ghost_output());
+    }
+
+    SECTION("a resize while a build is finishing rebuilds at the new size") {
+        GCodeLayerRenderer renderer;
+        renderer.set_gcode(&gcode);
+        renderer.pump_offscreen_build(kPx, kPx);
+        GCodeLayerRendererTestAccess::join_ghost_build(renderer);
+        REQUIRE(renderer.is_ghost_build_complete()); // built for kPx, not yet published
+
+        // The finished build is for the old size and is thrown away. A new one
+        // must be under way, or nothing asks for the frames that would start it.
+        renderer.pump_offscreen_build(kPx + 40, kPx);
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(renderer) == nullptr);
+        CHECK((renderer.is_ghost_build_running() || renderer.is_ghost_build_complete()));
+
+        GCodeLayerRendererTestAccess::join_ghost_build(renderer);
+        renderer.pump_offscreen_build(kPx + 40, kPx);
+        const lv_draw_buf_t* view = GCodeLayerRendererTestAccess::published_ghost(renderer);
+        REQUIRE(view != nullptr);
+        CHECK(view->header.w == static_cast<uint32_t>(kPx + 40));
+        CHECK(view->header.h == static_cast<uint32_t>(kPx));
+    }
+
+    SECTION("the renderer ends with a published ghost and one still building") {
+        auto published = std::make_unique<GCodeLayerRenderer>();
+        published->set_gcode(&gcode);
+        publish(*published);
+        REQUIRE(published->has_ghost_output());
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(*published) != nullptr);
+        published.reset();
+
+        auto building = std::make_unique<GCodeLayerRenderer>();
+        building->set_gcode(&gcode);
+        building->pump_offscreen_build(kPx, kPx);
+        CHECK(GCodeLayerRendererTestAccess::published_ghost(*building) == nullptr);
+        building.reset(); // joins the worker before the buffer goes
+    }
+}
+
 // =============================================================================
 // Solid-cache batch budget
 //
@@ -1831,21 +1792,34 @@ TEST_CASE_METHOD(LVGLTestFixture,
 
 namespace {
 
-/// File source whose range reads cost a fixed wall-clock slice. The batch
-/// budget has to hold whatever a layer load costs, and real parse time varies
-/// too much between machines to assert against.
+/// Simulated time a SlowReadSource has spent reading; the batch box reads it.
+std::atomic<int64_t> g_read_clock_ms{0};
+
+std::chrono::steady_clock::time_point read_clock() {
+    return std::chrono::steady_clock::time_point{} +
+           std::chrono::milliseconds(g_read_clock_ms.load());
+}
+
+/// A file source whose every read costs @p per_read of simulated time, on
+/// the clock the batch box is given instead of the host's.
 class SlowReadSource : public FileDataSource {
   public:
     SlowReadSource(const std::string& path, std::chrono::milliseconds per_read)
         : FileDataSource(path), per_read_(per_read) {}
 
     std::vector<char> read_range(uint64_t offset, uint32_t length) override {
-        std::this_thread::sleep_for(per_read_);
+        reads_.fetch_add(1);
+        g_read_clock_ms.fetch_add(per_read_.count());
         return FileDataSource::read_range(offset, length);
+    }
+
+    int reads() const {
+        return reads_.load();
     }
 
   private:
     std::chrono::milliseconds per_read_;
+    std::atomic<int> reads_{0};
 };
 
 std::string make_many_layer_gcode(int layers) {
@@ -1861,29 +1835,100 @@ std::string make_many_layer_gcode(int layers) {
 
 TEST_CASE_METHOD(LVGLTestFixture, "solid-cache batches are time-boxed against slow layer loads",
                  "[layer_renderer][streaming][budget]") {
-    // 60 layers at 5 ms per read: an unbounced batch pinned at 60 layers
-    // costs ~300 ms of main thread; a time-boxed one stops after a few.
+    // 60 layers at 5 ms of simulated time per read against the 8 ms box: unboxed, the
+    // batch reads all 60; boxed, it stops after layer 1. The prefetch worker reads the
+    // same source, so radius 0 confines it to the layer the batch just loaded (a cache
+    // hit); its one read, of layer 59, lands before the batch takes its deadline.
     TempPickGCodeFile file(make_many_layer_gcode(60));
 
     GCodeStreamingController controller;
-    REQUIRE(controller.open_source(
-        std::make_unique<SlowReadSource>(file.path(), std::chrono::milliseconds(5))));
+    auto source = std::make_unique<SlowReadSource>(file.path(), std::chrono::milliseconds(5));
+    SlowReadSource* reads = source.get();
+    REQUIRE(controller.open_source(std::move(source)));
 
+    controller.prefetch_around(59, 0);
+    controller.wait_for_prefetch_idle();
     GCodeLayerRenderer renderer;
     renderer.set_streaming_controller(&controller);
     renderer.set_ghost_mode(false);
     renderer.set_canvas_size(200, 200);
 
     GCodeLayerRendererTestAccess::pin_layers_per_frame(renderer, 100);
+    GCodeLayerRendererTestAccess::set_batch_clock(renderer, &read_clock);
 
-    const auto start = std::chrono::steady_clock::now();
+    const int before = reads->reads();
     const int last = GCodeLayerRendererTestAccess::render_solid_batch(renderer, 0, 59, 200, 200);
-    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - start)
-                                .count();
+    INFO("reads during the batch: " << reads->reads() - before);
 
-    // The box must cut the batch short of all 60 layers, and the call must
-    // cost a fraction of the unboxed 300 ms.
-    REQUIRE(last < 59);
-    REQUIRE(elapsed_ms < 150);
+    CHECK(last == 1);
+}
+
+TEST_CASE("adaptive layers per frame climbs from 1 under budget, shrinks over it, stays in bounds",
+          "[layer_renderer][adaptive_lpf]") {
+    for (const float cap : {1.3f, 2.0f}) {
+        int lpf = 1;
+        for (int frame = 0; frame < 10 && lpf < 15; ++frame) {
+            const int next = next_adaptive_layers_per_frame(lpf, 8, 16, cap, 15);
+            REQUIRE(next > lpf);
+            lpf = next;
+        }
+    }
+    CHECK(next_adaptive_layers_per_frame(20, 160, 16, 2.0f, 100) == 2); // 10x over: scaled
+    CHECK(next_adaptive_layers_per_frame(20, 20, 16, 2.0f, 100) == 15); // slightly over: 75%
+    CHECK(next_adaptive_layers_per_frame(1, 500, 16, 2.0f, 100) == 1);
+    CHECK(next_adaptive_layers_per_frame(15, 1, 16, 1.3f, 15) == 15);
+    CHECK(next_adaptive_layers_per_frame(7, 16, 16, 2.0f, 100) == 7); // on budget
+    CHECK(next_adaptive_layers_per_frame(7, 0, 16, 2.0f, 100) == 7);  // no sample yet
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "an edge-on outer wall renders brighter than an inner wall",
+                 "[layer_renderer][depth_shading]") {
+    // One segment along world (1, 1), which the FRONT view sees edge-on, in a
+    // black filament. Only its feature type differs between the two renders.
+    auto brightest = [&](FeatureType type) {
+        ParsedGCodeFile gcode;
+        Layer layer;
+        layer.z_height = 0.2f;
+        ToolpathSegment seg;
+        seg.start = glm::vec3(10.0f, 10.0f, 0.2f);
+        seg.end = glm::vec3(60.0f, 60.0f, 0.2f);
+        seg.is_extrusion = true;
+        seg.feature_type = type;
+        layer.segments.push_back(seg);
+        layer.bounding_box.expand(seg.start);
+        layer.bounding_box.expand(seg.end);
+        layer.segment_count_extrusion = 1;
+        gcode.layers.push_back(std::move(layer));
+        gcode.total_segments = 1;
+        gcode.global_bounding_box.expand(seg.start);
+        gcode.global_bounding_box.expand(seg.end);
+
+        GCodeLayerRenderer r;
+        r.set_gcode(&gcode);
+        r.set_ghost_mode(false);
+        r.set_antialias_enabled(false);
+        r.set_extrusion_color(lv_color_hex(0x000000));
+        r.set_canvas_size(120, 120);
+        r.auto_fit();
+        REQUIRE(r.get_view_mode() == ViewMode::FRONT);
+        REQUIRE(r.get_depth_shading());
+        GCodeLayerRendererTestAccess::render_solid_batch(r, 0, 0, 120, 120);
+
+        int max_green = -1;
+        for (int y = 0; y < 120; ++y) {
+            for (int x = 0; x < 120; ++x) {
+                const uint32_t px = GCodeLayerRendererTestAccess::cache_pixel(r, x, y);
+                if ((px >> 24) != 0) {
+                    max_green = std::max(max_green, static_cast<int>((px >> 8) & 0xFF));
+                }
+            }
+        }
+        return max_green;
+    };
+
+    const int inner = brightest(FeatureType::InnerWall);
+    const int outer = brightest(FeatureType::OuterWall);
+    REQUIRE(inner >= 0); // the segment drew
+    CHECK(inner <= 51);
+    CHECK(outer >= inner + 80);
 }

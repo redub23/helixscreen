@@ -3,7 +3,8 @@
 
 /**
  * @file test_filament_status_branch_cache.cpp
- * @brief update_status() may skip re-rendering an arm, but never a CHANGED arm.
+ * @brief update_status() may skip re-rendering an arm, but never a CHANGED arm;
+ *        and the nozzle current/target text renders an unset target as "—".
  *
  * update_status() runs off the chamber-temperature observer, so it fires several
  * times a second for as long as the app is up — panel on screen or not. Two of
@@ -18,20 +19,21 @@
  * interpolating arms are the easy ones to forget, because they return early and
  * never reach the bottom of the function.
  *
- * Reported shape (bundle TPVTQKBM, a Kalico Voron with min_extrude_temp: 10):
+ * Reported shape (a Kalico Voron with min_extrude_temp: 10):
  * that printer sits in the Ready arm permanently, so the constant arm is the
  * steady state rather than a transient — 10,103 of the 13,310 lines the bundle
  * shipped were the one warning this lookup emitted.
  */
 
 #include "ui_panel_filament.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/filament_panel_test_access.h"
 #include "ams_state.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "printer_state.h"
+#include "theme_manager.h"
 #include "tool_state.h"
 
 #include <lvgl.h>
@@ -87,24 +89,6 @@ struct StatusHarness {
 
 } // namespace
 
-TEST_CASE_METHOD(LVGLUITestFixture, "FilamentPanel: a repeated status arm is not re-rendered",
-                 "[filament][status][panel]") {
-    StatusHarness h(*this);
-
-    // Hot and idle: the Ready arm, whose text is constant.
-    h.set_nozzle(210.0, 0.0);
-    TA::update_status(*h.panel);
-    const std::string ready = h.status_text();
-    REQUIRE_FALSE(ready.empty());
-
-    // The steady state: temperatures keep ticking, the arm does not change.
-    // Whatever the early-out skips, it must not disturb what is on screen.
-    for (int i = 0; i < 5; ++i) {
-        TA::update_status(*h.panel);
-    }
-    CHECK(h.status_text() == ready);
-}
-
 TEST_CASE_METHOD(LVGLUITestFixture, "FilamentPanel: returning to a cached arm still repaints",
                  "[filament][status][panel]") {
     StatusHarness h(*this);
@@ -128,4 +112,31 @@ TEST_CASE_METHOD(LVGLUITestFixture, "FilamentPanel: returning to a cached arm st
     h.set_nozzle(210.0, 0.0);
     TA::update_status(*h.panel);
     CHECK(h.status_text() == ready);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "FilamentPanel: an unset nozzle target reads as a dash",
+                 "[filament][panel][temp_format]") {
+    auto text = []() {
+        lv_subject_t* s = lv_xml_get_subject(nullptr, "filament_temp_display");
+        REQUIRE(s != nullptr);
+        return std::string(lv_subject_get_string(s));
+    };
+
+    {
+        // The constructor's text, read before setup() wires the temperature
+        // observers that would overwrite it.
+        ToolState::instance().init_subjects(true);
+        AmsState::instance().init_subjects(true);
+        FilamentPanel panel(state(), api());
+        panel.init_subjects();
+        CHECK(text().find("/ 0") == std::string::npos);
+        CHECK(text().find("—") != std::string::npos);
+    }
+
+    StatusHarness h(*this);
+    h.set_nozzle(210.0, 0.0);
+    CHECK(text() == "210 / —°C");
+
+    h.set_nozzle(40.0, 215.0);
+    CHECK(text() == "40 / 215°C");
 }

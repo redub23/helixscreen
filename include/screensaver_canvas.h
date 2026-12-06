@@ -2,7 +2,7 @@
 
 #pragma once
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 
 #include "screensaver_frame.h"
 #include "screensaver_registry.h"
@@ -13,21 +13,56 @@
 #include <vector>
 
 namespace helix::ui {
-/// Canvas format for a saver that writes every pixel itself: the display's own depth.
-inline constexpr lv_color_format_t SAVER_BUILD_CANVAS_FORMAT =
+/**
+ * @brief Canvas format for a saver that writes every pixel itself: the display's own depth
+ *
+ * Opaque, so the full-screen canvas draws as a straight copy instead of an alpha blend.
+ * Production 32 bpp displays run ARGB8888 and copy an XRGB8888 image byte for byte, so every
+ * canvas pixel's X byte must be 0xFF or that pixel draws transparent ("The alpha trap" in
+ * docs/devel/GPU_ACCELERATION.md). PixelWriter writes every pixel with that byte set.
+ */
+inline constexpr lv_color_format_t kSaverBuildCanvasFormat =
     LV_COLOR_DEPTH == 16 ? LV_COLOR_FORMAT_RGB565 : LV_COLOR_FORMAT_XRGB8888;
 
-/// The SaverDepth bit this build draws at, for registry queries such as
-/// default_screensaver_type(). A 16 bpp build compiles only the savers carrying SAVER_DEPTH_16.
-inline constexpr uint8_t SAVER_BUILD_DEPTH = LV_COLOR_DEPTH == 16 ? SAVER_DEPTH_16 : SAVER_DEPTH_32;
+/**
+ * @brief Canvas format for a saver that also draws with lv_draw_* (text, say)
+ *
+ * On aarch64, LVGL's NEON blends into an XRGB8888 destination write 0 into each pixel's 4th
+ * byte, and an XRGB8888 canvas is copied byte for byte into the ARGB8888 display, so those
+ * pixels would draw transparent. An ARGB8888 canvas keeps real alpha, and it is filled opaque
+ * before anything is drawn on it, so it still covers every pixel under the transparent overlay;
+ * PixelWriter's XRGB8888 writes are opaque ARGB8888 pixels. RGB565 has no 4th byte for a blend
+ * to zero, so a 16 bpp build takes the display's own format.
+ */
+inline constexpr lv_color_format_t kLvDrawCanvasFormat =
+    LV_COLOR_DEPTH == 16 ? LV_COLOR_FORMAT_RGB565 : LV_COLOR_FORMAT_ARGB8888;
+
+/**
+ * @brief kLvDrawCanvasFormat, or XRGB8888 where the display ignores the fourth byte
+ *
+ * LVGL blends an ARGB8888 image pixel by pixel but copies an XRGB8888 one row by row, so on an
+ * XRGB8888 display, which never reads that byte (SDL, a 32 bpp fbdev, DRM: any display set
+ * up as XRGB8888), the copy is safe and a full-screen canvas costs a memcpy per row instead of
+ * a blend per pixel. A display that reads the byte runs ARGB8888 and keeps
+ * kLvDrawCanvasFormat.
+ */
+constexpr lv_color_format_t lv_draw_canvas_format_for(lv_color_format_t display) {
+    return kLvDrawCanvasFormat == LV_COLOR_FORMAT_ARGB8888 && display == LV_COLOR_FORMAT_XRGB8888
+               ? LV_COLOR_FORMAT_XRGB8888
+               : kLvDrawCanvasFormat;
+}
+
+/// lv_draw_canvas_format_for() the default display; kLvDrawCanvasFormat with none.
+inline lv_color_format_t lv_draw_canvas_format() {
+    lv_display_t* display = lv_display_get_default();
+    return display != nullptr ? lv_draw_canvas_format_for(lv_display_get_color_format(display))
+                              : kLvDrawCanvasFormat;
+}
 
 /// PixelWriter format of a canvas: RGB565 for an RGB565 canvas, XRGB8888 for a 4-byte one.
 constexpr PixelFormat pixel_format_for(lv_color_format_t cf) {
     return cf == LV_COLOR_FORMAT_RGB565 ? PixelFormat::RGB565 : PixelFormat::XRGB8888;
 }
-
-/// SaverDepth bit of this build's display.
-inline constexpr uint8_t BUILD_SAVER_DEPTH = LV_COLOR_DEPTH == 16 ? SAVER_DEPTH_16 : SAVER_DEPTH_32;
 
 /**
  * @brief A full-screen canvas a screensaver draws on
@@ -51,6 +86,12 @@ class SaverCanvas {
 
     /// Hides the canvas, then frees its buffer. The canvas object is deleted with its parent.
     void release();
+
+    /// Forgets the canvas object without touching it, for a host whose canvas was deleted with
+    /// its parent; release() then frees only the buffer.
+    void forget_obj() {
+        canvas_ = nullptr;
+    }
 
     lv_obj_t* obj() const {
         return canvas_;
@@ -83,8 +124,9 @@ class SaverCanvas {
     /// Paints the whole canvas opaque black and invalidates all of it.
     void fill_black();
 
-    /// Invalidates `areas`, in canvas pixels, after merging them to at most SAVER_MAX_DIRTY_AREAS.
-    void invalidate(std::vector<DirtyRect>& areas);
+    /// Invalidates `areas`, in canvas pixels, after reduce_dirty() to kSaverMaxDirtyAreas: the
+    /// whole canvas when they reduce to it.
+    void invalidate(std::vector<DirtyRect>& areas, size_t max_areas = kSaverMaxDirtyAreas);
 
     /// Opens a layer session for lv_draw_* calls on the canvas.
     void begin_layer(lv_layer_t* layer);

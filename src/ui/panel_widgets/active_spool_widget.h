@@ -3,18 +3,18 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
 #include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "src/ui/panel_widgets/tiled_panel_widget.h"
 #include "subject_managed_panel.h"
 
 #include <memory>
 
-class IMoonrakerAPI;
-
 namespace helix {
+class IMoonrakerAPI;
 
 class ActiveSpoolWidget : public TiledPanelWidget {
   public:
@@ -40,29 +40,33 @@ class ActiveSpoolWidget : public TiledPanelWidget {
     helix::ui::WidgetRef widget_obj_;
     helix::ui::WidgetRef parent_screen_;
 
-    // Compact mode elements
     helix::ui::WidgetRef spool_compact_;
 
-    // Wide mode elements
     helix::ui::WidgetRef spool_wide_;
-    helix::ui::WidgetRef material_label_;
-    helix::ui::WidgetRef brand_color_label_;
-    helix::ui::WidgetRef weight_label_;
 
-    lv_subject_t wide_subject_{};   ///< 1 while the wide row is shown
-    lv_subject_t loaded_subject_{}; ///< 1 while a spool is active
+    helix::Subject wide_subject_{};   ///< 1 while the wide row is shown
+    helix::Subject loaded_subject_{}; ///< 1 while a spool is active
+    // The wide row's three text lines. An empty brand or weight line hides.
+    helix::Subject material_subject_{};
+    char material_buf_[64] = {};
+    helix::Subject brand_subject_{};
+    char brand_buf_[128] = {};
+    helix::Subject has_brand_subject_{};
+    helix::Subject weight_subject_{};
+    char weight_buf_[32] = {};
+    helix::Subject has_weight_subject_{};
     SubjectManager subjects_;
 
     ObserverGuard spool_color_observer_;
     ObserverGuard current_slot_observer_;
     ObserverGuard slots_version_observer_;
 
-    // MUST stay declared LAST: reverse-declaration destruction makes this the
-    // first member torn down, invalidating every captured token before any
-    // observer destructs. Without this, queued observer callbacks captured
-    // via tok.defer() see token.expired() == false after the observers are
-    // already gone and dereference a half-destroyed widget. See temp_stack_widget.h
-    // (commit 45abc8c2a, bundle AX3CKAKB).
+    // MUST stay declared after the last observer, subject and subject manager:
+    // reverse-declaration destruction tears it down before any of them,
+    // invalidating every captured token before any observer destructs. Without
+    // this, queued observer callbacks captured via tok.defer() see
+    // token.expired() == false after the observers are already gone and
+    // dereference a half-destroyed widget. See temp_stack_widget.h.
     helix::AsyncLifetimeGuard lifetime_;
 
     bool is_wide_ = false;

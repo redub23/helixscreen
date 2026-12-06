@@ -31,9 +31,9 @@
 #   - any line carrying a `// NAMESPACE_OK: <reason>` comment, or carrying it on
 #     the line above (for multi-line declarations)
 #
-# This is a RATCHET, not a wall. The baseline freezes today's count so the debt can
-# only shrink: a new global declaration fails the build, and moving one into helix::
-# lowers the number. Lower the baseline in scripts/qc/namespace.sh when you do.
+# This is a RATCHET, not a wall: the debt may only shrink. scripts/design_ratchets.py
+# names each new global declaration a change adds and asks for helix:: instead, and
+# scripts/ratchet_report.py tracks the whole-tree count weekly.
 #
 # Usage:
 #   check_namespace_compliance.py                    # fail on any violation
@@ -47,6 +47,9 @@ import argparse
 import os
 import re
 import sys
+
+from source_strip import blank_cxx
+import ratchet  # noqa: E402
 
 SCAN_DIRS = ['src', 'include']
 SCAN_EXTS = ('.cpp', '.cc', '.h', '.hpp')
@@ -66,14 +69,10 @@ FIX = {
 
 # Whole files that are structurally exempt.
 #   main.cpp defines ::main, which the C++ standard requires at global scope.
-#   include/compat/ shims third-party headers into the spelling the tree expects.
 STRUCTURAL_FILES = {
     'src/main.cpp',
 }
-STRUCTURAL_DIRS = (
-    'include/compat/',
-    'src/lvgl-demo/',
-)
+STRUCTURAL_DIRS: tuple[str, ...] = ()
 
 # Forward declarations that mirror a foreign API keep the foreign spelling.
 # Every entry is matched with startswith, so an entry must be anchored to the
@@ -90,8 +89,6 @@ FOREIGN_PREFIXES = (
     'drmVersion', 'DRM',
     'mbedtls', 'lws', 'ALSA', 'snd_', 'png_', 'jpeg_', 'CW', 'NS',
 )
-
-RAW_OPEN = re.compile(r'(?:u8|u|U|L)?R"([^()\\ ]{0,16})\(')
 
 TYPE_RE = re.compile(
     r'^(?:template\s*<[^;{]*>\s*)?'
@@ -127,71 +124,6 @@ SKIP_PREFIXES = (
 )
 
 
-def strip_noise(src):
-    """Blank comments, string/char literals and preprocessor lines, preserving
-    line numbers and every brace that is real code.
-
-    Single left-to-right scan on purpose. Stripping `//` before string literals
-    truncates a line like `if (s.rfind("// ", 0) == 0) {` at the quoted slashes
-    and loses its opening brace, which silently drifts brace depth for the rest
-    of the file and reports function-local declarations as global ones.
-    """
-    out_lines = []
-    in_block = False
-    in_raw = None
-    pp_cont = False
-    for line in src.split('\n'):
-        n = len(line)
-        if not in_block and in_raw is None and (pp_cont or line.lstrip().startswith('#')):
-            pp_cont = line.rstrip().endswith('\\')
-            out_lines.append(' ' * n)
-            continue
-        pp_cont = False
-        res = []
-        i = 0
-        while i < n:
-            if in_raw is not None:
-                idx = line.find(in_raw, i)
-                if idx == -1:
-                    res.append(' ' * (n - i)); i = n
-                else:
-                    res.append(' ' * (idx + len(in_raw) - i))
-                    i = idx + len(in_raw); in_raw = None
-                continue
-            if in_block:
-                idx = line.find('*/', i)
-                if idx == -1:
-                    res.append(' ' * (n - i)); i = n
-                else:
-                    res.append(' ' * (idx + 2 - i)); i = idx + 2; in_block = False
-                continue
-            if line.startswith('//', i):
-                res.append(' ' * (n - i)); i = n
-                continue
-            if line.startswith('/*', i):
-                in_block = True; res.append('  '); i += 2
-                continue
-            m = RAW_OPEN.match(line, i)
-            if m:
-                in_raw = ')' + m.group(1) + '"'
-                res.append(' ' * (m.end() - i)); i = m.end()
-                continue
-            c = line[i]
-            if c in '"\'':
-                j = i + 1
-                while j < n:
-                    if line[j] == '\\':
-                        j += 2; continue
-                    if line[j] == c:
-                        j += 1; break
-                    j += 1
-                res.append(' ' * (j - i)); i = j
-                continue
-            res.append(c); i += 1
-        out_lines.append(''.join(res))
-    return '\n'.join(out_lines)
-
-
 def is_foreign(name):
     return name.startswith(FOREIGN_PREFIXES)
 
@@ -207,7 +139,7 @@ def scan_file(path):
         return []
 
     is_header = path.endswith(HEADER_EXTS)
-    src = strip_noise(raw)
+    src = blank_cxx(raw, preprocessor=True)
     raw_lines = raw.split('\n')
 
     hits = []
@@ -369,8 +301,10 @@ def main():
         print('   Run: python3 scripts/check_namespace_compliance.py --list')
         return 1
     if total < limit:
-        print(f'✅ Namespace: {total} (baseline {limit} — ratchet the baseline down)')
-        return 0
+        return ratchet.under_baseline(
+            'Namespace', 'the --max-allowed passed',
+            [ratchet.lowered('--max-allowed', limit, total)],
+            f'✅ Namespace: {total} (baseline {limit} — ratchet the baseline down)')
     print(f'✅ Namespace: {total} == baseline ({limit})')
     return 0
 

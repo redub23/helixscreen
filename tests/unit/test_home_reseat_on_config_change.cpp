@@ -8,13 +8,14 @@
  */
 
 #include "ui_panel_home.h"
-#include "ui_update_queue.h"
 
+#include "../lvgl_test_fixture.h"
 #include "../test_fixtures.h"
 #include "../test_helpers/home_panel_test_access.h"
 #include "../test_helpers/scoped_widget_factory.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "grid_layout.h"
 #include "panel_widget.h"
 #include "panel_widget_manager.h"
@@ -32,7 +33,7 @@ using helix_test::ScopedWidgetFactory;
 
 namespace {
 
-constexpr int TPC = helix::GridLayout::TRACKS_PER_CELL;
+constexpr int kTpc = helix::GridLayout::TRACKS_PER_CELL;
 
 struct StubWidget : PanelWidget {
     std::string id_;
@@ -56,7 +57,7 @@ helix::WidgetFactory stub_factory() {
 
 nlohmann::json entry(const char* id, bool enabled, int col, int row) {
     return {{"id", id},   {"enabled", enabled}, {"col", col},
-            {"row", row}, {"colspan", TPC},     {"rowspan", TPC}};
+            {"row", row}, {"colspan", kTpc},    {"rowspan", kTpc}};
 }
 
 /// The widgets on a second page: the main page also takes every registry widget its
@@ -91,15 +92,16 @@ struct ScopedHomeLayout {
 TEST_CASE_METHOD(XMLTestFixture,
                  "Home config change: moved widgets keep their tiles, a new widget set rebuilds",
                  "[home][reseat]") {
-    helix::init_widget_registrations();
+    // The main page auto-places every registered widget, so their subjects must exist.
+    helix::test::init_panel_widget_subjects();
     lv_xml_register_component_from_data(
         "test_home_reseat_stub",
         "<component><view extends=\"lv_obj\" width=\"100%\" height=\"100%\"/></component>");
-    REQUIRE(theme_manager_get_spacing("space_xs") > 0);
+    REQUIRE(helix::GridLayout::gutter_px() > 0);
     ScopedWidgetFactory a("shutdown", stub_factory());
     ScopedWidgetFactory b("lock", stub_factory());
     ScopedHomeLayout home;
-    home.set(layout({entry("shutdown", true, 0, 0), entry("lock", true, 2 * TPC, 0)}));
+    home.set(layout({entry("shutdown", true, 0, 0), entry("lock", true, 2 * kTpc, 0)}));
 
     HomePanel& panel = get_global_home_panel();
     lv_obj_t* main_container = lv_obj_create(test_screen());
@@ -118,13 +120,13 @@ TEST_CASE_METHOD(XMLTestFixture,
     REQUIRE(lock != nullptr);
 
     // Same widgets, swapped: the tiles move, nothing is rebuilt.
-    home.set(layout({entry("shutdown", true, 2 * TPC, 0), entry("lock", true, 0, 0)}));
+    home.set(layout({entry("shutdown", true, 2 * kTpc, 0), entry("lock", true, 0, 0)}));
     PanelWidgetManager::instance().notify_config_changed("home");
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_update_layout(container);
     CHECK(lv_obj_find_by_name(container, "shutdown") == shutdown);
     CHECK(lv_obj_find_by_name(container, "lock") == lock);
-    CHECK(lv_obj_get_style_grid_cell_column_pos(shutdown, LV_PART_MAIN) == 2 * TPC);
+    CHECK(lv_obj_get_style_grid_cell_column_pos(shutdown, LV_PART_MAIN) == 2 * kTpc);
     CHECK(lv_obj_get_style_grid_cell_column_pos(lock, LV_PART_MAIN) == 0);
 
     // A widget that saved its config applied it in place: the next change rebuilds, even
@@ -134,7 +136,7 @@ TEST_CASE_METHOD(XMLTestFixture,
         saver.set_panel_id("home");
         saver.save_widget_config_for_test({{"style", "compact"}});
     }
-    home.set(layout({entry("shutdown", true, 0, 0), entry("lock", true, 2 * TPC, 0)}));
+    home.set(layout({entry("shutdown", true, 0, 0), entry("lock", true, 2 * kTpc, 0)}));
     PanelWidgetManager::instance().notify_config_changed("home");
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_update_layout(container);
@@ -145,7 +147,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     REQUIRE(shutdown != nullptr);
 
     // One widget dropped: the page is built again.
-    home.set(layout({entry("shutdown", true, 2 * TPC, 0), entry("lock", false, 0, 0)}));
+    home.set(layout({entry("shutdown", true, 2 * kTpc, 0), entry("lock", false, 0, 0)}));
     PanelWidgetManager::instance().notify_config_changed("home");
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_update_layout(container);
@@ -155,7 +157,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     CHECK(rebuilt != shutdown);
 
     // Same widget, new per-widget config: built again with it.
-    nlohmann::json configured = entry("shutdown", true, 2 * TPC, 0);
+    nlohmann::json configured = entry("shutdown", true, 2 * kTpc, 0);
     configured["config"] = {{"style", "compact"}};
     home.set(layout({configured, entry("lock", false, 0, 0)}));
     PanelWidgetManager::instance().notify_config_changed("home");
@@ -167,4 +169,59 @@ TEST_CASE_METHOD(XMLTestFixture,
 
     PanelWidgetManager::instance().unregister_rebuild_callback("home");
     HomePanelTestAccess::clear_page_containers(panel);
+}
+
+TEST_CASE_METHOD(XMLTestFixture,
+                 "Home config change: a new page count rebuilds the carousel to match",
+                 "[home][reseat][web_setup]") {
+    helix::test::init_panel_widget_subjects();
+    lv_xml_register_component_from_data(
+        "test_home_reseat_stub",
+        "<component><view extends=\"lv_obj\" width=\"100%\" height=\"100%\"/></component>");
+    REQUIRE(lv_xml_register_component_from_file("A:ui_xml/components/home_page_container.xml") ==
+            LV_RESULT_OK);
+    REQUIRE(lv_xml_register_component_from_file("A:ui_xml/components/home_next_page_slot.xml") ==
+            LV_RESULT_OK);
+    ScopedWidgetFactory a("shutdown", stub_factory());
+    ScopedWidgetFactory b("lock", stub_factory());
+    ScopedHomeLayout home;
+    home.set(layout({entry("shutdown", true, 0, 0)}));
+
+    HomePanel& panel = get_global_home_panel();
+    lv_obj_t* root = lv_obj_create(test_screen());
+    lv_obj_set_size(root, 800, 480);
+    lv_obj_t* host = lv_obj_create(root);
+    lv_obj_set_name(host, "carousel_host");
+    lv_obj_set_size(host, LV_PCT(100), LV_PCT(100));
+    HomePanelTestAccess::set_panel_root(panel, root);
+    HomePanelTestAccess::build_carousel(panel);
+    HomePanelTestAccess::register_config_rebuild_callback(panel);
+    REQUIRE(HomePanelTestAccess::page_containers(panel).size() == 2);
+
+    // A third page, as a layout applied from Web Setup adds one.
+    nlohmann::json three = layout({entry("shutdown", true, 0, 0)});
+    three["pages"].push_back({{"id", "third"}, {"widgets", {entry("lock", true, 0, 0)}}});
+    three["next_page_id"] = 3;
+    home.set(three);
+    // From inside a queued callback, as the screen server's apply runs it: the
+    // carousel teardown's drain is then nested in the batch.
+    helix::ui::queue_update("test::web_apply",
+                            [] { PanelWidgetManager::instance().notify_config_changed("home"); });
+    helix::ui::UpdateQueue::instance().drain();
+    auto containers = HomePanelTestAccess::page_containers(panel);
+    REQUIRE(containers.size() == 3);
+    lv_obj_update_layout(root);
+    CHECK(lv_obj_find_by_name(containers[2], "lock") != nullptr);
+
+    // Back to two pages: the third container goes with its page.
+    home.set(layout({entry("shutdown", true, 0, 0)}));
+    helix::ui::queue_update("test::web_apply",
+                            [] { PanelWidgetManager::instance().notify_config_changed("home"); });
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(HomePanelTestAccess::page_containers(panel).size() == 2);
+
+    PanelWidgetManager::instance().unregister_rebuild_callback("home");
+    HomePanelTestAccess::release_carousel(panel);
+    HomePanelTestAccess::set_panel_root(panel, nullptr);
+    helix::ui::UpdateQueue::instance().drain();
 }

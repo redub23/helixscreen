@@ -18,10 +18,9 @@
  *     higher tool indices.
  */
 
-#include "ui_filament_mapping_card.h"
-
 #include "ams_types.h"
 #include "filament_mapper.h"
+#include "filament_mapping_plan.h"
 #include "gcode_color_palette.h"
 #include "gcode_layer_index.h"
 #include "gcode_parser.h"
@@ -69,7 +68,7 @@ class TempGCodeFile {
 /// that has to be printed with it — the shape that makes a per-layer parse lose
 /// the tool. Layer 0 prints with T0, layers 1 and 2 with T1 (layer 2's chunk
 /// contains no T command at all), layer 3 with T2.
-const std::string TOOLCHANGER_GCODE = R"(; toolchanger sample
+const std::string kToolchangerGcode = R"(; toolchanger sample
 M82
 G28
 T0
@@ -109,20 +108,38 @@ std::set<int> tools_in_layer(GCodeStreamingController& ctrl, size_t layer) {
 
 TEST_CASE("Layer index: a standalone T survives leading whitespace",
           "[gcode][toolchanger][layer_index]") {
-    // The index used to hand-roll its T parse as `line[0] == 'T'`, which is
-    // looser than the canonical tool_index_for_line() in two directions: it
-    // misses an indented tool change and accepts "T0 X1" (not a tool change at
-    // all). Both now go through the one parser the full-file path uses.
+    // A hand-rolled T parse such as `line[0] == 'T'` differs from the
+    // canonical tool_index_for_line(): it misses an indented tool change and
+    // takes "T0.5" (another command) as one. The index goes through the one
+    // parser the full-file path uses.
     TempGCodeFile file(R"(G28
-T0 X1
-  T2 ; indented tool change
+T0.5
+  t2 ; indented tool change
 G1 Z0.3 F1000
 G1 X10 Y10 E1
 )");
     GCodeLayerIndex index;
     REQUIRE(index.build_from_file(file.path()));
-    // "T0 X1" is not a standalone tool change; the indented T2 is.
+    // "T0.5" is not a tool change; the indented t2 is.
     REQUIRE(index.get_stats().initial_tool_index == 2);
+}
+
+TEST_CASE("Layer index: a tool change carrying macro parameters is still a tool change",
+          "[gcode][toolchanger][layer_index][1848]") {
+    TempGCodeFile file(R"(G28
+T0 PURGE_LENGTH=121.399 NEW_EXTRUDER_TEMP=222
+G1 Z0.3 F1000
+G1 X10 Y10 E1
+T1 PURGE_LENGTH=98.2 NEW_EXTRUDER_TEMP=230
+G1 X20 Y20 E1
+G1 Z0.5 F1000
+T2 PURGE_LENGTH=0 ; change
+G1 X30 Y30 E1
+)");
+    GCodeLayerIndex index;
+    REQUIRE(index.build_from_file(file.path()));
+    CHECK(index.get_stats().initial_tool_index == 0);
+    CHECK(index.get_stats().tools_used == std::set<int>{0, 1, 2});
 }
 
 TEST_CASE("Streaming: a layer chunk is parsed with the tool active at its offset",
@@ -130,7 +147,7 @@ TEST_CASE("Streaming: a layer chunk is parsed with the tool active at its offset
     // The bug: every chunk was seeded with the FILE-GLOBAL first tool, so on a
     // tool changer every segment reported T0 and the preview coloured the whole
     // model with lane 0's filament.
-    TempGCodeFile file(TOOLCHANGER_GCODE);
+    TempGCodeFile file(kToolchangerGcode);
     GCodeStreamingController ctrl;
     REQUIRE(ctrl.open_file(file.path()));
     REQUIRE(ctrl.get_layer_count() == 4);
@@ -151,7 +168,7 @@ TEST_CASE("Streaming: a layer chunk is parsed with the tool active at its offset
 
 TEST_CASE("Layer index: the running tool is recorded per layer, not just the file's first",
           "[gcode][toolchanger][layer_index]") {
-    TempGCodeFile file(TOOLCHANGER_GCODE);
+    TempGCodeFile file(kToolchangerGcode);
     GCodeLayerIndex index;
     REQUIRE(index.build_from_file(file.path()));
     REQUIRE(index.get_layer_count() == 4);
@@ -177,9 +194,9 @@ TEST_CASE("Layer index: the running tool is recorded per layer, not just the fil
 
 TEST_CASE("Layer index: layers before the file's first tool change have no tool",
           "[gcode][toolchanger][layer_index]") {
-    // -1 is what makes the streaming controller fall back to initial_tool_index,
-    // reproducing the pre-fix seeding for the layers that genuinely predate any
-    // tool change. A single-extruder file must not suddenly claim T0 here.
+    // -1 is what makes the streaming controller fall back to initial_tool_index
+    // for the layers that genuinely predate any tool change. A single-extruder
+    // file must not suddenly claim T0 here.
     TempGCodeFile file(R"(M82
 G28
 G1 Z0.3 F1000
@@ -210,7 +227,7 @@ TEST_CASE("Streaming: the index answers which tools the file prints with",
           "[gcode][toolchanger][streaming]") {
     // This is the only used-tool source a streamed file has — there is no
     // ParsedGCodeFile to read tools_used_indices from.
-    TempGCodeFile file(TOOLCHANGER_GCODE);
+    TempGCodeFile file(kToolchangerGcode);
     GCodeStreamingController ctrl;
     REQUIRE(ctrl.open_file(file.path()));
     REQUIRE(ctrl.get_index_stats().tools_used == std::set<int>{0, 1, 2});
@@ -220,14 +237,14 @@ TEST_CASE("Per-tool info for a streamed multi-tool file keeps real tool numbers"
           "[gcode][toolchanger][tool_info]") {
     // What PrintStatusPanel::build_print_tool_info() now does, minus the widget:
     // slicer palette from metadata + used-tool set from the streaming index.
-    TempGCodeFile file(TOOLCHANGER_GCODE);
+    TempGCodeFile file(kToolchangerGcode);
     GCodeStreamingController ctrl;
     REQUIRE(ctrl.open_file(file.path()));
 
     const std::vector<std::string> palette = {"#FF0000", "#00FF00", "#0000FF", "#FFFF00"};
     const std::vector<std::string> materials = {"PLA", "PETG", "ABS", "ASA"};
 
-    const auto tools = helix::ui::FilamentMappingCard::build_used_tool_info(
+    const auto tools = helix::filament_mapping::build_used_tool_info(
         palette, materials, ctrl.get_index_stats().tools_used);
 
     REQUIRE(tools.size() == 3);
@@ -249,7 +266,7 @@ TEST_CASE("build_used_tool_info: a sparse used-set does not collapse tool number
     // The trap this guards: returning entries positionally would put T2's color
     // at index 1, and effective_tool_colors() scatters by .tool_index into a
     // vector the viewer reads by tool number.
-    const auto tools = helix::ui::FilamentMappingCard::build_used_tool_info(
+    const auto tools = helix::filament_mapping::build_used_tool_info(
         {"#FF0000", "#00FF00", "#0000FF", "#FFFF00"}, {"PLA", "PETG", "ABS", "ASA"},
         std::set<int>{0, 2});
 
@@ -263,14 +280,13 @@ TEST_CASE("build_used_tool_info: a sparse used-set does not collapse tool number
 TEST_CASE("build_used_tool_info: tools outside the palette are dropped, empty set yields nothing",
           "[gcode][toolchanger][tool_info]") {
     SECTION("a used tool with no palette entry is dropped") {
-        const auto tools = helix::ui::FilamentMappingCard::build_used_tool_info(
-            {"#FF0000"}, {"PLA"}, std::set<int>{0, 7});
+        const auto tools = helix::filament_mapping::build_used_tool_info({"#FF0000"}, {"PLA"},
+                                                                         std::set<int>{0, 7});
         REQUIRE(tools.size() == 1);
         REQUIRE(tools[0].tool_index == 0);
     }
     SECTION("no used tools means no per-tool info to push") {
-        REQUIRE(
-            helix::ui::FilamentMappingCard::build_used_tool_info({"#FF0000"}, {"PLA"}, {}).empty());
+        REQUIRE(helix::filament_mapping::build_used_tool_info({"#FF0000"}, {"PLA"}, {}).empty());
     }
 }
 
@@ -280,9 +296,9 @@ TEST_CASE("build_used_tool_info: tools outside the palette are dropped, empty se
 
 TEST_CASE("Palette: a shorter override vector does not truncate the slicer palette",
           "[gcode][toolchanger][palette]") {
-    // set_tool_color_overrides() used to resize() the palette down to the
-    // override count. Tools at or above it then resolved to the renderer's
-    // single fallback — which streaming init had set to T0's filament color,
+    // set_tool_color_overrides() must not resize() the palette down to the
+    // override count: tools at or above it would resolve to the renderer's
+    // single fallback, which streaming init sets to T0's filament color,
     // painting every dropped tool T0.
     GCodeColorPalette pal;
     pal.set_from_hex_palette({"#FF0000", "#00FF00", "#0000FF", "#FFFF00"});
@@ -303,12 +319,12 @@ TEST_CASE("Palette: a shorter override vector does not truncate the slicer palet
 
 TEST_CASE("Palette: an empty interior slot keeps its index instead of compacting",
           "[gcode][toolchanger][palette]") {
-    // set_from_hex_palette() used to SKIP entries it could not parse, so a
-    // slot-aligned palette collapsed and every tool past the gap inherited its
-    // neighbour's colour: {"#A", "", "#B"} became size 2, tool 1 rendered #B,
-    // and tool 2 fell off the end to the fallback. The 3D builder indexes the
-    // original strings and painted the same file correctly - one file, two
-    // renderers, two answers. gcode_color_metadata.h guarantees the palette is
+    // set_from_hex_palette() must not SKIP entries it cannot parse: a
+    // slot-aligned palette would collapse and every tool past the gap would
+    // inherit its neighbour's colour ({"#A", "", "#B"} becomes size 2, tool 1
+    // renders #B, tool 2 falls off the end to the fallback), while the 3D
+    // builder indexes the original strings and paints the same file correctly.
+    // gcode_color_metadata.h guarantees the palette is
     // slot-aligned ("#A;;#B" -> {"#A", "", "#B"}), so this must preserve it.
     GCodeColorPalette pal;
     pal.set_from_hex_palette({"#FF0000", "", "#0000FF"});

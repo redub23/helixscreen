@@ -3,16 +3,78 @@
 
 #if HELIX_HAS_PLUGINS
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/plugin_test_support.h"
+#include "core/update_queue.h"
+#include "helix-xml/src/xml/lv_xml_translation.h"
+#include "locale_formats.h"
 #include "lua_bindings.h"
 
 #include "../catch_amalgamated.hpp"
 
 using namespace helix::plugin;
 using namespace helix::plugin::test;
+
+TEST_CASE_METHOD(LVGLTestFixture, "helix.i18n.t resolves, falls back and tracks the locale",
+                 "[plugin][bindings][core]") {
+    BoundRuntime b;
+    REQUIRE(lv_xml_register_translation_from_data(
+                "<translations languages=\"de\">"
+                "<translation tag=\"core bindings test greeting\" de=\"Hallo Test\"/>"
+                "</translations>") == LV_RESULT_OK);
+    // A real switch flips LVGL's table and the formatting locale together
+    // (SystemSettingsManager::set_language); the test does both by hand.
+    lv_translation_set_language("de");
+    helix::locale::locale_set_language("de");
+    REQUIRE(b.t.run(R"(
+        v = helix.i18n.t("core bindings test greeting")
+        missing = helix.i18n.t("core bindings test nothing")
+        loc = helix.i18n.locale()
+    )"));
+    CHECK(b.t.global("v") == "Hallo Test");
+    CHECK(b.t.global("missing") == "core bindings test nothing");
+    CHECK(b.t.global("loc") == "de");
+    lv_translation_set_language("en");
+    helix::locale::locale_set_language("en");
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "helix.i18n.on_change fires per language change",
+                 "[plugin][bindings][core]") {
+    BoundRuntime b;
+    REQUIRE(b.t.run(R"(
+        codes = {}
+        helix.i18n.on_change(function(code) codes[#codes + 1] = code end)
+    )"));
+    helix::locale::locale_set_language("de");
+    helix::locale::locale_set_language("en");
+    REQUIRE(b.t.run(R"(c = table.concat(codes, ","))"));
+    CHECK(b.t.global("c") == "de,en");
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "helix.i18n.on_change handlers may register more handlers",
+                 "[plugin][bindings][core]") {
+    BoundRuntime b;
+    // The first handler registers enough new ones to force the handler list to
+    // reallocate while the language listener is still walking it.
+    REQUIRE(b.t.run(R"(
+        calls = 0
+        late = 0
+        helix.i18n.on_change(function(code)
+            calls = calls + 1
+            for i = 1, 64 do
+                helix.i18n.on_change(function() late = late + 1 end)
+            end
+        end)
+    )"));
+    helix::locale::locale_set_language("de");
+    REQUIRE(b.t.run(R"(c1, l1 = calls, late)"));
+    CHECK(b.t.global("c1") == "1");
+    CHECK(b.t.global("l1") == "0"); // a handler added during a change first runs on the next
+    helix::locale::locale_set_language("en");
+    REQUIRE(b.t.run(R"(c2, l2 = calls, late)"));
+    CHECK(b.t.global("c2") == "2");
+    CHECK(b.t.global("l2") == "64");
+}
 
 TEST_CASE_METHOD(LVGLTestFixture, "helix.json round-trips", "[plugin][bindings][core]") {
     BoundRuntime b;

@@ -4,16 +4,21 @@
 #pragma once
 
 #include "ui_context_menu.h"
-#include "ui_observer_guard.h"
 #include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "panel_widget.h"
+#include "stack_shape_subjects.h"
+#include "subject_managed_panel.h"
 
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "hv/json.hpp" // JSON_HPP_OK: config_ held by value
 
 namespace helix {
 class PrinterState;
@@ -38,6 +43,10 @@ class FanStackWidget : public PanelWidget {
     const char* id() const override {
         return instance_id_.c_str();
     }
+    /// The stack component's per-instance subject names; the carousel binds none.
+    const char** xml_attrs() const override {
+        return is_carousel_mode() ? nullptr : const_cast<const char**>(attrs_.data());
+    }
 
     /// XML event callback — opens fan control overlay
     static void on_fan_stack_clicked(lv_event_t* e);
@@ -54,19 +63,18 @@ class FanStackWidget : public PanelWidget {
     helix::ui::WidgetRef widget_obj_;
     helix::ui::WidgetRef parent_screen_;
 
-    // Labels, names, and icons for each fan row (stack mode)
+    // Speed labels (for their measured font) and icons for each fan row (stack mode)
     helix::ui::WidgetRef part_label_;
     helix::ui::WidgetRef hotend_label_;
     helix::ui::WidgetRef aux_label_;
-    helix::ui::WidgetRef aux_row_;
     helix::ui::WidgetRef part_icon_;
     helix::ui::WidgetRef hotend_icon_;
     helix::ui::WidgetRef aux_icon_;
 
-    // Per-fan observers. lifetime_ is declared LAST below so reverse-
-    // declaration destruction tears it down first, expiring captured tokens
-    // before any observer destructs (including carousel_observers_ further
-    // down). Mirrors AX3CKAKB sweep — see 40dd27a9c / 45abc8c2a.
+    // Per-fan observers. lifetime_ is declared below, after every observer, so
+    // reverse-declaration destruction tears it down before any of them, expiring
+    // captured tokens before any observer destructs (including carousel_observers_
+    // further down).
     ObserverGuard part_observer_;
     ObserverGuard hotend_observer_;
     ObserverGuard aux_observer_;
@@ -74,9 +82,35 @@ class FanStackWidget : public PanelWidget {
     // Version observer to detect fan discovery
     ObserverGuard version_observer_;
 
-    // Animation settings observer
     ObserverGuard anim_settings_observer_;
     ObserverGuard language_observer_;
+
+    /// One stack row's text, bound by the component: the name the measured
+    /// layout picked and the speed.
+    struct RowText {
+        helix::Subject name{};
+        char name_buf[64] = {};
+        helix::Subject speed{};
+        char speed_buf[8] = {};
+    };
+    // This instance's stack state, named after its instance id because two
+    // fan stacks can sit on the home grid at once.
+    RowText part_text_;
+    RowText hotend_text_;
+    RowText aux_text_;
+    /// 1 while an aux fan is bound, which shows its row.
+    helix::Subject has_aux_subject_{};
+    /// The arrangement the size decided, bound by the stack component.
+    helix::StackShapeSubjects shape_;
+    /// How each fan's speed and name sit together: 0 the name beside the speed,
+    /// 1 the speed over the name centered (columns), 2 the speed over the name
+    /// from the left (rows).
+    helix::Subject value_flow_subject_{};
+    SubjectManager subjects_;
+    std::vector<std::string> attr_storage_;
+    std::vector<const char*> attrs_;
+
+    void publish_row(RowText& row, const char* role, const char* initial_name);
 
     // Resolved fan object names and display names
     std::string part_fan_name_;
@@ -86,6 +120,16 @@ class FanStackWidget : public PanelWidget {
     std::string hotend_display_name_;
     std::string aux_display_name_;
 
+    /// The last size on_size_changed laid the stack out for, so a rebind that
+    /// changes the names or shows the aux row lays it out again. Zero width: none yet.
+    struct LastSize {
+        int colspan = 0;
+        int rowspan = 0;
+        int width_px = 0;
+        int height_px = 0;
+    };
+    LastSize last_size_;
+
     // Cached speeds for animation updates
     int part_speed_ = 0;
     int hotend_speed_ = 0;
@@ -94,6 +138,10 @@ class FanStackWidget : public PanelWidget {
     bool animations_enabled_ = false;
     bool rebuilding_carousel_ = false;
     uint32_t carousel_gen_ = 0;
+    /// The fans version the widget last bound to. The version observer's
+    /// first notification repeats the bind attach just ran, so it rebinds
+    /// only on a version it has not bound.
+    int bound_fans_version_ = -1;
 
     // Carousel mode: per-page tracking for arc + label + icon updates
     struct CarouselPage {
@@ -115,9 +163,10 @@ class FanStackWidget : public PanelWidget {
     /// Static dispatch for arc VALUE_CHANGED events on controllable carousel pages.
     static void on_carousel_arc_value_changed(lv_event_t* e);
 
-    // MUST stay declared LAST: reverse-declaration destruction makes this the
-    // first member torn down, invalidating every captured token before any
-    // observer (including carousel_observers_ above) destructs.
+    // MUST stay declared after every ObserverGuard: reverse-declaration destruction
+    // makes this the first of them torn down, invalidating every captured token
+    // before any observer (including carousel_observers_ above) destructs. picker_,
+    // declared below, holds no observers.
     helix::AsyncLifetimeGuard lifetime_;
 
     bool is_carousel_mode() const;
@@ -169,8 +218,10 @@ class FanStackWidget : public PanelWidget {
     void show_fan_picker();
     void select_fan(const std::string& object_name);
     void select_icon(const std::string& name);
+    /// Draws the chosen icon (or the fan glyph) on every fan this tile shows.
+    void apply_icon();
     void save_fan_config();
-    void update_label(lv_obj_t* label, int speed_pct);
+    static void update_speed(RowText& row, int speed_pct);
     void update_fan_animation(lv_obj_t* icon, int speed_pct);
     void refresh_all_animations();
 

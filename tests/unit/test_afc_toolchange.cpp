@@ -1,11 +1,12 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "test_helpers/afc_test_access.h"
 #include "ams_backend_afc.h"
 #include "ams_backend_happy_hare.h"
 #include "ams_backend_mock.h"
 #include "ams_types.h"
+#include "test_helpers/afc_test_access.h"
+#include "test_helpers/zero_lane_numbering.h"
 
 #include "../catch_amalgamated.hpp"
 
@@ -36,6 +37,16 @@ class AfcToolchangeTestHelper : public AmsBackendAfc {
 
     const AmsSystemInfo& info() const {
         return system_info_;
+    }
+
+    void age_toolchange_hold(std::chrono::seconds elapsed) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        AfcTestAccess::toolchange_hold_since(*this) = std::chrono::steady_clock::now() - elapsed;
+    }
+
+    bool latched() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return AfcTestAccess::timed_out_state(*this).has_value();
     }
 };
 } // namespace helix
@@ -341,11 +352,11 @@ TEST_CASE("Mock backend supports toolchange simulation", "[afc][toolchange][mock
 // ============================================================================
 
 #include "ui_ams_tool_text.h"
-#include "ui_update_queue.h"
 
 #include "../ui_test_utils.h"
 #include "ams_state.h"
-#include "static_subject_registry.h"
+#include "core/static_subject_registry.h"
+#include "core/update_queue.h"
 #include "tool_state.h"
 
 #include <lvgl.h>
@@ -447,7 +458,7 @@ TEST_CASE("AmsState toolchange text formatting", "[afc][toolchange][format]") {
 // Rendered toolchange text — the AFC wire value all the way to the label
 // ============================================================================
 
-// Drives the real formatter observers from src/ui/ui_ams_tool_text.cpp over the
+// Drives the real formatter observers from src/ui/filament/ui_ams_tool_text.cpp over the
 // real AmsState subjects, fed by the real AFC parser. Nothing here reimplements
 // the format string, so the assertions break if either half of the 1-based /
 // 0-based contract moves.
@@ -512,6 +523,12 @@ TEST_CASE_METHOD(AfcToolchangeRenderFixture, "AFC toolchange text renders AFC's 
         REQUIRE(rendered() == "1 / 161");
     }
 
+    SECTION("a toolchange count ignores the slot numbering base") {
+        ScopedZeroLaneNumbering zero;
+        feed_afc(37, 161);
+        REQUIRE(rendered() == "37 / 161");
+    }
+
     SECTION("mid print the label tracks AFC's console count") {
         feed_afc(37, 161);
         REQUIRE(rendered() == "37 / 161");
@@ -520,8 +537,8 @@ TEST_CASE_METHOD(AfcToolchangeRenderFixture, "AFC toolchange text renders AFC's 
     SECTION("the final change renders N / N, not N+1 / N") {
         // Assert one change BELOW the ceiling first. At the ceiling the clamp
         // also turns a broken 1-based store into "161 / 161", so feeding only
-        // the final change cannot tell the fix from the bug it is named for —
-        // drop the backend's -1 normalization and this section still passed.
+        // the final change cannot tell correct from broken: dropping the
+        // backend's -1 normalization would still pass.
         // At wire 160 the clamp is inert: correct normalization renders
         // "160 / 161" and a missing -1 renders "161 / 161".
         feed_afc(160, 161);
@@ -542,4 +559,168 @@ TEST_CASE_METHOD(AfcToolchangeRenderFixture, "AFC toolchange text renders AFC's 
         feed_afc(0, 0);
         REQUIRE(rendered().empty());
     }
+}
+
+// AFC drops current_state to Idle between the legs of one CHANGE_TOOL: at the
+// end of TOOL_UNLOAD, across the next extruder's heat wait and between a
+// toolchanger's dock and pickup. next_lane is set for that span (assigned at
+// the top of CHANGE_TOOL; cleared in its finally block from AFC v1.2.0, only
+// after a successful load before it).
+TEST_CASE("AFC holds a toolchange's action across its mid-change Idle",
+          "[afc][toolchange][toolchange_hold]") {
+    AfcToolchangeTestHelper afc;
+    afc.initialize_test_lanes(4);
+
+    afc.feed_afc_state({{"current_state", "Unloading"}, {"next_lane", "lane2"}});
+    REQUIRE(afc.info().action == AmsAction::UNLOADING);
+    const std::string unload_detail = afc.info().operation_detail;
+
+    SECTION("the Idle between unload and load keeps the unload running") {
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        CHECK(afc.info().action == AmsAction::UNLOADING);
+        CHECK(afc.info().operation_detail == unload_detail);
+
+        afc.feed_afc_state({{"current_state", "Loading"}});
+        CHECK(afc.info().action == AmsAction::LOADING);
+    }
+
+    SECTION("next_lane clearing ends the change on the reported Idle") {
+        afc.feed_afc_state({{"current_state", "Loading"}});
+        afc.feed_afc_state({{"current_state", "Idle"}, {"next_lane", nullptr}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+    }
+
+    SECTION("next_lane clearing on a frame without current_state releases a held Idle") {
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        REQUIRE(afc.info().action == AmsAction::UNLOADING);
+        afc.feed_afc_state({{"next_lane", nullptr}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+    }
+
+    SECTION("an AFC error mid change releases the hold") {
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        REQUIRE(afc.info().action == AmsAction::UNLOADING);
+        afc.feed_afc_state({{"error_state", true}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+
+        // next_lane is still set until CHANGE_TOOL's finally runs; an Idle
+        // reported under an error is not held either.
+        afc.feed_afc_state({{"current_state", "Unloading"}});
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+    }
+
+    SECTION("a hold outliving its budget releases to Idle without latching ERROR") {
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        REQUIRE(afc.info().action == AmsAction::UNLOADING);
+        afc.age_toolchange_hold(std::chrono::seconds(10));
+        (void)afc.get_system_info();
+        CHECK(afc.info().action == AmsAction::UNLOADING);
+
+        afc.age_toolchange_hold(std::chrono::seconds(10000));
+        (void)afc.get_system_info();
+        CHECK(afc.info().action == AmsAction::IDLE);
+        CHECK_FALSE(afc.latched());
+    }
+}
+
+TEST_CASE("AFC toolchange hold ignores a next_lane an earlier change left set",
+          "[afc][toolchange][toolchange_hold]") {
+    AfcToolchangeTestHelper afc;
+    afc.initialize_test_lanes(4);
+
+    SECTION("a change that found its lane already loaded") {
+        afc.feed_afc_state({{"current_load", "lane1"}});
+        afc.feed_afc_state({{"current_state", "Idle"}, {"next_lane", "lane1"}});
+        // A plain unload afterwards ends on AFC's Idle.
+        afc.feed_afc_state({{"current_state", "Unloading"}});
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+    }
+    SECTION("a change that failed") {
+        afc.feed_afc_state({{"current_state", "Unloading"}, {"next_lane", "lane2"}});
+        afc.feed_afc_state({{"error_state", true}});
+        afc.feed_afc_state({{"error_state", false}, {"current_state", "Idle"}});
+        // next_lane is still lane2; a plain load is not a change.
+        afc.feed_afc_state({{"current_state", "Loading"}});
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+
+        SECTION("a new change naming another lane holds again") {
+            afc.feed_afc_state({{"current_state", "Unloading"}, {"next_lane", "lane3"}});
+            afc.feed_afc_state({{"current_state", "Idle"}});
+            CHECK(afc.info().action == AmsAction::UNLOADING);
+        }
+    }
+    SECTION("a hold that ran out its budget") {
+        afc.feed_afc_state({{"current_state", "Unloading"}, {"next_lane", "lane2"}});
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        REQUIRE(afc.info().action == AmsAction::UNLOADING);
+        afc.age_toolchange_hold(std::chrono::seconds(10000));
+        (void)afc.get_system_info();
+        REQUIRE(afc.info().action == AmsAction::IDLE);
+
+        afc.feed_afc_state({{"current_state", "Loading"}});
+        afc.feed_afc_state({{"current_state", "Idle"}});
+        CHECK(afc.info().action == AmsAction::IDLE);
+    }
+}
+
+TEST_CASE("AFC toolchange hold never invents an operation", "[afc][toolchange][toolchange_hold]") {
+    AfcToolchangeTestHelper afc;
+    afc.initialize_test_lanes(4);
+
+    // CHANGE_TOOL has started (next_lane set) but AFC has not reported a busy
+    // state yet: there is nothing in progress to hold.
+    afc.feed_afc_state({{"current_state", "Idle"}, {"next_lane", "lane2"}});
+    CHECK(afc.info().action == AmsAction::IDLE);
+
+    // Without a change in progress, Idle ends an operation as always.
+    afc.feed_afc_state({{"next_lane", nullptr}});
+    afc.feed_afc_state({{"current_state", "Loading"}});
+    afc.feed_afc_state({{"current_state", "Idle"}});
+    CHECK(afc.info().action == AmsAction::IDLE);
+}
+
+TEST_CASE("AFC next_lane naming the lane in the toolhead lends a plain load no target",
+          "[afc][toolchange][spool_spin]") {
+    // Before AFC v1.2.0 a CHANGE_TOOL that found its lane already loaded left
+    // next_lane set. That is no change, so the load that follows is a plain
+    // one: its target stays what the dispatch named, never that stale lane.
+    AfcToolchangeTestHelper afc;
+    afc.initialize_test_lanes(4);
+
+    afc.feed_afc_state(
+        {{"current_state", "Loading"}, {"current_load", "lane1"}, {"next_lane", "lane1"}});
+    REQUIRE(afc.info().action == AmsAction::LOADING);
+    REQUIRE(afc.info().current_slot == 0);
+    REQUIRE(afc.info().next_slot == 0);
+    CHECK(afc.info().pending_target_slot == -1);
+}
+
+TEST_CASE("AFC names the incoming lane from a later frame once next_lane is subscribed",
+          "[afc][toolchange][subscription]") {
+    AfcToolchangeTestHelper afc;
+    afc.initialize_test_lanes(4);
+
+    // Moonraker forwards only the keys the subscription names.
+    const nlohmann::json subscribed = AmsBackendAfc::required_status_objects({"AFC"})["AFC"];
+    const auto as_moonraker_sends = [&subscribed](const nlohmann::json& full) {
+        nlohmann::json out = nlohmann::json::object();
+        for (const auto& key : subscribed) {
+            if (full.contains(key.get<std::string>())) {
+                out[key.get<std::string>()] = full[key.get<std::string>()];
+            }
+        }
+        return out;
+    };
+
+    afc.feed_afc_state(as_moonraker_sends(
+        {{"current_state", "Idle"}, {"current_load", "lane1"}, {"next_lane", nullptr}}));
+    REQUIRE(afc.info().pending_target_slot == -1);
+
+    afc.feed_afc_state(as_moonraker_sends(
+        {{"current_state", "Unloading"}, {"current_load", "lane1"}, {"next_lane", "lane3"}}));
+    REQUIRE(afc.info().action == AmsAction::UNLOADING);
+    CHECK(afc.info().pending_target_slot == 2);
 }

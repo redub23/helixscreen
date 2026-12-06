@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "text_io.h"
+#include "core/text_io.h"
 
 #include <algorithm>
 #include <cmath>
@@ -49,7 +49,42 @@ struct MaterialOverride {
     std::optional<int> chamber_temp; ///< 0 = deliberate "no chamber heat" for this material
     std::optional<std::string> preheat_macro;  ///< Klipper macro name (uppercase canonical form)
     std::optional<bool> macro_handles_heating; ///< true = macro replaces SET_HEATER_TEMPERATURE
+    std::optional<float> max_flow_mm3_s;       ///< The most this material melts, mm³/s
+
+    /// Whether a preheat macro is named. The plan for a tap on a preset and the
+    /// mark on that preset both ask this.
+    [[nodiscard]] bool names_a_macro() const {
+        return preheat_macro && !preheat_macro->empty();
+    }
+
+    /// Whether a tap heats through the macro alone: the stored choice of the
+    /// macro it names, and yes when it names none, as the edit view then opens
+    /// its switch. The hold's row, the edit view and the plan read this.
+    [[nodiscard]] bool macro_heats() const {
+        return !names_a_macro() || macro_handles_heating.value_or(true);
+    }
 };
+
+/**
+ * @brief The one nozzle temperature a range states: @p recommended when it is
+ *        set and inside [@p min_temp, @p max_temp], else the midpoint of the
+ *        range, else the one end that is set; 0 when nothing is.
+ *
+ * An unset end (0) does not bound @p recommended. A recommendation outside the
+ * range is not trusted over the range itself: the range is what the material
+ * can take.
+ */
+// NAMESPACE_OK: extends filament::, the material table's existing namespace
+[[nodiscard]] constexpr int temp_for_window(int min_temp, int max_temp, int recommended = 0) {
+    if (recommended > 0 && (min_temp <= 0 || recommended >= min_temp) &&
+        (max_temp <= 0 || recommended <= max_temp)) {
+        return recommended;
+    }
+    if (min_temp > 0 && max_temp > 0) {
+        return (min_temp + max_temp) / 2;
+    }
+    return std::max({min_temp, max_temp, 0});
+}
 
 /**
  * @brief Material information with temperature recommendations
@@ -74,11 +109,22 @@ struct MaterialInfo {
 
     bool user_defined = false; ///< Defined by the user overlay, no shipped row
 
+    /// The loaded spool's own print temperature (the picked product's, else
+    /// its lane's), resolved by build_active_material(); 0 = none, and the
+    /// material's rows never carry one. The range above stays the limits.
+    int print_temp = 0;
+
+    /// The most this material melts, mm³/s: OrcaSlicer's generic profile
+    /// `filament_max_volumetric_speed` for a shipped row, the user's value where
+    /// the overlay sets one. 0 = unknown. helix::max_flow resolves the limit.
+    float max_flow_mm3_s = 0.0f;
+
     /**
-     * @brief Get recommended nozzle temperature (midpoint of range)
+     * @brief Recommended nozzle temperature: print_temp when one is known,
+     *        else the midpoint of the range
      */
     [[nodiscard]] constexpr int nozzle_recommended() const {
-        return (nozzle_min + nozzle_max) / 2;
+        return print_temp > 0 ? print_temp : temp_for_window(nozzle_min, nozzle_max);
     }
 
     /**
@@ -131,7 +177,7 @@ struct MaterialAlias {
  * @brief Common material name aliases
  */
 // clang-format off
-inline constexpr MaterialAlias MATERIAL_ALIASES[] = {
+inline constexpr MaterialAlias kMaterialAliases[] = {
     {"Nylon",        "PA"},
     {"Nylon-CF",     "PA-CF"},
     {"Nylon-GF",     "PA-GF"},
@@ -144,7 +190,7 @@ inline constexpr MaterialAlias MATERIAL_ALIASES[] = {
 // clang-format on
 
 /// Number of aliases in the database
-inline constexpr size_t ALIAS_COUNT = sizeof(MATERIAL_ALIASES) / sizeof(MATERIAL_ALIASES[0]);
+inline constexpr size_t kAliasCount = sizeof(kMaterialAliases) / sizeof(kMaterialAliases[0]);
 
 /**
  * @brief Resolve a material alias to its canonical name
@@ -155,7 +201,7 @@ inline std::string_view resolve_alias(std::string_view name) {
     std::string name_lower(name);
     name_lower = helix::text_io::to_lower(name_lower);
 
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         std::string alias_lower(alias.alias);
         alias_lower = helix::text_io::to_lower(alias_lower);
 
@@ -265,21 +311,30 @@ inline const char* get_compatibility_group(std::string_view material) {
 
 /**
  * @brief Check if two materials are compatible for endless spool
+ *
+ * Materials in one compatibility group stand in for each other, except a
+ * material whose category is "Support" (HIPS, PVA, BVOH, or a user type
+ * declaring it): a support interface stands in only for itself, though it
+ * shares a group with a model material for drying.
+ *
  * @param mat1 First material name
  * @param mat2 Second material name
- * @return true if materials are compatible (same group or either unknown)
+ * @return true if materials are compatible (see above, or either unknown)
  */
 inline bool are_materials_compatible(std::string_view mat1, std::string_view mat2) {
-    const char* group1 = get_compatibility_group(mat1);
-    const char* group2 = get_compatibility_group(mat2);
+    const auto m1 = find_material(mat1);
+    const auto m2 = find_material(mat2);
 
     // Unknown materials are compatible with anything
-    if (group1 == nullptr || group2 == nullptr) {
+    if (!m1 || !m2) {
         return true;
     }
 
-    // Same group = compatible
-    return std::string_view(group1) == std::string_view(group2);
+    constexpr std::string_view kSupportCategory = "Support";
+    if (m1->category == kSupportCategory || m2->category == kSupportCategory) {
+        return std::string_view(m1->name) == std::string_view(m2->name);
+    }
+    return std::string_view(m1->compat_group) == std::string_view(m2->compat_group);
 }
 
 /**
@@ -298,16 +353,16 @@ struct DryingPreset {
  * derives one preset per compatibility group by taking the group-wide MAXIMUM of
  * both dry_temp_c and dry_time_min across that group's hygroscopic members.
  *
- * Why max and not first-member (the old behaviour), and why one preset per group
+ * Why max and not first-member, and why one preset per group
  * rather than one per material:
  *
  *  - Max, because the two failure directions are not symmetric. Under-drying
  *    leaves moisture in the filament and ruins the print; over-drying *within a
  *    compat group* does not, because a compat group is by construction a set of
  *    chemically interchangeable materials whose glass-transition temperatures sit
- *    in the same band. Taking the first member silently under-dried 8 materials
- *    (PET/PET-CF/PET-GF at 65 °C got the PETG row's 55 °C; PA66/PA6-CF/PPA/
- *    PPA-CF/PPA-GF at 80 °C got the PA row's 70 °C).
+ *    in the same band. Taking the first member would silently under-dry 8 materials
+ *    (PET/PET-CF/PET-GF at 65 °C would get the PETG row's 55 °C; PA66/PA6-CF/PPA/
+ *    PPA-CF/PPA-GF at 80 °C would get the PA row's 70 °C).
  *  - Per group, because the consumer is a dryer preset dropdown
  *    (ams_types.h get_default_drying_presets() -> AMS environment overlay). One
  *    entry per material would turn a 12-row list into a 60+ row scroll for no
@@ -377,7 +432,7 @@ inline std::optional<DryingPreset> get_drying_preset_for_material(std::string_vi
 /// Filament diameter assumed when the printer has not reported its own
 /// ([extruder] filament_diameter).
 // NAMESPACE_OK: extends filament::, the material table's existing namespace
-inline constexpr float DEFAULT_DIAMETER_MM = 1.75f;
+inline constexpr float kDefaultDiameterMm = 1.75f;
 
 /// Filament cross-section in mm², pi * (d/2)^2
 // NAMESPACE_OK: extends filament::, the material table's existing namespace
@@ -394,7 +449,7 @@ inline float cross_section_mm2(float diameter_mm) {
  * @return Length in meters
  */
 inline float weight_to_length_m(float weight_g, float density,
-                                float diameter_mm = DEFAULT_DIAMETER_MM) {
+                                float diameter_mm = kDefaultDiameterMm) {
     // mass / density is cm³; x1000 is mm³, / area is mm of filament
     const float length_mm = (weight_g / density) * 1000.0f / cross_section_mm2(diameter_mm);
     return length_mm / 1000.0f;
@@ -408,12 +463,35 @@ inline float weight_to_length_m(float weight_g, float density,
  * @return Mass in grams, or 0 if density or length is not positive
  */
 inline float length_to_weight_g(float length_mm, float density,
-                                float diameter_mm = DEFAULT_DIAMETER_MM) {
+                                float diameter_mm = kDefaultDiameterMm) {
     if (density <= 0.0f || length_mm <= 0.0f) {
         return 0.0f;
     }
     const float volume_mm3 = length_mm * cross_section_mm2(diameter_mm);
     return (volume_mm3 / 1000.0f) * density;
+}
+
+/**
+ * @brief The grams a file prints: its stated weight, else its length at
+ *        @p material's density
+ * @param stated_g The file's own weight (metadata filament_weight_total), 0 when unstated
+ * @param length_mm The file's filament length (metadata filament_total)
+ * @return 0 when neither yields a weight (no length, or a material with no density)
+ */
+// NAMESPACE_OK: extends filament::, the material table's existing namespace
+inline float file_weight_g(double stated_g, double length_mm, std::string_view material,
+                           float diameter_mm = kDefaultDiameterMm) {
+    if (stated_g > 0.0) {
+        return static_cast<float>(stated_g);
+    }
+    if (!(length_mm > 0.0)) {
+        return 0.0f;
+    }
+    const auto mat = find_material(material);
+    if (!mat.has_value() || !(mat->density_g_cm3 > 0.0f)) {
+        return 0.0f;
+    }
+    return length_to_weight_g(static_cast<float>(length_mm), mat->density_g_cm3, diameter_mm);
 }
 
 // ============================================================================
@@ -448,8 +526,8 @@ struct MaterialComfortRange {
  *
  * The drying temperature and time that get_comfort_range() reports are NOT listed
  * here — they come from get_drying_presets_by_group(), which derives them from
- * the `types` table. Adding dry_temp/dry_time columns to this table would recreate the
- * third drying source that this layout exists to eliminate.
+ * the `types` table. Adding dry_temp/dry_time columns to this table would create a
+ * second, independent drying source, which this layout exists to prevent.
  */
 struct GroupHumidityRange {
     const char* group;
@@ -458,7 +536,7 @@ struct GroupHumidityRange {
 };
 
 // clang-format off
-inline constexpr GroupHumidityRange GROUP_HUMIDITY_RANGES[] = {
+inline constexpr GroupHumidityRange kGroupHumidityRanges[] = {
     //  group          good   warn
     {"PLA",            50.0f, 65.0f},  // Tolerant; moisture shows as surface fuzz
     {"PETG",           40.0f, 55.0f},
@@ -481,17 +559,17 @@ inline constexpr GroupHumidityRange GROUP_HUMIDITY_RANGES[] = {
  * Deliberately tiny. An entry here is only justified when a material's moisture
  * sensitivity is genuinely unlike the rest of its compat group — not merely a
  * different number someone once typed. Anything that can be expressed at group
- * level belongs in GROUP_HUMIDITY_RANGES above.
+ * level belongs in kGroupHumidityRanges above.
  */
 // clang-format off
-inline constexpr GroupHumidityRange MATERIAL_HUMIDITY_OVERRIDES[] = {
+inline constexpr GroupHumidityRange kMaterialHumidityOverrides[] = {
     //  material       good   warn
     // Water-soluble supports dissolve in ambient humidity, so they need a far
     // tighter band than the PLA group they print alongside and are grouped with.
     {"PVA",            15.0f, 30.0f},
     {"BVOH",           15.0f, 30.0f},
-    // HIPS is styrenic and only mildly hygroscopic; it groups with ABS/ASA for
-    // endless-spool interchange (same chamber/bed regime), not for moisture.
+    // HIPS is styrenic and only mildly hygroscopic; it shares ABS/ASA's group
+    // for drying, and as a support material stands in for no other.
     {"HIPS",           40.0f, 55.0f},
 };
 // clang-format on
@@ -517,7 +595,7 @@ inline std::optional<MaterialComfortRange> get_comfort_range(const std::string& 
     result.material = mat->name;
 
     bool have_humidity = false;
-    for (const auto& ovr : MATERIAL_HUMIDITY_OVERRIDES) {
+    for (const auto& ovr : kMaterialHumidityOverrides) {
         if (std::string_view(ovr.group) == std::string_view(mat->name)) {
             result.max_humidity_good = ovr.max_humidity_good;
             result.max_humidity_warn = ovr.max_humidity_warn;
@@ -526,7 +604,7 @@ inline std::optional<MaterialComfortRange> get_comfort_range(const std::string& 
         }
     }
     if (!have_humidity) {
-        for (const auto& gr : GROUP_HUMIDITY_RANGES) {
+        for (const auto& gr : kGroupHumidityRanges) {
             if (std::string_view(gr.group) == std::string_view(mat->compat_group)) {
                 result.max_humidity_good = gr.max_humidity_good;
                 result.max_humidity_warn = gr.max_humidity_warn;
@@ -576,10 +654,10 @@ inline std::optional<MaterialComfortRange> get_comfort_range(const std::string& 
  * must be removed rather than rotting.
  *
  * Making one of these selectable is a one-line addition to
- * scripts/fixtures/cfs_seed.json plus removing it here.
+ * scripts/fixtures/filament_seed.json plus removing it here.
  */
 // clang-format off
-inline constexpr const char* RESOLUTION_ONLY_MATERIALS[] = {
+inline constexpr const char* kResolutionOnlyMaterials[] = {
     // No supported printer's stock hotend reaches these temperatures; the rows
     // exist so an externally-supplied string still resolves to sane data rather
     // than inheriting a 0 °C bed. (PPS/PPS-CF, the reachable end of HIGH_TEMP,
@@ -598,15 +676,15 @@ inline constexpr const char* RESOLUTION_ONLY_MATERIALS[] = {
 // clang-format on
 
 /// Number of resolution-only materials
-inline constexpr size_t RESOLUTION_ONLY_COUNT =
-    sizeof(RESOLUTION_ONLY_MATERIALS) / sizeof(RESOLUTION_ONLY_MATERIALS[0]);
+inline constexpr size_t kResolutionOnlyCount =
+    sizeof(kResolutionOnlyMaterials) / sizeof(kResolutionOnlyMaterials[0]);
 
 /**
  * @brief Is this material deliberately absent from the product catalog?
  * @param name Material name (exact `types` spelling)
  */
 inline bool is_resolution_only(std::string_view name) {
-    for (const auto* m : RESOLUTION_ONLY_MATERIALS) {
+    for (const auto* m : kResolutionOnlyMaterials) {
         if (std::string_view(m) == name) {
             return true;
         }

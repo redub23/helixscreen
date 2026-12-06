@@ -13,8 +13,10 @@
 
 #pragma once
 
+#include "core/static_panel_registry.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
+
+#include <string>
 
 namespace helix::settings {
 
@@ -26,6 +28,9 @@ class SoundSettingsOverlay : public OverlayBase {
     const char* xml_component() const override {
         return "settings_sound_overlay";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
     void register_callbacks() override;
     void on_activate() override;
@@ -36,22 +41,34 @@ class SoundSettingsOverlay : public OverlayBase {
 
     void handle_sounds_changed(bool enabled);
     void handle_volume_changed(int value);
-    void handle_sound_theme_changed(int index);
-    void handle_audio_device_changed(int index);
     void handle_preview_sounds();
     void handle_test_tracker();
-
-  private:
-    void init_volume_slider();
-    void init_sound_theme_dropdown();
-    void init_audio_device_dropdown();
-
-    /// Volume value label text
-    char volume_value_buf_[8]; // e.g., "100%"
 };
 
 inline SoundSettingsOverlay& get_sound_settings_overlay() {
     return lazy_global<SoundSettingsOverlay>("SoundSettingsOverlay");
 }
+
+/// What picking sound theme @p index (of settings_sound_theme_options) does: stored,
+/// switched to, and a test beep in it.
+void apply_sound_theme_index(int index);
+/// apply_sound_theme_index() for the theme named @p name; false, changing nothing,
+/// when no theme has that name now.
+bool apply_sound_theme(const std::string& name);
+/// What picking output device @p index (of settings_audio_device_options) does; a
+/// device that does not open leaves the published lists showing the one in use.
+void apply_audio_device_index(int index);
+/// apply_audio_device_index() for the device whose PCM name is @p pcm; false,
+/// changing nothing, when no listed device has it now.
+bool apply_audio_device(const std::string& pcm);
+
+/// What turning Sounds on or off on the Sound page does: stored, and a test beep when on.
+void apply_sounds_enabled(bool enabled);
+/// What releasing the volume slider does: stored, and a test beep at the new level.
+void commit_volume(int volume);
+
+/// Moves the slider of the row_volume under @p root (Settings > Sound or the setup
+/// wizard) to the stored volume; the readout binds settings_volume.
+void select_volume_slider(lv_obj_t* root);
 
 } // namespace helix::settings

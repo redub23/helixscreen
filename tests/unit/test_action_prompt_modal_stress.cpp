@@ -3,7 +3,7 @@
 
 // ActionPromptModal show/hide stress harness — designed to surface the L081
 // crash family (#875 SIGBUS, #877 SEGV at lv_event_mark_deleted+0x3c, both
-// from AD5X bundle EB93VR9T) on faster hardware where the race window is
+// from an AD5X) on faster hardware where the race window is
 // short.
 //
 // Reproducing the AD5X bug on x86_64 desktop is hard because:
@@ -19,7 +19,7 @@
 //
 //   "raw show/hide"       — sanity baseline (kept from earlier iteration)
 //   "burst pattern"       — mirrors the EB93VR9T breadcrumb cadence
-//   "alternating shapes"  — stress button_callback_data_ vector reallocs
+//   "alternating shapes"  — stress rebuilding rows of a different shape
 //   "stacked under base"  — opens action_prompt at depth 2 with a parent
 //                           modal at depth 1 (matches the AD5X crumb shape)
 //   "click-driven hide"   — fires LV_EVENT_CLICKED on a real button so the
@@ -51,12 +51,12 @@
 // tree on disk. Mirrors test_wizard_step_stress.cpp's tagging pattern.
 
 #include "ui_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../ui_test_utils.h"
 #include "action_prompt_manager.h"
 #include "action_prompt_modal.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 
 #include <spdlog/spdlog.h>
@@ -135,7 +135,7 @@ helix::PromptData make_prompt(const std::string& title, int n_buttons) {
 //    (already-exiting, backdrop untracked) it should not have.
 //
 // 3. HEAP GROWTH under a ceiling — the backstop for a leak that is not an
-//    lv_obj at all (PromptData copies, ButtonCallbackData, style arrays held by
+//    lv_obj at all (PromptData copies, style arrays held by
 //    something the census cannot see).
 //
 //    It deliberately does NOT use lv_mem_monitor(): lv_conf.h sets
@@ -144,7 +144,7 @@ helix::PromptData make_prompt(const std::string& title, int n_buttons) {
 //    lv_mem_core_clib.c) that leaves lv_mem_monitor_t zeroed — free_size would
 //    read 0 on both samples and the check would pass against any leak
 //    whatsoever. The number comes from the C allocator instead. Treat it as a
-//    coarse backstop: see HEAP_GROWTH_LIMIT_BYTES for the measured noise.
+//    coarse backstop: see kHeapGrowthLimitBytes for the measured noise.
 size_t heap_bytes() {
 #if defined(__APPLE__)
     return static_cast<size_t>(mstats().bytes_used);
@@ -182,7 +182,7 @@ size_t heap_bytes() {
 // The exact detector is the widget census below; this is only the backstop for
 // a leak that is not an lv_obj. If you are hunting a byte-level regression, run
 // the file under ASan (see the header comment) rather than tightening this.
-constexpr long HEAP_GROWTH_LIMIT_BYTES = 8L * 1024L * 1024L;
+constexpr long kHeapGrowthLimitBytes = 8L * 1024L * 1024L;
 
 void require_no_heap_growth(size_t before, size_t after, const char* what) {
     if (before == 0 || after == 0) {
@@ -191,10 +191,10 @@ void require_no_heap_growth(size_t before, size_t after, const char* what) {
     }
     const long delta = static_cast<long>(after) - static_cast<long>(before);
     spdlog::info("[action_prompt-stress/{}] heap delta {} bytes (limit {})", what, delta,
-                 HEAP_GROWTH_LIMIT_BYTES);
+                 kHeapGrowthLimitBytes);
     INFO("heap grew " << delta << " bytes across the " << what << " burst (limit "
-                      << HEAP_GROWTH_LIMIT_BYTES << ")");
-    REQUIRE(delta < HEAP_GROWTH_LIMIT_BYTES);
+                      << kHeapGrowthLimitBytes << ")");
+    REQUIRE(delta < kHeapGrowthLimitBytes);
 }
 
 uint32_t count_descendants(lv_obj_t* obj) {
@@ -425,10 +425,9 @@ TEST_CASE_METHOD(ActionPromptStressFixture,
 }
 
 // Trigger hide() through a real button click instead of calling hide()
-// directly. The click path runs through ButtonCallbackData → gcode_callback
-// → handle_button_click → hide(), which is the actual production path and
-// exercises the ButtonCallbackData lifetime token wiring (#437) plus
-// lv_event_send → lv_obj_destructor sequence visible in the #877 backtrace.
+// directly. The click path runs through on_button_cb → gcode_callback
+// → handle_button_click → hide(), which is the actual production path, and
+// the lv_event_send → lv_obj_destructor sequence of the #877 backtrace.
 TEST_CASE_METHOD(ActionPromptStressFixture,
                  "ActionPromptModal stress: click-driven hide via real button events",
                  "[action_prompt][stress][.ui_integration]") {
@@ -442,7 +441,7 @@ TEST_CASE_METHOD(ActionPromptStressFixture,
     // ActionPromptModal::create_button are lv_button_t instances added to a
     // dynamic content container — they're nameless, so we find them by type.
     std::function<lv_obj_t*(lv_obj_t*)> find_button = [&](lv_obj_t* node) -> lv_obj_t* {
-        if (!node)
+        if (!node || lv_obj_is_hidden(node))
             return nullptr;
         if (lv_obj_check_type(node, &lv_button_class))
             return node;
@@ -582,14 +581,13 @@ TEST_CASE_METHOD(ActionPromptStressFixture,
 }
 
 // Reproducer for cluster:pstat-async-delete (#906 canonical, dups #913/#915/
-// #918/#919/#921/#923 plus issueless bundles BRBLKTMY/TXVE53X6/24HY6NTC/
-// 3R4QK9XS/8N2BPWMV/RDQLVFFJ between 2026-04-29 and 2026-05-04).
+// #918/#919/#921/#923 plus six debug bundles with no issue).
 //
 // Production breadcrumbs share the identical shape:
 //   modal+ action_prompt_modal 1
 //   modal- action_prompt_modal 0
 //   overlay Print Status
-//   pstat_t on_activate           ← from src/ui/ui_panel_print_status.cpp:739
+//   pstat_t on_activate           ← from src/ui/print/ui_panel_print_status.cpp:739
 //   <fault in lv_event_mark_deleted / get_prop_core / lv_ll_remove>
 //
 // The fault is reached via lv_timer_handler → lv_async_call →

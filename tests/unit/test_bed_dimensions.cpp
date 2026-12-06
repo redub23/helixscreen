@@ -2,8 +2,8 @@
 
 #include "../../include/bed_dimensions.h"
 #include "../test_helpers/mock_printer.h"
+#include "../test_helpers/printer_state_test_access.h"
 #include "moonraker_api_mock.h"
-#include "moonraker_client_mock.h"
 #include "printer_state.h"
 
 #include "../catch_amalgamated.hpp"
@@ -56,11 +56,29 @@ TEST_CASE("bed_dimensions preserves origin for a coincidentally-235mm bed", "[be
     vol.x_max = 230.0f;
     vol.y_min = -5.0f;
     vol.y_max = 230.0f;
-    api.hardware().set_build_volume(vol);
+    helix::writable_hardware(api).set_build_volume(vol);
 
     helix::BedDimensions d = helix::bed_dimensions(&api, nullptr);
     REQUIRE(d.w_mm == Catch::Approx(235.0f));
     REQUIRE(d.h_mm == Catch::Approx(235.0f));
     REQUIRE(d.origin_x == Catch::Approx(-5.0f));
     REQUIRE(d.origin_y == Catch::Approx(-5.0f));
+}
+
+TEST_CASE("bed_dimensions reports a delta's bed as round", "[bed_dimensions][bed_grid]") {
+    MockPrinter mock_printer;
+    auto& api = mock_printer.api;
+    BuildVolume vol;
+    vol.x_min = -100.0f;
+    vol.x_max = 100.0f;
+    vol.y_min = -100.0f;
+    vol.y_max = 100.0f;
+    helix::writable_hardware(api).set_build_volume(vol);
+
+    helix::writable_hardware(api).set_kinematics("corexy");
+    CHECK_FALSE(helix::bed_dimensions(&api, nullptr).circular);
+    helix::writable_hardware(api).set_kinematics("delta");
+    CHECK(helix::bed_dimensions(&api, nullptr).circular);
+    // No api: no kinematics to go on.
+    CHECK_FALSE(helix::bed_dimensions(nullptr, nullptr).circular);
 }

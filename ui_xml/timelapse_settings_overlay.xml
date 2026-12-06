@@ -7,9 +7,16 @@
   <!-- overlay_bg is a theme-aware pair defined in globals.xml -->
   <view name="timelapse_settings_overlay" extends="overlay_panel" title="Timelapse Settings" bg_color="#screen_bg">
     <!-- Content Area - no padding, rows handle their own -->
-    <lv_obj name="overlay_content"
-            width="100%" flex_grow="1" style_pad_top="0" style_pad_left="0" style_pad_right="0"
-            style_pad_bottom="#space_lg" scrollable="true" flex_flow="column">
+    <overlay_panel-overlay_content style_pad_top="0"
+                                   style_pad_left="0" style_pad_right="0" style_pad_bottom="#space_lg" scrollable="true"
+                                   flex_flow="column">
+      <!-- moonraker-timelapse's Klipper macros, when Klipper has not loaded them -->
+      <lv_obj width="100%"
+              height="content" style_pad_left="#space_sm" style_pad_right="#space_sm" style_pad_top="#space_md"
+              style_pad_bottom="#space_md" style_bg_opa="0" style_border_width="0" scrollable="false">
+        <bind_flag_if_eq subject="timelapse_macro_card_state" flag="hidden" ref_value="0"/>
+        <timelapse_macro_card name="timelapse_macro_card"/>
+      </lv_obj>
       <!-- All timelapse settings live in a single grouped-list card (no section
            headers in this overlay); the card owns the horizontal inset. -->
       <setting_group name="group_timelapse">
@@ -26,15 +33,13 @@
                               label="Recording Mode" icon="layers"
                               description="Choose how frames are captured during printing"
                               options="Layer&#10;Hyperlapse" options_tag="Layer&#10;Hyperlapse"
-                              callback="on_timelapse_mode_changed"/>
+                              callback="on_timelapse_mode_changed" info_callback="on_timelapse_mode_info"/>
         <!-- Mode info box -->
         <lv_obj name="mode_info_container"
                 width="100%" height="content" style_bg_color="#overlay_bg" style_radius="#border_radius"
                 style_pad_all="#space_md" scrollable="false" flex_flow="column" style_pad_gap="#space_xs"
                 style_margin_left="#space_lg" style_margin_right="#space_lg" style_margin_bottom="#space_md">
-          <text_small name="mode_info_text"
-                      width="100%" text="Layer mode captures one frame per layer change. Best for most prints."
-                      style_text_color="#text_muted" long_mode="wrap"/>
+          <text_small name="mode_info_text" width="100%" text="" style_text_color="#text_muted" long_mode="wrap"/>
         </lv_obj>
         <!-- ================================================================== -->
         <!-- FRAMERATE -->
@@ -60,6 +65,6 @@
         <icon src="info" size="xs" variant="secondary"/>
         <text_small text="Requires Moonraker-Timelapse plugin"/>
       </lv_obj>
-    </lv_obj>
+    </overlay_panel-overlay_content>
   </view>
 </component>

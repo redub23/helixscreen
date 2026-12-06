@@ -10,9 +10,8 @@
  * that changes are detected and the correct component names are derived.
  */
 
-#include "../test_helpers/layout_manager_test_access.h"
-#include "layout_manager.h"
 #include "xml_hot_reloader.h"
+#include "xml_registration.h"
 
 #include <chrono>
 #include <filesystem>
@@ -176,6 +175,7 @@ TEST_CASE_METHOD(HotReloadFixture, "initial scan handles non-existent directory 
 
     helix::XmlHotReloader hr;
     hr.set_reload_callback([](const std::string&, const std::string&) {});
+    // FIXED_TMP_OK: read-only input: the directory does not exist
     hr.start({temp_dir_.string(), "/tmp/nonexistent_dir_12345"}, 50);
 
     // Should still track the one file from the valid directory
@@ -547,12 +547,9 @@ TEST_CASE_METHOD(HotReloadFixture, "recursive scan finds files in nested subdirs
     REQUIRE(found_ultrawide);
 }
 
-TEST_CASE_METHOD(HotReloadFixture, "recursive scan skips translations and claude-recall dirs",
-                 "[hot-reload]") {
+TEST_CASE_METHOD(HotReloadFixture, "recursive scan skips the translations dir", "[hot-reload]") {
     fs::create_directories(temp_dir_ / "translations");
     std::ofstream(temp_dir_ / "translations" / "en.xml") << "<component/>";
-    fs::create_directories(temp_dir_ / ".claude-recall");
-    std::ofstream(temp_dir_ / ".claude-recall" / "note.xml") << "<component/>";
     create_xml("real_panel.xml");
 
     helix::XmlHotReloader hr;
@@ -672,98 +669,6 @@ TEST_CASE_METHOD(HotReloadFixture, "empty file is deferred (editor mid-write)", 
 }
 
 // ============================================================================
-// Breakpoint-variant resolution [hot-reload]
-// ============================================================================
-
-/// Stands up a miniature ui_xml/ tree holding both a base component and a
-/// micro/ override of it, and makes the temp root the process CWD.
-/// LayoutManager resolves variant paths relative to the CWD, so the reloader
-/// and the layout resolver must be looking at the same tree for these tests to
-/// mean anything.
-class HotReloadVariantFixture {
-  public:
-    HotReloadVariantFixture() {
-        prev_cwd_ = fs::current_path();
-        root_ = fs::temp_directory_path() /
-                ("helix_hot_reload_variant_" +
-                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        fs::create_directories(root_ / "ui_xml" / "micro");
-        overwrite_xml(base_path(), "<component><view name=\"controls_panel\"/></component>");
-        overwrite_xml(micro_path(), "<component><view name=\"controls_panel\"/></component>");
-        fs::current_path(root_);
-        LayoutManagerTestAccess::reset(helix::LayoutManager::instance());
-    }
-
-    ~HotReloadVariantFixture() {
-        LayoutManagerTestAccess::reset(helix::LayoutManager::instance());
-        std::error_code ec;
-        fs::current_path(prev_cwd_, ec);
-        fs::remove_all(root_, ec);
-    }
-
-    fs::path base_path() const {
-        return root_ / "ui_xml" / "controls_panel.xml";
-    }
-    fs::path micro_path() const {
-        return root_ / "ui_xml" / "micro" / "controls_panel.xml";
-    }
-
-    fs::path root_;
-    fs::path prev_cwd_;
-};
-
-TEST_CASE_METHOD(HotReloadVariantFixture,
-                 "micro layout reloads the micro copy and ignores the shadowed base",
-                 "[hot-reload]") {
-    helix::LayoutManager::instance().init(480, 272); // MICRO
-
-    std::vector<std::string> reloaded;
-    helix::XmlHotReloader hr;
-    hr.set_reload_callback(
-        [&](const std::string& name, const std::string&) { reloaded.push_back(name); });
-    hr.start({"ui_xml"}, 10000);
-
-    // The base copy is shadowed by micro/ — reloading it would swap the live
-    // component for a layout this display is not using.
-    overwrite_xml(base_path(), "<component><view name=\"controls_panel\"/><!--base--></component>");
-    hr.scan_and_reload();
-    REQUIRE(reloaded.empty());
-
-    // The micro copy is the one in effect, so it reloads.
-    overwrite_xml(micro_path(),
-                  "<component><view name=\"controls_panel\"/><!--micro--></component>");
-    hr.scan_and_reload();
-    REQUIRE(reloaded.size() == 1);
-    REQUIRE(reloaded[0] == "controls_panel");
-
-    hr.stop();
-}
-
-TEST_CASE_METHOD(HotReloadVariantFixture,
-                 "standard layout reloads the base copy and ignores the micro override",
-                 "[hot-reload]") {
-    helix::LayoutManager::instance().init(800, 480); // STANDARD
-
-    std::vector<std::string> reloaded;
-    helix::XmlHotReloader hr;
-    hr.set_reload_callback(
-        [&](const std::string& name, const std::string&) { reloaded.push_back(name); });
-    hr.start({"ui_xml"}, 10000);
-
-    overwrite_xml(micro_path(),
-                  "<component><view name=\"controls_panel\"/><!--micro--></component>");
-    hr.scan_and_reload();
-    REQUIRE(reloaded.empty());
-
-    overwrite_xml(base_path(), "<component><view name=\"controls_panel\"/><!--base--></component>");
-    hr.scan_and_reload();
-    REQUIRE(reloaded.size() == 1);
-    REQUIRE(reloaded[0] == "controls_panel");
-
-    hr.stop();
-}
-
-// ============================================================================
 // Non-reloadable components [hot-reload]
 // ============================================================================
 
@@ -799,7 +704,10 @@ TEST_CASE_METHOD(HotReloadFixture, "globals.xml is never reloaded", "[hot-reload
 
 TEST_CASE_METHOD(HotReloadFixture, "components with C++-injected constants are never reloaded",
                  "[hot-reload]") {
-    create_xml("color_picker.xml", "<component><view/></component>");
+    // Marked the way a panel marks the component it extends from C++, so the
+    // case does not depend on another test having built that panel first.
+    helix::keep_xml_component_registered("kept_probe");
+    create_xml("kept_probe.xml", "<component><view/></component>");
 
     std::vector<std::string> reloaded;
     helix::XmlHotReloader hr;
@@ -807,7 +715,7 @@ TEST_CASE_METHOD(HotReloadFixture, "components with C++-injected constants are n
         [&](const std::string& name, const std::string&) { reloaded.push_back(name); });
     hr.start({temp_dir_.string()}, 10000);
 
-    overwrite_xml(temp_dir_ / "color_picker.xml", "<component><view/><!--edited--></component>");
+    overwrite_xml(temp_dir_ / "kept_probe.xml", "<component><view/><!--edited--></component>");
     hr.scan_and_reload();
     REQUIRE(reloaded.empty());
 

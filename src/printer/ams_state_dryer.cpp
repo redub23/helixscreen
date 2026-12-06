@@ -8,6 +8,7 @@
  * class and its threading contract are in ams_state.h.
  */
 
+#include "ams_dryer.h"
 #include "ams_state.h"
 #include "ams_state_internal.h"
 
@@ -30,17 +31,15 @@ void AmsState::set_dryer_mirror_unit(int unit) {
 void AmsState::sync_dryer_from_backend() {
     assert_main_thread();
 
-    auto* backend = get_backend(0);
+    auto* backend = get_backend();
     if (!backend) {
-        // No backend - clear dryer state
         lv_subject_set_int(&dryer_supported_, 0);
         lv_subject_set_int(&dryer_active_, 0);
         return;
     }
 
-    DryerInfo dryer = backend->get_dryer_info(dryer_mirror_unit_);
+    DryerInfo dryer = helix::dryer_info(*backend, dryer_mirror_unit_);
 
-    // Update integer subjects
     int new_supported = dryer.supported ? 1 : 0;
     lv_subject_set_int(&dryer_supported_, new_supported);
     int new_dryer_active = dryer.active ? 1 : 0;
@@ -64,12 +63,11 @@ void AmsState::sync_dryer_from_backend() {
 void AmsState::adjust_modal_temp(int delta_c) {
     assert_main_thread();
 
-    // Get limits from backend if available, fallback to constants
-    float min_temp = static_cast<float>(MIN_DRYER_TEMP_C);
-    float max_temp = static_cast<float>(MAX_DRYER_TEMP_C);
-    auto* backend = get_backend(0);
+    float min_temp = static_cast<float>(kMinDryerTempC);
+    float max_temp = static_cast<float>(kMaxDryerTempC);
+    auto* backend = get_backend();
     if (backend) {
-        DryerInfo dryer = backend->get_dryer_info(dryer_mirror_unit_);
+        DryerInfo dryer = helix::dryer_info(*backend, dryer_mirror_unit_);
         min_temp = dryer.min_temp_c;
         max_temp = dryer.max_temp_c;
     }
@@ -85,17 +83,16 @@ void AmsState::adjust_modal_temp(int delta_c) {
 void AmsState::adjust_modal_duration(int delta_min) {
     assert_main_thread();
 
-    // Get max duration from backend if available, fallback to constant
-    int max_duration = MAX_DRYER_DURATION_MIN;
-    auto* backend = get_backend(0);
+    int max_duration = kMaxDryerDurationMin;
+    auto* backend = get_backend();
     if (backend) {
-        DryerInfo dryer = backend->get_dryer_info(dryer_mirror_unit_);
+        DryerInfo dryer = helix::dryer_info(*backend, dryer_mirror_unit_);
         max_duration = dryer.max_duration_min;
     }
 
     int cur = lv_subject_get_int(&modal_duration_min_);
     int new_duration = cur + delta_min;
-    new_duration = std::max(MIN_DRYER_DURATION_MIN, std::min(new_duration, max_duration));
+    new_duration = std::max(kMinDryerDurationMin, std::min(new_duration, max_duration));
     lv_subject_set_int(&modal_duration_min_, new_duration);
 
     spdlog::debug("[AMS State] Modal duration adjusted to {} min", new_duration);

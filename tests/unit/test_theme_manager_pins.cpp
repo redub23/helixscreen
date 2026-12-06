@@ -12,9 +12,11 @@
  * `HELIX_UPDATE_GOLDEN=1 ./build/bin/helix-tests "[theme_pins]"` and review the diff.
  */
 
-#include "../../src/ui/theme_manager_internal.h"
+#include "../../src/ui/theme/theme_manager_internal.h"
 #include "../lvgl_test_fixture.h"
 #include "../lvgl_ui_test_fixture.h"
+#include "../test_helpers/sample_checks.h"
+#include "core/subject.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
 #include "theme_loader.h"
@@ -61,10 +63,11 @@ std::set<std::string> token_names() {
         names.insert(std::string(name) + "_light");
         names.insert(std::string(name) + "_dark");
     }
-    for (const char* name : {"border_radius", "border_width", "border_opacity", "shadow_intensity",
-                             "shadow_opa", "shadow_offset_y", "shadow_cast", "overlay_shadow_opa",
-                             "overlay_width_transient", "overlay_width_destination", "nav_width",
-                             "font_body", "font_small", "font_heading", "text_on_primary"}) {
+    for (const char* name :
+         {"border_radius", "border_width", "border_opacity", "shadow_intensity", "shadow_opa",
+          "shadow_offset_y", "shadow_cast", "overlay_shadow_opa", "overlay_width_transient",
+          "overlay_width_destination", "nav_width", "font_body", "font_small", "font_heading",
+          "text_on_primary", "text_on_danger", "chart_measured"}) {
         names.insert(name);
     }
     for (int i = 1; i <= 8; ++i) {
@@ -87,9 +90,12 @@ std::string snapshot(int32_t w, int32_t h, bool dark) {
     }
     // Mode-aware resolution: the base names themselves are first-wins, so the
     // light/dark difference is only visible through the accessor.
+    // Sorted: the parser returns an unordered_map, whose iteration order differs
+    // between standard libraries, and the snapshot must be byte-stable.
+    const auto light_parsed = theme_manager_parse_all_xml_for_suffix("ui_xml", "color", "_light");
+    const std::map<std::string, std::string> light_colors(light_parsed.begin(), light_parsed.end());
     char hex[16];
-    for (const auto& [base, v] :
-         theme_manager_parse_all_xml_for_suffix("ui_xml", "color", "_light")) {
+    for (const auto& [base, v] : light_colors) {
         snprintf(hex, sizeof(hex), "%06x",
                  lv_color_to_u32(theme_manager_get_color(base.c_str())) & 0xFFFFFF);
         out << "color:" << base << "=" << hex << "\n";
@@ -143,6 +149,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "theme constants match the golden snapshot",
     std::istringstream a(actual), e(expected.str());
     std::string al, el, section;
     int line = 0;
+    helix::test::SampleChecks samples;
     while (true) {
         const bool ha = static_cast<bool>(std::getline(a, al));
         const bool he = static_cast<bool>(std::getline(e, el));
@@ -152,8 +159,23 @@ TEST_CASE_METHOD(LVGLUITestFixture, "theme constants match the golden snapshot",
         if (ha && al.rfind("## ", 0) == 0)
             section = al;
         INFO("section " << section << ", line " << line);
-        REQUIRE(al == el);
+        SAMPLE_REQUIRE(samples, al == el, line);
     }
+    samples.done(static_cast<size_t>(line));
+}
+
+// theme_manager_init scans every top-level ui_xml file, component-local <consts> included,
+// and the global scope is first-registration-wins. A case that inits the theme without
+// globals.xml loaded would otherwise let timelapse_video_card's px card_height (220)
+// shadow globals.xml's 80% for the rest of the process.
+TEST_CASE_METHOD(LVGLTestFixture, "theme init on a bare fixture leaves globals.xml consts winning",
+                 "[theme_pins][theme]") {
+    const bool original_dark = theme_manager_is_dark_mode();
+    theme_manager_init(lv_display_get_default(), original_dark);
+
+    const char* card_height = lv_xml_get_const_silent(nullptr, "card_height");
+    REQUIRE(card_height != nullptr);
+    CHECK(std::string(card_height) == "80%");
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "theme_changed generation bumps on apply and toggle",
@@ -211,7 +233,8 @@ void noop_cb(lv_observer_t*, lv_subject_t*) {}
 TEST_CASE_METHOD(LVGLUITestFixture, "theme subjects exist once the theme is initialized",
                  "[theme_pins][theme]") {
     std::vector<lv_subject_t*> subjects;
-    for (const char* name : {"ui_breakpoint", "ui_breakpoint_v", "ui_is_portrait"}) {
+    for (const char* name :
+         {"ui_breakpoint", "ui_breakpoint_v", "ui_is_portrait", "ui_is_ultrawide"}) {
         lv_subject_t* s = lv_xml_get_subject(nullptr, name);
         REQUIRE(s != nullptr);
         subjects.push_back(s);
@@ -232,27 +255,20 @@ TEST_CASE_METHOD(LVGLUITestFixture, "theme subjects exist once the theme is init
 // theme_manager_deinit() delegates to this. It runs on a local instance because
 // tearing down the process-wide subjects mid-test would strip observers that
 // other modules hold for the life of the fixture.
-TEST_CASE_METHOD(LVGLTestFixture,
-                 "ThemeSubjects::deinit drops every observer and resets the generation",
+TEST_CASE_METHOD(LVGLTestFixture, "ThemeSubjects::deinit drops every observer",
                  "[theme_pins][theme]") {
     helix::theme_detail::ThemeSubjects subs;
-    lv_subject_init_int(&subs.changed, 0);
-    subs.changed_ready = true;
-    subs.generation = 7;
-    lv_subject_init_int(&subs.breakpoint, 2);
-    subs.breakpoint_ready = true;
-    lv_subject_init_int(&subs.breakpoint_v, 3);
-    subs.breakpoint_v_ready = true;
-    lv_subject_init_int(&subs.is_portrait, 0);
-    subs.is_portrait_ready = true;
+    subs.changed.init_int(7);
+    subs.breakpoint.init_int(2);
+    subs.breakpoint_v.init_int(3);
+    subs.is_portrait.init_int(0);
+    subs.is_ultrawide.init_int(0);
     for (size_t i = 0; i < subs.kSwatchCount; ++i) {
-        lv_subject_init_string(&subs.swatch_desc[i], subs.swatch_bufs[i], nullptr,
-                               subs.kSwatchBufSize, "x");
+        subs.swatch_desc[i].init_string(subs.swatch_bufs[i], nullptr, subs.kSwatchBufSize, "x");
     }
-    subs.swatch_ready = true;
 
     std::vector<lv_subject_t*> all = {&subs.changed, &subs.breakpoint, &subs.breakpoint_v,
-                                      &subs.is_portrait};
+                                      &subs.is_portrait, &subs.is_ultrawide};
     for (auto& s : subs.swatch_desc)
         all.push_back(&s);
     for (lv_subject_t* s : all) {
@@ -265,12 +281,12 @@ TEST_CASE_METHOD(LVGLTestFixture,
     for (lv_subject_t* s : all) {
         CHECK(lv_ll_get_len(&s->subs_ll) == 0);
     }
-    CHECK_FALSE(subs.changed_ready);
-    CHECK_FALSE(subs.breakpoint_ready);
-    CHECK_FALSE(subs.breakpoint_v_ready);
-    CHECK_FALSE(subs.is_portrait_ready);
-    CHECK_FALSE(subs.swatch_ready);
-    CHECK(subs.generation == 0);
+    CHECK_FALSE(subs.changed.is_live());
+    CHECK_FALSE(subs.breakpoint.is_live());
+    CHECK_FALSE(subs.breakpoint_v.is_live());
+    CHECK_FALSE(subs.is_portrait.is_live());
+    CHECK_FALSE(subs.is_ultrawide.is_live());
+    CHECK_FALSE(subs.swatches_live());
 
     // A second deinit is a no-op rather than a double free.
     subs.deinit();
@@ -329,5 +345,18 @@ TEST_CASE_METHOD(LVGLUITestFixture, "a repeat init keeps the theme_changed gener
 
     CHECK(generation() == g);
     CHECK(g_changed_fires == 0);
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
+}
+
+// Every theme_changed observer reruns only when the value moves, so a change
+// notified after another writer moved the subject must still move it.
+TEST_CASE_METHOD(LVGLUITestFixture, "a theme change always moves the theme_changed generation",
+                 "[theme_pins][theme]") {
+    lv_subject_t* changed = theme_manager_get_changed_subject();
+    lv_subject_set_int(changed, generation() + 1);
+    const int moved = generation();
+
+    theme_manager_notify_change();
+
+    CHECK(generation() != moved);
 }

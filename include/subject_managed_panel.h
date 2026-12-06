@@ -3,11 +3,11 @@
 
 /**
  * @file subject_managed_panel.h
- * @brief RAII helper for automatic subject deinitialization in panels
+ * @brief RAII helper that resets a panel's subjects and withdraws their XML names
  *
- * SubjectManager provides automatic cleanup for LVGL subjects registered with panels.
- * Panels register their subjects during init_subjects(), and the manager automatically
- * calls lv_subject_deinit() on all registered subjects when destroyed.
+ * SubjectManager provides automatic cleanup for subjects registered with panels.
+ * Panels register their helix::Subject members during init_subjects(), and the manager
+ * calls helix::subject_reset() on every registered subject when destroyed.
  *
  * @pattern RAII (Resource Acquisition Is Initialization)
  * @threading Main thread only (LVGL is not thread-safe)
@@ -20,12 +20,9 @@
  *     void init_subjects() override {
  *         if (subjects_initialized_) return;
  *
- *         // Initialize and register subjects with the manager
- *         lv_subject_init_int(&my_count_, 0);
- *         subjects_.register_subject(&my_count_);
- *
- *         lv_subject_init_string(&my_label_, label_buf_, nullptr, sizeof(label_buf_), "");
- *         subjects_.register_subject(&my_label_);
+ *         // Initialize, publish and register in one line each
+ *         UI_MANAGED_SUBJECT_INT(my_count_, 0, "my_count", subjects_);
+ *         UI_MANAGED_SUBJECT_STRING(my_label_, label_buf_, "", "my_label", subjects_);
  *
  *         subjects_initialized_ = true;
  *     }
@@ -36,9 +33,9 @@
  *     }
  *
  * private:
- *     SubjectManager subjects_;  // RAII - auto-deinits on destruction
- *     lv_subject_t my_count_;
- *     lv_subject_t my_label_;
+ *     SubjectManager subjects_;  // RAII - resets the subjects on destruction
+ *     helix::Subject my_count_;
+ *     helix::Subject my_label_;
  *     char label_buf_[64];
  * };
  * @endcode
@@ -63,8 +60,9 @@
 
 #pragma once
 
-#include "ui_observer_guard.h" // SubjectLifetime
-
+#include "core/observer_guard.h" // SubjectLifetime
+#include "core/subject.h"
+#include "core/subject_name.h"
 #include "helix/xml/scoped_subject_registry.h"
 #include "helix_lvgl_anomaly.h"
 #include "lvgl/lvgl.h"
@@ -135,7 +133,7 @@ class SubjectManager {
      * Hand to observe_*() by anything that can outlive a deinit_all(): the
      * subjects' observer nodes are freed there without bumping the
      * ObserverGuard invalidation epoch, so a guard without this token calls
-     * lv_observer_remove() on a freed node. Always live — flipped and renewed
+     * lv_observer_delete() on a freed node. Always live — flipped and renewed
      * by deinit_all() / expire_subjects_lifetime(), never left empty.
      */
     [[nodiscard]] SubjectLifetime get_subjects_lifetime() const {
@@ -175,8 +173,8 @@ class SubjectManager {
     /**
      * @brief Register a subject for automatic cleanup
      *
-     * Call this after lv_subject_init_*() to ensure the subject is
-     * deinitialized when this SubjectManager is destroyed.
+     * Call this after the subject's init_*() so it is reset when this
+     * SubjectManager is destroyed.
      *
      * @param subject Pointer to initialized lv_subject_t (must not be null)
      *
@@ -202,7 +200,8 @@ class SubjectManager {
         }
 
         subjects_.push_back(subject);
-        subject_names_.emplace_back(xml_name ? xml_name : "");
+        subject_names_.emplace_back(xml_name);
+        helix::xml::note_subject_owner(xml_name, subject);
     }
 
     /// Publish an initialized subject under `xml_name` in the current XML scope and
@@ -257,6 +256,11 @@ class SubjectManager {
         // LVGL is gone, so the subjects cannot be deinitialized. Drop the
         // bookkeeping and let their storage die with the manager.
         if (!lv_is_initialized()) {
+            for (size_t i = 0; i < subjects_.size() && i < subject_names_.size(); ++i) {
+                if (!subject_names_[i].empty()) {
+                    helix::xml::forget_owned_subject(subject_names_[i].c_str(), subjects_[i]);
+                }
+            }
             subjects_.clear();
             subject_names_.clear();
             return;
@@ -269,7 +273,7 @@ class SubjectManager {
             }
             // Drop the XML-scope name BEFORE freeing the subject. The managed
             // macros publish every subject into the process-wide XML registry,
-            // which keeps resolving the name after lv_subject_deinit() — so an
+            // which keeps resolving the name after the subject is reset — so an
             // owner that does not outlive the process (a panel held by a
             // stack-allocated test fixture, a torn-down panel) leaves the name
             // pointing at dead memory, and the next lv_xml_create() that binds
@@ -281,8 +285,10 @@ class SubjectManager {
             if (registered_name) {
                 // Only while the name is still ours: a successor owner (a modal
                 // reopened before the old instance is freed) may have re-published
-                // it, and dropping its record would strand its bindings.
-                helix::xml::unregister_subject_in_current_scope(registered_name, subject);
+                // it, and dropping its record would strand its bindings. When it is
+                // ours and an earlier owner still holds it (the app's global panel
+                // beside a local one), the name goes back to that owner.
+                helix::xml::withdraw_owned_subject(registered_name, subject);
             } else if (const SubjectDebugInfo* info =
                            SubjectDebugRegistry::instance().lookup(subject)) {
                 // Registered without a name while the subject IS published
@@ -305,7 +311,7 @@ class SubjectManager {
                 // newer owner may have re-published the same name at a
                 // different address, and dropping that entry would strand its
                 // live bindings.
-                if (SubjectDebugRegistry::instance().lookup_by_name(info->name) == subject) {
+                if (SubjectDebugRegistry::instance().lookup_by_name(info->name.view()) == subject) {
                     helix::xml::unregister_subject_in_current_scope(info->name.c_str());
                 }
             }
@@ -315,7 +321,7 @@ class SubjectManager {
             // singleton, so a late call is a no-op rather than a locked-destroyed-
             // mutex abort.
             SubjectDebugRegistry::instance().unregister_subject(subject);
-            lv_subject_deinit(subject);
+            helix::subject_reset(subject);
         }
 
         subjects_.clear();
@@ -342,10 +348,50 @@ class SubjectManager {
     std::vector<lv_subject_t*> subjects_;
     /// XML-scope name per entry in subjects_, same index. Empty when a subject was
     /// registered without one (register_subject() called directly, not via a macro).
-    std::vector<std::string> subject_names_;
+    std::vector<helix::SubjectName> subject_names_;
     /// Death signal handed out by get_subjects_lifetime().
     SubjectLifetime subjects_lifetime_ = std::make_shared<bool>(true);
 };
+
+namespace helix {
+/// "<base>_<n>", n unique per process: a prefix for the subjects of a surface
+/// that can exist twice, so two instances publish distinct XML names and never
+/// bind each other's state. Pass the names to the component as props.
+inline std::string next_instance_prefix(const char* base) {
+    static unsigned next_id = 0;
+    return std::string(base) + "_" + std::to_string(next_id++);
+}
+
+/**
+ * @brief Publish @p subject under @p xml_name in the current XML scope, register
+ *        it with @p manager and record it in SubjectDebugRegistry
+ *
+ * The body of every UI_MANAGED_SUBJECT_* site, out of line: inlined, the two
+ * std::string temporaries the registry takes cost each site ~100 bytes.
+ */
+void publish_managed_subject(SubjectManager& manager, lv_subject_t* subject, const char* xml_name,
+                             lv_subject_type_t type, const char* file, int line);
+
+/// @name The UI_MANAGED_SUBJECT_* bodies
+/// Each one initializes @p subject, then runs publish_managed_subject() on it.
+/// One call per site instead of two keeps the init call and its arguments out of
+/// every caller: there are well over a thousand sites.
+/// @{
+void managed_subject_int(SubjectManager& manager, Subject& subject, int32_t value,
+                         const char* xml_name HELIX_SUBJECT_SITE_PARAMS);
+void managed_subject_pointer(SubjectManager& manager, Subject& subject, void* value,
+                             const char* xml_name HELIX_SUBJECT_SITE_PARAMS);
+void managed_subject_color(SubjectManager& manager, Subject& subject, lv_color_t value,
+                           const char* xml_name HELIX_SUBJECT_SITE_PARAMS);
+/// subject_init_string() with no previous-value buffer.
+void managed_subject_string(SubjectManager& manager, Subject& subject, char* buf, size_t size,
+                            const char* value, const char* xml_name HELIX_SUBJECT_SITE_PARAMS);
+/// Copies @p value into @p buf first (truncated to @p size), then initializes from @p buf.
+void managed_subject_string_n(SubjectManager& manager, Subject& subject, char* buf, size_t size,
+                              const char* value, const char* xml_name HELIX_SUBJECT_SITE_PARAMS);
+/// @}
+
+} // namespace helix
 
 /**
  * @brief Helper macro to init, register with XML system, AND register with SubjectManager
@@ -358,13 +404,8 @@ class SubjectManager {
  * @param manager SubjectManager instance
  */
 #define UI_MANAGED_SUBJECT_INT(subject, initial_value, xml_name, manager)                          \
-    do {                                                                                           \
-        lv_subject_init_int(&(subject), (initial_value));                                          \
-        helix::xml::register_subject_in_current_scope((xml_name), &(subject));                     \
-        (manager).register_subject(&(subject), (xml_name));                                        \
-        SubjectDebugRegistry::instance().register_subject(                                         \
-            &(subject), (xml_name), LV_SUBJECT_TYPE_INT, __FILE__, __LINE__);                      \
-    } while (0)
+    ::helix::managed_subject_int((manager), (subject), (initial_value),                            \
+                                 (xml_name)HELIX_SUBJECT_SITE_TAIL)
 
 /**
  * @brief Helper macro to init, register with XML system, AND register with SubjectManager
@@ -378,13 +419,8 @@ class SubjectManager {
  * @param manager SubjectManager instance
  */
 #define UI_MANAGED_SUBJECT_STRING(subject, buffer, initial_value, xml_name, manager)               \
-    do {                                                                                           \
-        lv_subject_init_string(&(subject), (buffer), nullptr, sizeof(buffer), (initial_value));    \
-        helix::xml::register_subject_in_current_scope((xml_name), &(subject));                     \
-        (manager).register_subject(&(subject), (xml_name));                                        \
-        SubjectDebugRegistry::instance().register_subject(                                         \
-            &(subject), (xml_name), LV_SUBJECT_TYPE_STRING, __FILE__, __LINE__);                   \
-    } while (0)
+    ::helix::managed_subject_string((manager), (subject), (buffer), sizeof(buffer),                \
+                                    (initial_value), (xml_name)HELIX_SUBJECT_SITE_TAIL)
 
 /**
  * @brief Helper macro to init, register with XML system, AND register with SubjectManager
@@ -400,14 +436,8 @@ class SubjectManager {
  * @param manager SubjectManager instance
  */
 #define UI_MANAGED_SUBJECT_STRING_N(subject, buffer, size, initial_value, xml_name, manager)       \
-    do {                                                                                           \
-        snprintf((buffer), (size), "%s", (initial_value));                                         \
-        lv_subject_init_string(&(subject), (buffer), nullptr, (size), (buffer));                   \
-        helix::xml::register_subject_in_current_scope((xml_name), &(subject));                     \
-        (manager).register_subject(&(subject), (xml_name));                                        \
-        SubjectDebugRegistry::instance().register_subject(                                         \
-            &(subject), (xml_name), LV_SUBJECT_TYPE_STRING, __FILE__, __LINE__);                   \
-    } while (0)
+    ::helix::managed_subject_string_n((manager), (subject), (buffer), (size), (initial_value),     \
+                                      (xml_name)HELIX_SUBJECT_SITE_TAIL)
 
 /**
  * @brief Helper macro to init, register with XML system, AND register with SubjectManager
@@ -420,13 +450,8 @@ class SubjectManager {
  * @param manager SubjectManager instance
  */
 #define UI_MANAGED_SUBJECT_POINTER(subject, initial_value, xml_name, manager)                      \
-    do {                                                                                           \
-        lv_subject_init_pointer(&(subject), (initial_value));                                      \
-        helix::xml::register_subject_in_current_scope((xml_name), &(subject));                     \
-        (manager).register_subject(&(subject), (xml_name));                                        \
-        SubjectDebugRegistry::instance().register_subject(                                         \
-            &(subject), (xml_name), LV_SUBJECT_TYPE_POINTER, __FILE__, __LINE__);                  \
-    } while (0)
+    ::helix::managed_subject_pointer((manager), (subject), (initial_value),                        \
+                                     (xml_name)HELIX_SUBJECT_SITE_TAIL)
 
 /**
  * @brief Helper macro to init, register with XML system, AND register with SubjectManager
@@ -439,10 +464,5 @@ class SubjectManager {
  * @param manager SubjectManager instance
  */
 #define UI_MANAGED_SUBJECT_COLOR(subject, initial_value, xml_name, manager)                        \
-    do {                                                                                           \
-        lv_subject_init_color(&(subject), (initial_value));                                        \
-        helix::xml::register_subject_in_current_scope((xml_name), &(subject));                     \
-        (manager).register_subject(&(subject), (xml_name));                                        \
-        SubjectDebugRegistry::instance().register_subject(                                         \
-            &(subject), (xml_name), LV_SUBJECT_TYPE_COLOR, __FILE__, __LINE__);                    \
-    } while (0)
+    ::helix::managed_subject_color((manager), (subject), (initial_value),                          \
+                                   (xml_name)HELIX_SUBJECT_SITE_TAIL)

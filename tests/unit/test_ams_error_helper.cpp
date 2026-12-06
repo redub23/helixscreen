@@ -9,12 +9,14 @@
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/ams_backend_mock_timing_test_access.h"
+#include "../test_helpers/backend_user_edit.h"
+#include "../test_helpers/zero_lane_numbering.h"
 #include "ams_backend_happy_hare.h"
 #include "ams_backend_mock.h"
 #include "ams_error.h"
 #include "ams_types.h"
 #include "display_numbering.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "translation_loader.h"
 
 #include "../catch_amalgamated.hpp"
@@ -86,8 +88,8 @@ TEST_CASE("a position error keeps the raw index in the technical detail", "[ams]
 }
 
 TEST_CASE("the suggested span is 1-based", "[ams][numbering]") {
-    // max_slot arrives 0-based at every call site (NUM_PORTS - 1,
-    // total_slots - 1, CFS_MAX_SLOTS - 1), so a four-position backend passes 3
+    // max_slot arrives 0-based at every call site (kNumPorts - 1,
+    // total_slots - 1, kCfsMaxSlots - 1), so a four-position backend passes 3
     // and the user must be told 1-4, not 0-3 and not 1-3. The noun is not in
     // the suggestion: the user_msg prefix already names it, and a frame holding
     // it would need its adjective to agree with it.
@@ -95,6 +97,15 @@ TEST_CASE("the suggested span is 1-based", "[ams][numbering]") {
           "Select a valid number (1-4)");
     CHECK(AmsErrorHelper::invalid_slot(ui::LaneNoun::Slot, 99, 15).suggestion ==
           "Select a valid number (1-16)");
+}
+
+TEST_CASE("the suggested span starts where the labels start", "[ams][numbering]") {
+    ScopedZeroLaneNumbering zero;
+    CHECK(AmsErrorHelper::invalid_slot(ui::LaneNoun::Gate, 9, 3).suggestion ==
+          "Select a valid number (0-3)");
+    // A single position still has a span: 0 is a real number here.
+    CHECK(AmsErrorHelper::invalid_slot(ui::LaneNoun::Gate, 4, 0).suggestion ==
+          "Select a valid number (0-0)");
 }
 
 TEST_CASE("the suggested span survives a one-position backend", "[ams][numbering]") {
@@ -154,7 +165,7 @@ TEST_CASE("Happy Hare reports an out-of-range gate as a gate", "[ams][numbering]
     helix::AmsBackendHappyHare backend(nullptr, nullptr);
     REQUIRE(backend.lane_noun() == ui::LaneNoun::Gate);
 
-    const auto err = backend.sync_external_identity(2, helix::SlotInfo{});
+    const auto err = helix::test::apply_edit(backend, 2, helix::SlotInfo{});
     CHECK(err.result == AmsResult::INVALID_SLOT);
     CHECK(err.user_msg == "Gate: Invalid number");
 }
@@ -166,7 +177,7 @@ TEST_CASE("the mock backend reports a bad index without deadlocking", "[ams][num
     // assertion.
     AmsBackendMock mock(4);
     REQUIRE(mock.get_type() == AmsType::HAPPY_HARE); // the mock's default persona
-    const auto err = mock.sync_external_identity(9, helix::SlotInfo{});
+    const auto err = helix::test::apply_edit(mock, 9, helix::SlotInfo{});
     CHECK(err.result == AmsResult::INVALID_SLOT);
     CHECK(err.user_msg == "Gate: Invalid number");
 }

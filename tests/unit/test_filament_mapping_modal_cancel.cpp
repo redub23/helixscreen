@@ -22,10 +22,10 @@
  */
 
 #include "ui_filament_mapping_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/filament_mapping_modal_test_access.h"
+#include "core/update_queue.h"
 #include "settings_manager.h"
 
 #include "../catch_amalgamated.hpp"
@@ -99,7 +99,7 @@ TEST_CASE_METHOD(MappingCancelFixture, "Cancel reverts a toggled auto-color pref
 
 TEST_CASE_METHOD(MappingCancelFixture, "Cancel reverts a toggle in the other direction too",
                  "[filament_mapping][modal][cancel]") {
-    // The mirror case, so the fix cannot be a hardcoded restore-to-true.
+    // The mirror case, so cancel cannot be a hardcoded restore-to-true.
     set_persisted(false);
 
     FilamentMappingModal modal;
@@ -171,7 +171,7 @@ TEST_CASE_METHOD(MappingCancelFixture,
         modal.set_mappings({t0, t1});
     };
     auto note_hidden = [&](FilamentMappingModal& modal) {
-        return lv_obj_has_flag(find(modal, "start_macro_note_row"), LV_OBJ_FLAG_HIDDEN);
+        return lv_obj_is_hidden(find(modal, "start_macro_note_row"));
     };
 
     {
@@ -214,5 +214,93 @@ TEST_CASE_METHOD(MappingCancelFixture,
     FilamentMappingModalTestAccess::select_slot(other, 0, {1, 0, false});
     CHECK(note_hidden(other));
     FilamentMappingModalTestAccess::cancel(other);
+    helix::ui::UpdateQueue::instance().drain();
+}
+
+TEST_CASE_METHOD(MappingCancelFixture, "A close no button answered reverts the toggle like Cancel",
+                 "[filament_mapping][modal][cancel][dismiss]") {
+    set_persisted(true);
+
+    FilamentMappingModal modal;
+    seed(modal);
+    REQUIRE(modal.show(test_screen()));
+
+    FilamentMappingModalTestAccess::toggle(modal, false);
+    REQUIRE_FALSE(persisted());
+
+    SECTION("backdrop tap") {
+        lv_obj_send_event(modal.backdrop(), LV_EVENT_CLICKED, nullptr);
+    }
+    SECTION("programmatic hide") {
+        modal.hide();
+    }
+    helix::ui::UpdateQueue::instance().drain();
+
+    CHECK_FALSE(modal.is_visible());
+    CHECK(persisted());
+}
+
+// The rows share this fixture for the same reason the note does.
+TEST_CASE_METHOD(MappingCancelFixture, "A remap row shows its tool, pick and warning",
+                 "[filament_mapping][modal][rows]") {
+    set_persisted(false);
+    FilamentMappingModal modal;
+    modal.set_tool_info({{0, 0xE72F1D, "PLA"}, {1, 0x080A0D, ""}});
+    modal.set_available_slots({{0, 0, 0x080A0D, "PLA", false, -1}, {1, 0, 0, "", true, -1}});
+    helix::ToolMapping t0;
+    t0.tool_index = 0;
+    t0.mapped_slot = 0;
+    t0.mapped_backend = 0;
+    helix::ToolMapping t1 = t0;
+    t1.tool_index = 1;
+    t1.mapped_slot = 1;
+    modal.set_mappings({t0, t1});
+    REQUIRE(modal.show(test_screen()));
+
+    lv_obj_t* list = lv_obj_find_by_name(modal.dialog(), "mapping_tool_rows");
+    REQUIRE(list != nullptr);
+    REQUIRE(lv_obj_get_child_count(list) == 2); // one per tool
+    auto part = [&](int tool, const char* name) {
+        lv_obj_t* obj = lv_obj_find_by_name(lv_obj_get_child(list, tool), name);
+        REQUIRE(obj != nullptr);
+        return obj;
+    };
+    auto shown = [&](int tool, const char* name) { return !lv_obj_is_hidden(part(tool, name)); };
+    auto text = [&](int tool, const char* name) {
+        return std::string(lv_label_get_text(part(tool, name)));
+    };
+
+    CHECK(text(0, "tool_label") == "T0");
+    CHECK(text(0, "material_label") == "PLA");
+    CHECK(shown(0, "material_label"));
+    CHECK_FALSE(shown(1, "material_label"));
+    CHECK(shown(0, "chosen_swatch"));
+    CHECK_FALSE(shown(0, "chosen_swatch_empty"));
+    CHECK_FALSE(shown(0, "trigger_warn"));
+    // Mapped onto an empty slot: a warning ring and the warning glyph.
+    CHECK_FALSE(shown(1, "chosen_swatch"));
+    CHECK(shown(1, "chosen_swatch_empty"));
+    CHECK(shown(1, "trigger_warn"));
+    CHECK(shown(0, "trigger_chevron"));
+
+    // A tap opens the slot picker on the screen.
+    const uint32_t before = lv_obj_get_child_count(lv_screen_active());
+    lv_obj_send_event(lv_obj_get_child(list, 0), LV_EVENT_CLICKED, nullptr);
+    CHECK(lv_obj_get_child_count(lv_screen_active()) > before);
+
+    // Auto-color mode, through the toggle row's switch: the rows dim, lose
+    // the chevron and stop taking taps.
+    lv_obj_t* toggle =
+        lv_obj_find_by_name(lv_obj_find_by_name(modal.dialog(), "auto_color_map_row"), "toggle");
+    REQUIRE(toggle != nullptr);
+    REQUIRE_FALSE(lv_obj_has_state(toggle, LV_STATE_CHECKED));
+    lv_obj_add_state(toggle, LV_STATE_CHECKED);
+    lv_obj_send_event(toggle, LV_EVENT_VALUE_CHANGED, nullptr);
+    CHECK_FALSE(shown(0, "trigger_chevron"));
+    CHECK_FALSE(lv_obj_is_clickable(lv_obj_get_child(list, 0)));
+    // The rows rebuilt in auto-color mode; the toggle row stays, still on.
+    CHECK(lv_obj_has_state(toggle, LV_STATE_CHECKED));
+    lv_obj_send_event(lv_obj_find_by_name(modal.dialog(), "btn_secondary"), LV_EVENT_CLICKED,
+                      nullptr);
     helix::ui::UpdateQueue::instance().drain();
 }

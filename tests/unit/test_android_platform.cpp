@@ -8,6 +8,7 @@
  * wizard step counting logic used for Android conditionalization.
  */
 
+#include "board_identity.h"
 #include "platform_info.h"
 #include "wizard_step.h"
 #include "wizard_step_logic.h"
@@ -120,28 +121,32 @@ TEST_CASE("Display step calculation with wifi skipped", "[android][wizard]") {
     REQUIRE(wizard_display_number(StepId::TouchCalibration, v) == 1);
     // language: touch_cal not skipped -> display 2
     REQUIRE(wizard_display_number(StepId::Language, v) == 2);
-    // connection: touch_cal,language not skipped, wifi skipped -> display 3
-    REQUIRE(wizard_display_number(StepId::Connection, v) == 3);
-    // printer_identify: touch_cal,language,connection not skipped -> display 4
-    REQUIRE(wizard_display_number(StepId::PrinterIdentify, v) == 4);
+    // appearance: touch_cal,language not skipped -> display 3
+    REQUIRE(wizard_display_number(StepId::Appearance, v) == 3);
+    // screen_power: touch_cal,language,appearance not skipped -> display 4
+    REQUIRE(wizard_display_number(StepId::ScreenPower, v) == 4);
+    // connection: the four before it shown, wifi skipped -> display 5
+    REQUIRE(wizard_display_number(StepId::Connection, v) == 5);
+    // printer_identify: the five before it shown, wifi skipped -> display 6
+    REQUIRE(wizard_display_number(StepId::PrinterIdentify, v) == 6);
 }
 
-TEST_CASE("Display step at telemetry (last) with wifi skipped is the last number",
+TEST_CASE("Display step at calibration (last) with wifi skipped is the last number",
           "[android][wizard]") {
     auto v = all_steps();
     skip(v, StepId::Wifi);
-    // Telemetry is last: every step but the skipped wifi is numbered.
-    REQUIRE(wizard_display_number(StepId::Telemetry, v) == helix::wizard::STEP_COUNT - 1);
+    // Calibration is last: every step but the skipped wifi is numbered.
+    REQUIRE(wizard_display_number(StepId::Calibration, v) == helix::wizard::STEP_COUNT - 1);
 }
 
 // ============================================================================
 // Wizard Step Logic -- Navigation Forward
 // ============================================================================
 
-TEST_CASE("wizard_next(Language, wifi skipped) returns Connection", "[android][wizard]") {
+TEST_CASE("wizard_next(ScreenPower, wifi skipped) returns Connection", "[android][wizard]") {
     auto v = all_steps();
     skip(v, StepId::Wifi);
-    REQUIRE(wizard_next(StepId::Language, v) == StepId::Connection);
+    REQUIRE(wizard_next(StepId::ScreenPower, v) == StepId::Connection);
 }
 
 TEST_CASE("wizard_next(Wifi, wifi skipped) returns Connection", "[android][wizard]") {
@@ -163,32 +168,35 @@ TEST_CASE("Navigation forward skips all disabled steps correctly", "[android][wi
 
 TEST_CASE("wizard_next reports done at end", "[android][wizard]") {
     auto v = all_steps();
-    REQUIRE(wizard_is_last(StepId::Telemetry, v));
-    REQUIRE_FALSE(wizard_next(StepId::Telemetry, v).has_value());
+    REQUIRE(wizard_is_last(StepId::Calibration, v));
+    REQUIRE_FALSE(wizard_next(StepId::Calibration, v).has_value());
 }
 
 // ============================================================================
 // Wizard Step Logic -- Navigation Backward
 // ============================================================================
 
-TEST_CASE("wizard_prev(Connection, wifi skipped) returns Language", "[android][wizard]") {
+TEST_CASE("wizard_prev(Connection, wifi skipped) returns ScreenPower", "[android][wizard]") {
     auto v = all_steps();
     skip(v, StepId::Wifi);
-    REQUIRE(wizard_prev(StepId::Connection, v) == StepId::Language);
+    REQUIRE(wizard_prev(StepId::Connection, v) == StepId::ScreenPower);
 }
 
-TEST_CASE("wizard_prev(Connection, wifi+language skipped) returns TouchCalibration",
+TEST_CASE("wizard_prev(Connection, wifi through language skipped) returns TouchCalibration",
           "[android][wizard]") {
     auto v = all_steps();
     skip(v, StepId::Wifi);
+    skip(v, StepId::ScreenPower);
+    skip(v, StepId::Appearance);
     skip(v, StepId::Language);
     REQUIRE(wizard_prev(StepId::Connection, v) == StepId::TouchCalibration);
 }
 
-TEST_CASE("wizard_prev(Connection, wifi+language+touch_cal skipped) returns none",
-          "[android][wizard]") {
+TEST_CASE("wizard_prev(Connection, every earlier step skipped) returns none", "[android][wizard]") {
     auto v = all_steps();
     skip(v, StepId::Wifi);
+    skip(v, StepId::ScreenPower);
+    skip(v, StepId::Appearance);
     skip(v, StepId::Language);
     skip(v, StepId::TouchCalibration);
     REQUIRE_FALSE(wizard_prev(StepId::Connection, v).has_value());
@@ -220,10 +228,10 @@ TEST_CASE("Multiple skips: wifi + ams + led, display number at FilamentSensor",
     skip(v, StepId::AmsIdentify);
     skip(v, StepId::LedSelect);
 
-    // Steps before FilamentSensor (idx 9): 0..8
-    // Skipped: wifi(2), ams(7), led(8) = 3 skipped
-    // Non-skipped before FilamentSensor: 6 -> display = 1 + 6 = 7
-    REQUIRE(wizard_display_number(StepId::FilamentSensor, v) == 7);
+    // Steps before FilamentSensor (idx 11): 0..10
+    // Skipped: wifi(4), ams(9), led(10) = 3 skipped
+    // Non-skipped before FilamentSensor: 8 -> display = 1 + 8 = 9
+    REQUIRE(wizard_display_number(StepId::FilamentSensor, v) == 9);
 
     REQUIRE(wizard_visible_count(v) == helix::wizard::STEP_COUNT - 3);
 }
@@ -247,8 +255,8 @@ TEST_CASE("Android scenario: wifi skipped when platform is Android",
     REQUIRE(android_skips_wifi == true);
     REQUIRE(wizard_visible_count(v) == helix::wizard::STEP_COUNT - 1);
 
-    // Step after language should be connection, not wifi
-    REQUIRE(wizard_next(StepId::Language, v) == StepId::Connection);
+    // Step after screen & power should be connection, not wifi
+    REQUIRE(wizard_next(StepId::ScreenPower, v) == StepId::Connection);
 
     // Clean up
     set_platform_override(-1);
@@ -273,17 +281,20 @@ TEST_CASE("is_printer_embedded is overridable for tests", "[platform]") {
     set_printer_embedded_override(-1);
 }
 
-TEST_CASE("is_printer_embedded matches this build's platform", "[platform]") {
+TEST_CASE("is_printer_embedded follows the board", "[platform]") {
     set_printer_embedded_override(-1);
 
-#if defined(HELIX_PLATFORM_AD5M) || defined(HELIX_PLATFORM_AD5X) || defined(HELIX_PLATFORM_K1) ||  \
-    defined(HELIX_PLATFORM_CC1) || defined(HELIX_PLATFORM_SNAPMAKER_U1) ||                         \
-    defined(HELIX_PLATFORM_K2) || defined(HELIX_PLATFORM_MIPS)
-    CHECK(is_printer_embedded());
-#else
-    // Desktop, x86 and Pi builds: the printer may be anywhere on the network.
+    board::set_current_override(board::Board::Generic);
     CHECK_FALSE(is_printer_embedded());
-#endif
+
+    for (board::Board b :
+         {board::Board::Ad5m, board::Board::Ad5x, board::Board::Creator5, board::Board::Creator5Pro,
+          board::Board::K1, board::Board::K2, board::Board::Cc1, board::Board::SnapmakerU1}) {
+        board::set_current_override(b);
+        INFO("board: " << board::info(b).key);
+        CHECK(is_printer_embedded());
+    }
+    board::set_current_override(std::nullopt);
 }
 
 // An override must not leak into the platform answer for the OTHER predicate —

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "core/gcode_filename.h"
 #include "print_lifecycle_state.h"
 
 #include <cstdint>
@@ -25,6 +26,48 @@ struct PreviewAction {
     /// lands the viewer keeps rendering whatever it already holds.
     bool clear_gcode = false;
 };
+
+/// Render modes as stored in detail_gcode_viewer_mode: thumbnail, 3D, 2D.
+constexpr int kPreviewModeThumbnail = 0;
+constexpr int kPreviewMode3d = 1;
+constexpr int kPreviewMode2d = 2;
+
+/// The pixel size a hidden preview should build at.
+///
+/// LV_OBJ_FLAG_HIDDEN takes a widget out of layout, so a hidden viewer measures
+/// zero however its width is declared. It fills its parent, so the parent's
+/// content box is the size it will occupy the instant it is revealed - building
+/// at that avoids a resize-and-rebuild on the first visible frame.
+///
+/// @return {w, h}, or {0, 0} when neither is usable yet.
+constexpr std::pair<int, int> preview_build_size(int own_w, int own_h, int parent_w, int parent_h) {
+    if (own_w > 0 && own_h > 0) {
+        return {own_w, own_h};
+    }
+    if (parent_w > 0 && parent_h > 0) {
+        return {parent_w, parent_h};
+    }
+    return {0, 0};
+}
+
+/**
+ * @brief Should the preview's viewer widget be hidden right now?
+ *
+ * The 2D viewer is hidden until it has real content and the thumbnail carries
+ * the wait, so the two swap rather than one being drawn underneath the other -
+ * an occluded viewer is still composited every frame, which is the cost that
+ * matters on a slow panel. Its build is driven by a timer while hidden.
+ *
+ * 3D is NOT hidden while it works: it uploads its VBOs during the draw pass, so
+ * a hidden 3D viewer would never upload, never finish, and never reveal. It
+ * stays visible under the thumbnail and reveals on its first complete frame.
+ */
+constexpr bool preview_viewer_hidden(int mode, bool has_first_frame) {
+    if (mode == kPreviewModeThumbnail) {
+        return true;
+    }
+    return mode == kPreviewMode2d && !has_first_frame;
+}
 
 /**
  * @brief Decide what to (re)load so the preview matches the desired print.
@@ -61,48 +104,6 @@ struct PreviewAction {
  * @return Which resources to (re)load, and whether the viewer must drop
  *         geometry it holds for a different file before that happens.
  */
-/// Render modes as stored in detail_gcode_viewer_mode: thumbnail, 3D, 2D.
-constexpr int PREVIEW_MODE_THUMBNAIL = 0;
-constexpr int PREVIEW_MODE_3D = 1;
-constexpr int PREVIEW_MODE_2D = 2;
-
-/**
- * @brief Should the preview's viewer widget be hidden right now?
- *
- * The 2D viewer is hidden until it has real content and the thumbnail carries
- * the wait, so the two swap rather than one being drawn underneath the other -
- * an occluded viewer is still composited every frame, which is the cost that
- * matters on a slow panel. Its build is driven by a timer while hidden.
- *
- * 3D is NOT hidden while it works: it uploads its VBOs during the draw pass, so
- * a hidden 3D viewer would never upload, never finish, and never reveal. It
- * stays visible under the thumbnail and reveals on its first complete frame.
- */
-/// The pixel size a hidden preview should build at.
-///
-/// LV_OBJ_FLAG_HIDDEN takes a widget out of layout, so a hidden viewer measures
-/// zero however its width is declared. It fills its parent, so the parent's
-/// content box is the size it will occupy the instant it is revealed - building
-/// at that avoids a resize-and-rebuild on the first visible frame.
-///
-/// @return {w, h}, or {0, 0} when neither is usable yet.
-constexpr std::pair<int, int> preview_build_size(int own_w, int own_h, int parent_w, int parent_h) {
-    if (own_w > 0 && own_h > 0) {
-        return {own_w, own_h};
-    }
-    if (parent_w > 0 && parent_h > 0) {
-        return {parent_w, parent_h};
-    }
-    return {0, 0};
-}
-
-constexpr bool preview_viewer_hidden(int mode, bool has_first_frame) {
-    if (mode == PREVIEW_MODE_THUMBNAIL) {
-        return true;
-    }
-    return mode == PREVIEW_MODE_2D && !has_first_frame;
-}
-
 inline PreviewAction decide_preview_action(const std::string& thumbnail_displayed_file,
                                            const std::string& gcode_displayed_file,
                                            const std::string& desired_file, bool thumbnail_has_src,
@@ -148,7 +149,11 @@ inline PreviewAction decide_preview_action(const std::string& thumbnail_displaye
     // pipeline's switch, not a display choice — a Thumbnail Only install must
     // never download and re-read a multi-hundred-megabyte file it will not draw,
     // because that work competes with the print itself.
-    if (want_viewer && viewer_enabled && (gcode_mismatch || !gcode_has_content)) {
+    //
+    // A job with no file behind it (Kalico's PRINT_PA_TOWER prints as "PA
+    // tower") has no G-code to fetch.
+    if (want_viewer && viewer_enabled && (gcode_mismatch || !gcode_has_content) &&
+        helix::gcode::names_a_print_file(desired_file)) {
         action.load_gcode = true;
     }
 
@@ -158,22 +163,22 @@ inline PreviewAction decide_preview_action(const std::string& thumbnail_displaye
 /**
  * @brief Should closing the print status overlay destroy its widget tree?
  *
- * Destroying the tree gives a low-memory host back ~400-800KB, and costs the
- * preview: the next open rebuilds the thumbnail and re-renders the G-code from
- * nothing. While a job holds the machine the user comes back to that preview,
- * so the tree is kept; the memory monitor's pressure responder is what drops a
- * hidden tree when memory actually runs out.
+ * Destroying the tree gives the host back ~400-800KB, and costs the preview:
+ * the next open rebuilds the thumbnail and re-renders the G-code from nothing.
+ * While a job holds the machine the user comes back to that preview, so the
+ * tree is kept; the memory monitor's pressure responder is what drops a hidden
+ * tree when memory actually runs out.
  *
  * Asked when the overlay closes, not when the tree is created: both the print
  * and available memory move in between.
  *
- * @param low_memory MemoryInfo::is_low_memory() sampled at close time.
+ * @param keep_trees MemoryInfo::keeps_closed_ui_trees() sampled at close time.
  * @param lifecycle  The derived lifecycle, not the wire state. A host-side
  *                   pre-start block is Preparing while print_stats still
  *                   reports the previous job's state.
  */
-constexpr bool print_status_destroy_on_close(bool low_memory, PrintState lifecycle) {
-    return low_memory && !job_holds_machine(lifecycle);
+constexpr bool print_status_destroy_on_close(bool keep_trees, PrintState lifecycle) {
+    return !keep_trees && !job_holds_machine(lifecycle);
 }
 
 /// How a print status widget tree came to be destroyed.

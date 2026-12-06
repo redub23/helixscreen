@@ -1,30 +1,48 @@
 // Copyright (C) 2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// Cases 1 to 27 of test_ams_backend_openams.cpp before it was split, in its order. Mostly
+// [general], [shared_hub], [discovery], [filament_slot_override][1710], [filament_slot_override],
+// and more
+
+#include "ui_ams_detail.h"
 #include "ui_test_utils.h"
-#include "ui_update_queue.h"
 
 #include "../helix_test_fixture.h"
-#include "../test_helpers/filament_slot_override_store_test_access.h"
+#include "../test_helpers/ams_backend_openams_fixtures.h"
 #include "../test_helpers/mock_printer.h"
 #include "ams_backend_openams.h"
 #include "ams_error.h"
+#include "ams_state.h"
 #include "ams_types.h"
 #include "buffer_reading.h"
+#include "core/update_queue.h"
+#include "filament_chip_model.h"
+#include "filament_op_dispatch.h"
+#include "filament_op_execute.h"
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
+#include "lane_source_store.h"
 #include "lvgl_ui_test_fixture.h"
 #include "moonraker_api_mock.h"
-#include "moonraker_client_mock.h"
+#include "print_start_inputs.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
+#include "test_helpers/backend_user_edit.h"
+#include "test_helpers/openams_status_json.h"
 #include "test_helpers/openams_test_access.h"
 #include "test_helpers/registered_backend.h"
+#include "test_helpers/scoped_env.h"
+#include "test_helpers/scoped_language.h"
 #include "test_helpers/seeded_override.h"
+#include "ui/ams_drawing_utils.h"
 
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -39,135 +57,17 @@ using helix::AmsType;
 using helix::PathTopology;
 using helix::SlotStatus;
 using json = nlohmann::json;
+using namespace openams_json;
 
-namespace {
+using helix::test::backup_pair_manager;
+using helix::test::component_status;
+using helix::test::ComponentRig;
+using helix::test::kClearHt;
+using helix::test::OpenAmsHarness;
+using helix::test::TmpCacheDir;
+using helix::test::tool_group;
 
-/// The real backend, started, with every command it sends captured. Load and
-/// unload hand back their completion and error callbacks so a case can decide
-/// how the macro ends.
-class OpenAmsHarness : public AmsBackendOpenAms {
-  public:
-    explicit OpenAmsHarness(IMoonrakerAPI* api = nullptr) : AmsBackendOpenAms(api, nullptr) {
-        running_ = true;
-        set_event_callback(
-            [this](const std::string& event, const std::string&) { events.push_back(event); });
-    }
-
-    ~OpenAmsHarness() override {
-        helix::ui::UpdateQueue::instance().drain();
-    }
-
-    void feed(const json& manager) {
-        handle_status_update(json{{"method", "notify_status_update"},
-                                  {"params", json::array({json{{"oams_manager", manager}}, 0.0})}});
-    }
-
-    helix::AmsError execute_gcode(const std::string& gcode) override {
-        commands.push_back(gcode);
-        return helix::AmsErrorHelper::success();
-    }
-
-    void complete_operation() {
-        REQUIRE(on_complete);
-        on_complete();
-        helix::ui::UpdateQueue::instance().drain();
-    }
-
-    void fail_operation(const std::string& message) {
-        REQUIRE(on_error);
-        MoonrakerError error;
-        error.message = message;
-        on_error(error);
-        helix::ui::UpdateQueue::instance().drain();
-    }
-
-    std::vector<std::string> operations;
-    std::vector<std::string> commands;
-    std::vector<std::string> events;
-    bool send_succeeds = true;
-
-  protected:
-    helix::AmsError
-    send_operation_gcode(const std::string& gcode, std::function<void()> complete,
-                         std::function<void(const MoonrakerError&)> error) override {
-        operations.push_back(gcode);
-        on_complete = std::move(complete);
-        on_error = std::move(error);
-        return send_succeeds ? helix::AmsErrorHelper::success()
-                             : helix::AmsErrorHelper::not_connected("fixture send failure");
-    }
-
-  private:
-    std::function<void()> on_complete;
-    std::function<void(const MoonrakerError&)> on_error;
-};
-
-json all_commands() {
-    return json{{"load", "OPENAMS_LOAD"},
-                {"unload", "OPENAMS_UNLOAD"},
-                {"cancel", "OAMSM_LOAD_FILAMENT_CANCEL"},
-                {"reset", "OAMSM_CLEAR_ERRORS"}};
-}
-
-json lane(const std::string& state, const json& group = nullptr, const json& slot = nullptr) {
-    return json{{"id", "fps"},          {"state", state},     {"current_group", group},
-                {"current_slot", slot}, {"following", false}, {"direction", 0},
-                {"message", nullptr}};
-}
-
-json slot(int id, int bay, bool ready, bool loaded = false) {
-    return json{{"id", id}, {"bay", bay}, {"ready", ready}, {"loaded", loaded}};
-}
-
-/// One four-bay hub unit on lane `fps`, slot ids 0-3. T0 owns bays 0 and 1,
-/// T1 bay 2, T2 bay 3. Bay 0 is empty, the rest hold a spool, nothing loaded.
-json manager(json lanes = json::array({lane("unloaded")}), json commands = all_commands()) {
-    return json{{"api_version", 1},
-                {"schema", "openams.manager"},
-                {"ready", true},
-                {"commands", std::move(commands)},
-                {"lanes", std::move(lanes)},
-                {"units",
-                 json::array({json{{"id", "1"},
-                                   {"name", "unit1"},
-                                   {"kind", "oams"},
-                                   {"topology", "hub"},
-                                   {"lane", "fps"},
-                                   {"connected", true},
-                                   {"slots", json::array({slot(0, 0, false), slot(1, 1, true),
-                                                          slot(2, 2, true), slot(3, 3, true)})}}})},
-                {"groups", json::array({json{{"name", "T0"}, {"lane", "fps"}, {"slots", {0, 1}}},
-                                        json{{"name", "T1"}, {"lane", "fps"}, {"slots", {2}}},
-                                        json{{"name", "T2"}, {"lane", "fps"}, {"slots", {3}}}})},
-                {"current_group", nullptr}};
-}
-
-/// manager() with slot 2 (T1) loaded.
-json loaded_manager(json commands = all_commands()) {
-    json m = manager(json::array({lane("loaded", "T1", 2)}), std::move(commands));
-    m["units"][0]["slots"][2]["loaded"] = true;
-    return m;
-}
-
-struct TmpCacheDir {
-    std::filesystem::path path;
-    explicit TmpCacheDir(const std::string& suffix) {
-        path = std::filesystem::temp_directory_path() /
-               ("openams_cache_" + suffix + "_" + std::to_string(::getpid()));
-        std::filesystem::remove_all(path);
-        std::filesystem::create_directories(path);
-    }
-    ~TmpCacheDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
-
-} // namespace
-
-// ============================================================================
 // Discovery: who claims the printer
-// ============================================================================
 
 TEST_CASE("OpenAMS claims the printer only once its status shows the UI API",
           "[ams][openams][discovery]") {
@@ -225,100 +125,62 @@ TEST_CASE("AFC keeps the printer when oams_manager is also present", "[ams][open
     }
 }
 
-// ============================================================================
 // Status model
-// ============================================================================
 
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS snapshot maps units, slots, groups and topology",
+TEST_CASE_METHOD(HelixTestFixture, "OpenAMS publishes its FPS as a one-sided pressure",
                  "[ams][openams]") {
     OpenAmsHarness backend;
-    json m = loaded_manager();
-    m["units"].push_back(json{{"id", "2"},
-                              {"name", "Direct feeder"},
-                              {"kind", "feeder"},
-                              {"topology", "linear"},
-                              {"lane", "fps"},
-                              {"connected", true},
-                              {"slots", json::array({slot(9, 0, true)})}});
-    m["groups"].push_back(json{{"name", "T3"}, {"lane", "fps"}, {"slots", {9}}});
-    backend.feed(m);
-
-    const auto info = backend.get_system_info();
-    CHECK(info.type == AmsType::OPENAMS);
-    REQUIRE(info.units.size() == 2);
-    CHECK(info.total_slots == 5);
-    CHECK(info.units[0].topology == PathTopology::HUB);
-    CHECK(info.units[1].topology == PathTopology::LINEAR);
-    CHECK(backend.get_topology() == PathTopology::MIXED);
-    // The contract carries no toolhead sensor, so no unit claims one.
-    CHECK_FALSE(info.units[0].has_toolhead_sensor);
-    CHECK_FALSE(info.units[1].has_toolhead_sensor);
-    CHECK(info.units[0].slots[0].status == SlotStatus::EMPTY);
-    CHECK(info.units[0].slots[1].status == SlotStatus::AVAILABLE);
-    CHECK(info.units[0].slots[2].status == SlotStatus::LOADED);
-    CHECK(info.current_slot == 2);
-    CHECK(info.current_tool == 1);
-    CHECK(info.filament_loaded);
-    CHECK(info.units[0].slots[1].mapped_tool == 0);
-    CHECK(info.units[1].slots[0].mapped_tool == 3);
-    CHECK(backend.get_tool_mapping() == std::vector<int>{1, 2, 3, 4});
-}
-
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS reports each lane's FPS as its units' buffer",
-                 "[ams][openams]") {
-    OpenAmsHarness backend;
-
-    SECTION("a lane with a pressure reading") {
-        json m = manager(json::array({lane("loaded", "T1", 2)}));
-        m["lanes"][0]["pressure"] = 0.62;
-        m["lanes"][0]["set_point"] = 0.5;
-        backend.feed(m);
-
-        const auto info = backend.get_system_info();
-        REQUIRE(info.units[0].buffer_health.has_value());
-        const auto& fps = *info.units[0].buffer_health;
-        CHECK(fps.fps_reported);
-        CHECK(fps.fps_value == Catch::Approx(0.62f));
-        CHECK(fps.fps_set_point == Catch::Approx(0.5f));
-        CHECK_FALSE(fps.fault_detection_enabled);
-    }
-
-    SECTION("a manager that publishes no pressure") {
-        backend.feed(manager());
-        CHECK_FALSE(backend.get_system_info().units[0].buffer_health.has_value());
-    }
-}
-
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS publishes its FPS as a sync-feedback bias",
-                 "[ams][openams]") {
-    OpenAmsHarness backend;
-    auto feed_pressure = [&](float pressure, json set_point) {
-        json m = manager(json::array({lane("loaded", "T1", 2)}));
+    auto feed_pressure = [&](float pressure, json set_point, bool loaded = true) {
+        json m = loaded ? manager(json::array({lane("loaded", "T1", 2)}))
+                        : manager(json::array({lane("unloaded")}));
         m["lanes"][0]["pressure"] = pressure;
         m["lanes"][0]["set_point"] = set_point;
         backend.feed(m);
         return backend.get_system_info();
     };
 
-    SECTION("above set_point the hub is overfeeding: compression") {
+    SECTION("the sensor is compression only and never reaches the two-ended scale") {
+        CHECK(feed_pressure(0.62f, 0.5).pressure_sensor_bias() <= -1.5f);
+    }
+
+    SECTION("above set_point is more compression, not slack") {
         const auto info = feed_pressure(0.62f, 0.5);
-        CHECK(helix::buffer_reading(info, -1).bias == Catch::Approx(0.24f));
-        CHECK(helix::buffer_reading(info, 0).bias == Catch::Approx(0.24f));
-        CHECK(helix::buffer_reading(info, -1).has_slider);
+        for (int unit : {-1, 0}) {
+            const auto r = helix::buffer_reading(info, unit);
+            CHECK(r.is_fill());
+            CHECK(r.has_slider);
+            CHECK(r.value_pct == 62);
+            CHECK(r.target_pct == 50);
+            CHECK(r.bias == 0.0f);
+            CHECK(std::string(helix::buffer_lean_text(r)) == "Above target");
+        }
     }
 
-    SECTION("below set_point the extruder is pulling: tension") {
-        const auto info = feed_pressure(0.3f, 0.5);
-        CHECK(helix::buffer_reading(info, -1).bias == Catch::Approx(-0.4f));
-        CHECK(helix::buffer_reading(info, -1).has_slider);
+    SECTION("below set_point is less compression, not tension") {
+        const auto r = helix::buffer_reading(feed_pressure(0.3f, 0.5), -1);
+        CHECK(r.is_fill());
+        CHECK(r.bias == 0.0f);
+        CHECK(r.status == helix::ui::ClogMeterStatus::Ok);
+        CHECK(std::string(helix::buffer_lean_text(r)) == "Below target");
     }
 
-    SECTION("no set_point leaves the reading unplaceable: no bias") {
+    SECTION("no set_point is a gauge with no tick and no verdict") {
         const auto info = feed_pressure(0.62f, nullptr);
         CHECK(info.units[0].buffer_health->fps_reported);
-        CHECK(info.pressure_sensor_bias() <= -1.5f);
-        CHECK_FALSE(helix::buffer_reading(info, 0).has_slider);
-        CHECK_FALSE(helix::buffer_reading(info, -1).has_slider);
+        const auto r = helix::buffer_reading(info, 0);
+        CHECK(r.is_fill());
+        CHECK(r.target_pct == -1);
+        CHECK(r.text_only());
+        CHECK(std::string(helix::buffer_lean_text(r)).empty());
+        CHECK(helix::buffer_value_text(r) == "Pressure: 62%");
+    }
+
+    SECTION("an empty gauge warns only while the lane holds filament") {
+        CHECK(helix::buffer_reading(feed_pressure(0.03f, 0.5, true), 0).status ==
+              helix::ui::ClogMeterStatus::Warning);
+        const auto idle = feed_pressure(0.03f, 0.5, false);
+        CHECK_FALSE(idle.units[0].buffer_health->filament_loaded);
+        CHECK(helix::buffer_reading(idle, 0).status == helix::ui::ClogMeterStatus::Ok);
     }
 
     SECTION("several lanes: the one feeding the current slot wins") {
@@ -341,10 +203,11 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS publishes its FPS as a sync-feedback
         const auto info = backend.get_system_info();
         REQUIRE(info.units.size() == 2);
         REQUIRE(info.current_slot == 4);
-        CHECK(helix::buffer_reading(info, -1).bias == Catch::Approx(-0.4f));
+        CHECK(helix::buffer_reading(info, -1).value_pct == 30);
         // Each unit's own view draws its own lane.
-        CHECK(helix::buffer_reading(info, 0).bias == Catch::Approx(0.8f));
-        CHECK(helix::buffer_reading(info, 1).bias == Catch::Approx(-0.4f));
+        CHECK(helix::buffer_reading(info, 0).value_pct == 90);
+        CHECK(helix::buffer_reading(info, 0).status == helix::ui::ClogMeterStatus::Warning);
+        CHECK(helix::buffer_reading(info, 1).value_pct == 30);
     }
 }
 
@@ -357,6 +220,14 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS keeps the snapshot across partial st
     const auto info = backend.get_system_info();
     CHECK(info.total_slots == 4);
     CHECK(info.action == AmsAction::UNLOADING);
+
+    // Units on different paths make the system MIXED; the backend applies what the
+    // snapshot read.
+    OpenAmsHarness mixed;
+    auto status = loaded_manager();
+    status["units"][1]["topology"] = "linear";
+    mixed.feed(status);
+    CHECK(mixed.get_topology() == PathTopology::MIXED);
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without a supported API presents nothing, not an error",
@@ -381,38 +252,20 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without a supported API presents not
     CHECK(backend.operations.empty());
 }
 
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS draws an unknown unit topology as a hub",
-                 "[ams][openams]") {
-    OpenAmsHarness backend;
-    json m = manager();
-    m["units"][0]["topology"] = "carousel";
-    backend.feed(m);
-
-    CHECK(backend.get_system_info().total_slots == 4);
-    CHECK(backend.get_unit_topology(0) == PathTopology::HUB);
-    REQUIRE(backend.load_filament(2).success());
-    CHECK(backend.operations == std::vector<std::string>{"OPENAMS_LOAD GROUP=T1 SLOT=2"});
-}
-
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS does not fold two loaded lanes into one current slot",
+TEST_CASE_METHOD(HelixTestFixture, "OpenAMS unloads the asked slot's lane while several are loaded",
                  "[ams][openams]") {
     OpenAmsHarness backend;
     json m = manager(json::array({lane("loaded", "T1", 2), lane("loaded", "T2", 3)}));
     m["lanes"][1]["id"] = "fps1";
     backend.feed(m);
 
-    const auto info = backend.get_system_info();
-    CHECK(info.filament_loaded);
-    CHECK(info.current_slot == -1);
-    CHECK(info.current_tool == -1);
-    // The v1 unload names no lane, so it cannot say which one it would empty.
-    CHECK(backend.unload_filament(2).result == AmsResult::NOT_SUPPORTED);
-    CHECK(backend.operations.empty());
+    // The unload names the lane the loaded slot is on, so several loaded
+    // lanes do not stop it from emptying the one asked about.
+    REQUIRE(backend.unload_filament(3).success());
+    CHECK(backend.operations == std::vector<std::string>{"OPENAMS_UNLOAD FPS=fps1"});
 }
 
-// ============================================================================
 // Load and tool change, through the public entry points
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS load dispatches the advertised command and completes",
                  "[ams][openams]") {
@@ -430,7 +283,31 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS load dispatches the advertised comma
     CHECK(backend.get_current_action() == AmsAction::IDLE);
     CHECK(backend.get_system_info().pending_target_slot == -1);
     CHECK(std::find(backend.events.begin(), backend.events.end(),
-                    helix::AmsBackend::EVENT_LOAD_COMPLETE) != backend.events.end());
+                    helix::AmsBackend::kEventLoadComplete) != backend.events.end());
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "OpenAMS drops its dispatched load on a Klipper restart",
+                 "[ams][openams][klipper_restart_expiry]") {
+    OpenAmsHarness backend;
+    backend.feed(manager());
+    REQUIRE(backend.load_filament(1).success());
+    REQUIRE(backend.get_current_action() == AmsAction::LOADING);
+
+    backend.on_klipper_restarted();
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(backend.get_current_action() == AmsAction::IDLE);
+
+    // The next frame must not re-raise the dispatched action over what the
+    // manager reports.
+    backend.feed(manager());
+    CHECK(backend.get_current_action() == AmsAction::IDLE);
+    CHECK(backend.get_system_info().pending_target_slot == -1);
+
+    // Nor does the dispatched command's late answer report an outcome.
+    backend.events.clear();
+    backend.complete_operation();
+    CHECK(std::find(backend.events.begin(), backend.events.end(),
+                    helix::AmsBackend::kEventLoadComplete) == backend.events.end());
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS load failure unwinds and keeps the reason",
@@ -447,7 +324,7 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS load failure unwinds and keeps the r
     CHECK(info.pending_target_slot == -1);
     CHECK(info.operation_detail == "OpenAMS slot 2 is not ready");
     CHECK(std::find(backend.events.begin(), backend.events.end(),
-                    helix::AmsBackend::EVENT_LOAD_COMPLETE) == backend.events.end());
+                    helix::AmsBackend::kEventLoadComplete) == backend.events.end());
 
     // The reason survives the next frame, and clear_fault() retires it.
     backend.feed(json{{"ready", true}});
@@ -530,9 +407,7 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS refuses every action while the manag
     CHECK(backend.operations.empty());
 }
 
-// ============================================================================
 // Missing commands disable only their own action
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without load macros still shows status and unloads",
                  "[ams][openams]") {
@@ -548,11 +423,13 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without load macros still shows stat
 
     CHECK(backend.can_unload_from_toolhead(2));
     REQUIRE(backend.unload_filament(2).success());
-    CHECK(backend.operations == std::vector<std::string>{"OPENAMS_UNLOAD"});
+    CHECK(backend.operations == std::vector<std::string>{"OPENAMS_UNLOAD FPS=fps"});
     backend.complete_operation();
     CHECK(std::find(backend.events.begin(), backend.events.end(),
-                    helix::AmsBackend::EVENT_UNLOAD_COMPLETE) != backend.events.end());
+                    helix::AmsBackend::kEventUnloadComplete) != backend.events.end());
 
+    CHECK(backend.reset_available());
+    CHECK(backend.recover_available());
     REQUIRE(backend.reset().success());
     CHECK(backend.commands == std::vector<std::string>{"OAMSM_CLEAR_ERRORS"});
 }
@@ -567,6 +444,9 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without an unload macro offers no un
     CHECK_FALSE(backend.can_unload_from_toolhead(2));
     CHECK(backend.unload_filament(2).result == AmsResult::NOT_SUPPORTED);
     CHECK(backend.operations.empty());
+
+    // Loading into a lane that holds nothing needs no unload.
+    backend.feed(manager(json::array({lane("unloaded")}), commands));
     REQUIRE(backend.load_filament(1).success());
 }
 
@@ -578,25 +458,14 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS without reset or cancel refuses just
     commands.erase("cancel");
     backend.feed(manager(json::array({lane("loading", "T1", nullptr)}), commands));
 
+    CHECK_FALSE(backend.reset_available());
+    CHECK_FALSE(backend.recover_available());
     CHECK(backend.reset().result == AmsResult::NOT_SUPPORTED);
     CHECK(backend.cancel().result == AmsResult::NOT_SUPPORTED);
     CHECK(backend.commands.empty());
 }
 
-TEST_CASE_METHOD(HelixTestFixture, "OpenAMS ignores a command name that is not one G-code word",
-                 "[ams][openams]") {
-    OpenAmsHarness backend;
-    json commands = all_commands();
-    commands["load"] = "OPENAMS_LOAD\nG28";
-    backend.feed(manager(json::array({lane("unloaded")}), commands));
-
-    CHECK(backend.load_filament(1).result == AmsResult::NOT_SUPPORTED);
-    CHECK(backend.operations.empty());
-}
-
-// ============================================================================
 // Cancel
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS cancel", "[ams][openams]") {
     OpenAmsHarness backend;
@@ -619,9 +488,10 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS cancel", "[ams][openams]") {
         CHECK(backend.commands == std::vector<std::string>{"OAMSM_LOAD_FILAMENT_CANCEL"});
     }
 
-    SECTION("with no load running is refused") {
+    SECTION("with nothing running sends nothing") {
         backend.feed(loaded_manager());
-        CHECK(backend.cancel().result == AmsResult::WRONG_STATE);
+        REQUIRE(backend.get_current_action() == AmsAction::IDLE);
+        CHECK(backend.cancel().success());
         CHECK(backend.commands.empty());
     }
 }
@@ -644,9 +514,7 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS offers Abort only when cancel can re
     CHECK_FALSE(backend.can_cancel_operation());
 }
 
-// ============================================================================
 // Slot identity persistence
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "OpenAMS repaints a slot from the lane, not the stored record",
                  "[ams][openams][filament_slot_override]") {
@@ -674,7 +542,6 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS persists metered weight and clears s
 
     OpenAmsHarness backend(&api);
     auto store = std::make_unique<helix::ams::FilamentSlotOverrideStore>(&api, "openams");
-    FilamentSlotOverrideStoreTestAccess::set_cache_directory(*store, tmp.path);
     helix::OpenAmsTestAccess::inject_override_store(backend, std::move(store));
     backend.feed(manager());
 
@@ -705,7 +572,7 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS persists metered weight and clears s
     CHECK(info.brand.empty());
     CHECK(info.material.empty());
     CHECK(info.spoolman_id == 0);
-    CHECK(info.color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(info.color_rgb == helix::kAmsDefaultSlotColor);
     CHECK(info.remaining_weight_g < 0.0f);
 }
 
@@ -721,7 +588,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     helix::test::RegisteredBackend<OpenAmsHarness> backend_reg(&api);
     OpenAmsHarness& backend = *backend_reg;
     auto store = std::make_unique<helix::ams::FilamentSlotOverrideStore>(&api, "openams");
-    FilamentSlotOverrideStoreTestAccess::set_cache_directory(*store, tmp.path);
     helix::OpenAmsTestAccess::inject_override_store(backend, std::move(store));
 
     mock_printer.client.mock_db_set(
@@ -849,4 +715,72 @@ TEST_CASE_METHOD(HelixTestFixture, "OpenAMS locates a reported error during a pe
     CHECK(backend.infer_error_segment() == helix::PathSegment::NONE);
     backend.feed(manager(json::array({lane("error", "T1", 2)})));
     CHECK(backend.infer_error_segment() == helix::PathSegment::OUTPUT);
+}
+
+// Two units on one lane: an AMS HT (slot 0) and an AMS 2 Pro (slots 1-4)
+
+TEST_CASE_METHOD(HelixTestFixture,
+                 "OpenAMS units on one lane share one hub, with or without the openams extras",
+                 "[ams][openams][shared_hub]") {
+    for (bool extras : {false, true}) {
+        CAPTURE(extras);
+        OpenAmsHarness backend;
+        backend.feed(shared_manager(0, all_commands(), extras));
+        const auto info = backend.get_system_info();
+        REQUIRE(info.units.size() == 2);
+        CHECK(info.units[0].hub_id == "fps");
+        CHECK(info.units[1].hub_id == "fps");
+
+        const auto layout = ams_draw::compute_system_tool_layout(info, &backend);
+        CHECK(layout.total_physical_tools == 1);
+        CHECK(layout.units[0].first_physical_tool == layout.units[1].first_physical_tool);
+    }
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "OpenAMS units on different lanes keep their own toolheads",
+                 "[ams][openams][shared_hub]") {
+    OpenAmsHarness backend;
+    json m = shared_manager(0);
+    m["units"][1]["lane"] = "fps1";
+    for (auto& g : m["groups"]) {
+        if (g["name"] != "T0") {
+            g["lane"] = "fps1";
+        }
+    }
+    json second = lane("unloaded");
+    second["id"] = "fps1";
+    m["lanes"].push_back(second);
+    backend.feed(m);
+
+    const auto info = backend.get_system_info();
+    REQUIRE(info.units.size() == 2);
+    CHECK(info.units[0].hub_id != info.units[1].hub_id);
+    const auto layout = ams_draw::compute_system_tool_layout(info, &backend);
+    CHECK(layout.total_physical_tools == 2);
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "OpenAMS puts the lane's FPS on the system path of shared units",
+                 "[ams][openams][shared_hub]") {
+    for (bool extras : {false, true}) {
+        CAPTURE(extras);
+        OpenAmsHarness backend;
+        backend.feed(shared_manager(0, all_commands(), extras));
+        const auto info = backend.get_system_info();
+
+        // The whole-system view (the overview's output line) and each unit's own view.
+        for (int unit : {-1, 0, 1}) {
+            CAPTURE(unit);
+            const auto box = helix::ui::ams_detail_buffer_box(info, unit);
+            CHECK(box.present);
+            CHECK(std::string(box.label) == "FPS");
+        }
+    }
+
+    SECTION("a manager that publishes no pressure draws no FPS") {
+        OpenAmsHarness backend;
+        json m = shared_manager(0);
+        m["lanes"][0].erase("pressure");
+        backend.feed(m);
+        CHECK_FALSE(helix::ui::ams_detail_buffer_box(backend.get_system_info(), -1).present);
+    }
 }

@@ -17,42 +17,22 @@
 #include "../../include/moonraker_client_mock.h"
 #include "../../include/printer_state.h"
 #include "../../lvgl/lvgl.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/printer_state_test_access.h"
 #include "../ui_test_utils.h"
+#include "core/update_queue.h"
 
 #include <atomic>
-#include <chrono>
-#include <thread>
 
 #include "../catch_amalgamated.hpp"
 
 using namespace helix;
-// ============================================================================
-// Global LVGL Initialization (called once)
-// ============================================================================
-
-namespace {
-struct LVGLInitializerPIDCal {
-    LVGLInitializerPIDCal() {
-        static bool initialized = false;
-        if (!initialized) {
-            lv_init_safe();
-            lv_display_t* disp = lv_display_create(800, 480);
-            alignas(64) static lv_color_t buf[800 * 10];
-            lv_display_set_buffers(disp, buf, NULL, sizeof(buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
-            initialized = true;
-        }
-    }
-};
-
-static LVGLInitializerPIDCal lvgl_init;
-} // namespace
 
 // ============================================================================
 // Test Fixture
 // ============================================================================
 
-class PIDCalibrateTestFixture {
+class PIDCalibrateTestFixture : public LVGLTestFixture {
   public:
     PIDCalibrateTestFixture() : mock_client_(MoonrakerClientMock::PrinterType::VORON_24) {
         state_.init_subjects(false);
@@ -64,7 +44,7 @@ class PIDCalibrateTestFixture {
         // Run what the collectors queued while this fixture's PrinterState is
         // still alive: the idle-fallback callbacks close over state_, so leaving
         // them for the next fixture's drain reaches a dead object.
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
 
         api_.reset();
     }
@@ -102,10 +82,8 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate collector parses result
         });
 
     // Simulate Klipper PID output
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(result_received_.load());
     REQUIRE_FALSE(error_received_.load());
@@ -123,9 +101,7 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate collector handles error
             error_received_.store(true);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("!! Error: heater extruder not heating at expected rate");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(error_received_.load());
     REQUIRE_FALSE(result_received_.load());
@@ -141,9 +117,7 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate handles unknown command
             error_received_.store(true);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("Unknown command: \"PID_CALIBRATE\"");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(error_received_.load());
     REQUIRE_FALSE(result_received_.load());
@@ -160,10 +134,8 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate bed heater", "[pid_cali
         },
         [this](const MoonrakerError& err) { error_received_.store(true); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=73.517 pid_Ki=1.132 pid_Kd=1194.093");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(result_received_.load());
     REQUIRE(captured_kp_ == Catch::Approx(73.517f).margin(0.001f));
@@ -185,22 +157,22 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate collector fires progres
             progress_tolerances_.push_back(tolerance);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:1 pwm:0.5 asymmetry:0.2 tolerance:n/a");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:2 pwm:0.48 asymmetry:0.15 tolerance:0.045");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // A heater that loses heat faster than it gains it reports a negative asymmetry.
+    mock_client_.dispatch_gcode_response("sample:3 pwm:0.578 asymmetry:-0.1169 tolerance:0.0086");
 
-    REQUIRE(progress_samples_.size() == 2);
+    REQUIRE(progress_samples_.size() == 3);
     REQUIRE(progress_samples_[0] == 1);
     REQUIRE(progress_samples_[1] == 2);
+    REQUIRE(progress_samples_[2] == 3);
     REQUIRE(progress_tolerances_[0] == -1.0f);
     REQUIRE(progress_tolerances_[1] == Catch::Approx(0.045f));
+    REQUIRE(progress_tolerances_[2] == Catch::Approx(0.0086f));
 
     // Complete the collector to avoid dangling callback in mock client destruction
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 }
 
 TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate progress then result", "[pid_calibrate]") {
@@ -218,14 +190,10 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate progress then result", 
             progress_tolerances_.push_back(tolerance);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:1 pwm:0.5 asymmetry:0.2 tolerance:n/a");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:2 pwm:0.48 asymmetry:0.15 tolerance:0.045");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(progress_samples_.size() == 2);
     REQUIRE(result_received_.load());
@@ -239,12 +207,9 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate no progress after compl
         [this](const MoonrakerError& err) { error_received_.store(true); },
         [this](int sample, float tolerance) { progress_samples_.push_back(sample); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:3 pwm:0.5 asymmetry:0.2 tolerance:0.01");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(result_received_.load());
     REQUIRE(progress_samples_.empty());
@@ -263,12 +228,9 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate backward compat without
         },
         [this](const MoonrakerError& err) { error_received_.store(true); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response("sample:1 pwm:0.5 asymmetry:0.2 tolerance:n/a");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(result_received_.load());
     REQUIRE_FALSE(error_received_.load());
@@ -298,10 +260,8 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture,
         });
 
     // The RPC has already "timed out" synchronously above. Klipper finishes afterwards.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=73.517 pid_Ki=1.132 pid_Kd=1194.093");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     REQUIRE(result_received_.load());
     REQUIRE_FALSE(error_received_.load());
@@ -322,8 +282,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate RPC timeout does not fi
             error_received_.store(true);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
     REQUIRE_FALSE(error_received_.load());
     REQUIRE_FALSE(result_received_.load());
 }
@@ -342,7 +300,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate non-timeout RPC error s
             error_received_.store(true);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     REQUIRE(error_received_.load());
     REQUIRE_FALSE(result_received_.load());
 
@@ -350,7 +307,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate non-timeout RPC error s
     result_received_.store(false);
     mock_client_.dispatch_gcode_response(
         "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     REQUIRE_FALSE(result_received_.load());
 }
 
@@ -372,7 +328,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "get_heater_pid_values returns extrude
             cb_fired.store(true);
         });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     REQUIRE(cb_fired.load());
     REQUIRE(kp == Catch::Approx(22.865f).margin(0.001f));
     REQUIRE(ki == Catch::Approx(1.292f).margin(0.001f));
@@ -392,7 +347,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "get_heater_pid_values returns bed val
         },
         [&](const MoonrakerError&) { cb_fired.store(true); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     REQUIRE(cb_fired.load());
     REQUIRE(kp == Catch::Approx(73.517f).margin(0.001f));
 }
@@ -417,7 +371,6 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "Mock configfile returns extruder PID 
         },
         [&](const MoonrakerError&) { cb_fired.store(true); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     REQUIRE(cb_fired.load());
     REQUIRE(kp == Catch::Approx(22.865f).margin(0.001f));
     REQUIRE(ki == Catch::Approx(1.292f).margin(0.001f));
@@ -444,9 +397,34 @@ TEST_CASE_METHOD(PIDCalibrateTestFixture, "Mock configfile returns bed PID value
         },
         [&](const MoonrakerError&) { cb_fired.store(true); });
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
     REQUIRE(cb_fired.load());
     REQUIRE(kp == Catch::Approx(73.517f).margin(0.001f));
     REQUIRE(ki == Catch::Approx(1.132f).margin(0.001f));
     REQUIRE(kd == Catch::Approx(1194.093f).margin(0.001f));
+}
+
+TEST_CASE_METHOD(PIDCalibrateTestFixture,
+                 "PID calibrate asks Kalico for a looser tolerance on the bed only",
+                 "[pid_calibrate]") {
+    auto start = [this](const char* heater, int target) {
+        mock_client_.clear_gcode_script_history();
+        api_->advanced().start_pid_calibrate(
+            heater, target, [](float, float, float) {}, [](const MoonrakerError&) {});
+        REQUIRE_FALSE(mock_client_.gcode_script_history().empty());
+        const std::string sent = mock_client_.gcode_script_history().front();
+        mock_client_.dispatch_gcode_response(
+            "PID parameters: pid_Kp=22.865 pid_Ki=1.292 pid_Kd=101.178");
+        return sent;
+    };
+
+    SECTION("mainline Klipper takes no TOLERANCE") {
+        CHECK(start("heater_bed", 60) == "PID_CALIBRATE HEATER=heater_bed TARGET=60");
+    }
+    SECTION("Kalico: the bed settles at 0.15, a hotend at Kalico's own 0.02") {
+        helix::writable_hardware(*api_).apply_printer_info(
+            json{{"app", "Kalico"}, {"software_version", "v2025.1"}});
+        CHECK(start("heater_bed", 60) ==
+              "PID_CALIBRATE HEATER=heater_bed TARGET=60 TOLERANCE=0.15");
+        CHECK(start("extruder", 210) == "PID_CALIBRATE HEATER=extruder TARGET=210 TOLERANCE=0.02");
+    }
 }

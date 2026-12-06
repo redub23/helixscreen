@@ -82,39 +82,48 @@ decide_all() {
     [[ "$output" == *"src/printer/secretly_new.cpp"* ]]
 }
 
-# --------------------------------------------- CMake-consumability (the E1 class)
+# --------------------------------------------- CMake-consumability
 #
-# CMakeLists.txt reads the manifest with REGEX "^[^#].*\.(cpp|c)$". A line that
-# does not END at the suffix never reaches the build, and the gate must not
-# bless a line CMake will throw away — otherwise the gate goes green and the
-# firmware link fails 25 minutes later.
+# components/helixapp/app_srcs.cmake reads the manifest: a line holding one
+# .cpp/.c path, with optional surrounding whitespace and an optional trailing
+# '# comment', is compiled; '#' lines are comments. The gate parses the same
+# way, so it never blesses a line CMake drops and never rejects one CMake keeps.
 
-@test "rejects a manifest path with a trailing '# reason' comment (CMake drops it)" {
-    printf 'src/printer/compiled.cpp\nsrc/printer/secretly_new.cpp  # keep, AMS needs it\n' \
+READER="firmware/helixscreen-esp32/components/helixapp/app_srcs.cmake"
+
+# The paths CMake's own reader takes from a manifest, one per line.
+cmake_reads() {
+    command -v cmake >/dev/null || skip "cmake is not installed"
+    cat > "$BATS_TEST_TMPDIR/read.cmake" <<CMAKE
+include("$PWD/$READER")
+helix_read_app_srcs("$1" out)
+foreach(p IN LISTS out)
+    message("\${p}")
+endforeach()
+CMAKE
+    cmake -P "$BATS_TEST_TMPDIR/read.cmake" 2>&1
+}
+
+@test "a trailing '# reason', trailing or leading whitespace still compiles the path" {
+    printf 'src/printer/compiled.cpp  # keep, AMS needs it\n  src/printer/secretly_new.cpp   \n' \
         > "$ROOT/manifest.txt"
     run_gate
+    [ "$status" -eq 0 ] || fail "$output"
+}
+
+@test "CMake's reader takes the same paths the gate does" {
+    printf '# heading; with [ an unbalanced bracket\nsrc/a.cpp  # reason\n  src/b.c\t\n# MOCK: src/mock.cpp\nsrc/c.cpp\n' \
+        > "$BATS_TEST_TMPDIR/m.txt"
+    run cmake_reads "$BATS_TEST_TMPDIR/m.txt"
+    [ "$status" -eq 0 ] || fail "$output"
+    [ "$output" = "$(printf 'src/a.cpp\nsrc/b.c\nsrc/c.cpp')" ] || fail "$output"
+}
+
+@test "a path line carrying ; or [ is refused, since CMake would split or merge it" {
+    printf 'src/printer/compiled.cpp\nsrc/printer/secretly_new.cpp  # needs a; b\n' > "$ROOT/manifest.txt"
+    run_gate
     [ "$status" -eq 1 ]
-    contains "CMake will NOT compile" "$output"
     contains "line 2" "$output"
-    contains "secretly_new.cpp" "$output"
-    # and it must NOT be counted as compiled: the file is not silently "decided"
-    [[ "$output" == *"DROPPED"* ]]
-}
-
-@test "rejects a manifest path with trailing whitespace (CMake drops it)" {
-    printf 'src/printer/compiled.cpp\nsrc/printer/secretly_new.cpp   \n' > "$ROOT/manifest.txt"
-    run_gate
-    [ "$status" -eq 1 ]
-    contains "CMake will NOT compile" "$output"
-    [[ "$output" == *"trailing whitespace"* ]]
-}
-
-@test "rejects a manifest path with leading whitespace (CMake builds a bogus path)" {
-    printf 'src/printer/compiled.cpp\n  src/printer/secretly_new.cpp\n' > "$ROOT/manifest.txt"
-    run_gate
-    [ "$status" -eq 1 ]
-    contains "CMake will NOT compile" "$output"
-    [[ "$output" == *"leading whitespace"* ]]
 }
 
 @test "rejects a manifest line whose suffix is not .cpp/.c" {
@@ -123,7 +132,7 @@ decide_all() {
     run_gate
     [ "$status" -eq 1 ]
     contains "oops.h" "$output"
-    [[ "$output" == *"does not end in .cpp/.c"* ]]
+    [[ "$output" == *"does not name one .cpp/.c path"* ]]
 }
 
 @test "a manifest comment line is still a comment, not a malformed path" {
@@ -192,7 +201,8 @@ decide_all() {
     run_gate
     [ "$status" -eq 1 ]
     contains "src/printer/compiled.cpp:2: <sstream>" "$output"
-    contains "text_io.h" "$output"
+    contains "core/file_io.h" "$output"
+    contains "core/text_io.h" "$output"
 }
 
 @test "a locale-pulling include in an excluded file is not the firmware's problem" {
@@ -231,6 +241,21 @@ CPP
     printf 'int d = std::stoi(s);\n' > "$ROOT/src/printer/excluded_one.cpp"
     run_gate
     [ "$status" -eq 0 ]
+}
+
+@test "a call named inside a block comment is not an aborting call, one after the comment is" {
+    decide_all
+    cat > "$ROOT/src/printer/compiled.cpp" <<'CPP'
+// the firmware doesn't take this path
+int a = 1; /* j.at("x") */ auto b = j.at("name");
+/* a block that
+   calls j.at("y") on a line of its own */ int c = std::stoi(s);
+CPP
+    run_gate
+    [ "$status" -eq 1 ]
+    contains "src/printer/compiled.cpp:2: json .at" "$output"
+    contains "src/printer/compiled.cpp:4: std::sto*" "$output"
+    [ "${output#*compiled.cpp:4: json}" = "$output" ]
 }
 
 @test "flags try, catch and throw in a firmware-compiled file" {
@@ -301,6 +326,30 @@ CMAKE
 CPP
     run_gate
     [ "$status" -eq 0 ]
+}
+
+@test "a gate the firmware leaves at its include/helix_features.h default is decided by that default" {
+    decide_all
+    mkdir -p "$ROOT/include"
+    printf '#ifndef HELIX_HAS_ACE\n#define HELIX_HAS_ACE 1\n#endif\n#ifndef HELIX_HAS_VIEWER\n#define HELIX_HAS_VIEWER 1\n#endif\n' \
+        > "$ROOT/include/helix_features.h"
+    printf 'target_compile_definitions(${COMPONENT_LIB} PRIVATE\n    HELIX_HAS_VIEWER=0)\n' > "$ROOT/CMakeLists.txt"
+    cat > "$ROOT/src/printer/compiled.cpp" <<'CPP'
+#if !HELIX_HAS_ACE
+    throw 1;
+#endif
+#if HELIX_HAS_VIEWER
+    try { build(); } catch (...) {}
+#endif
+#if HELIX_HAS_ACE
+    try { load(); } catch (...) {}
+#endif
+CPP
+    run_gate
+    [ "$status" -eq 1 ]
+    contains "src/printer/compiled.cpp:8: try" "$output"
+    lacks "compiled.cpp:2:" "$output"
+    lacks "compiled.cpp:5:" "$output"
 }
 
 @test "a branch under a macro the gate cannot evaluate is checked" {
@@ -471,7 +520,7 @@ build_link_fixture() {
     printf 'max-edges: 0\n' > "$ROOT/link_baseline.txt"
 }
 
-EDGE="src/printer/compiled.cpp -> src/printer/excluded_one.cpp"
+EDGE="src/printer/compiled.cpp -> src/printer/excluded_one.cpp  only_excluded_defines"
 
 run_link_gate() {
     run python3 "$GATE" --link \
@@ -488,7 +537,7 @@ run_link_gate() {
     run_link_gate
     [ "$status" -eq 1 ]
     contains "src/printer/compiled.cpp -> src/printer/excluded_one.cpp" "$output"
-    contains "only_excluded_defines()" "$output"
+    contains "only_excluded_defines" "$output"
 }
 
 @test "--link passes when the firmware's own sources stub the symbol" {
@@ -498,10 +547,51 @@ run_link_gate() {
     [ "$status" -eq 0 ]
 }
 
+# compiled.cpp calls $1 through a C-linkage weak reference.
+build_weak_ref_fixture() {
+    build_link_fixture 'return 0;'
+    printf '%s\n' "extern \"C\" __attribute__((weak)) int $1();" \
+        "int caller() { return $1 ? $1() : 0; }" > "$ROOT/src/printer/compiled.cpp"
+    c++ -c "$ROOT/src/printer/compiled.cpp" -o "$ROOT/obj/printer/compiled.o"
+}
+
+@test "--link reports a weak reference nothing in the firmware link defines" {
+    build_weak_ref_fixture only_excluded_defines
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "src/printer/compiled.cpp  weak ref to undefined only_excluded_defines: resolves to null" "$output"
+}
+
+@test "--link passes a weak reference the firmware's own sources define" {
+    build_weak_ref_fixture only_excluded_defines
+    printf 'extern "C" int only_excluded_defines() { return 0; }\n' > "$ROOT/fwroot/stubs.cpp"
+    run_link_gate
+    [ "$status" -eq 0 ]
+}
+
+@test "--link passes an optional weak hook only while the firmware compiles its callers out" {
+    build_weak_ref_fixture helix_lvgl_thread_check
+    run_link_gate
+    [ "$status" -eq 0 ]
+    printf '#define LV_HELIX_THREAD_CHECK 1\n' > "$ROOT/fwroot/lv_conf.h"
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "weak ref to undefined helix_lvgl_thread_check: resolves to null" "$output"
+}
+
 @test "--link passes a call inside a branch the firmware does not compile" {
     build_link_fixture $'\n#if HELIX_HAS_CAMERA\n    return only_excluded_defines();\n#else\n    return 0;\n#endif\n'
     run_link_gate
     [ "$status" -eq 0 ]
+}
+
+@test "--link with nothing wanted reports a baseline entry for a file no longer listed" {
+    build_link_fixture 'return 0;'
+    printf 'max-edges: 1\nsrc/printer/gone.cpp -> src/printer/excluded_one.cpp  old_symbol\n' \
+        > "$ROOT/link_baseline.txt"
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "src/printer/gone.cpp" "$output"
 }
 
 @test "--link exits 2 when a listed file has no object to read" {
@@ -528,7 +618,7 @@ run_link_gate() {
         > "$ROOT/fwroot/stubs.cpp"
     run_link_gate
     [ "$status" -eq 1 ]
-    contains "SoundMgr::start()" "$output"
+    contains "SoundMgr::start" "$output"
 }
 
 @test "--link: a baselined edge passes" {
@@ -619,7 +709,67 @@ build_inline_fixture() {
     printf 'max-edges: 0\n' > "$ROOT/link_baseline.txt"
     run_link_gate
     [ "$status" -eq 1 ]
-    contains "Pwm::update()" "$output"
+    contains "Pwm::update" "$output"
+}
+
+# The source names the class only through a header's `using` alias.
+build_alias_fixture() {
+    printf '#pragma once\nstruct SoundMgr { virtual ~SoundMgr(); virtual int start(); };\nusing Snd = SoundMgr;\n' \
+        > "$ROOT/src/printer/excluded_one.h"
+    printf '#include "excluded_one.h"\nSoundMgr::~SoundMgr() {}\nint SoundMgr::start() { return 1; }\n' \
+        > "$ROOT/src/printer/excluded_one.cpp"
+    printf '#include "excluded_one.h"\n%s\nint caller() { Snd s; return s.start(); }\n%s\n' "$1" "$2" \
+        > "$ROOT/src/printer/compiled.cpp"
+    mkdir -p "$ROOT/obj/printer" "$ROOT/fwroot"
+    c++ -DHELIX_HAS_CAMERA=1 -I"$ROOT/src/printer" -c "$ROOT/src/printer/compiled.cpp" -o "$ROOT/obj/printer/compiled.o"
+    c++ -I"$ROOT/src/printer" -c "$ROOT/src/printer/excluded_one.cpp" -o "$ROOT/obj/printer/excluded_one.o"
+    printf 'target_compile_definitions(${COMPONENT_LIB} PRIVATE\n    HELIX_HAS_CAMERA=0)\n' > "$ROOT/CMakeLists.txt"
+    printf 'max-edges: 0\n' > "$ROOT/link_baseline.txt"
+}
+
+@test "--link passes a class used only through a header alias in a dead branch" {
+    build_alias_fixture '#if HELIX_HAS_CAMERA' '#endif'
+    run_link_gate
+    [ "$status" -eq 0 ] || fail "a dead aliased use was counted live: $output"
+}
+
+@test "--link fails a class used through a header alias the firmware compiles" {
+    build_alias_fixture '' ''
+    run_link_gate
+    [ "$status" -eq 1 ] || fail "a live aliased use passed: $output"
+    contains "SoundMgr" "$output"
+}
+
+@test "--link: a cached run under one define set never answers for another" {
+    export HELIX_QC_CACHE_DIR="$BATS_TEST_TMPDIR/cache"
+    build_alias_fixture '#if HELIX_HAS_CAMERA' '#endif'
+    run_link_gate
+    [ "$status" -eq 0 ] || fail "the dead branch failed: $output"
+    printf 'target_compile_definitions(${COMPONENT_LIB} PRIVATE\n    HELIX_HAS_CAMERA=1)\n' > "$ROOT/CMakeLists.txt"
+    run_link_gate
+    [ "$status" -eq 1 ] || fail "the firmware's own branch was read from the other define set's cache: $output"
+}
+
+# A static member called by its qualified name inside a guarded branch, in a file
+# whose live code also uses the bare member word for something else.
+build_qualified_fixture() {
+    printf '#pragma once\nstruct Tracker { static int load(); };\n' > "$ROOT/src/printer/excluded_one.h"
+    printf '#include "excluded_one.h"\nint Tracker::load() { return 1; }\n' \
+        > "$ROOT/src/printer/excluded_one.cpp"
+    printf '#include <atomic>\n#include "excluded_one.h"\nstd::atomic<int> busy{0};\nint live() { return busy.load(); }\n%s\n' "$1" \
+        > "$ROOT/src/printer/compiled.cpp"
+    mkdir -p "$ROOT/obj/printer" "$ROOT/fwroot"
+    c++ -DHELIX_HAS_CAMERA=1 -I"$ROOT/src/printer" -c "$ROOT/src/printer/compiled.cpp" -o "$ROOT/obj/printer/compiled.o"
+    c++ -I"$ROOT/src/printer" -c "$ROOT/src/printer/excluded_one.cpp" -o "$ROOT/obj/printer/excluded_one.o"
+    printf 'target_compile_definitions(${COMPONENT_LIB} PRIVATE\n    HELIX_HAS_CAMERA=0)\n' > "$ROOT/CMakeLists.txt"
+    printf 'max-edges: 0\n' > "$ROOT/link_baseline.txt"
+}
+
+@test "--link fails a qualified call the firmware compiles" {
+    build_qualified_fixture 'int unguarded() { return Tracker::load(); }'
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "Tracker::load" "$output"
 }
 
 @test "--link: a Makefile flag a firmware sdkconfig mentions may be set on the firmware" {
@@ -631,4 +781,139 @@ build_inline_fixture() {
     run_link_gate
     [ "$status" -eq 1 ]
     contains "$EDGE" "$output"
+}
+
+@test "--link: a new symbol on a baselined file pair fails" {
+    build_link_fixture 'return only_excluded_defines();'
+    printf 'int only_excluded_defines();\nint second_excluded();\n' > "$ROOT/src/printer/excluded_one.h"
+    printf '#include "excluded_one.h"\nint caller() { return only_excluded_defines() + second_excluded(); }\n' \
+        > "$ROOT/src/printer/compiled.cpp"
+    printf 'int only_excluded_defines() { return 7; }\nint second_excluded() { return 8; }\n' \
+        > "$ROOT/src/printer/excluded_one.cpp"
+    c++ -c "$ROOT/src/printer/compiled.cpp" -o "$ROOT/obj/printer/compiled.o"
+    c++ -c "$ROOT/src/printer/excluded_one.cpp" -o "$ROOT/obj/printer/excluded_one.o"
+    printf 'max-edges: 1\n%s\n' "$EDGE" > "$ROOT/link_baseline.txt"
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "excluded_one.cpp  second_excluded" "$output"
+    refute contains "excluded_one.cpp  only_excluded_defines" "$output"
+}
+
+# TrackerModule::load behind HELIX_HAS_TRACKER beside a live std::atomic load().
+build_dead_class_fixture() {
+    printf 'struct Module { static int load(); };\n' > "$ROOT/src/printer/excluded_one.h"
+    printf '#include "excluded_one.h"\nint Module::load() { return 7; }\n' > "$ROOT/src/printer/excluded_one.cpp"
+    printf '%s\n' '#include <atomic>' "$1" 'std::atomic<int> busy;' \
+        'int status() { return busy.load(); }' '#if HELIX_HAS_CAMERA' \
+        'int play() { return Module::load(); }' '#endif' > "$ROOT/src/printer/compiled.cpp"
+    mkdir -p "$ROOT/obj/printer" "$ROOT/fwroot"
+    c++ -std=c++17 -DHELIX_HAS_CAMERA=1 -I"$ROOT/src/printer" \
+        -c "$ROOT/src/printer/compiled.cpp" -o "$ROOT/obj/printer/compiled.o"
+    c++ -std=c++17 -I"$ROOT/src/printer" -c "$ROOT/src/printer/excluded_one.cpp" -o "$ROOT/obj/printer/excluded_one.o"
+    printf 'target_compile_definitions(${COMPONENT_LIB} PRIVATE\n    HELIX_HAS_CAMERA=0)\n' > "$ROOT/CMakeLists.txt"
+    printf 'max-edges: 0\n' > "$ROOT/link_baseline.txt"
+}
+
+@test "--link passes a member whose class the firmware cannot name, though a same-named call is live" {
+    build_dead_class_fixture $'#if HELIX_HAS_CAMERA\n#include "excluded_one.h"\n#endif'
+    run_link_gate
+    [ "$status" -eq 0 ]
+}
+
+@test "--link passes that member when a live header includes its class only in a dead branch" {
+    printf '#if HELIX_HAS_CAMERA\n#include "excluded_one.h"\n#endif\n' > "$ROOT/src/printer/wrapper.h"
+    build_dead_class_fixture '#include "wrapper.h"'
+    run_link_gate
+    [ "$status" -eq 0 ]
+}
+
+@test "--link fails the same member once a live include declares its class" {
+    build_dead_class_fixture '#include "excluded_one.h"'
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "Module::load" "$output"
+}
+
+@test "--link gives no verdict when a source is newer than its object" {
+    build_link_fixture 'return only_excluded_defines();'
+    touch -t 200001010000 "$ROOT/obj/printer/compiled.o"
+    run_link_gate
+    [ "$status" -eq 2 ]
+    contains "older than" "$output"
+    contains "src/printer/compiled.cpp" "$output"
+}
+
+@test "--link gives no verdict when a header in the object's depfile is newer" {
+    build_link_fixture 'return 0;'
+    printf '%s\n' "$ROOT/obj/printer/compiled.o: src/printer/compiled.cpp \\" \
+        '  src/printer/excluded_one.h' > "$ROOT/obj/printer/compiled.d"
+    run_link_gate
+    [ "$status" -eq 0 ]
+    touch -t 203001010000 "$ROOT/src/printer/excluded_one.h"
+    run_link_gate
+    [ "$status" -eq 2 ]
+}
+
+@test "--link keeps its verdict when only an excluded object is old" {
+    build_link_fixture 'return only_excluded_defines();'
+    touch -t 200001010000 "$ROOT/obj/printer/excluded_one.o"
+    run_link_gate
+    [ "$status" -eq 1 ]
+    contains "$EDGE" "$output"
+}
+
+@test "--link gives no verdict when nm is not on PATH" {
+    build_link_fixture 'return only_excluded_defines();'
+    local py
+    py=$(command -v python3)
+    run env PATH=/nonexistent "$py" "$GATE" --link --manifest "$ROOT/manifest.txt" \
+        --exclusions "$ROOT/excluded.txt" --src-root "$ROOT/src" --obj-root "$ROOT/obj" \
+        --firmware-root "$ROOT/fwroot" --baseline "$ROOT/link_baseline.txt"
+    [ "$status" -eq 2 ]
+    contains "nm" "$output"
+}
+
+# ------------------------------------------------------- the quality gate's verdict
+# qc_esp32_app_srcs in a tree holding a stand-in checker whose manifest pass
+# succeeds and whose --link pass exits $LINK_RC.
+run_qc_gate() {
+    local tree="$BATS_TEST_TMPDIR/qc" qc="$PWD/scripts/qc/esp32_app_srcs.sh"
+    mkdir -p "$tree/scripts" "$tree/tmp"
+    mock_command_script uname "echo ${UNAME:-Linux}"
+    printf '%s\n' 'import os, sys' \
+        'if "--link" in sys.argv: print("link says hello"); sys.exit(int(os.environ["LINK_RC"]))' \
+        > "$tree/scripts/check_esp32_app_srcs.py"
+    run bash -c 'cd "$1" && . "$2" && QC_TMP=tmp qc_esp32_app_srcs' _ "$tree" "$qc"
+}
+
+@test "the quality gate fails on a link finding" {
+    LINK_RC=1 run_qc_gate
+    [ "$status" -eq 1 ]
+    contains "link says hello" "$output"
+}
+
+@test "the quality gate passes a clean link and one with no verdict" {
+    LINK_RC=0 run_qc_gate
+    [ "$status" -eq 0 ]
+    LINK_RC=2 run_qc_gate
+    [ "$status" -eq 0 ]
+    contains "no verdict" "$output"
+}
+
+@test "the land gate's quality step fails when the link check has no verdict" {
+    LINK_RC=2 HELIX_LINK_BOUNDARY_REQUIRED=1 run_qc_gate
+    [ "$status" -eq 1 ]
+    contains "link says hello" "$output"
+}
+
+@test "a Mac gives no link verdict and stays quiet" {
+    UNAME=Darwin LINK_RC=1 run_qc_gate
+    [ "$status" -eq 0 ]
+    refute contains "link says hello" "$output"
+}
+
+@test "a Mac refuses when a link verdict is required" {
+    UNAME=Darwin LINK_RC=0 HELIX_LINK_BOUNDARY_REQUIRED=1 run_qc_gate
+    [ "$status" -eq 1 ]
+    contains "no verdict" "$output"
 }

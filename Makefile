@@ -21,6 +21,20 @@
 # Use bash for all shell commands (needed for [[ ]] and read -n)
 SHELL := /bin/bash
 
+# ENABLE_* flags given on the command line accept 1/0, true/false, on/off and empty.
+include mk/enable-flags.mk
+
+# GNU make >= 4.2 (the $(file ...) function). An older make parses this file
+# without complaint and silently skips every $(file) call: the test-link
+# response file is never written, so a link either dies on a missing @-file or
+# runs against the manifest the last 4.2+ build left behind. macOS ships
+# /usr/bin/make as GNU 3.81 and Homebrew installs 4.x only as `gmake`, so this
+# is the loud version of a failure that is otherwise indistinguishable from a
+# stale build.
+ifneq ($(shell test "$(firstword $(subst ., ,$(MAKE_VERSION)))" -gt 4 -o \( "$(firstword $(subst ., ,$(MAKE_VERSION)))" -eq 4 -a "$(word 2,$(subst ., ,$(MAKE_VERSION)))" -ge 2 \) && echo ok),ok)
+$(error GNU make >= 4.2 required, this is $(MAKE_VERSION). On macOS use `gmake`.)
+endif
+
 # Delete a target if its recipe fails. Without this, a failed link can leave a
 # truncated/0-byte output (e.g. helix-tests) on disk with a newer mtime than its
 # prerequisites — the next `make` then treats the broken artifact as up-to-date
@@ -163,11 +177,8 @@ endif
 
 endif # PLATFORM_TARGET != yocto
 
-# Dependency generation flags for proper header tracking
-# -MMD: Generate .d dependency files for user headers (not system headers)
-# -MP: Add phony targets for headers (prevents errors when headers are deleted)
-# Note: -MF path is computed in the pattern rules to get the correct output path
-DEPFLAGS = -MMD -MP
+# DEPFLAGS and the depfiles helper every .d include goes through
+include mk/depfiles.mk
 
 # Optimization level: -O2 by default, override with OPT=0 or OPT=1 for faster builds
 # 'make dev' sets OPT=0 automatically (~2x faster compilation)
@@ -204,10 +215,9 @@ endif
 #       (macOS filesystem is case-insensitive, so VERSION would match <version>)
 HELIX_VERSION := $(shell cat VERSION.txt 2>/dev/null || echo "0.0.0")
 # The numeric fields come from the version's core triple, with any prerelease or
-# build suffix cut off first. Splitting the full string on "." puts "0-beta" in
-# the patch field, and that reaches every translation unit as
-# -DHELIX_VERSION_PATCH=0-beta, where helix_version_at_least() compares it as an
-# integer and nothing compiles.
+# build suffix cut off first, so each reaches its translation unit as a plain
+# number. docs_url() in helix_version.h builds the versioned documentation path
+# from HELIX_VERSION_MAJOR and HELIX_VERSION_MINOR.
 HELIX_VERSION_CORE := $(firstword $(subst +, ,$(firstword $(subst -, ,$(HELIX_VERSION)))))
 HELIX_VERSION_MAJOR := $(word 1,$(subst ., ,$(HELIX_VERSION_CORE)))
 HELIX_VERSION_MINOR := $(word 2,$(subst ., ,$(HELIX_VERSION_CORE)))
@@ -353,7 +363,7 @@ OBJ_DIR ?= $(BUILD_DIR)/obj
 FLAGS_STAMP := $(OBJ_DIR)/.build-flags
 # Created empty here, before the first rule naming it is parsed. A prerequisite
 # that neither exists nor has a rule makes make discard the whole pattern rule,
-# and every one of the 15 rules naming this stamp shares that one file record --
+# and every rule naming this stamp shares that one file record --
 # so an object not already on disk reports "No rule to make target" instead. Only
 # a build with no $(OBJ_DIR) yet is affected, which is why CI sees it and an
 # incremental tree never does. mk/rules.mk fills in the flag text below.
@@ -414,6 +424,21 @@ QUIRC_INC := -isystem $(QUIRC_DIR)/lib
 QUIRC_SRCS := $(wildcard $(QUIRC_DIR)/lib/*.c)
 QUIRC_OBJS := $(patsubst $(QUIRC_DIR)/%.c,$(OBJ_DIR)/quirc/%.o,$(QUIRC_SRCS))
 
+# Monocypher (BLAKE2b + Ed25519 for release manifest signatures)
+MONOCYPHER_DIR := lib/monocypher
+MONOCYPHER_INC := -isystem $(MONOCYPHER_DIR)
+MONOCYPHER_SRCS := $(wildcard $(MONOCYPHER_DIR)/*.c)
+MONOCYPHER_OBJS := $(patsubst $(MONOCYPHER_DIR)/%.c,$(OBJ_DIR)/monocypher/%.o,$(MONOCYPHER_SRCS))
+
+# libyuv (YUV scale + convert): only the timelapse player's YUV converter uses it,
+# and only the Android app and the unit tests build that (mk/tests.mk). The C
+# row functions are enough for tests, so no SIMD files and no inline assembly.
+LIBYUV_DIR := lib/libyuv
+LIBYUV_INC := -isystem $(LIBYUV_DIR)/include
+LIBYUV_SRCS := $(filter-out $(addprefix $(LIBYUV_DIR)/source/,%_neon.cc %_neon64.cc %_sve.cc %_sme.cc),$(wildcard $(LIBYUV_DIR)/source/*.cc))
+LIBYUV_OBJS := $(patsubst $(LIBYUV_DIR)/%.cc,$(OBJ_DIR)/libyuv/%.o,$(LIBYUV_SRCS))
+LIBYUV_COMPILE = $(CXX) $(SUBMODULE_CXXFLAGS) -DLIBYUV_DISABLE_ASM $(1) $(LIBYUV_INC)
+
 # ThorVG sources (.cpp files for SVG support)
 THORVG_SRCS := $(shell find $(LVGL_DIR)/src/libs/thorvg -name "*.cpp" 2>/dev/null)
 THORVG_OBJS := $(patsubst $(LVGL_DIR)/%.cpp,$(OBJ_DIR)/lvgl/%.o,$(THORVG_SRCS))
@@ -432,10 +457,6 @@ LV_MARKDOWN_INC := -isystem $(LV_MARKDOWN_DIR)/src -isystem $(LV_MARKDOWN_DIR)/d
 LV_MARKDOWN_SRCS := $(wildcard $(LV_MARKDOWN_DIR)/src/*.c) $(LV_MARKDOWN_DIR)/deps/md4c/md4c.c
 LV_MARKDOWN_OBJS := $(patsubst $(LV_MARKDOWN_DIR)/%.c,$(OBJ_DIR)/lv_markdown/%.o,$(LV_MARKDOWN_SRCS))
 
-# LVGL Demos (separate target)
-LVGL_DEMO_SRCS := $(shell find $(LVGL_DIR)/demos -name "*.c" 2>/dev/null)
-LVGL_DEMO_OBJS := $(patsubst $(LVGL_DIR)/%.c,$(OBJ_DIR)/lvgl/%.o,$(LVGL_DEMO_SRCS))
-
 # 3D G-code Rendering default (must be set before APP_SRCS filtering below)
 # EGL/GLES is only available on Linux — disable on macOS
 ifeq ($(UNAME_S),Darwin)
@@ -451,22 +472,24 @@ ENABLE_SCREENSAVER ?= yes
 APP_C_SRCS := $(wildcard $(SRC_DIR)/*.c)
 APP_C_OBJS := $(patsubst $(SRC_DIR)/%.c,$(OBJ_DIR)/%.o,$(APP_C_SRCS))
 
-# Application C++ sources (exclude test binaries, splash binary, and lvgl-demo)
+# Application C++ sources (exclude test binaries, splash and watchdog binaries)
 # Include all subdirectories: ui/, api/, rendering/, printer/, print/, system/, application/
-APP_SRCS := $(filter-out $(SRC_DIR)/test_dynamic_cards.cpp $(SRC_DIR)/test_responsive_theme.cpp $(SRC_DIR)/test_gcode_geometry.cpp $(SRC_DIR)/test_gcode_analysis.cpp $(SRC_DIR)/test_sdf_reconstruction.cpp $(SRC_DIR)/test_sparse_grid.cpp $(SRC_DIR)/test_partial_extraction.cpp $(SRC_DIR)/test_render_comparison.cpp $(SRC_DIR)/test_network_tester.cpp $(SRC_DIR)/helix_splash.cpp $(SRC_DIR)/helix_watchdog.cpp $(SRC_DIR)/lvgl-demo/main.cpp,$(wildcard $(SRC_DIR)/*.cpp) $(wildcard $(SRC_DIR)/*/*.cpp) $(wildcard $(SRC_DIR)/*/*/*.cpp))
+APP_SRCS := $(filter-out $(SRC_DIR)/test_dynamic_cards.cpp $(SRC_DIR)/test_responsive_theme.cpp $(SRC_DIR)/test_gcode_geometry.cpp $(SRC_DIR)/test_gcode_analysis.cpp $(SRC_DIR)/test_sdf_reconstruction.cpp $(SRC_DIR)/test_sparse_grid.cpp $(SRC_DIR)/test_partial_extraction.cpp $(SRC_DIR)/test_render_comparison.cpp $(SRC_DIR)/test_network_tester.cpp $(SRC_DIR)/helix_splash.cpp $(SRC_DIR)/helix_watchdog.cpp $(SRC_DIR)/helix_verify_main.cpp,$(wildcard $(SRC_DIR)/*.cpp) $(wildcard $(SRC_DIR)/*/*.cpp) $(wildcard $(SRC_DIR)/*/*/*.cpp))
 # Exclude src/tools/ — standalone build tools have their own rules in tools.mk
 APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/tools/*.cpp),$(APP_SRCS))
+# The YUV converter needs libyuv, which only Android's build and the tests link.
+APP_SRCS := $(filter-out $(SRC_DIR)/print/timelapse_yuv.cpp,$(APP_SRCS))
 # Exclude src/bluetooth/ — built as separate shared library (mk/bluetooth.mk)
 APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/bluetooth/*.cpp),$(APP_SRCS))
 # Exclude GLES renderer when not enabled
 ifneq ($(ENABLE_GLES_3D),yes)
-    APP_SRCS := $(filter-out $(SRC_DIR)/rendering/gcode_gles_renderer.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/rendering/gcode_gles_renderer*.cpp),$(APP_SRCS))
 endif
 # Screensaver sources: every saver, the parts they share and the manager
-SCREENSAVER_SRCS := $(SRC_DIR)/ui/ui_screensaver.cpp $(wildcard $(SRC_DIR)/ui/screensaver_*.cpp)
+SCREENSAVER_SRCS := $(wildcard $(SRC_DIR)/ui/screensaver/*.cpp)
 # Targets whose lv_conf.h LV_COLOR_DEPTH is 16. The savers below static_assert 32 bpp, so a
 # 16 bpp target missing here fails to compile rather than shipping them.
-SCREENSAVER_16BPP_TARGETS := ad5m ad5m-br cc1 mips k1 k1-dynamic ad5x k2 snapmaker-u1
+SCREENSAVER_16BPP_TARGETS := armv7 ad5m ad5m-br cc1 mips k1 ad5x k2 snapmaker-u1
 # Every saver now draws at both depths, so a 16 bpp build compiles all of them. A saver that
 # cannot would be listed here and marked SAVER_DEPTH_32 in SCREENSAVERS; the two must agree.
 SCREENSAVER_32BPP_ONLY_SRCS :=
@@ -484,35 +507,35 @@ else
     ENABLE_MOCKS ?= yes
 endif
 
-# PWM sysfs buzzer backend — ad5m/ad5m-br probe it; the generic SBC builds
-# (pi, pi32, x86, yocto, native) carry it for a sound.pwm_channel setting, a
-# buzzer the user wired to any board's hardware PWM pin.
+# PWM sysfs buzzer backend — the AD5M probes it (armv7, ad5m-br); the generic SBC builds
+# (pi, pi32, x86, yocto, native) and the unified MIPS build (mips, k1, ad5x)
+# carry it for a sound.pwm_channel setting, a buzzer wired to any board's
+# hardware PWM pin. With no channel named, those builds never select it.
 #
 # The backend's own runtime probe is just "does /sys/class/pwm/pwmchip0 exist",
 # which is true on boards whose PWM controller drives something else entirely: a
 # CC1 has 8 channels there, no beeper on any of them, and its backlight on the
 # same controller. So the probe cannot be trusted to decide this — the platform
 # must, or the user naming the channel. M300 (the PRINTER's beeper, over gcode) is deliberately NOT gated and
-# keeps working everywhere. Neither MIPS board exposes a sysfs pwmchip (the
-# AD5X piezo goes through jz_pwm below, the K1 has no audio at all).
+# keeps working everywhere. The stock MIPS boards expose no sysfs pwmchip (the
+# FlashForge MIPS boards' piezo goes through jz_pwm below, the K1's card through
+# the PCM pipe); a MIPS board whose kernel does, such as a custom AD5X image,
+# reaches its buzzer through the named channel.
 #
 # Decided HERE, above APP_OBJS, and not down in the sound-flags section: APP_OBJS
 # is computed from APP_SRCS a few lines below, so a filter-out placed after it is
 # a silent no-op that still compiles and still links the backend.
-ifneq (,$(filter ad5m ad5m-br pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both yocto native,$(PLATFORM_TARGET)))
+ifneq (,$(filter armv7 ad5m cc1 ad5m-br mips k1 ad5x pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both yocto native,$(PLATFORM_TARGET)))
+    # Which board probes the buzzer without a named channel, exporting it first
+    # because the stock AD5M kernel ships pwm6 unexported, is the board row's
+    # sysfs_pwm_buzzer (src/platform/board_identity.cpp): the armv7 build carries
+    # the backend for the AD5M, and the CC1 it also runs on never probes it.
     PWM_SOUND_CXXFLAGS := -DHELIX_HAS_PWM_SOUND
-    # Auto-export: the stock AD5M kernel ships the beeper channel unexported
-    # and nothing materializes pwm6, so initialize() writes the channel to
-    # pwmchip0/export first. ad5x is excluded: pwm6 unverified there, no test
-    # rig, large installed base - behavior must not change silently.
-    ifneq (,$(filter ad5m ad5m-br,$(PLATFORM_TARGET)))
-        PWM_AUTO_EXPORT_CXXFLAGS := -DHELIX_PWM_AUTO_EXPORT
-    endif
 else
-    APP_SRCS := $(filter-out $(SRC_DIR)/system/pwm_sound_backend.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(SRC_DIR)/sound/pwm_sound_backend.cpp,$(APP_SRCS))
 endif
 
-# AD5X piezo via the jz_pwm DMA engine, exec'd through fx-pwm - there is no
+# The FlashForge MIPS boards' piezo via the jz_pwm DMA engine, exec'd through fx-pwm - there is no
 # sysfs pwmchip on the X2600, so the sysfs PWM backend above cannot drive it.
 # Compiled into the unified MIPS build and probed at runtime (/dev/jz_pwm + the
 # fx-pwm binary): the K1 carries /dev/jz_pwm but no fx-pwm, so the probe fails
@@ -521,14 +544,25 @@ endif
 ifneq (,$(filter mips k1 ad5x,$(PLATFORM_TARGET)))
     JZ_PWM_CXXFLAGS := -DHELIX_HAS_JZ_PWM
 else
-    APP_SRCS := $(filter-out $(SRC_DIR)/system/jz_pwm_sound_backend.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(SRC_DIR)/sound/jz_pwm_sound_backend.cpp,$(APP_SRCS))
+endif
+
+# PCM piped to the rootfs player (aplay) for boards whose binary cannot reach
+# libasound (static musl) but whose userland ships alsa-utils and a card: the
+# Creality K1 series. Probed at runtime, after JzPwm: the player must be
+# executable and /dev/snd must list a playback stream, so a FlashForge board
+# without a card falls through to the M300 gate as before.
+ifneq (,$(filter mips k1 ad5x,$(PLATFORM_TARGET)))
+    PCM_PIPE_CXXFLAGS := -DHELIX_HAS_PCM_PIPE
+else
+    APP_SRCS := $(filter-out $(SRC_DIR)/sound/pcm_pipe_sound_backend.cpp,$(APP_SRCS))
 endif
 
 ifneq ($(ENABLE_MOCKS),yes)
-    APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/api/*_mock*.cpp),$(APP_SRCS))
-    APP_SRCS := $(filter-out $(SRC_DIR)/printer/ams_backend_mock.cpp,$(APP_SRCS))
-    APP_SRCS := $(filter-out $(SRC_DIR)/api/moonraker_api_mock.cpp,$(APP_SRCS))
-    APP_SRCS := $(filter-out $(SRC_DIR)/system/mock_performance_source.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/mock/*_mock*.cpp $(SRC_DIR)/network/*_mock*.cpp $(SRC_DIR)/platform/usb/*_mock*.cpp),$(APP_SRCS))
+    APP_SRCS := $(filter-out $(wildcard $(SRC_DIR)/printer/ams_backend_mock*.cpp),$(APP_SRCS))
+    APP_SRCS := $(filter-out $(SRC_DIR)/mock/moonraker_api_mock.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(SRC_DIR)/diagnostics/mock_performance_source.cpp,$(APP_SRCS))
 endif
 
 # Remote-control subsystem (helixctl server + socket/HTTP transport + the folded
@@ -593,7 +627,7 @@ else
 endif
 
 ifneq ($(ENABLE_DEV_PANELS),yes)
-    APP_SRCS := $(filter-out $(SRC_DIR)/ui/ui_panel_glyphs.cpp,$(APP_SRCS))
+    APP_SRCS := $(filter-out $(SRC_DIR)/ui/debug/ui_panel_glyphs.cpp,$(APP_SRCS))
 endif
 APP_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(OBJ_DIR)/%.o,$(APP_SRCS))
 
@@ -643,12 +677,19 @@ ifeq ($(ENABLE_SDL),yes)
         SDL2_LIBS := $(shell sdl2-config --libs)
         SDL2_LIB :=
     else
-        # No system SDL2 - build from submodule
+        # No system SDL2 - build from submodule. The build dir lives under
+        # BUILD_DIR: lib/sdl2 is one checkout shared by every worktree, and the
+        # desktop release and a native build configure SDL differently.
         SDL2_DIR := lib/sdl2
-        SDL2_BUILD_DIR := $(SDL2_DIR)/build
+        SDL2_BUILD_DIR := $(BUILD_DIR)/sdl2
         SDL2_LIB := $(SDL2_BUILD_DIR)/libSDL2.a
         SDL2_INC := -I$(SDL2_DIR)/include -I$(SDL2_BUILD_DIR)/include -I$(SDL2_BUILD_DIR)/include-config-release
         SDL2_LIBS := $(SDL2_LIB)
+        # A static libSDL2 leaves its own system dependencies to the final link;
+        # glibc before 2.34 keeps shm_open and clock_* in librt.
+        ifeq ($(UNAME_S),Linux)
+            SDL2_LIBS += -lrt
+        endif
     endif
 else
     # Embedded target - no SDL2
@@ -660,6 +701,24 @@ endif
 # libhv (WebSocket client for Moonraker) - Use system version if available, otherwise build from submodule
 # LIBHV_DIR always points to the submodule — needed for internal headers (e.g. base/dns_resolv.h)
 LIBHV_DIR := lib/libhv
+# A sanitizer flavour links a libhv compiled with its own sanitizer, so TSan sees
+# libhv's accesses and its atomics, and ASan its heap. LIBHV_SANITIZE_FLAGS holds
+# that sanitizer's compile flags: test-asan/test-tsan pass them on the command
+# line, and a native `make SANITIZE=...` takes SANITIZE_FLAGS. Each flavour gets
+# its own archive and object dir (libhv-tsan.a, libhv-objs-tsan/), so the plain
+# and instrumented builds in one tree never rebuild or overwrite each other's.
+# Cross builds keep the one per-platform libhv their BUILD_DIR already isolates.
+ifeq ($(CROSS_COMPILE),)
+    LIBHV_SANITIZE_FLAGS ?= $(SANITIZE_FLAGS)
+else
+    LIBHV_SANITIZE_FLAGS :=
+endif
+# $(call libhv_flavour,<sanitizer flags>): the flavour's suffix, empty for plain.
+libhv_flavour = $(if $(findstring -fsanitize=address,$(1)),-asan)$(if $(findstring -fsanitize=thread,$(1)),-tsan)
+# $(call libhv_archive,<sanitizer flags>): the archive that flavour links.
+libhv_archive = $(BUILD_DIR)/lib/libhv$(call libhv_flavour,$(1)).a
+LIBHV_FLAVOUR := $(call libhv_flavour,$(LIBHV_SANITIZE_FLAGS))
+LIBHV_ARCHIVE := $(call libhv_archive,$(LIBHV_SANITIZE_FLAGS))
 LIBHV_PKG_CONFIG := $(shell pkg-config --exists libhv 2>/dev/null && echo "yes")
 ifeq ($(YOCTO_BUILD),yes)
     # Yocto: libhv comes from DEPENDS (sysroot include/link paths baked into CC).
@@ -679,7 +738,7 @@ else
     # This allows concurrent native/pi/ad5m builds without conflicts
     # Use -isystem to suppress warnings from third-party headers in strict mode
     LIBHV_INC := -isystem $(LIBHV_DIR)/include -isystem $(LIBHV_DIR)/cpputil -isystem $(LIBHV_DIR)
-    LIBHV_LIB := $(BUILD_DIR)/lib/libhv.a
+    LIBHV_LIB := $(LIBHV_ARCHIVE)
     LIBHV_LIBS := $(LIBHV_LIB)
 endif
 
@@ -693,7 +752,16 @@ endif
 
 # spdlog (logging library) - Use system version if available, otherwise use submodule
 # Check for actual header file to avoid $(dir) path issues with directory paths
-SPDLOG_SYSTEM_HEADER_PATHS := /usr/include/spdlog/spdlog.h /usr/local/include/spdlog/spdlog.h /opt/homebrew/include/spdlog/spdlog.h
+SPDLOG_HOST_HEADER_PATHS := /usr/include/spdlog/spdlog.h /usr/local/include/spdlog/spdlog.h /opt/homebrew/include/spdlog/spdlog.h
+# The host's paths are probed only for a build that runs on this host (native)
+# or whose compiler resolves them in its own sysroot (yocto). A cross build
+# that found the build host's spdlog would compile against the host's headers,
+# so every other platform target uses the bundled copy (#1979).
+ifneq ($(filter native yocto,$(PLATFORM_TARGET)),)
+    SPDLOG_SYSTEM_HEADER_PATHS := $(SPDLOG_HOST_HEADER_PATHS)
+else
+    SPDLOG_SYSTEM_HEADER_PATHS :=
+endif
 SPDLOG_SYSTEM_HEADER := $(firstword $(wildcard $(SPDLOG_SYSTEM_HEADER_PATHS)))
 ifneq ($(SPDLOG_SYSTEM_HEADER),)
     # System spdlog found
@@ -760,8 +828,10 @@ ifneq ($(UNAME_S),Darwin)
             SYSTEMD_CXXFLAGS := -DHELIX_HAS_SYSTEMD
             SYSTEMD_LIBS := -lsystemd
         endif
-    else
-        # Native Linux build: use pkg-config
+    else ifneq ($(PLATFORM_TARGET),x86-desktop)
+        # Native Linux build: use pkg-config. The released desktop build stays
+        # off libsystemd: it runs as a window, not a service, and a desktop
+        # distro without systemd would otherwise refuse to load the binary.
         SYSTEMD_PKG_CONFIG := $(shell pkg-config --exists libsystemd 2>/dev/null && echo "yes")
         ifeq ($(SYSTEMD_PKG_CONFIG),yes)
             SYSTEMD_CXXFLAGS := -DHELIX_HAS_SYSTEMD
@@ -824,7 +894,7 @@ WPA_CLIENT_LIB := $(BUILD_DIR)/lib/libwpa_client.a
 WPA_INC := -isystem $(WPA_DIR)/src/common -isystem $(WPA_DIR)/src/utils
 
 # Force-included ahead of every app and test C++ source. It supplies LVGL,
-# helix-xml, spdlog and the common STL headers, and many sources compile only
+# helix-xml and the common STL headers, and many sources compile only
 # because of it. It is an ordinary header, tracked through each object's .d
 # file; nothing is precompiled.
 FORCED_INCLUDE := -include $(INC_DIR)/lvgl_pch.h
@@ -834,7 +904,7 @@ FORCED_INCLUDE := -include $(INC_DIR)/lvgl_pch.h
 # This allows `make strict` to catch issues in project code while ignoring third-party header warnings
 # stb_image headers (used for thumbnail processing)
 STB_INC := -isystem lib/stb
-INCLUDES := -I. -I$(INC_DIR) -Isrc/generated -I$(BUILD_DIR)/generated -isystem lib -isystem lib/glm $(LVGL_INC) $(LIBHV_INC) $(SPDLOG_INC) $(STB_INC) $(LV_MARKDOWN_INC) $(QUIRC_INC) $(WPA_INC) $(SDL2_INC)
+INCLUDES := -I. -I$(INC_DIR) -Isrc/generated -I$(BUILD_DIR)/generated -isystem lib -isystem lib/glm $(LVGL_INC) $(LIBHV_INC) $(SPDLOG_INC) $(STB_INC) $(LV_MARKDOWN_INC) $(QUIRC_INC) $(MONOCYPHER_INC) $(LIBYUV_INC) -isystem lib/libvterm/include $(WPA_INC) $(SDL2_INC)
 
 # The folded helixctl client (src/remote/remote_client.cpp) includes linenoise.h.
 ifeq ($(ENABLE_REMOTE_CONTROL),yes)
@@ -881,15 +951,7 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
     # Note: libnl must come AFTER wpa_client (static linking order matters)
     # Note: -L path only for targets that link against host libs (Pi, AD5M);
     # the toolchains below each carry their own sysroot
-    ifeq ($(PLATFORM_TARGET),k1-dynamic)
-        # K1 Dynamic: Mixed static/dynamic linking
-        # Project libraries linked statically, system libraries linked dynamically
-        # -lstdc++fs: GCC 7.5 requires separate library for <experimental/filesystem>
-        LDFLAGS := -Wl,-Bstatic \
-            $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -lstdc++fs \
-            -Wl,-Bdynamic \
-            -lstdc++ -lz -lm -lpthread -lrt -ldl -latomic -lgcc_s
-    else ifneq ($(filter mips k1 ad5x,$(PLATFORM_TARGET)),)
+    ifneq ($(filter mips k1 ad5x,$(PLATFORM_TARGET)),)
         # No system library path: these toolchains are self-contained.
         # The unified MIPS build (mips/k1/ad5x) uses the ct-ng musl toolchain
         # and links fully static, so nothing resolves from a host or chroot at runtime.
@@ -897,6 +959,10 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
         LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -latomic -ldl -lz -lm -lpthread
     else ifeq ($(PLATFORM_TARGET),k2)
         # K2 uses musl - fully static, no system library paths needed (same as K1)
+        LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -ldl -lz -lm -lpthread
+    else ifeq ($(PLATFORM_TARGET),ad5m-br)
+        # A Buildroot toolchain links against its own sysroot; a host -L path is
+        # refused by its compiler wrapper.
         LDFLAGS := $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) -ldl -lz -lm -lpthread
     else
         LDFLAGS := -L/usr/lib/$(TARGET_TRIPLE) $(LIBHV_LIBS) $(FMT_LIBS) $(WPA_CLIENT_LIB) $(LIBNL_LIBS) $(SYSTEMD_LIBS) -ldl -lz -lm -lpthread
@@ -907,10 +973,9 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
         endif
     endif
     ifeq ($(ENABLE_SSL),yes)
-        ifneq (,$(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both k1-dynamic,$(PLATFORM_TARGET)))
+        ifneq (,$(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both,$(PLATFORM_TARGET)))
             # Static-link OpenSSL to avoid soname mismatch across OS versions
             # Pi: Bullseye has libssl.so.1.1, Bookworm has libssl.so.3
-            # K1-dynamic: K1 firmware may not have OpenSSL shared libs
             LDFLAGS += -Wl,-Bstatic -lssl -lcrypto -Wl,-Bdynamic
         else
             LDFLAGS += -lssl -lcrypto
@@ -918,8 +983,9 @@ else ifneq ($(CROSS_COMPILE)$(filter x86 x86-fbdev x86-both,$(PLATFORM_TARGET)),
     endif
     # Add target-specific linker flags (e.g., -lstdc++fs for GCC 8)
     LDFLAGS += $(TARGET_LDFLAGS)
-    # DRM backend requires libdrm for display; libinput for LVGL input drivers
-    ifeq ($(DISPLAY_BACKEND),drm)
+    # DRM backend requires libdrm for display; libinput for LVGL input drivers.
+    # A DLOPEN_GPU_LIBS build loads all of them at runtime instead (mk/implib.mk).
+    ifeq ($(DISPLAY_BACKEND)-$(DLOPEN_GPU_LIBS),drm-)
         LDFLAGS += -ldrm
         ifneq ($(SNAPMAKER_SKIP_LIBINPUT),yes)
             LDFLAGS += -linput
@@ -968,12 +1034,20 @@ else
     # Linux native build - Include libwpa_client.a for WiFi control
     NPROC := $(shell nproc 2>/dev/null || echo 4)
     # Note: -lstdc++fs needed for std::experimental::filesystem on GCC < 9
-    LDFLAGS := $(LDFLAGS_COMMON) $(WPA_CLIENT_LIB) $(SYSTEMD_LIBS) -lusb-1.0 -lssl -lcrypto -ldl -lstdc++fs
-    CXXFLAGS += -isystem /usr/include/libusb-1.0 -DHELIX_HAS_LIBUSB=1
-    # GPU-accelerated 3D G-code rendering via OpenGL ES 2.0 (SDL GL context on desktop)
-    ifeq ($(ENABLE_GLES_3D),yes)
-        LDFLAGS += -lGLESv2
+    ifeq ($(PLATFORM_TARGET),x86-desktop)
+        # Static OpenSSL, as for x86: Bullseye ships libssl.so.1.1, newer
+        # distros libssl.so.3.
+        LINUX_SSL_LIBS := -Wl,-Bstatic -lssl -lcrypto -Wl,-Bdynamic
+        # A release binary: extract symbols, then strip, like every cross target.
+        STRIP_CMD := strip
+        NM_CMD := nm
+    else
+        LINUX_SSL_LIBS := -lssl -lcrypto
     endif
+    LDFLAGS := $(LDFLAGS_COMMON) $(WPA_CLIENT_LIB) $(SYSTEMD_LIBS) -lusb-1.0 $(LINUX_SSL_LIBS) -ldl -lstdc++fs
+    CXXFLAGS += -isystem /usr/include/libusb-1.0 -DHELIX_HAS_LIBUSB=1
+    # The 3D G-code renderer gets GLES2 from the context SDL creates
+    # (gles2_loader.h), so no -lGLESv2: a desktop without it still starts.
     PLATFORM := Linux
     WPA_DEPS := $(WPA_CLIENT_LIB)
 endif
@@ -1008,11 +1082,12 @@ CXXFLAGS += $(DEV_PANELS_DEFINES)
 CXXFLAGS += $(SYSTEMD_CXXFLAGS)
 
 # ALSA audio backend — real waveform synthesis on Linux targets with libasound2
-# Enabled for: Pi (all variants), x86 SBCs
-# Not available on: macOS (no ALSA), AD5M (no sound card), K1/K2/MIPS (musl, no ALSA)
+# Enabled for: Pi (all variants), x86 SBCs, Snapmaker U1 (no built-in card; a USB one)
+# Not available on: macOS (no ALSA), AD5M (no sound card), K1/K2/MIPS (musl, no ALSA;
+# the K1's card is reached through the PCM pipe backend above instead)
 ALSA_LIBS :=
 ALSA_CXXFLAGS :=
-ifneq (,$(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both,$(PLATFORM_TARGET)))
+ifneq (,$(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both snapmaker-u1,$(PLATFORM_TARGET)))
     ALSA_CXXFLAGS := -DHELIX_HAS_ALSA
     ALSA_LIBS := -lasound
 else ifeq ($(PLATFORM_TARGET),native)
@@ -1052,12 +1127,14 @@ endif
 # SUBMODULE_CFLAGS/SUBMODULE_CXXFLAGS: instrumenting LVGL, libhv and helix-xml
 # would multiply build time and disk for lines no diff of ours ever touches.
 # -fprofile-abs-path puts absolute source paths in the .gcno, so gcov resolves
-# them no matter which directory the report is generated from.
+# them no matter which directory the report is generated from. Compilers that
+# reject it (clang before 15, the test host image's clang 14) get --coverage
+# alone and report from the tree root.
 #
 # Appended here, after the per-platform `LDFLAGS :=` composition above, for the
 # same reason the sanitizer flags are.
 ifeq ($(COVERAGE),1)
-    COVERAGE_FLAGS := --coverage -fprofile-abs-path
+    COVERAGE_FLAGS := --coverage $(shell $(CXX) -fprofile-abs-path -x c++ -fsyntax-only /dev/null >/dev/null 2>&1 && echo -fprofile-abs-path)
     CFLAGS += $(COVERAGE_FLAGS)
     CXXFLAGS += $(COVERAGE_FLAGS)
     LDFLAGS += --coverage
@@ -1099,10 +1176,11 @@ endif
 # Sound system — synth, sequencer, backends (PWM/M300/SDL/ALSA), themes
 # Tracker player — MOD/MED file playback with PCM samples (requires HELIX_HAS_SOUND)
 #
-# HELIX_HAS_SOUND:   Pi, x86, AD5M family, unified MIPS, native — any platform
-#                    with audio output
-# HELIX_HAS_TRACKER: Pi, x86, native, unified MIPS — platforms cleared for tracker playback
-# ad5m/ad5m-br: tone-only. The PWM backend answers supports_render_source() false —
+# HELIX_HAS_SOUND:   Pi, x86, x86-desktop, armv7 (AD5M + CC1), ad5m-br, unified MIPS, native —
+#                    any platform with audio output
+# HELIX_HAS_TRACKER: Pi, x86, x86-desktop, native, unified MIPS — platforms
+#                    cleared for tracker playback
+# armv7/ad5m-br: tone-only on the AD5M. The PWM backend answers supports_render_source() false —
 #   the piezo demodulates a duty-modulated carrier as static — so tracker playback
 #   falls back to the set_voice note path on the sequencer thread: SCHED_OTHER, a
 #   2 ms tick, and no print-state gating anywhere in the sound path. That is the
@@ -1110,49 +1188,40 @@ endif
 #   note fallback is measured against a running print on the hardware.
 # ad5x: tracker on. The jz_pwm backend drives the tracker's PC-speaker path with
 #   per-note buffers, so no PCM render loop is involved.
-# K1, MIPS and AD5X: tone SFX via the PWM/jz_pwm backend (HELIX_HAS_SOUND).
-# K2, cc1, snapmaker-u1 and yocto match no branch below: no sound flags at all.
+# K1, MIPS and AD5X: tone SFX via the jz_pwm backend, or PCM SFX through the PCM pipe
+#   backend where the board has a card; on that backend the tracker renders PCM on
+#   its render thread, unmeasured against a running print (HELIX_HAS_SOUND).
+# K2, snapmaker-u1 and yocto match no branch below: no sound flags at all.
 SOUND_CXXFLAGS :=
 TRACKER_CXXFLAGS :=
 ifneq (,$(filter pi pi-fbdev pi-both pi32 pi32-fbdev pi32-both x86 x86-fbdev x86-both,$(PLATFORM_TARGET)))
     SOUND_CXXFLAGS := -DHELIX_HAS_SOUND
     TRACKER_CXXFLAGS := -DHELIX_HAS_TRACKER
-else ifneq (,$(filter ad5m ad5m-br mips k1 ad5x,$(PLATFORM_TARGET)))
-    # PWM buzzer for tone-mode SFX only. Auto-export still applies to
-    # ad5m/ad5m-br above; only tracker playback is withheld.
+else ifneq (,$(filter armv7 ad5m cc1 ad5m-br mips k1 ad5x,$(PLATFORM_TARGET)))
+    # armv7/ad5m-br: the AD5M's PWM buzzer for tone-mode SFX only; tracker
+    # playback is withheld. The CC1 finds no backend and plays nothing.
     SOUND_CXXFLAGS := -DHELIX_HAS_SOUND
     ifneq (,$(filter mips k1 ad5x,$(PLATFORM_TARGET)))
         # Unified MIPS: the jz_pwm backend drives the tracker's PC-speaker
         # (synth fallback) path — per-note buffers, no PCM render loop involved.
+        # The PCM pipe backend does run one.
         TRACKER_CXXFLAGS := -DHELIX_HAS_TRACKER
     endif
-else ifeq ($(PLATFORM_TARGET),native)
+else ifneq (,$(filter native x86-desktop,$(PLATFORM_TARGET)))
     SOUND_CXXFLAGS := -DHELIX_HAS_SOUND
     TRACKER_CXXFLAGS := -DHELIX_HAS_TRACKER
 endif
-CXXFLAGS +=$(SOUND_CXXFLAGS) $(TRACKER_CXXFLAGS) $(PWM_SOUND_CXXFLAGS) $(PWM_AUTO_EXPORT_CXXFLAGS) $(JZ_PWM_CXXFLAGS)
+CXXFLAGS +=$(SOUND_CXXFLAGS) $(TRACKER_CXXFLAGS) $(PWM_SOUND_CXXFLAGS) $(JZ_PWM_CXXFLAGS) $(PCM_PIPE_CXXFLAGS)
 
-# Feature gates — default ON for all platforms.
-# Disabled per-platform in mk/cross.mk for memory-constrained targets.
-HELIX_HAS_LABEL_PRINTER ?= 1
-HELIX_HAS_CFS ?= 1
-HELIX_HAS_IFS ?= 1
-# Vendor filament systems that are physically tied to one printer family. A
-# device build for printer X cannot meet vendor Y's hardware, so Y is dead
-# weight there. Kept ON for the generic hosts (pi/x86/native), which drive an
-# arbitrary printer over the network. AFC and Happy Hare are deliberately NOT
-# gated: both are user-installable Klipper add-ons that can appear on any
-# printer, so no platform can rule them out.
-HELIX_HAS_ACE ?= 1
-HELIX_HAS_QIDI ?= 1
-HELIX_HAS_SNAPMAKER ?= 1
-# Compile-out gates for the 2D gcode renderer and the bed-mesh 3D renderer —
-# code AND their big runtime buffers (ESP32-class targets set these to 0).
-HELIX_HAS_GCODE_VIEWER ?= 1
-HELIX_HAS_BED_MESH_3D ?= 1
-# Compile-out gate for the plugin runtime — embedded targets that cannot
-# spare the interpreter's size set this to 0 (ESP32-class).
-HELIX_HAS_PLUGINS ?= 1
+# Feature gates. include/helix_features.h holds every gate's default; each one becomes a
+# make variable here so mk/cross.mk can turn it off for a platform and make logic (the
+# Lua objects below) can read it, and every gate is passed to the compiler explicitly.
+HELIX_FEATURE_DEFAULTS := $(shell sed -n 's/^\#define \(HELIX_HAS_[A-Z0-9_]*\) \([0-9]*\)$$/\1=\2/p' $(INC_DIR)/helix_features.h)
+ifeq ($(strip $(HELIX_FEATURE_DEFAULTS)),)
+$(error no feature gate defaults read from $(INC_DIR)/helix_features.h)
+endif
+HELIX_FEATURE_GATES := $(foreach d,$(HELIX_FEATURE_DEFAULTS),$(firstword $(subst =, ,$(d))))
+$(foreach d,$(HELIX_FEATURE_DEFAULTS),$(eval $(firstword $(subst =, ,$(d))) ?= $(lastword $(subst =, ,$(d)))))
 # Lua 5.4 for the plugin runtime. Compiled as C++ so a Lua error is an exception and a
 # binding's destructors run. The io, os, package and debug libraries stay out of the
 # binary, which keeps them out of every plugin's reach.
@@ -1164,34 +1233,20 @@ LUA_OBJS := $(patsubst $(LUA_DIR)/%.c,$(OBJ_DIR)/lua/%.o,$(LUA_SRCS))
 else
 LUA_OBJS :=
 endif
-# Compile-out gate for the timelapse VIEWING UI (video list/download/playback).
-# Capture-control (settings, render, save-frames) is plain JSON-RPC and is NOT
-# gated — printers keep capturing timelapses even where the screen can't view them.
-HELIX_HAS_TIMELAPSE_VIEWER ?= 1
-# Compile-out gate for the Belt Tension panel. It reads Klipper's /tmp results,
-# so it only works co-located with Klipper.
-HELIX_HAS_BELT_TUNER ?= 1
-# Compile-out gate for the font rungs above the authored tier ladder. Only the
-# high-DPI UI scale factor reaches them, so a platform with a fixed panel and no
-# scale factor above 1.0 neither packs nor links those faces.
-HELIX_HAS_HIDPI_FONTS ?= 1
+# libvterm (vendored, MIT) parses the Host Terminal's output into a screen grid.
+VTERM_DIR := lib/libvterm
+ifeq ($(HELIX_HAS_HOST_TERMINAL),1)
+VTERM_SRCS := $(wildcard $(VTERM_DIR)/src/*.c)
+VTERM_OBJS := $(patsubst $(VTERM_DIR)/%.c,$(OBJ_DIR)/libvterm/%.o,$(VTERM_SRCS))
+else
+VTERM_OBJS :=
+endif
 # Lowest raw backlight level the panel renders visibly, as a percent of the raw
 # range. Nonzero percent scales across [floor, max] so the dimmest slider level
 # is the darkest visible level instead of black. settings.json's
 # /display/backlight_floor_percent overrides it per panel.
 HELIX_BACKLIGHT_FLOOR_PERCENT ?= 0
-CXXFLAGS += -DHELIX_HAS_LABEL_PRINTER=$(HELIX_HAS_LABEL_PRINTER) \
-            -DHELIX_HAS_CFS=$(HELIX_HAS_CFS) \
-            -DHELIX_HAS_IFS=$(HELIX_HAS_IFS) \
-            -DHELIX_HAS_ACE=$(HELIX_HAS_ACE) \
-            -DHELIX_HAS_QIDI=$(HELIX_HAS_QIDI) \
-            -DHELIX_HAS_SNAPMAKER=$(HELIX_HAS_SNAPMAKER) \
-            -DHELIX_HAS_GCODE_VIEWER=$(HELIX_HAS_GCODE_VIEWER) \
-            -DHELIX_HAS_BED_MESH_3D=$(HELIX_HAS_BED_MESH_3D) \
-            -DHELIX_HAS_PLUGINS=$(HELIX_HAS_PLUGINS) \
-            -DHELIX_HAS_TIMELAPSE_VIEWER=$(HELIX_HAS_TIMELAPSE_VIEWER) \
-            -DHELIX_HAS_BELT_TUNER=$(HELIX_HAS_BELT_TUNER) \
-            -DHELIX_HAS_HIDPI_FONTS=$(HELIX_HAS_HIDPI_FONTS) \
+CXXFLAGS += $(foreach g,$(HELIX_FEATURE_GATES),-D$(g)=$($(g))) \
             -DHELIX_BACKLIGHT_FLOOR_PERCENT=$(HELIX_BACKLIGHT_FLOOR_PERCENT)
 
 # Parallel build control
@@ -1235,7 +1290,9 @@ endif
 # inherit it and see no need to go lower. HELIX_NICE=0 opts out.
 HELIX_NICE ?= 10
 ifneq ($(HELIX_NICE),0)
-    $(shell [ "$$(nice)" -lt $(HELIX_NICE) ] 2>/dev/null && renice -n $(HELIX_NICE) -p $$PPID >/dev/null 2>&1)
+    # `nice` with no command prints its priority on GNU coreutils but only a
+    # usage error on macOS, so its stderr stays inside the substitution.
+    $(shell [ "$$(nice 2>/dev/null)" -lt $(HELIX_NICE) ] 2>/dev/null && renice -n $(HELIX_NICE) -p $$PPID >/dev/null 2>&1)
 endif
 
 # Binaries
@@ -1270,7 +1327,7 @@ MOCK_OBJS := $(patsubst $(TEST_MOCK_DIR)/%.cpp,$(OBJ_DIR)/tests/mocks/%.o,$(MOCK
 # Default target
 .DEFAULT_GOAL := all
 
-.PHONY: all build clean run test tests demo compile_commands compile_commands_full libhv-build apply-patches generate-fonts validate-fonts regen-fonts check-doc-anchors docs-pinned regen-lvgl-event-codes check-lvgl-event-codes update-mdi-cache help check-deps install-deps venv-setup icon format format-staged screenshots tools moonraker-inspector strict quality setup translations symbols strip dev install regen-filaments
+.PHONY: all build clean run test tests compile_commands compile_commands_full libhv-build apply-patches generate-fonts validate-fonts regen-fonts check-doc-anchors docs-pinned regen-lvgl-event-codes check-lvgl-event-codes update-mdi-cache help check-deps install-deps venv-setup icon format format-staged screenshots tools moonraker-inspector strict quality setup translations symbols strip dev install regen-filaments
 
 # Fast development build: -O0 skips optimization passes (~2x faster compilation)
 # Library code still builds at -O2 (via SUBMODULE_CFLAGS) since it rarely changes
@@ -1281,12 +1338,10 @@ dev:
 setup:
 	@git config core.hooksPath .githooks
 	@git config commit.template .githooks/commit-template
-	@git config merge.recall-stats.name "recall lesson-stats union merge"
-	@git config merge.recall-stats.driver "python3 scripts/recall_stats_merge.py %O %A %B"
+	@$(HELIX_GIT_MERGE_DRIVER)
 	@echo "✓ Git configured:"
 	@echo "  - Pre-commit hook enabled (.githooks/)"
 	@echo "  - Commit template enabled (.githooks/commit-template)"
-	@echo "  - Lesson-stats merge driver enabled (.claude-recall/*.json)"
 
 # Help target - shows common commands, references topic-specific help
 help:
@@ -1344,11 +1399,15 @@ help-all: help-build help-test help-cross help-remote
 	@echo "  material-icons-add     - Download and add icons (ICONS=...)"
 	@echo "  material-icons-convert - Convert SVGs to C arrays (SVGS=...)"
 
-# Documentation screenshot generation
-screenshots: $(BIN)
-	$(Q)$(ECHO) "$(CYAN)Generating documentation screenshots...$(RESET)"
-	$(Q)./scripts/generate-screenshots.sh
-	$(Q)$(ECHO) "$(GREEN)✓ Documentation screenshots generated in docs/images/$(RESET)"
+# Documentation screenshots: every app entry in docs/images/doc-screenshots.yml,
+# headless (scripts/doc_screenshots.py). ONLY='<glob>' narrows it to some paths.
+DOC_SCREENSHOTS_PY := $(if $(wildcard .venv/bin/python3),.venv/bin/python3,python3)
+.PHONY: doc-screenshots screenshots
+doc-screenshots: $(BIN)
+	$(Q)$(ECHO) "$(CYAN)Regenerating doc screenshots$(if $(ONLY), matching $(ONLY))...$(RESET)"
+	$(Q)$(DOC_SCREENSHOTS_PY) scripts/doc_screenshots.py $(if $(ONLY),--only '$(ONLY)')
+	$(Q)$(DOC_SCREENSHOTS_PY) scripts/gen_gallery.py
+screenshots: doc-screenshots
 
 # =============================================================================
 # Symbol extraction and stripping (for crash backtrace resolution)
@@ -1361,25 +1420,48 @@ screenshots: $(BIN)
 #   .debug  — DWARF debug info for addr2line (file:line, inlined frames)
 # =============================================================================
 OBJCOPY_CMD := $(CROSS_COMPILE)objcopy
+READELF_CMD := $(CROSS_COMPILE)readelf
+
+# Writes $(1).sym and $(1).debug from binary $(1) while it still has a symbol
+# table. Every build reaches this step, including one that relinked nothing, and
+# by then the binary is the stripped one from the last build: reading it again
+# would overwrite the maps with empty files. So a stripped binary keeps the maps
+# its link wrote, and a stripped binary with no map, or an empty map, fails the
+# build, since crash reports from it could not be symbolized.
+define extract-symbols
+	@if $(READELF_CMD) -S $(1) | grep -q '\.symtab'; then \
+		$(NM_CMD) -nC $(1) > $(1).sym && \
+		$(OBJCOPY_CMD) --only-keep-debug $(1) $(1).debug && \
+		echo "Symbol map: $(1).sym, debug info: $(1).debug"; \
+	elif [ -s $(1).sym ]; then \
+		echo "$(1) is already stripped; keeping the symbol map from its link"; \
+	else \
+		echo "$(RED)$(BOLD)ERROR: $(1) has no symbol table and no symbol map from its link$(RESET)"; \
+		exit 1; \
+	fi
+	@test -s $(1).sym || { echo "$(RED)$(BOLD)ERROR: $(1).sym is empty$(RESET)"; exit 1; }
+endef
 
 symbols: $(TARGET)
 ifeq ($(STRIP_BINARY),yes)
-	$(NM_CMD) -nC $(TARGET) > $(TARGET).sym
-	@echo "Symbol map: $(TARGET).sym"
-	$(OBJCOPY_CMD) --only-keep-debug $(TARGET) $(TARGET).debug
-	@echo "Debug info: $(TARGET).debug ($(shell du -h $(TARGET).debug 2>/dev/null | cut -f1 || echo '?'))"
+	$(call extract-symbols,$(TARGET))
+ifeq ($(STATIC_PTHREAD_CHECK),yes)
+	$(Q)scripts/check_static_pthread_symbols.sh $(TARGET).sym
+endif
 else
 	@echo "STRIP_BINARY not set — skipping symbol extraction"
 endif
 
+# SDL builds have no splash or watchdog: they exist to own a framebuffer.
+STRIP_AUX_BINS = $(if $(SPLASH_BUILD),$(SPLASH_BIN)) $(if $(WATCHDOG_BUILD),$(WATCHDOG_BIN))
+
 # strip must wait for the aux binaries it strips: under -j, splash/watchdog can
-# still be linking when strip runs. Depend on them (only when actually built).
-strip: symbols $(if $(filter yes,$(STRIP_BINARY)),$(SPLASH_BIN) $(WATCHDOG_BIN))
+# still be linking when strip runs. Those prerequisites are declared after
+# mk/splash.mk and mk/watchdog.mk define them; named here they expand empty.
+strip: symbols
 ifeq ($(STRIP_BINARY),yes)
-	$(STRIP_CMD) $(TARGET)
-	$(STRIP_CMD) $(SPLASH_BIN)
-	$(STRIP_CMD) $(WATCHDOG_BIN)
-	@echo "Stripped: $(TARGET) $(SPLASH_BIN) $(WATCHDOG_BIN)"
+	$(STRIP_CMD) $(TARGET) $(STRIP_AUX_BINS)
+	@echo "Stripped: $(TARGET) $(STRIP_AUX_BINS)"
 else
 	@echo "STRIP_BINARY not set — skipping strip"
 endif
@@ -1419,7 +1501,7 @@ $(GIT_HASH_H): force-git-hash
 # Named explicitly rather than left to the .d file: on a clean tree the header
 # does not exist yet, and the generic pattern rule would compile before it is
 # written. OBJ_DIR follows the sanitizer variants, so this covers those too.
-$(OBJ_DIR)/system/helix_version.o: $(GIT_HASH_H)
+$(OBJ_DIR)/core/helix_version.o: $(GIT_HASH_H)
 
 # Refresh CONTRIBUTORS.txt from git history (respects .mailmap).
 # Unions primary authors (%aN) with Co-authored-by trailer names so pair- and
@@ -1448,18 +1530,27 @@ update-contributors:
 include mk/deps.mk
 include mk/patches.mk
 include mk/translations.mk
+include mk/build-lock.mk
 include mk/tests.mk
 include mk/images.mk
 include mk/format.mk
 include mk/tools.mk
+include mk/implib.mk
 include mk/display-lib.mk
 include mk/bluetooth.mk
 include mk/splash.mk
 include mk/filaments.mk
 include mk/watchdog.mk
+include mk/verify.mk
+ifeq ($(STRIP_BINARY),yes)
+strip: $(STRIP_AUX_BINS)
+endif
 ifdef PI_DUAL_LINK
 include mk/pi-dual-link.mk
 endif
+# The objects the EGL presentation path adds to the DRM link; empty where the
+# binary carries none.
+EGL_PATH_OBJS :=
 ifeq ($(ENABLE_EGL_RUNG),yes)
 include mk/egl-link.mk
 endif
@@ -1482,6 +1573,66 @@ print-cxxflags:
 # does not need a new target here. `make print-var-SUBMODULE_CXXFLAGS`.
 print-var-%:
 	@echo "$($*)"
+
+# The compile command for a source, as its object rule's .ccj records it:
+#   make print-compile-command F=src/print/foo.cpp [F="a.cpp b.cpp"]
+# One line per source, `<compiler> <flags> -c <source>`, printed through the
+# shell exactly as emit-compile-command (mk/rules.mk) captures it. A source no
+# rule compiles prints nothing and fails; add -k to get the others' lines anyway.
+# Nothing is built: the targets below have no prerequisites, though parsing this
+# Makefile writes the stamps every invocation writes ($(FLAGS_STAMP), the patch id
+# and ABI stamps).
+# scripts/compile_command.py reads it for a tree whose compile database is
+# missing or was recorded by another version.
+#
+# Each entry pairs a source pattern with the *_COMPILE function of the rule that
+# compiles it, ordered as make chooses between those rules (shortest stem first).
+PRINT_COMPILE_RULES := \
+	$(SRC_DIR)/bluetooth/%.cpp=BT_COMPILE \
+	$(SRC_DIR)/%.cpp=APP_CXX_COMPILE \
+	$(SRC_DIR)/%.mm=APP_CXX_COMPILE \
+	$(SRC_DIR)/%.c=APP_C_COMPILE \
+	$(addsuffix =TEST_COMPILE,$(patsubst $(OBJ_DIR)/tests/%.o,$(TEST_DIR)/%.cpp,$(UI_TEST_UTILS_OBJ) $(LVGL_TEST_FIXTURE_OBJ) $(HELIX_TEST_FIXTURE_OBJ) $(TEST_FIXTURES_OBJ) $(LVGL_UI_TEST_FIXTURE_OBJ))) \
+	$(TEST_UNIT_DIR)/application/%.cpp=TEST_APP_COMPILE \
+	$(TEST_UNIT_DIR)/%.cpp=TEST_COMPILE \
+	$(TEST_MOCK_DIR)/%.cpp=TEST_MOCK_COMPILE \
+	$(TEST_DIR)/test_main.cpp=TEST_MAIN_COMPILE \
+	$(TEST_DIR)/catch_amalgamated.cpp=CATCH2_COMPILE \
+	$(addsuffix =LVGL_GLES_COMPILE,$(LVGL_OPENGLES_CXX_SRCS)) \
+	$(LVGL_DIR)/%.c=LVGL_C_COMPILE \
+	$(LVGL_DIR)/%.cpp=LVGL_CXX_COMPILE \
+	$(HELIX_XML_DIR)/%.c=HELIX_XML_COMPILE \
+	$(if $(SPDLOG_DIR),$(SPDLOG_DIR)/src/%.cpp=SPDLOG_COMPILE) \
+	$(LV_MARKDOWN_DIR)/%.c=LV_MARKDOWN_COMPILE \
+	$(QUIRC_DIR)/%.c=QUIRC_COMPILE \
+	$(MONOCYPHER_DIR)/%.c=MONOCYPHER_COMPILE \
+	$(LIBYUV_DIR)/%.cc=LIBYUV_COMPILE \
+	$(VTERM_DIR)/%.c=VTERM_COMPILE \
+	$(LUA_DIR)/%.c=LUA_COMPILE \
+	assets/fonts/%.c=FONT_COMPILE
+print_compile_rule = $(firstword $(foreach r,$(PRINT_COMPILE_RULES),$(if $(filter $(firstword $(subst =, ,$(r))),$(1)),$(lastword $(subst =, ,$(r))))))
+
+.PHONY: print-compile-command
+print-compile-command: $(addsuffix .pcc,$(addprefix print-compile-command/,$(F)))
+	@$(if $(strip $(F)),:,echo "usage: make print-compile-command F=<source>" >&2; exit 2)
+
+print-compile-command/%.pcc:
+	@$(if $(call print_compile_rule,$*),printf '%s\n' "$(call $(call print_compile_rule,$*)) -c $*",echo "print-compile-command: no rule compiles $*" >&2; exit 1)
+
+# A recipe runs with its own target's variables and those it inherits as a
+# prerequisite, and these print targets are neither the object nor a prerequisite
+# of the test binary, so the target-specific flags those carry are added here.
+$(foreach f,$(F),$(if $(filter $(LFS_OBJS),$(f:$(SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o)),$(eval print-compile-command/$(f).pcc: override CXXFLAGS += $(LFS_CXXFLAGS))))
+$(foreach f,$(F),$(if $(and $(SCREENSAVER_CXXFLAGS),$(filter $(SCREENSAVER_OBJS),$(f:$(SRC_DIR)/%.cpp=$(OBJ_DIR)/%.o))),$(eval print-compile-command/$(f).pcc: override CXXFLAGS += $(SCREENSAVER_CXXFLAGS))))
+$(foreach f,$(filter $(TEST_DIR)/%,$(F)),$(eval print-compile-command/$(f).pcc: override CXXFLAGS += $(TEST_BIN_CXXFLAGS)))
+
+# What an object rule needs in place before its compiler can read the source:
+# patched submodules, the third-party ABI stamp, the flags stamp, libhv's
+# generated headers (with the archive whose build installs them) and the
+# generated headers under $(BUILD_DIR)/generated. A syntax-only check of a tree
+# that was never built makes this and nothing else.
+.PHONY: compile-prereqs
+compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) $(PATCH_MARKER_STAMP) $(CONTRIBUTORS_H) $(GIT_HASH_H)
 
 # =============================================================================
 # Install target — stages binary + assets under $(DESTDIR)/opt/helixscreen/
@@ -1548,7 +1699,7 @@ install:
 	@# filaments.json: unified filament catalog, loaded on demand by FilamentCatalog
 	@if [ -f assets/filaments.json ]; then cp -a assets/filaments.json "$(DESTDIR)/opt/helixscreen/assets/"; fi
 	@echo "  → assets/"
-	@# certs (optional — only present after `make ad5m-docker` fetched them)
+	@# certs (optional — only present after `make armv7-docker` fetched them)
 	@if [ -f "$(BUILD_DIR)/certs/ca-certificates.crt" ]; then \
 		install -d "$(DESTDIR)/opt/helixscreen/certs"; \
 		install -m 0644 "$(BUILD_DIR)/certs/ca-certificates.crt" "$(DESTDIR)/opt/helixscreen/certs/"; \

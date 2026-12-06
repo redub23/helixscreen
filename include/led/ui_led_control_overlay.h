@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h"
-
+#include "core/observer_guard.h"
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "helix/xml/indexed_subject_pool.h"
 #include "led/led_backend.h"
 #include "led/led_device_page.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
 #include <memory>
@@ -18,6 +18,10 @@
 
 namespace helix {
 class PrinterState;
+}
+
+namespace helix::ui {
+class ColorPickerModal;
 }
 
 namespace helix::led {
@@ -38,6 +42,9 @@ class LedControlOverlay : public OverlayBase {
     friend class LedControlOverlayTestAccess;
 
   public:
+    LedControlOverlay();
+    ~LedControlOverlay() override;
+
     void init_subjects() override;
     const char* xml_component() const override {
         return "led_control_overlay";
@@ -64,6 +71,12 @@ class LedControlOverlay : public OverlayBase {
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
     void cleanup() override;
+
+    /// Ends a Custom color preview that is still open: the light goes back to
+    /// its own color, and the effect the preview stopped runs again. Every
+    /// close calls it first, before the overlay saves the look it shows; the
+    /// session calls it as its last word, while the printer can still be told.
+    void before_disconnect();
 
     /// Freed on close; the next open rebuilds it. Focus and the current look live
     /// in members, the page in subjects, so nothing is lost with the widgets.
@@ -95,8 +108,6 @@ class LedControlOverlay : public OverlayBase {
     void load_page_state();
     void publish_page();
     void publish_color_state();
-    /// Edges are judged against the current theme's surfaces.
-    void publish_swatch_edges();
     void publish_list();
     void on_led_state_changed();
     /// Polls the focused WLED strip and re-reads its page when the poll lands.
@@ -108,7 +119,7 @@ class LedControlOverlay : public OverlayBase {
     [[nodiscard]] int active_effect_index() const;
     [[nodiscard]] std::vector<bool> focused_effects_enabled() const;
     /// Shows @p chip (-1 the None chip) until a frame changes the focused
-    /// strip's effect state or PENDING_EFFECT_TIMEOUT_MS passes.
+    /// strip's effect state or kPendingEffectTimeoutMs passes.
     void set_pending_effect_chip(int chip);
     /// A status frame: a pending chip holds until the effect state moves, then
     /// the tapped chip stays if it is running, else the running one wins.
@@ -137,13 +148,15 @@ class LedControlOverlay : public OverlayBase {
     /// stopping its effects first.
     void apply_current_color();
     void stop_focused_effects();
+    /// Start @p names again: the effects a color preview stopped.
+    void restart_effects(const std::vector<std::string>& names);
 
     SubjectManager subjects_;
 
     // Tab row
-    lv_subject_t tab_count_{};
-    lv_subject_t focused_tab_{};
-    lv_subject_t tabs_fade_{};
+    helix::Subject tab_count_{};
+    helix::Subject focused_tab_{};
+    helix::Subject tabs_fade_{};
     helix::xml::IndexedSubjectPool tab_name_pool_{"led_tab_name",
                                                   helix::xml::IndexedSubjectPool::Type::String};
     /// PowerState per tab.
@@ -153,38 +166,34 @@ class LedControlOverlay : public OverlayBase {
                                                        helix::xml::IndexedSubjectPool::Type::Color};
 
     // Page sections: the DevicePage enums as ints
-    lv_subject_t page_lamp_{};
-    lv_subject_t page_white_{};
-    lv_subject_t page_color_vis_{};
-    lv_subject_t page_list_{};
+    helix::Subject page_lamp_{};
+    helix::Subject page_white_{};
+    helix::Subject page_color_vis_{};
+    helix::Subject page_list_{};
 
     // Page state
-    lv_subject_t page_on_{}; ///< PowerState of the focused device
-    lv_subject_t page_color_{};
-    lv_subject_t page_fill_text_{};
-    lv_subject_t page_brightness_{};
-    lv_subject_t page_brightness_text_{};
+    helix::Subject page_on_{}; ///< PowerState of the focused device
+    helix::Subject page_color_{};
+    helix::Subject page_fill_text_{};
+    helix::Subject page_brightness_{};
+    helix::Subject page_brightness_text_{};
     char page_brightness_text_buf_[16] = {0};
-    lv_subject_t page_white_sel_{};
-    lv_subject_t swatch_count_{};
+    helix::Subject page_white_sel_{};
+    helix::Subject swatch_count_{};
     helix::xml::IndexedSubjectPool swatch_color_pool_{"led_swatch_color",
                                                       helix::xml::IndexedSubjectPool::Type::Color};
-    /// 1 where a swatch's fill is near-white and needs the light-theme hairline.
-    helix::xml::IndexedSubjectPool swatch_edge_pool_{"led_swatch_edge",
-                                                     helix::xml::IndexedSubjectPool::Type::Int};
-    lv_subject_t selected_swatch_{};
-    lv_subject_t page_list_title_{};
+    helix::Subject selected_swatch_{};
+    helix::Subject page_list_title_{};
     char page_list_title_buf_[64] = {0};
-    lv_subject_t chip_count_{};
+    helix::Subject chip_count_{};
     helix::xml::IndexedSubjectPool chip_label_pool_{"led_chip_label",
                                                     helix::xml::IndexedSubjectPool::Type::String};
-    lv_subject_t active_chip_{}; ///< chip index, -1 the None chip, -2 nothing
-    lv_subject_t page_level_{};  ///< the LEVEL_CHIPS value shown, 0 none
-    lv_subject_t page_note_{};
+    helix::Subject active_chip_{}; ///< chip index, -1 the None chip, -2 nothing
+    helix::Subject page_level_{};  ///< the LEVEL_CHIPS value shown, 0 none
+    helix::Subject page_note_{};
     char page_note_buf_[128] = {0};
 
     ObserverGuard state_observer_;
-    ObserverGuard theme_observer_;
 
     std::string focused_strip_;
     std::string last_focused_; ///< for this session only
@@ -200,10 +209,14 @@ class LedControlOverlay : public OverlayBase {
     /// Bumped by every control; a poll landing after a bump leaves the page alone.
     unsigned page_gen_ = 0;
 
-    static constexpr uint32_t PENDING_EFFECT_TIMEOUT_MS = 4000;
+    static constexpr uint32_t kPendingEffectTimeoutMs = 4000;
     std::optional<int> pending_effect_chip_;
     std::vector<bool> pending_effects_snapshot_;
     unsigned pending_effect_gen_ = 0;
+
+    /// The Custom color picker. Its callbacks capture this overlay, so it lives
+    /// and dies with it; created on first use.
+    std::unique_ptr<helix::ui::ColorPickerModal> color_picker_;
 };
 
 } // namespace helix::led

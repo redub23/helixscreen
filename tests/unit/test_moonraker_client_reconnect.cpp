@@ -3,15 +3,15 @@
 
 /**
  * @file test_moonraker_client_reconnect.cpp
- * @brief Regression tests for install-once WebSocket callbacks (bundle UK9QCFY3).
+ * @brief Tests for install-once WebSocket callbacks.
  *
- * Root cause being guarded against: connect() used to reassign the inherited libhv
- * std::function callbacks (onopen/onmessage/onclose) on EVERY call. During a
- * change-host reconnect (disconnect() then connect()), the libhv event-loop thread
- * could be mid-invoke on the OLD onclose while the main thread reassigned it — freeing
- * the running lambda's heap storage → use-after-free → SIGSEGV with a garbage `this`.
+ * connect() must not reassign the inherited libhv std::function callbacks
+ * (onopen/onmessage/onclose) on every call. During a change-host reconnect
+ * (disconnect() then connect()), the libhv event-loop thread can be mid-invoke on
+ * the OLD onclose while the main thread reassigns it, freeing the running
+ * lambda's heap storage: use-after-free, SIGSEGV with a garbage `this`.
  *
- * Fix: install the three callbacks exactly ONCE (install_ws_callbacks(), guarded by
+ * Mechanism: the three callbacks are installed exactly ONCE (install_ws_callbacks(), guarded by
  * ws_callbacks_installed_ under connect_mutex_). The trampolines read per-connect state
  * from last_url_/last_on_connected_/last_on_disconnected_ instead of captures, and
  * self-cancel via a weak_ptr to destruction_guard_.
@@ -23,8 +23,8 @@
  *
  * The URLs point at loopback ports nothing listens on, so open() fails fast with no
  * external dependency. A short, deterministic settle() between cycles avoids a
- * pre-existing libhv-internal race under rapid open()/close() churn (see the cadence note
- * below) — that race is inside libhv, not this fix.
+ * libhv-internal race under rapid open()/close() churn (see the cadence note
+ * below); that race is inside libhv, not HelixScreen.
  */
 
 #include "../../include/moonraker_client.h"
@@ -43,8 +43,8 @@ using namespace helix;
 
 namespace {
 // Unreachable loopback port — open() fails fast, no external dependency.
-constexpr const char* BAD_URL = "ws://127.0.0.1:19998/websocket";
-constexpr const char* BAD_URL2 = "ws://127.0.0.1:19997/websocket"; // simulate change-host
+constexpr const char* kBadUrl = "ws://127.0.0.1:19998/websocket";
+constexpr const char* kBadUrl2 = "ws://127.0.0.1:19997/websocket"; // simulate change-host
 } // namespace
 
 // NOTE on cadence: connect() calls close() then open() on the inherited
@@ -52,8 +52,8 @@ constexpr const char* BAD_URL2 = "ws://127.0.0.1:19997/websocket"; // simulate c
 // connect()/disconnect() back-to-back races libhv's hio/onCustomEvent machinery and
 // SIGSEGVs *inside libhv* (crash backtrace is entirely hio_get / eventfd_read_cb /
 // onCustomEvent on the libhv loop thread — no HelixScreen frame, and the install-once
-// trampolines are not even on the stack). That is a pre-existing libhv limitation, not a
-// defect in this fix, and it is why the existing connection tests insert settle delays
+// trampolines are not even on the stack). That is a libhv limitation, not a
+// HelixScreen defect, and it is why the existing connection tests insert settle delays
 // between connect attempts. We follow the same convention with a short (non-blocking,
 // deterministic) settle between cycles. The install-once invariant (ws_callbacks_installed_
 // flips true exactly once and is never cleared) is what these tests assert.
@@ -74,7 +74,7 @@ TEST_CASE("MoonrakerClient install-once: callbacks installed on first connect, n
     // No callbacks installed until the first connect().
     REQUIRE(MoonrakerClientTestAccess::callbacks_installed(client) == false);
 
-    client.connect(BAD_URL, []() {}, []() {});
+    client.connect(kBadUrl, []() {}, []() {});
     REQUIRE(MoonrakerClientTestAccess::callbacks_installed(client) == true);
 
     client.disconnect();
@@ -85,18 +85,18 @@ TEST_CASE("MoonrakerClient install-once: callbacks installed on first connect, n
 
 TEST_CASE("MoonrakerClient install-once: repeated connect/disconnect never reinstalls or crashes",
           "[moonraker][connection][reconnect][eventloop][slow]") {
-    // Default-construct — see the note in the previous TEST_CASE (#1146).
+    // Default-construct, as in the TEST_CASE above (#1146).
     MoonrakerClient client;
 
     // Repeated connect/disconnect against unreachable hosts, alternating URLs to mimic a
-    // change-host reconnect. Pre-fix, each connect() reassigned the inherited onclose/
-    // onopen/onmessage std::functions; doing that while the libhv thread serviced the prior
-    // close freed the running lambda's storage → UAF (bundle UK9QCFY3). Post-fix,
+    // change-host reconnect. Reassigning the inherited onclose/onopen/onmessage
+    // std::functions on each connect() while the libhv thread services the prior close
+    // would free the running lambda's storage → UAF. So
     // install_ws_callbacks() runs exactly once (guarded by ws_callbacks_installed_) and the
     // std::functions are never reassigned. We assert the guard flips true exactly once and
     // stays true across every cycle.
     for (int i = 0; i < 25; ++i) {
-        const char* url = (i % 2 == 0) ? BAD_URL : BAD_URL2;
+        const char* url = (i % 2 == 0) ? kBadUrl : kBadUrl2;
         REQUIRE_NOTHROW(client.connect(url, []() {}, []() {}));
         // After the very first connect the flag is set and must never clear — proving
         // install_ws_callbacks() is gated and won't reassign on subsequent connects.
@@ -118,7 +118,7 @@ TEST_CASE("MoonrakerClient install-once: destruction during pending connect is s
         loop_thread->start();
         {
             MoonrakerClient client(loop_thread->loop());
-            client.connect(BAD_URL, []() {}, []() {});
+            client.connect(kBadUrl, []() {}, []() {});
             settle(); // let the failing connect start churning on the libhv thread
             // Client destroyed here at scope exit — the dtor resets destruction_guard_
             // before the base hv::WebSocketClient destructor, so any in-flight trampoline
@@ -139,11 +139,11 @@ TEST_CASE("MoonrakerClient install-once: destruction during pending connect is s
         {
             MoonrakerClient client(loop_thread->loop());
             for (int i = 0; i < 5; ++i) {
-                client.connect(BAD_URL, []() {}, []() {});
+                client.connect(kBadUrl, []() {}, []() {});
                 client.disconnect();
                 settle();
             }
-            client.connect(BAD_URL2, []() {}, []() {});
+            client.connect(kBadUrl2, []() {}, []() {});
             settle();
             // Destroyed while last connect is still pending — dtor must self-cancel the
             // install-once trampolines via destruction_guard_.
@@ -155,9 +155,7 @@ TEST_CASE("MoonrakerClient install-once: destruction during pending connect is s
     }
 }
 
-// ============================================================================
 // What disconnect() does and does not stop
-// ============================================================================
 //
 // disconnect() drops a WebSocket connection; it does not retire the client. The three
 // trampolines gate on destruction_guard_, callback_lifecycle_mutex_ and is_destroying_,
@@ -177,7 +175,7 @@ TEST_CASE("disconnect() leaves the guard the WS trampolines gate on intact",
 
     client->disconnect();
 
-    // Disconnect is a connection event, not an object event. A callback arriving now
+    // Disconnect is a connection event, not an object event. A callback arriving afterwards
     // still finds the guard alive and proceeds.
     REQUIRE_FALSE(guard.expired());
 

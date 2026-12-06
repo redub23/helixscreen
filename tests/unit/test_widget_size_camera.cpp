@@ -24,7 +24,7 @@
  * No network I/O happens in this file. CameraWidget::start_stream() builds a
  * CameraStream and calls CameraStream::configure_from_printer(), which reads
  * PrinterState's webcam stream/snapshot URLs and returns false when both are
- * empty (src/system/camera_stream.cpp:86-107) — start_stream() then resets
+ * empty (src/camera/camera_stream.cpp:86-107) — start_stream() then resets
  * stream_ and returns *before* CameraStream::start() (the call that opens a
  * socket) is ever reached. This test actively zeroes the global PrinterState
  * singleton's webcam config at the top (get_printer_state() is process-wide
@@ -55,12 +55,12 @@
 #if HELIX_HAS_CAMERA
 
 #include "ui_breakpoint.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/camera_widget_test_access.h"
 #include "../test_helpers/panel_widget_size_harness.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "panel_widget_manager.h"
 #include "panel_widget_size.h"
@@ -115,8 +115,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     lv_display_t* const d = lv_display_get_default();
     CHECK(d == LVGLTestFixture::s_display);
     CHECK(lv_display_get_rotation(d) == LV_DISPLAY_ROTATION_0);
-    CHECK(lv_display_get_horizontal_resolution(d) == TEST_DISPLAY_WIDTH);
-    CHECK(lv_display_get_vertical_resolution(d) == TEST_DISPLAY_HEIGHT);
+    CHECK(lv_display_get_horizontal_resolution(d) == kTestDisplayWidth);
+    CHECK(lv_display_get_vertical_resolution(d) == kTestDisplayHeight);
     CHECK(lv_subject_get_int(breakpoint) == to_int(UiBreakpoint::Medium));
     CHECK(lv_subject_get_int(breakpoint_v) == to_int(UiBreakpoint::Medium));
     // Consumer level: current_breakpoint() reads the subject rather than the
@@ -140,8 +140,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     lv_display_t* const disp = lv_display_get_default();
     REQUIRE(disp == LVGLTestFixture::s_display);
     REQUIRE(lv_display_get_rotation(disp) == LV_DISPLAY_ROTATION_0);
-    REQUIRE(lv_display_get_horizontal_resolution(disp) == TEST_DISPLAY_WIDTH);
-    REQUIRE(lv_display_get_vertical_resolution(disp) == TEST_DISPLAY_HEIGHT);
+    REQUIRE(lv_display_get_horizontal_resolution(disp) == kTestDisplayWidth);
+    REQUIRE(lv_display_get_vertical_resolution(disp) == kTestDisplayHeight);
 
     lv_subject_t* const breakpoint = theme_manager_get_breakpoint_subject();
     REQUIRE(breakpoint != nullptr);
@@ -163,7 +163,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "[1563][widget_size][camera]") {
     // Actively zero the global PrinterState singleton's webcam config rather
     // than trusting it is already empty: MoonrakerClientMock::discover_printer()
-    // (src/api/moonraker_client_mock.cpp) calls
+    // (src/mock/moonraker_client_mock_discovery.cpp) calls
     // get_printer_state().set_webcam_available(true, ...) on this SAME
     // process-wide singleton, and MoonrakerAPIDomainTestFixture's constructor
     // (test_moonraker_api_domain.cpp) triggers that before every test case in
@@ -211,15 +211,15 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // lv_image_decoder_get_info() and silently leaves src null, see
     // lv_image.c:180-201) so clearing it on this transition is a real
     // assertion, not a check against an already-null default.
-    lv_image_set_src(camera_image, "A:assets/images/ams/spoolman_64.png");
+    lv_image_set_src(camera_image, "A:assets/images/helix-icon-64.png");
     REQUIRE(lv_image_get_src(camera_image) != nullptr);
 
     h.resize(4, 4, w_normal() - 1, h_tall() - 1);
     process_lvgl(30);
 
     CHECK(lv_image_get_src(camera_image) == nullptr);
-    CHECK_FALSE(lv_obj_has_flag(camera_overlay, LV_OBJ_FLAG_HIDDEN)); // icon overlay shown
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));        // status text hidden
+    CHECK_FALSE(lv_obj_is_hidden(camera_overlay)); // icon overlay shown
+    CHECK(lv_obj_is_hidden(camera_status));        // status text hidden
     // The actual lifecycle call: entering compact must invoke stop_stream()
     // exactly once, and must NOT touch start_stream().
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);
@@ -230,7 +230,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // true). Re-seed the sentinel source; a correct edge-triggered
     // implementation must NOT re-enter the "compact && !was_compact" branch,
     // so the sentinel must survive AND stop_stream_calls must not advance.
-    lv_image_set_src(camera_image, "A:assets/images/ams/spoolman_24.png");
+    lv_image_set_src(camera_image, "A:assets/images/ams/afc_64.png");
     h.resize(3, 3, w_normal() - 1, h_tall() - 1); // spans vary, width identical
     process_lvgl(30);
 
@@ -246,8 +246,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(1, 1, 107, 141);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_overlay, LV_OBJ_FLAG_HIDDEN)); // still icon-only
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(camera_overlay)); // still icon-only
+    CHECK(lv_obj_is_hidden(camera_status));
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 1); // unchanged
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);  // unchanged
 
@@ -256,8 +256,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(1, 1, 134, 169);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_overlay, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(camera_overlay));
+    CHECK(lv_obj_is_hidden(camera_status));
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 1);
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);
 
@@ -269,8 +269,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(1, 2, 70, 131);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_overlay, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(camera_overlay));
+    CHECK(lv_obj_is_hidden(camera_status));
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 1);
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);
 
@@ -283,7 +283,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(2, 1, 233, 112);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN)); // status text shown again
+    CHECK_FALSE(lv_obj_is_hidden(camera_status)); // status text shown again
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 2);
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);
 
@@ -294,7 +294,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(2, 1, 309, 106);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(camera_status));
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 2); // NOT re-called
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 1);
 
@@ -303,8 +303,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(1, 1, 107, 141);
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_overlay, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(camera_overlay));
+    CHECK(lv_obj_is_hidden(camera_status));
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 2);
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 2);
 
@@ -313,7 +313,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     h.resize(1, 1, w_wide(), h_taller());
     process_lvgl(30);
 
-    CHECK_FALSE(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN)); // status text shown again
+    CHECK_FALSE(lv_obj_is_hidden(camera_status)); // status text shown again
     // active_ is true (set above), so leaving compact must invoke
     // start_stream() exactly once more, and must NOT touch stop_stream().
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 3);
@@ -325,11 +325,11 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // implementation must NOT re-enter the "!compact_ && was_compact"
     // branch, so the manually-set hidden flag must survive AND
     // start_stream_calls must not advance.
-    lv_obj_add_flag(camera_status, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(camera_status, true);
     h.resize(2, 2, w_wide(), h_taller()); // spans vary, width identical
     process_lvgl(30);
 
-    CHECK(lv_obj_has_flag(camera_status, LV_OBJ_FLAG_HIDDEN));          // NOT re-shown
+    CHECK(lv_obj_is_hidden(camera_status));                             // NOT re-shown
     CHECK(CameraWidgetTestAccess::start_stream_calls(h.widget()) == 3); // NOT re-called
     CHECK(CameraWidgetTestAccess::stop_stream_calls(h.widget()) == 2);
 }

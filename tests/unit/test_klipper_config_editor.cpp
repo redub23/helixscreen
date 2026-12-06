@@ -1,11 +1,10 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/moonraker_client_test_access.h"
-#include "http_executor.h"
+#include "core/http_executor.h"
+#include "core/update_queue.h"
 #include "klipper_config_editor.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
@@ -152,6 +151,21 @@ TEST_CASE("KlipperConfigEditor - value editing", "[config][editor]") {
         auto result = editor.set_value(content, "probe", "z_offset", "2.0");
         REQUIRE(result.has_value());
         REQUIRE(result->find("# Important comment") != std::string::npos);
+    }
+
+    SECTION("set_value keeps an inline comment in its column") {
+        std::string content = "[AFC_form_tip]\ncooling_moves: 4                # strokes\n"
+                              "skinnydip_distance: 30\t; mm\n";
+        auto result = editor.set_value(content, "AFC_form_tip", "cooling_moves", "12");
+        REQUIRE(result.has_value());
+        CHECK(*result == "[AFC_form_tip]\ncooling_moves: 12               # strokes\n"
+                         "skinnydip_distance: 30\t; mm\n");
+        auto semi = editor.set_value(*result, "AFC_form_tip", "skinnydip_distance", "20");
+        REQUIRE(semi.has_value());
+        CHECK(semi->find("skinnydip_distance: 20 ; mm") != std::string::npos);
+        auto bare = editor.set_value("[s]\nkey: ; note\n", "s", "key", "5");
+        REQUIRE(bare.has_value());
+        CHECK(*bare == "[s]\nkey: 5 ; note\n");
     }
 
     SECTION("set_value returns nullopt for missing key") {
@@ -557,10 +571,10 @@ TEST_CASE("MoonrakerAPIMock serves injected config files by full path", "[config
 // ============================================================================
 // load_config_files() over Moonraker — the glob-include layout
 //
-// resolve_includes() is pure and already handles globs, but the download step
-// used to skip any include containing '*', so a section living in a
-// glob-included file was never in the map and safe_multi_edit() failed with
-// "Section not found".
+// resolve_includes() is pure and handles globs, so the download step must not
+// skip an include containing '*': a section living in a glob-included file
+// would never be in the map and safe_multi_edit() would fail with "Section not
+// found".
 // ============================================================================
 
 TEST_CASE("KlipperConfigEditor::load_config_files finds sections behind a glob include",
@@ -587,6 +601,7 @@ TEST_CASE("KlipperConfigEditor::load_config_files finds sections behind a glob i
             completed = true;
         },
         [&](const std::string& err) { error = err; });
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     REQUIRE(error.empty());
     REQUIRE(completed);
@@ -600,6 +615,29 @@ TEST_CASE("KlipperConfigEditor::load_config_files finds sections behind a glob i
     auto cached = editor.get_cached_file("conf.d/options.cfg");
     REQUIRE(cached.has_value());
     CHECK(cached->find("shaper_freq_x: 47.4") != std::string::npos);
+}
+
+TEST_CASE("KlipperConfigEditor::load_config_files stops at a printer teardown mid-walk",
+          "[config][editor][include_walk_lifetime]") {
+    helix::PrinterState state;
+    MoonrakerClientMock client;
+    auto api = std::make_unique<MoonrakerAPIMock>(client, state);
+    api->set_config_files({{"printer.cfg", "[include hardware.cfg]\n[printer]\n"},
+                           {"hardware.cfg", "[stepper_x]\nstep_pin: PA1\n"}});
+
+    KlipperConfigEditor editor;
+    bool completed = false;
+    std::string error;
+    editor.load_config_files(
+        *api, [&](std::map<std::string, SectionLocation>) { completed = true; },
+        [&](const std::string& err) { error = err; });
+
+    helix::ui::UpdateQueue::instance().drain(); // printer.cfg arrives
+    api.reset();
+    helix::ui::UpdateQueue::instance().drain();
+
+    CHECK_FALSE(completed);
+    CHECK(error.find("disconnected") != std::string::npos);
 }
 
 TEST_CASE("KlipperConfigEditor::load_config_files still resolves plain includes",
@@ -628,6 +666,7 @@ TEST_CASE("KlipperConfigEditor::load_config_files still resolves plain includes"
             completed = true;
         },
         [](const std::string&) {});
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     REQUIRE(completed);
     REQUIRE(section_map.count("probe") == 1);
@@ -773,9 +812,9 @@ TEST_CASE("add_section places a new section above SAVE_CONFIG", "[config][editor
 // ============================================================================
 // safe_multi_edit() and a section no active file declares
 //
-// apply_edits() creates an absent section for an all-ADD_KEY list, but it never
-// used to get the chance: safe_multi_edit() bailed at the section-map lookup, so
-// Save on a printer that had never been shaper-calibrated failed outright. The
+// apply_edits() creates an absent section for an all-ADD_KEY list, so
+// safe_multi_edit() must not bail at the section-map lookup first: Save on a
+// printer that had never been shaper-calibrated would fail outright. The
 // fallback picks printer.cfg - and it must stay scoped to ADD_KEY, or a typo'd
 // section name in a SET_VALUE caller would silently create a new section
 // instead of erroring.
@@ -796,13 +835,14 @@ TEST_CASE_METHOD(LVGLTestFixture,
         {"conf.d/options.cfg", "[stepper_x]\nstep_pin: PA1\n"},
     });
 
-    // Never seeing a disconnect is what the health monitor reads as a fast
-    // restart, i.e. the success path. Leaving the mock DISCONNECTED would send
-    // it down the revert branch instead.
     helix::MoonrakerClientTestAccess::force_connection_state(client,
                                                              helix::ConnectionState::CONNECTED);
+    // The health monitor waits for Klippy READY after the restart; at this
+    // speed the mock's 3s restart takes 3ms.
+    client.set_simulation_speedup(1000.0);
 
     KlipperConfigEditor editor;
+    editor.set_restart_poll_interval(std::chrono::milliseconds(1));
     bool succeeded = false;
     std::string error;
 
@@ -814,6 +854,8 @@ TEST_CASE_METHOD(LVGLTestFixture,
         },
         [&]() { succeeded = true; }, [&](const std::string& err) { error = err; },
         /*restart_timeout_ms=*/300);
+    // The config walk downloads from the main thread: run it up to the write.
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     // The health monitor polls on an HttpExecutor::fast() worker that captured
     // `api` and `editor` BY REFERENCE. Returning while it is still running is a
@@ -835,9 +877,6 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(written->find("kinematics: corexy") != std::string::npos);
     CHECK(written->find("[include conf.d/*.cfg]") != std::string::npos);
 
-    // The mock's FIRMWARE_RESTART also queues a deferred SHUTDOWN that arms a
-    // 1s "back to READY" timer. Run it out here, or it lands inside whatever
-    // test comes next and reads as that test leaking.
     process_lvgl(1200);
     helix::ui::UpdateQueue::instance().drain();
 }
@@ -866,6 +905,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
             {ConfigEdit::Type::ADD_KEY, "heater_power", "40"},
         },
         [&]() { succeeded = true; }, [&](const std::string& err) { error = err; });
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     // Bails at the section lookup, so no worker was ever submitted - but assert
     // that rather than assume it, since a regression that reaches the upload
@@ -903,8 +943,8 @@ TEST_CASE_METHOD(LVGLTestFixture,
         {"printer.cfg", "[printer]\nkinematics: corexy\n[input_shaper]\nshaper_freq_x: 40\n"},
     });
 
-    // Stays CONNECTED, so the monitor sits in its phase-1 "wait for the restart
-    // disconnect" poll for the whole timeout. That poll is the window in which
+    // At real-time speed the mock's restart sits in STARTUP for 3s, so the
+    // monitor is still polling for READY. That poll is the window in which
     // shutdown destroys the panel that owns the editor.
     helix::MoonrakerClientTestAccess::force_connection_state(client,
                                                              helix::ConnectionState::CONNECTED);

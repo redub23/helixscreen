@@ -24,6 +24,7 @@
  * intentionally thinner/dimmer than the detail panel).
  */
 
+#include "board_identity.h"
 #include "filament_path_geometry.h"
 #include "lvgl/lvgl.h"
 
@@ -34,16 +35,26 @@ namespace pg = pathgeo;
 
 // Centerline fillet radius for orthogonal lane routing (route_orthogonal clamps
 // internally, so tight layouts degrade gracefully to jogs / straight runs).
-inline constexpr float FILLET_RADIUS = 12.0f;
+inline constexpr float kFilletRadius = 12.0f;
 
 // Halo around the active route: two opaque bands pre-blended from the background
 // toward the wall color, so overlapping chords and bends never double-blend.
-inline constexpr int32_t HALO_WIDTH_EXTRA = 6; // outer band: gauge + 6
-inline constexpr int32_t HALO_INNER_EXTRA = 3; // inner band: gauge + 3
-inline constexpr float HALO_OUTER_MIX = 0.25f; // wall share, outer band
-inline constexpr float HALO_INNER_MIX = 0.55f; // wall share, inner band
+inline constexpr int32_t kHaloWidthExtra = 6; // outer band: gauge + 6
+inline constexpr int32_t kHaloInnerExtra = 3; // inner band: gauge + 3
+inline constexpr float kHaloOuterMix = 0.25f; // wall share, outer band
+inline constexpr float kHaloInnerMix = 0.55f; // wall share, inner band
 
-/// Detect low-performance platforms (K1/K2/MIPS or constrained-memory devices).
+/// A tube's full drawn width with its outer halo: what two neighbouring tubes must clear.
+inline constexpr int32_t haloed_tube_width(int32_t gauge) {
+    return gauge + kHaloWidthExtra;
+}
+
+/// Whether a board's row or its memory size calls for reduced effects. Pure: the
+/// decision behind reduced_effects(), separate from its cached evaluation.
+bool reduced_effects_for(const board::Info& board, bool constrained_memory);
+
+/// Detect low-performance platforms: a board whose row asks for it (K2) or a
+/// constrained-memory device (the K1C's 214MB qualifies, the AD5X's 485MB does not).
 /// When true, the stroker drops the halo; walls and bore still draw.
 bool reduced_effects();
 
@@ -72,9 +83,11 @@ struct LaneStyle {
 // Paint layers of one tube, bottom to top.
 enum class TubeLayer : uint8_t { Halo, Wall, Bore };
 
-/// Stroke a path with N concentric passes.
+/// Stroke a path with N concentric passes. An open end (@p open_start, @p open_end) is cut
+/// square, every pass stopping at the end point: a tube entering a part, its walls stopping
+/// with nothing drawn across them. A closed end is rounded.
 void stroke_path(lv_layer_t* layer, const pg::FilamentPath& path, const TubePass* passes,
-                 int n_passes);
+                 int n_passes, bool open_start = false, bool open_end = false);
 
 /// Build one layer's concentric passes for a LaneStyle. Returns the number of
 /// passes written into @p out (at most 2). @p simple drops the halo.
@@ -93,6 +106,16 @@ int lane_passes(const LaneStyle& style, TubePass* out, bool simple = reduced_eff
 /// Active-route wall color: the theme's "primary", lightened in light theme so
 /// it reads blue rather than navy against the card.
 lv_color_t tube_accent();
+
+/// Paint the chevrons chevrons_along() places on @p path: each one two
+/// round-capped arms of @p size.stroke in @p color, skipping any that would
+/// touch one of the @p n_avoid boxes (labels drawn over the tube). Shows
+/// filament moving through a tube on the AMS path canvas and the filament
+/// panel's motion glyph.
+void draw_flow_chevrons(lv_layer_t* layer, const pg::FilamentPath& path,
+                        const pg::ChevronSize& size, float phase, bool reverse, lv_color_t color,
+                        lv_opa_t opa, const bool* seg_shown = nullptr,
+                        const pg::PathBox* avoid = nullptr, int n_avoid = 0);
 
 } // namespace ui
 } // namespace helix

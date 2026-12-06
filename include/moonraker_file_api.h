@@ -5,16 +5,17 @@
  * @file moonraker_file_api.h
  * @brief File management operations via Moonraker (WebSocket-based)
  *
- * Extracted from MoonrakerAPI to encapsulate all WebSocket-based file management
+ * A MoonrakerAPI sub-API that encapsulates all WebSocket-based file management
  * functionality in a dedicated class. Uses MoonrakerClient for JSON-RPC transport.
  *
  * Covers: list, get directory, get metadata, metascan, delete, move, copy,
  * create/delete directory. Does NOT include HTTP file transfers (download,
- * upload, thumbnail) which remain in MoonrakerAPI.
+ * upload, thumbnail), which live in MoonrakerFileTransferAPI.
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
 #include "moonraker_error.h"
 #include "moonraker_types.h"
@@ -32,9 +33,6 @@ namespace helix {
 
 // Forward declaration
 class IMoonrakerClient;
-
-// Test seam (tests/test_helpers/moonraker_file_api_test_access.h)
-class MoonrakerFileApiTestAccess;
 
 /**
  * @brief Parse a server.files.roots response into FileRoot entries
@@ -54,10 +52,10 @@ std::vector<FileRoot> parse_file_roots(const json& response);
  * Stock Moonraker returns bare leaf names in the `dirname`/`filename` fields of
  * server.files.get_directory (e.g. "Gridfinity"). FlashForge's Moonraker fork
  * (Adventurer 5X) instead returns paths relative to the gcodes root
- * (e.g. "Feinkost/Gridfinity"). Stored verbatim, those got concatenated onto the
- * already-current path by the Print Files navigator, producing a doubled segment
- * ("Feinkost/Feinkost/Gridfinity") that the server reports as missing and the
- * panel then retried forever (debug bundle TJVQDCZ6).
+ * (e.g. "Feinkost/Gridfinity"). Stored verbatim, those would be concatenated onto
+ * the already-current path by the Print Files navigator, producing a doubled
+ * segment ("Feinkost/Feinkost/Gridfinity") that the server reports as missing and
+ * the panel retries forever.
  *
  * Normalizing to the leaf lets navigation append a single segment correctly.
  * It is a no-op for stock leaf names (leaf in -> leaf out), and tolerates a
@@ -86,10 +84,10 @@ inline std::string moonraker_path_leaf(const std::string& name) {
  *       [](const auto& files) { ... },
  *       [](const auto& err) { ... });
  */
-class MoonrakerFileAPI : public IFilesAPI {
+class MoonrakerFileAPI : public helix::IFilesAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
     using FileListCallback = std::function<void(const std::vector<FileInfo>&)>;
     using FileMetadataCallback = std::function<void(const FileMetadata&)>;
     using FileRootsCallback = std::function<void(const std::vector<FileRoot>&)>;
@@ -179,6 +177,16 @@ class MoonrakerFileAPI : public IFilesAPI {
     void metascan_file(const std::string& filename, FileMetadataCallback on_success,
                        ErrorCallback on_error, bool silent = true) override;
 
+    /// Where the metascan cooldown reads the time. Null reads the steady clock.
+    /// A test moves the clock instead of waiting out the ten-minute cooldown.
+    /// Set it before the first scan; the gate's mutex orders it against the
+    /// gate's reads.
+    using MetascanClock = std::chrono::steady_clock::time_point (*)();
+    void set_metascan_clock(MetascanClock clock);
+
+    void get_archive_conversions(ArchiveConversionsCallback on_success,
+                                 ErrorCallback on_error) override;
+
     /**
      * @brief Delete a file
      *
@@ -250,8 +258,6 @@ class MoonrakerFileAPI : public IFilesAPI {
     FileMetadata parse_file_metadata(const json& response);
 
   private:
-    friend class helix::MoonrakerFileApiTestAccess;
-
     /**
      * @brief Single-flight gate for server.files.metascan
      *
@@ -276,4 +282,9 @@ class MoonrakerFileAPI : public IFilesAPI {
     /// mutex held, at most once per accepted scan, so the map stays bounded by
     /// files scanned recently rather than by everything touched this session.
     void prune_expired_metascan_cooldown_locked(std::chrono::steady_clock::time_point now);
+
+    MetascanClock metascan_clock_ = nullptr;
+    /// The gate's time: the clock set for a test, or the steady clock. Called
+    /// with the gate mutex held.
+    [[nodiscard]] std::chrono::steady_clock::time_point metascan_now_locked() const;
 };

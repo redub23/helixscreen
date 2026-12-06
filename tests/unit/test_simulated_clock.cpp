@@ -12,10 +12,13 @@
  */
 
 #include "../test_helpers/scoped_runtime_config.h"
+#include "helix_thread.h"
 #include "runtime_config.h"
 #include "simulated_clock.h"
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 
 #include "../catch_amalgamated.hpp"
 
@@ -42,13 +45,13 @@ class GlobalSpeedScope {
 // ============================================================================
 
 TEST_CASE("SimSpeed: every factor lands in the one shared range", "[sim][simclock][clamp]") {
-    REQUIRE(SimSpeed::of(1.0).factor() == Catch::Approx(helix::sim::MIN_SPEED));
+    REQUIRE(SimSpeed::of(1.0).factor() == Catch::Approx(helix::sim::kMinSpeed));
     REQUIRE(SimSpeed::of(250.0).factor() == Catch::Approx(250.0));
 
     SECTION("sub-1x is not expressible — --sim-speed forbids it") {
-        REQUIRE(SimSpeed::of(0.5).factor() == Catch::Approx(helix::sim::MIN_SPEED));
-        REQUIRE(SimSpeed::of(0.0).factor() == Catch::Approx(helix::sim::MIN_SPEED));
-        REQUIRE(SimSpeed::of(-5.0).factor() == Catch::Approx(helix::sim::MIN_SPEED));
+        REQUIRE(SimSpeed::of(0.5).factor() == Catch::Approx(helix::sim::kMinSpeed));
+        REQUIRE(SimSpeed::of(0.0).factor() == Catch::Approx(helix::sim::kMinSpeed));
+        REQUIRE(SimSpeed::of(-5.0).factor() == Catch::Approx(helix::sim::kMinSpeed));
     }
 
     SECTION("above the ceiling saturates") {
@@ -67,7 +70,7 @@ TEST_CASE("SimSpeed: global() reads the --sim-speed flag", "[sim][simclock][clam
 
     SECTION("an out-of-range flag value is brought into range, not honoured") {
         get_runtime_config()->sim_speedup = 0.25;
-        REQUIRE(SimSpeed::global().factor() == Catch::Approx(helix::sim::MIN_SPEED));
+        REQUIRE(SimSpeed::global().factor() == Catch::Approx(helix::sim::kMinSpeed));
     }
 }
 
@@ -169,7 +172,7 @@ TEST_CASE("SimSpeed: a subsystem multiplier composes over the global flag",
     SECTION("only the overflow guard bounds an absurd product") {
         // Two in-range factors at their maximum would make 1e6.
         REQUIRE(SimSpeed::of(helix::sim::MAX_SPEED).composed_with(helix::sim::MAX_SPEED).factor() ==
-                Catch::Approx(helix::sim::MAX_COMPOSED_SPEED));
+                Catch::Approx(helix::sim::kMaxComposedSpeed));
     }
 
     SECTION("composition scales both operations, in their own directions") {
@@ -257,4 +260,39 @@ TEST_CASE("SimulatedClock: the free-running clock advances", "[sim][simclock][se
     const auto first = SimulatedClock::now();
     const auto second = SimulatedClock::now();
     REQUIRE(second >= first);
+}
+
+TEST_CASE("SimSpeed: global() is safe to read while another thread restores the config",
+          "[sim][simclock][threading]") {
+    // Mock workers (the WiFi scan delay, the AMS operation sleeps) read the
+    // factor on their own threads while a test's ScopedRuntimeConfig puts the
+    // whole RuntimeConfig back. Under ThreadSanitizer an unsynchronized field
+    // reports a data race here; in every build a torn read shows up as a factor
+    // nobody ever wrote.
+    GlobalSpeedScope outer(1.0);
+    std::atomic<bool> stop{false};
+    std::atomic<bool> saw_foreign{false};
+    std::atomic<int> reads{0};
+
+    std::thread reader = helix::make_thread([&] {
+        while (!stop.load()) {
+            const double f = SimSpeed::global().factor();
+            if (f != 1.0 && f != 10.0) {
+                saw_foreign.store(true);
+            }
+            reads.fetch_add(1);
+        }
+    });
+
+    for (int i = 0; i < 2000; ++i) {
+        ScopedRuntimeConfig scoped;
+        get_runtime_config()->sim_speedup = (i % 2 == 0) ? 10.0 : 1.0;
+    }
+    while (reads.load() == 0) {
+        std::this_thread::yield();
+    }
+    stop.store(true);
+    reader.join();
+
+    REQUIRE_FALSE(saw_foreign.load());
 }

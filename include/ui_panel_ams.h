@@ -10,15 +10,22 @@
 #include "ui_ams_selector_menu.h"
 #include "ui_ams_sidebar.h"
 #include "ui_bypass_spool_widget.h"
-#include "ui_observer_guard.h"
 #include "ui_panel_base.h"
+#include "ui_widget_ref.h"
 
+#include "ams_standing_fault.h"
 #include "ams_state.h"
 #include "ams_types.h" // For SlotInfo
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "memory_utils.h"
 
 #include <chrono>
+#include <functional>
+#include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 /**
@@ -54,6 +61,21 @@
  * @see AmsState for subject definitions
  * @see AmsBackend for backend operations
  */
+namespace helix::ui {
+/**
+ * @brief Does closing the AMS view drop its hidden trees?
+ *
+ * Only on a board that gives closed trees back (@p keep_trees false), and only
+ * while nothing still works on them: no operation holding the system
+ * (ams_action_holds_system()) and no modal open, which may be one of the panel's
+ * own dialogs. A close that keeps them leaves them to the next close or to
+ * memory pressure.
+ */
+constexpr bool ams_close_drops_trees(bool keep_trees, AmsAction action, bool modal_open) {
+    return !keep_trees && !ams_action_holds_system(action) && !modal_open;
+}
+} // namespace helix::ui
+
 namespace helix {
 class AmsPanelTestAccess;
 }
@@ -67,7 +89,7 @@ class AmsPanel : public PanelBase {
      * @param printer_state Reference to global helix::PrinterState
      * @param api Pointer to IMoonrakerAPI (may be nullptr)
      */
-    AmsPanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    AmsPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~AmsPanel() override;
 
     // === PanelBase Interface ===
@@ -89,6 +111,11 @@ class AmsPanel : public PanelBase {
 
     [[nodiscard]] const char* get_name() const override {
         return "AMS Panel";
+    }
+
+    /// The unit canvas and filament path drawing scale to the width.
+    [[nodiscard]] bool uses_full_content_width() const override {
+        return true;
     }
 
     /// Filament management is a place users park, not a tool they dip into —
@@ -138,28 +165,36 @@ class AmsPanel : public PanelBase {
      */
     void clear_panel_reference();
 
-    /// The overlay was closed. Stops and frees what only an open panel needs; the
-    /// widget tree stays, so the next open shows it without a rebuild.
+    /// The overlay was closed. Stops and frees what only an open panel needs; where
+    /// keeps_closed_trees() holds, the widget tree stays, so the next open shows it
+    /// without a rebuild.
     void on_closed();
 
     /// The close callback every open registers: runs on_closed() on the instance.
     static void run_close();
+
+    /// Whether a close leaves the hidden AMS trees built: this host's
+    /// MemoryInfo::keeps_closed_ui_trees(), read when asked.
+    static bool keeps_closed_trees();
 
     /// A hidden cached tree is dropped instead of rebuilt: the next open builds
     /// it from the re-registered component. A shown panel is left alone.
     bool rebuild() override;
 
   private:
+    /// Where keeps_closed_trees() reads system memory. A function pointer so a
+    /// test can stand in a small board.
+    static helix::MemoryInfo (*memory_info_source_)();
+
     /// Heat glow and the loading-error dialog for an AMS action.
     void apply_action(int action_int, int prev_action);
 
     // === Slot Management ===
 
-    static constexpr int MAX_VISIBLE_SLOTS =
-        16; ///< Max slots displayed (increased for 8+ gate systems)
-    lv_obj_t* slot_widgets_[MAX_VISIBLE_SLOTS] = {nullptr};
-    lv_obj_t* label_widgets_[MAX_VISIBLE_SLOTS] = {nullptr}; ///< Separate label layer for z-order
-    AmsDetailWidgets detail_widgets_;                        ///< Shared component widget pointers
+    static constexpr int kMaxVisibleSlots = kAmsDetailMaxSlots; ///< Max slots displayed
+    helix::ui::WidgetRef slot_widgets_[kMaxVisibleSlots];
+    lv_obj_t* label_widgets_[kMaxVisibleSlots] = {nullptr}; ///< Separate label layer for z-order
+    AmsDetailWidgets detail_widgets_;                       ///< Shared component widget pointers
 
     // === Extracted UI Modules ===
 
@@ -191,33 +226,55 @@ class AmsPanel : public PanelBase {
     ObserverGuard slot_count_observer_;
     ObserverGuard path_segment_observer_;
     ObserverGuard path_topology_observer_;
+    ObserverGuard path_lane_motion_observer_;
     ObserverGuard buffer_present_observer_;
     ObserverGuard buffer_slider_observer_;
     ObserverGuard buffer_bias_observer_;
+    ObserverGuard buffer_status_observer_;
+    ObserverGuard buffer_gauge_observer_;
     /// Per-slot LIVE path observers: each lane's filament path-segment and
     /// toolhead-present subjects. When a slot's sensor flips (push/pull filament),
     /// these fire and redraw that lane's path in real time. Static-array subjects
     /// (singleton lifetime) — no SubjectLifetime token needed.
     std::vector<ObserverGuard> slot_path_observers_;
     ObserverGuard print_state_observer_;    ///< Dismisses a stale error dialog when a print resumes
-    ObserverGuard backend_count_observer_;  ///< For backend selector visibility
     ObserverGuard external_spool_observer_; ///< Reactive updates when external spool color changes
     ObserverGuard
         supports_bypass_observer_;         ///< Bypass node appears/disappears with backend support
     ObserverGuard bypass_active_observer_; ///< Active ring follows bypass engage/disengage
-    bool backend_rebuild_pending_ = false; ///< Coalesces rapid backend count changes
-    bool slot_creation_pending_ = false;   ///< Coalesces rapid slot count changes
+    ObserverGuard filament_loaded_observer_;    ///< Bypass path follows the toolhead sensor
+    ObserverGuard always_show_bypass_observer_; ///< Node follows the always-show setting
+    /// The endless-spool status line under the path showing or hiding re-fits the unit above it.
+    ObserverGuard endless_status_observer_;
+    int endless_status_shown_ = -1; ///< whether that line showed at the last layout; -1 unknown
+    bool slot_creation_pending_ = false; ///< Coalesces rapid slot count changes
+    /// The picks that took effect (helix::ui::unit_art_effective_picks) when the slots were laid
+    /// out: a change lays them out again, since the drawing decides where the spools stand.
+    std::map<std::string, std::string> laid_out_drawings_;
     bool open_ = false; ///< Pushed and not yet closed; a closed panel's observers wait
+    /// Opened while the backend reported one unit. A backend that reports its units one at a
+    /// time (multiACE's ACEs arrive after the SnapSwap) can turn that into several while the
+    /// panel is up, and several units belong on the overview.
+    bool opened_single_unit_ = false;
+    bool overview_handoff_queued_ = false;
+    /// Hands the panel to the overview once the units it was opened for have become several.
+    void hand_off_if_multi_unit(const helix::AmsSystemInfo& info);
+    /// Whether the user's unit drawings differ from those the slots were laid out for.
+    [[nodiscard]] bool drawings_changed(const helix::AmsSystemInfo& info) const;
     bool path_update_pending_ = false; ///< Coalesces rapid path state changes
 
     // === Dynamic Slot State ===
 
-    int current_slot_count_ = 0;    ///< Number of slots currently created
+    int current_slot_count_ = 0; ///< Number of slots currently created
+    static constexpr int kMaxRelayoutPasses = helix::ui::kAmsDetailMaxRelayoutPasses;
+    int relayout_passes_ = 0; ///< how deep create_slots() is in laying a too-tall unit out again
+    bool relayout_pending_ = false; ///< a relayout_if_capped() pass is queued
     lv_obj_t* slot_grid_ = nullptr; ///< Container for dynamically created slots
+    helix::ui::WidgetRef lane_row_; ///< slot_grid_'s parent, the row the lanes scroll in
 
     // === Filament Path Canvas ===
 
-    lv_obj_t* path_canvas_ = nullptr; ///< Filament path visualization widget
+    helix::ui::WidgetRef path_canvas_; ///< Filament path visualization widget
 
     // === Bypass Spool Holder (overlay on path canvas) ===
     //
@@ -228,26 +285,23 @@ class AmsPanel : public PanelBase {
     helix::ui::BypassSpoolWidgets bypass_widgets_{};
 
     static void on_path_canvas_size_changed(lv_event_t* e);
+    /// The lanes' row scrolled sideways: the path, the bypass spool and the endless-spool
+    /// arrows follow the lanes in view.
+    static void on_lane_row_scrolled(lv_event_t* e);
     void detach_path_canvas_hooks();
 
     // === Endless Spool Arrows Canvas ===
 
     lv_obj_t* endless_arrows_ = nullptr; ///< Endless spool backup chain visualization
 
-    // === Backend Selector State ===
-
-    int active_backend_idx_ = 0; ///< Currently selected backend index
-
-    // === Backend Selector Helpers ===
-
-    void rebuild_backend_selector();
-    void on_backend_segment_selected(int index);
-
     // === Setup Helpers ===
 
     void setup_slots();
     void setup_path_canvas();
     void update_path_canvas_from_backend();
+    /// When setting the path up capped the drawn unit's spools (@p capped), lays the slots out
+    /// again at that size, once the caller's callback has returned.
+    void relayout_if_capped(bool capped);
     /// (Re)wire per-slot LIVE path observers for the current slot count (Task 1).
     void setup_slot_path_observers(int slot_count);
     void setup_bypass_spool();
@@ -271,7 +325,6 @@ class AmsPanel : public PanelBase {
     // === UI Update Handlers ===
 
     void update_slot_colors();
-    void update_slot_status(int slot_index);
     void update_current_slot_highlight(int slot_index);
 
     // === Event Callbacks (static trampolines) ===
@@ -284,6 +337,7 @@ class AmsPanel : public PanelBase {
     // === Path Canvas Callbacks ===
 
     static void on_path_slot_clicked(int slot_index, void* user_data);
+    static void on_path_toolhead_clicked(int slot_index, void* user_data);
     static void on_path_hub_clicked_thunk(lv_point_t click_pt, void* user_data);
     static void on_bypass_spool_clicked(void* user_data);
 
@@ -310,7 +364,8 @@ class AmsPanel : public PanelBase {
 
     // === UI Module Helpers (internal, show modals with callbacks) ===
 
-    void show_context_menu(int slot_index, lv_obj_t* near_widget, lv_point_t click_pt);
+    void show_context_menu(int slot_index, lv_obj_t* near_widget,
+                           std::optional<lv_point_t> tap = std::nullopt);
     void show_loading_error_modal();
 
     /**
@@ -324,7 +379,7 @@ class AmsPanel : public PanelBase {
 
     // === Action Handlers (public for XML event callbacks) ===
   public:
-    void handle_slot_tap(int slot_index, lv_point_t click_pt);
+    void handle_slot_tap(int slot_index);
 };
 
 /**
@@ -359,11 +414,69 @@ AmsPanel& get_global_ams_panel();
  */
 AmsPanel* get_existing_ams_panel();
 
+namespace helix::ui {
 /**
  * @brief Destroy the AMS panel UI to free memory
  *
  * Deletes the LVGL panel object and canvas buffers. The C++ AmsPanel
  * object and widget registrations remain for quick recreation.
- * Call this when the panel is closed to free memory on embedded systems.
  */
 void destroy_ams_panel_ui();
+
+/**
+ * @brief Destroy the AMS panel UI unless it is showing or @p also_keep says to
+ *        keep it
+ *
+ * Asked before the teardown and again after its UpdateQueue drain, which can run
+ * a queued open that shows the tree again.
+ * @return true when the tree was deleted
+ */
+bool drop_hidden_ams_panel_ui(const std::function<bool()>& also_keep = {});
+} // namespace helix::ui
+
+namespace helix::ui {
+
+/**
+ * @brief Show the filament-error dialog: @p message with AFC's position diagram
+ *        drawn as a graphic, and a dismissal that clears the backend's fault
+ *        for @p slot after running @p on_dismissed
+ *
+ * Shared by the AMS panel and AmsStandingFaultDialog.
+ */
+void show_ams_error_dialog(AmsLoadingErrorModal& modal, lv_obj_t* parent,
+                           const std::string& message, int slot, std::function<void()> on_dismissed,
+                           AmsLoadingErrorModal::RetryCallback retry);
+
+/**
+ * @brief The firmware's stand-in for AmsErrorBridge: raises the filament-error
+ *        dialog for a fault standing while the print is paused or no print
+ *        runs (StandingFaultTrigger), whether or not the AMS panel is open
+ *
+ * The detail is AmsState::standing_fault()'s, told by the fault's cause. Retry
+ * opens the AMS panel, where the load is retried. The dialog closes on its own
+ * when the fault clears or a print runs.
+ */
+class AmsStandingFaultDialog {
+  public:
+    explicit AmsStandingFaultDialog(PrinterState& printer);
+
+    [[nodiscard]] bool is_visible() const {
+        return modal_ && modal_->is_visible();
+    }
+
+  private:
+    void evaluate();
+
+    PrinterState& printer_;
+    StandingFaultTrigger trigger_;
+    std::unique_ptr<AmsLoadingErrorModal> modal_;
+    ObserverGuard action_observer_;
+    ObserverGuard print_state_observer_;
+    ObserverGuard stop_reason_observer_;
+};
+
+/// Builds the process-wide AmsStandingFaultDialog. Firmware startup only: the
+/// desktop raises these faults through AmsErrorBridge's recovery dialog.
+void init_ams_standing_fault_dialog();
+
+} // namespace helix::ui

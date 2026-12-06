@@ -3,9 +3,10 @@
 
 #include "../../include/async_lifetime_guard.h"
 #include "../../include/config.h"
+#include "../../include/core/http_executor.h"
+#include "../../include/core/update_queue.h"
 #include "../../include/runtime_config.h"
 #include "../../include/system_settings_manager.h"
-#include "../../include/ui_update_queue.h"
 #include "../../include/wifi_backend_mock.h"
 #include "../../include/wifi_interface.h"
 #include "../../include/wifi_manager.h"
@@ -19,8 +20,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 
@@ -83,26 +86,7 @@ struct SysFixture {
  * - No callback registration: Networks weren't populating
  */
 
-// ============================================================================
-// Global LVGL Initialization (called once)
-// ============================================================================
-
-namespace {
-struct LVGLInitializer {
-    LVGLInitializer() {
-        lv_init_safe();
-        lv_display_t* disp = lv_display_create(800, 480);
-        alignas(64) static lv_color_t buf[800 * 10];
-        lv_display_set_buffers(disp, buf, NULL, sizeof(buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
-    }
-};
-} // namespace
-
-static LVGLInitializer lvgl_init;
-
-// ============================================================================
 // Test Fixtures
-// ============================================================================
 
 namespace {
 
@@ -235,9 +219,7 @@ class WiFiManagerTestFixture : public LVGLTestFixture {
     std::string connection_error;
 };
 
-// ============================================================================
 // Instance Creation Tests
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFiManager instance creation",
                  "[.slow][macos-wifi][network][instance]") {
@@ -268,9 +250,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFiManager instance creation",
     }
 }
 
-// ============================================================================
 // Backend Initialization Tests
-// ============================================================================
 
 // Fixtures elsewhere in the binary shut the process-wide UpdateQueue down in
 // their destructors, and a shut-down queue drops every callback. Every result
@@ -344,9 +324,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "Backend initialization state",
 #endif // HELIX_ENABLE_MOCKS
 }
 
-// ============================================================================
 // Scan Callback Preservation Tests (CRITICAL)
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "Scan callback preservation",
                  "[.slow][macos-wifi][network][scan][callback]") {
@@ -455,9 +433,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "Scan callback preservation",
 #endif // HELIX_ENABLE_MOCKS
 }
 
-// ============================================================================
 // Scan Lifecycle Tests
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "Network scanning lifecycle",
                  "[.slow][macos-wifi][network][scan]") {
@@ -514,9 +490,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "Network scanning lifecycle",
 #endif // HELIX_ENABLE_MOCKS
 }
 
-// ============================================================================
 // Connection Management Tests
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi connection management",
                  "[.slow][macos-wifi][network][connection]") {
@@ -586,6 +560,7 @@ TEST_CASE("WiFiManager::connect threads the hidden-network flag to the backend",
             reported_success = success;
         },
         /*is_hidden=*/true);
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
     REQUIRE(refused);
     REQUIRE_FALSE(reported_success);
     CHECK(raw->last_connect_hidden());
@@ -593,14 +568,13 @@ TEST_CASE("WiFiManager::connect threads the hidden-network flag to the backend",
     // The default stays "visible": a scan-list connect must not ask for a
     // hidden association.
     manager.connect("NotInScanList", "pw", [](bool, const std::string&, WiFiResult) {});
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
     CHECK_FALSE(raw->last_connect_hidden());
 
     helix::ui::UpdateQueue::instance().drain();
 }
 
-// ============================================================================
 // Status Query Tests
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi status queries",
                  "[.slow][macos-wifi][network][status]") {
@@ -639,9 +613,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi status queries",
     // }
 }
 
-// ============================================================================
 // Edge Cases & Error Handling
-// ============================================================================
 
 TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi edge cases",
                  "[.slow][macos-wifi][network][edge-cases]") {
@@ -698,9 +670,7 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi edge cases",
 #endif // HELIX_ENABLE_MOCKS
 }
 
-// ============================================================================
 // Network Information Tests
-// ============================================================================
 
 // Asserts on the mock backend's seeded network list, so it runs against the mock
 // on every platform rather than whatever the machine's real radio can see.
@@ -762,15 +732,12 @@ TEST_CASE_METHOD(WiFiManagerTestFixture, "WiFi network information", "[network][
 #endif // HELIX_ENABLE_MOCKS
 }
 
-// ============================================================================
-// State Observer Tests (#819 regression)
-// ============================================================================
+// State Observer Tests (#819)
 //
-// Regression coverage for the NetworkWidget startup race (#819 follow-up):
-// widget attached before the wpa_supplicant backend's async init completed,
-// got an empty STATUS response, and had no wake-up path. Fix added an
-// observer list to WiFiManager that fans out backend state transitions so
-// UI consumers can refresh once the backend is actually ready.
+// NetworkWidget startup race: a widget attached before the wpa_supplicant
+// backend's async init completed gets an empty STATUS response and needs a
+// wake-up path. WiFiManager keeps an observer list that fans out backend state
+// transitions so UI consumers can refresh once the backend is actually ready.
 //
 // These tests use the mock backend's connect flow — slow (2-3s per test
 // because connect_thread_func sleeps 2000+rng()%1000ms), which is why
@@ -926,12 +893,12 @@ TEST_CASE_METHOD(WiFiManagerTestFixture,
 #endif
 }
 
-// helixscreen: set_enabled(false) used to call backend_->stop(), which tore
-// down the control connection to wpa_supplicant entirely — the radio stayed
-// associated and routed (UI reported "off" while the printer was still on
-// WiFi), and every later STATUS logged "send_command called but not
-// connected to wpa_supplicant" because there was nothing left to query.
-// set_enabled must now drive the radio directly and leave the backend
+// helixscreen: set_enabled(false) must not call backend_->stop(), which tears
+// down the control connection to wpa_supplicant entirely: the radio stays
+// associated and routed (UI reports "off" while the printer is still on
+// WiFi), and every later STATUS logs "send_command called but not
+// connected to wpa_supplicant" because there is nothing left to query.
+// set_enabled must drive the radio directly and leave the backend
 // running so the connection survives a toggle.
 // init_self_reference() exists so async callbacks can check whether the
 // manager is still alive - ScanCallbackData and ConnectCallbackData both hold
@@ -1011,10 +978,9 @@ TEST_CASE("set_enabled(false) turns the radio off without stopping the backend",
 // helixscreen: a radio the user switched off must not come back on just
 // because the process restarted. WiFiManager's READY handler reasserts the
 // stored SystemSettingsManager choice onto the backend the first time it can
-// act on it — but only when a non-WiFi network path is actually up (Task 15:
-// CC1 was stranded when this reassert ran unconditionally on a device whose
-// only network path was the radio it had just been told to disable). The
-// reassert is deferred through AsyncLifetimeGuard (READY can fire on a
+// act on it — but only when a non-WiFi network path is actually up (a device
+// whose only network path is the radio it was told to disable would otherwise be
+// stranded). The reassert is deferred through AsyncLifetimeGuard (READY can fire on a
 // background thread), so the test must drain UpdateQueue before asserting —
 // see tests/CLAUDE.md "Deferred work needs an explicit drain".
 TEST_CASE("READY reasserts a stored WiFi-off setting onto the backend when a wired path exists",
@@ -1040,9 +1006,9 @@ TEST_CASE("READY reasserts a stored WiFi-off setting onto the backend when a wir
     WiFiManager manager(std::move(backend));
 
     // start_async() (called from the constructor) fires READY synchronously
-    // for the mock backend, but the reassert itself is only queued, not run —
-    // drain to let it land.
-    helix::ui::UpdateQueue::instance().drain();
+    // for the mock backend, but the reassert itself is only queued, and its
+    // radio change runs on the control lane — settle to let both land.
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK_FALSE(raw->is_radio_enabled());
     // A wired fallback exists, so the stored "off" choice is honoured as-is —
@@ -1080,7 +1046,7 @@ TEST_CASE("READY refuses to disable the radio with no wired fallback, and correc
     REQUIRE(raw->is_radio_enabled());
 
     WiFiManager manager(std::move(backend));
-    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK(raw->is_radio_enabled());
     CHECK(SystemSettingsManager::instance().get_wifi_enabled());
@@ -1113,7 +1079,7 @@ TEST_CASE("READY refuses to disable the radio when interface resolution is incon
     REQUIRE(raw->is_radio_enabled());
 
     WiFiManager manager(std::move(backend));
-    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK(raw->is_radio_enabled());
     CHECK(SystemSettingsManager::instance().get_wifi_enabled());
@@ -1122,13 +1088,11 @@ TEST_CASE("READY refuses to disable the radio when interface resolution is incon
     WiFiManagerTestAccess::reset_sys_root();
 }
 
-// The mirror-image gap this task closes: a device whose stored preference is
-// WiFi ON but whose radio carries a stale soft rfkill block (e.g. one this
-// app itself applied before commit 8aaac4e78 made a soft block non-fatal at
-// startup) previously stayed radio-dead until a human tapped the touchscreen
-// to toggle it back on. CC1 was stranded exactly this way for days. The READY
-// reassert must now clear a stale soft block automatically so the device
-// heals itself on its next launch, with no tap required.
+// A device whose stored preference is WiFi ON but whose radio carries a stale
+// soft rfkill block (an older build of this app could apply one at startup)
+// stays radio-dead until a human taps the touchscreen to toggle it back on. The
+// READY reassert clears a stale soft block automatically so the device heals
+// itself on its next launch, with no tap required.
 TEST_CASE("READY clears a stale soft radio block when the stored setting is WiFi on",
           "[wifi][manager][radio][persistence]") {
     Config::get_instance();
@@ -1153,9 +1117,9 @@ TEST_CASE("READY clears a stale soft radio block when the stored setting is WiFi
     WiFiManager manager(std::move(backend));
 
     // start_async() (called from the constructor) fires READY synchronously
-    // for the mock backend, but the reassert itself is only queued, not run —
-    // drain to let it land.
-    helix::ui::UpdateQueue::instance().drain();
+    // for the mock backend, but the reassert itself is only queued, and its
+    // radio change runs on the control lane — settle to let both land.
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK(raw->is_radio_enabled());
     CHECK(SystemSettingsManager::instance().get_wifi_enabled());
@@ -1183,7 +1147,7 @@ TEST_CASE("READY leaves an already-enabled radio alone when the stored setting i
     REQUIRE(raw->is_radio_enabled());
 
     WiFiManager manager(std::move(backend));
-    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK(raw->is_radio_enabled());
     CHECK(SystemSettingsManager::instance().get_wifi_enabled());
@@ -1233,7 +1197,7 @@ TEST_CASE("READY leaves an admin's radio block alone when WiFi was never configu
 
 // The Task-15 refusal path (stored off, no wired fallback) corrects the
 // stored setting back to on — but a device that had already accumulated a
-// stale soft block before this fix would end up with wifi_enabled=true while
+// stale soft block would end up with wifi_enabled=true while
 // the radio itself stayed off, the same class of state lie the correction
 // exists to eliminate. The refusal path must also clear the block so the
 // radio is actually on, not merely recorded as on.
@@ -1269,7 +1233,7 @@ TEST_CASE("READY refusal path also clears a stale radio block, not just the stor
     REQUIRE_FALSE(raw->is_radio_enabled());
 
     WiFiManager manager(std::move(backend));
-    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(WiFiManagerTestAccess::settle(manager));
 
     CHECK(raw->is_radio_enabled());
     CHECK(SystemSettingsManager::instance().get_wifi_enabled());
@@ -1279,7 +1243,6 @@ TEST_CASE("READY refusal path also clears a stale radio block, not just the stor
     Config::get_instance()->set_wifi_expected(false);
 }
 
-// ============================================================================
 // Absent capabilities: "this platform cannot do that" is not "your request
 // failed", and it is not silence either.
 //
@@ -1289,7 +1252,6 @@ TEST_CASE("READY refusal path also clears a stale radio block, not just the stor
 // network 'X'", and the radio toggle raised nothing at all, because
 // report_radio_result() suppresses errors whenever a network path is up —
 // which is precisely the state a user toggling a working radio off is in.
-// ============================================================================
 
 namespace {
 
@@ -1373,6 +1335,7 @@ TEST_CASE("forget on a backend that cannot forget informs, and never blames the 
             called = true;
             reported_success = ok;
         });
+        REQUIRE(WiFiManagerTestAccess::settle(manager));
 
         CHECK(called);
         // Still not a success — nothing was forgotten, and saying otherwise is
@@ -1393,9 +1356,55 @@ TEST_CASE("forget on a backend that cannot forget informs, and never blames the 
 
         ToastCounter toasts;
         manager.forget("Anything", nullptr);
+        REQUIRE(WiFiManagerTestAccess::settle(manager));
         CHECK(toasts.errors == 1);
         CHECK(toasts.infos == 0);
     }
+
+    helix::ui::UpdateQueue::instance().drain();
+}
+
+/// A backend whose first start() fails, the way a wpa_supplicant that is
+/// wedged at boot leaves the real one: down, and refusing radio calls with
+/// "WiFi system not ready" until something starts it again.
+class FirstStartFailsBackend : public WifiBackendMock {
+  public:
+    WiFiError start() override {
+        if (start_calls_.fetch_add(1) == 0) {
+            return WiFiError(WiFiResult::CONNECTION_FAILED, "wpa_supplicant did not answer");
+        }
+        return WifiBackendMock::start();
+    }
+    WiFiError set_radio_enabled(bool on) override {
+        if (!is_running()) {
+            return WiFiError(WiFiResult::NOT_INITIALIZED, "Backend not started",
+                             "WiFi system not ready");
+        }
+        return WifiBackendMock::set_radio_enabled(on);
+    }
+    int start_calls() const {
+        return start_calls_.load();
+    }
+
+  private:
+    std::atomic<int> start_calls_{0};
+};
+
+TEST_CASE("turning WiFi on starts a backend whose init failed (#2066)",
+          "[wifi][manager][radio][2066]") {
+    auto backend = std::make_unique<FirstStartFailsBackend>();
+    FirstStartFailsBackend* raw = backend.get();
+    WiFiManager manager(std::move(backend));
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(raw->start_calls() == 1);
+    REQUIRE_FALSE(raw->is_running());
+
+    ToastCounter toasts;
+    CHECK(manager.set_enabled(true));
+    CHECK(raw->start_calls() == 2);
+    CHECK(raw->is_running());
+    CHECK(manager.is_enabled());
+    CHECK(toasts.errors == 0);
 
     helix::ui::UpdateQueue::instance().drain();
 }
@@ -1451,5 +1460,89 @@ TEST_CASE("READY leaves the stored WiFi setting alone when the backend cannot to
 
     SystemSettingsManager::instance().set_wifi_enabled(true);
     SystemSettingsManager::instance().deinit_subjects();
+    WiFiManagerTestAccess::reset_sys_root();
+}
+
+namespace {
+
+/// Records the thread every set_radio_enabled() ran on.
+class RadioThreadBackend : public WifiBackendMock {
+  public:
+    WiFiError set_radio_enabled(bool on) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            callers_.push_back(std::this_thread::get_id());
+        }
+        return WifiBackendMock::set_radio_enabled(on);
+    }
+    std::vector<std::thread::id> callers() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return callers_;
+    }
+    void clear_callers() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        callers_.clear();
+    }
+
+  private:
+    std::mutex mutex_;
+    std::vector<std::thread::id> callers_;
+};
+
+} // namespace
+
+// Each branch of the READY reassert that moves the radio sends the change down
+// the control lane: on a wedged driver a radio call blocks for seconds, and the
+// LVGL thread must never be the one waiting.
+TEST_CASE("READY's radio reassert runs on the control lane, never the LVGL thread",
+          "[wifi][manager][radio][persistence][wifi_control_lane]") {
+    http::HttpExecutor::fast().start();
+    Config::get_instance();
+    SystemSettingsManager::instance().init_subjects();
+    SysFixture sys;
+    WiFiManagerTestAccess::set_sys_root(sys.sys_root());
+
+    auto backend = std::make_unique<RadioThreadBackend>();
+    RadioThreadBackend* raw = backend.get();
+    helix::wifi::WifiInterface iface;
+    iface.netdev = "wlan0";
+    raw->set_resolved_interface_for_test(iface);
+    bool want_radio_on = false;
+
+    SECTION("stored off, wired path up: the radio goes off") {
+        SystemSettingsManager::instance().set_wifi_enabled(false);
+        sys.write_up("eth0");
+        want_radio_on = false;
+    }
+    SECTION("stored off, no wired path, radio blocked: the radio comes back on") {
+        Config::get_instance()->set_wifi_expected(true);
+        SystemSettingsManager::instance().set_wifi_enabled(false);
+        raw->set_radio_enabled(false);
+        want_radio_on = true;
+    }
+    SECTION("stored on, radio blocked: the stale block is cleared") {
+        Config::get_instance()->set_wifi_expected(true);
+        SystemSettingsManager::instance().set_wifi_enabled(true);
+        raw->set_radio_enabled(false);
+        want_radio_on = true;
+    }
+    raw->clear_callers();
+
+    const auto main_thread = std::this_thread::get_id();
+    {
+        auto manager = std::make_shared<WiFiManager>(std::move(backend));
+        manager->init_self_reference(manager);
+        REQUIRE(WiFiManagerTestAccess::settle(*manager));
+
+        CHECK(raw->is_radio_enabled() == want_radio_on);
+        const auto callers = raw->callers();
+        REQUIRE(callers.size() == 1);
+        CHECK(callers.front() != main_thread);
+    }
+    helix::ui::UpdateQueue::instance().drain();
+
+    SystemSettingsManager::instance().set_wifi_enabled(true);
+    SystemSettingsManager::instance().deinit_subjects();
+    Config::get_instance()->set_wifi_expected(false);
     WiFiManagerTestAccess::reset_sys_root();
 }

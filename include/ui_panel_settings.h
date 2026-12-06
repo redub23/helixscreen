@@ -4,10 +4,14 @@
 #pragma once
 
 #include "ui_panel_base.h"
+#include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/subject.h"
 #include "subject_managed_panel.h" // For SubjectManager
+#include "wifi_ui_utils.h"
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -15,6 +19,9 @@
 class ChangeHostModal;
 class EthernetManager; // NAMESPACE_OK: matches its own definition (ethernet_manager.h), global by
                        // design
+namespace helix {
+class WiFiManager;
+} // namespace helix
 
 /**
  * @file ui_panel_settings.h
@@ -45,7 +52,7 @@ class SettingsPanel : public PanelBase {
      * @param printer_state Reference to PrinterState
      * @param api Pointer to IMoonrakerAPI
      */
-    SettingsPanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    SettingsPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
 
     ~SettingsPanel() override;
 
@@ -63,7 +70,7 @@ class SettingsPanel : public PanelBase {
     /**
      * @brief Deinitialize subjects for clean shutdown
      *
-     * Calls lv_subject_deinit() on all local lv_subject_t members.
+     * Calls reset() on all local helix::Subject members.
      * Must be called before lv_deinit() to prevent dangling observers.
      * Follows [L041] pattern for subject init/deinit symmetry.
      */
@@ -101,7 +108,18 @@ class SettingsPanel : public PanelBase {
         return parent_screen_;
     }
 
-    friend class SettingsPanelTestAccess;
+    /// Builds the EthernetManager the root's link probe reads. The default
+    /// builds an EthernetManager, which picks the platform's backend.
+    using EthernetManagerFactory = std::function<std::unique_ptr<EthernetManager>()>;
+
+    /// Where the root's EthernetManager comes from. A manager the root already
+    /// holds is dropped, so its next refresh builds one through @p factory.
+    /// Returns the factory that was in effect, for a caller that restores it.
+    EthernetManagerFactory set_ethernet_manager_factory(EthernetManagerFactory factory);
+
+    /// The WiFiManager the root's link probe reads. Null, the default, means
+    /// the global one (get_wifi_manager()).
+    void set_wifi_manager(std::shared_ptr<helix::WiFiManager> wifi_manager);
 
   private:
     //
@@ -109,11 +127,11 @@ class SettingsPanel : public PanelBase {
     //
 
     // Restart prompt dialog
-    lv_obj_t* restart_prompt_dialog_ = nullptr;
+    helix::ui::WidgetRef restart_prompt_dialog_;
 
     // Change host modal is owned by helix::ui::show_change_host_modal(); the
-    // connection-failed prompt reaches the same dialog, and ChangeHostModal keeps
-    // a static active_instance_, so a second owner here would fight it.
+    // connection-failed prompt reaches the same dialog, and ChangeHostModal publishes
+    // its subjects under fixed XML names, so a second owner here would fight it.
 
     //
     // === Reactive Subjects ===
@@ -123,28 +141,33 @@ class SettingsPanel : public PanelBase {
     SubjectManager subjects_;
 
     // Platform visibility subjects (Android hides these)
-    lv_subject_t show_network_settings_subject_{};
-    lv_subject_t show_update_settings_subject_{};
+    helix::Subject show_network_settings_subject_{};
+    helix::Subject show_update_settings_subject_{};
     // 1 when updates are managed by the device firmware (HELIX_DISABLE_AUTO_UPDATES):
     // hides the in-app check/install controls and shows a static notice instead.
-    lv_subject_t updates_firmware_managed_subject_{};
+    helix::Subject updates_firmware_managed_subject_{};
     // 1 when in-app updates are suppressed for a NON-firmware reason (self-update is
     // physically impossible because the install tree isn't writable). Drives a
     // neutral "updates aren't available" notice, mutually exclusive with the
     // firmware-managed notice above.
-    lv_subject_t updates_unavailable_subject_{};
+    helix::Subject updates_unavailable_subject_{};
+    // 1 where Install overnight is offered: helix::update::auto_rollback_supported()
+    // on an install that can update itself. Picks which Automatic Updates row shows.
+    helix::Subject auto_update_overnight_subject_{};
     // 1 once a plugin host exists: unhides the Plugins row (settings_panel.xml)
-    lv_subject_t plugins_available_subject_{};
+    helix::Subject plugins_available_subject_{};
+    helix::Subject firmware_update_subject_{};
 
     // Live status line shown under each stateful root row (settings_panel.xml),
     // refreshed by refresh_status_lines().
-    lv_subject_t settings_status_display_subject_{};
-    lv_subject_t settings_status_appearance_subject_{};
-    lv_subject_t settings_status_sound_subject_{};
-    lv_subject_t settings_status_devices_subject_{};
-    lv_subject_t settings_status_connection_subject_{};
-    lv_subject_t settings_status_language_time_subject_{};
-    lv_subject_t settings_status_updates_subject_{};
+    helix::Subject settings_status_display_subject_{};
+    helix::Subject settings_status_appearance_subject_{};
+    helix::Subject settings_status_sound_subject_{};
+    helix::Subject settings_status_devices_subject_{};
+    helix::Subject settings_status_connection_subject_{};
+    helix::Subject settings_status_language_time_subject_{};
+    helix::Subject settings_status_updates_subject_{};
+    helix::Subject settings_status_firmware_update_subject_{};
     char settings_status_display_buf_[64];
     char settings_status_appearance_buf_[64];
     char settings_status_sound_buf_[64];
@@ -152,6 +175,7 @@ class SettingsPanel : public PanelBase {
     char settings_status_connection_buf_[64];
     char settings_status_language_time_buf_[64];
     char settings_status_updates_buf_[64];
+    char settings_status_firmware_update_buf_[160] = {};
 
     // Ethernet's status probe blocks (sysfs scans, or a netd Unix-socket
     // round-trip on daemon-managed firmwares), so refresh_status_lines() never
@@ -160,13 +184,16 @@ class SettingsPanel : public PanelBase {
     // that outlives this panel's subjects (e.g. across a deinit_subjects() /
     // init_subjects() cycle) is safely dropped instead of writing stale data.
     std::unique_ptr<EthernetManager> ethernet_manager_;
+    EthernetManagerFactory ethernet_manager_factory_;
+    // Null means the global manager.
+    std::shared_ptr<helix::WiFiManager> wifi_manager_;
     helix::AsyncLifetimeGuard lifetime_;
     // Last resolved link states, so the provisional (pre-probe) status on a
     // later refresh reads "Ethernet" or the Wi-Fi network instead of guessing
     // "Not connected" until the async probes land again.
     void render_connection_status();
     bool last_ethernet_up_ = false;
-    bool last_wifi_connected_ = false;
+    helix::ui::wifi::LinkPhase last_wifi_phase_ = helix::ui::wifi::LinkPhase::Disconnected;
     std::string last_wifi_ssid_;
     // Bumped per refresh; a probe carrying an older value is dropped, so a
     // superseded refresh cannot overwrite a newer one's result.

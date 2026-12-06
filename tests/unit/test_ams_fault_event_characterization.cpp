@@ -29,6 +29,7 @@
 #include "ams_backend_mock.h"
 #include "ams_fault_event.h"
 #include "ams_types.h"
+#include "core/update_queue.h"
 #include "error_event.h"
 #include "test_helpers/afc_test_access.h"
 
@@ -43,9 +44,7 @@ using helix::RecoveryAction;
 
 namespace {
 
-// ---------------------------------------------------------------------------
 // Expectation plumbing
-// ---------------------------------------------------------------------------
 
 /// Every field of a RecoveryAction, so nothing can drift unnoticed.
 struct ExpectedAction {
@@ -81,12 +80,10 @@ void check_common_shape(const ErrorEvent& e, helix::ErrorSource source) {
 
 } // namespace
 
-// ---------------------------------------------------------------------------
 // Backend drivers. Global scope, and named in the friend lists on
 // ams_backend_happy_hare.h / ams_backend_afc.h — the repo's established way for
 // a test to drive private backend state (an anonymous-namespace class cannot be
 // befriended).
-// ---------------------------------------------------------------------------
 
 namespace helix {
 
@@ -121,6 +118,11 @@ namespace helix {
 
 class AfcFaultEventCharHelper : public AmsBackendAfc {
   public:
+    // A message frame queues its toast decision for the main thread.
+    ~AfcFaultEventCharHelper() override {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
     AfcFaultEventCharHelper() : AmsBackendAfc(nullptr, nullptr) {
         std::vector<std::string> names{"lane1", "lane2", "lane3", "lane4"};
         AfcTestAccess::initialize_slots(*this, names);
@@ -163,9 +165,7 @@ class InertBackend : public helix::AmsBackendMock {
 
 } // namespace
 
-// ===========================================================================
 // Happy Hare
-// ===========================================================================
 
 TEST_CASE("Characterization: Happy Hare runout event, filament at the toolhead",
           "[ams][happy_hare][error-center][characterization][1250]") {
@@ -258,9 +258,7 @@ TEST_CASE("Characterization: Happy Hare declines lines it does not own",
     CHECK_FALSE(hh.classify_error("!! something unrelated", ctx).has_value());
 }
 
-// ===========================================================================
 // AFC
-// ===========================================================================
 
 TEST_CASE("Characterization: AFC toolhead jam from a !! line",
           "[ams][afc][error-center][characterization][1250]") {
@@ -358,9 +356,7 @@ TEST_CASE("Characterization: AFC declines lines it does not own",
     CHECK_FALSE(afc.classify_error("!! tool_end triggered", ctx).has_value());
 }
 
-// ===========================================================================
 // Shared helpers and base defaults
-// ===========================================================================
 
 TEST_CASE("helix::is_bang_line / strip_bang_prefix preserve the hand-rolled edge cases",
           "[ams][error-center][characterization][1250]") {

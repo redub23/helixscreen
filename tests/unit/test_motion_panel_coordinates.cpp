@@ -18,18 +18,18 @@
 
 #include "ui_nav_manager.h"
 #include "ui_panel_motion.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/log_capture.h"
 #include "app_globals.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "hold_repeat.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
 #include "printer_motion_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
-#include "static_panel_registry.h"
 #include "theme_manager.h"
 #include "unit_conversions.h"
 
@@ -82,9 +82,30 @@ TEST_CASE("keypad params seed the commanded value and bound by the envelope", "[
     CHECK_FALSE(helix::keypad_params_for_axis(bounds, helix::Axis::Y, 10.0).has_value());
 }
 
+TEST_CASE("keypad params accept the seed of a head parked past the limit", "[motion][coords]") {
+    // Y 370 at the brush, past a 352 print-area limit: confirming the shown
+    // value, or typing one between it and the limit, must not be refused.
+    helix::AxisBounds bounds;
+    bounds.has_y = true;
+    bounds.y_min = -6.2f;
+    bounds.y_max = 352.0f;
+
+    const auto y = helix::keypad_params_for_axis(bounds, helix::Axis::Y, 370.0);
+    REQUIRE(y.has_value());
+    CHECK(y->seed == Catch::Approx(370.0f));
+    CHECK(y->seed <= y->max_value);
+    CHECK(y->max_value == Catch::Approx(370.0f));
+    CHECK(y->min_value == Catch::Approx(-6.2f));
+
+    // Inside the envelope the range is the envelope.
+    const auto inside = helix::keypad_params_for_axis(bounds, helix::Axis::Y, 100.0);
+    REQUIRE(inside.has_value());
+    CHECK(inside->max_value == Catch::Approx(352.0f));
+}
+
 TEST_CASE_METHOD(LVGLUITestFixture, "coordinate readouts follow the commanded/actual preference",
                  "[motion][coords][xml]") {
-    std::array<lv_obj_t*, UI_PANEL_COUNT> panels{};
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
     for (auto& p : panels)
         p = lv_obj_create(lv_screen_active());
     NavigationManager::instance().set_panels(panels.data());
@@ -157,7 +178,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "coordinate readouts follow the commanded/ac
 
 TEST_CASE_METHOD(LVGLUITestFixture, "motion bounds follow the gcode origin, not the machine",
                  "[motion][coords][xml]") {
-    std::array<lv_obj_t*, UI_PANEL_COUNT> panels{};
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
     for (auto& p : panels)
         p = lv_obj_create(lv_screen_active());
     NavigationManager::instance().set_panels(panels.data());
@@ -223,7 +244,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "motion bounds follow the gcode origin, not 
 
     helix::TextLogCapture log;
     lv_obj_send_event(z_up_small, LV_EVENT_PRESSED, nullptr);
-    REQUIRE(panel.z_hold_timer().poll(helix::HoldRepeat::DELAY_MS));
+    REQUIRE(panel.jog_hold_timer().poll(helix::HoldRepeat::DELAY_MS));
     const std::string blob = log.get_captured();
     CHECK(blob.find("Z jog: +0.42mm") != std::string::npos);
 

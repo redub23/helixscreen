@@ -14,7 +14,7 @@
  * "Computing calibration...", and hung there forever because accept() was never
  * called.
  *
- * The fix wires the wizard's auto-accept to the panel's verify-entry hook
+ * The wizard's auto-accept is wired to the panel's verify-entry hook
  * (set_verify_entry_callback), which fires on EVERY commit path. These tests
  * drive the wizard's own TouchCalibrationPanel through a full 3-point capture via
  * the release path and the stall path, and assert the panel reaches COMPLETE —
@@ -26,6 +26,7 @@
  * on an 800x480 target.
  */
 
+#include "ui_wizard.h"
 #include "ui_wizard_touch_calibration.h"
 
 #include "../test_helpers/touch_calibration_panel_test_access.h"
@@ -41,9 +42,9 @@ using namespace helix;
 namespace {
 
 // Non-degenerate triangle that passes compute_calibration + validation at 800x480.
-constexpr Point POINT1{100, 120};
-constexpr Point POINT2{380, 390};
-constexpr Point POINT3{660, 60};
+constexpr Point kPoint1{100, 120};
+constexpr Point kPoint2{380, 390};
+constexpr Point kPoint3{660, 60};
 
 /**
  * @brief Drives the wizard's private panel with a deterministic injected clock.
@@ -56,6 +57,8 @@ constexpr Point POINT3{660, 60};
 class WizardAutoAcceptFixture {
   public:
     WizardAutoAcceptFixture() {
+        // The step writes its instructions to the wizard's subtitle subject; idempotent.
+        ui_wizard_init_subjects();
         panel_ = WizardTouchCalibrationTestAccess::panel(step_);
         REQUIRE(panel_ != nullptr);
         panel_->set_screen_size(800, 480);
@@ -76,9 +79,9 @@ class WizardAutoAcceptFixture {
         panel_->on_release();
     }
 
-    // SAMPLES_REQUIRED clean taps to fully capture one calibration point.
+    // kSamplesRequired clean taps to fully capture one calibration point.
     void capture_point_via_release(Point p) {
-        for (int i = 0; i < TouchCalibrationPanelTestAccess::samples_required(); ++i) {
+        for (int i = 0; i < panel_->get_progress().total_samples; ++i) {
             tap(p);
         }
     }
@@ -107,9 +110,9 @@ class WizardAutoAcceptFixture {
 TEST_CASE_METHOD(WizardAutoAcceptFixture,
                  "Wizard auto-accept: 3 points via release reach COMPLETE (#1029)",
                  "[wizard][touch-calibration][autoaccept]") {
-    capture_point_via_release(POINT1); // POINT_1 -> POINT_2
-    capture_point_via_release(POINT2); // POINT_2 -> POINT_3
-    capture_point_via_release(POINT3); // POINT_3 -> VERIFY -> (auto-accept) COMPLETE
+    capture_point_via_release(kPoint1); // POINT_1 -> POINT_2
+    capture_point_via_release(kPoint2); // POINT_2 -> POINT_3
+    capture_point_via_release(kPoint3); // POINT_3 -> VERIFY -> (auto-accept) COMPLETE
 
     REQUIRE(state() == TouchCalibrationPanel::State::COMPLETE);
 }
@@ -122,13 +125,13 @@ TEST_CASE_METHOD(WizardAutoAcceptFixture,
 TEST_CASE_METHOD(WizardAutoAcceptFixture,
                  "Wizard auto-accept: final commit via stall timer reaches COMPLETE (#1029)",
                  "[wizard][touch-calibration][autoaccept]") {
-    capture_point_via_release(POINT1);
-    capture_point_via_release(POINT2);
+    capture_point_via_release(kPoint1);
+    capture_point_via_release(kPoint2);
 
     // First two samples of POINT_3 on release; the last on the stall fallback.
-    tap(POINT3);
-    tap(POINT3);
-    tap_via_stall(POINT3); // commits the 3rd sample -> VERIFY -> auto-accept
+    tap(kPoint3);
+    tap(kPoint3);
+    tap_via_stall(kPoint3); // commits the 3rd sample -> VERIFY -> auto-accept
 
     REQUIRE(state() == TouchCalibrationPanel::State::COMPLETE);
 }
@@ -141,8 +144,8 @@ TEST_CASE_METHOD(WizardAutoAcceptFixture,
 TEST_CASE_METHOD(WizardAutoAcceptFixture,
                  "Wizard auto-accept: stays mid-capture until POINT_3 commits (#1029)",
                  "[wizard][touch-calibration][autoaccept]") {
-    capture_point_via_release(POINT1);
-    capture_point_via_release(POINT2);
+    capture_point_via_release(kPoint1);
+    capture_point_via_release(kPoint2);
 
     REQUIRE(state() == TouchCalibrationPanel::State::POINT_3);
 }

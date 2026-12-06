@@ -5,13 +5,14 @@
  * @file moonraker_motion_api.h
  * @brief Motion control operations via Moonraker
  *
- * Extracted from MoonrakerAPI to encapsulate all motion control functionality
+ * A MoonrakerAPI sub-API that encapsulates all motion control functionality
  * (homing, relative moves, absolute positioning) in a dedicated class.
  * Uses MoonrakerClient for JSON-RPC transport.
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
 #include "moonraker_error.h"
 #include "moonraker_types.h"
@@ -42,13 +43,13 @@ class PrinterState;
  *       []() { ... },
  *       [](const auto& err) { ... });
  */
-class MoonrakerMotionAPI : public IMotionAPI {
+class MoonrakerMotionAPI : public helix::IMotionAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
 
     /// Homing timeout: 5 minutes for G28 on large printers
-    static constexpr uint32_t HOMING_TIMEOUT_MS = 300000;
+    static constexpr uint32_t kHomingTimeoutMs = 300000;
 
     /**
      * @brief Constructor
@@ -62,9 +63,7 @@ class MoonrakerMotionAPI : public IMotionAPI {
                        const SafetyLimits& safety_limits);
     virtual ~MoonrakerMotionAPI() = default;
 
-    // ========================================================================
     // Motion Control Operations
-    // ========================================================================
 
     /**
      * @brief Home one or more axes

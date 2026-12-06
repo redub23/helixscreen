@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
+#include <string>
 
 #include "../catch_amalgamated.hpp"
 
@@ -580,4 +582,222 @@ TEST_CASE("safe_* on a non-object returns the default", "[json_utils]") {
     CHECK(ju::safe_int(json::array({1, 2}), "k", 7) == 7);
     CHECK(ju::safe_string(json("text"), "k", "d") == "d");
     CHECK(ju::safe_double(json(nullptr), "k", 1.5) == 1.5);
+}
+
+TEST_CASE("find_object find_array and find_path accept only the container they name",
+          "[json_utils]") {
+    json j = {{"o", {{"inner", {{"leaf", 3}}}}}, {"a", json::array({1})}, {"n", 4}};
+    REQUIRE(ju::find_object(j, "o") == &j["o"]);
+    CHECK(ju::find_object(j, "a") == nullptr);
+    CHECK(ju::find_object(j, "missing") == nullptr);
+    REQUIRE(ju::find_array(j, "a") == &j["a"]);
+    CHECK(ju::find_array(j, "o") == nullptr);
+    CHECK(ju::find_array(json::array({1}), "a") == nullptr);
+
+    CHECK(ju::find_path(j, "o", "inner", "leaf") == &j["o"]["inner"]["leaf"]);
+    CHECK(ju::find_path(j, "o", "inner") == &j["o"]["inner"]);
+    CHECK(ju::find_path(j, "n") == &j["n"]);
+    CHECK(ju::find_path(j, "o", "missing", "leaf") == nullptr);
+    // A step through a non-object stops the walk, whatever its keys spell.
+    CHECK(ju::find_path(j, "n", "leaf") == nullptr);
+    CHECK(ju::find_path(j, "a", "0") == nullptr);
+}
+
+// ============================================================================
+// read_field / read_integer_field: strict readers, nullopt on any mismatch
+// ============================================================================
+
+TEST_CASE("read_field reads only the asked type", "[json_utils]") {
+    json j = {{"s", ""}, {"b", true}, {"i", 7}, {"f", -2.75}, {"null", nullptr}};
+    CHECK(ju::read_field<std::string>(j, "s") == std::optional<std::string>(""));
+    CHECK(ju::read_field<bool>(j, "b") == std::optional<bool>(true));
+    CHECK(ju::read_field<int>(j, "f") == std::optional<int>(-2)); // truncates
+    CHECK(ju::read_field<double>(j, "i") == std::optional<double>(7.0));
+    CHECK_FALSE(ju::read_field<int>(json{{"s", "5"}}, "s").has_value());
+    CHECK_FALSE(ju::read_field<bool>(j, "i").has_value());
+    CHECK_FALSE(ju::read_field<std::string>(j, "null").has_value());
+    CHECK_FALSE(ju::read_field<int>(j, "missing").has_value());
+    CHECK_FALSE(ju::read_field<int>(json::array({1}), "i").has_value());
+    CHECK(ju::read_integer_field(j, "i") == std::optional<int>(7));
+    CHECK_FALSE(ju::read_integer_field(j, "f").has_value());
+    CHECK_FALSE(ju::read_integer_field(j, "b").has_value());
+}
+
+TEST_CASE("string_array builds the array json::array builds, in order", "[json_utils]") {
+    const json built = helix::json_util::string_array({"state", "filename", "", "state"});
+    CHECK(built == json::array({"state", "filename", "", "state"}));
+    CHECK(built.dump() == R"(["state","filename","","state"])");
+}
+
+TEST_CASE("string_array of one string is an array, not a string", "[json_utils]") {
+    const json built = helix::json_util::string_array({"settings"});
+    REQUIRE(built.is_array());
+    CHECK(built.dump() == R"(["settings"])");
+}
+
+TEST_CASE("string_array of nothing is an empty array, not null", "[json_utils]") {
+    const json built = helix::json_util::string_array({});
+    CHECK(built.is_array());
+    CHECK(built.empty());
+}
+
+TEST_CASE("for_each_member visits every member of an object in key order",
+          "[json_utils][for_each]") {
+    const json obj = {{"b", 2}, {"a", 1}, {"c", nullptr}};
+    std::string seen;
+    helix::json_util::for_each_member(obj, [&](const std::string& key, const json& value) {
+        seen += key + "=" + value.dump() + ";";
+    });
+    CHECK(seen == "a=1;b=2;c=null;");
+}
+
+TEST_CASE("for_each_member does nothing for an array, a scalar or null", "[json_utils][for_each]") {
+    int calls = 0;
+    const auto count = [&](const std::string&, const json&) { ++calls; };
+    helix::json_util::for_each_member(json::array({1, 2}), count);
+    helix::json_util::for_each_member(json(7), count);
+    helix::json_util::for_each_member(json(nullptr), count);
+    CHECK(calls == 0);
+}
+
+TEST_CASE("for_each_member passes the member by reference, not a copy", "[json_utils][for_each]") {
+    const json obj = {{"k", {{"inner", 1}}}};
+    const json* addr = nullptr;
+    helix::json_util::for_each_member(
+        obj, [&](const std::string&, const json& value) { addr = &value; });
+    CHECK(addr == &obj["k"]);
+}
+
+TEST_CASE("for_each_element visits an array in order and skips objects", "[json_utils][for_each]") {
+    std::string seen;
+    helix::json_util::for_each_element(json::array({"x", 2, nullptr}),
+                                       [&](const json& e) { seen += e.dump() + ";"; });
+    CHECK(seen == "\"x\";2;null;");
+
+    int calls = 0;
+    helix::json_util::for_each_element(json{{"a", 1}}, [&](const json&) { ++calls; });
+    helix::json_util::for_each_element(json("str"), [&](const json&) { ++calls; });
+    CHECK(calls == 0);
+}
+
+TEST_CASE("null_object builds the object a brace-init list of nulls builds",
+          "[json_utils][null_object]") {
+    const json built =
+        helix::json_util::null_object({"webhooks", "filament_switch_sensor toolhead", "webhooks"});
+    CHECK(built == json{{"webhooks", nullptr}, {"filament_switch_sensor toolhead", nullptr}});
+    CHECK(built.dump() == R"({"filament_switch_sensor toolhead":null,"webhooks":null})");
+}
+
+TEST_CASE("null_object of no names is an empty object, not null", "[json_utils][null_object]") {
+    const json built = helix::json_util::null_object({});
+    CHECK(built.is_object());
+    CHECK(built.empty());
+    CHECK(helix::json_util::null_object(std::vector<std::string>{}).is_object());
+}
+
+TEST_CASE("null_object over a std::vector names every entry", "[json_utils][null_object]") {
+    const json built =
+        helix::json_util::null_object(std::vector<std::string>{"AFC", "AFC_hub Turtle_1"});
+    CHECK(built == json{{"AFC", nullptr}, {"AFC_hub Turtle_1", nullptr}});
+}
+
+TEST_CASE("objects_params wraps the objects map under the objects key",
+          "[json_utils][null_object]") {
+    const json params = helix::json_util::objects_params(
+        json{{"extruder", helix::json_util::string_array({"target", "temperature"})}});
+    CHECK(params == json{{"objects", {{"extruder", {"target", "temperature"}}}}});
+}
+
+TEST_CASE("configfile_params asks for the named configfile sections", "[json_utils][null_object]") {
+    CHECK(helix::json_util::configfile_params({"settings"}) ==
+          json{{"objects", {{"configfile", {"settings"}}}}});
+    CHECK(helix::json_util::configfile_params({"config", "settings"}).dump() ==
+          R"({"objects":{"configfile":["config","settings"]}})");
+}
+
+TEST_CASE("ObjectBuilder builds the object a brace-init list builds", "[json_utils][builder]") {
+    helix::json_util::ObjectBuilder b;
+    const std::string vendor = "Snapmaker";
+    b.add("vendor", vendor)
+        .add("type", "PLA")
+        .add("alpha", 255)
+        .add("ratio", 0.5)
+        .add("on", true)
+        .add_strings("colors", {"FF0000", "00FF00"})
+        .add("nested", json{{"k", nullptr}});
+    const json expected = {{"vendor", "Snapmaker"},
+                           {"type", "PLA"},
+                           {"alpha", 255},
+                           {"ratio", 0.5},
+                           {"on", true},
+                           {"colors", {"FF0000", "00FF00"}},
+                           {"nested", {{"k", nullptr}}}};
+    const json built = b.build();
+    CHECK(built == expected);
+    CHECK(built.dump() == expected.dump());
+}
+
+TEST_CASE("ObjectBuilder keeps a literal true a boolean and a string literal a string",
+          "[json_utils][builder]") {
+    helix::json_util::ObjectBuilder b;
+    b.add("flag", true).add("text", "true").add("int", 1);
+    const json built = b.build();
+    CHECK(built["flag"].is_boolean());
+    CHECK(built["text"].is_string());
+    CHECK(built["int"].is_number_integer());
+}
+
+TEST_CASE("ObjectBuilder of nothing is an empty object, and build leaves it empty",
+          "[json_utils][builder]") {
+    helix::json_util::ObjectBuilder b;
+    CHECK(b.build().is_object());
+    b.add("a", 1);
+    CHECK(b.build().size() == 1);
+    const json again = b.build();
+    CHECK(again.is_object());
+    CHECK(again.empty());
+}
+
+TEST_CASE("ObjectBuilder add_strings of nothing is an empty array", "[json_utils][builder]") {
+    helix::json_util::ObjectBuilder b;
+    b.add_strings("colors", {});
+    CHECK(b.build() == json{{"colors", json::array()}});
+}
+
+TEST_CASE("has_member is true for a present member whatever its value",
+          "[json_utils][has_member]") {
+    const json obj = {{"null_value", nullptr}, {"zero", 0}, {"nested", {{"a", 1}}}};
+    CHECK(helix::json_util::has_member(obj, "null_value"));
+    CHECK(helix::json_util::has_member(obj, "zero"));
+    CHECK(helix::json_util::has_member(obj, std::string("nested")));
+    CHECK_FALSE(helix::json_util::has_member(obj, "a"));
+}
+
+TEST_CASE("has_member is false for anything but an object", "[json_utils][has_member]") {
+    CHECK_FALSE(helix::json_util::has_member(json::array({"a"}), "a"));
+    CHECK_FALSE(helix::json_util::has_member(json("a"), "a"));
+    CHECK_FALSE(helix::json_util::has_member(json(nullptr), "a"));
+}
+
+TEST_CASE("find_member hands back the member itself, mutable through the non-const form",
+          "[json_utils][has_member]") {
+    json obj = {{"k", 1}};
+    const json& as_const = obj;
+    CHECK(helix::json_util::find_member(as_const, "k") == &obj["k"]);
+    json* found = helix::json_util::find_member(obj, "k");
+    REQUIRE(found != nullptr);
+    *found = 2;
+    CHECK(obj["k"] == 2);
+    CHECK(helix::json_util::find_member(obj, "missing") == nullptr);
+}
+
+TEST_CASE("ObjectBuilder stores JSON null for nullptr and for a null C string",
+          "[json_utils][builder]") {
+    const char* absent = nullptr;
+    helix::json_util::ObjectBuilder b;
+    b.add("explicit", nullptr).add("absent", absent).add("present", "x");
+    const json built = b.build();
+    CHECK(built["explicit"].is_null());
+    CHECK(built["absent"].is_null());
+    CHECK(built["present"] == "x");
 }

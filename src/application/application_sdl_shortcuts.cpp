@@ -9,6 +9,7 @@
 #include "ui_nav.h"
 #include "ui_panel_memory_stats.h"
 #include "ui_toast_manager.h"
+#include "ui_volume_hud.h"
 
 #include "action_prompt_manager.h"
 #include "app_globals.h"
@@ -21,7 +22,7 @@
 #include "runtime_config.h"
 #include "screenshot.h"
 #include "theme_manager.h"
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 #include "screensaver.h"
 #endif
 
@@ -34,6 +35,7 @@
 #endif
 
 #include <algorithm>
+#include <utility>
 
 using namespace helix;
 
@@ -130,6 +132,23 @@ void Application::handle_keyboard_shortcuts() {
                        m_session.routing().action_prompt_manager();
             });
 
+#ifndef __ANDROID__
+        // Volume keys, and +/- for keyboards without them: the same step the
+        // evdev reader takes on a framebuffer build. Android keeps its volume
+        // keys for the system mixer.
+        // A shortcut fires once per press, so a held key steps once here.
+        for (auto [scancode, direction] :
+             {std::pair{SDL_SCANCODE_VOLUMEUP, 1}, std::pair{SDL_SCANCODE_EQUALS, 1},
+              std::pair{SDL_SCANCODE_KP_PLUS, 1}, std::pair{SDL_SCANCODE_VOLUMEDOWN, -1},
+              std::pair{SDL_SCANCODE_MINUS, -1}, std::pair{SDL_SCANCODE_KP_MINUS, -1}}) {
+            shortcuts.register_key(scancode, [dir = direction]() {
+                auto& hud = helix::ui::VolumeHud::instance();
+                hud.key_event(dir, 1);
+                hud.key_event(dir, 0);
+            });
+        }
+#endif
+
         // Android back button — pop navigation stack (overlay/modal/panel)
         // At root panel, do nothing (Android convention: don't exit on back)
         shortcuts.register_key(SDL_SCANCODE_AC_BACK, []() {
@@ -140,7 +159,7 @@ void Application::handle_keyboard_shortcuts() {
             }
         });
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
         // Z key - cycle through screensavers (Off → Toasters → Starfield → Pipes → Off)
         shortcuts.register_key(SDL_SCANCODE_Z, []() {
             auto& mgr = ScreensaverManager::instance();
@@ -166,7 +185,6 @@ void Application::handle_keyboard_shortcuts() {
     lv_obj_t* focused = lv_group_get_focused(lv_group_get_default());
     bool text_input_active = focused != nullptr && lv_obj_check_type(focused, &lv_textarea_class);
 
-    // Process shortcuts with SDL key state
     const Uint8* keyboard_state = SDL_GetKeyboardState(nullptr);
     shortcuts.process([keyboard_state](int scancode) { return keyboard_state[scancode] != 0; },
                       SDL_GetModState(), text_input_active);

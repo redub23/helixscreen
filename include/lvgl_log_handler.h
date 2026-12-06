@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include <string_view>
+
 namespace helix {
 namespace logging {
 
@@ -25,6 +27,8 @@ namespace logging {
  * - Routes LVGL log levels to corresponding spdlog levels
  * - Detects subject type mismatch warnings and enriches with debug info
  * - Looks up subjects in SubjectDebugRegistry for enhanced debugging
+ * - Routes helix-xml strict-binding reports (lv_xml_set_unresolved_cb) to
+ *   spdlog::error, so they reach the log only while lv_xml_set_strict() is on
  */
 void register_lvgl_log_handler();
 
@@ -33,7 +37,7 @@ void register_lvgl_log_handler();
  *
  * The sink's lifetime is anchored to the first registration, so its static
  * destruction retires it while spdlog is still alive. Late LVGL log traffic
- * during static teardown (lv_subject_deinit -> lv_observer_remove ->
+ * during static teardown (reset() -> lv_observer_delete ->
  * LV_LOG_WARN) is a no-op instead of a read into a freed logger. Callable
  * explicitly by tests; register_lvgl_log_handler() re-arms it.
  */
@@ -57,6 +61,14 @@ void set_suppress_translation_warnings(bool suppress);
  * level starts from an empty cache instead.
  */
 void reset_lvgl_log_dedupe();
+
+/**
+ * @brief The telemetry anomaly code a WARN-level LVGL message maps to, or nullptr.
+ *
+ * Matches fixed message text only, never the addresses some messages carry, so
+ * repeats of one failure share one code.
+ */
+const char* anomaly_code_for_warning(std::string_view msg);
 
 } // namespace logging
 } // namespace helix

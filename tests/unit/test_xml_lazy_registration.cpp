@@ -6,14 +6,15 @@
 // scratch ui_xml/ tree whose components nothing registers up front.
 
 #include "ui_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_fixtures.h"
-#include "../test_helpers/layout_manager_test_access.h"
-#include "data_root_resolver.h"
-#include "layout_manager.h"
-#include "static_subject_registry.h"
+#include "../test_helpers/navigation_manager_test_access.h"
+#include "core/data_root_resolver.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "memory_utils.h"
 #include "xml_hot_reloader.h"
 #include "xml_registration.h"
 
@@ -67,13 +68,11 @@ class LazyXmlFixture : public XMLTestFixture {
                 ("helix_lazy_xml_" +
                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
         fs::create_directories(root_ / "ui_xml" / "components");
-        fs::create_directories(root_ / "ui_xml" / "portrait");
         helix::set_asset_root(root_.string());
     }
 
     ~LazyXmlFixture() override {
         helix::set_asset_root(saved_root_);
-        LayoutManagerTestAccess::reset(helix::LayoutManager::instance());
         std::error_code ec;
         fs::remove_all(root_, ec);
     }
@@ -123,18 +122,21 @@ TEST_CASE_METHOD(LazyXmlFixture, "a name with no XML file still fails to create"
     CHECK_FALSE(is_registered("lazy_probe_absent"));
 }
 
-TEST_CASE_METHOD(LazyXmlFixture, "first use registers the active layout variant's copy",
+TEST_CASE_METHOD(LazyXmlFixture,
+                 "a component wrapping an unregistered same-named widget fails to create",
                  "[xml][lazy]") {
-    write("lazy_probe_variant.xml", component_with_label("base"));
-    write("portrait/lazy_probe_variant.xml", component_with_label("portrait"));
-    auto& lm = helix::LayoutManager::instance();
-    lm.set_override("portrait");
-    lm.init(480, 800);
+    // temp_display.xml's shape: the view extends the C++ widget the file is named after.
+    write("lazy_probe_wraps_widget.xml",
+          "<component><view extends=\"lazy_probe_wraps_widget\"/></component>");
+    write("lazy_probe_wraps_widget_user.xml", "<component><view extends=\"lv_obj\">"
+                                              "<lazy_probe_wraps_widget name=\"inner\"/>"
+                                              "</view></component>");
 
-    auto* obj = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_variant", nullptr));
-
-    REQUIRE(obj != nullptr);
-    CHECK(label_text(obj) == "portrait");
+    CHECK(lv_xml_create(test_screen(), "lazy_probe_wraps_widget", nullptr) == nullptr);
+    auto* user = static_cast<lv_obj_t*>(
+        lv_xml_create(test_screen(), "lazy_probe_wraps_widget_user", nullptr));
+    REQUIRE(user != nullptr);
+    CHECK(lv_obj_find_by_name(user, "inner") == nullptr);
 }
 
 TEST_CASE_METHOD(LazyXmlFixture, "a component registered on first use hot-reloads",
@@ -215,39 +217,83 @@ TEST_CASE_METHOD(LazyXmlFixture, "a component file that does not parse is read o
     CHECK_FALSE(is_registered("lazy_probe_broken"));
 }
 
-TEST_CASE_METHOD(LazyXmlFixture,
-                 "after a layout change an idle component registers its new variant",
+TEST_CASE_METHOD(LazyXmlFixture, "an idle release does not probe a name with no file again",
                  "[xml][lazy]") {
-    write("lazy_probe_resized.xml", component_with_label("base"));
-    write("portrait/lazy_probe_resized.xml", component_with_label("portrait"));
-    auto& lm = helix::LayoutManager::instance();
+    CHECK(lv_xml_component_get_scope("lazy_probe_absent") == nullptr);
+    // A file appearing now would register on a second probe.
+    write("lazy_probe_absent.xml", component_with_label("late"));
+    helix::unregister_idle_xml_components();
+    CHECK(lv_xml_component_get_scope("lazy_probe_absent") == nullptr);
+    CHECK_FALSE(is_registered("lazy_probe_absent"));
+}
+
+TEST_CASE_METHOD(LazyXmlFixture,
+                 "after a layout change an idle component registers again from its file",
+                 "[xml][lazy]") {
+    write("lazy_probe_resized.xml", component_with_label("before"));
     auto* before =
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_resized", nullptr));
     REQUIRE(before != nullptr);
-    REQUIRE(label_text(before) == "base");
+    REQUIRE(label_text(before) == "before");
     lv_obj_delete(before);
 
-    lm.set_override("portrait");
-    lm.init(480, 800);
+    // Registration bakes in the tokens of the moment; the file stands in for
+    // what a new geometry would resolve differently.
+    write("lazy_probe_resized.xml", component_with_label("after"));
     helix::unregister_idle_xml_components();
 
     auto* after =
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_resized", nullptr));
     REQUIRE(after != nullptr);
-    CHECK(label_text(after) == "portrait");
+    CHECK(label_text(after) == "after");
+}
+
+TEST_CASE_METHOD(LazyXmlFixture, "a component no widget uses goes once overlay closes settle",
+                 "[xml][lazy]") {
+    write("lazy_probe_closed.xml", component_with_label("closed"));
+    auto* obj = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_closed", nullptr));
+    REQUIRE(obj != nullptr);
+    lv_obj_delete(obj);
+    REQUIRE(is_registered("lazy_probe_closed"));
+
+    NavigationManagerTestAccess::request_heap_trim(NavigationManager::instance());
+    process_lvgl(static_cast<int>(helix::kHeapTrimSettleMs) - 500);
+    CHECK(is_registered("lazy_probe_closed"));
+    process_lvgl(1000);
+    CHECK_FALSE(is_registered("lazy_probe_closed"));
+}
+
+TEST_CASE_METHOD(LazyXmlFixture, "a heap trim waiting for its floor releases components once",
+                 "[xml][lazy]") {
+    if (!helix::heap_trim_supported()) {
+        SKIP("no malloc_trim: nothing retries");
+    }
+    auto& nav = NavigationManager::instance();
+    // Two settles inside kHeapTrimMinIntervalMs: the second trim is not due yet
+    // and retries every settle period.
+    NavigationManagerTestAccess::request_heap_trim(nav);
+    process_lvgl(static_cast<int>(helix::kHeapTrimSettleMs) + 100);
+    NavigationManagerTestAccess::request_heap_trim(nav);
+    process_lvgl(static_cast<int>(helix::kHeapTrimSettleMs) + 100);
+
+    write("lazy_probe_retry.xml", component_with_label("retry"));
+    auto* obj = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_retry", nullptr));
+    REQUIRE(obj != nullptr);
+    lv_obj_delete(obj);
+
+    // A retry is not a close: what registered since stays until the next one.
+    process_lvgl(static_cast<int>(helix::kHeapTrimSettleMs) + 100);
+    CHECK(is_registered("lazy_probe_retry"));
 }
 
 TEST_CASE_METHOD(LazyXmlFixture, "a layout change keeps a component with a live instance",
                  "[xml][lazy]") {
     write("lazy_probe_live.xml", component_with_label("base"));
-    write("portrait/lazy_probe_live.xml", component_with_label("portrait"));
     auto* live = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_live", nullptr));
     REQUIRE(live != nullptr);
     lv_xml_component_scope_t* scope = lv_xml_component_find_scope("lazy_probe_live");
 
-    auto& lm = helix::LayoutManager::instance();
-    lm.set_override("portrait");
-    lm.init(480, 800);
+    write("lazy_probe_live.xml", component_with_label("changed"));
     helix::unregister_idle_xml_components();
 
     CHECK(lv_xml_component_find_scope("lazy_probe_live") == scope);
@@ -277,15 +323,15 @@ TEST_CASE_METHOD(LazyXmlFixture, "a layout change keeps a component holding a C+
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "lazy_probe_cpp_subject", nullptr)));
     lv_xml_component_scope_t* scope = lv_xml_component_find_scope("lazy_probe_cpp_subject");
     REQUIRE(scope != nullptr);
-    static lv_subject_t subject;
-    lv_subject_init_int(&subject, 0);
+    static helix::Subject subject;
+    subject.init_int(0);
     REQUIRE(lv_xml_register_subject(scope, "lazy_probe_cpp_value", &subject) == LV_RESULT_OK);
 
     helix::unregister_idle_xml_components();
 
     CHECK(lv_xml_component_find_scope("lazy_probe_cpp_subject") == scope);
     lv_xml_component_unregister("lazy_probe_cpp_subject");
-    lv_subject_deinit(&subject);
+    subject.reset();
 }
 
 TEST_CASE_METHOD(LazyXmlFixture, "a layout change keeps a component whose style was borrowed",
@@ -305,27 +351,8 @@ TEST_CASE_METHOD(LazyXmlFixture, "a layout change keeps a component whose style 
     CHECK(lv_xml_component_find_scope("lazy_probe_lender") == lender);
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "a layout change keeps color_picker's C++ constants",
-                 "[xml][lazy][ui_integration]") {
-    lv_xml_component_scope_t* scope = lv_xml_component_find_scope("color_picker");
-    REQUIRE(scope != nullptr);
-    REQUIRE(scope->instance_cnt == 0);
-
-    helix::unregister_idle_xml_components();
-
-    lv_xml_component_scope_t* after = lv_xml_component_find_scope("color_picker");
-    REQUIRE(after != nullptr);
-    CHECK(lv_xml_get_const(after, "sv_size") != nullptr);
-}
-
 TEST_CASE_METHOD(LVGLUITestFixture, "the eager components are registered before first use",
                  "[xml][lazy][ui_integration]") {
     // styles.xml resolves theme tokens at registration, so it registers at boot.
     CHECK(is_registered("styles"));
-    // C++ writes responsive consts into these scopes at boot.
-    for (const char* name : {"color_picker", "ams_edit_overlay"}) {
-        INFO(name);
-        REQUIRE(is_registered(name));
-        CHECK(lv_xml_get_const(lv_xml_component_get_scope(name), "sv_size") != nullptr);
-    }
 }

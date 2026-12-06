@@ -1,12 +1,13 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ui_filament_catalog_selector.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "filament_favorites.h"
 #include "filament_variants.h"
+#include "theme_manager.h"
 
 #include <algorithm>
 #include <sstream>
@@ -62,6 +63,21 @@ TEST_CASE_METHOD(XMLTestFixture, "selector populates and reports a highlighted p
     REQUIRE(got != nullptr);
     CHECK(got->type == "PLA");
 
+    // The highlighted row (after the add-custom row) shows its check and
+    // takes the accent; the next row's check stays transparent.
+    lv_obj_t* list = lv_obj_find_by_name(root, "product_list");
+    REQUIRE(lv_obj_get_child_count(list) > 2);
+    auto part = [&](int row, const char* name) {
+        lv_obj_t* obj = lv_obj_find_by_name(lv_obj_get_child(list, row), name);
+        REQUIRE(obj != nullptr);
+        return obj;
+    };
+    CHECK(lv_obj_get_style_text_opa(part(1, "check_indicator"), LV_PART_MAIN) == LV_OPA_COVER);
+    CHECK(lv_obj_get_style_text_opa(part(2, "check_indicator"), LV_PART_MAIN) == LV_OPA_TRANSP);
+    CHECK(lv_color_eq(lv_obj_get_style_text_color(part(1, "name_label"), LV_PART_MAIN),
+                      theme_manager_get_color("primary")));
+    CHECK(std::string(lv_label_get_text(part(1, "name_label"))) == got->name);
+
     sel.detach();
     helix::ui::UpdateQueue::instance().drain();
 }
@@ -74,13 +90,14 @@ TEST_CASE_METHOD(XMLTestFixture,
 
     FilamentCatalogSelector sel;
     sel.attach(root);
-    // Seed the vendor to a brand absent from the bundled catalog. Without the
-    // additional-vendor merge the seed can't resolve, so it snaps to Generic.
+    // Seed the vendor to a brand absent from the bundled catalog. The seed is
+    // the slot's own brand, so it lists itself before any merge arrives.
     sel.configure(std::nullopt, std::nullopt, std::string("PolyTerra"));
     sel.populate();
-    REQUIRE(sel.current_vendor() == "Generic"); // not in the catalog yet
+    REQUIRE(sel.current_vendor() == "PolyTerra");
 
-    // The host supplies the live (e.g. Spoolman) vendor list; the seed resolves.
+    // The host supplies the live (e.g. Spoolman) vendor list; the seed still
+    // resolves.
     sel.set_additional_vendors({"PolyTerra"});
     CHECK(sel.current_vendor() == "PolyTerra");
 
@@ -261,8 +278,7 @@ TEST_CASE_METHOD(XMLTestFixture, "preselect_on_change leaves an empty product li
     sel.detach();
 }
 
-TEST_CASE_METHOD(XMLTestFixture,
-                 "product list ranks the plain material first and Support materials last",
+TEST_CASE_METHOD(XMLTestFixture, "product list follows the catalog display order",
                  "[filament_picker][catalog_selector][ordering]") {
     lv_obj_t* root = make_fragment();
     REQUIRE(root != nullptr);
@@ -274,27 +290,17 @@ TEST_CASE_METHOD(XMLTestFixture,
     REQUIRE(sel.current_vendor() == "Generic");
     REQUIRE(sel.current_type() == "PLA");
 
-    // Within the base-type (type == "PLA") run, display order must put the plain
-    // "PLA" first, sink "Support for PLA" to the end, and sort the rest
-    // alphabetically. Products of the family's VARIANT types (Glow PLA, PLA+,
-    // PLA-CF, PLA-GF, SILK, Wood PLA...) follow as their own runs after the
-    // whole base-type run, each run keyed by its type so the heading reads
-    // base-then-variants rather than one interleaved alphabetical soup.
-    //
-    // The decorative PLAs each carry their own type (type == name) because they
-    // are distinct filament_database.h rows; display_family() strips the
-    // decorative affix so they land under the PLA heading as single-product runs.
-    // "PLA+" is the catalog's trailing-plus grade product: display_family()
-    // strips the '+' the same way it strips "-CF"/"-GF", so it groups here too
-    // rather than getting its own heading. Its variant-run key is the raw type
-    // string "PLA+", which sorts by ASCII before "PLA-CF"/"PLA-GF" because '+'
-    // (0x2B) is less than '-' (0x2D) — same alphabetical-by-type rule as every
-    // other variant run, not a special case.
+    // The catalog's shared display order (sort_for_display): the product named
+    // exactly the family first, then names extending it with no space (PLA+,
+    // PLA-CF, PLA-GF), then the base-type run with "Support for PLA" last, then
+    // each variant type's own run. The decorative PLAs carry their own type, so
+    // display_family() files them under PLA as single-product runs; rPLA files
+    // there as the Recycled variant.
     auto names = sel.product_names_for_test();
-    REQUIRE(names == std::vector<std::string>{"PLA", "PLA High Speed", "PLA Matte", "PLA Silk",
-                                              "Support for PLA", "Glow PLA", "Marble PLA",
-                                              "Matte PLA", "Metal PLA", "PLA+", "PLA-CF", "PLA-GF",
-                                              "Silk PLA", "Wood PLA"});
+    REQUIRE(names == std::vector<std::string>{"PLA", "PLA+", "PLA-CF", "PLA-GF", "PLA High Speed",
+                                              "PLA Matte", "PLA Silk", "Support for PLA",
+                                              "Glow PLA", "Marble PLA", "Matte PLA", "Metal PLA",
+                                              "rPLA", "Silk PLA", "Wood PLA"});
 
     sel.detach();
 }
@@ -353,11 +359,9 @@ TEST_CASE_METHOD(XMLTestFixture, "preselect_first checks the first product but k
     sel.detach();
 }
 
-// preselect_first() can only ever pick ordered_products_for().front(). Every
-// SUNLU PLA product shares variant_key "" and rank 1, so the tiebreak is
-// lowercased-name alphabetical and "PLA Marble" always wins — which is exactly
-// how a saved "PLA+ 2.0" came back as "PLA Marble" (bundle TDQCCQB3). Seeding
-// by the stored catalog id is the only thing that can land on the right row.
+// preselect_first() can only ever pick ordered_products_for().front(), which for
+// SUNLU PLA is "PLA+". Seeding by the stored catalog id is the only thing that
+// can land on any other row, such as a saved "PLA+ 2.0".
 TEST_CASE_METHOD(XMLTestFixture, "preselect_product_id lands on the exact product, not the first",
                  "[filament_picker][catalog_selector][preselect]") {
     lv_obj_t* root = make_fragment();
@@ -375,7 +379,7 @@ TEST_CASE_METHOD(XMLTestFixture, "preselect_product_id lands on the exact produc
     REQUIRE(sel.highlighted() != nullptr);
     REQUIRE(sel.current_vendor() == "SUNLU");
     REQUIRE(sel.current_type() == "PLA");
-    CHECK(sel.product_names_for_test().front() == "PLA Marble");
+    CHECK(sel.product_names_for_test().front() == "PLA+");
 
     // Now the real assertion: the id seed must reach a NON-first product.
     CHECK(sel.preselect_product_id("sunlu-pla-plus-2-0"));
@@ -523,7 +527,7 @@ TEST_CASE_METHOD(XMLTestFixture, "a material no catalog product carries is still
     helix::ui::UpdateQueue::instance().drain();
 }
 
-// === Favorites / starred filaments (#1100) ===
+// Favorites / starred filaments (#1100)
 
 TEST_CASE_METHOD(XMLTestFixture, "starring a product floats it to the top of its vendor view",
                  "[filament_picker][catalog_selector][favorites]") {
@@ -555,6 +559,11 @@ TEST_CASE_METHOD(XMLTestFixture, "starring a product floats it to the top of its
     sel.toggle_star_for_test(matte_id);
     auto after = sel.product_names_for_test();
     CHECK(after.front() == "Matte PLA");
+    lv_obj_t* star = lv_obj_find_by_name(
+        lv_obj_get_child(lv_obj_find_by_name(root, "product_list"), 1), "star_icon");
+    REQUIRE(star != nullptr);
+    CHECK(lv_color_eq(lv_obj_get_style_text_color(star, LV_PART_MAIN),
+                      theme_manager_get_color("primary")));
     // Everything below the starred row keeps the existing display ranking.
     std::vector<std::string> expected;
     std::copy_if(before.begin(), before.end(), std::back_inserter(expected),
@@ -594,7 +603,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     // The Type dropdown is bypassed (hidden) in the favorites view.
     lv_obj_t* type_group = lv_obj_find_by_name(root, "type_group");
     REQUIRE(type_group != nullptr);
-    CHECK(lv_obj_has_flag(type_group, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(type_group));
 
     // One flat list, alphabetical by display name, spanning both brands.
     CHECK(sel.product_names_for_test() == std::vector<std::string>{"ABS", "PLA+ 2.0"});
@@ -606,7 +615,7 @@ TEST_CASE_METHOD(XMLTestFixture,
 
     // Leaving the favorites view restores the Type dropdown.
     sel.change_vendor_for_test(1);
-    CHECK_FALSE(lv_obj_has_flag(type_group, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(type_group));
     CHECK(sel.current_vendor() == "Generic");
 
     sel.detach();

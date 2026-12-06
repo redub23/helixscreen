@@ -3,39 +3,43 @@
 
 #pragma once
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
+
+#include "ui_widget_ref.h"
 
 #include "screensaver_base.h"
 #include "screensaver_motion.h"
 
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <lvgl.h>
 #include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace helix::screensaver_bounce {
 
 /// Room the sprite must leave on each axis for the bounce to read as a bounce.
-inline constexpr int MIN_RANGE_PX = 48;
+inline constexpr int kMinRangePx = 48;
 
 /// Sprite edge as a fraction of the screen's narrow axis.
-inline constexpr float SPRITE_FRACTION = 0.28f;
+inline constexpr float kSpriteFraction = 0.28f;
 
 /**
  * @brief Longest sprite edge for a screen, or 0 when the screen cannot host a bounce
  *
  * Sized off the narrow axis, then held below what would leave less than
- * MIN_RANGE_PX of travel. 480x320 yields a 90px box over a 390x230 range.
+ * kMinRangePx of travel. 480x320 yields a 90px box over a 390x230 range.
  */
 inline int sprite_size_for(int screen_w, int screen_h) {
     const int narrow = (screen_w < screen_h) ? screen_w : screen_h;
-    int target = static_cast<int>(std::lround(SPRITE_FRACTION * static_cast<float>(narrow)));
+    int target = static_cast<int>(std::lround(kSpriteFraction * static_cast<float>(narrow)));
     if (target > 320) {
         target = 320;
     }
-    const int ceiling = narrow - MIN_RANGE_PX;
+    const int ceiling = narrow - kMinRangePx;
     if (target > ceiling) {
         target = ceiling;
     }
@@ -68,6 +72,17 @@ inline void fit_sprite(int box, int32_t src_w, int32_t src_h, int& out_w, int& o
     }
 }
 
+/**
+ * @brief Rows of an `src_h`-row sprite still grey at `pct` percent printed
+ *
+ * The picture fills with colour from the bottom: 0% is all grey, 100% none. `pct` is clamped
+ * to 0 to 100.
+ */
+inline int32_t grey_rows_for(int32_t src_h, int32_t pct) {
+    pct = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    return src_h * (100 - pct) / 100;
+}
+
 } // namespace helix::screensaver_bounce
 
 namespace helix {
@@ -79,6 +94,11 @@ namespace helix {
  * reflects off the edges, changing tint on every wall. Landing a true corner
  * earns a celebration: the backdrop flashes and, above the ladder's lowest
  * level on a board that animates, a confetti burst.
+ *
+ * While a print runs the picture starts grey and fills with colour from the bottom as the
+ * print goes, and the wall tints pause. A finished print throws confetti on every bounce,
+ * one burst at a time (a green flash on the cheapest rung); a failed or cancelled one tints
+ * the sprite red.
  *
  * Position is computed from elapsed time rather than integrated per frame,
  * matching the rest of the subsystem, so a level that changes the frame period
@@ -94,7 +114,36 @@ class BouncingPrinterScreensaver : public helix::ui::SaverBase {
         return ScreensaverType::BOUNCING_PRINTER;
     }
 
+    /// The bouncing image, or nullptr while stopped.
+    lv_obj_t* sprite() const {
+        return img_.get();
+    }
+    /// The art in its own colours, or nullptr while stopped.
+    const lv_draw_buf_t* sprite_art() const {
+        return decoded_;
+    }
+    /// The copy of the art a print fills with colour, or nullptr while stopped or when the
+    /// art's format cannot be rewritten.
+    const lv_draw_buf_t* fill_art() const {
+        return fill_;
+    }
+    /// The confetti burst still alive, or nullptr.
+    lv_obj_t* confetti() const {
+        return confetti_.get();
+    }
+
   protected:
+    /// LVGL path of the image that bounces on a screen `screen_w` pixels wide
+    virtual std::string sprite_path(int screen_w) const;
+    /// What bounces, for log lines
+    virtual const char* subject_name() const {
+        return "printer";
+    }
+    /// Whether, with no print, walls change the tint and a corner flashes and throws confetti
+    virtual bool decorated() const {
+        return true;
+    }
+
     /// The sprite is an LVGL image on the overlay; there is no canvas.
     std::optional<lv_color_format_t> canvas_format() const override {
         return std::nullopt;
@@ -103,20 +152,25 @@ class BouncingPrinterScreensaver : public helix::ui::SaverBase {
     void on_frame(uint32_t dt_ms, std::vector<helix::ui::DirtyRect>& dirty) override;
     void on_stop() override;
     size_t ladder_size() const override {
-        return sizeof(LEVEL_PERIODS_MS) / sizeof(LEVEL_PERIODS_MS[0]);
+        return std::size(kLevels);
     }
     uint32_t ladder_period_ms(size_t level) const override {
-        return LEVEL_PERIODS_MS[level];
+        return helix::ui::ladder_period(kLevels, level);
     }
 
   private:
     friend class BounceTestAccess;
 
-    /// Frame period per level: 16 ms with confetti corners, 33 ms with confetti corners, 33 ms
-    /// with the corner flash alone.
-    static constexpr uint32_t LEVEL_PERIODS_MS[] = {helix::ui::SAVER_FAST_PERIOD, 33, 33};
-    /// First level that celebrates a corner with the flash alone.
-    static constexpr size_t FLASH_ONLY_LEVEL = 2;
+    struct Level {
+        uint32_t period_ms; ///< frame period in ms
+        bool confetti;      ///< a corner throws confetti as well as flashing
+    };
+    /// The ladder, most expensive level first.
+    static constexpr Level kLevels[] = {
+        {helix::ui::kSaverFastPeriod, true},
+        {33, true},
+        {33, false},
+    };
 
     /// Decode the active printer image into a persistent draw buffer
     bool decode_sprite();
@@ -127,12 +181,25 @@ class BouncingPrinterScreensaver : public helix::ui::SaverBase {
     void apply_geometry(int box);
     /// Recompute travel ranges after a resolution change without teleporting
     void rebase(int screen_w, int screen_h);
+    /// Sets the recolor the print state and, with no print, the wall tint call for.
     void apply_tint();
+    /// Shows the art for the print state, rewriting the grey rows of fill_ when the line moved.
+    void apply_fill();
+    /// A celebration: the backdrop flashes `flash`, and confetti flies, behind the progress
+    /// card, when the level and the board allow it and, during a print, no earlier burst is
+    /// still alive.
+    void celebrate(lv_color_t flash);
     /// Confetti particles a corner releases at `level`: full bursts, none on the flash-only rung.
     int confetti_count(size_t level) const;
 
-    lv_obj_t* img_ = nullptr;
+    helix::ui::WidgetRef img_;
     lv_draw_buf_t* decoded_ = nullptr;
+    // decoded_ with its top grey_rows_ rows in grey; nullptr when the format cannot be rewritten
+    lv_draw_buf_t* fill_ = nullptr;
+    int32_t grey_rows_ = 0;
+    helix::ui::WidgetRef confetti_;
+    bool animates_ = false;
+    helix::ui::ClockMode shown_mode_ = helix::ui::ClockMode::CLOCK;
 
     uint32_t elapsed_ms_ = 0;
 
@@ -163,6 +230,29 @@ class BouncingPrinterScreensaver : public helix::ui::SaverBase {
 
     int color_index_ = 0;
     int corner_flash_ticks_ = 0;
+};
+
+/**
+ * @brief Bouncing Logo screensaver
+ *
+ * The bouncing printer's motion with the HelixScreen logo as the sprite, in its own
+ * colors on plain black: with no print, no tint, no corner flash, no confetti. A print shows
+ * on it as it does on the printer.
+ */
+class BouncingLogoScreensaver : public BouncingPrinterScreensaver {
+  public:
+    ScreensaverType type() const override {
+        return ScreensaverType::BOUNCING_LOGO;
+    }
+
+  protected:
+    std::string sprite_path(int screen_w) const override;
+    const char* subject_name() const override {
+        return "logo";
+    }
+    bool decorated() const override {
+        return false;
+    }
 };
 
 } // namespace helix

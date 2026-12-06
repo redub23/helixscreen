@@ -33,29 +33,74 @@ Writable state (config, cache) lives under `/data/.helixscreen/`. The dot keeps 
 print-file list, because the vendor firmware exposes all of `/data` as Moonraker's gcodes root.
 
 Hooks live in `assets/config/platform/`. Presets for each variant are in
-`assets/config/presets/ad5m*.json`. A ready-made Forge-X fork with HelixScreen preinstalled is
-published at [prestonbrown/ff5m](https://github.com/prestonbrown/ff5m).
+`assets/config/presets/ad5m*.json`. The user guide recommends upstream Forge-X, with ZMOD (HelixScreen
+switched on by `DISPLAY_OFF HELIX=1`) as the alternative. The `prestonbrown/ff5m` fork with
+HelixScreen preinstalled is unmaintained; installs from it are Forge-X installs.
 
-ZMOD stores the z-offset outside `gcode_move`; see [`../Z_OFFSET_PERSISTENCE.md`](../Z_OFFSET_PERSISTENCE.md).
+Z-Mod 1.7.5 prints .3mf files natively and takes a per-print plate and tool map on
+`printer.print.start`. Its Moonraker fork is shared with the AD5X and Creator 5, so the details
+are on the AD5X page
+([FLASHFORGE_AD5X_SUPPORT.md § "Z-Mod 1.7.5"](FLASHFORGE_AD5X_SUPPORT.md#z-mod-175-native-3mf-and-the-print-start-tool-map)).
+
+### Z-offset
+
+Where the AD5M's Z offset is saved depends on the mod, and
+[`../Z_OFFSET_PERSISTENCE.md`](../Z_OFFSET_PERSISTENCE.md) has the mechanism:
+
+| Mod | Detected by | Where a save goes |
+|-----|-------------|-------------------|
+| ZMOD | the `SAVE_ZMOD_DATA` macro | ZMOD's store in klipper `save_variables`; the app latches `FIRMWARE_MANAGED` and shows no Save button |
+| Forge-X | the `mod_params` object in `objects/list` (its plugin registers `SET_MOD` as a plain command, never a `gcode_macro`) | Forge-X's own `mod_data/variables.cfg`, which its `SET_GCODE_OFFSET` wrapper writes on every `Z=`; `FIRMWARE_MANAGED`, no Save button |
+| Klipper Mod or bare Klipper | neither | the probe's `z_offset`, through `PROBE_CALIBRATE` and `Z_OFFSET_APPLY_PROBE` plus `SAVE_CONFIG` |
+
+The last row comes from the printer database: both AD5M entries set
+`"z_offset_calibration_strategy": "probe_calibrate"`. The AD5M homes Z on a Z-max switch, so
+its config has a numeric `position_endstop` and the generic rule would pick the endstop, but
+its bed mesh has no zero reference and the nozzle probe sets Z0: an endstop save would be
+cancelled by the next `BED_MESH_CALIBRATE`. Forge-X also wraps `SET_GCODE_OFFSET`, which is
+why its persistence row sits above the Helper-Script row that keys on that wrapper.
+
+### Z-Mod on the 5M Pro: the stock preset's fans
+
+A Z-Mod AD5M Pro is saved as "FlashForge Adventurer 5M Pro", and the installer applies the
+`ad5m_pro_zmod` preset. The stock `ad5m_pro` preset names fans that Z-Mod does not have
+(`fan_generic external_fan` as exhaust, `fan_generic internal_fan` as aux), while
+`ad5m_pro_zmod` uses Z-Mod's own names (`heater_fan heat_fan`, `fan_generic fanM106`,
+`fan_generic chamber_fan`). The post-wizard preset migration that runs at every boot
+(`src/settings/config.cpp#apply_preset_file`) seeds a fan role only when its key is absent, so a
+role the user declined in the Fans wizard, which is stored as an empty value, stays declined
+([#2040](https://github.com/prestonbrown/helixscreen/issues/2040)).
+
+The boot migration reads the preset the printer was installed with when that preset belongs
+to the saved type's variant family, and the base preset otherwise, so a Z-Mod 5M Pro migrates
+against `ad5m_pro_zmod` and gains no stock-only fan roles. The same
+rule covers every printer whose firmware variant has its own preset (`_zmod`, `_opencreator`,
+`_forgex`) ([#2064](https://github.com/prestonbrown/helixscreen/issues/2064)).
 
 ## Build targets
 
 | Target | Toolchain | Linking | Use |
 |--------|-----------|---------|-----|
-| `ad5m` | ARM GCC 10.3 in Docker (`make ad5m-docker`) | fully static | Release tarballs, sideload onto Forge-X / Klipper Mod / ZMOD |
+| `armv7` (spelled `ad5m` too) | ARM GCC 10.3 in Docker (`make armv7-docker`) | fully static | The release package `helixscreen-ad5m.zip`, sideload onto Forge-X / Klipper Mod / ZMOD. The same binary ships to the Centauri Carbon 1 |
 | `ad5m-br` | caller-provided (buildroot) | dynamic | Packaged by an outer build system such as Klipper Mod's buildroot |
 
-Both build the same armv7-a binary with `-DHELIX_PLATFORM_AD5M`, `-Os -flto`, the `medium` and
-`large` font tiers. The `HELIX_HAS_*` gates in `mk/cross.mk` compile out the label printer
-(`HELIX_HAS_LABEL_PRINTER := 0`) and the vendor filament backends CFS, IFS, ACE, QIDI and Snapmaker
-(`HELIX_HAS_CFS := 0` and friends). AFC, Happy Hare, OpenAMS and the tool changer have no gate and
-are always built. The `ad5m` target links statically because the toolchain sysroot
+Both build an armv7-a binary with `-Os -flto`. `armv7` defines `-DHELIX_PLATFORM_ARMV7` and reports
+the `armv7` platform key, and the board is told apart at runtime (`helix::board::resolve`: an AD5M
+firmware's tree names the AD5M, OpenCentauri COSMOS's `/usr/bin/update-cosmos` the Centauri Carbon,
+neither a generic host with a warning in the log). `ad5m-br` defines `-DHELIX_PLATFORM_AD5M` and
+keeps the compile-time `ad5m` key and board, since Klipper Mod's chroot need not show the markers. `armv7` links all four font tiers and
+the label printer, since it also serves the Centauri Carbon's 480x272 panel; the AD5M's own
+`medium` and `large` tiers already link the same font objects, so that costs the AD5M nothing, and
+the label printer adds 152 KiB. `ad5m-br` keeps `medium` and `large` and compiles the label printer
+out (`HELIX_HAS_LABEL_PRINTER := 0`). Both compile out the vendor filament backends CFS, IFS, ACE,
+QIDI and Snapmaker (`HELIX_HAS_CFS := 0` and friends). AFC, Happy Hare, OpenAMS and the tool changer
+have no gate and are always built. The `armv7` target links statically because the toolchain sysroot
 carries glibc 2.33 symbols (`stat`, `fcntl`, `pow`) that the printer's glibc 2.25 lacks. The
 toolchain survey behind that choice is in
 [`../printer-research/FLASHFORGE_AD5M_TOOLCHAIN_NOTES.md`](../printer-research/FLASHFORGE_AD5M_TOOLCHAIN_NOTES.md).
 
 ```bash
-make ad5m-docker                          # build/ad5m/bin/helix-screen + helix-splash
+make armv7-docker                         # build/armv7/bin/helix-screen + helix-splash
 make deploy-ad5m AD5M_HOST=<ip>           # default host: ad5m.local
 make deploy-ad5m-fg AD5M_HOST=<ip>        # run in the foreground with debug logging
 make deploy-ad5m-bin AD5M_HOST=<ip>       # binaries only, fast iteration
@@ -95,12 +140,12 @@ endef
 `bin/` (`helix-screen`, plus `helix-splash` and `helix-watchdog` when built), `ui_xml/`,
 `assets/` (fonts, images, sounds, config including every preset and platform hook) and, after a
 Docker build, `certs/ca-certificates.crt`. Writable state is not installed.
-`src/application/data_root_resolver.cpp`
+`src/core/data_root_resolver.cpp`
 strips `/bin` from the binary's path to find `/opt/helixscreen/`, so no environment variables
 are needed.
 
-To check the install layout locally, build inside the `helixscreen/toolchain-ad5m` image
-(`make docker-toolchain-ad5m`) with `PLATFORM_TARGET=ad5m-br`, the `arm-none-linux-gnueabihf-`
+To check the install layout locally, build inside the `helixscreen/toolchain-armv7` image
+(`make docker-toolchain-armv7`) with `PLATFORM_TARGET=ad5m-br`, the `arm-none-linux-gnueabihf-`
 tools passed as `CC`/`CXX`/etc., and `SKIP_OPTIONAL_DEPS=1`, then run
 `make install PLATFORM_TARGET=ad5m-br DESTDIR=build/ad5m-br-staging`. From a worktree, also
 bind-mount the main repo at its own absolute path so the `lib/` symlinks resolve.
@@ -129,9 +174,34 @@ the functions they call live in `scripts/lib/installer/forgex.sh`. `uninstall_fo
 `unpatch_forgex_screen_drawing`, removes the wrapper with `uninstall_forgex_logged_wrapper`, restores
 the recorded display mode, and re-enables the vendor launchers.
 
+## Moonraker and the HelixPrint plugin on Forge-X
+
+Forge-X runs Moonraker (v0.9.3, Python 3.11) and HelixScreen inside its chroot at
+`/data/.mod/.forge-x`; Klipper (Python 3.7) runs outside it. From outside, the running
+Moonraker's argv names paths inside the chroot (`<chroot>/root/moonraker-env/moonraker/moonraker.py`
+is its script), so every lookup goes through `/proc/<pid>/root`: `running_moonraker_package_dir` in
+`scripts/lib/installer/moonraker.sh` and `running_moonraker_root` in
+`moonraker-plugin/helix_print_conf.sh` (sourced by the plugin's `install.sh`). The chroot binds `/opt/config` at the same path, so the
+plugin under `/opt/config/mod_data/helixscreen/moonraker-plugin` is linked by that path.
+
+- `moonraker.conf` is a symlink to the mod's git-tracked `/opt/config/mod/moonraker.conf`, which
+  includes `mod_data/user.moonraker.conf`. The `[helix_print]` section goes in the user file.
+- No init script outside the chroot manages Moonraker, so both installers fall back to
+  `POST /server/restart`, which re-launches Moonraker in place.
+- The gcodes root is all of `/data`, and `file_system_observer: none` is set: Moonraker sees
+  only files that arrive through its API.
+- Klipper's `virtual_sdcard` here skips dot-directories and any name not ending in
+  `.gcode`/`.g`/`.gco` when it resolves `SDCARD_PRINT_FILE`, so a print must be started from a
+  visible `.gcode` path. The plugin installer detects that filter in the running Klipper's
+  source and sets `symlink_dir: helix_print`, so `print_modified` links where Klipper can open
+  them (`moonraker-plugin/README.md`, "Visible symlink directory").
+- OrcaSlicer's `use_3mf` printer option uploads `<name>.gcode.3mf`, which this Moonraker stores
+  but cannot print. The plugin converts each upload to `.gcode` (`moonraker-plugin/README.md`,
+  ".3mf Conversion").
+
 ## Backlight
 
-`BacklightBackendAllwinner` (`src/api/backlight_backend.cpp`) drives `/dev/disp` with the DISP2
+`BacklightBackendAllwinner` (`src/platform/display/backlight_backend.cpp`) drives `/dev/disp` with the DISP2
 ioctls `SET_BRIGHTNESS` (0x102), `GET_BRIGHTNESS` (0x103), `BACKLIGHT_ENABLE` (0x104) and
 `BACKLIGHT_DISABLE` (0x105), range 0-255. Two quirks shape it:
 
@@ -160,7 +230,7 @@ dim is blocked, and the 20 s timer restores the configured brightness.
 | `scripts/lib/installer/main.sh` | `configure_platform`: the install-time order of the Forge-X steps |
 | `scripts/lib/installer/forgex.sh` | Forge-X display, launcher and screen-script changes, and `uninstall_forgex` |
 | `assets/config/platform/hooks-ad5m-*.sh` | Per-firmware platform hooks |
-| `src/api/backlight_backend.cpp` | `BacklightBackendAllwinner` |
+| `src/platform/display/backlight_backend.cpp` | `BacklightBackendAllwinner` |
 | `src/application/display_manager.cpp` | Startup brightness and the 20 s override |
 
 ## Related

@@ -9,8 +9,10 @@
 // Companion to test_print_file_card_hittest.cpp. Regression: prestonbrown/helixscreen#1101
 
 #include "ui_severity_card.h"
+#include "ui_swatch.h"
 
 #include "../test_fixtures.h"
+#include "core/subject.h"
 
 #include <string>
 
@@ -45,29 +47,35 @@ bool register_from(const char* path) {
 
 } // namespace
 
-// ui_overlay_timelapse_videos.cpp:422-423 attaches CLICKED/LONG_PRESSED to the card root.
-TEST_CASE_METHOD(XMLTestFixture, "timelapse_video_card: metadata band routes clicks to root",
+// TimelapseVideosOverlay::populate_video_grid() attaches CLICKED/LONG_PRESSED to the card root.
+TEST_CASE_METHOD(XMLTestFixture,
+                 "timelapse_video_card: image area and metadata band route clicks to root",
                  "[xml][hittest][sweep]") {
     REQUIRE(register_component("timelapse_video_card"));
     const char* attrs[] = {"filename", "some_timelapse_video.mp4", "file_info", "12 MB · today",
                            nullptr};
     lv_obj_t* card = create_component("timelapse_video_card", attrs);
     REQUIRE(card != nullptr);
+    // The library's grid gives every card its column's width.
+    lv_obj_set_width(card, 200);
     lv_obj_update_layout(card);
 
-    lv_obj_t* clip = lv_obj_find_by_name(card, "metadata_clip");
+    lv_obj_t* image_area = lv_obj_find_by_name(card, "image_area");
     lv_obj_t* overlay = lv_obj_find_by_name(card, "metadata_overlay");
     lv_obj_t* filename = lv_obj_find_by_name(card, "filename_label");
-    REQUIRE(clip != nullptr);
+    lv_obj_t* file_info = lv_obj_find_by_name(card, "file_info_label");
+    REQUIRE(image_area != nullptr);
     REQUIRE(overlay != nullptr);
     REQUIRE(filename != nullptr);
+    REQUIRE(file_info != nullptr);
 
     check_reaches_root(test_screen(), card, overlay, "metadata_overlay");
     check_reaches_root(test_screen(), card, filename, "filename_label");
-    check_reaches_root(test_screen(), card, clip, "metadata_clip");
+    check_reaches_root(test_screen(), card, file_info, "file_info_label");
+    check_reaches_root(test_screen(), card, image_area, "image_area");
 }
 
-// nozzle_temps_widget.cpp:465 attaches CLICKED to the row root.
+// nozzle_temp_row.xml takes the row tap on its root.
 TEST_CASE_METHOD(XMLTestFixture, "nozzle_temp_row: value area routes clicks to row root",
                  "[xml][hittest][sweep]") {
     REQUIRE(register_from("A:ui_xml/components/nozzle_temp_row.xml"));
@@ -93,7 +101,7 @@ TEST_CASE_METHOD(XMLTestFixture, "nozzle_temp_row: value area routes clicks to r
                        "tool_label_long");
 }
 
-// nozzle_temps_widget.cpp:500 attaches CLICKED to the bed row root.
+// nozzle_temp_bed_row.xml takes the bed row tap on its root.
 TEST_CASE_METHOD(XMLTestFixture, "nozzle_temp_bed_row: value area routes clicks to row root",
                  "[xml][hittest][sweep]") {
     REQUIRE(register_from("A:ui_xml/components/nozzle_temp_bed_row.xml"));
@@ -117,12 +125,15 @@ TEST_CASE_METHOD(XMLTestFixture, "nozzle_temp_bed_row: value area routes clicks 
 // small indicator's tap target.
 TEST_CASE_METHOD(XMLTestFixture, "ams_current_tool: colour swatch routes clicks to root",
                  "[xml][hittest][sweep]") {
+    helix::ui::register_swatch_paint_widget();
+    REQUIRE(register_component("components/color_swatch"));
+    REQUIRE(register_component("components/color_dot"));
     REQUIRE(register_component("ams_current_tool"));
     lv_obj_t* root = create_component("ams_current_tool");
     REQUIRE(root != nullptr);
     // The component hides itself unless an AMS tool is active; clear the flag so
     // the hit test sees real geometry.
-    lv_obj_remove_flag(root, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(root, false);
     lv_obj_update_layout(root);
 
     lv_obj_t* swatch = lv_obj_find_by_name(root, "color_swatch");
@@ -131,21 +142,44 @@ TEST_CASE_METHOD(XMLTestFixture, "ams_current_tool: colour swatch routes clicks 
     check_reaches_root(test_screen(), root, swatch, "color_swatch");
 }
 
-// ui_panel_notification_history.cpp:163 attaches CLICKED to the item root
-// (and explicitly re-adds LV_OBJ_FLAG_CLICKABLE) for entries carrying an action.
+// A history row whose entry carries an action is clickable through its
+// has_action subject, and its event_cb fires on the item root.
 TEST_CASE_METHOD(XMLTestFixture, "notification_history_item: body routes clicks to item root",
                  "[xml][hittest][sweep]") {
-    ui_severity_card_register();
     REQUIRE(register_component("notification_history_item"));
-    const char* attrs[] = {"severity",  "info",  "title", "Filament runout", "message", "Slot 1",
-                           "timestamp", "12:01", nullptr};
+    helix::Subject severity{}, has_message{}, has_action{}, title_subj{}, message_subj{},
+        time_subj{};
+    char title_buf[32], message_buf[32], time_buf[16];
+    severity.init_int(0);
+    has_message.init_int(1);
+    has_action.init_int(1);
+    title_subj.init_string(title_buf, nullptr, sizeof(title_buf), "Filament runout");
+    message_subj.init_string(message_buf, nullptr, sizeof(message_buf), "Slot 1");
+    time_subj.init_string(time_buf, nullptr, sizeof(time_buf), "12:01");
+    lv_xml_register_subject(nullptr, "hittest_row_severity", &severity);
+    lv_xml_register_subject(nullptr, "hittest_row_has_message", &has_message);
+    lv_xml_register_subject(nullptr, "hittest_row_has_action", &has_action);
+    lv_xml_register_subject(nullptr, "hittest_row_title", &title_subj);
+    lv_xml_register_subject(nullptr, "hittest_row_message", &message_subj);
+    lv_xml_register_subject(nullptr, "hittest_row_time", &time_subj);
+    const char* attrs[] = {"severity_subject",
+                           "hittest_row_severity",
+                           "title_subject",
+                           "hittest_row_title",
+                           "message_subject",
+                           "hittest_row_message",
+                           "has_message_subject",
+                           "hittest_row_has_message",
+                           "timestamp_subject",
+                           "hittest_row_time",
+                           "has_action_subject",
+                           "hittest_row_has_action",
+                           nullptr};
     lv_obj_t* item = create_component("notification_history_item", attrs);
     REQUIRE(item != nullptr);
     lv_obj_set_width(item, 400);
     lv_obj_update_layout(item);
-
-    // The panel makes the root clickable when the entry has an action.
-    lv_obj_add_flag(item, LV_OBJ_FLAG_CLICKABLE);
+    REQUIRE(lv_obj_is_clickable(item));
 
     lv_obj_t* title = lv_obj_find_by_name(item, "item_title");
     lv_obj_t* message = lv_obj_find_by_name(item, "item_message");
@@ -154,4 +188,15 @@ TEST_CASE_METHOD(XMLTestFixture, "notification_history_item: body routes clicks 
 
     check_reaches_root(test_screen(), item, title, "item_title");
     check_reaches_root(test_screen(), item, message, "item_message");
+
+    lv_obj_delete(item);
+    for (const char* name :
+         {"hittest_row_severity", "hittest_row_has_message", "hittest_row_has_action",
+          "hittest_row_title", "hittest_row_message", "hittest_row_time"}) {
+        lv_xml_unregister_subject(nullptr, name);
+    }
+    for (lv_subject_t* subj :
+         {&severity, &has_message, &has_action, &title_subj, &message_subj, &time_subj}) {
+        helix::subject_reset(subj);
+    }
 }

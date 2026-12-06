@@ -22,9 +22,12 @@
 namespace helix {
 namespace gcode {
 
-// ============================================================================
+// A strip expands to two triangles of PackedVertex (expand_strips), and the
+// budget charges exactly that for the GPU copy of each strip.
+static_assert(GeometryBudgetManager::kUploadBytesPerStrip == 6 * PackedVertex::stride(),
+              "the budget's GPU copy per strip must match the PackedVertex expansion");
+
 // PackedVertex Encoding Helpers
-// ============================================================================
 
 void PackedVertex::encode_normal(const glm::vec3& n_in, int8_t out[2]) {
     glm::vec3 n = n_in;
@@ -58,28 +61,23 @@ void PackedVertex::encode_color(uint32_t rgb, uint8_t out[4]) {
     out[3] = 255;
 }
 
-// ============================================================================
 // Debug Face Colors
-// ============================================================================
 
-namespace DebugColors {
+namespace debug_colors {
 constexpr uint32_t TOP = 0xFF0000;       // Bright Red
 constexpr uint32_t BOTTOM = 0x0000FF;    // Bright Blue
 constexpr uint32_t LEFT = 0x00FF00;      // Bright Green
 constexpr uint32_t RIGHT = 0xFFFF00;     // Bright Yellow
-constexpr uint32_t START_CAP = 0xFF00FF; // Bright Magenta
-constexpr uint32_t END_CAP = 0x00FFFF;   // Bright Cyan
-} // namespace DebugColors
+constexpr uint32_t kStartCap = 0xFF00FF; // Bright Magenta
+constexpr uint32_t kEndCap = 0x00FFFF;   // Bright Cyan
+} // namespace debug_colors
 
-// ============================================================================
 // QuantizationParams Implementation
-// ============================================================================
 
 void QuantizationParams::calculate_scale(const AABB& bbox) {
     min_bounds = bbox.min;
     max_bounds = bbox.max;
 
-    // Calculate maximum dimension to determine scale factor
     glm::vec3 extents = max_bounds - min_bounds;
     float max_extent = std::max({extents.x, extents.y, extents.z});
 
@@ -88,10 +86,10 @@ void QuantizationParams::calculate_scale(const AABB& bbox) {
     // Maximum quantized value = (max_bound - min_bound) * scale = extent * scale
     // Constraint: extent * scale <= 32767
     // Reserve 10% headroom to avoid edge cases
-    constexpr float INT16_MAX_WITH_HEADROOM = 32767.0f * 0.9f;
+    constexpr float kInt16MaxWithHeadroom = 32767.0f * 0.9f;
 
     if (max_extent > 0.0f) {
-        scale_factor = INT16_MAX_WITH_HEADROOM / max_extent;
+        scale_factor = kInt16MaxWithHeadroom / max_extent;
     } else {
         // Fallback for degenerate bounding box
         scale_factor = 1000.0f; // 1 unit = 1mm
@@ -107,7 +105,6 @@ void QuantizationParams::calculate_scale(const AABB& bbox) {
 int16_t QuantizationParams::quantize(float value, float min_bound) const {
     float normalized = (value - min_bound) * scale_factor;
 
-    // Clamp to int16 range to prevent overflow
     normalized = std::max(-32768.0f, std::min(32767.0f, normalized));
 
     return static_cast<int16_t>(std::round(normalized));
@@ -130,9 +127,7 @@ glm::vec3 QuantizationParams::dequantize_vec3(const QuantizedVertex& qv) const {
                      dequantize(qv.z, min_bounds.z));
 }
 
-// ============================================================================
 // RibbonGeometry Implementation
-// ============================================================================
 
 RibbonGeometry::RibbonGeometry()
     : color_cache(std::make_unique<ColorCache>()), extrusion_triangle_count(0),
@@ -151,14 +146,12 @@ RibbonGeometry::RibbonGeometry(RibbonGeometry&& other) noexcept
       object_runs(std::move(other.object_runs)),
       layer_object_run_ranges(std::move(other.layer_object_run_ranges)),
       color_cache(std::move(other.color_cache)),
-      prepared_buffers(std::move(other.prepared_buffers)),
       extrusion_triangle_count(other.extrusion_triangle_count),
       travel_triangle_count(other.travel_triangle_count), quantization(other.quantization),
       layer_height_mm(other.layer_height_mm), moving_mesh(std::move(other.moving_mesh)) {}
 
 RibbonGeometry& RibbonGeometry::operator=(RibbonGeometry&& other) noexcept {
     if (this != &other) {
-        // Move data (unique_ptr handles cleanup automatically)
         vertices = std::move(other.vertices);
         indices = std::move(other.indices);
         strips = std::move(other.strips);
@@ -172,7 +165,6 @@ RibbonGeometry& RibbonGeometry::operator=(RibbonGeometry&& other) noexcept {
         layer_object_run_ranges = std::move(other.layer_object_run_ranges);
         max_layer_index = other.max_layer_index;
         color_cache = std::move(other.color_cache);
-        prepared_buffers = std::move(other.prepared_buffers);
         extrusion_triangle_count = other.extrusion_triangle_count;
         travel_triangle_count = other.travel_triangle_count;
         quantization = other.quantization;
@@ -186,7 +178,7 @@ void RibbonGeometry::expand_strips(size_t first_strip, size_t strip_count,
                                    PackedVertex* out) const {
     // Strip order: BL(0), BR(1), TL(2), TR(3)
     // Triangle 1: BL-BR-TL,  Triangle 2: BR-TR-TL
-    static constexpr int TRI_INDICES[6] = {0, 1, 2, 1, 3, 2};
+    static constexpr int kTriIndices[6] = {0, 1, 2, 1, 3, 2};
 
     for (size_t s = 0; s < strip_count; ++s) {
         const size_t strip_idx = first_strip + s;
@@ -196,9 +188,10 @@ void RibbonGeometry::expand_strips(size_t first_strip, size_t strip_count,
         // per strip rather than once per expanded vertex.
         uint8_t rgba[4];
         PackedVertex::encode_color(strip_color(strip_idx), rgba);
+        rgba[3] = strip_is_outer_wall(strip_idx) ? 255 : 0;
 
         for (int ti = 0; ti < 6; ++ti) {
-            const auto& vert = vertices[strip[static_cast<size_t>(TRI_INDICES[ti])]];
+            const auto& vert = vertices[strip[static_cast<size_t>(kTriIndices[ti])]];
 
             // Quantized coordinates go to the GPU as-is; the renderer folds the
             // dequantization into its matrices.
@@ -217,95 +210,6 @@ void RibbonGeometry::expand_strips(size_t first_strip, size_t strip_count,
             ++out;
         }
     }
-}
-
-void RibbonGeometry::prepare_interleaved_buffers() {
-    if (strips.empty() || vertices.empty()) {
-        return;
-    }
-
-    size_t num_layers = layer_strip_ranges.empty() ? 1 : layer_strip_ranges.size();
-    prepared_buffers.resize(num_layers);
-
-    constexpr size_t STRIDE = PackedVertex::stride();
-
-    for (size_t layer = 0; layer < num_layers; ++layer) {
-        size_t first_strip = 0;
-        size_t strip_count = strips.size();
-
-        if (!layer_strip_ranges.empty()) {
-            auto [fs, sc] = layer_strip_ranges[layer];
-            first_strip = fs;
-            strip_count = sc;
-        }
-
-        auto& prepared = prepared_buffers[layer];
-        if (strip_count == 0) {
-            prepared.vertex_count = 0;
-            continue;
-        }
-
-        size_t total_verts = strip_count * 6; // 2 triangles per strip
-        prepared.vertex_count = total_verts;
-        prepared.data.resize(total_verts * STRIDE);
-
-        expand_strips(first_strip, strip_count,
-                      reinterpret_cast<PackedVertex*>(prepared.data.data()));
-    }
-
-    spdlog::debug("[GCode Geometry] Prepared {} layer buffers for GPU upload", num_layers);
-}
-
-void RibbonGeometry::patch_prepared_buffer_colors() {
-    if (prepared_buffers.empty() || strips.empty() || vertices.empty()) {
-        return;
-    }
-
-    size_t num_layers = layer_strip_ranges.empty() ? 1 : layer_strip_ranges.size();
-    if (num_layers != prepared_buffers.size()) {
-        // Sizing drift — rebuild from scratch rather than risk a bad patch.
-        prepare_interleaved_buffers();
-        return;
-    }
-
-    // Same traversal order as expand_strips(), but rewrites only the color bytes
-    // in place rather than re-emitting whole vertices — the point is to avoid
-    // regenerating megabytes of buffer for a recolor. Any change to the vertex
-    // ordering in expand_strips() must be mirrored here. Color is per-strip, so
-    // the within-strip vertex permutation is irrelevant here: all 6 expanded
-    // vertices of a strip get the same bytes.
-
-    for (size_t layer = 0; layer < num_layers; ++layer) {
-        size_t first_strip = 0;
-        size_t strip_count = strips.size();
-        if (!layer_strip_ranges.empty()) {
-            auto [fs, sc] = layer_strip_ranges[layer];
-            first_strip = fs;
-            strip_count = sc;
-        }
-
-        auto& prepared = prepared_buffers[layer];
-        if (prepared.vertex_count != strip_count * 6) {
-            // Sizing drift on this layer — rebuild everything to be safe.
-            prepare_interleaved_buffers();
-            return;
-        }
-
-        auto* out = reinterpret_cast<PackedVertex*>(prepared.data.data());
-        for (size_t s = 0; s < strip_count; ++s) {
-            uint8_t rgba[4];
-            PackedVertex::encode_color(strip_color(first_strip + s), rgba);
-            for (int ti = 0; ti < 6; ++ti) {
-                out->color[0] = rgba[0];
-                out->color[1] = rgba[1];
-                out->color[2] = rgba[2];
-                out->color[3] = rgba[3];
-                ++out;
-            }
-        }
-    }
-
-    spdlog::debug("[GCode Geometry] Patched colors in {} prepared layer buffers", num_layers);
 }
 
 void RibbonGeometry::clear() {
@@ -331,11 +235,8 @@ void RibbonGeometry::clear() {
     object_runs.shrink_to_fit();
     layer_object_run_ranges.clear();
     layer_object_run_ranges.shrink_to_fit();
-    prepared_buffers.clear();
-    prepared_buffers.shrink_to_fit();
     max_layer_index = 0;
 
-    // Clear caches
     if (color_cache) {
         color_cache->clear();
     }
@@ -345,9 +246,7 @@ void RibbonGeometry::clear() {
     moving_mesh.reset();
 }
 
-// ============================================================================
 // RibbonGeometry Validation
-// ============================================================================
 
 void RibbonGeometry::validate() const {
     size_t issues = 0;
@@ -372,7 +271,6 @@ void RibbonGeometry::validate() const {
         }
     }
 
-    // Validate layer strip ranges are within bounds
     for (size_t layer = 0; layer < layer_strip_ranges.size(); ++layer) {
         auto [first, count] = layer_strip_ranges[layer];
         if (count == 0)
@@ -420,18 +318,16 @@ void RibbonGeometry::validate() const {
         ++issues;
     }
 
-    // Validate per-strip color palette indices (spot-check)
     size_t color_palette_size = color_palette.size();
     for (size_t i = 0; i < strip_color_index.size();
          i += std::max(size_t(1), strip_color_index.size() / 200)) {
-        if (strip_color_index[i] >= color_palette_size) {
+        if ((strip_color_index[i] & kStripColorMask) >= color_palette_size) {
             spdlog::warn("[GCode::Builder] Strip {} color_index {} >= palette size {}", i,
                          strip_color_index[i], color_palette_size);
             ++issues;
         }
     }
 
-    // Validate strip vertex indices are within bounds (spot-check)
     for (size_t i = 0; i < strips.size(); i += std::max(size_t(1), strips.size() / 200)) {
         for (uint32_t idx : strips[i]) {
             if (idx >= vertices.size()) {
@@ -452,9 +348,7 @@ void RibbonGeometry::validate() const {
     }
 }
 
-// ============================================================================
 // BuildStats Implementation
-// ============================================================================
 
 void GeometryBuilder::BuildStats::log() const {
     spdlog::info("[GCode::Builder] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
@@ -477,9 +371,7 @@ void GeometryBuilder::BuildStats::log() const {
     spdlog::info("[GCode::Builder] ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 }
 
-// ============================================================================
 // GeometryBuilder Implementation
-// ============================================================================
 
 GeometryBuilder::GeometryBuilder() {
     stats_ = {};
@@ -496,30 +388,28 @@ GeometryBuilder::GeometryBuilder() {
                  tube_sides_);
 }
 
-// ============================================================================
 // Palette Management
-// ============================================================================
 
 uint8_t GeometryBuilder::add_to_color_palette(RibbonGeometry& geometry, uint32_t color_rgb) {
-    // Check cache first (O(1) lookup)
     auto it = geometry.color_cache->find(color_rgb);
     if (it != geometry.color_cache->end()) {
-        return it->second; // Cache hit!
+        return it->second;
     }
 
-    // Not in cache - add to palette
-    if (geometry.color_palette.size() >= 256) {
+    constexpr size_t kPaletteCapacity = RibbonGeometry::kStripColorMask + 1;
+    if (geometry.color_palette.size() >= kPaletteCapacity) {
         static bool color_warned = false;
         if (!color_warned) {
-            spdlog::warn("[GCode Geometry] Color palette full (256 entries), reusing last entry");
+            spdlog::warn("[GCode Geometry] Color palette full ({} entries), reusing last entry",
+                         kPaletteCapacity);
             color_warned = true;
         }
-        return 255;
+        return static_cast<uint8_t>(kPaletteCapacity - 1);
     }
 
     uint8_t index = static_cast<uint8_t>(geometry.color_palette.size());
     geometry.color_palette.push_back(color_rgb);
-    (*geometry.color_cache)[color_rgb] = index; // Add to cache
+    (*geometry.color_cache)[color_rgb] = index;
 
     return index;
 }
@@ -559,20 +449,17 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     current_gcode_ = &gcode;
     const auto cancelled = [&should_cancel] { return should_cancel && should_cancel(); };
 
-    // Start timing
     auto build_start = std::chrono::high_resolution_clock::now();
 
     RibbonGeometry geometry;
-    stats_ = {}; // Reset statistics
+    stats_ = {};
     budget_exceeded_ = false;
 
-    // Apply budget tube_sides override if set
     if (budget_tube_sides_ > 0) {
         tube_sides_ = budget_tube_sides_;
         spdlog::info("[GCode::Builder] Budget override: tube_sides={}", tube_sides_);
     }
 
-    // Validate and apply options
     SimplificationOptions validated_opts = options;
     validated_opts.validate();
 
@@ -586,8 +473,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     // box drawn to the centre lines alone would quantize the surface out of
     // range. tube_half_diagonal() is the exact reach; kQuantBoundsSlack keeps the
     // historical margin on top of it, because under-expanding here wraps vertices
-    // while over-expanding costs only grid resolution. (The comment here used to
-    // claim a sqrt(2) factor while the code applied 1.5.)
+    // while over-expanding costs only grid resolution.
     const float max_tube_width = std::max(extrusion_width_mm_, travel_width_mm_);
     const float expansion_margin = tube_half_diagonal(max_tube_width) * kQuantBoundsSlack;
     AABB expanded_bbox = gcode.global_bounding_box;
@@ -610,7 +496,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     // counter existed (drawable_segments defaults to 0).
     all_segments.reserve(gcode.drawable_segments > 0 ? gcode.drawable_segments
                                                      : gcode.total_segments);
-    band_first_layer_ = band_layers_ > 1 ? first_print_layer(gcode) : 0;
+    band_first_layer_ = band_filter_ ? first_print_layer(gcode) : 0;
     for (size_t li = 0; li < gcode.layers.size(); ++li) {
         if (li % 64 == 0 && cancelled()) {
             spdlog::info("[GCode::Builder] Build cancelled during collection");
@@ -622,7 +508,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
             }
             ToolpathSegment stamped = seg;
             stamped.layer_index = static_cast<uint16_t>(li);
-            if (band_layers_ > 1 && band_height_layers(stamped) == 0) {
+            if (band_filter_ && band_height_layers(stamped) == 0) {
                 continue;
             }
             all_segments.push_back(stamped);
@@ -633,7 +519,6 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     spdlog::debug("[GCode::Builder] Collected {} total segments from {} layers",
                   all_segments.size(), gcode.layers.size());
 
-    // Pre-filter: Remove degenerate (zero-length) segments before simplification
     size_t degenerate_count = 0;
     all_segments.erase(std::remove_if(all_segments.begin(), all_segments.end(),
                                       [&degenerate_count](const ToolpathSegment& seg) {
@@ -697,7 +582,6 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     geometry.max_layer_index =
         gcode.layers.empty() ? 0 : static_cast<uint16_t>(gcode.layers.size() - 1);
 
-    // Initialize per-layer bounding boxes for frustum culling
     geometry.layer_bboxes.resize(gcode.layers.size());
 
     // Pre-size the output buffers: every extrusion segment emits exactly 5N vertices and
@@ -719,7 +603,10 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
         const size_t projected_bytes = vertex_count * sizeof(RibbonVertex) +
                                        strip_count * sizeof(decltype(geometry.strips)::value_type) +
                                        strip_count * sizeof(uint16_t) + // strip_layer_index
-                                       strip_count * sizeof(uint8_t);   // strip_color_index
+                                       strip_count * sizeof(uint8_t) +  // strip_color_index
+                                       // The VBOs each strip expands into, as the in-build
+                                       // check counts them (drawn_memory_usage()).
+                                       strip_count * GeometryBudgetManager::kUploadBytesPerStrip;
 
         if (budget_limit_bytes_ == 0 || projected_bytes <= budget_limit_bytes_) {
             geometry.vertices.reserve(vertex_count);
@@ -767,15 +654,17 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
         // Progressive budget check
         if (budget_limit_bytes_ > 0) {
             segments_since_budget_check++;
-            if (segments_since_budget_check >= GeometryBudgetManager::CHECK_INTERVAL_SEGMENTS) {
+            if (segments_since_budget_check >= GeometryBudgetManager::kCheckIntervalSegments) {
                 segments_since_budget_check = 0;
                 if (cancelled()) {
                     spdlog::info("[GCode::Builder] Build cancelled during emission");
                     return {};
                 }
-                size_t current_mem = geometry.memory_usage();
+                // The VBOs every strip so far expands into are part of what
+                // this build will cost.
+                size_t current_mem = geometry.drawn_memory_usage();
                 float threshold = static_cast<float>(budget_limit_bytes_) *
-                                  GeometryBudgetManager::BUDGET_THRESHOLD;
+                                  GeometryBudgetManager::kBudgetThreshold;
                 if (static_cast<float>(current_mem) > threshold) {
                     spdlog::warn("[GCode::Builder] Budget exceeded: {}MB / {}MB at segment {}/{}",
                                  current_mem / (1024 * 1024), budget_limit_bytes_ / (1024 * 1024),
@@ -785,7 +674,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
                 }
 
                 // System memory check (less frequent, only at CHECK_INTERVAL boundaries)
-                if (i > 0 && i % GeometryBudgetManager::SYSTEM_CHECK_INTERVAL_SEGMENTS == 0) {
+                if (i > 0 && i % GeometryBudgetManager::kSystemCheckIntervalSegments == 0) {
                     GeometryBudgetManager budget_mgr;
                     if (budget_mgr.is_system_memory_critical()) {
                         spdlog::error("[GCode::Builder] System memory critical — aborting build");
@@ -813,7 +702,6 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
             layer_bbox.expand(segment.end + expand_vec);
         }
 
-        // Check if we can share vertices with previous segment
         bool can_share = false;
         if (prev_end_cap.has_value()) {
             // Segments must connect spatially (within epsilon) and be same type
@@ -823,14 +711,11 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
                         (segment.is_extrusion == simplified[i - 1].is_extrusion);
         }
 
-        // Track strip count before generating geometry
         size_t strips_before = geometry.strips.size();
 
-        // Generate geometry, reusing previous end cap if segments connect
         TubeCap end_cap = generate_ribbon_vertices(segment, geometry, quant_params_,
                                                    can_share ? prev_end_cap : std::nullopt);
 
-        // Track which strips belong to which layer
         size_t strips_after = geometry.strips.size();
         for (size_t s = strips_before; s < strips_after; ++s) {
             geometry.strip_layer_index.push_back(layer_idx);
@@ -867,13 +752,13 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
                 }
             }
             if (!extended) {
-                if (pending_runs.size() >= MAX_OBJECT_RUNS) {
+                if (pending_runs.size() >= kMaxObjectRuns) {
                     // Past the ceiling the side table stops being cheap relative to
                     // the geometry it indexes. Drop it entirely and let the renderer
-                    // behave exactly as it did before runs existed.
+                    // behave as it does for a file without object runs.
                     spdlog::debug("[GCode::Builder] Object runs exceed {} — abandoning run "
                                   "collection (3D selection silhouette disabled for this file)",
-                                  MAX_OBJECT_RUNS);
+                                  kMaxObjectRuns);
                     pending_runs.clear();
                     pending_runs.shrink_to_fit();
                     runs_abandoned = true;
@@ -884,7 +769,6 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
             }
         }
 
-        // Store for next iteration
         prev_end_cap = end_cap;
         prev_end_pos = segment.end;
     }
@@ -899,8 +783,6 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     // ->clear() would keep the bucket arrays alive for the lifetime of the geometry.
     geometry.color_cache.reset();
 
-    // Build layer_strip_ranges from accumulated data
-    // Initialize with empty ranges for all layers
     geometry.layer_strip_ranges.resize(gcode.layers.size(), {0, 0});
     size_t non_contiguous_layers = 0;
     for (size_t layer_idx = 0; layer_idx < layer_count; ++layer_idx) {
@@ -962,9 +844,9 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
             size_t remaining = pr.strip_count * 6;
             while (remaining > 0) {
                 // Split rather than truncate: vertex_count is uint16, and
-                // MAX_RUN_VERTICES keeps every piece strip-aligned.
-                const size_t chunk = std::min<size_t>(remaining, MAX_RUN_VERTICES);
-                if (geometry.object_runs.size() >= MAX_OBJECT_RUNS) {
+                // kMaxRunVertices keeps every piece strip-aligned.
+                const size_t chunk = std::min<size_t>(remaining, kMaxRunVertices);
+                if (geometry.object_runs.size() >= kMaxObjectRuns) {
                     overflowed = true;
                     break;
                 }
@@ -987,7 +869,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
             if (overflowed) {
                 spdlog::debug("[GCode::Builder] Object runs exceed {} after splitting — "
                               "abandoning run collection",
-                              MAX_OBJECT_RUNS);
+                              kMaxObjectRuns);
             }
             geometry.object_runs.clear();
             geometry.object_runs.shrink_to_fit();
@@ -1003,13 +885,10 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
         }
     }
 
-    // Store quantization parameters for dequantization during rendering
     geometry.quantization = quant_params_;
 
-    // Store layer height for Z-offset calculations during LOD rendering
     geometry.layer_height_mm = layer_height_mm_;
 
-    // Update final statistics
     stats_.vertices_generated = geometry.vertices.size();
     // Each TriangleStrip has 4 indices forming 2 triangles
     stats_.triangles_generated = geometry.strips.size() * 2;
@@ -1017,10 +896,8 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
 
     stats_.log();
 
-    // Validate geometry integrity before returning
     geometry.validate();
 
-    // End timing
     auto build_end = std::chrono::high_resolution_clock::now();
     auto build_duration =
         std::chrono::duration_cast<std::chrono::milliseconds>(build_end - build_start);
@@ -1030,9 +907,7 @@ RibbonGeometry GeometryBuilder::build(const ParsedGCodeFile& gcode,
     return geometry;
 }
 
-// ============================================================================
 // Segment Simplification
-// ============================================================================
 
 std::vector<ToolpathSegment>
 GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
@@ -1045,7 +920,6 @@ GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
     std::vector<ToolpathSegment> simplified;
     simplified.reserve(segments.size()); // Upper bound
 
-    // Start with first segment
     ToolpathSegment current = segments[0];
 
     for (size_t i = 1; i < segments.size(); ++i) {
@@ -1067,8 +941,7 @@ GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
         bool same_object = (current.object_name_index == next.object_name_index);
         bool same_width = (std::abs(current.width - next.width) < 0.001f);
         // A band-tall shell and a one-layer skin must not become one tube.
-        bool same_height =
-            band_layers_ <= 1 || band_height_layers(current) == band_height_layers(next);
+        bool same_height = !band_filter_ || band_height_layers(current) == band_height_layers(next);
 
         if (same_type && same_layer && endpoints_connect && same_object && same_width &&
             same_height) {
@@ -1091,12 +964,10 @@ GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
             }
 
             if (direction_ok) {
-                // Check if current.start, current.end, next.end are collinear
                 bool collinear =
                     are_collinear(current.start, current.end, next.end, options.tolerance_mm);
 
                 if (collinear) {
-                    // Merge: extend current segment to end at next.end
                     current.end = next.end;
                     current.extrusion_amount += next.extrusion_amount;
                     continue; // Skip adding next to simplified list
@@ -1104,12 +975,10 @@ GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
             }
         }
 
-        // Cannot merge - save current and start new segment
         simplified.push_back(current);
         current = next;
     }
 
-    // Add final segment
     simplified.push_back(current);
 
     // The reserve above is a worst-case upper bound; give back the unused tail.
@@ -1120,10 +989,8 @@ GeometryBuilder::simplify_segments(const std::vector<ToolpathSegment>& segments,
 
 bool GeometryBuilder::are_collinear(const glm::vec3& p1, const glm::vec3& p2, const glm::vec3& p3,
                                     float tolerance) const {
-    // Vector from p1 to p2
     glm::vec3 v1 = p2 - p1;
 
-    // Vector from p1 to p3
     glm::vec3 v2 = p3 - p1;
 
     // If either vector is nearly zero-length, points are effectively same point
@@ -1146,9 +1013,7 @@ bool GeometryBuilder::are_collinear(const glm::vec3& p1, const glm::vec3& p2, co
     return distance <= tolerance;
 }
 
-// ============================================================================
 // Ribbon Geometry Generation
-// ============================================================================
 
 GeometryBuilder::TubeCap
 GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, RibbonGeometry& geometry,
@@ -1156,7 +1021,6 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
                                           std::optional<TubeCap> prev_start_cap) {
     const int N = tube_sides_;
 
-    // Determine tube dimensions
     float width;
     if (segment.is_extrusion && segment.width >= 0.1f && segment.width <= 2.0f) {
         width = segment.width;
@@ -1167,10 +1031,9 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
 
     const float half_width = width * 0.5f;
     // A band tube is band_layers_ layer heights tall; every other tube one.
-    const int height_layers = band_layers_ > 1 ? band_height_layers(segment) : 1;
+    const int height_layers = band_filter_ ? band_height_layers(segment) : 1;
     const float half_height = layer_height_mm_ * 0.5f * static_cast<float>(height_layers);
 
-    // Calculate direction and perpendicular vectors
     const glm::vec3 dir = glm::normalize(segment.end - segment.start);
     const glm::vec3 up(0.0f, 0.0f, 1.0f);
     glm::vec3 right = glm::cross(dir, up);
@@ -1184,7 +1047,6 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
     // OrcaSlicer: up = right.cross(dir), NOT cross(dir, up)!
     const glm::vec3 perp_up = glm::normalize(glm::cross(right, dir));
 
-    // Compute color
     uint32_t rgb = compute_segment_color(segment);
 
     uint8_t color_idx = add_to_color_palette(geometry, rgb);
@@ -1195,20 +1057,18 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
         geometry.tool_palette_map[tool_idx] = color_idx;
     }
 
-    // Face colors: one color per face (N faces total)
     std::vector<uint8_t> face_colors(static_cast<size_t>(N), color_idx);
 
     if (debug_face_colors_) {
-        // Cycle through 4 debug colors for N faces
-        constexpr uint32_t DEBUG_COLORS[] = {
-            DebugColors::TOP,    // Red
-            DebugColors::RIGHT,  // Yellow
-            DebugColors::BOTTOM, // Blue
-            DebugColors::LEFT    // Green
+        constexpr uint32_t kDebugColors[] = {
+            debug_colors::TOP,    // Red
+            debug_colors::RIGHT,  // Yellow
+            debug_colors::BOTTOM, // Blue
+            debug_colors::LEFT    // Green
         };
 
         for (int i = 0; i < N; i++) {
-            uint32_t color = DEBUG_COLORS[i % 4]; // Cycle: R,Y,B,G,R,Y,B,G,...
+            uint32_t color = kDebugColors[i % 4];
             face_colors[static_cast<size_t>(i)] = add_to_color_palette(geometry, color);
         }
 
@@ -1231,7 +1091,6 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
     const glm::vec3 prev_pos = segment.start + centre_offset * perp_up;
     const glm::vec3 curr_pos = segment.end + centre_offset * perp_up;
 
-    // Generate N vertex offsets for tube cross-section
     std::vector<glm::vec3> vertex_offsets(static_cast<size_t>(N));
 
     if (N == 4) {
@@ -1252,15 +1111,20 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
         }
     }
 
-    // Per-vertex normals derived from vertex offset direction (smooth shading)
+    // Smooth per-vertex normals: the gradient of the ellipse through the half
+    // axes, which is the surface normal there. A bead is far wider than tall,
+    // so the direction out from its centre would tilt the top surface near
+    // flat and shade the seams between lines black.
+    const float inv_w2 = 1.0f / (half_width * half_width);
+    const float inv_h2 = 1.0f / (half_height * half_height);
     std::vector<glm::vec3> vertex_normals(static_cast<size_t>(N));
     for (int i = 0; i < N; i++) {
-        float len = glm::length(vertex_offsets[static_cast<size_t>(i)]);
-        if (len > 1e-6f) {
-            vertex_normals[static_cast<size_t>(i)] = vertex_offsets[static_cast<size_t>(i)] / len;
-        } else {
-            vertex_normals[static_cast<size_t>(i)] = glm::vec3(0.0f, 0.0f, 1.0f);
-        }
+        const glm::vec3& offset = vertex_offsets[static_cast<size_t>(i)];
+        const glm::vec3 gradient =
+            glm::dot(offset, right) * inv_w2 * right + glm::dot(offset, perp_up) * inv_h2 * perp_up;
+        const float len = glm::length(gradient);
+        vertex_normals[static_cast<size_t>(i)] =
+            len > 1e-6f ? gradient / len : glm::vec3(0.0f, 0.0f, 1.0f);
     }
 
     // Octahedral-encode the per-vertex normals once per segment. RibbonVertex stores
@@ -1275,21 +1139,26 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
     std::array<int8_t, 2> cap_normal_enc{};
     PackedVertex::encode_normal(-dir, cap_normal_enc.data());
 
-    // Phase 3: N-based vertex generation (replaces hardcoded N=4 logic)
     uint32_t idx_start = static_cast<uint32_t>(geometry.vertices.size());
     bool is_first_segment = !prev_start_cap.has_value();
+
+    // Outer walls carry the rim light that outlines a dark part; the flanks of
+    // lines inside a surface would alias it into streaks.
+    if (!debug_face_colors_ && is_outer_wall(segment.feature_type)) {
+        for (auto& fc : face_colors) {
+            fc |= RibbonGeometry::kOuterWallStripFlag;
+        }
+    }
 
     // Declared out here because the start-cap *strips* below need the same color.
     uint8_t start_cap_color_idx = 0;
 
     // ========== START CAP VERTICES (first segment only) ==========
     if (is_first_segment) {
-        // Use unique START_CAP color for debug visualization
         start_cap_color_idx = debug_face_colors_
-                                  ? add_to_color_palette(geometry, DebugColors::START_CAP)
-                                  : face_colors[0]; // Use first face color if not debugging
+                                  ? add_to_color_palette(geometry, debug_colors::kStartCap)
+                                  : face_colors[0];
 
-        // Generate N start cap vertices
         for (int i = 0; i < N; i++) {
             glm::vec3 pos = prev_pos + vertex_offsets[static_cast<size_t>(i)];
             geometry.vertices.push_back({
@@ -1339,13 +1208,11 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
     TubeCap end_cap(static_cast<size_t>(N));
     uint32_t end_cap_base = idx_start - static_cast<uint32_t>(2 * N);
     for (int i = 0; i < N; i++) {
-        // Track first vertex of each face (vertex i)
         end_cap[static_cast<size_t>(i)] = end_cap_base + static_cast<uint32_t>(2 * i);
     }
 
-    // ========== TRIANGLE STRIPS GENERATION (Phase 4: N-based) ==========
+    // Triangle strips for the N-sided tube
 
-    // Calculate vertex base indices
     uint32_t base, start_cap_base = 0, prev_faces_base, curr_faces_base;
 
     if (is_first_segment) {
@@ -1396,11 +1263,10 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
     // ========== END CAP VERTICES ==========
     // Create N new vertices at the SAME POSITIONS as end_cap vertices but with axial normals
     uint8_t end_cap_color_idx =
-        debug_face_colors_ ? add_to_color_palette(geometry, DebugColors::END_CAP) : face_colors[0];
+        debug_face_colors_ ? add_to_color_palette(geometry, debug_colors::kEndCap) : face_colors[0];
 
     uint32_t idx_end_cap_start = idx_start;
 
-    // Create N end cap vertices with axial normals
     for (int i = 0; i < N; i++) {
         uint32_t src_idx = end_cap[static_cast<size_t>(i)];
         if (src_idx >= geometry.vertices.size()) {
@@ -1447,11 +1313,8 @@ GeometryBuilder::generate_ribbon_vertices(const ToolpathSegment& segment, Ribbon
 }
 
 glm::vec3 GeometryBuilder::compute_perpendicular(const glm::vec3& direction, float width) const {
-    // Define "up" vector (Z-axis)
     glm::vec3 up(0.0f, 0.0f, 1.0f);
 
-    // Compute perpendicular in XY plane
-    // perpendicular = cross(direction, up)
     glm::vec3 perp = glm::cross(direction, up);
 
     // If direction is vertical (parallel to up), cross product will be zero
@@ -1467,10 +1330,8 @@ glm::vec3 GeometryBuilder::compute_perpendicular(const glm::vec3& direction, flo
 
 void GeometryBuilder::set_filament_color(const std::string& hex_color) {
     // Same parser as every other color decision: it owns the '#'/0x prefixes,
-    // the accepted digit counts, and the #RRGGBBAA alpha drop. The hand-rolled
-    // strtol this replaced read an 8-digit token one byte to the left, and
-    // turned any unparseable string into 0 - painting the model black rather
-    // than reporting a bad color. An unusable color now keeps the current one.
+    // the accepted digit counts, and the #RRGGBBAA alpha drop. An unusable color
+    // keeps the current one rather than painting the model black.
     uint32_t rgb = 0;
     if (!helix::parse_hex_color(hex_color.c_str(), rgb)) {
         spdlog::warn("[GCode Geometry] Unusable filament color '{}' - keeping current", hex_color);

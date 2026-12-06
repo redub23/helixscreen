@@ -29,10 +29,12 @@ class InputSettingsManager {
   public:
     static InputSettingsManager& instance();
 
-    /// Default scroll momentum decay; see helix::input_defaults::SCROLL_THROW.
-    static constexpr int DEFAULT_SCROLL_THROW = helix::input_defaults::SCROLL_THROW;
+    /// The static PersistedSetting table this manager is built from.
+    static settings::TableView persisted_table();
 
-    // Non-copyable
+    /// Default scroll momentum decay; see helix::input_defaults::kScrollThrow.
+    static constexpr int kDefaultScrollThrow = helix::input_defaults::kScrollThrow;
+
     InputSettingsManager(const InputSettingsManager&) = delete;
     InputSettingsManager& operator=(const InputSettingsManager&) = delete;
 
@@ -42,9 +44,7 @@ class InputSettingsManager {
     /** @brief Deinitialize LVGL subjects (called by StaticSubjectRegistry) */
     void deinit_subjects();
 
-    // =========================================================================
     // GETTERS / SETTERS
-    // =========================================================================
 
     /** @brief Momentum decay rate (5-50, higher = faster decay), applied live to every pointer. */
     int get_scroll_throw() const {
@@ -114,9 +114,7 @@ class InputSettingsManager {
         restart_pending_ = false;
     }
 
-    // =========================================================================
     // SUBJECT ACCESSORS (for XML binding)
-    // =========================================================================
 
     /** @brief Scroll throw subject (integer: 5-50) */
     lv_subject_t* subject_scroll_throw() {
@@ -152,6 +150,11 @@ class InputSettingsManager {
     lv_subject_t* subject_keypad_layout() {
         return settings_.subject(Key::KeypadLayout);
     }
+
+    /// Give one pointer device the scroll throw, scroll limit and long-press time
+    /// the settings hold. A pointer created after the settings applied (the ctl
+    /// and screen-server pointer) calls this so its holds time like a finger's.
+    void apply_to_pointer(lv_indev_t* indev) const;
 
   private:
     InputSettingsManager();

@@ -5,7 +5,8 @@
 #include "ui_toast_manager.h"
 
 #include "i_moonraker_client.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "json_utils.h"
+#include "lvgl.h"
 #include "moonraker_error.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -18,7 +19,7 @@ namespace {
 
 /// Handler key for register/unregister. One key across every provider's
 /// notification - they all land in the same handler.
-constexpr const char* NOTIFY_HANDLER_NAME = "lan_client_auth";
+constexpr const char* kNotifyHandlerName = "lan_client_auth";
 
 } // namespace
 
@@ -34,7 +35,7 @@ LanClientAuthRouter::LanClientAuthRouter(IMoonrakerClient* client) : client_(cli
     // from the WebSocket thread would be the invariant-1 crash.
     for (const std::string& method : lan_auth::notification_methods()) {
         client_->register_method_callback(
-            method, NOTIFY_HANDLER_NAME,
+            method, kNotifyHandlerName,
             lifetime_.bg_cb(
                 "LanClientAuthRouter::on_request",
                 [this, method](const nlohmann::json& msg) { on_request(method, msg); }));
@@ -60,7 +61,7 @@ LanClientAuthRouter::~LanClientAuthRouter() {
         return;
     }
     for (const std::string& method : lan_auth::notification_methods()) {
-        client_->unregister_method_callback(method, NOTIFY_HANDLER_NAME);
+        client_->unregister_method_callback(method, kNotifyHandlerName);
     }
 }
 
@@ -74,15 +75,16 @@ std::string LanClientAuthRouter::describe_request(const lan_auth::PendingRequest
 }
 
 std::string LanClientAuthRouter::decision_state(const nlohmann::json& response) {
-    if (!response.contains("result") || !response["result"].is_object()) {
+    const nlohmann::json* result_obj = helix::json_util::find_object(response, "result");
+    if (!result_obj) {
         return {};
     }
-    const auto& result = response["result"];
-    auto it = result.find("state");
-    if (it == result.end() || !it->is_string()) {
+    const auto& result = *result_obj;
+    const auto it = helix::json_util::read_field<std::string>(result, "state");
+    if (!it) {
         return {};
     }
-    return it->get<std::string>();
+    return *it;
 }
 
 bool LanClientAuthRouter::decision_succeeded(const nlohmann::json& response) {
@@ -116,8 +118,8 @@ void LanClientAuthRouter::on_request(const std::string& method, const nlohmann::
     if (lan_auth::suppressed_by_denial(req->client_id, denied_clients_,
                                        std::chrono::steady_clock::now())) {
         // A denied client never enters the firmware's registry, so each of its
-        // reconnects files a fresh request. Dropping it here is the whole fix;
-        // the log line is the only trace the client ever see from us.
+        // reconnects files a fresh request. Dropping it here is what keeps the
+        // prompt from returning; the log line is the only trace the client sees.
         spdlog::info("[LanAuth] dropping request from {} - denied within the suppression window",
                      req->client_id);
         return;

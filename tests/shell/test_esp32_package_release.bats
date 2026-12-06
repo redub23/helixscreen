@@ -20,7 +20,12 @@ setup() {
         > "$BUILD/flash_args"
     echo boot > "$BUILD/bootloader/bootloader.bin"
     echo app > "$BUILD/app.bin"
+    echo ota-storage > "$BUILD/storage_frogfs.bin"
+    # The app image carries the hash of the storage image it was built with.
+    printf 'ota-app\0%s\0' "$(sha256sum "$BUILD/storage_frogfs.bin" | cut -d' ' -f1)" \
+        > "$BUILD/helixscreen_esp32.bin"
     echo table > "$BUILD/partition_table/partition-table.bin"
+    echo '{"format": 1, "tokens": {"0": "boot {}"}}' > "$BUILD/helixscreen_esp32.logtok.json"
     printf 'nvs,      data, nvs,     0x9000,   0x6000,\ncfg,      data, spiffs,  0x1000,   0x20000,\n' \
         > "$FW/partitions.csv"
 
@@ -45,13 +50,62 @@ EOF
     [ "$status" -eq 0 ] || fail "$output"
     local d=helixscreen-esp32-ktouch-v1.2.3 f
     for f in helixscreen-esp32-ktouch-factory.bin flash_args README.txt app.bin \
-             bootloader/bootloader.bin partition_table/partition-table.bin; do
+             bootloader/bootloader.bin partition_table/partition-table.bin \
+             helixscreen-esp32-ktouch-logtok.json; do
         grep -qx "$d/$f" <<<"$output" || fail "missing $d/$f in:"$'\n'"$output"
     done
 
     run unzip -p "$OUT/helixscreen-esp32-ktouch-v1.2.3.zip" "$d/README.txt"
     [[ "$output" == *"write_flash 0x0 helixscreen-esp32-ktouch-factory.bin"* ]] || fail "$output"
     [[ "$output" == *"write_flash @flash_args"* ]] || fail "$output"
+    [[ "$output" == *"detokenize_log.py helixscreen-esp32-ktouch-logtok.json"* ]] || fail "$output"
+}
+
+@test "the app and storage images are published beside the zip under the release's names" {
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" v1.2.3 "$BUILD" "$OUT"
+    [ "$status" -eq 0 ] || fail "$output"
+    cmp "$BUILD/helixscreen_esp32.bin" "$OUT/helixscreen-esp32-ktouch-app-v1.2.3.bin" ||
+        fail "app image not published"
+    cmp "$BUILD/storage_frogfs.bin" "$OUT/helixscreen-esp32-ktouch-storage-v1.2.3.bin" ||
+        fail "storage image not published"
+}
+
+@test "this tree's own release tag packages only a release build" {
+    local tag
+    tag="v$(head -n1 VERSION.txt | tr -d '[:space:]')"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" "$tag" "$BUILD" "$OUT"
+    [ "$status" -ne 0 ] || fail "packaged a build with no release marker: $output"
+    [[ "$output" == *"not built as a release"* ]] || fail "$output"
+
+    echo 0 > "$BUILD/helix_release_build"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" "$tag" "$BUILD" "$OUT"
+    [ "$status" -ne 0 ] || fail "packaged a dev build as $tag: $output"
+
+    echo 1 > "$BUILD/helix_release_build"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" "$tag" "$BUILD" "$OUT"
+    [ "$status" -eq 0 ] || fail "$output"
+}
+
+@test "a storage image other than the one the app was built with is refused" {
+    echo repacked-storage > "$BUILD/storage_frogfs.bin"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" v1.2.3 "$BUILD" "$OUT"
+    [ "$status" -ne 0 ] || fail "packaged assets the app does not match: $output"
+    [[ "$output" == *"was not built with storage_frogfs.bin"* ]] || fail "$output"
+    [ ! -e "$OUT/helixscreen-esp32-ktouch-storage-v1.2.3.bin" ] || fail "storage image published anyway"
+}
+
+@test "a build without its token database is refused" {
+    rm "$BUILD/helixscreen_esp32.logtok.json"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" v1.2.3 "$BUILD" "$OUT"
+    [ "$status" -ne 0 ] || fail "packaged a build with no token database: $output"
+    [[ "$output" == *"logtok.json"* ]] || fail "$output"
+}
+
+@test "a build whose token database is empty is refused" {
+    echo '{"format": 1, "tokens": {}}' > "$BUILD/helixscreen_esp32.logtok.json"
+    PYTHON="$FAKE_PY" FAKE_FACTORY_BYTES=4096 run bash "$SCRIPT" v1.2.3 "$BUILD" "$OUT"
+    [ "$status" -ne 0 ] || fail "packaged an empty token database: $output"
+    [[ "$output" == *"no tokens"* ]] || fail "$output"
 }
 
 @test "a factory image reaching the cfg partition is refused" {

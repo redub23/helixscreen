@@ -13,10 +13,15 @@
  * tests are done as integration tests with the actual application.
  */
 
-#include "ui_observer_guard.h"
-
 #include "../../lvgl_test_fixture.h"
-#include "observer_factory.h"
+#include "../../test_helpers/ams_state_test_access.h"
+#include "ams_state.h"
+#include "core/observer_factory.h"
+#include "core/observer_guard.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
+#include "filament_sensor_manager.h"
+#include "helix-xml/src/xml/lv_xml.h"
 #include "runtime_config.h"
 #include "settings_manager.h"
 #include "subject_initializer.h"
@@ -136,8 +141,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "ObserverGuard RAII removes observer on destru
     // Test that ObserverGuard properly removes observers when going out of scope
     // This verifies the RAII pattern used by SubjectInitializer
 
-    lv_subject_t subject;
-    lv_subject_init_int(&subject, 0);
+    helix::Subject subject;
+    subject.init_int(0);
 
     std::atomic<int> callback_count{0};
 
@@ -182,8 +187,6 @@ TEST_CASE_METHOD(LVGLTestFixture, "ObserverGuard RAII removes observer on destru
     lv_subject_set_int(&subject, 300);
     process_lvgl(10);
     REQUIRE(callback_count.load() == 0); // Still no callback
-
-    lv_subject_deinit(&subject);
 }
 
 TEST_CASE_METHOD(LVGLTestFixture, "ObserverGuard move semantics transfer ownership",
@@ -191,8 +194,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "ObserverGuard move semantics transfer ownersh
     // Test that move assignment properly transfers observer ownership
     // Important for SubjectInitializer which stores guards in member variables
 
-    lv_subject_t subject;
-    lv_subject_init_int(&subject, 0);
+    helix::Subject subject;
+    subject.init_int(0);
 
     std::atomic<int> callback_count{0};
 
@@ -237,8 +240,6 @@ TEST_CASE_METHOD(LVGLTestFixture, "ObserverGuard move semantics transfer ownersh
     lv_subject_set_int(&subject, 100);
     process_lvgl(10);
     REQUIRE(callback_count.load() == 0); // No callback after reset
-
-    lv_subject_deinit(&subject);
 }
 
 // Panels built by init_panels() observe the language subject from their
@@ -253,4 +254,36 @@ TEST_CASE_METHOD(LVGLTestFixture, "Settings subjects are live once core and stat
     subjects.init_core_and_state();
 
     CHECK(settings.are_subjects_initialized());
+}
+
+// The clog meter's motion-sensor fallback re-syncs on FilamentSensorManager's
+// motion signature, whose subject only exists once the sensor managers have
+// initialised, so the wiring belongs to the initializer (#1823).
+TEST_CASE_METHOD(LVGLTestFixture, "Core and state init wires the clog meter to the motion sensors",
+                 "[application][subjects][motion][1823]") {
+    auto& ams = helix::AmsState::instance();
+    auto& sensors = helix::FilamentSensorManager::instance();
+    sensors.init_subjects();
+    lv_subject_t* signature = sensors.get_motion_signature_subject();
+    helix::AmsStateTestAccess::remove_motion_sensor_observer(ams);
+    const uint32_t before = lv_ll_get_len(&signature->subs_ll);
+
+    SubjectInitializer subjects;
+    subjects.init_core_and_state();
+
+    CHECK(lv_ll_get_len(&signature->subs_ll) == before + 1);
+}
+
+// Settings > Display and the setup wizard create the screensaver row from XML that binds
+// these subjects by name, before anything has published this board's saver list.
+TEST_CASE_METHOD(LVGLTestFixture, "Core and state init registers the screensaver row's subjects",
+                 "[application][subjects][screensaver]") {
+    StaticSubjectRegistry::instance().deinit_one("ScreensaverRow");
+    REQUIRE(lv_xml_get_subject(nullptr, "settings_screensaver_options") == nullptr);
+
+    SubjectInitializer subjects;
+    subjects.init_core_and_state();
+
+    CHECK(lv_xml_get_subject(nullptr, "settings_screensaver_options") != nullptr);
+    CHECK(lv_xml_get_subject(nullptr, "settings_screensaver_index") != nullptr);
 }

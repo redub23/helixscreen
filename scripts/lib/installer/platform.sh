@@ -404,6 +404,44 @@ detect_platform() {
     echo "unsupported"
 }
 
+# The platform an in-app update names for a host detection calls unsupported.
+# A host the running build already runs on is one that build installs on, even
+# with none of the markers detect_platform looks for (an Arch Linux ARM tablet
+# has no Debian os-release line, no dpkg and no SBC home). The running app
+# hands its build key in HELIX_APP_PLATFORM; an app too old to do that still
+# says HELIX_SELF_UPDATE=1, and then the --local package names its own build
+# (package_build_platform: its release_info.json, checked against its binary).
+# main() asks only after detection found nothing: an Artillery M1 runs the pi
+# build but needs the m1 hooks. Only the generic-host builds are taken, and
+# only on a CPU that runs them; a device platform (ad5m, k1, cc1, ...) needs
+# its firmware's paths, which only detection can find.
+#
+# Args: arch
+# Echoes "<platform> <where it came from>" for a hint this installer takes,
+# "- <why>" for one it refuses, and nothing when there is no hint. Logs
+# nothing: it runs in a subshell, whose log lines would be lost.
+platform_hint() {
+    local arch=$1 hint source
+    if [ -n "${HELIX_APP_PLATFORM:-}" ]; then
+        hint=$HELIX_APP_PLATFORM
+        source="the running HelixScreen"
+    elif _is_self_update && [ -n "${local_tarball:-}" ]; then
+        hint=$(package_build_platform "$local_tarball") || hint=""
+        source="the update package"
+        [ -n "$hint" ] || return 0
+    else
+        return 0
+    fi
+    case "$hint:$arch" in
+        pi:aarch64 | pi32:aarch64 | pi32:armv7l | x86:x86_64 | x86-desktop:x86_64)
+            echo "$hint $source"
+            ;;
+        *)
+            echo "- $source names $hint, which this installer does not install on $arch"
+            ;;
+    esac
+}
+
 # Map a detected platform to the platform key used for release downloads.
 #
 # Most platforms are 1:1 (pi → pi, ad5m → ad5m, …). The exception is platforms
@@ -449,16 +487,15 @@ get_download_platform() {
 # no asset matches it falls back to the alphabetically-first release asset — a
 # .sym debug file — then dies with "File is not a zip file"
 # (prestonbrown/helixscreen#993). This must also agree with
-# helix::platform::current_key() (src/system/platform_table.cpp);
+# helix::platform::current_key() (src/platform/platform_table.cpp);
 # tests/shell/test_update_platform_coverage.bats enforces the agreement.
 #
 # Convention: a platform's asset is helixscreen-<platform>.zip. The borrows:
 # m1 -> pi/pi32 by userspace bitness (get_download_platform), and the MIPS board
 # spellings -> the unified mips asset, mapped right here because
 # get_download_platform names fresh-install downloads by board. ONE static
-# binary serves the Creality K1 series and the FlashForge AD5X; k1, ad5x and
-# the k1-dynamic dev/debug variant (not built by the release matrix) all ride
-# helixscreen-mips.zip. release-mips also publishes identical-content
+# binary serves the Creality K1 series and the FlashForge AD5X; k1 and ad5x
+# both ride helixscreen-mips.zip. release-mips also publishes identical-content
 # helixscreen-k1.zip / -ad5x.zip aliases so already-deployed binaries that
 # compute those names still find an update.
 #
@@ -466,9 +503,19 @@ get_download_platform() {
 # Echoes: release asset filename, e.g. helixscreen-pi.zip
 helix_self_update_asset() {
     case "$1" in
-        k1|ad5x|k1-dynamic) echo "helixscreen-mips.zip" ;;
-        *)          echo "helixscreen-$(get_download_platform "$1").zip" ;;
+        k1|ad5x) echo "helixscreen-mips.zip" ;;
+        *)       echo "helixscreen-$(get_download_platform "$1").zip" ;;
     esac
+}
+
+# True when platform @1's zip is the first asset of every release, so a
+# Moonraker without asset_name support (zip_deploy.py, before v0.10.0), which
+# downloads assets[0] whatever release_info.json names, still gets the right
+# archive (#993, #2147). GitHub lists assets sorted by name, and releases carry
+# no .tar.gz assets, so helixscreen-ad5m.zip sorts first; the release workflow
+# fails a release where it does not.
+helix_zip_is_first_release_asset() {
+    [ "${1:-}" = "ad5m" ]
 }
 
 # Mod-host (FlashForge AD5X) preflight: refuse to run outside the ZMOD chroot.
@@ -537,6 +584,7 @@ ad5x_check_chroot_context() {
 #   4. Well-known users: biqu, pi, mks
 #   5. Fallback: root
 # Sets: KLIPPER_USER, KLIPPER_HOME
+# KLIPPER_HOMES_ROOT is the test seam for /home; nothing on a device ever sets it.
 detect_klipper_user() {
     # 1. systemd service owner (most reliable on Pi)
     if command -v systemctl >/dev/null 2>&1; then
@@ -563,15 +611,16 @@ detect_klipper_user() {
     fi
 
     # 3. printer_data directory scan
+    local homes_root="${KLIPPER_HOMES_ROOT:-/home}"
     local pd_dir
-    for pd_dir in /home/*/printer_data; do
+    for pd_dir in "$homes_root"/*/printer_data; do
         [ -d "$pd_dir" ] || continue
         local pd_user
-        pd_user=$(echo "$pd_dir" | sed 's|^/home/||;s|/printer_data$||')
+        pd_user=$(basename "$(dirname "$pd_dir")")
         if [ -n "$pd_user" ] && id "$pd_user" >/dev/null 2>&1; then
             KLIPPER_USER="$pd_user"
             KLIPPER_GROUP=$(_resolve_primary_group "$pd_user")
-            KLIPPER_HOME="/home/$pd_user"
+            KLIPPER_HOME="$homes_root/$pd_user"
             log_info "Klipper user (printer_data): $KLIPPER_USER (group: $KLIPPER_GROUP)"
             return 0
         fi
@@ -654,15 +703,16 @@ detect_ad5m_firmware() {
 # Detect K1 firmware variant (Simple AF, Guilouz helper-script, or stock)
 # Only called when platform is "k1"
 # Returns: "simple_af", "guilouz", or "stock_klipper"
+#
+# simple_af means the stock Creality stack is already gone, so the installer
+# neither stops S99start_app nor installs S99creality-backend. GuppyScreen is
+# no evidence of it: the Helper Script installs the same /usr/data/guppyscreen
+# and S99guppyscreen while leaving the stock stack in place. Only the Simple
+# AF tree proves Simple AF, and it outranks a helper-script tree on the same
+# box: Simple AF is a full replacement, so a leftover Helper Script directory
+# cannot bring the stock stack back.
 detect_k1_firmware() {
-    # Simple AF (pellcorp/creality) indicators
     if [ -d "/usr/data/pellcorp" ]; then
-        echo "simple_af"
-        return
-    fi
-
-    # Check for GuppyScreen which Simple AF installs
-    if [ -d "/usr/data/guppyscreen" ] && [ -f "/etc/init.d/S99guppyscreen" ]; then
         echo "simple_af"
         return
     fi
@@ -898,6 +948,8 @@ detect_tmp_dir() {
         # a user-set TMP_DIR keeps its explicit --mod-payload exemption in the
         # ownership guard on this function's override branch instead.
         host_path_is_mod_owned "$candidate" && continue
+        # A scratch dir someone else made first is never staged into.
+        tmp_dir_is_ours "$candidate" || continue
 
         local check_dir
         check_dir=$(dirname "$candidate")
@@ -916,6 +968,13 @@ detect_tmp_dir() {
             continue
         fi
 
+        # In a directory every user can write (/tmp, /var/tmp) the fixed name could be taken
+        # between this check and its use, so take a fresh private one instead.
+        case "$check_dir" in
+            /tmp | /var/tmp)
+                candidate=$(mktemp -d "$candidate.XXXXXX" 2>/dev/null) || continue
+                ;;
+        esac
         TMP_DIR="$candidate"
         if [ "$check_dir" != "/tmp" ]; then
             log_info "Temp directory: $TMP_DIR (${available_mb}MB free)"
@@ -923,9 +982,18 @@ detect_tmp_dir() {
         return 0
     done
 
-    # Last resort — /tmp even if small (will fail later at extraction with a clear error)
-    TMP_DIR="/tmp/helixscreen-install"
-    log_warn "No temp directory with ${required_mb}MB+ free found, using /tmp"
+    # Last resort — /tmp even if small (will fail later at extraction with a clear error).
+    # A fresh mktemp name when someone else already holds the fixed one.
+    # A fresh private name; when none can be made (a read-only or full /tmp) the fixed one,
+    # if nobody else holds it, so the failure surfaces later with its own clear error.
+    if ! TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/helixscreen-install.XXXXXX" 2>/dev/null); then
+        TMP_DIR="${TMPDIR:-/tmp}/helixscreen-install"
+        if ! tmp_dir_is_ours "$TMP_DIR"; then
+            log_error "Refusing to use $TMP_DIR: another user owns it or can write to it."
+            exit 1
+        fi
+    fi
+    log_warn "No temp directory with ${required_mb}MB+ free found, using ${TMPDIR:-/tmp}"
 }
 
 # Set installation paths based on platform and firmware
@@ -1023,6 +1091,7 @@ set_install_paths() {
     STATE_ROOT=""
     PREVIOUS_STATE_ROOT=""
     MIGRATE_FROM_DIR=""
+    INSTALL_LOG_DIR=""
 
     if [ "$platform" = "ad5m" ]; then
         # AD5M runs the helix-screen service as root on all three firmwares
@@ -1156,6 +1225,28 @@ set_install_paths() {
         # shellcheck disable=SC2034  # consumed by release.sh (stale cache reclaim)
         STALE_CACHE_DIRS="/usr/data/helixscreen/cache /usr/data/helixscreen-install /opt/.helixscreen-install"
         log_info "Platform: Creality K2 series"
+        log_info "Install directory: ${INSTALL_DIR}"
+    elif [ "$platform" = "x86-desktop" ]; then
+        # Per-user install beside the desktop: no service, no Klipper user, and
+        # nothing outside the user's home. The root comes from the XDG data
+        # dir, never from an existing kiosk install or INSTALL_DIR, so the
+        # detection below must not move it.
+        if ! INSTALL_DIR=$(desktop_install_root); then
+            log_error "Cannot place the desktop install: HOME or XDG_DATA_HOME is unset, or"
+            log_error "holds a space, quote or other character this install refuses."
+            exit 1
+        fi
+        if [ -n "${_USER_INSTALL_DIR:-}" ] && [ "$_USER_INSTALL_DIR" != "$INSTALL_DIR" ]; then
+            log_warn "Ignoring INSTALL_DIR=${_USER_INSTALL_DIR}: the desktop install lives at its own root"
+        fi
+        _install_dir_from_detection=1
+        INIT_SCRIPT_DEST=""
+        PREVIOUS_UI_SCRIPT=""
+        KLIPPER_USER=""
+        KLIPPER_GROUP=""
+        KLIPPER_HOME=""
+        # shellcheck disable=SC2034  # consumed by common.sh (install_log_dest)
+        INSTALL_LOG_DIR=$(desktop_state_dir) || INSTALL_LOG_DIR=""
         log_info "Install directory: ${INSTALL_DIR}"
     elif [ "$platform" = "cc1" ]; then
         # Elegoo Centauri Carbon running OpenCentauri COSMOS.
@@ -1340,7 +1431,7 @@ resolve_platform_hook_key() {
     case "$platform" in
         pi|pi32)       platform_hook="pi" ;;
         k1)            platform_hook="k1" ;;
-        k2)            platform_hook="k2" ;;
+        k2)            image_ships_helixscreen_units k2 || platform_hook="k2" ;;
         cc1)           platform_hook="cc1" ;;
         m1)            platform_hook="m1" ;;
         ad5x)          platform_hook="ad5x" ;;
@@ -1375,7 +1466,7 @@ resolve_platform_hook_key() {
 # These are the files users may want to edit from Fluidd/Mainsail, and that
 # the app writes to at runtime. All other files in INSTALL_DIR/config/ are
 # static assets reinstalled on each update.
-HELIX_USER_CONFIG_FILES="settings.json helixscreen.env .disabled_services tool_spools.json crash_history.json user_filaments.json"
+HELIX_USER_CONFIG_FILES="settings.json helixscreen.env .disabled_services tool_spools.json pending_remap.json crash_history.json user_filaments.json .webcams_backup.json .camera_migrated .klipper_includes .k2cam_webcam_disabled .seeded_settings .platform_hook .nginx_webcam_accesslog .nginx_remote_screen .remote_screen_route .install_source"
 
 # User-writable config DIRECTORIES that live in printer_data/config/helixscreen/.
 #
@@ -1391,7 +1482,20 @@ HELIX_USER_CONFIG_FILES="settings.json helixscreen.env .disabled_services tool_s
 #   themes            writable_path("themes")      (user themes; defaults ship
 #                                                   separately in assets/config/themes/defaults)
 #   printer_database.d  writable_path("printer_database.d")  (user DB extensions)
-HELIX_USER_CONFIG_DIRS="custom_images themes printer_database.d"
+#   sounds            writable_path("sounds")      (user sound themes; shipped ones
+#                                                   live in assets/config/sounds)
+#   icons             writable_path("icons")       (user icons: PNG, JPG, BMP)
+HELIX_USER_CONFIG_DIRS="custom_images themes printer_database.d sounds icons"
+
+# Whether a name under config/ is the user's (HELIX_USER_CONFIG_FILES or
+# HELIX_USER_CONFIG_DIRS) rather than a file the release ships and owns.
+helix_is_user_config_name() { # name
+    local _n
+    for _n in $HELIX_USER_CONFIG_FILES $HELIX_USER_CONFIG_DIRS; do
+        [ "$_n" = "$1" ] && return 0
+    done
+    return 1
+}
 
 # Default content for runtime-created state files that have no packaged default.
 #
@@ -1407,6 +1511,7 @@ _helix_config_file_seed() {
     case "$1" in
         crash_history.json) printf '[]\n' ;;   # CrashHistory::load() expects a JSON array
         user_filaments.json) printf '[]\n' ;;  # FilamentCatalog reads a bare array as no products
+        pending_remap.json) printf '{}\n' ;;   # PrintStartController reads an empty object as no records
         *) return 1 ;;
     esac
 }
@@ -1546,6 +1651,7 @@ _safe_remove_migrated_config_dir() {
 #   ~/helixscreen/config/settings.json → above          (symlink)
 #
 # On upgrade from old layout, migrates files from install dir to printer_data.
+# Args: $1 = "quiet" to skip the success line (a repeat pass).
 # Reads: KLIPPER_HOME / KLIPPER_CONFIG_DIR (via klipper_config_dir), INSTALL_DIR
 setup_config_symlink() {
     # Only proceed if we have a Klipper config dir and an install directory
@@ -1727,7 +1833,7 @@ setup_config_symlink() {
         fi
     done
 
-    log_success "Config directory: $pd_helix"
+    [ "${1:-}" = "quiet" ] || log_success "Config directory: $pd_helix"
     # shellcheck disable=SC2034  # consumed by plan.sh (print_summary)
     HELIX_CONFIG_EDITABLE="$pd_helix"
     return 0

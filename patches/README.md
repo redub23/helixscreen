@@ -4,7 +4,7 @@ Local patches applied to git submodules. Managed by `mk/patches.mk` — run `mak
 
 ## Base Version
 
-**LVGL**: v9.5.0 (commit `85aa60d18`)
+**LVGL**: v9.6.0 (commit `80ca777e3`)
 
 ## Upstream PR Status
 
@@ -15,11 +15,11 @@ A patch here is droppable only when its PR is *merged*. **Closed does not mean m
 | PR | Title | Patches Included | Status |
 |----|-------|-----------------|--------|
 | [#9827](https://github.com/lvgl/lvgl/pull/9827) | fix(string): NULL guard for lv_strdup | `lvgl-strdup-null-guard` | **Closed, rejected.** LVGL keeps POSIX semantics (NULL to `strdup` is UB). Never droppable — keep permanently |
-| [#9828](https://github.com/lvgl/lvgl/pull/9828) | fix(slider): block perpendicular scroll chain while dragging | `lvgl_slider_scroll_chain` | **Closed, withdrawn** — upstream master grew an equivalent drag-scoped fix. Not in v9.5.0 though: its `LV_EVENT_PRESSING` has no scroll-chain removal, so the patch is still required at our pin. Re-check when bumping past v9.5.0 |
-| [#9829](https://github.com/lvgl/lvgl/pull/9829) | fix(evdev): Protocol-A multitouch release handling | `lvgl-evdev-protocol-a` | Open, CI green |
-| [#9830](https://github.com/lvgl/lvgl/pull/9830) | fix(arc): guard against negative inner radius | `lvgl_arc_draw_guard` | Open, CI green |
-| [#9831](https://github.com/lvgl/lvgl/pull/9831) | fix(draw): comprehensive NULL safety for SW draw pipeline | `lvgl_blend_null_guard`, `lvgl_blend_buf_bounds_clip`, `lvgl_blend_color_null_guard`, `lvgl-fix-signed-unsigned-draw-coords`, `lvgl_draw_sw_label_null_guard`, `lvgl_refr_reshape_null_guard`, `lvgl_img_null_guard`, `lvgl_blur_null_guard`, `lvgl_draw_buf_oom_guard` | Open, CI green |
-| [#9832](https://github.com/lvgl/lvgl/pull/9832) | fix(fbdev): stride-based bpp, BGR auto-detect, buffer alignment, skip-unblank | `lvgl_fbdev_stride_bpp`, `lvgl-fbdev-bgr-swap`, `lvgl-fbdev-buffer-align`, `lvgl_fbdev_skip_unblank` | Open, CI green |
+| [#9828](https://github.com/lvgl/lvgl/pull/9828) | fix(slider): block perpendicular scroll chain while dragging | `lvgl_slider_scroll_chain` | **Closed, withdrawn.** Still required at v9.6.0: upstream's 95421b26c fixes the knob updating during a scroll, not the scroll chain |
+| [#9829](https://github.com/lvgl/lvgl/pull/9829) | fix(evdev): Protocol-A multitouch release handling | `lvgl-evdev-protocol-a` | **Merged** as fccb46a1f (v9.6.0); the patch still carries what the merge lacks |
+| [#9830](https://github.com/lvgl/lvgl/pull/9830) | fix(arc): guard against negative inner radius | `lvgl_arc_draw_guard` | **Merged** as e9d81b3a9, in v9.6.0; patch retired |
+| [#9831](https://github.com/lvgl/lvgl/pull/9831) | fix(draw): comprehensive NULL safety for SW draw pipeline | `lvgl_blend_null_guard`, `lvgl_blend_buf_bounds_clip`, `lvgl_blend_color_null_guard`, `lvgl-fix-signed-unsigned-draw-coords`, `lvgl_draw_sw_label_null_guard`, `lvgl_refr_reshape_null_guard`, `lvgl_img_null_guard`, `lvgl_blur_null_guard`, `lvgl_draw_buf_oom_guard` | Open. Only the draw-coords clip reached v9.6.0 (2efe79d92), so `lvgl-fix-signed-unsigned-draw-coords` is retired; the other eight stay |
+| [#9832](https://github.com/lvgl/lvgl/pull/9832) | fix(fbdev): stride-based bpp, BGR auto-detect, buffer alignment, skip-unblank | none (all four retired) | **Merged** as 508dfc7e5 (v9.6.0) |
 
 ## LVGL Patches
 
@@ -29,18 +29,19 @@ Applied in order by `mk/patches.mk`. Grouped by subsystem.
 
 | Patch | File(s) | Purpose | Upstream |
 |-------|---------|---------|----------|
-| `lvgl_fbdev_stride_bpp.patch` | `lv_linux_fbdev.c` | Fix incorrect bpp on AD5M displays (calculate from stride) | PR #9832 |
-| `lvgl_fbdev_skip_unblank.patch` | `lv_linux_fbdev.c`, `.h` | Skip FBIOBLANK during splash handoff | PR #9832 |
-| `lvgl-fbdev-bgr-swap.patch` | `lv_linux_fbdev.c`, `.h` | Auto-detect BGR framebuffers and swap R/B channels (Allwinner R818) | PR #9832 |
-| `lvgl-fbdev-buffer-align.patch` | `lv_linux_fbdev.c` | Over-allocate for LV_DRAW_BUF_ALIGN alignment | PR #9832 |
-| `lvgl-drm-flush-rotation.patch` | `lv_linux_drm.c`, `.h` | DRM plane rotation API + 180deg software rotation via shadow buffer + legacy drmModeSetCrtc fallback | Project-specific |
+| `lvgl-drm-flush-rotation.patch` | `lv_linux_drm.c`, `include/lvgl/drivers/display/lv_linux_drm.h` | DRM plane rotation API + 180deg software rotation via shadow buffer + legacy drmModeSetCrtc fallback | Project-specific |
 | `lvgl-drm-mmap64.patch` | `lv_linux_drm.c` | `_FILE_OFFSET_BITS 64` so the dumb-buffer `mmap()` keeps DRM's >4 GiB map offset on 32-bit targets (pi32), widen `drm_buffer_t::offset` to 64 bits, fix the `%u`/`%lu` log formats | Upstream bug, not yet submitted |
-| `lvgl-drm-egl-getters.patch` | `lv_linux_drm_egl.c` | EGL display/context/config getters (implementation only; header decls are in drm-flush-rotation) | Project-specific |
-| `lvgl-egl-vsync.patch` | `lv_opengles_egl.c`, `.h`, `lv_linux_drm_egl.c`, `lv_linux_drm.h` | `lv_opengles_egl_set_vsync()` and the display-level `lv_linux_drm_egl_set_vsync()`: the EGL context hardcodes `vsync = false`, so a frame finished while a flip is in flight is replaced unshown. `HELIX_EGL_VSYNC=1` turns the wait on (`src/api/display_backend_drm.cpp`) | Project-specific |
-| `lvgl-egl-partial-upload.patch` | `lv_linux_drm_egl.c`, `lv_linux_drm_egl_private.h`, `lv_linux_drm.h`; creates `lv_linux_drm_egl_upload.h` | `lv_linux_drm_egl_set_partial_upload()` and `lv_linux_drm_egl_request_full_upload()`: the flush sends the display texture only the flushed areas (`glTexSubImage2D`), and the whole buffer on the first frame, into a new texture or size, and after a request. The decision is `lv_linux_drm_egl_upload_plan()`, a pure header the unit tests include. `HELIX_EGL_PARTIAL_UPLOAD=1` turns it on (`src/api/display_backend_drm.cpp`) | Project-specific |
-| `lvgl-egl-xrgb-shader.patch` | `lv_opengles_driver.c`, `.h`, `assets/lv_opengles_shader.c` | `lv_opengles_render_display()` draws an `XRGB8888` display as 24-bit, and both display shaders (GLSL 100 and 300 es) then ignore the texture's fourth byte. `lv_opengles_driver.h` gains `HELIX_LV_OPENGLES_XRGB_IGNORES_X`, and `display_backend_drm.cpp` refuses to compile the EGL backend without it. `HELIX_EGL_XRGB=1` keeps the display `XRGB8888` | Project-specific |
+| `lvgl-drm-egl-getters.patch` | `lv_linux_drm_egl.c` | EGL implementation of `lv_linux_drm_get_fd()` (declared by drm-flush-rotation) | Project-specific |
+| `lvgl-drm-preferred-mode.patch` | `lv_linux_drm.c`, `include/lvgl/drivers/display/lv_linux_drm.h` | `lv_linux_drm_set_preferred_mode()`: the dumb-buffer driver picks the connector mode matching a requested hdisplay x vdisplay before `set_file` (#766) | Project-specific |
+| `lvgl-drm-set-master.patch` | `lv_linux_drm.c` | The dumb-buffer driver retries `drmSetMaster()` for about 1 s before modesetting, and logs a clear cause if another process keeps master | Project-specific |
+| `lvgl-egl-vsync.patch` | `lv_opengles_egl.c`, `.h`, `lv_linux_drm_egl.c`, `include/lvgl/drivers/display/lv_linux_drm.h` | `lv_opengles_egl_set_vsync()` and the display-level `lv_linux_drm_egl_set_vsync()`: the EGL context hardcodes `vsync = false`, so a frame finished while a flip is in flight is replaced unshown. `HELIX_EGL_VSYNC=1` turns the wait on (`src/platform/display/display_backend_drm.cpp`) | Project-specific |
+| `lvgl-fbdev-vsync-runtime.patch` | `lv_linux_fbdev.c`, `include/lvgl/drivers/display/lv_linux_fbdev.h` | `lv_linux_fbdev_set_vsync()`: the `FBIO_WAITFORVSYNC` wait before each frame's first flush is a per-display flag that starts at `LV_LINUX_FBDEV_VSYNC` (0 in `lv_conf.h`) instead of the compile-time constant alone. `HELIX_FBDEV_VSYNC=1` turns it on (`src/platform/display/display_backend_fbdev.cpp`) (#2111) | Project-specific |
+| `lvgl-fbdev-render-scale.patch` | `lv_linux_fbdev.c`, `include/lvgl/drivers/display/lv_linux_fbdev.h` (after `lvgl-fbdev-vsync-runtime.patch`) | `lv_linux_fbdev_set_render_scale()`: LVGL lays out at a logical size below the framebuffer's, and each partial flush is rotated and upscaled into the framebuffer in one pass by `helix_render_blit()` (`src/platform/render_scale.cpp`). `/display/render_scale` or `HELIX_RENDER_SCALE` (`src/platform/display/display_backend_fbdev.cpp`) | Project-specific |
+| `lvgl-drm-render-scale.patch` | `lv_linux_drm.c`, `include/lvgl/drivers/display/lv_linux_drm.h` (after `lvgl-drm-mmap64.patch`) | `lv_linux_drm_set_render_scale()`: the dumb-buffer driver gives LVGL one logical canvas (direct mode), and each frame upscales its areas and the previous frame's into the dumb buffer it flips, with `helix_render_blit()` | Project-specific |
+| `lvgl-egl-partial-upload.patch` | `lv_linux_drm_egl.c`, `lv_linux_drm_egl_private.h`, `include/lvgl/drivers/display/lv_linux_drm.h`, `lv_opengles_texture.c`, `lv_opengles_texture_private.h`; creates `lv_linux_drm_egl_upload.h` | `lv_linux_drm_egl_set_partial_upload()` and `lv_linux_drm_egl_request_full_upload()`: the flush sends the display texture only the flushed areas (`glTexSubImage2D`), and the whole buffer on the first frame, into a new texture or size, and after a request. The decision is `lv_linux_drm_egl_upload_plan()`, a pure header the unit tests include. `HELIX_EGL_PARTIAL_UPLOAD=1` turns it on (`src/platform/display/display_backend_drm.cpp`). 9.6 presents through the shared `lv_opengles_texture_render_display()`; the patch splits its software branch so `lv_opengles_texture_present_display()` presents without re-uploading, and the DRM flush uploads per flush (full via the stock function, sub-areas via `glTexSubImage2D` in the display's color format) | Project-specific |
+| `lvgl-egl-xrgb-shader.patch` | `lv_opengles_driver.c`, `include/lvgl/drivers/opengles/lv_opengles_driver.h`, `assets/lv_opengles_shader.c` | `lv_opengles_render_display()` sets `u_ColorDepth` 24 for an `XRGB8888` display (9.6 uses the format's bpp, 32), and both display shaders (GLSL 100 and 300 es) then ignore the texture's fourth byte. `lv_opengles_driver.h` gains `HELIX_LV_OPENGLES_XRGB_IGNORES_X`, and `display_backend_drm.cpp` refuses to compile the EGL backend without it. `HELIX_EGL_XRGB=1` keeps the display `XRGB8888` | Project-specific |
 | `lvgl-opengles-texture-align.patch` | `lv_opengles_texture.c`, `lv_opengles_texture_private.h` | The OpenGL ES texture's draw buffer is allocated aligned to `LV_DRAW_BUF_ALIGN`, which `lv_display_set_buffers()` asserts. malloc aligns to 8 bytes on 32-bit targets, where a plain allocation fails that assertion at display creation and on every rotation reshape. The block is over-allocated and `fb1_alloc` keeps the pointer to free | Project-specific |
-| `lvgl-opengles-quarter-turn-direction.patch` | `lv_opengles_driver.c` (after `lvgl-egl-xrgb-shader.patch`) | `lv_opengles_render_display()` presents `LV_DISPLAY_ROTATION_90` and `_270` in LVGL's own direction. The vertex table turns a quarter turn clockwise, while `lv_display_rotate_point()` maps pointer input counter-clockwise; left as is, touch on a GPU-rotated display is reversed on both axes. The two quarter turns trade places before the table is filled. The swap is specific to the DRM path's flip compensation: the SDL-EGL and Wayland presentation paths pass `v_flip=true` and need the opposite direction, so a build enabling either needs the swap conditional on the caller | Project-specific |
+| `lvgl-opengles-quarter-turn-direction.patch` | `lv_opengles_driver.c` (after `lvgl-egl-xrgb-shader.patch`) | `lv_opengles_render_display()` presents `LV_DISPLAY_ROTATION_90` and `_270` in LVGL's own direction. The vertex table turns a quarter turn clockwise, while `lv_display_rotate_point()` maps pointer input counter-clockwise; left as is, touch on a GPU-rotated display is reversed on both axes. The two quarter turns trade places before the table is filled. In 9.6 the DRM, SDL-EGL and Wayland paths all present through the shared texture code, with `v_flip=false` under software rendering and `v_flip=true` under `LV_USE_DRAW_OPENGLES`. Only the DRM software path is verified; a build presenting through another path needs the direction checked | Project-specific |
 
 ### Draw Pipeline
 
@@ -49,23 +50,27 @@ Applied in order by `mk/patches.mk`. Grouped by subsystem.
 | `lvgl_blend_null_guard.patch` | `lv_draw_sw_blend.c` | NULL check for layer/draw_buf at blend entry | PR #9831 |
 | `lvgl_blend_buf_bounds_clip.patch` | `lv_draw_sw_blend.c` | Clip blend_area to layer->buf_area | PR #9831 |
 | `lvgl_blend_color_null_guard.patch` | `lv_draw_sw_blend_to_*.c` (16 files) | NULL dest_buf checks in all per-format blend functions | PR #9831 |
-| `lvgl-fix-signed-unsigned-draw-coords.patch` | `lv_draw_buf.c`, `lv_draw_sw_mask_rect.c` | Clip `draw_area` to the layer's `buf_area` in `lv_draw_sw_mask_rect`, so neither edge writes out of bounds; downgrade the OOB log to WARN | PR #9831 (proposed, awaiting agreement) |
 | `lvgl_draw_sw_label_null_guard.patch` | `lv_draw_sw_letter.c` | NULL check for font/glyph before all glyph format rendering | PR #9831 |
 | `lvgl_draw_buf_oom_guard.patch` | `lv_draw_buf.c` | Remove redundant LV_ASSERT_MALLOC before NULL check | PR #9831 |
 | `lvgl_refr_reshape_null_guard.patch` | `lv_refr.c` | NULL guard on draw_buf reshape failure, skip render gracefully | PR #9831 |
+| `lvgl_style_invalidate_drawn_only.patch` | `lv_obj_style.c` | A style change invalidates a widget's old area only once the widget has been rendered; LVGL 9.6 otherwise invalidates a 1x1 area for every widget it constructs |
+| `lvgl_style_report_refreshes_every_part.patch` | `lv_obj_style.c` | `lv_obj_report_style_change()` rebuilds both of a widget's style cache masks (MAIN and the other parts), not only the part of the first matching style; with `LV_OBJ_STYLE_CACHE` on, a property added to a knob or indicator style otherwise reads as its default | Upstream bug, not yet submitted |
+| `lvgl_display_matrix_rotation_getter.patch` | `lv_display.c` | `lv_display_get_matrix_rotation()` answers false without `LV_DRAW_TRANSFORM_USE_MATRIX` instead of failing an argument check; the DRM/EGL flush asks once per area, and the logged failures halved a Pi 3B's frame rate |
+| `lvgl_canvas_destructor_cache_drop.patch` | `lv_canvas.c` | Removes a cache drop that passed the address of the buffer pointer, which matched no entry and logged `invalid magic` for some heap addresses |
 | `lvgl_img_null_guard.patch` | `lv_draw_sw_img.c` | NULL guard after go_to_xy in image mask path | PR #9831 |
 | `lvgl_blur_null_guard.patch` | `lv_draw_sw_blur.c` | NULL checks after all ~15 lv_draw_buf_goto_xy() calls | PR #9831 |
 | `lvgl_draw_render_thread_acquire.patch` | `lv_draw.c`, `lv_draw_private.h` | Make `lv_draw_task_t.state` a real atomic handshake (`LV_DRAW_TASK_STATE_GET`/`SET`) instead of trusting `volatile`, and wait for the draw units to finish before destroying a layer's `draw_buf` | Project-specific (the `volatile == atomic` assumption is upstream's; candidate to submit) |
-| `lvgl-sw-draw-wait-for-finish.patch` | `lv_draw_sw.c` | Implement `wait_for_finish_cb` for the SW draw unit under `LV_USE_OS`, publish task completion with the release store above, and skip a task whose `draw_dsc` is NULL rather than dereferencing it | Project-specific |
+| `lvgl-sw-draw-wait-for-finish.patch` | `lv_draw_sw.c` | Acquire/release accessors on the SW unit's `task_act` and `exit_status`, publishing task completion with the release store above, and skip a task whose `draw_dsc` is NULL rather than dereferencing it. The wait itself is upstream (fee343d59) | Project-specific |
 
 ### Widgets & Input
 
 | Patch | File(s) | Purpose | Upstream |
 |-------|---------|---------|----------|
-| `lvgl_slider_scroll_chain.patch` | `lv_slider.c` | Block perpendicular scroll chain during drag (touchscreen UX) | PR #9828 closed — still needed at v9.5.0 |
-| `lvgl_arc_draw_guard.patch` | `lv_draw_arc.c`, `lv_arc.c` | Guard negative inner radius and zero-radius arc invalidation | PR #9830 |
-| `lvgl-evdev-protocol-a.patch` | `lv_evdev.c`, `lv_evdev.h` | Protocol-A touch release synthesis for Goodix GT9xx, plus `lv_evdev_get_last_raw()` - reads back the pre-swap, pre-scale digitizer coordinate so three-point calibration can solve for the true ABS range and axis transposition (#1259, #1276) | PR #9829 (release synthesis only; the raw getter is project-specific and is not part of the PR) |
+| `lvgl_dropdown_list_label_options.patch` | `lv_dropdown.c` | Every options mutator (`set_options`, `set_options_static`, `add_option`, `clear_options`, the translation paths) re-points the list's label, which shows the options as static text, at the current buffer. The list lives from creation and is only hidden, so otherwise `set_selected()` lays out a label whose text was freed (#2260) | Backport of upstream 99b1296ab (#10898, after v9.6.0); drop at the next bump |
+| `lvgl_slider_scroll_chain.patch` | `lv_slider.c` | Block perpendicular scroll chain during drag (touchscreen UX) | PR #9828 closed — still needed at v9.6.0 |
+| `lvgl-evdev-protocol-a.patch` | `lv_evdev.c`, `include/lvgl/drivers/indev/lv_evdev.h` | What 9.6's Protocol-A fix (fccb46a1f) lacks: released slots keep their last coordinates (9.6 zeroes them, causing phantom edge taps on Holtek 04d9:8030 / BTT-HDMI5) plus a per-slot trust gate for never-reported slots, `lv_evdev_get_last_raw()` (pre-swap, pre-scale reading for three-point calibration, #1259, #1276), the `HELIX_DEBUG_TOUCH` range log, and the `ABS_MT_POSITION` range fallback | Project-specific (Protocol-A release synthesis merged upstream as fccb46a1f) |
 | `lvgl_scroll_throw_time_based.patch` | `lv_indev.c`, `lv_indev_private.h`, `lv_indev_scroll.c` | Scroll momentum by elapsed time: the throw vector is sampled in pixels per `LV_DEF_REFR_PERIOD` however slowly the device reads, and each throw step decays and moves by the ms since the last one, so a 300 ms frame glides like ten 33 ms frames. Identical to stock at the nominal period | Project-specific |
+| `lvgl_label_pct_max_width_wrap.patch` | `lv_label.c` | A content-width wrapping label with a percentage max width wraps its text at that width (other long modes unchanged). Stock measures the text against the encoded style value, which never limits it, so the box clamps narrower while the label keeps one line's height and clips the rest | Project-specific (candidate to submit) |
 
 ### Core & Stdlib
 
@@ -74,17 +79,24 @@ Applied in order by `mk/patches.mk`. Grouped by subsystem.
 | `lvgl-strdup-null-guard.patch` | `lv_string_builtin.c`, `lv_string_clib.c` | NULL input guard for lv_strdup | PR #9827 rejected — permanent |
 | `lvgl_observer_debug.patch` | `lv_observer.c` | Enhanced error logging with pointer/type info | Project-specific |
 | `lvgl_observer_remove_null_guard.patch` | `lv_observer.c` | NULL guard for observer removal | Project-specific |
+| `lvgl_subject_deinit_refuses_observers.patch` | `lv_observer.c`, `include/lvgl/core/lv_observer.h`, `lv_obj_style.c`, `lv_span.c` | `lv_subject_deinit()` marks the subject `deinitialized` and both `lv_subject_add_observer*` entry points refuse it with a warning until the next init, which would otherwise drop the observer list and orphan anything attached in between; the style and span binders release their user data instead of dereferencing a refused (NULL) observer (#1279) | Project-specific |
+| `lvgl_thread_check_hook.patch` | `lv_observer.c`, `lv_timer.c`, `lv_obj_tree.c`; creates `lv_helix_thread_check.h` | Calls the weak `helix_lvgl_thread_check()` hook at every subject set/notify, `lv_timer_create`/`lv_timer_delete` and `lv_obj_delete`/`lv_obj_clean`, so `--test` and the unit binary catch LVGL calls made off the LVGL thread (`src/core/lvgl_thread_check.cpp`). Compiled out unless `lv_conf.h` sets `LV_HELIX_THREAD_CHECK`, which release builds and the firmware do not. `lv_subject_notify` checks its external callers only: the set functions reach the body through a static `subject_notify()` so one call reports once (#1942) | Project-specific |
+| `lvgl_subject_string_dedup.patch` | `lv_observer.c` | `lv_subject_set_string()` compares exact strings (`lv_strcmp`) and returns early without copying or notifying when `!prev_value.pointer` and the text is unchanged; a truncating write still notifies so bound `text_input` widgets clip back to buffer capacity, and in-place callers passing `buf == value.pointer` skip the overlapping copy and always notify | Project-specific |
 | `lvgl_obj_delete_null_guards.patch` | `lv_obj.c` | NULL guard at the top of `lv_obj_destructor` reporting `obj_destructor_null` through the helix telemetry hook | Project-specific |
-| `lvgl_obj_flag_screen_parent_null_guard.patch` | `lv_obj.c`, `lv_obj.h` | NULL-parent guards on the layout-dirty calls in `lv_obj_add_flag`/`lv_obj_remove_flag`, so a screen (no parent) can be hidden and unhidden; `ScreenHideHold` unhides the active screen after a screensaver or software sleep. `lv_obj.h` gains `HELIX_LV_OBJ_FLAG_SCREEN_PARENT_GUARD`, and `display_manager.cpp` refuses to compile without it | Upstream bug, not yet submitted |
+| `lvgl_obj_flag_screen_parent_null_guard.patch` | `lv_obj.c`, `include/lvgl/core/lv_obj.h` | NULL-parent guards on the layout-dirty calls in `lv_obj_add_flag`/`lv_obj_remove_flag`, so a screen (no parent) can be hidden and unhidden; `ScreenHideHold` unhides the active screen after a screensaver or software sleep. `lv_obj.h` gains `HELIX_LV_OBJ_FLAG_SCREEN_PARENT_GUARD`, and `display_manager.cpp` refuses to compile without it | Upstream bug, not yet submitted |
 | `lvgl_event_crash_hook.patch` | `lv_obj_event.c` | Weak-linked `helix_crash_note_event()` call at top of `event_send_core` — records innermost dispatch target+code for crash diagnostic reports | Project-specific |
 
 ### Project-Specific (not submitted upstream)
 
 | Patch | File(s) | Purpose |
 |-------|---------|---------|
-| `lvgl_label_text_transform.patch` | `lv_label.c`, `lv_label.h`, `lv_label_private.h` | text_transform_upper flag for i18n-safe uppercase at text-set time |
-| `lvgl_sdl_window.patch` | `lv_sdl_window.c` | Multi-display positioning, Android support, macOS crash fix |
-| `lvgl_sdl_sw_android_debug.patch` | SDL files | SDL software renderer Android debug support |
+| `lvgl_label_text_transform.patch` | `lv_label.c`, `include/lvgl/widgets/lv_label.h`, `lv_label_private.h` | text_transform_upper flag for i18n-safe uppercase at text-set time |
+| `lvgl_label_wrap_at_spaces.patch` | `lv_text.c`, `include/lvgl/font/lv_text.h`, `lv_label.c`, `include/lvgl/widgets/lv_label.h`, `lv_label_private.h` (after `lvgl_label_pct_max_width_wrap.patch`) | `LV_TEXT_FLAG_BREAK_SPACES_ONLY` and `lv_label_set_wrap_at_spaces()`: a label wraps only at spaces and new lines, so `[save_variables]` never splits at its `_`. The label adds the flag to both its size calculation and its draw descriptor. `LV_LABEL_WRAP_AT_SPACES` tells helix-xml the setter exists |
+| `lvgl_translation_tail_packs.patch` | `lv_translation.c`, `include/lvgl/core/lv_translation.h` (after `lvgl_translation_threadsafe.patch`) | `lv_translation_set_new_packs_at_tail()`: while set, dynamic packs are appended to the END of the lookup order, so plugin packs only supply tags the app does not translate | Project-specific |
+| `lvgl_check_arg_site_logger.patch` | `include/lvgl/config/lv_conf_internal.h`, `include/lvgl/debugging/lv_check_arg.h`, `lv_log.c` | `LV_CHECK_ARG_LOG_MODE_SITE`: every failed check logs through one cold `lv_check_arg_failed_at(file, line)`, so a check site costs a call instead of its strings. The ESP32 firmware selects it; the desktop stays VERBOSE, whose text `lvgl_log_handler.cpp` matches |
+| `lvgl_sdl_window.patch` | `lv_sdl_window.c` | Multi-display positioning, Android support (render scale from `helix_render_scale_for_density()` in `src/platform/render_scale.cpp`: 1, 1.5, 2, 3 or 4 by width and density; fractional scales use linear filtering), macOS crash fix |
+| `lvgl_draw_sdl_stride_fix.patch` | `lv_draw_sdl.c` | Four `lv_draw_sdl` fixes: real stride for `SDL_UpdateTexture`, zero the full aligned buffer, normalise polyline points, decline canvas targets in evaluate |
+| `lvgl_sdl_sw.patch` | `lv_sdl_sw.c` | Uploads only the flushed rows to the texture, times the upload, copy and present (`lv_sdl_sw_update_times`), `SDL_BLENDMODE_NONE` for the framebuffer texture (Android GLES promotes RGB888 to RGBA), `posix_memalign` draw buffers on Android, and a NULL guard in `deinit_display` for a failed init |
 | `lvgl_theme_breakpoints.patch` | `lv_theme_default.c` | Custom breakpoint tuning for 480-800px |
 
 ## Dropped Patches (v9.5.0)
@@ -95,19 +107,47 @@ LVGL 9.5 removed the entire XML system from core. These patches are now in `lib/
 - `lv_xml_style.c` -- `translate_x`/`translate_y` using `lv_xml_to_size()`
 - `lv_xml_image_parser.c` -- image "contain"/"cover" alignment enums
 
+## Retired at v9.6.0
+
+v9.6.0 does what these did, so they were deleted at the bump:
+
+| Patch | Upstream |
+|-------|----------|
+| `lvgl_display_sync_cb.patch` | 4170bcb1e: `lv_display_set_sync_cb()` and the sync events |
+| `lvgl_check_arg_backport.patch` | 78f2b5139, 0043765ad: `LV_CHECK_ARG` in `include/lvgl/debugging/lv_check_arg.h` |
+| `lvgl-fix-signed-unsigned-draw-coords.patch` | 2efe79d92 clips the mask-rect `draw_area` to `buf_area`; the out-of-range `goto_xy` log is now an `LV_CHECK_ARG` |
+| `lvgl_arc_draw_guard.patch` | e9d81b3a9 (#9830) |
+| `lvgl_arc_subject_null_guard.patch` | Unreachable: `lv_arc_bind_value()`, the callback's only registrant, refuses a NULL subject (ccdda9149, needs `LV_USE_CHECK_ARG`) |
+| `lvgl_draw_sw_img_buf_height_guard.patch` | ca1840333 (#9776) clamps `buf_h` at all four sites |
+| `lvgl_lodepng_bpp_guard.patch` | Unreachable: ff65e702e (#9882) rejects bit depths above 8 in `lodepng_inspect()` before the decode allocates |
+| `lvgl_flex_hidden_grow_gap.patch` | 171196b95, which it backported |
+| `lvgl_fbdev_stride_bpp.patch` | 508dfc7e5: bpp from `line_length / xres_virtual` (xres when 0), standard depths only |
+| `lvgl_fbdev_skip_unblank.patch` | 508dfc7e5 |
+| `lvgl-fbdev-bgr-swap.patch` | 508dfc7e5 |
+| `lvgl-fbdev-buffer-align.patch` | 508dfc7e5 |
+| `lvgl_fbdev_arg_guards.patch` | ed6ebda9f (`LV_CHECK_ARG` in the fbdev setters) and 508dfc7e5 (bpp logged after correction) |
+| `lvgl_drm_egl_render_mode_fix.patch` | ce112eba1 (#9806), which it was |
+| `lvgl_texture_cache_null_guard.patch` | ec053a0d9 (#9770), which it was |
+
 ## libhv Patches
 
 | Patch | Purpose |
 |-------|---------|
+| `libhv-chunk-size.patch` | `Http1Parser.cpp`'s `on_chunk_header` keeps the peer's chunk size as a `uint64_t` and clamps it before the body reserve, and hands `http_cb` the size saturated to `size_t`; in an `int`, a size of 2^31 or more went negative and the reserve threw `std::length_error` out of http_parser's C callback. A message with an `http_cb` reserves no body at either the chunk header or a Content-Length, since its body goes to the callback |
 | `libhv-dns-resolver-fallback.patch` | Direct UDP DNS resolution fallback for statically-linked builds where `getaddrinfo()` fails |
+| `libhv-eventloop-stop-race.patch` | `EventLoop::stop()` asks the loop to stop and leaves `loop_` set: the loop thread may still be in a callback that reads it, and `hloop_tid()` does not check for NULL, so a loop thread stopped from another thread takes a SIGSEGV when a callback posts. The loop thread clears the loop in `run()` under the loop's mutex, which `postEvent()` holds across its check, then frees it outside that mutex, so nothing is posted to a freed loop; a stop asked for before the loop is running is honored by a timer one millisecond in, and `pause()` and `resume()` use the loop under the same mutex (nightly TSAN via `LoopBatchSource`, prestonbrown/helixscreen#1293) |
+| `libhv-eventloopthread-join.patch` | `EventLoopThread::join()` recognizes the loop thread by the id it stored at its start, not by `EventLoop::tid()`, which returns the caller's own id once `run()` has cleared the loop; and `stop(true)` waits whether or not this call is the one that asked the loop to stop; two threads that both ask to wait take turns at the join, and `is_loop_thread()` says whether the caller is that thread, inside the teardown too. Before it, `stop(true)` could return without joining while `hloop_free()` was still running close callbacks, and `~TcpClientTmpl` then destroyed the channel and the callbacks those close callbacks use (tests/unit/test_event_loop_stop_race.cpp forces both windows) |
 | `libhv-hlog-thread-safe-localtime.patch` | `_POSIX_C_SOURCE` define before the headers so `localtime_r()` is declared under `-std=c99` — the implicit-int return becomes a garbage pointer and the first `tm` dereference segfaults |
+| `libhv-hloop-status-atomic.patch` | The loop's status and thread id are atomics (`hatomic_t`): `hloop_stop()`, `hloop_pause()` and `hloop_resume()` write the status from the calling thread and `hloop_run()` reads it on the loop thread with no lock; ThreadSanitizer reports it once libhv is instrumented |
 | `libhv-hthreadpool-wait-lock.patch` | Take `task_mutex` in `hthreadpool` `wait()`/`commit()` — the unlocked `tasks` read raced a worker's pop (ThreadSanitizer via `ThumbnailProcessor`) — and reserve the worker slot in `createThread()` under `thread_mutex` before spawning, so concurrent commits cannot both pass the cap check and run live workers past `max_thread_num` (#1585) |
 | `libhv-http-request-cancel-atomic.patch` | Dedicated `std::atomic` for `HttpRequest::Cancel()` — as a bitfield it shared a word with the redirect/proxy bits, so a cross-thread cancel raced `ParseUrl()`'s read-modify-write |
+| `libhv-http-request-hook.patch` | `hv_set_http_request_hook()`: one hook sees every client request in `http_client_make_request`, after its URL is parsed, so `moonraker_auth` attaches `X-Api-Key` to the requests bound for the configured Moonraker without every call site doing it |
 | `libhv-openssl-static-link.patch` | OpenSSL/static build hook |
 | `libhv-streaming-upload.patch` | Streaming upload support |
 | `libhv-tcpclient-reconnect-resilience.patch` | `TcpClient` reconnect hardening: re-resolve the host on every retry (a hostname whose IP changed is no longer dialed at its stale address forever), guard the reconnect timer against a stopped event loop, defer old-channel destruction to the loop thread (the onclose closure was freed while still running), and reschedule instead of dropping the retry chain on transient `::socket()` failures |
 | `libhv-websocket-backoff-on-upgrade.patch` | Undo `open()`'s premature backoff reset when the upgrade handshake never reached WS_OPENED — a failing upgrade used to restart the reconnect delay from scratch on every attempt |
 | `libhv-websocket-open-install-once.patch` | Install the TcpClient-level channel callbacks exactly once in the constructor — `open()` reassigned those `std::function` members from the caller's thread, freeing the closure's heap storage under a concurrently running callback |
+| `libhv-websocket-dial-on-loop-thread.patch` | `WebSocketClient::open()` resolves the host on the caller's thread and posts the dial to the loop thread, so `createsocket()` (the socket, the io slot, the channel pointer, the remote address) never runs while the loop thread's own `startConnect()` reads them (#1293); the dial replaces the previous session without touching the reconnect setting, and a channel closed on request re-arms no retry of its own, so the caller's `setReconnect()` calls around a close stand; every `send()` queues its message on the loop thread, which alone frames and writes it, on a counted copy of the channel; `reconn_setting` reads in the handshake take `reconn_mtx`, and `connect_timeout` / `ping_interval` are atomic |
 
 ## Lua Patches
 
@@ -150,7 +190,7 @@ If more than one, do not use `git diff`. Take the pristine file, apply only this
 changes to it, and diff that:
 
 ```bash
-git -C lib/lvgl show v9.5.0:src/path/to/file.c > /tmp/pristine.c
+git -C lib/lvgl show v9.6.0:src/path/to/file.c > /tmp/pristine.c
 cp /tmp/pristine.c /tmp/patched.c
 # edit /tmp/patched.c with only this patch's changes
 diff -u --label a/src/path/to/file.c --label b/src/path/to/file.c /tmp/pristine.c /tmp/patched.c \

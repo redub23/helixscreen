@@ -14,13 +14,13 @@
  *      fails, the scan-failed path must NOT emit a user-facing warning.
  */
 
-#include "ui_update_queue.h"
-
+#include "../lvgl_test_fixture.h"
 #include "../test_helpers/scoped_language.h"
 #include "../test_helpers/scoped_runtime_config.h"
 #include "../test_helpers/wifi_manager_test_access.h"
 #include "../ui_test_utils.h"
-#include "log_redact.h"
+#include "core/log_redact.h"
+#include "core/update_queue.h"
 #include "runtime_config.h"
 #include "wifi_manager.h"
 #include "wifi_ui_utils.h"
@@ -102,9 +102,7 @@ struct SysfsFixture {
 
 } // namespace
 
-// ============================================================================
 // Probe parser tests
-// ============================================================================
 
 TEST_CASE("probe_os_wifi_link: wireless iface with operstate up reports has_link",
           "[wifi][unit][1059]") {
@@ -184,24 +182,19 @@ TEST_CASE(
     REQUIRE(link.iface == "wlan0");
 }
 
-// ============================================================================
 // Behavior test: suppression of false warnings when the OS link is up
-// ============================================================================
 
 namespace {
 
 // Test-mode mock WiFi backend + headless display, mirroring the auth-debounce
 // fixture so start_scan() exercises the real WiFiManager code path.
-struct OsLinkBehaviorFixture {
+struct OsLinkBehaviorFixture : LVGLTestFixture {
     ScopedRuntimeConfig scoped_config;
 
     OsLinkBehaviorFixture() {
         auto* rc = get_runtime_config();
         rc->test_mode = true;
         rc->use_real_wifi = false;
-        lv_init_safe();
-        ensure_headless_display();
-        helix::ui::UpdateQueue::instance().init();
     }
 
     ~OsLinkBehaviorFixture() {
@@ -246,9 +239,8 @@ TEST_CASE("start_scan with OS link up suppresses the scan-failed user warning",
     // NOT_INITIALIZED — exactly the boot-race path that emits "WiFi scan
     // failed. Try again." (the constructor's start_async() leaves the mock
     // running, which would otherwise let the scan succeed). set_enabled(false)
-    // no longer does this itself — it now only toggles the radio and leaves
-    // the backend/control-connection running (helixscreen wifi-interface-identity
-    // task 6) — so reach past it directly for this specific failure path.
+    // only toggles the radio and leaves the backend/control-connection running,
+    // so reach past it directly for this specific failure path.
     helix::WiFiManagerTestAccess::stop_backend(*wm);
     REQUIRE_FALSE(wm->is_enabled());
 
@@ -258,6 +250,7 @@ TEST_CASE("start_scan with OS link up suppresses the scan-failed user warning",
 
     helix::WiFiManagerTestAccess::set_os_link_probe([]() { return true; });
     wm->start_scan([](const std::vector<WiFiNetwork>&) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     REQUIRE(warnings == 0);
 
     // Sanity: with the OS link DOWN, the same failing path DOES warn. This is
@@ -265,6 +258,7 @@ TEST_CASE("start_scan with OS link up suppresses the scan-failed user warning",
     warnings = 0;
     helix::WiFiManagerTestAccess::set_os_link_probe([]() { return false; });
     wm->start_scan([](const std::vector<WiFiNetwork>&) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     REQUIRE(warnings >= 1);
 
     helix::ui::set_test_notification_warning_hook(nullptr);
@@ -273,7 +267,7 @@ TEST_CASE("start_scan with OS link up suppresses the scan-failed user warning",
 
 TEST_CASE("A scan that fails right after our own forget does not warn the user",
           "[wifi][unit][ad5x]") {
-    // AD5X bundle TAU4PW4H: the user taps Forget on the CONNECTED network, that
+    // On an AD5X, the user taps Forget on the CONNECTED network, that
     // disassociates, the overlay restarts scanning immediately, the trigger
     // fails while the link is mid-teardown — and because the link genuinely is
     // down at that instant, the os_link_up() suppression above does not apply.
@@ -290,9 +284,11 @@ TEST_CASE("A scan that fails right after our own forget does not warn the user",
     // Go through the real entry point, so the test covers the stamp being taken
     // and not just the predicate.
     wm->forget("SomeNetwork", nullptr);
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     REQUIRE(helix::WiFiManagerTestAccess::in_association_grace(*wm));
 
     wm->start_scan([](const std::vector<WiFiNetwork>&) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     REQUIRE(warnings == 0);
 
     // Sanity / mutation guard: once the grace has passed, the same failing scan
@@ -302,6 +298,7 @@ TEST_CASE("A scan that fails right after our own forget does not warn the user",
     helix::WiFiManagerTestAccess::expire_association_grace(*wm);
     REQUIRE_FALSE(helix::WiFiManagerTestAccess::in_association_grace(*wm));
     wm->start_scan([](const std::vector<WiFiNetwork>&) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     REQUIRE(warnings >= 1);
 
     helix::ui::set_test_notification_warning_hook(nullptr);
@@ -336,10 +333,12 @@ TEST_CASE("WiFi failure toasts render in the active language",
     helix::ui::set_test_notification_error_hook([&](const std::string& m) { error = m; });
 
     wm->start_scan([](const std::vector<WiFiNetwork>&) {});
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     CHECK(warning == "WiFi-Suche fehlgeschlagen. Versuche es erneut.");
 
     // The SSID is a format argument, so the translated template still carries it.
     wm->connect("HomeNet", "", nullptr);
+    REQUIRE(helix::WiFiManagerTestAccess::settle(*wm));
     CHECK(error.rfind("Verbindung mit WiFi-Netzwerk '", 0) == 0);
     CHECK(error.find(helix::redact::ssid("HomeNet")) != std::string::npos);
 

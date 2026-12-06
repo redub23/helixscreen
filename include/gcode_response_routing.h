@@ -5,16 +5,17 @@
 
 #include <memory>
 
-class IMoonrakerAPI; // NAMESPACE_OK: the interface is declared at global scope
-
 namespace helix {
+class IMoonrakerAPI;
 class ActionPromptManager;
 class AmsErrorBridge;
+class EventJournalRecorder;
 class FilamentInsertWatcher;
 class GcodeErrorRouter;
 class GcodeNarrationRouter;
 class IMoonrakerClient;
 class LanClientAuthRouter;
+class SlicedSignalWatcher;
 } // namespace helix
 namespace helix::ui {
 class ActionPromptModal;
@@ -81,6 +82,12 @@ class GcodeResponseRouting {
 
     // Opens the slot editor when a person newly inserts filament (opt-in setting).
     std::unique_ptr<FilamentInsertWatcher> m_filament_insert_watcher;
+
+    // The screen's own printer event journal, kept while the plugin's is not ready.
+    std::unique_ptr<EventJournalRecorder> m_event_journal_recorder;
+
+    // Records a visible signal name a sliced file calls that Klipper does not know.
+    std::unique_ptr<SlicedSignalWatcher> m_sliced_signal_watcher;
 };
 
 } // namespace helix

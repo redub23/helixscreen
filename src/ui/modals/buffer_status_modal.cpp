@@ -8,9 +8,10 @@
 #include "ams_state.h"
 #include "buffer_reading.h"
 #include "clog_meter_geometry.h"
-#include "observer_factory.h"
+#include "core/observer_factory.h"
 #include "theme_manager.h"
 #include "ui/ui_widget_helpers.h"
+#include "widget_subjects.h"
 
 #include <spdlog/fmt/fmt.h>
 
@@ -18,33 +19,41 @@
 #include <cmath>
 #include <memory>
 
+namespace {
+// Bound only by the modal's XML and written only by populate(), so the subjects
+// stay up across a printer switch; the next instance reads them where they are.
+helix::WidgetSubjects s_subjects{"BufferStatusModalSubjects",
+                                 StaticSubjectRegistry::Lifetime::Process};
+} // namespace
+
 // Static member definitions
-bool BufferStatusModal::subjects_initialized_ = false;
-lv_subject_t BufferStatusModal::type_subject_;
-lv_subject_t BufferStatusModal::show_meter_subject_;
-lv_subject_t BufferStatusModal::show_espooler_subject_;
-lv_subject_t BufferStatusModal::show_flow_subject_;
-lv_subject_t BufferStatusModal::show_distance_subject_;
-lv_subject_t BufferStatusModal::description_subject_;
-lv_subject_t BufferStatusModal::unsupported_subject_;
+helix::Subject BufferStatusModal::type_subject_;
+helix::Subject BufferStatusModal::show_meter_subject_;
+helix::Subject BufferStatusModal::show_espooler_subject_;
+helix::Subject BufferStatusModal::show_flow_subject_;
+helix::Subject BufferStatusModal::show_distance_subject_;
+helix::Subject BufferStatusModal::description_subject_;
+helix::Subject BufferStatusModal::unsupported_subject_;
 char BufferStatusModal::unsupported_buf_[128];
 char BufferStatusModal::description_buf_[128]{};
-lv_subject_t BufferStatusModal::show_reading_subject_;
-lv_subject_t BufferStatusModal::status_subject_;
-lv_subject_t BufferStatusModal::value_subject_;
+helix::Subject BufferStatusModal::show_reading_subject_;
+helix::Subject BufferStatusModal::status_subject_;
+helix::Subject BufferStatusModal::value_subject_;
 char BufferStatusModal::value_buf_[64]{};
-lv_subject_t BufferStatusModal::target_subject_;
+helix::Subject BufferStatusModal::target_subject_;
 char BufferStatusModal::target_buf_[48]{};
-lv_subject_t BufferStatusModal::espooler_value_subject_;
+helix::Subject BufferStatusModal::trace_caption_subject_;
+char BufferStatusModal::trace_caption_buf_[64]{};
+helix::Subject BufferStatusModal::espooler_value_subject_;
 char BufferStatusModal::espooler_buf_[128]{};
-lv_subject_t BufferStatusModal::gear_sync_value_subject_;
+helix::Subject BufferStatusModal::gear_sync_value_subject_;
 char BufferStatusModal::gear_sync_buf_[32]{};
-lv_subject_t BufferStatusModal::flow_value_subject_;
+helix::Subject BufferStatusModal::flow_value_subject_;
 char BufferStatusModal::flow_buf_[32]{};
-lv_subject_t BufferStatusModal::afc_state_subject_;
-char BufferStatusModal::afc_state_buf_[128]{};
-lv_subject_t BufferStatusModal::afc_distance_subject_;
-char BufferStatusModal::afc_distance_buf_[128]{};
+helix::Subject BufferStatusModal::state_subject_;
+char BufferStatusModal::state_buf_[128]{};
+helix::Subject BufferStatusModal::fault_distance_subject_;
+char BufferStatusModal::fault_distance_buf_[128]{};
 
 BufferStatusModal::BufferStatusModal() {
     init_subjects();
@@ -55,62 +64,41 @@ BufferStatusModal::~BufferStatusModal() {
     // remove its callbacks from widgets that still exist.
     slider_.reset();
     delete clog_bar_;
-    // Subjects are static — never deinited (persist for the process lifetime)
 }
 
 void BufferStatusModal::init_subjects() {
-    if (subjects_initialized_)
-        return;
-
-    lv_subject_init_int(&type_subject_, 0);
-    lv_subject_init_int(&show_meter_subject_, 0);
-    lv_subject_init_int(&show_espooler_subject_, 0);
-    lv_subject_init_int(&show_flow_subject_, 0);
-    lv_subject_init_int(&show_distance_subject_, 0);
-    lv_subject_init_int(&status_subject_, 0);
-
-    lv_subject_init_string(&description_subject_, description_buf_, nullptr,
-                           sizeof(description_buf_), "");
-    lv_subject_init_int(&show_reading_subject_, 0);
-    lv_subject_init_string(&value_subject_, value_buf_, nullptr, sizeof(value_buf_), "");
-    lv_subject_init_string(&target_subject_, target_buf_, nullptr, sizeof(target_buf_), "");
-    lv_subject_init_string(&unsupported_subject_, unsupported_buf_, nullptr,
-                           sizeof(unsupported_buf_), "");
-    lv_subject_init_string(&espooler_value_subject_, espooler_buf_, nullptr, sizeof(espooler_buf_),
-                           "");
-    lv_subject_init_string(&gear_sync_value_subject_, gear_sync_buf_, nullptr,
-                           sizeof(gear_sync_buf_), "");
-    lv_subject_init_string(&flow_value_subject_, flow_buf_, nullptr, sizeof(flow_buf_), "");
-    lv_subject_init_string(&afc_state_subject_, afc_state_buf_, nullptr, sizeof(afc_state_buf_),
-                           "");
-    lv_subject_init_string(&afc_distance_subject_, afc_distance_buf_, nullptr,
-                           sizeof(afc_distance_buf_), "");
-
-    lv_xml_register_subject(nullptr, "buf_type", &type_subject_);
-    lv_xml_register_subject(nullptr, "buf_show_meter", &show_meter_subject_);
-    lv_xml_register_subject(nullptr, "buf_show_espooler", &show_espooler_subject_);
-    lv_xml_register_subject(nullptr, "buf_show_flow", &show_flow_subject_);
-    lv_xml_register_subject(nullptr, "buf_show_distance", &show_distance_subject_);
-    lv_xml_register_subject(nullptr, "buf_description", &description_subject_);
-    lv_xml_register_subject(nullptr, "buf_show_reading", &show_reading_subject_);
-    lv_xml_register_subject(nullptr, "buf_status", &status_subject_);
-    lv_xml_register_subject(nullptr, "buf_value", &value_subject_);
-    lv_xml_register_subject(nullptr, "buf_target", &target_subject_);
-    lv_xml_register_subject(nullptr, "buf_unsupported", &unsupported_subject_);
-    lv_xml_register_subject(nullptr, "buf_espooler_value", &espooler_value_subject_);
-    lv_xml_register_subject(nullptr, "buf_gear_sync_value", &gear_sync_value_subject_);
-    lv_xml_register_subject(nullptr, "buf_flow_value", &flow_value_subject_);
-    lv_xml_register_subject(nullptr, "buf_afc_state", &afc_state_subject_);
-    lv_xml_register_subject(nullptr, "buf_afc_distance", &afc_distance_subject_);
-
-    subjects_initialized_ = true;
+    s_subjects.ensure_init([] {
+        UI_MANAGED_SUBJECT_INT(type_subject_, 0, "buf_type", s_subjects);
+        UI_MANAGED_SUBJECT_INT(show_meter_subject_, 0, "buf_show_meter", s_subjects);
+        UI_MANAGED_SUBJECT_INT(show_espooler_subject_, 0, "buf_show_espooler", s_subjects);
+        UI_MANAGED_SUBJECT_INT(show_flow_subject_, 0, "buf_show_flow", s_subjects);
+        UI_MANAGED_SUBJECT_INT(show_distance_subject_, 0, "buf_show_distance", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(description_subject_, description_buf_, "", "buf_description",
+                                  s_subjects);
+        UI_MANAGED_SUBJECT_INT(show_reading_subject_, 0, "buf_show_reading", s_subjects);
+        UI_MANAGED_SUBJECT_INT(status_subject_, 0, "buf_status", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(value_subject_, value_buf_, "", "buf_value", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(target_subject_, target_buf_, "", "buf_target", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(trace_caption_subject_, trace_caption_buf_, "",
+                                  "buf_trace_caption", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(unsupported_subject_, unsupported_buf_, "", "buf_unsupported",
+                                  s_subjects);
+        UI_MANAGED_SUBJECT_STRING(espooler_value_subject_, espooler_buf_, "", "buf_espooler_value",
+                                  s_subjects);
+        UI_MANAGED_SUBJECT_STRING(gear_sync_value_subject_, gear_sync_buf_, "",
+                                  "buf_gear_sync_value", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(flow_value_subject_, flow_buf_, "", "buf_flow_value", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(state_subject_, state_buf_, "", "buf_state", s_subjects);
+        UI_MANAGED_SUBJECT_STRING(fault_distance_subject_, fault_distance_buf_, "",
+                                  "buf_fault_distance", s_subjects);
+    });
 }
 
 helix::BufferReading BufferStatusModal::populate(const helix::AmsSystemInfo& info,
                                                  int effective_unit) {
     // Cleared up front: the modal's subjects are static, so a message left from
     // a previous open would otherwise sit under a supported backend's body.
-    lv_subject_copy_string(&unsupported_subject_, "");
+    lv_subject_set_string(&unsupported_subject_, "");
 
     // The slider and its words follow this unit's buffer, or with -1 the one
     // feeding the toolhead.
@@ -118,51 +106,57 @@ helix::BufferReading BufferStatusModal::populate(const helix::AmsSystemInfo& inf
     lv_subject_set_int(&show_meter_subject_, r.has_slider ? 1 : 0);
     lv_subject_set_int(&show_reading_subject_, r.present() ? 1 : 0);
     lv_subject_set_int(&status_subject_, static_cast<int>(r.status));
-    lv_subject_copy_string(&description_subject_, helix::buffer_lean_text(r));
+    lv_subject_set_string(&description_subject_, helix::buffer_lean_text(r));
     const std::string value =
-        r.has_slider ? fmt::format("{} {}", helix::buffer_label(r), helix::buffer_value_text(r))
-                     : helix::buffer_value_text(r);
-    lv_subject_copy_string(&value_subject_, value.c_str());
-    lv_subject_copy_string(&target_subject_, helix::buffer_target_text(r).c_str());
+        (r.has_slider && !r.text_only())
+            ? fmt::format("{} {}", helix::buffer_label(r), helix::buffer_value_text(r))
+            : helix::buffer_value_text(r);
+    lv_subject_set_string(&value_subject_, value.c_str());
+    lv_subject_set_string(&target_subject_, helix::buffer_target_text(r).c_str());
+    lv_subject_set_string(&trace_caption_subject_, helix::buffer_trace_caption(r));
 
-    if (info.type == helix::AmsType::HAPPY_HARE) {
+    switch (helix::ams_type_traits(info.type).buffer_rows) {
+    case helix::AmsBufferRows::SyncDrive: {
         lv_subject_set_int(&type_subject_, 1);
 
-        // eSpooler
-        if (!info.espooler_state.empty()) {
-            lv_subject_set_int(&show_espooler_subject_, 1);
-            if (info.espooler_state == "rewind") {
-                lv_subject_copy_string(&espooler_value_subject_, lv_tr("Rewinding"));
-            } else if (info.espooler_state == "assist") {
-                lv_subject_copy_string(&espooler_value_subject_, lv_tr("Assisting"));
-            } else {
-                lv_subject_copy_string(&espooler_value_subject_, info.espooler_state.c_str());
-            }
-        } else {
+        switch (info.spool_motor) {
+        case helix::SpoolMotorAction::None:
             lv_subject_set_int(&show_espooler_subject_, 0);
+            break;
+        case helix::SpoolMotorAction::Rewinding:
+            lv_subject_set_int(&show_espooler_subject_, 1);
+            lv_subject_set_string(&espooler_value_subject_, lv_tr("Rewinding"));
+            break;
+        case helix::SpoolMotorAction::Assisting:
+            lv_subject_set_int(&show_espooler_subject_, 1);
+            lv_subject_set_string(&espooler_value_subject_, lv_tr("Assisting"));
+            break;
+        case helix::SpoolMotorAction::Other:
+            lv_subject_set_int(&show_espooler_subject_, 1);
+            lv_subject_set_string(&espooler_value_subject_, info.espooler_state.c_str());
+            break;
         }
 
-        // Gear sync
-        lv_subject_copy_string(&gear_sync_value_subject_,
-                               info.sync_drive ? lv_tr("Active") : lv_tr("Inactive"));
+        lv_subject_set_string(&gear_sync_value_subject_,
+                              info.sync_drive ? lv_tr("Active") : lv_tr("Inactive"));
 
-        // Flow rate
         if (info.sync_feedback_flow_rate >= 0) {
             auto flow_str = fmt::format("{:.0f}%", info.sync_feedback_flow_rate);
-            lv_subject_copy_string(&flow_value_subject_, flow_str.c_str());
+            lv_subject_set_string(&flow_value_subject_, flow_str.c_str());
             lv_subject_set_int(&show_flow_subject_, 1);
         } else if (info.encoder_flow_rate >= 0) {
             auto flow_str = fmt::format("{}%", info.encoder_flow_rate);
-            lv_subject_copy_string(&flow_value_subject_, flow_str.c_str());
+            lv_subject_set_string(&flow_value_subject_, flow_str.c_str());
             lv_subject_set_int(&show_flow_subject_, 1);
         } else {
             lv_subject_set_int(&show_flow_subject_, 0);
         }
-
-    } else if (info.type == helix::AmsType::AFC) {
+        break;
+    }
+    case helix::AmsBufferRows::UnitBuffer: {
         lv_subject_set_int(&type_subject_, 2);
 
-        // AFC's rows describe one unit's buffer: the one asked for, else the
+        // These rows describe one unit's buffer: the one asked for, else the
         // one the reading came from.
         const int unit_index = helix::buffer_view_unit(info, effective_unit);
         bool found_health = false;
@@ -172,26 +166,31 @@ helix::BufferReading BufferStatusModal::populate(const helix::AmsSystemInfo& inf
                 const auto& bh = unit.buffer_health.value();
                 found_health = true;
 
-                // State
-                if (!bh.state.empty()) {
-                    if (bh.state == "Advancing") {
-                        lv_subject_copy_string(&afc_state_subject_,
-                                               lv_tr("Feeding filament forward"));
-                    } else if (bh.state == "Trailing") {
-                        lv_subject_copy_string(&afc_state_subject_, lv_tr("Pulling filament back"));
-                    } else {
+                switch (bh.motion) {
+                case helix::BufferMotion::Compressed:
+                    lv_subject_set_string(
+                        &state_subject_,
+                        lv_tr("Compressed: filament arrives faster than it is used"));
+                    break;
+                case helix::BufferMotion::Expanded:
+                    lv_subject_set_string(
+                        &state_subject_,
+                        lv_tr("Expanded: the toolhead pulls filament faster than it arrives"));
+                    break;
+                case helix::BufferMotion::Unknown:
+                    if (!bh.state.empty()) {
                         auto s = fmt::format("{}: {}", lv_tr("State"), bh.state);
-                        lv_subject_copy_string(&afc_state_subject_, s.c_str());
+                        lv_subject_set_string(&state_subject_, s.c_str());
+                    } else {
+                        lv_subject_set_string(&state_subject_, "");
                     }
-                } else {
-                    lv_subject_copy_string(&afc_state_subject_, "");
+                    break;
                 }
 
-                // Distance
                 if (bh.fault_detection_enabled && bh.distance_to_fault >= 0) {
                     auto d = fmt::format("{:.1f} mm {}", bh.distance_to_fault,
                                          lv_tr("remaining before clog detection triggers"));
-                    lv_subject_copy_string(&afc_distance_subject_, d.c_str());
+                    lv_subject_set_string(&fault_distance_subject_, d.c_str());
                     lv_subject_set_int(&show_distance_subject_, 1);
                 } else {
                     lv_subject_set_int(&show_distance_subject_, 0);
@@ -199,21 +198,27 @@ helix::BufferReading BufferStatusModal::populate(const helix::AmsSystemInfo& inf
             }
         }
         if (!found_health) {
-            lv_subject_copy_string(&afc_state_subject_, lv_tr("No buffer data available"));
+            lv_subject_set_string(&state_subject_, lv_tr("No buffer data available"));
             lv_subject_set_int(&show_distance_subject_, 0);
         }
-    } else if (r.source == helix::BufferSource::Fps) {
-        // A pressure sensor outside AFC (OpenAMS): the reading is all there is.
-        lv_subject_set_int(&type_subject_, 3);
-    } else {
-        // Neither buffer backend. Stock CFS, AD5X IFS, tool changers, ACE,
-        // Snapmaker and QIDI report none of this. Every body section binds
-        // hidden unless buf_type is 1, 2 or 3, so this message is the dialog's
-        // whole body. The modal is reachable from the AMS panel as well as the
-        // tile, so it has to answer rather than rely on the tile's gate.
-        lv_subject_set_int(&type_subject_, 0);
-        lv_subject_copy_string(&unsupported_subject_,
-                               lv_tr("This filament system does not report buffer or flow data."));
+        break;
+    }
+    case helix::AmsBufferRows::None:
+        if (r.source == helix::BufferSource::Fps) {
+            // A pressure sensor with no rows of its own (OpenAMS): the reading
+            // is all there is.
+            lv_subject_set_int(&type_subject_, 3);
+        } else {
+            // No buffer this system reports. Every body section binds hidden
+            // unless buf_type is 1, 2 or 3, so this message is the dialog's
+            // whole body. The modal is reachable from the AMS panel as well as
+            // the tile, so it has to answer rather than rely on the tile's gate.
+            lv_subject_set_int(&type_subject_, 0);
+            lv_subject_set_string(
+                &unsupported_subject_,
+                lv_tr("This filament system does not report buffer or flow data."));
+        }
+        break;
     }
     return r;
 }
@@ -232,8 +237,8 @@ void BufferStatusModal::on_show() {
     // (which runs in Modal::show and forces all labels white on dark backgrounds)
     if (dialog()) {
         auto muted = theme_manager_get_color("text_muted");
-        static const char* label_names[] = {"lbl_espooler", "lbl_gear_sync", "lbl_clog",
-                                            "lbl_flow",     "lbl_afc_clog",  nullptr};
+        static const char* label_names[] = {"lbl_espooler", "lbl_gear_sync", "lbl_clog", "lbl_flow",
+                                            nullptr};
         for (const char** name = label_names; *name; ++name) {
             lv_obj_t* lbl = lv_obj_find_by_name(dialog(), *name);
             if (lbl)
@@ -267,7 +272,7 @@ void BufferStatusModal::refresh() {
     const auto info = backend ? backend->get_system_info() : helix::AmsSystemInfo{};
     const helix::BufferReading r = populate(info, effective_unit_);
     if (slider_) {
-        slider_->set_reading(r.bias, r.status);
+        slider_->set_reading(r);
     }
 }
 

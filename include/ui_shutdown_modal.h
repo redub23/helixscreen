@@ -6,11 +6,20 @@
 #include "ui_modal.h"
 #include "ui_split_button.h"
 
-#include "static_subject_registry.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
 
 #include <spdlog/spdlog.h>
 
+#include <cstdint>
 #include <functional>
+
+/// Scope a dual-scope split button acts on. The values are the dropdown
+/// indices, so they must match the option order in shutdown_modal.xml
+/// ("Both\nPrinter\nScreen").
+namespace helix {
+enum class ShutdownScope : uint32_t { Both = 0, Printer = 1, Screen = 2 };
+} // namespace helix
 
 /**
  * @file ui_shutdown_modal.h
@@ -28,6 +37,9 @@
  *     5 = printer rebooting     (progress spinner)
  *     6 = both shutting down    (progress spinner)
  *     7 = both rebooting        (progress spinner)
+ *
+ *   shutdown_status_unknown: 1 while the printer's job state is not known, so
+ *   the confirm view warns that a print may be running.
  *
  * In single-scope mode, both buttons invoke on_printer_*_cb_ — the host
  * running helixscreen IS the printer host, so Moonraker's machine.shutdown
@@ -65,10 +77,13 @@ class ShutdownModal : public Modal {
     }
 
     /// Dual-scope (separate hosts) — six distinct callbacks: Both, Printer, Screen.
+    /// Both split buttons open on @p default_scope every time the modal shows.
     void set_dual_callbacks(ActionCallback both_shutdown, ActionCallback both_reboot,
                             ActionCallback printer_shutdown, ActionCallback printer_reboot,
-                            ActionCallback screen_shutdown, ActionCallback screen_reboot) {
+                            ActionCallback screen_shutdown, ActionCallback screen_reboot,
+                            helix::ShutdownScope default_scope) {
         mode_ = Mode::Dual;
+        default_scope_ = default_scope;
         on_both_shutdown_cb_ = std::move(both_shutdown);
         on_both_reboot_cb_ = std::move(both_reboot);
         on_printer_shutdown_cb_ = std::move(printer_shutdown);
@@ -76,6 +91,11 @@ class ShutdownModal : public Modal {
         on_screen_shutdown_cb_ = std::move(screen_shutdown);
         on_screen_reboot_cb_ = std::move(screen_reboot);
         lv_subject_set_int(&view_state_subject_, 1);
+    }
+
+    /// Show the "status not known" warning in the confirm view. Set before show().
+    void set_status_unknown(bool unknown) {
+        lv_subject_set_int(&status_unknown_subject_, unknown ? 1 : 0);
     }
 
     // Invoked from XML event callback free functions (registered in
@@ -121,16 +141,15 @@ class ShutdownModal : public Modal {
         // from a clicked button and recover the owning modal instance.
         if (dialog_) {
             lv_obj_set_user_data(dialog_, this);
-            // Reset split-button selections to "Both" each time the dual-scope
-            // modal opens — XML's selected="0" only applies at parse time, so
-            // a leftover "Printer" selection from a previous open would persist
-            // otherwise.
+            // XML's selected= applies only at parse time, so without this a
+            // scope the user narrowed to on a previous open would persist.
             if (mode_ == Mode::Dual) {
+                const auto index = static_cast<uint32_t>(default_scope_);
                 if (lv_obj_t* sb = lv_obj_find_by_name(dialog_, "split_restart")) {
-                    ui_split_button_set_selected(sb, 0);
+                    ui_split_button_set_selected(sb, index);
                 }
                 if (lv_obj_t* sb = lv_obj_find_by_name(dialog_, "split_shutdown")) {
-                    ui_split_button_set_selected(sb, 0);
+                    ui_split_button_set_selected(sb, index);
                 }
             }
         }
@@ -139,6 +158,7 @@ class ShutdownModal : public Modal {
   private:
     enum class Mode { Single, Dual };
     Mode mode_ = Mode::Single;
+    helix::ShutdownScope default_scope_ = helix::ShutdownScope::Screen;
 
     ActionCallback on_screen_shutdown_cb_;
     ActionCallback on_screen_reboot_cb_;
@@ -147,7 +167,8 @@ class ShutdownModal : public Modal {
     ActionCallback on_both_shutdown_cb_;
     ActionCallback on_both_reboot_cb_;
 
-    static inline lv_subject_t view_state_subject_{};
+    static inline helix::Subject view_state_subject_{};
+    static inline helix::Subject status_unknown_subject_{};
     static inline bool subjects_initialized_ = false;
 
     static void init_subjects() {
@@ -155,11 +176,13 @@ class ShutdownModal : public Modal {
             return;
         subjects_initialized_ = true;
 
-        lv_subject_init_int(&view_state_subject_, 0);
+        view_state_subject_.init_int(0);
+        status_unknown_subject_.init_int(0);
 
         auto* scope = lv_xml_component_get_scope("shutdown_modal");
         if (scope) {
             lv_xml_register_subject(scope, "shutdown_view_state", &view_state_subject_);
+            lv_xml_register_subject(scope, "shutdown_status_unknown", &status_unknown_subject_);
         } else {
             spdlog::warn("[ShutdownModal] Component scope not found — "
                          "ensure shutdown_modal.xml is registered first");
@@ -170,8 +193,10 @@ class ShutdownModal : public Modal {
                 return;
             if (auto* scope = lv_xml_component_find_scope("shutdown_modal")) {
                 lv_xml_unregister_subject(scope, "shutdown_view_state");
+                lv_xml_unregister_subject(scope, "shutdown_status_unknown");
             }
-            lv_subject_deinit(&view_state_subject_);
+            view_state_subject_.reset();
+            status_unknown_subject_.reset();
             subjects_initialized_ = false;
         });
     }

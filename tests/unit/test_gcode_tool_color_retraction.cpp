@@ -28,6 +28,7 @@
 #ifdef ENABLE_GLES_3D
 #include "gcode_geometry_builder.h"
 #include "gcode_gles_renderer.h"
+#include "test_helpers/gcode_gles_renderer_test_access.h"
 #endif
 
 #include <cstdint>
@@ -88,9 +89,7 @@ class NoAmsBackend {
 
 #ifdef ENABLE_GLES_3D
 /// Geometry carrying nothing but a palette and its tool mapping — enough for
-/// every colour decision, and with no prepared_buffers so the repaint path
-/// patch_prepared_buffer_colors() takes is a no-op rather than needing real
-/// vertex data.
+/// every colour decision, with no vertex data to upload.
 std::unique_ptr<RibbonGeometry> make_palette_geometry(uint32_t t0, uint32_t t1) {
     auto geom = std::make_unique<RibbonGeometry>();
     geom->color_palette = {t0, t1};
@@ -173,6 +172,54 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(baked->color_palette == second_palette);
 }
 
+// The loader hands the 3D renderer the file's single filament color for every
+// file, multi-tool ones included, where it is the color of tools the palette
+// does not name. It must not flatten a per-tool palette into one color.
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "the file's single filament color does not flatten a multi-tool 3D palette",
+                 "[gcode][gles][colors]") {
+    GCodeGLESRenderer renderer;
+    renderer.set_prebuilt_geometry(make_palette_geometry(kSlicerT0, kSlicerT1), "multi.gcode");
+
+    renderer.set_extrusion_color(lv_color_hex(kSlicerT0));
+
+    CHECK(GCodeGLESRendererTestAccess::draws_vertex_colors(renderer));
+
+    // Lanes loaded with exactly the slicer's colors change no palette entry,
+    // and the print must still draw per tool.
+    renderer.set_tool_color_overrides({kSlicerT0, kSlicerT1});
+    CHECK(GCodeGLESRendererTestAccess::draws_vertex_colors(renderer));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "a multi-tool 3D model with no per-tool colors takes the single filament color",
+                 "[gcode][gles][colors]") {
+    GCodeGLESRenderer renderer;
+    auto geom = std::make_unique<RibbonGeometry>();
+    geom->color_palette = {kFallback};
+    geom->tool_palette_map[0] = 0;
+    geom->tool_palette_map[1] = 0;
+    renderer.set_prebuilt_geometry(std::move(geom), "uncolored.gcode");
+
+    renderer.set_extrusion_color(lv_color_hex(kLaneT0));
+
+    CHECK_FALSE(GCodeGLESRendererTestAccess::draws_vertex_colors(renderer));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "a single-tool 3D model takes the single filament color",
+                 "[gcode][gles][colors]") {
+    GCodeGLESRenderer renderer;
+    auto geom = std::make_unique<RibbonGeometry>();
+    geom->color_palette = {kSlicerT0};
+    geom->tool_palette_map[0] = 0;
+    renderer.set_prebuilt_geometry(std::move(geom), "single.gcode");
+    REQUIRE(GCodeGLESRendererTestAccess::draws_vertex_colors(renderer));
+
+    renderer.set_extrusion_color(lv_color_hex(kLaneT0));
+
+    CHECK_FALSE(GCodeGLESRendererTestAccess::draws_vertex_colors(renderer));
+}
+
 #endif // ENABLE_GLES_3D
 
 // ============================================================================
@@ -236,17 +283,17 @@ TEST_CASE_METHOD(LVGLTestFixture, "a dead AMS answer retracts the viewer's appli
 
     lv_obj_t* parent = lv_obj_create(lv_screen_active());
     REQUIRE(parent != nullptr);
-    lv_obj_t* viewer = ui_gcode_viewer_create(parent);
+    lv_obj_t* viewer = helix::ui::gcode_viewer_create(parent);
     REQUIRE(viewer != nullptr);
 
-    ui_gcode_viewer_set_tool_colors(viewer, {kLaneT0, kLaneT1});
+    helix::ui::gcode_viewer_set_tool_colors(viewer, {kLaneT0, kLaneT1});
     REQUIRE(helix::test_access::gcode_viewer_tool_colors(viewer) ==
             std::vector<uint32_t>{kLaneT0, kLaneT1});
 
     // The shipped defect: this returned false and left the overrides applied,
     // because the retraction it performed was set_tool_colors(viewer, {}) and
     // an empty vector is the one value that function drops on the floor.
-    CHECK_FALSE(ui_gcode_viewer_apply_ams_tool_colors(viewer));
+    CHECK_FALSE(helix::ui::gcode_viewer_apply_ams_tool_colors(viewer));
     CHECK(helix::test_access::gcode_viewer_tool_colors(viewer).empty());
 
     lv_obj_delete(parent);
@@ -256,17 +303,17 @@ TEST_CASE_METHOD(LVGLTestFixture, "an empty vector on the viewer's setter is not
                  "[gcode_viewer][colors][retraction]") {
     lv_obj_t* parent = lv_obj_create(lv_screen_active());
     REQUIRE(parent != nullptr);
-    lv_obj_t* viewer = ui_gcode_viewer_create(parent);
+    lv_obj_t* viewer = helix::ui::gcode_viewer_create(parent);
     REQUIRE(viewer != nullptr);
 
-    ui_gcode_viewer_set_tool_colors(viewer, {kLaneT0, kLaneT1});
+    helix::ui::gcode_viewer_set_tool_colors(viewer, {kLaneT0, kLaneT1});
     REQUIRE(helix::test_access::gcode_viewer_tool_colors(viewer).size() == 2);
 
     // The guard this pins is load-bearing for the OTHER caller: a first apply
     // with no AMS data must leave the file's own colours alone. Making {} mean
     // "clear" here is the tempting one-line fix, and it is the wrong one — the
     // two meanings have to stay on different entry points.
-    ui_gcode_viewer_set_tool_colors(viewer, {});
+    helix::ui::gcode_viewer_set_tool_colors(viewer, {});
     CHECK(helix::test_access::gcode_viewer_tool_colors(viewer) ==
           std::vector<uint32_t>{kLaneT0, kLaneT1});
 
@@ -282,7 +329,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
                  "[gcode_viewer][colors][retraction]") {
     lv_obj_t* parent = lv_obj_create(lv_screen_active());
     REQUIRE(parent != nullptr);
-    lv_obj_t* viewer = ui_gcode_viewer_create(parent);
+    lv_obj_t* viewer = helix::ui::gcode_viewer_create(parent);
     REQUIRE(viewer != nullptr);
 
     REQUIRE(helix::test_access::gcode_viewer_tool_colors(viewer).empty());

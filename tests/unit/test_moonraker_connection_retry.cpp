@@ -18,13 +18,10 @@ using namespace std::chrono;
 /**
  * Moonraker Connection Retry Tests
  *
- * These tests verify the connection retry mechanism works correctly
- * after bug fixes for instant retry failures and timeout issues.
- *
- * Critical bugs tested:
- * 1. Connection timeout not being applied (was using 15s instead of configured 5s)
- * 2. Second connection attempt failing instantly (at same millisecond)
- * 3. Auto-reconnect spam issues
+ * These tests verify the connection retry mechanism:
+ * 1. The configured connection timeout is applied (not a default such as 15s)
+ * 2. A second connection attempt does not fail instantly (same millisecond)
+ * 3. Auto-reconnect does not spam attempts
  * 4. State management during retries
  *
  * Test strategy: Use invalid IP addresses (RFC 5737 TEST-NET-1) to trigger
@@ -32,7 +29,7 @@ using namespace std::chrono;
  */
 
 // Test constants
-static constexpr uint32_t TEST_TIMEOUT_MS = 1000; // 1 second for fast tests
+static constexpr uint32_t kTestTimeoutMs = 1000; // 1 second for fast tests
 static constexpr const char* INVALID_URL = "ws://192.0.2.1:7125/websocket"; // RFC 5737 TEST-NET-1
 
 /**
@@ -47,11 +44,9 @@ class MoonrakerConnectionRetryFixture {
 
         client_ = std::make_unique<MoonrakerClient>(loop_thread_->loop());
 
-        // Configure short timeouts for faster testing
-        client_->set_connection_timeout(TEST_TIMEOUT_MS);
-        client_->set_default_request_timeout(TEST_TIMEOUT_MS);
+        client_->set_connection_timeout(kTestTimeoutMs);
+        client_->set_default_request_timeout(kTestTimeoutMs);
 
-        // Disable auto-reconnect for manual retry testing
         client_->setReconnect(nullptr);
     }
 
@@ -59,8 +54,7 @@ class MoonrakerConnectionRetryFixture {
         // disconnect() posts a close event to the libhv loop. The Channel
         // must remain alive until either the event is dispatched or the
         // loop is stopped — deleting client_ first races with the loop
-        // thread running Channel::close() on freed memory (heap-use-after-
-        // free observed under ASAN nightly).
+        // thread running Channel::close() on freed memory (a heap-use-after-free).
         if (client_) {
             client_->disconnect();
         }
@@ -79,8 +73,7 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
         // disconnect() and then pumps the libhv loop to completion, which
         // dispatches one last on_ws_close on the loop thread. A local declared
         // after the fixture is already destroyed by the time that callback
-        // runs — ASan caught exactly that as a stack-use-after-scope on
-        // `disconnect_count` below.
+        // runs (a stack-use-after-scope on `disconnect_count` below).
         std::atomic<bool> disconnected{false};
         MoonrakerConnectionRetryFixture fixture;
         auto start = steady_clock::now();
@@ -93,7 +86,6 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
             },
             [&]() { disconnected = true; });
 
-        // Wait for disconnect callback (with timeout)
         for (int i = 0; i < 30 && !disconnected; i++) {
             std::this_thread::sleep_for(milliseconds(100));
         }
@@ -101,8 +93,8 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
         auto duration = duration_cast<milliseconds>(steady_clock::now() - start).count();
 
         REQUIRE(disconnected);
-        CHECK(duration >= TEST_TIMEOUT_MS - 500); // Within 500ms tolerance
-        CHECK(duration < TEST_TIMEOUT_MS * 2);    // Should not exceed 2x configured value
+        CHECK(duration >= kTestTimeoutMs - 500); // Within 500ms tolerance
+        CHECK(duration < kTestTimeoutMs * 2);    // Should not exceed 2x configured value
     }
 
     SECTION("Second connection attempt also respects timeout (not instant failure)") {
@@ -132,7 +124,6 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
                     }
 
                     if (current_attempt < 3) {
-                        // Small delay before next attempt
                         std::this_thread::sleep_for(milliseconds(100));
                         do_attempt();
                     } else {
@@ -143,7 +134,6 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
 
         do_attempt();
 
-        // Wait for all attempts to complete
         for (int i = 0; i < 100 && !all_done; i++) {
             std::this_thread::sleep_for(milliseconds(100));
         }
@@ -154,12 +144,12 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
         for (size_t i = 0; i < durations.size(); i++) {
             INFO("Attempt " << (i + 1) << " took " << durations[i].count() << "ms");
             CHECK(durations[i].count() >= 100); // Should NOT fail instantly
-            CHECK(durations[i].count() < TEST_TIMEOUT_MS * 2);
+            CHECK(durations[i].count() < kTestTimeoutMs * 2);
         }
     }
 
     SECTION("Multiple rapid retries all work correctly") {
-        constexpr int NUM_RETRIES = 5;
+        constexpr int kNumRetries = 5;
         std::atomic<int> attempt{0};
         std::mutex durations_mutex;
         std::vector<milliseconds> durations;
@@ -183,8 +173,7 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
                         durations.push_back(duration);
                     }
 
-                    if (current_attempt < NUM_RETRIES) {
-                        // Immediate retry (no delay) - tests the bug fix
+                    if (current_attempt < kNumRetries) {
                         do_attempt();
                     } else {
                         all_done = true;
@@ -194,13 +183,12 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
 
         do_attempt();
 
-        // Wait for all attempts to complete
         for (int i = 0; i < 150 && !all_done; i++) {
             std::this_thread::sleep_for(milliseconds(100));
         }
 
         std::lock_guard<std::mutex> lock(durations_mutex);
-        REQUIRE(durations.size() == NUM_RETRIES);
+        REQUIRE(durations.size() == kNumRetries);
 
         // All attempts should take approximately the timeout duration
         for (size_t i = 0; i < durations.size(); i++) {
@@ -258,7 +246,6 @@ TEST_CASE("Moonraker connection retries work correctly", "[connection][eventloop
 
         do_attempt();
 
-        // Wait for all attempts to complete
         for (int i = 0; i < 50 && !all_done; i++) {
             std::this_thread::sleep_for(milliseconds(100));
         }

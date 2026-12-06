@@ -45,6 +45,17 @@ struct Modification {
     /// Optional comment explaining the modification (for debugging)
     std::string comment;
 
+    /// For COMMENT_OUT and REPLACE: the line the scan saw there. When set, a
+    /// file whose line differs is refused rather than rewritten: the scan
+    /// was of other G-code, and its line numbers mean nothing here.
+    std::string expected_line;
+
+    /// This modification, checked against @p line before it is applied.
+    [[nodiscard]] Modification expecting(std::string line) && {
+        expected_line = std::move(line);
+        return std::move(*this);
+    }
+
     /// Create a COMMENT_OUT modification for a single line
     static Modification comment_out(size_t line, const std::string& reason = "") {
         return {ModificationType::COMMENT_OUT, line, 0, "", reason};
@@ -139,7 +150,6 @@ class GCodeFileModifier {
   public:
     GCodeFileModifier() = default;
 
-    // Non-copyable, movable
     GCodeFileModifier(const GCodeFileModifier&) = delete;
     GCodeFileModifier& operator=(const GCodeFileModifier&) = delete;
     GCodeFileModifier(GCodeFileModifier&&) = default;
@@ -208,9 +218,7 @@ class GCodeFileModifier {
      */
     [[nodiscard]] ModificationResult apply_streaming(const std::string& filepath);
 
-    // =========================================================================
     // Convenience methods for common operations
-    // =========================================================================
 
     /**
      * @brief Disable a detected operation by commenting it out
@@ -258,15 +266,14 @@ class GCodeFileModifier {
         const ScanResult& scan_result,
         const std::vector<std::pair<std::string, std::string>>& skip_params);
 
-    // =========================================================================
     // Static utilities
-    // =========================================================================
 
     /**
      * @brief Generate a temp file path for modified G-code
      *
      * @param original_path The original file path
-     * @return Unique temp path like /tmp/helixscreen_mod_XXXXXX.gcode
+     * @return <gcode_mod cache dir>/mod_XXXXXX_<filename>, or "" when no cache
+     *         directory is writable
      */
     [[nodiscard]] static std::string generate_temp_path(const std::string& original_path);
 

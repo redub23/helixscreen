@@ -2,10 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../helix_test_fixture.h"
+#include "../lvgl_test_fixture.h"
 #include "config.h"
+#include "macro_patterns.h"
+#include "moonraker_api.h"
+#include "moonraker_client_mock.h"
 #include "printer_discovery.h"
+#include "printer_state.h"
 #include "standard_macros.h"
 #include "wizard_config_paths.h"
+
+#include <algorithm>
+#include <string>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 
@@ -324,62 +333,6 @@ TEST_CASE("StandardMacros - auto-detection", "[standard_macros]") {
             REQUIRE(macros.get(StandardMacroSlot::CleanNozzle).detected_macro == "WIPE_NOZZLE");
         }
     }
-
-    SECTION("Detects purge variants") {
-        helix::PrinterDiscovery hardware;
-
-        SECTION("PURGE") {
-            json objects = {"gcode_macro PURGE"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::Purge).detected_macro == "PURGE");
-        }
-
-        SECTION("PURGE_LINE") {
-            json objects = {"gcode_macro PURGE_LINE"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::Purge).detected_macro == "PURGE_LINE");
-        }
-
-        SECTION("PRIME_LINE") {
-            json objects = {"gcode_macro PRIME_LINE"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::Purge).detected_macro == "PRIME_LINE");
-        }
-    }
-
-    SECTION("Detects heat soak variants") {
-        helix::PrinterDiscovery hardware;
-
-        SECTION("HEAT_SOAK") {
-            json objects = {"gcode_macro HEAT_SOAK"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::HeatSoak).detected_macro == "HEAT_SOAK");
-        }
-
-        SECTION("CHAMBER_SOAK") {
-            json objects = {"gcode_macro CHAMBER_SOAK"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::HeatSoak).detected_macro == "CHAMBER_SOAK");
-        }
-
-        SECTION("SOAK") {
-            json objects = {"gcode_macro SOAK"};
-            hardware.parse_objects(objects);
-            macros.reset();
-            macros.init(hardware);
-            REQUIRE(macros.get(StandardMacroSlot::HeatSoak).detected_macro == "SOAK");
-        }
-    }
 }
 
 // ============================================================================
@@ -476,6 +429,7 @@ TEST_CASE("StandardMacros - all() returns all slots", "[standard_macros]") {
     REQUIRE(all_slots[9].slot == StandardMacroSlot::CleanNozzle);
     REQUIRE(all_slots[10].slot == StandardMacroSlot::HeatSoak);
     REQUIRE(all_slots[11].slot == StandardMacroSlot::ParkToolhead);
+    REQUIRE(all_slots[12].slot == StandardMacroSlot::NozzleOffsetCal);
 
     // This test exists to make an enum insertion LOUD. It is safe to renumber
     // here only because persistence keys on slot_name, never the index:
@@ -595,6 +549,55 @@ TEST_CASE("StandardMacros - ParkToolhead slot", "[standard_macros][park_toolhead
     }
 }
 
+TEST_CASE_METHOD(HelixTestFixture,
+                 "Purge and HeatSoak slots agree with discovery's capability scan",
+                 "[standard_macros][printer_discovery][macro_patterns]") {
+    auto& macros = StandardMacros::instance();
+
+    // Every name either owner has ever recognised. Losing one from the shared
+    // table drops it from both the slot and the capability.
+    const std::vector<std::string> purge_names = {"PURGE",          "PURGE_LINE", "PRIME_LINE",
+                                                  "PURGE_FILAMENT", "LINE_PURGE", "INTRO_LINE"};
+    const std::vector<std::string> soak_names = {"HEAT_SOAK", "CHAMBER_SOAK", "SOAK", "BED_SOAK"};
+    for (const auto& name : purge_names) {
+        INFO("expected purge name: " << name);
+        const auto& table = helix::macro_patterns::purge();
+        REQUIRE(std::find(table.begin(), table.end(), name) != table.end());
+    }
+    for (const auto& name : soak_names) {
+        INFO("expected heat soak name: " << name);
+        const auto& table = helix::macro_patterns::heat_soak();
+        REQUIRE(std::find(table.begin(), table.end(), name) != table.end());
+    }
+
+    // A printer defining only that one macro: discovery must report the
+    // capability with it, and the slot must detect the same macro.
+    for (const auto& name : helix::macro_patterns::purge()) {
+        INFO("purge name: " << name);
+        helix::PrinterDiscovery hw;
+        hw.parse_objects(json::array({"extruder", "gcode_macro " + name}));
+        macros.reset();
+        macros.init(hw);
+
+        REQUIRE(hw.has_purge_line_macro());
+        REQUIRE(hw.purge_line_macro() == name);
+        REQUIRE(macros.get(StandardMacroSlot::Purge).detected_macro == name);
+    }
+    for (const auto& name : helix::macro_patterns::heat_soak()) {
+        INFO("heat soak name: " << name);
+        helix::PrinterDiscovery hw;
+        hw.parse_objects(json::array({"extruder", "gcode_macro " + name}));
+        macros.reset();
+        macros.init(hw);
+
+        REQUIRE(hw.has_heat_soak_macro());
+        REQUIRE(hw.heat_soak_macro() == name);
+        REQUIRE(macros.get(StandardMacroSlot::HeatSoak).detected_macro == name);
+    }
+
+    macros.reset();
+}
+
 TEST_CASE_METHOD(HelixTestFixture, "ParkToolhead user override round-trips through config",
                  "[standard_macros][park_toolhead]") {
     auto& macros = StandardMacros::instance();
@@ -616,6 +619,83 @@ TEST_CASE_METHOD(HelixTestFixture, "ParkToolhead user override round-trips throu
     macros.set_macro(StandardMacroSlot::Purge, "PURGE");
     REQUIRE(helix::Config::get_instance()->get<std::string>("/standard_macros/park_toolhead", "") ==
             "MY_PARK");
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "NozzleOffsetCal stays empty until the user assigns a macro",
+                 "[standard_macros][nozzle_offset_cal]") {
+    auto& macros = StandardMacros::instance();
+    helix::Config::get_instance()->set<std::string>("/standard_macros/nozzle_offset_cal", "");
+
+    macros.reset();
+    helix::PrinterDiscovery hw;
+    // The printer defines the macros an MHC user would pick; none is picked for them.
+    json objects = {"extruder", "gcode_macro CALIBRATE_XYZ_EDDY", "gcode_macro CALIBRATE_Z_EDDY",
+                    "gcode_macro CALIBRATE_NOZZLE_OFFSET"};
+    hw.parse_objects(objects);
+    macros.init(hw);
+
+    const auto& slot = macros.get(StandardMacroSlot::NozzleOffsetCal);
+    CHECK(slot.is_empty());
+    CHECK(slot.get_macro().empty());
+    CHECK(slot.get_source() == MacroSource::NONE);
+    CHECK(StandardMacros::slot_from_name("nozzle_offset_cal") ==
+          StandardMacroSlot::NozzleOffsetCal);
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "NozzleOffsetCal assignment persists and survives other saves",
+                 "[standard_macros][nozzle_offset_cal]") {
+    auto& macros = StandardMacros::instance();
+    helix::Config::get_instance()->set<std::string>("/standard_macros/nozzle_offset_cal", "");
+    macros.reset();
+    helix::PrinterDiscovery hw;
+    json objects = {"extruder", "gcode_macro CALIBRATE_Z_EDDY"};
+    hw.parse_objects(objects);
+    macros.init(hw);
+
+    macros.set_macro(StandardMacroSlot::NozzleOffsetCal, "CALIBRATE_Z_EDDY");
+    CHECK(helix::Config::get_instance()->get<std::string>("/standard_macros/nozzle_offset_cal",
+                                                          "") == "CALIBRATE_Z_EDDY");
+
+    macros.set_macro(StandardMacroSlot::Purge, "PURGE");
+    CHECK(helix::Config::get_instance()->get<std::string>("/standard_macros/nozzle_offset_cal",
+                                                          "") == "CALIBRATE_Z_EDDY");
+
+    // A fresh load, as at the next start, finds the same assignment.
+    macros.load_from_config();
+    CHECK(macros.get(StandardMacroSlot::NozzleOffsetCal).get_macro() == "CALIBRATE_Z_EDDY");
+
+    macros.set_macro(StandardMacroSlot::NozzleOffsetCal, "");
+    macros.set_macro(StandardMacroSlot::Purge, "");
+    CHECK(macros.get(StandardMacroSlot::NozzleOffsetCal).is_empty());
+}
+
+TEST_CASE("NozzleOffsetCal sends exactly the assigned macro",
+          "[standard_macros][nozzle_offset_cal]") {
+    LVGLTestFixture fixture;
+    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
+    helix::PrinterState state;
+    state.init_subjects(false);
+    MoonrakerAPI api(client, state);
+    auto& macros = StandardMacros::instance();
+
+    macros.reset();
+    helix::PrinterDiscovery hw;
+    json objects = {"extruder", "gcode_macro CALIBRATE_XYZ_EDDY", "gcode_macro CALIBRATE_Z_EDDY"};
+    hw.parse_objects(objects);
+    macros.init(hw);
+    client.clear_gcode_script_history();
+
+    SECTION("an empty slot sends nothing") {
+        macros.set_macro(StandardMacroSlot::NozzleOffsetCal, "");
+        CHECK_FALSE(macros.execute(StandardMacroSlot::NozzleOffsetCal, &api, nullptr, nullptr));
+        CHECK(client.gcode_script_history().empty());
+    }
+    SECTION("an assigned slot sends that macro and no other") {
+        macros.set_macro(StandardMacroSlot::NozzleOffsetCal, "CALIBRATE_XYZ_EDDY");
+        CHECK(macros.execute(StandardMacroSlot::NozzleOffsetCal, &api, nullptr, nullptr));
+        CHECK(client.gcode_script_history() == std::vector<std::string>{"CALIBRATE_XYZ_EDDY"});
+        macros.set_macro(StandardMacroSlot::NozzleOffsetCal, "");
+    }
 }
 
 // ============================================================================
@@ -696,6 +776,36 @@ TEST_CASE("StandardMacros - init fills the shipped tier from the printer databas
         CHECK(info.get_source() == MacroSource::SHIPPED);
         CHECK(info.get_macro() == info.shipped_macro);
         CHECK(info.shipped_self_prepares);
+    }
+
+    macros.reset();
+}
+
+TEST_CASE("StandardMacros - the Centauri Carbon's screws tilt follows COSMOS's wrapper",
+          "[standard_macros][shipped_macro][screws_tilt]") {
+    auto& macros = StandardMacros::instance();
+    helix::PrinterDiscovery hardware;
+    hardware.parse_objects(json{"extruder", "heater_bed", "gcode_macro SCREWS_TILT_CALCULATE"});
+    macros.init(hardware, "Elegoo Centauri Carbon");
+    const auto& info = macros.get(StandardMacroSlot::ScrewsTilt);
+    REQUIRE(info.get_source() == MacroSource::SHIPPED);
+
+    SECTION("with the wrapper, Klipper's calculation runs under its renamed name") {
+        const auto r =
+            resolve_macro_script(info, {.screws_tilt_builtin = "SCREWS_TILT_CALCULATE_BASE"});
+        CHECK(r.script == "LOAD_CELL_CALIBRATE TARE=TRUE SAVE=TRUE\n"
+                          "SCREWS_TILT_CALCULATE_BASE\n"
+                          "G90\n"
+                          "G1 X128 Y220 Z20 F6000");
+        CHECK(r.shipped);
+        CHECK(r.self_prepares);
+    }
+
+    SECTION("without the wrapper, the stock command runs and gets the app's preparation") {
+        const auto r = resolve_macro_script(info, {});
+        CHECK(r.script == "SCREWS_TILT_CALCULATE");
+        CHECK_FALSE(r.shipped);
+        CHECK_FALSE(r.self_prepares);
     }
 
     macros.reset();
@@ -791,7 +901,19 @@ TEST_CASE("resolve_macro_script - substitution and self-preparation",
         info.shipped_macro = "BED_MESH_CALIBRATE BED_TEMP={bed_temp}";
         const auto r = resolve_macro_script(info, {});
         CHECK(r.script == "BED_MESH_CALIBRATE BED_TEMP=" +
-                              std::to_string(helix::bed_mesh::DEFAULT_PROBE_BED_TEMP_C));
+                              std::to_string(helix::bed_mesh::kDefaultProbeBedTempC));
+    }
+
+    SECTION("a shipped sequence naming an absent builtin yields to the next tier") {
+        info.shipped_macro = "TARE\n{screws_tilt_builtin}";
+        info.shipped_self_prepares = true;
+        const auto none = resolve_macro_script(info, {});
+        CHECK(none.script.empty());
+        CHECK_FALSE(none.shipped);
+        CHECK_FALSE(none.self_prepares);
+
+        info.detected_macro = "BED_LEVEL_SCREWS_TUNE";
+        CHECK(resolve_macro_script(info, {}).script == "BED_LEVEL_SCREWS_TUNE");
     }
 
     SECTION("a user override is never treated as self-preparing") {

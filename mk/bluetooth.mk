@@ -14,7 +14,7 @@ BT_SO   := $(BIN_DIR)/libhelix-bluetooth.so
 # miniLZO (LZO1X compression for MakeID protocol, compiled into the BT plugin)
 MINILZO_OBJ := $(OBJ_DIR)/bluetooth/minilzo.o
 
-# --- Dependency detection ---
+# Dependency detection
 # Native: use pkg-config / compile test
 # Cross: check sysroot for libraries
 ifneq ($(CROSS_COMPILE),)
@@ -52,7 +52,11 @@ ifneq ($(SYSTEMD_LIBS),)
     endif
 endif
 
-# --- Build rules ---
+# The plugin objects' compiler and flags, without -c and -o; $(1) takes what the
+# recipe adds. print-compile-command (Makefile) prints it for src/bluetooth/.
+BT_COMPILE = $(CXX) $(BT_CXXFLAGS) $(1)
+
+# Build rules
 
 .PHONY: bluetooth-plugin
 
@@ -67,11 +71,11 @@ endif
 $(BT_SO): $(BT_OBJS) $(MINILZO_OBJ)
 	$(ECHO) "$(GREEN)[LD] $@$(RESET)"
 	$(Q)mkdir -p $(dir $@)
-	$(Q)$(CXX) -o $@ $^ $(BT_LDFLAGS)
+	$(Q)$(call atomic-link,$(CXX) $^,$(BT_LDFLAGS))
 
 $(OBJ_DIR)/bluetooth/%.o: src/bluetooth/%.cpp $(ABI_STAMP) $(FLAGS_STAMP) | $(OBJ_DIR)/bluetooth
 	$(ECHO) "$(CYAN)[CXX] $<$(RESET)"
-	$(Q)$(CXX) $(BT_CXXFLAGS) $(DEPFLAGS) -c $< -o $@
+	$(Q)$(call BT_COMPILE,$(DEPFLAGS)) -c $< -o $@
 
 $(MINILZO_OBJ): lib/minilzo/minilzo.c | $(OBJ_DIR)/bluetooth
 	$(ECHO) "$(CYAN)[CC]  $<$(RESET)"
@@ -86,4 +90,4 @@ clean-bluetooth:
 	$(Q)rm -rf $(OBJ_DIR)/bluetooth $(BT_SO)
 
 # Include dependency files for header tracking
--include $(wildcard $(OBJ_DIR)/bluetooth/*.d)
+-include $(call depfiles,$(OBJ_DIR)/bluetooth/*.d)

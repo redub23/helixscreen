@@ -3,11 +3,16 @@
 
 #pragma once
 
+#include "core/text_io.h"
+#include "error_event.h"
+#include "firmware_error_envelope.h"
 #include "format_utils.h"
 #include "json_fwd.h"
 #include "translation_loader.h"
 
+#include <optional>
 #include <string>
+#include <string_view>
 
 /**
  * @brief Error types for Moonraker operations
@@ -34,7 +39,6 @@ struct MoonrakerError {
     int code = 0;                                       ///< JSON-RPC error code if applicable
     std::string message;                                ///< Human-readable error message
     std::string method;                                 ///< Method that caused the error
-    json details;                                       ///< Additional error details from Moonraker
     /// Untranslated key `message` was set from; nullptr when `message` is not ours to translate
     const char* message_tag = nullptr;
 
@@ -68,6 +72,51 @@ struct MoonrakerError {
      */
     bool command_may_still_run() const {
         return type == MoonrakerErrorType::TIMEOUT;
+    }
+
+    /**
+     * @brief Did Moonraker fail the request because Klippy went away?
+     *
+     * Moonraker answers a pending request with 503 "Klippy Disconnected" when
+     * the host restarts, and that arrives as a JSON-RPC error like Klipper's own
+     * rejections, so the code and the wording are what separate them. The two
+     * words are matched independently, uppercased, so a "klippy has
+     * disconnected" phrasing does not slip past.
+     */
+    bool is_klippy_disconnect() const {
+        if (code == 503) {
+            return true;
+        }
+        const std::string upper = helix::text_io::to_upper(message);
+        return upper.find("KLIPPY") != std::string::npos &&
+               upper.find("DISCONNECT") != std::string::npos;
+    }
+
+    /**
+     * @brief Did Klipper itself raise this failed printer.gcode.script?
+     *
+     * Klipper copies a script's error onto its gcode response stream as a `!!`
+     * line, and GcodeErrorRouter reports that copy: classified, decoded, and as
+     * a recovery modal when the fault has one. A Klippy disconnect is Moonraker's
+     * answer, with no `!!` line, and every other type (a timeout, a lost socket,
+     * a refusal before the send) never reached Klipper's dispatcher, so only the
+     * caller can report those.
+     */
+    bool raised_by_klipper() const {
+        return type == MoonrakerErrorType::JSON_RPC_ERROR && !is_klippy_disconnect();
+    }
+
+    /**
+     * @brief May the printer still be running a command whose RPC failed?
+     *
+     * A socket that drops after the request went out leaves the command as
+     * unanswered as a timeout does. A client that is not connected refuses the
+     * request before sending it, calling the error back synchronously; callers
+     * track that window with a flag cleared once the send call returns, and
+     * pass @p sent from it.
+     */
+    bool command_may_still_run(bool sent) const {
+        return command_may_still_run() || (sent && is_transport_loss());
     }
 
     /**
@@ -177,53 +226,72 @@ struct MoonrakerError {
      *
      * Klipper errors often arrive as Python dict repr strings like:
      *   {'error': 'WebRequestError', 'message': 'Must home axis first'}
-     * This extracts just the 'message' value for user-friendly display.
+     * This extracts just the 'message' value for user-friendly display, then
+     * replaces any firmware JSON error envelope in it with the envelope's
+     * message (firmware_error_envelope.h).
      */
     static std::string extract_friendly_message(const std::string& raw) {
-        // Look for 'message': '...' pattern (Python dict repr with single quotes)
-        static constexpr const char* key = "'message': '";
-        auto pos = raw.find(key);
-        if (pos != std::string::npos) {
-            auto start = pos + std::char_traits<char>::length(key);
-            auto end = raw.find('\'', start);
-            if (end != std::string::npos && end > start) {
-                return raw.substr(start, end - start);
-            }
+        return helix::decode_firmware_error_text(extract_message_field(raw));
+    }
+
+    /// extract_friendly_message() of an error line that may still carry its
+    /// `!!` / `Error:` prefixes (`!! Error: foo`), with them and the
+    /// whitespace after each removed.
+    static std::string friendly_error_line(const std::string& raw) {
+        std::string text = raw;
+        for (auto parsed = helix::parse_gcode_error_line(text);
+             parsed.prefix != helix::GcodeErrorPrefix::None;
+             parsed = helix::parse_gcode_error_line(text)) {
+            text = std::move(parsed.text);
+            const auto start = text.find_first_not_of(" \t");
+            text.erase(0, start == std::string::npos ? text.size() : start);
         }
-        // Also handle "message": "..." (JSON with double quotes)
-        static constexpr const char* key2 = "\"message\": \"";
-        pos = raw.find(key2);
-        if (pos == std::string::npos) {
-            static constexpr const char* key3 = "\"message\":\"";
-            pos = raw.find(key3);
-            if (pos != std::string::npos) {
-                auto start = pos + std::char_traits<char>::length(key3);
-                auto end = raw.find('"', start);
-                if (end != std::string::npos && end > start) {
-                    return raw.substr(start, end - start);
-                }
-            }
-        } else {
-            auto start = pos + std::char_traits<char>::length(key2);
-            auto end = raw.find('"', start);
-            if (end != std::string::npos && end > start) {
-                return raw.substr(start, end - start);
-            }
-        }
-        // Creality/Klipper key-error envelope uses "msg" instead of "message":
-        //   {"code":"keyNNN","msg":"...","values":[...]}
-        // Checked last so an explicit "message" is preferred when both exist.
-        for (const char* msg_key : {"\"msg\": \"", "\"msg\":\""}) {
-            pos = raw.find(msg_key);
-            if (pos != std::string::npos) {
-                auto start = pos + std::char_traits<char>::length(msg_key);
-                auto end = raw.find('"', start);
-                if (end != std::string::npos && end > start) {
-                    return raw.substr(start, end - start);
-                }
+        return extract_friendly_message(text);
+    }
+
+    /// The 'message' value of a Python-repr or JSON error dict, or `raw`.
+    static std::string extract_message_field(const std::string& raw) {
+        // Python dict repr with single quotes, then JSON with and without a space.
+        for (const char* key : {"'message': '", "\"message\": \"", "\"message\":\""}) {
+            if (auto value = quoted_value_after(raw, key)) {
+                return std::move(*value);
             }
         }
         return raw;
+    }
+
+    /// The non-empty quoted value right after `key` in `raw`, which ends with
+    /// the opening quote. A backslash escapes the next character, so an
+    /// escaped quote or backslash is kept as the character itself and any
+    /// other escape is kept verbatim. nullopt when `key` is absent or the
+    /// value is empty or unterminated.
+    static std::optional<std::string> quoted_value_after(const std::string& raw, const char* key) {
+        const auto pos = raw.find(key);
+        if (pos == std::string::npos) {
+            return std::nullopt;
+        }
+        const std::string_view k(key);
+        const char quote = k.back();
+        std::string value;
+        for (size_t i = pos + k.size(); i < raw.size(); ++i) {
+            const char c = raw[i];
+            if (c == quote) {
+                if (value.empty()) {
+                    return std::nullopt;
+                }
+                return value;
+            }
+            if (c == '\\' && i + 1 < raw.size()) {
+                const char next = raw[++i];
+                if (next != quote && next != '\\') {
+                    value += c;
+                }
+                value += next;
+                continue;
+            }
+            value += c;
+        }
+        return std::nullopt;
     }
 
     /**
@@ -232,41 +300,7 @@ struct MoonrakerError {
      * @param method_name Method name that triggered the error
      * @return MoonrakerError with parsed error information
      */
-    static MoonrakerError from_json_rpc(const json& error_obj, const std::string& method_name) {
-        MoonrakerError err;
-        err.type = MoonrakerErrorType::JSON_RPC_ERROR;
-        err.method = method_name;
-
-        // Type-check before .get<T>(): a wrong-typed field (a string "code", a
-        // null "message") throws nlohmann::type_error, and this runs on the
-        // WebSocket thread inside the request tracker's dispatch path. A throw
-        // there strands the caller's callback. Treat a wrong-typed field as
-        // absent instead.
-        const auto code_it = error_obj.find("code");
-        if (code_it != error_obj.end() && code_it->is_number()) {
-            err.code = code_it->get<int>();
-        }
-
-        const auto msg_it = error_obj.find("message");
-        if (msg_it != error_obj.end() && msg_it->is_string()) {
-            err.message = extract_friendly_message(msg_it->get<std::string>());
-        }
-
-        if (error_obj.contains("data")) {
-            err.details = error_obj["data"];
-        }
-
-        // Map specific error codes to types
-        if (err.code == -32601) { // Method not found
-            err.type = MoonrakerErrorType::VALIDATION_ERROR;
-        } else if (err.message.find("not ready") != std::string::npos) {
-            err.type = MoonrakerErrorType::NOT_READY;
-        } else if (err.message.find("File not found") != std::string::npos) {
-            err.type = MoonrakerErrorType::FILE_NOT_FOUND;
-        }
-
-        return err;
-    }
+    static MoonrakerError from_json_rpc(const json& error_obj, const std::string& method_name);
 
     /**
      * @brief Create timeout error
@@ -400,16 +434,23 @@ struct MoonrakerError {
      * @brief Create a JSON_RPC_ERROR with an explicit message (not parsed from an error object)
      * @param method Method name that failed
      * @param message Human-readable explanation
-     * @param details Optional raw response payload for diagnostics
      * @return MoonrakerError configured as JSON_RPC_ERROR
      */
-    static MoonrakerError json_rpc_error(const std::string& method, const std::string& message,
-                                         const json& details = json()) {
+    static MoonrakerError json_rpc_error(const std::string& method, const std::string& message) {
         MoonrakerError err;
         err.type = MoonrakerErrorType::JSON_RPC_ERROR;
         err.method = method;
-        err.message = message;
-        err.details = details;
+        // Callers hand over raw `!!` lines, which can carry a firmware envelope;
+        // decoded the way from_json_rpc() decodes Moonraker's message.
+        err.message = extract_friendly_message(message);
         return err;
     }
 };
+
+/// True when a server.files.get_directory failure means the directory is not there.
+/// Moonraker reports that as a plain 400 with this text, not as a not-found code.
+// NAMESPACE_OK: reads the global MoonrakerError it sits beside
+inline bool moonraker_directory_missing(const MoonrakerError& error) {
+    return error.type == MoonrakerErrorType::FILE_NOT_FOUND ||
+           error.message.find("Directory does not exist") != std::string::npos;
+}

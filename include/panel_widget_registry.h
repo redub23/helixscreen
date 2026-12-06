@@ -9,11 +9,16 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace helix {
 
 class PanelWidget;
+
+/// The widest grid, in tracks, the home layout engine builds
+/// (GridLayout::kMaxTracks): the span that means "uncapped" in a definition.
+inline constexpr int kWidgetMaxTracks = 64;
 
 using WidgetFactory = std::function<std::unique_ptr<PanelWidget>(const std::string& instance_id)>;
 using SubjectInitFn = std::function<void()>;
@@ -46,6 +51,12 @@ struct WidgetCategoryDef {
     const char* icon;            // Icon name from ui_icon_codepoints.h
 };
 
+/// What a widget describes: the printer, or the screen it runs on. A layout
+/// published for other screens carries only printer-scoped widgets.
+enum class WidgetScope { Printer, Screen };
+
+/// One widget's registry entry. `scope` decides whether the widget describes
+/// the printer or the screen it runs on.
 struct PanelWidgetDef {
     const char* id;                    // Stable string for JSON config
     const char* display_name;          // For settings overlay UI
@@ -98,14 +109,17 @@ struct PanelWidgetDef {
     /// printer render is meant to float on the panel background and tips is a
     /// left accent rule, not a tile.
     ///
-    /// This used to be inferred from the span — a widget exactly one cell
-    /// square merged, anything else was assumed to paint its own background.
-    /// That conflated two unrelated questions and was wrong in both directions:
-    /// a 2x1 fan_stack got no background at all, and a one-cell ams got two.
+    /// It is declared per widget, not inferred from the span: size and whether
+    /// a widget paints its own background are unrelated (a 2x1 fan_stack needs
+    /// the card, a one-cell ams paints its own).
     bool merges_into_card = true;
 
     WidgetFactory factory = nullptr;       // nullptr = pure XML or externally managed
     SubjectInitFn init_subjects = nullptr; // Called before XML creation; must be idempotent
+
+    /// Last so the table's positional initialisers reach it only through the
+    /// two fields above it.
+    WidgetScope scope = WidgetScope::Printer;
 
     // Resolved accessors (0 = "use default colspan/rowspan")
     int effective_min_colspan() const {
@@ -133,6 +147,20 @@ const WidgetCategoryDef* find_widget_category(WidgetCategory id);
 
 const std::vector<PanelWidgetDef>& get_all_widget_defs();
 const PanelWidgetDef* find_widget_def(std::string_view id);
+
+/// Number of grid tracks that make up one authored cell. Authored spans (in the
+/// registry, in default_layout.json and in a saved layout) count cells; the grid
+/// lays out tracks.
+constexpr int kTracksPerCell = 2;
+
+/// Track step each axis of `widget_id` may land on: 1 where its registry entry
+/// allows half a cell, kTracksPerCell otherwise. An id with no registry entry
+/// gets the conservative whole-cell answer. Returns {col_step, row_step}.
+std::pair<int, int> widget_snap_steps(std::string_view widget_id);
+
+/// True when `widget_id` (a `base:N` instance id included) names a registered
+/// screen-scoped widget. Unknown ids, plugins among them, are not.
+bool is_screen_scoped(const std::string& widget_id);
 size_t widget_def_count();
 void register_widget_factory(std::string_view id, WidgetFactory factory);
 void register_widget_subjects(std::string_view id, SubjectInitFn init_fn);

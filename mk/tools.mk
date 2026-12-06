@@ -4,9 +4,7 @@
 # HelixScreen UI Prototype - Tools Module
 # Standalone diagnostic and utility programs
 
-# ==============================================================================
 # Moonraker Inspector Tool
-# ==============================================================================
 # Standalone diagnostic tool for querying Moonraker printer metadata
 # Usage: moonraker-inspector <ip_address> [port]
 
@@ -19,10 +17,10 @@ INSPECTOR_INTERACTIVE_OBJ := $(OBJ_DIR)/tools/moonraker_inspector_interactive.o
 CPP_TERMINAL_VERSION_STUB_OBJ := $(OBJ_DIR)/tools/cpp_terminal_version_stub.o
 
 # Inspector needs JSON-RPC request tracking (no LVGL, no UI, no SDL2)
-# The tracker + format_utils have zero app dependencies after refactoring
+# The tracker + format_utils have zero app dependencies
 INSPECTOR_DEPS := \
 	$(OBJ_DIR)/api/moonraker_request_tracker.o \
-	$(OBJ_DIR)/format_utils.o \
+	$(OBJ_DIR)/core/format_utils.o \
 	$(INSPECTOR_INTERACTIVE_OBJ) \
 	$(CPP_TERMINAL_VERSION_STUB_OBJ) \
 	$(CPP_TERMINAL_OBJS) \
@@ -41,7 +39,7 @@ endif
 $(MOONRAKER_INSPECTOR): $(LIBHV_LIB) $(INSPECTOR_OBJ) $(INSPECTOR_DEPS)
 	$(Q)mkdir -p $(BIN_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) $@"
-	$(Q)$(CXX) $(CXXFLAGS) $(INSPECTOR_OBJ) $(INSPECTOR_DEPS) -o $@ $(INSPECTOR_LDFLAGS) || { \
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(INSPECTOR_OBJ) $(INSPECTOR_DEPS),$(INSPECTOR_LDFLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Linking failed!$(RESET)"; \
 		exit 1; \
 	}
@@ -92,9 +90,7 @@ endif
 		exit 1; \
 	}
 
-# ==============================================================================
 # XML Constants Validator Tool
-# ==============================================================================
 # Pre-commit validation tool for checking responsive px and theme color pairs
 # Usage: validate-xml-constants (run from repo root)
 #
@@ -113,8 +109,8 @@ VALIDATE_XML_OBJ := $(OBJ_DIR)/tools/validate_xml_constants.o
 # server, so those objects are live here.
 VALIDATE_XML_APP_OBJS := $(filter-out $(OBJ_DIR)/main.o $(OBJ_DIR)/remote/remote_client.o,$(APP_OBJS) $(APP_C_OBJS) $(OBJCPP_OBJS))
 
-# Full dependencies (app objects + LVGL + fonts + lv_markdown + quirc + lua + translations)
-# Note: lv_markdown, quirc, lua, and translations are needed because app objects may reference them
+# Full dependencies (app objects + LVGL + fonts + lv_markdown + quirc + lua)
+# Note: lv_markdown, quirc and lua are needed because app objects may reference them
 VALIDATE_XML_DEPS := \
 	$(VALIDATE_XML_APP_OBJS) \
 	$(LVGL_OBJS) \
@@ -123,9 +119,10 @@ VALIDATE_XML_DEPS := \
 	$(SPDLOG_OBJS) \
 	$(LV_MARKDOWN_OBJS) \
 	$(QUIRC_OBJS) \
+	$(MONOCYPHER_OBJS) \
+	$(VTERM_OBJS) \
 	$(LUA_OBJS) \
-	$(FONT_OBJS) \
-	$(TRANS_OBJS)
+	$(FONT_OBJS)
 
 # Linker flags (same as main app for full compatibility)
 VALIDATE_XML_LDFLAGS := $(LDFLAGS)
@@ -134,7 +131,7 @@ VALIDATE_XML_LDFLAGS := $(LDFLAGS)
 $(VALIDATE_XML_BIN): $(TARGET) $(VALIDATE_XML_OBJ)
 	$(Q)mkdir -p $(BIN_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) $@"
-	$(Q)$(CXX) $(CXXFLAGS) $(VALIDATE_XML_OBJ) $(VALIDATE_XML_DEPS) -o $@ $(VALIDATE_XML_LDFLAGS) || { \
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(VALIDATE_XML_OBJ) $(VALIDATE_XML_DEPS),$(VALIDATE_XML_LDFLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Linking failed!$(RESET)"; \
 		exit 1; \
 	}
@@ -160,7 +157,12 @@ endif
 # the app and use `helix-screen ctl <cmd>` / `helix-screen repl` instead.
 tools: moonraker-inspector validate-xml-constants validate-xml-attrs
 
-# Individual tool targets
+# Individual tool targets. Each builds into the object directory outside the
+# Phase 1 re-exec, so it re-execs under the directory's lock (mk/build-lock.mk).
+ifndef _OBJ_LOCKED
+moonraker-inspector validate-xml-constants validate-xml-attrs:
+	@$(call build_lock_exec,$(OBJ_DIR),make $@) $(MAKE) --no-print-directory _OBJ_LOCKED=1 $@
+else
 moonraker-inspector: $(MOONRAKER_INSPECTOR)
 	$(ECHO) "$(CYAN)Usage: $(YELLOW)./$(MOONRAKER_INSPECTOR) <ip_address> [port] [options]$(RESET)"
 	$(ECHO) "$(CYAN)Example: $(YELLOW)./$(MOONRAKER_INSPECTOR) 192.168.1.100 7125 -i$(RESET)"
@@ -169,10 +171,9 @@ moonraker-inspector: $(MOONRAKER_INSPECTOR)
 validate-xml-constants: $(VALIDATE_XML_BIN)
 	$(ECHO) "$(CYAN)Usage: $(YELLOW)./$(VALIDATE_XML_BIN)$(RESET)"
 	$(ECHO) "$(CYAN)Run from repo root to validate ui_xml/ constant sets$(RESET)"
+endif
 
-# ==============================================================================
 # XML Attribute Validator Tool
-# ==============================================================================
 # Pre-commit validation tool for catching unknown attributes in XML files
 # Usage: validate-xml-attributes [options] [files...]
 #
@@ -191,7 +192,7 @@ VALIDATE_ATTRS_LDFLAGS := -lexpat
 $(VALIDATE_ATTRS_BIN): $(VALIDATE_ATTRS_OBJ) $(VALIDATE_ATTRS_LIB_OBJ) $(SPDLOG_OBJS)
 	$(Q)mkdir -p $(BIN_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) $@"
-	$(Q)$(CXX) $(CXXFLAGS) $^ -o $@ $(VALIDATE_ATTRS_LDFLAGS) || { \
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $^,$(VALIDATE_ATTRS_LDFLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Linking failed!$(RESET)"; \
 		exit 1; \
 	}
@@ -218,13 +219,13 @@ $(VALIDATE_ATTRS_LIB_OBJ): $(VALIDATE_ATTRS_LIB_SRC) $(ABI_STAMP)
 # Phony target
 .PHONY: validate-xml-attrs
 
+ifdef _OBJ_LOCKED
 validate-xml-attrs: $(VALIDATE_ATTRS_BIN)
 	$(ECHO) "$(CYAN)Usage: $(YELLOW)./$(VALIDATE_ATTRS_BIN) [--warn-only] [--verbose] [files...]$(RESET)"
 	$(ECHO) "$(CYAN)Run from repo root to validate XML attributes$(RESET)"
+endif
 
-# ==============================================================================
 # helix-xml-linter (Python)
-# ==============================================================================
 # Schema-driven Python linter for ui_xml/. Catches unknown attributes, invalid
 # enum values, bad style props, undefined cross-refs. Pure stdlib — no install.
 #
@@ -239,7 +240,15 @@ XML_LINTER_PY    := PYTHONPATH=$(XML_LINTER_DIR)/src python3 -m helix_xml_linter
 XML_LINTER_EXTRACT := PYTHONPATH=$(XML_LINTER_DIR)/src python3 $(XML_LINTER_DIR)/schema/extract_schema.py
 XML_LINTER_SCHEMA := $(XML_LINTER_DIR)/schema/schema.json
 
-.PHONY: lint-xml lint-xml-all regen-xml-schema
+.PHONY: lint-xml lint-xml-all regen-xml-schema check-xml-schema
+
+# The extractor's inputs, shared by regen-xml-schema and check-xml-schema so the
+# check regenerates exactly what a regen would write.
+XML_LINTER_EXTRACT_ARGS := lib/helix-xml/src/xml \
+		--cpp-src src/ui \
+		--cpp-const-dirs src \
+		--xml-roots ui_xml \
+		--theme-dirs assets/config/themes/defaults
 
 lint-xml:
 	$(ECHO) "$(BLUE)[LINT]$(RESET) helix-xml-linter (errors only) on ui_xml/"
@@ -251,18 +260,23 @@ lint-xml-all:
 
 regen-xml-schema:
 	$(ECHO) "$(BLUE)[GEN]$(RESET) regenerating $(XML_LINTER_SCHEMA)"
-	$(Q)$(XML_LINTER_EXTRACT) \
-		lib/helix-xml/src/xml \
-		--cpp-src src/ui \
-		--cpp-const-dirs src \
-		--xml-roots ui_xml \
-		--theme-dirs assets/config/themes/defaults \
-		-o $(XML_LINTER_SCHEMA)
+	$(Q)$(XML_LINTER_EXTRACT) $(XML_LINTER_EXTRACT_ARGS) -o $(XML_LINTER_SCHEMA)
 	$(ECHO) "$(GREEN)✓ schema regenerated — commit $(XML_LINTER_SCHEMA) if it changed$(RESET)"
 
-# ==============================================================================
+# Report-only: regenerate into a temp file and fail if the committed snapshot
+# differs. The pre-commit hook regenerates only on a failing lint, so a snapshot
+# can drift without any lint noticing; this is the check that does.
+check-xml-schema:
+	$(Q)tmp=$$(mktemp); \
+	$(XML_LINTER_EXTRACT) $(XML_LINTER_EXTRACT_ARGS) -o "$$tmp" >/dev/null || { rm -f "$$tmp"; exit 1; }; \
+	if cmp -s "$$tmp" $(XML_LINTER_SCHEMA); then \
+		rm -f "$$tmp"; echo "$(GREEN)✓ $(XML_LINTER_SCHEMA) is up to date$(RESET)"; \
+	else \
+		diff -u $(XML_LINTER_SCHEMA) "$$tmp" | head -n 40; rm -f "$$tmp"; \
+		echo "$(RED)✗ $(XML_LINTER_SCHEMA) is stale: run make regen-xml-schema and commit it$(RESET)"; exit 1; \
+	fi
+
 # Theme token table (Python)
-# ==============================================================================
 # Build-time snapshot of every <color>/<px>/<string> design token in ui_xml/,
 # mirroring theme_token_scan.cpp's runtime scan (top-level files, sorted,
 # last-wins). Committed artifact consumed by src/generated/theme_token_table.cpp
@@ -272,16 +286,18 @@ regen-xml-schema:
 #   make regen-tokens        — regenerate src/generated/theme_token_table.cpp
 #                              from ui_xml/*.xml
 
-.PHONY: regen-tokens
+.PHONY: regen-tokens check-theme-tokens
 
 regen-tokens:
 	$(ECHO) "$(BLUE)[GEN]$(RESET) regenerating src/generated/theme_token_table.cpp"
 	$(Q)python3 scripts/gen_theme_tokens.py
 	$(ECHO) "$(GREEN)✓ token table regenerated — commit src/generated/theme_token_table.cpp if it changed$(RESET)"
 
-# ==============================================================================
+# Report-only: exit 1 when the committed table differs from a regeneration.
+check-theme-tokens:
+	$(Q)python3 scripts/gen_theme_tokens.py --check
+
 # Doc citations: named anchors, line numbers rendered on demand
-# ==============================================================================
 # A committed citation names a place, never a line:
 #
 #   `src/printer/printer_state.cpp#update_from_status`
@@ -292,7 +308,8 @@ regen-tokens:
 #
 # Targets:
 #   make docs-pinned       — render docs with real line numbers into build/
-#   make check-doc-anchors — advisory report; what pre-push runs
+#   make check-doc-anchors — whole-tree report, run by hand; the qc_doc_anchors
+#                            gate checks only the docs a change touches
 
 .PHONY: docs-pinned check-doc-anchors
 
@@ -304,13 +321,11 @@ docs-pinned:
 check-doc-anchors:
 	$(Q)python3 scripts/doc_anchors.py --check
 
-# ==============================================================================
 # LVGL event-code table for the crash worker (Python)
-# ==============================================================================
 # The worker renders "code=42 (DELETE)" on every auto-filed crash issue, and that
-# label is frequently the whole diagnosis. Its table used to be typed by hand and
-# drifted when LVGL 9.5 inserted four codes mid-enum, so a DELETE crash was filed
-# as SCREEN_UNLOAD_START. lv_event_code_t is now the source of truth and the
+# label is frequently the whole diagnosis. A hand-typed table drifts whenever LVGL
+# inserts codes mid-enum (9.5 inserted four, which would file a DELETE crash as
+# SCREEN_UNLOAD_START), so lv_event_code_t is the source of truth and the
 # committed table is derived from it.
 #
 # Targets:

@@ -12,7 +12,7 @@ Physical tool changers have multiple complete toolheads that are swapped on the 
 ### Detection
 
 Tool counts come from three sources, in descending authority
-(`include/printer_discovery.h#PrinterDiscovery/parse_objects`):
+(`src/printer/printer_discovery_parse.cpp#parse_objects`):
 
 1. **`tool T*` objects** - created by klipper-toolchanger, and authoritative: a
    klipper-toolchanger name is arbitrary and `ASSIGN_TOOL` can remap it, so real objects
@@ -36,7 +36,8 @@ Swap commands follow from the same fact. `SELECT_TOOL`/`UNSELECT_TOOL` exist onl
 klipper-toolchanger does; without it the swap is plain `T<n>`, which Klipper maps to
 `ACTIVATE_EXTRUDER` and a changer extra overrides with its own. `toolchanger_addon::
 resolve_tool_commands()` answers this, and the provider table only has to name what
-differs - the unmount, which a machine whose tools are plain extruders does not have.
+differs - the unmount, which a machine whose tools are plain extruders does not have, or a
+`SELECT_TOOL` that takes other arguments than klipper-toolchanger's (Reforge, below).
 
 ### Key Differences from Filament Systems
 
@@ -55,8 +56,28 @@ differs - the unmount, which a machine whose tools are plain extruders does not 
 | `status` | string | "ready", "changing", "error", "uninitialized", "initializing" |
 | `tool` | string | Current tool name ("T0") or null |
 | `tool_number` | int | Current tool number (-1 if none) |
-| `tool_numbers` | int[] | All tool numbers [0, 1, 2] |
-| `tool_names` | string[] | All tool names ["T0", "T1", "T2"] |
+| `tool_numbers` | int[] | All tool numbers, ascending [0, 1, 2] |
+| `tool_names` | string[] | Each tool's config section, in `tool_numbers` order ["tool T0", "tool T1", "tool T2"]. Discovery orders the slots by it (below) |
+
+**Tool order.** A slot's index is its Klipper tool number: slot `n` is labelled "T`n`" and selected by
+the name of its `[tool ...]` object, `SELECT_TOOL TOOL="tool <name>"`. The objects list names the tools but not their numbers, so discovery
+sorts them naturally (T2 before T10) and then, once the subscription's first status
+arrives, puts them in `toolchanger.tool_names` order
+(`PrinterDiscovery::order_tools_by_number`). `[tool Right]` numbered 0 therefore takes
+slot 0 ahead of `[tool Left]` numbered 1. Tools with no `tool_number` follow the numbered
+ones. Numbers with gaps (0, 1, 5) still map slot by position: slot 2 mounts the third tool,
+but is labelled `T2`.
+
+**Tool number style.** A rig whose `[tool]` sections are all named `T<n>` is labeled that way
+on its docks, so the backend answers `ToolNumberStyle::Gcode` and the nozzle badge, the
+other-tools chip and "Nozzle T1" spell the tool "T0", "T1" instead of "1", "2"
+(`helix::toolchanger_addon::tool_number_style()`, stored by `set_discovery()` into
+`traits().tool_number_style`). It takes `has_tool_changer()`: discovery invents `T<n>` names
+for a multi-extruder printer with no `[tool]` sections, and those say nothing about the
+machine. One configured name (`[tool Left]`) keeps the whole rig 1-based, as does any machine
+a provider in `toolchanger_addon.cpp` claims (MedusaHC, the Z-Mod Creator 5), whose labeling
+is not known to be `T<n>`. The per-printer Tool Numbers setting overrides the answer
+(`docs/devel/TOOL_ABSTRACTION.md` § "Names and labels").
 
 **Per-tool** (`tool T{n}`):
 
@@ -74,8 +95,9 @@ differs - the unmount, which a machine whose tools are plain extruders does not 
 
 | Command | Action |
 |---------|--------|
-| `SELECT_TOOL TOOL=T{n}` | Mount specified tool |
-| `UNSELECT_TOOL` | Unmount current tool (park it) |
+| `SELECT_TOOL TOOL="tool <name>"` | Mount the slot's physical tool (what a slot tap sends). `TOOL=` takes the full object name, quoted for its space. `SELECT_TOOL T=<n>` would look `n` up in the table `ASSIGN_TOOL` writes, so a remap left from a mapped print would mount another hot end |
+| `ASSIGN_TOOL TOOL="tool <name>" N=<n>` | Make G-code `T<n>` mount that physical tool (a remap). Keyed on the same full object name |
+| `UNSELECT_TOOL` | Park the current tool (`park_active_tool()`) |
 | `T{n}` | Tool change macro |
 
 ### Initialization states
@@ -108,24 +130,26 @@ non-settled states are easy to get wrong:
 
 | Feature | Supported | Editable |
 |---------|-----------|----------|
-| Endless Spool | `Unsupported` | No override; inherits the base default |
-| Tool Mapping | Yes | With klipper-toolchanger: `RemapStrategy::Native` - `set_tool_mapping()` emits `ASSIGN_TOOL TOOL=T{n} N={tool}`, so a G-code T-number can point at any physical tool. `parse_toolchanger_state()` resolves `tool_number` back through the forward map. Without it (`tool_commands_.present`, the machine swaps with its own `T<n>` commands): `RemapStrategy::GcodeRewrite` - the job file is rewritten before printing, which needs the HelixPrint plugin. See [the remapper](FILAMENT_MANAGEMENT.md#gcode-tool-remapper) for what that rewrite does and does not move |
+| Endless Spool | Z-Mod Creator 5 only | `Available` / `FirmwareManaged` / `ReadOnly`, provider `"zmod"` (see the Z-Mod section below); `Unsupported` on every other tool changer |
+| Tool Mapping | Yes | With klipper-toolchanger: `RemapStrategy::Native` - `set_tool_mapping()` emits `ASSIGN_TOOL TOOL="tool T{n}" N={tool}`, so a G-code T-number can point at any physical tool. `parse_toolchanger_state()` resolves `tool_number` back through the forward map. Without it (`tool_commands_.present`, the machine swaps with its own `T<n>` commands): `RemapStrategy::GcodeRewrite` - the job file is rewritten before printing, which needs the HelixPrint plugin. See [the remapper](FILAMENT_MANAGEMENT.md#gcode-tool-remapper) for what that rewrite does and does not move |
 | Bypass Mode | No | Not applicable - each tool is its own path. [The force override](FILAMENT_MANAGEMENT.md#bypass-visibility-and-the-force-override) shows the external spool for tracking only |
 | Spoolman | Fields only | `spoolman_id`/`spoolman_vendor_id` persist in slot overrides; no toolchanger-specific Spoolman wiring exists in the backend |
-| Slot metadata | Yes | Persisted via `FilamentSlotOverrideStore` (`lane_data`, `T<n>` keys). The firmware supplies none of it, so the store is the sole source - see [FILAMENT_SLOT_METADATA.md](FILAMENT_SLOT_METADATA.md#tool-changer-is-the-odd-one-out) |
+| Slot metadata | Yes | The `lane_data` record `T<n>` (writer `helixscreen`) is the tool's identity: material, colour, brand, spool id, weights and nozzle/bed temps. The firmware supplies none of it (Z-Mod's `zmod_color` aside, below), so the record is the sole source, read at connect, after each write and on the 10 s poll. A Mainsail `T<n>` record with no `writer` is read and replaced on the next edit. `initialize_tools()` and every status frame paint the slots through the lane resolver (`apply_resolved_lane`) - see [FILAMENT_SLOT_METADATA.md](FILAMENT_SLOT_METADATA.md#tool-changer-is-the-odd-one-out). MedusaHC and INDX inherit this |
 | Auto-Heat on Load | No | -- |
 | Dryer | No | -- |
-| Device Actions | Machine-dependent | None by default. A tool changer with an add-on feeder exposes `open_feeder`/`close_feeder` - see [FILAMENT_BACKEND_MEDUSAHC.md](FILAMENT_BACKEND_MEDUSAHC.md) |
+| Device Actions | Machine-dependent | None by default. A tool changer with an add-on feeder exposes `open_feeder`/`close_feeder`, and one with a nozzle-clean command `clean_nozzle` - see [FILAMENT_BACKEND_MEDUSAHC.md](FILAMENT_BACKEND_MEDUSAHC.md) |
 | Operation step bar | Machine-dependent | Suppressed unless the machine reports phases. A plain klipper-toolchanger has only `toolchanger.status == "changing"`, which is not a sequence, so it renders no step bar rather than the legacy Heat/Feed/Purge one - nothing heats, feeds or purges when the whole hot end is swapped. A changer with an add-on phase source gets a real bar; see [FILAMENT_BACKEND_MEDUSAHC.md](FILAMENT_BACKEND_MEDUSAHC.md) § "The operation step bar" |
 
 ### Discovery Sequence
 
-Tool names must be provided via `set_discovered_tools()` before calling `start()`. `set_discovery()` does that from `PrinterDiscovery::tool_names()` when `AmsState::init_backends_from_hardware()` hands it the discovery snapshot.
+Tool names must be provided via `set_discovered_tools()` before calling `start()`. `set_discovery()` does that from `PrinterDiscovery::tool_names()` when `AmsState::init_backend_from_hardware()` hands it the discovery snapshot.
 
 ---
 
 Hotend changers (MedusaHC) run on this backend with add-ons layered on top - see
-[FILAMENT_BACKEND_MEDUSAHC.md](FILAMENT_BACKEND_MEDUSAHC.md).
+[FILAMENT_BACKEND_MEDUSAHC.md](FILAMENT_BACKEND_MEDUSAHC.md). A MedusaHC swaps with its own
+`T<n>` / `DROP_TOOL` and maps tools by rewriting the file even where klipper-toolchanger
+runs beside its controller: klipper-toolchanger only mirrors the docks' tool there.
 
 ## Z-Mod on the Creator 5 Pro
 
@@ -138,11 +162,16 @@ is what supplies everything below.
 ### Detection
 
 `zmod_color` **and** `gcode_button extruder_grab1` in `printer.objects.list`
-(`src/printer/toolchanger_addon.cpp#zmod_c5_detect`). Both halves are required: the AD5X
-Z-Mod also publishes `zmod_color` but has no carriage grab buttons, so it cannot match,
-and `zmod_color` alone would not say which machine this is. Reforge, the other C5 Pro
-firmware, needs none of this: it matches no provider row and takes the plain
-klipper-toolchanger path described above.
+(`src/printer/toolchanger_addon.cpp#zmod_c5_detect`, exported as `zmod_c5_present`). Both
+halves are required: the AD5X Z-Mod also publishes `zmod_color` but has no carriage grab
+buttons, so it cannot match, and `zmod_color` alone would not say which machine this is.
+Reforge, the other C5 Pro firmware, has its own provider row, described in
+[Reforge on the Creator 5 Pro](#reforge-on-the-creator-5-pro) below. Reforge's master runs AFC
+over that changer (`ff-afc.cfg`: one `AFC_Toolchanger Tools` unit, a standalone lane `e<n>` per
+head), so there the AFC backend takes the heads instead, as an MMU wins over the tool changer
+([Detection](#detection) above); its tagged releases run no AFC and stay on this backend. The
+`creator5_afc` mock persona models the first, `creator5` the second. Its tool offsets have their
+own row in `helix::tool_offsets`; see [Reforge](#reforge) under automatic tool offset calibration.
 
 ### Tool reading
 
@@ -172,6 +201,64 @@ Completion is the gcode ack plus the next `active_tool_id`, as for MedusaHC. A r
 `_T_IN` / `_T_OUT` (Z-Mod raises `gcmd.error`) surfaces like a failed `SELECT_TOOL`; tool
 state does not move because `active_tool_id` does not.
 
+### Swap phases from console markers
+
+Z-Mod publishes no phase word on a status object; its macros narrate the swap through
+respond_info lines instead. The backend subscribes `notify_gcode_response` for this row
+alone and classifies the lines (`toolchanger_addon::parse_zmod_marker`, marker text
+field-verified in bundle `5WSPTZBL`):
+
+| Marker | Phase word |
+|--------|------------|
+| `Grab attempt for T<n>: i of N...` | `picking` |
+| `X/Y/Z-Offset: ... _T_IN` | `picking` |
+| `Unload attempt for T<n>: i of N...` | `dropping` |
+| `X/Y/Z-Offset: ... _T_OUT` | `dropping` |
+
+Each maps onto the same picking/dropping vocabulary the MedusaHC controllers publish, so
+the action, the direction latch and the step bar ride the existing machinery: a mount is
+[Pick up tool], an unmount is [Dock tool], a change is [Dock tool, Pick up tool]. The
+direction capability is latched from the provider row itself (`set_tool_sensor`), not
+from a first marker, because the step bar snapshots the latch when it is built and a bar
+built at dispatch time — before the macro's first marker — would otherwise pin a
+suppressed sequence forever. A firmware build that stops echoing the markers degrades to
+no step bar, never a wrong one; the marker text on a live swap is the one piece still
+pending hardware verification (prestonbrown/helixscreen#1714).
+
+### The afclite shim's status, and what is acted on
+
+Z-Mod 1.7.4+ publishes `zmod_afclite` (aliased `AFC`), and the provider row subscribes
+it; on the built-in emulation it subscribes `AFC`, which carries the same fields
+(`toolchanger_addon::read_afc_state` reads either). Of its fields, exactly two are acted on, both with semantics a boolean or the
+firmware's own string fixes:
+
+| Field | Treatment |
+|-------|-----------|
+| `error_state` + `message` | A fault the firmware itself reports: raises the ERROR action and surfaces through `current_error()` with the firmware's own wording; clears when the flag clears |
+| `current_state` | **Logged, not acted on.** The vocabulary beyond "idle" is unverified on this firmware; the log line is what a field capture during a real load/unload reads, and the mapping that follows is written against that evidence |
+| `lanes[].map` (via the `AFC_lane` objects) | Logged when it is not identity — a `SET_MAP` remap is exactly what a bundle should show. Nothing acts on it until a capture says what lane→tool means for head indices |
+
+### T_INFO: the read-only carriage query
+
+`T_INFO` answers where every tool sits and moves nothing (zmod's own doc). The backend
+sends it once per edge of `klippy_state` into READY (`AmsBackend::on_klippy_ready()`, the
+connect and every restart), or at start when Klipper already reads ready, so a start
+ahead of READY never sends a query Klipper refuses (#2091). It parses its rows through
+the same console listener as the swap markers: `T<n>: HEAD` names the carriage tool,
+`T<n>: home` seats a dock, `ERROR (both)` is the disagreeing-sensors fault, and the
+trailing `Offset:` row closes the block — the only place "nothing is on the carriage"
+can be stated, which is what clears the stale boot reading on firmware whose
+`active_tool_id` only recomputes inside its own commands (the pre-1.7.4 condition).
+
+### Per-head filament presence (Z-Mod 1.7.4+)
+
+`zmod_color.slots[].hasFilament` says whether each head physically holds filament. It
+stamps the slot EMPTY only in the docked arm — a docked head whose slot says no filament
+reads Empty — and deliberately cannot outrank the carriage (a mounted head that ran dry
+is the runout flow's question) or a dock-reported vacancy (the head itself is out of the
+machine). `slot_status_tracks_filament()` stays false: the per-head `fd_ex` sensors keep
+driving pre-print checks as before.
+
 ### Firmware material source
 
 Z-Mod stores each head's material and colour in firmwareRes/config/filament.json on the
@@ -179,16 +266,18 @@ printer and exports them through `zmod_color.get_status()`. `read_materials()`
 (`src/printer/toolchanger_addon.cpp#read_materials`, parsing in
 `include/zmod_color_status.h`) turns a frame into per-slot material/hex readings plus
 `valid_types` and `palette`; `apply_material_reading_locked()` files each as an
-`ObservationSource::VendorCache` observation through `helix::ams::ingest()`. A Spoolman
-link still outranks it.
+`ObservationSource::Firmware` observation through `helix::ams::ingest()`, which outranks
+the lane record and Spoolman's details.
 
-Once a frame has carried both `slots` and `palette`, the firmware is the only store for
-colour and material (`src/printer/ams_backend_toolchanger.cpp#firmware_stores_color_and_material`).
-A user edit sends the writer's gcode and files **no** colour or material declaration;
-brand, spool name, Spoolman link and weights are declared as usual. The screen updates
-from the firmware's echo one status frame later, so a rejected write never shows. Before
-the first such frame (a Z-Mod build without ghzserg/z_c5pro#1) the hook answers "none" and
-edits stay local, as on any tool changer.
+Once a frame has carried both `slots` and `palette`, a user edit that moves colour or
+material also sends the writer's gcode
+(`src/printer/ams_backend_toolchanger.cpp#apply_user_edit`). The lane shows the edit as
+pending until an echo matches it or 30 s pass; the firmware's reading then wins. As on
+AD5X IFS and the U1, the `T<n>` record takes the edit's other fields and copies colour and
+material from the firmware on each frame for a head that states both and is not reported
+empty (`apply_material_reading_locked`, `firmware_holds_identity_locked`), so OrcaSlicer
+reads what the head holds. Before the first such frame (a Z-Mod build without
+ghzserg/z_c5pro#1) the edit goes to the record alone, as on any tool changer.
 
 - **Types:** `zmod_color.valid_types` becomes `get_supported_materials()`, so the edit
   dropdown offers only those. `AmsBackend::normalize_material()` maps anything else by
@@ -205,15 +294,111 @@ edits stay local, as on any tool changer.
   needs both `HEX` and `TYPE` to write without a prompt, so a colour-only edit sends the
   slot's current type and a material-only edit sends its current (snapped) colour.
 
+### Filament feed and unload
+
+Z-Mod's own Load for a head is `CHANGE_TOOL LANE=E<n>`: with the afclite shim present
+(Z-Mod 1.7.4+, `zmod_afclite`) that command heats only the selected head and feeds it,
+verified on a Creator 5 Pro by a contributor (prestonbrown/helixscreen#1779). The Z-Mod
+row builds exactly that command through `toolchanger_addon::resolve_tool_feed()`, and
+`AmsBackendToolChanger::do_load_filament()` sends it. The shim runs `_T_IN_ZCOLOR` itself;
+HelixScreen never calls `_T_IN_ZCOLOR` directly, because its `SLOT` base and `NAPR`
+polarity are not confirmed for the C5 (the plugin is not published, and the AD5X source
+reads the opposite way).
+
+The head-to-lane relation is the **lane name**: head `n` is the shim's `AFC_lane E<n>`,
+and the built-in emulation's `AFC_lane lane<n+1>`, which Z-Mod runs as
+`_T_IN_ZCOLOR SLOT=<n+1>`.
+Discovery does not read any field that ties a lane to a head (the `lanes[].map` word is
+logged only), so the name is the whole basis. A lane the shim did not publish yields no
+command and the Load is refused; a lane name is never constructed for an object the
+printer lacks.
+
+Without either (Z-Mod older than 1.7.4, or Z-Mod with `AFC=0`) there is no feed:
+`head_filament_ops()` answers Load Manual, and Load refuses with that reason and sends
+nothing.
+
+With the feed present the backend answers capability questions the generic code asks:
+`head_filament_ops()` (Load Automatic for every head the shim published a lane for),
+`load_feeds_filament()` (Load is a feed, so a head that reads loaded still accepts it and
+the planner does not swap another in first) and `supports_auto_heat_on_load()` (the shim
+heats the right head, so the UI does not preheat, which would heat the active head).
+Mounting a tool is never a filament op: it is the toolhead tap and the sidebar's Mount,
+which send `_T_IN T=<n>` like every other tool change. Busy and printing refusals are
+unchanged.
+
+There is **no automatic unload** on the Creator 5: the user cuts the filament at the head
+and pulls it out. The row answers `AmsBackend::unload_is_manual()` true, so
+`head_filament_ops()` answers Unload Manual with that reason, and every UI control that
+means "take the filament out" disables or, through `notify_if_filament_op_unavailable()`,
+shows one info toast and sends nothing, heating included. **Park** (`park_active_tool()`)
+is a tool operation: it still sends `_T_OUT`.
+
 ### Mock
 
 `HELIX_MOCK_PRINTER=creator5_zmod` exercises this path against mock hardware: the persona
-publishes Z-Mod's objects and status and implies `--real-ams`, so real discovery builds
-this backend under `--test` (see `docs/devel/MOCK_ENVIRONMENT_VARIABLES.md`). Hardware
-verification on a real Z-Mod C5 is tracked as prestonbrown/helixscreen#1714 follow-up
-work.
+publishes Z-Mod's objects and status (1.7.4 shape, afclite shim included; the built-in
+AFC emulation's objects instead under `HELIX_MOCK_ZMOD_AFC=1`), answers
+`_T_IN` / `_T_OUT` by narrating the swap markers, and implies `--real-ams`, so real
+discovery builds this backend under `--test` (see
+`docs/devel/MOCK_ENVIRONMENT_VARIABLES.md`). Hardware verification on a real Z-Mod C5 is
+tracked as prestonbrown/helixscreen#1714 follow-up work.
+
+### Endless spool
+
+Z-Mod's C5 firmware switches to the next head whose colour AND type both match on runout
+(its docs call this "endless spool mode"), always on with no flag to write. The backend
+reports it exactly as the AD5X IFS backend reports stock zMod: Available /
+FirmwareManaged / ReadOnly, provider `"zmod"` (`get_endless_spool_capabilities`, gated on
+this provider row). Every other tool changer keeps the base default (Unsupported).
 
 Part of the filament system - see [FILAMENT_MANAGEMENT.md](FILAMENT_MANAGEMENT.md) for the shared architecture, slot metadata, and endless spool model.
+
+## Reforge on the Creator 5 Pro
+
+Reforge ([Klipper4FlashForge/firmware](https://github.com/Klipper4FlashForge/firmware))
+swaps heads with its own `[ff_toolchange]` extra, which publishes `toolchanger` and
+`tool T<n>` as read-only views shaped like klipper-toolchanger's, so discovery sees a plain
+tool changer. Its `SELECT_TOOL` and `UNSELECT_TOOL` are not klipper-toolchanger's, though:
+Reforge's argument parser takes a tool number only (`T=<n>` or `TOOL=T<n>`) and rejects
+the quoted object name the table above sends with "TOOL must be T0..T3"
+(prestonbrown/helixscreen#2027). The Reforge row in
+`src/printer/toolchanger_addon.cpp#providers`, keyed on the `ff_toolchange` object, sends:
+
+| Action | Command |
+|--------|---------|
+| Mount | `SELECT_TOOL T=<n>` (the physical head number; Reforge has no `ASSIGN_TOOL`, so there is no remap for `T=` to follow) |
+| Unmount | `UNSELECT_TOOL` (bare: docks whatever is mounted) |
+
+The row reads no sensor object of its own: `toolchanger.tool_number` is already derived
+from Reforge's dock and grab sensors. Reforge has no `INITIALIZE_TOOLCHANGER`, so the
+backend offers no reset (`initialize_available` is false), and a tool remap is refused as
+on Z-Mod. A Reforge build that runs AFC over its changer publishes AFC objects and is
+driven by the AFC backend, which this row does not touch.
+
+Z-Mod 1.7.4 additionally publishes an **AFC shim** (`zmod_afclite` registering `AFC`,
+`AFC_lane E0..E3`, `AFC_unit C5`) so Fluidd and Mainsail draw their AFC panel for the C5's
+heads. Discovery keys on the bare `AFC` object, so `PrinterDiscovery::parse_objects`
+yields that claim to this row whenever the shim's own object and the changer fingerprint
+coexist — the same carve-out shape as the PAXX AFC-Lite rule, and for the same reason:
+the shim reports no extruders and no hubs, so an AFC backend would infer a hub topology
+for heads that are each their own path, and its op macros (`AFC_RESET`,
+`AFC_LANE_RESET`, `SET_SPOOL_ID`, ...) do not exist on this firmware.
+
+Current Z-Mod replaces the shim with a **built-in AFC emulation**, switched on by the mod
+setting `AFC=1`: `AFC`, `AFC_IFS <unit>` and `AFC_lane lane1..4`, lane N on head N-1, and
+no `zmod_afclite` object. `PrinterDiscovery::has_zmod_afc()` names it (`AFC` beside
+`zmod_color`, no afclite object), and the same carve-out yields its claim to this row.
+
+Where Z-Mod's Moonraker reads `tools` (`helix::print_start::takes_tool_slots()`),
+`print_start_params()` answers the print's map as `printer.print.start`'s `tools`, each head
+as its 1-based slot (`helix::print_start`), so Z-Mod's colour prompt does not open for a
+print HelixScreen starts. Z-Mod passes `tools` on to `SET_ZCOLOR` as `T<i>=<slot>` whatever
+its `AFC` setting, so this holds with the built-in AFC on or off. The remap strategy is then
+Native, not GcodeRewrite: a pick is stored locally (Z-Mod has no `ASSIGN_TOOL`) and Print
+carries it in `tools`, and the job is never rewritten, since Z-Mod routes each `T<n>` itself
+and a rewrite would map every tool twice. A Creator 5 with the afclite plugin
+(`toolchanger_addon::firmware_picks_lanes_at_print()`) opens that plugin's own lane picker at
+print start, so it keeps the GcodeRewrite remap and is sent no map.
 
 ## Automatic tool offset calibration
 
@@ -231,8 +416,102 @@ macro measures against, how it heats, or where the sensor is — all of that is 
 | Screen | `include/ui_panel_calibration_tool_offset.h` — Controls ▸ Tool Offsets, and the Advanced row |
 | Results | never parsed off the console: the macro's `SET_TOOL_PARAMETER` writes land on the `tool T<n>` objects and reach `ToolState` through `helix::tool_offsets`, exactly as a manual adjustment would |
 | Progress | the rpc's completion only: `printer.gcode.script` answers when the macro finishes. The rows fill in as the macro writes, since `ToolState` publishes every offset change, but no row says which tool is under the probe: `toolchanger.tool_number` says which tool is mounted, and the tool the macro measures the others against is mounted without being probed, so mounted and probed differ. Per-tool progress needs the macro to report it |
-| Save | the macro persists nothing; `SAVE_TOOL_PARAMETER` only stages. The panel's Save is the shared `save_dirty_offsets()` path (`src/ui/z_offset_utils.cpp`): re-send SET+SAVE for every dirty axis, then one `SAVE_CONFIG` through `SaveConfigWatch` |
+| Save | the macro persists nothing; `SAVE_TOOL_PARAMETER` only stages. The panel's Save is the shared `save_dirty_offsets()` path (`src/ui/calibration/z_offset_utils.cpp`): re-send SET+SAVE for every dirty axis the model can write, then one `SAVE_CONFIG` through `SaveConfigWatch`. A tool is dirty when `ToolState` follows the axis (`ToolState::follows_axis()`: one the UI may edit, or one `tool_offsets::firmware_stages_axis()` says the printer's calibration staged) and its value moved since connect or the last save |
 | Stop | the macro blocks Klipper's gcode queue, so Stop is M112 + `FIRMWARE_RESTART` with the disconnect suppressed as expected; the restart discards the offsets measured so far |
-| Timeout | the rpc ceiling is the panel's own `CALIBRATION_TIMEOUT_MS` (15 min; ~30 s to measure plus heating from cold, per tool, sequentially). Moonraker never times out `printer.gcode.script`, so an expiry while `idle_timeout` still reads Printing is a macro that is still running: the run completes on the busy→idle edge, with one more ceiling as the backstop - `PrintPreparationManager`'s rule for a pre-start macro that outlives its ceiling |
+| Timeout | the rpc ceiling is the panel's own `kCalibrationTimeoutMs` (15 min; ~30 s to measure plus heating from cold, per tool, sequentially). Moonraker never times out `printer.gcode.script`, so an expiry while `idle_timeout` still reads Printing is a macro that is still running: the run completes on the busy→idle edge, with one more ceiling as the backstop - `PrintPreparationManager`'s rule for a pre-start macro that outlives its ceiling |
 | Mock | `HELIX_MOCK_AMS=toolchanger` advertises the macro and simulates the run (see `docs/devel/MOCK_ENVIRONMENT_VARIABLES.md`) |
+
+### Which procedure the entry runs
+
+`tool_offset_calibration::resolve_procedure(hw)` is the one question
+(`include/tool_offset_calibration.h`). It walks a table in
+`src/printer/tool_offset_calibration.cpp`, first match wins, and returns
+`Procedure { kind, name, gcode, flow_id, entry_description }`:
+
+| Row | Detects | Kind | Runs |
+|-----|---------|------|------|
+| Snapmaker nozzle offset (builds with `HELIX_HAS_SNAPMAKER` only) | `snapmaker::nozzle_offset::supported` | `GuidedFlow` | the U1's guided flow |
+| INDX seat by hand | `indx::supports_seat_by_hand` | `GuidedFlow` | the seat-by-hand flow |
+| klipper-toolchanger | `has_tool_changer()` + `CALIBRATE_TOOL_OFFSETS` | `Panel` | the panel above |
+| Changer firmware offset wizard | a tool changer in any dialect, or an `AFC_Toolchanger` unit, + `C5_CALIBRATE_OFFSETS` | `PrinterPrompt` | the macro alone (OpenCreator's wizard) |
+| Changer firmware prompt | a tool changer in any dialect (`has_tool_changer()` or `toolchanger_addon::present()`) + `CALIBRATE_EXTRUDERS` | `PrinterPrompt` | the macro alone |
+
+`supported(hw)` is `kind != None`; `printer_has_tool_offset_cal` and the Advanced row's
+description come from the same struct. `open_tool_offset_cal_panel()`
+(`src/ui/calibration/ui_panel_calibration_tool_offset.cpp#open_tool_offset_cal_panel`) switches on the
+kind: a guided flow starts, the panel shows, and a `PrinterPrompt` goes through
+`start_calibration_gcode()` (`src/printer/macro_executor.cpp#start_calibration_gcode`), which
+refuses while `machine_motion_blocked` is set and reports failure the way every macro send
+does.
+
+**The printer prompt.** Z-Mod on the Creator 5 ships `CALIBRATE_EXTRUDERS`, which only opens
+an action:prompt asking the user to remove the build plate; the prompt's OK runs
+`_T_CALIBRATE_EXTRUDERS` with the same parameters. `T0` to `T3` each default to 1, and
+`_T_CALIBRATE_EXTRUDERS` skips a head flagged 0, so the row sets `subset_heads = 4` and
+`subset_gcode(procedure, heads)` (`src/printer/tool_offset_calibration.cpp#subset_gcode`)
+builds `CALIBRATE_EXTRUDERS T0=1 T1=0 T2=1 T3=1` for a chosen subset, the bare macro when
+every head is chosen. No other row takes a head list: OpenCreator's wizard picks its own
+tool. Its rpc answers before anything moves, so the
+panel cannot follow it: its completion and result rows would claim a finish that has not
+happened. The entry first opens the head picker (`BatchFilamentModal` with
+`HeadPickOp::CalibrateOffsets`: every head enabled and ticked) when the procedure has
+`subset_heads` and a filament backend supplies the heads, and sends the picked subset;
+otherwise it sends the bare macro. `ActionPromptManager` renders the printer's prompt, and
+the firmware keeps its own measurements.
+
+**Reading the results back.** Z-Mod keeps each head's measured position in extruder.json, in the
+printer's firmwareRes/config directory, which no Moonraker root serves, and the
+`zmod_color` object publishes none of it. What a client can read is the console: after
+`Calibration complete.` `_T_CALIBRATE_EXTRUDERS` echoes `// T0: X= Y= Z=` through
+`// T3:`, every head's position as the file now holds it, a skipped head's included.
+`toolchanger_addon::parse_zmod_calibration_line` classifies those as `Stored`, and
+`report_progress_line` takes them only right after a completion that ended a run, in order
+from T0, within 30 seconds; on the last it sends one `ProgressEvent::Kind::Results`: each
+head's position minus head 0's (`toolchanger_addon::zmod_calibration_offsets`), head 0 marked
+as the reference and a head marked skipped only when the run's own `Skipped` line said so, so
+a line the screen missed marks nothing. A summary line out of order or unreadable, any other
+line inside the summary, or the window running out ends it with nothing shown and a warning.
+The Tool Offsets entry shows the results in one alert, which stands in for the completion
+toast; the toast shows only when no results follow within two seconds.
+`tests/fixtures/c5_zmod_calibrate_extruders_console.txt` is the run as the console prints it,
+with a Creator 5 Pro's positions.
+
+### Reforge
+
+Reforge (`Klipper4FlashForge/firmware`) on the Creator 5 defines `CALIBRATE_TOOL_OFFSETS`
+over its own `TOOL_LOCATE_SENSOR` and `TOOL_CALIBRATE_TOOL_OFFSET` (`ff-tool-offset.cfg`), so
+the klipper-toolchanger row above runs the panel. What differs is the offset model, which is
+the "Reforge ff_toolchange" row in `src/printer/tool_offsets.cpp#providers`, detected on the
+`ff_toolchange` object and placed ahead of klipper-toolchanger:
+
+- **No writes.** `SET_TOOL_PARAMETER` and `SAVE_TOOL_PARAMETER` are not registered
+  ([Reforge toolchange.md](https://github.com/Klipper4FlashForge/firmware/blob/eda86c1fa19fd47c9efa77c8ee1d9638dc124450/docs/toolchange.md)). The `gcode_x/y/z_offset` on `tool T<n>` are derived by
+  `ff_toolchange._derive_offsets()`: X and Y are each tool's measured nozzle position minus
+  the base tool's, Z is the nozzle-to-station gap plus the tool's `z_adjust`. X and Y have
+  no setter, and Z's only one, `TOOL_Z_ADJUST`, edits `z_adjust` rather than the published
+  offset, so `supports_axis()` is false on every axis, the tune panel and the Z-offset widget
+  keep the machine-wide babystep, and nothing is written per tool by value.
+- **Save stages live Z, then `SAVE_CONFIG`.** `TOOL_CALIBRATE_TOOL_OFFSET` stages the measured
+  `nozzle_x/y/z` into `[ff_tool <n>]` with `configfile.set()` and applies them live
+  ([ff_tool.py](https://github.com/Klipper4FlashForge/firmware/blob/eda86c1fa19fd47c9efa77c8ee1d9638dc124450/pkgs/klipper/payload/klipper/klippy/extras/ff_tool.py) `set_nozzle`); Reforge's [calibration.md](https://github.com/Klipper4FlashForge/firmware/blob/eda86c1fa19fd47c9efa77c8ee1d9638dc124450/docs/calibration.md) persists a run with
+  `SAVE_CONFIG`. `firmware_stages_axis()` is true, so `ToolState` follows the derived offsets, the
+  rows fill in, and the moved values make the tools dirty. A run stages what it moved
+  (`set_nozzle`, and `set_station` for `TOOL_LOCATE_SENSOR`), but Reforge's per-tool Z
+  correction `TOOL_Z_ADJUST TOOL=<n> ADJUST=|VALUE=` moves Z live and stages `z_adjust` only
+  with `SAVE=1` ([ff_toolchange.py](https://github.com/Klipper4FlashForge/firmware/blob/eda86c1fa19fd47c9efa77c8ee1d9638dc124450/pkgs/klipper/payload/klipper/klippy/extras/ff_toolchange.py) `cmd_TOOL_Z_ADJUST`,
+  `set_z_adjust` in ff_tool.py). So for every dirty Z, `save_dirty_offsets()` sends
+  `tool_offsets::stage_live_offset_gcode()`, `TOOL_Z_ADJUST TOOL=<n> ADJUST=0 SAVE=1`, which
+  stages the live `z_adjust` unchanged, and then one `SAVE_CONFIG`. X and Y need nothing
+  before it.
+
+No HelixScreen control sends `TOOL_Z_ADJUST` to change a value; a tune made from the console
+or Mainsail is what Save persists this way. Reforge's Klipper fork (`creator5` at `b722a4c8`)
+marks the config pending on every `configfile.set()`, and its `SAVE_CONFIG` returns without a
+restart only when the autosave block is empty, which `SaveConfigWatch` takes as success on the
+ack.
+The `creator5` mock persona refuses both tool-parameter commands with Klipper's
+unknown-command error.
+
+Tests: `[tool_offset_cal]` in `tests/unit/test_tool_offset_calibration.cpp`, including one
+case that walks every row in precedence order. Adding a firmware is one row in that table.
 

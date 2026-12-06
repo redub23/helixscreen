@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_heater_config.h"
-
+#include "heater_type.h"
 #include "lvgl/lvgl.h"
 #include "moonraker_types.h"
 #include "printer_temperature_state.h"
+#include "temperature_rules.h"
 #include "unit_conversions.h"
 
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,14 @@
  * - `format_temperature()` - Single temp: "210°C"
  * - `format_temperature_pair()` - Current/target: "210 / 245°C"
  *
+ * Every formatter takes Celsius and prints in the user's display unit
+ * (core/temperature_units.h): "210°C" reads "410°F" with Fahrenheit on. The
+ * examples below show Celsius.
+ *
+ * Every current/target pair on screen reads "210 / 245°C" (spaced slash) and
+ * every unset value reads "—°C" (no space, like "245°C"). Build them with these
+ * functions rather than a format string of your own.
+ *
  * ## Color-Coding Function
  *
  * Use `get_heating_state_color()` for consistent 4-state thermal feedback:
@@ -42,45 +52,8 @@ namespace ui {
 namespace temperature {
 
 // ============================================================================
-// Unit Conversion Functions
+// Displayed Precision
 // ============================================================================
-
-/**
- * @brief Converts decidegrees to degrees (integer)
- *
- * PrinterState stores temperatures as decidegrees (×10) for 0.1°C resolution.
- * Use this function for integer display (e.g., "210°C").
- *
- * @param deci Temperature in decidegrees (e.g., 2100 for 210°C)
- * @return Temperature in degrees (e.g., 210)
- */
-inline int deci_to_degrees(int deci) {
-    return static_cast<int>(helix::units::from_decidegrees(deci));
-}
-
-/**
- * @brief Converts decidegrees to degrees (float for precision display)
- *
- * Use this function when 0.1°C precision is needed (e.g., graph data points).
- *
- * @param deci Temperature in decidegrees (e.g., 2105 for 210.5°C)
- * @return Temperature in degrees (e.g., 210.5f)
- */
-inline float deci_to_degrees_f(int deci) {
-    return static_cast<float>(helix::units::from_decidegrees(deci));
-}
-
-/**
- * @brief Converts degrees to decidegrees
- *
- * Use when setting temperatures from user input (e.g., keyboard entry).
- *
- * @param degrees Temperature in degrees (e.g., 210)
- * @return Temperature in decidegrees (e.g., 2100)
- */
-inline int degrees_to_deci(int degrees) {
-    return helix::units::to_decidegrees(static_cast<double>(degrees));
-}
 
 /**
  * @brief Snap a reading to the precision the UI actually renders it at.
@@ -108,6 +81,56 @@ inline int displayed_deci(int deci) {
     }
     return static_cast<int>(std::nearbyint(deci / 10.0)) * 10;
 }
+
+/**
+ * How far a reading may wander from the value on screen, while a remote viewer
+ * watches, before the readout follows it: 0.3°C, in decidegrees. A thermistor holding
+ * steady reports within about ±0.1-0.2°C from one 250 ms update to the next, which
+ * below 100°C flips the shown tenths several times a second; a heater ramping or
+ * cooling moves past 0.3°C within a report or two, so a real change still shows.
+ */
+inline constexpr int kWatchedReadingHoldDeci = 3;
+
+/// The readout rule while watched: keep @p shown_deci unless @p reading_deci is more
+/// than kWatchedReadingHoldDeci away from it.
+inline int held_reading_deci(int shown_deci, int reading_deci) {
+    return std::abs(reading_deci - shown_deci) > kWatchedReadingHoldDeci ? reading_deci
+                                                                         : shown_deci;
+}
+
+/**
+ * The value a temperature readout shows for @p subject (an int subject in
+ * decidegrees; 0 for a null subject).
+ *
+ * With nobody watching the screen remotely, the reading itself. While a viewer
+ * watches (RemoteScreenSettingsManager::viewer_watching), held_reading_deci() against
+ * what this subject's readouts last showed, so jitter does not repaint the screen the
+ * viewer is sent. Held per subject, so every readout of one heater agrees, and asking
+ * twice for one reading returns the same value. The shown value lives on the subject
+ * (a marker observer LVGL frees with it, added only once a viewer watches), so a subject
+ * made later at the same address starts fresh and an unwatched screen adds nothing.
+ * A readout that calls this from an observer also registers rerender_when_viewer_leaves()
+ * or on_viewer_leaves(), so it shows the reading again when the last viewer leaves.
+ * Graphs and anything that acts on a temperature read the subject, never this. Main
+ * thread only.
+ */
+int displayed_reading_deci(lv_subject_t* subject);
+
+/**
+ * When the last viewer leaves, run again every observer bound to @p obj whose callback
+ * is @p readout_cb, on its own subject: displayed_reading_deci() then passes the
+ * reading through, so a held readout shows it at once, with no notify sent to the
+ * reading's subject or to anything else observing it. Bound to @p obj, so LVGL removes
+ * it with the widget. Every readout that calls displayed_reading_deci() from an
+ * observer registers this (or on_viewer_leaves()); one that does not keeps a held
+ * value until its subject next notifies. Main thread only.
+ */
+void rerender_when_viewer_leaves(lv_obj_t* obj, lv_observer_cb_t readout_cb);
+
+/// For a readout that pulls its readings: call @p refresh(@p self) when the last viewer
+/// leaves. Bound to @p obj; a recycled widget removes it with stop_viewer_leaves().
+void on_viewer_leaves(lv_obj_t* obj, void (*refresh)(void* self), void* self);
+void stop_viewer_leaves(lv_obj_t* obj);
 
 // ============================================================================
 // Validation Functions
@@ -220,20 +243,23 @@ char* format_temperature(int temp, char* buffer, size_t buffer_size);
 /**
  * @brief Format a current/target temperature pair
  *
- * Formats as "210 / 245°C" or "210 / —°C" when target is 0 (heater off).
+ * Formats as "210 / 245°C" or "210 / —°C" when no target is set (target <= 0).
  *
  * @param current Current temperature in degrees
- * @param target Target temperature in degrees (0 = heater off, shows "—")
+ * @param target Target temperature in degrees (<= 0 = heater off, shows "—")
  * @param buffer Output buffer
  * @param buffer_size Size of buffer (recommended: 24)
+ * @param with_unit false drops the "°C" ("210 / 245", "210 / —"), for a caller
+ *        that states the unit itself
  * @return Pointer to buffer for chaining convenience
  */
-char* format_temperature_pair(int current, int target, char* buffer, size_t buffer_size);
+char* format_temperature_pair(int current, int target, char* buffer, size_t buffer_size,
+                              bool with_unit = true);
 
 /**
- * @brief Format a target temperature or "— °C" when off
+ * @brief Format a target temperature or "—°C" when off
  *
- * Formats as "245°C" when target > 0, or "— °C" when target is 0 (heater off).
+ * Formats as "245°C" when target > 0, or "—°C" when target <= 0 (heater off).
  *
  * @param target Target temperature in degrees (0 = heater off)
  * @param buffer Output buffer
@@ -241,36 +267,6 @@ char* format_temperature_pair(int current, int target, char* buffer, size_t buff
  * @return Pointer to buffer for chaining convenience
  */
 char* format_target_or_off(int target, char* buffer, size_t buffer_size);
-
-/**
- * @brief Format a temperature as a number with the compact-wide rule
- *
- * Formats the bare number (no unit suffix) with one decimal place, dropping the
- * decimal when the integer portion is 3 digits or more (>= 100): "60.5", "211".
- * This is the shared rule behind format_temperature_f / format_temperature_pair_f;
- * widgets that render their own unit/label structure (e.g. a separate "°C" label)
- * call this directly so the decimal-drop behaviour stays consistent everywhere.
- *
- * @param temp Temperature in degrees (float)
- * @param buffer Output buffer
- * @param buffer_size Size of buffer (recommended: 16)
- * @return Pointer to buffer for chaining convenience
- */
-char* format_temp_number(float temp, char* buffer, size_t buffer_size);
-
-/**
- * @brief Format a temperature value with one decimal place
- *
- * Formats as "210.5°C" for precision display (graphs, PID tuning). When the integer
- * portion is 3 digits or more (>= 100), the decimal is dropped (e.g. "211°C") to keep
- * wide values compact.
- *
- * @param temp Temperature in degrees (float)
- * @param buffer Output buffer
- * @param buffer_size Size of buffer (recommended: 16)
- * @return Pointer to buffer for chaining convenience
- */
-char* format_temperature_f(float temp, char* buffer, size_t buffer_size);
 
 /**
  * @brief Format a float current/target temperature pair
@@ -308,10 +304,10 @@ char* format_temperature_range(int min_temp, int max_temp, char* buffer, size_t 
 // ============================================================================
 
 /** Default tolerance for "at temperature" state detection (±degrees) */
-constexpr int DEFAULT_AT_TEMP_TOLERANCE = 2;
+constexpr int kDefaultAtTempTolerance = 2;
 
 /** The same tolerance for callers that classify in decidegrees. */
-constexpr int DEFAULT_AT_TEMP_TOLERANCE_DECI = DEFAULT_AT_TEMP_TOLERANCE * 10;
+constexpr int kDefaultAtTempToleranceDeci = kDefaultAtTempTolerance * 10;
 
 /**
  * @brief Bytes a heater status-area string needs, including its terminator.
@@ -322,7 +318,7 @@ constexpr int DEFAULT_AT_TEMP_TOLERANCE_DECI = DEFAULT_AT_TEMP_TOLERANCE * 10;
  * with a smaller buffer renders the same heater cut short while another
  * renders it whole, and the two then disagree on screen.
  */
-constexpr std::size_t HEATER_STATUS_BUF_BYTES = 64;
+constexpr std::size_t kHeaterStatusBufBytes = 64;
 
 /**
  * @brief Thermal state of a heater, shared by every consumer of the 4-state logic.
@@ -351,7 +347,7 @@ enum class HeatState {
  * @param target Target temperature (<= 0 = heater off)
  * @param tolerance Tolerance for the at-temp band (default: 2)
  */
-HeatState classify_heat_state(int current, int target, int tolerance = DEFAULT_AT_TEMP_TOLERANCE);
+HeatState classify_heat_state(int current, int target, int tolerance = kDefaultAtTempTolerance);
 
 /**
  * @brief Classify a chamber heater's thermal state, mode-aware.
@@ -374,11 +370,11 @@ HeatState classify_heat_state(int current, int target, int tolerance = DEFAULT_A
  * @param tolerance Tolerance for the at-temp/neutral band (default: 2)
  */
 HeatState classify_heat_state_with_mode(int current, int target, helix::ChamberMode mode,
-                                        int tolerance = DEFAULT_AT_TEMP_TOLERANCE);
+                                        int tolerance = kDefaultAtTempTolerance);
 
 /// A heater whose target is off but whose part is still hot enough to burn.
 /// Callers keep showing it (muted) until it cools below this.
-constexpr int RESIDUAL_HEAT_THRESHOLD_DECI = 500;
+constexpr int kResidualHeatThresholdDeci = 500;
 
 /// True while `current_deci` is above the residual-heat threshold. Independent
 /// of the target: callers decide whether an "on" heater counts.
@@ -423,7 +419,7 @@ lv_color_t get_heating_state_color(HeatState state);
  * @endcode
  */
 lv_color_t get_heating_state_color(int current_deg, int target_deg,
-                                   int tolerance = DEFAULT_AT_TEMP_TOLERANCE);
+                                   int tolerance = kDefaultAtTempTolerance);
 
 /**
  * @brief Get the icon color-variant string for a heater's thermal state
@@ -442,7 +438,7 @@ lv_color_t get_heating_state_color(int current_deg, int target_deg,
  * @return Variant string suitable for helix::ui::icon::set_variant()
  */
 const char* get_heating_state_variant(int current_deg, int target_deg,
-                                      int tolerance = DEFAULT_AT_TEMP_TOLERANCE);
+                                      int tolerance = kDefaultAtTempTolerance);
 
 // ============================================================================
 // Heater Display
@@ -471,7 +467,7 @@ struct HeaterDisplayResult {
  * produces a consistent display result used across all heater displays.
  * Includes a color field from get_heating_state_color() for one-call convenience.
  *
- * State logic (DEFAULT_AT_TEMP_TOLERANCE, matches get_heating_state_color):
+ * State logic (kDefaultAtTempTolerance, matches get_heating_state_color):
  * - target <= 0: Off
  * - current < target - tolerance: Heating
  * - current > target + tolerance: Cooling
@@ -492,9 +488,11 @@ HeaterDisplayResult heater_display(int current_deci, int target_deci);
  */
 enum class HeaterStatusState {
     None,    ///< heater off, or nothing to say
-    Heating, ///< below target: flame glyph, duty in warning color
+    Heating, ///< below target: flame glyph and duty in the Heating state color
     Ready,   ///< at target (or chamber holding at/below its ceiling): check glyph
-    Cooling  ///< above target (or above the chamber ceiling): snowflake glyph
+    Cooling, ///< above target (or above the chamber ceiling): snowflake glyph
+    Auto     ///< chamber at/below its standing (resting) setpoint: circled-A glyph, the
+             ///< machine's own behavior rather than a deliberate set
 };
 
 /**
@@ -517,72 +515,26 @@ enum class HeaterStatusState {
  */
 struct HeaterStatus {
     HeaterStatusState state;
-    std::string duty; ///< "", or "NN%"
+    std::string duty;                ///< "", or "NN%"
+    HeatState heat = HeatState::Off; ///< The classification itself, for get_heating_state_color()
 };
 
 HeaterStatus classify_heater_status(int current_deci, int target_deci, int power_pct,
                                     helix::ChamberMode mode = helix::ChamberMode::Heating);
 
+/** Whether a heater lights its region of the printer picture: only while climbing to target. */
+inline bool heater_region_glows(HeatState state) {
+    return state == HeatState::Heating;
+}
+
+/** Whether a heater reads away from its target, so its chip outlines in the state color. */
+inline bool heater_off_target(HeatState state) {
+    return state == HeatState::Heating || state == HeatState::Cooling;
+}
+
 // ============================================================================
 // Heater GCode
 // ============================================================================
-
-/**
- * @brief Build gcode to set a heater temperature (any type)
- *
- * Handles all Klipper heater types:
- * - "temperature_fan X" → SET_TEMPERATURE_FAN_TARGET TEMPERATURE_FAN=X
- * - "heater_generic X"  → SET_HEATER_TEMPERATURE HEATER=X
- * - "extruder"          → SET_HEATER_TEMPERATURE HEATER=extruder
- * - "heater_bed"        → SET_HEATER_TEMPERATURE HEATER=heater_bed
- *
- * @param heater_full_name Full Klipper heater name
- * @param target_deci     Target temperature in decidegrees (x10, e.g. 2100 = 210°C)
- * @param buffer           Output buffer
- * @param buffer_size      Size of buffer
- * @param use_m141         When true, emit "M141 S{deg}" instead of a raw
- *                         SET_HEATER_TEMPERATURE/SET_TEMPERATURE_FAN_TARGET command
- * @return Pointer to buffer, or nullptr if heater_full_name is empty
- */
-const char* build_heater_gcode(const std::string& heater_full_name, int target_deci, char* buffer,
-                               size_t buffer_size, bool use_m141 = false);
-
-/**
- * @brief Decide whether a chamber temperature command should route through M141.
- *
- * True when a chamber temperature command should route through the standard
- * M141 macro instead of a raw SET_HEATER_TEMPERATURE: the target heater is the
- * discovered chamber heater AND the printer defines an M141 macro.
- */
-bool chamber_uses_m141(const std::string& heater_full_name, const std::string& chamber_heater_name,
-                       bool m141_available);
-
-/**
- * @brief Effective chamber setpoint and control mode from the two M141 targets.
- *
- * The K2's M141 macro splits the chamber setpoint across two Klipper objects:
- * a HEATING setpoint (>40°C) lands on the heater target, while a MAINTAINING
- * setpoint (≤40°C) lands on the cooling-fan target with the heater target at 0.
- * On printers without a chamber cooling fan the fan target stays 0, so this
- * reduces to the heater target (Heating/Off only) — safe and universal.
- *
- * `fan_resting_deci` is the printer-configured cooling-fan resting value (e.g.
- * 350 = 35°C on the K2).  M141 S0 resets the cooling fan to this resting target
- * while leaving the heater at 0; a fan target equal to resting therefore means
- * Off, not a deliberate Maintaining set.
- *
- * @param heater_target_deci Chamber heater target (×10; 0 = not heating)
- * @param fan_target_deci    Chamber cooling-fan target (×10; 0 = not maintaining)
- * @param fan_resting_deci   Configured cooling-fan resting target (×10); 0 if not set
- * @return deci = effective setpoint (×10), mode = ChamberMode enum value
- */
-struct ChamberSetpoint {
-    int deci;
-    helix::ChamberMode mode;
-};
-
-ChamberSetpoint chamber_effective_setpoint(int heater_target_deci, int fan_target_deci,
-                                           int fan_resting_deci = 0);
 
 /**
  * @brief Map a ChamberMode enum value to its untranslated status word.
@@ -593,16 +545,6 @@ ChamberSetpoint chamber_effective_setpoint(int heater_target_deci, int fan_targe
  * the only caller, filling HeaterInfo::chamber_mode.
  */
 const char* chamber_mode_word(helix::ChamberMode mode);
-
-/**
- * @brief Build gcode to turn off a heater (target=0)
- *
- * Convenience wrapper for build_heater_gcode with target=0.
- */
-inline const char* build_heater_off_gcode(const std::string& heater_full_name, char* buffer,
-                                          size_t buffer_size) {
-    return build_heater_gcode(heater_full_name, 0, buffer, buffer_size);
-}
 
 /**
  * @brief The gcode Cool Down sends for @p macro_gcode on this printer
@@ -634,6 +576,19 @@ std::string resolve_cooldown_gcode(const helix::PrinterTemperatureState& temps);
  * multi-extruder printer).
  */
 std::string heater_keypad_title(HeaterType type);
+
+/**
+ * @brief What a nozzle readout calls extruder @p extruder_name.
+ *
+ * Where tool numbers name lanes a T code names a lane, so the nozzle is called
+ * by its head (ToolState::nozzle_label(): "Nozzle E0", "Nozzle 1"); elsewhere
+ * it is the name @p temps gave it at discovery ("Nozzle 2", "Nozzle T1").
+ * Empty for an extruder neither knows.
+ */
+std::string nozzle_display_name(const helix::PrinterTemperatureState& temps,
+                                const std::string& extruder_name);
+/// nozzle_display_name() with the discovered name already in hand.
+std::string nozzle_display_name(const std::string& extruder_name, const std::string& discovered);
 
 } // namespace temperature
 } // namespace ui

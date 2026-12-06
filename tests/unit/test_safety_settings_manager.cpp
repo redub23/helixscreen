@@ -1,11 +1,10 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_notification_threshold.h"
-
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/config_test_access.h"
 #include "config.h"
+#include "core/notification_threshold.h"
 #include "safety_settings_manager.h"
 
 #include "../catch_amalgamated.hpp"
@@ -18,11 +17,11 @@ using namespace helix;
 
 TEST_CASE_METHOD(LVGLTestFixture, "SafetySettingsManager default values after init",
                  "[safety_settings]") {
-    // ERASE the sections rather than pre-seed them. This block used to write
-    // every key with the value the SECTIONs then asserted, so init_subjects()
-    // read those literals straight back and the compiled-in fallbacks
-    // (src/system/safety_settings_manager.cpp:38, :43, :49, :64, :69, :74)
-    // never ran — flipping any of them left the test green. Erasing is also
+    // ERASE the sections rather than pre-seed them. Writing every key with the
+    // value the SECTIONs then assert would make init_subjects() read those
+    // literals straight back, so the compiled-in fallbacks in
+    // src/settings/safety_settings_manager.cpp would never run and flipping any
+    // of them would leave the test green. Erasing is also
     // what makes the test independent of the set/get cases below, which persist
     // into the same Config singleton.
     auto& config_data = ConfigTestAccess::data(*Config::get_instance());
@@ -54,6 +53,22 @@ TEST_CASE_METHOD(LVGLTestFixture, "SafetySettingsManager default values after in
         // Gating filament load/unload on min_extrude_temp is the safe default;
         // bypassing it is opt-in for users whose macros heat the nozzle (#978).
         REQUIRE(SafetySettingsManager::instance().get_allow_cold_extrude() == false);
+    }
+
+    SECTION("tool_change_require_confirmation defaults to true") {
+        REQUIRE(SafetySettingsManager::instance().get_tool_change_require_confirmation() == true);
+    }
+
+    SECTION("motors_off_require_confirmation defaults to true") {
+        REQUIRE(SafetySettingsManager::instance().get_motors_off_require_confirmation() == true);
+    }
+
+    SECTION("power_require_confirmation defaults to true") {
+        REQUIRE(SafetySettingsManager::instance().get_power_require_confirmation() == true);
+    }
+
+    SECTION("power_target defaults to asking every time") {
+        REQUIRE(SafetySettingsManager::instance().get_power_target() == PowerTarget::Ask);
     }
 
     SECTION("min_toast_severity defaults to 0 (All) - no change for existing users") {

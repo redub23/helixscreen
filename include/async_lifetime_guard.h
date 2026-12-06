@@ -31,7 +31,7 @@
 
 #pragma once
 
-#include "ui_update_queue.h"
+#include "core/update_queue.h"
 
 #include <spdlog/spdlog.h>
 
@@ -109,8 +109,7 @@ class LifetimeToken {
      * (`tok.expired()` check followed by inline LVGL mutation on a bg
      * thread). The correct pattern is `tok.defer([this]() { ... })`,
      * which marshals the body to the main thread before the check.
-     * See `feedback_token_defer_required.md` and the audit pending in
-     * `project_l081_recurrence_post_840.md`.
+     * `docs/devel/THREADING.md` section 2 states the rule.
      */
     [[gnu::always_inline]] inline bool expired() const {
         bool is_expired = gen_->load(std::memory_order_acquire) != snapshot_;
@@ -197,8 +196,8 @@ class LifetimeToken {
         // slot in the queue that outlives the owner. This is the common shape
         // for a debounced background worker (sleep, then defer) whose owner was
         // destroyed while it slept: AmsBackendAd5xIfs::schedule_zcolor_query
-        // holds a 500ms sleep on an HttpExecutor lane, and every backend torn
-        // down inside that window used to leave a doomed callback behind.
+        // holds a 500ms sleep on an HttpExecutor lane, and a backend torn down
+        // inside that window would otherwise leave a doomed callback behind.
         // Checking here is safe on any thread — the token owns a shared_ptr to
         // the counter and never touches the guard or its owner.
         if (gen->load(std::memory_order_acquire) != snapshot) {
@@ -244,7 +243,6 @@ class AsyncLifetimeGuard {
         invalidate();
     }
 
-    // Non-copyable, non-movable
     AsyncLifetimeGuard(const AsyncLifetimeGuard&) = delete;
     AsyncLifetimeGuard& operator=(const AsyncLifetimeGuard&) = delete;
     AsyncLifetimeGuard(AsyncLifetimeGuard&&) = delete;
@@ -367,11 +365,24 @@ class AsyncLifetimeGuard {
     std::shared_ptr<std::atomic<uint64_t>> gen_;
 };
 
+/**
+ * @brief Run every queued UI update now, then report whether @p tok survived
+ *
+ * A drain runs arbitrary callbacks under the caller's stack frame, and one of
+ * them can free or rebuild the very state the caller is part-way through
+ * changing. A caller that goes on using that state after the drain takes a
+ * token from the guard that expires with it, and returns when this answers
+ * false. Main thread only.
+ */
+[[nodiscard]] inline bool drain_updates_survived(const LifetimeToken& tok) {
+    ui::UpdateQueue::instance().drain();
+    return !tok.expired();
+}
+
 } // namespace helix
 
-// ============================================================================
 // Skip-rate telemetry — declared in this header because the three skip paths
-// below are the only producers. See `src/system/async_lifetime_guard.cpp` for
+// below are the only producers. See `src/settings/async_lifetime_guard.cpp` for
 // the implementation.
 //
 // Every deferred callback that fires with an invalidated generation counter
@@ -384,11 +395,10 @@ class AsyncLifetimeGuard {
 //
 // Tags are string-literal pointers (per `UpdateQueue::TaggedCallback`'s
 // contract), so the counter interns by pointer equality — no hashing, no
-// allocation, no string-lifetime concerns. Bounded at `MAX_TRACKED_TAGS` slots;
+// allocation, no string-lifetime concerns. Bounded at `kMaxTrackedTags` slots;
 // overflow rolls into an "(other)" bucket. Slots are released again whenever a
 // window drains them to zero, so the bound is on tags active *per window*, not
 // on tags seen over the life of the process.
-// ============================================================================
 
 namespace helix::async_lifetime {
 
@@ -397,7 +407,7 @@ namespace helix::async_lifetime {
 /// 1 KB and the linear-scan hot path cache-friendly. Slot count is the only
 /// knob — tune if a real device shows >64 distinct producers skipping inside a
 /// single window (which would itself be a signal).
-constexpr size_t MAX_TRACKED_TAGS = 64;
+constexpr size_t kMaxTrackedTags = 64;
 
 /// Increment the skip counter for `tag`. Lock-free on the repeating-tag hot
 /// path (linear scan over cache-friendly slots); the first sighting of a tag

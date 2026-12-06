@@ -3,12 +3,13 @@
 
 #include "ui_emergency_stop.h"
 #include "ui_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/emergency_stop_test_access.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
+#include "display_wake_request.h"
 #include "printer_state.h"
 #include "translation_loader.h"
 
@@ -55,7 +56,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Recovery suppression - basic timing", "[recov
 // and STAYS down produces exactly one of each. Land both inside the window and
 // the dialog is not delayed, it is gone: nothing ever re-raises it.
 //
-// RecoverySuppression::LONG's own comment already states the rule this
+// recovery_suppression::LONG's own comment already states the rule this
 // restores - "Prefer a spurious dialog over a silently-eaten shutdown" - and
 // every caller of the suppression is exposed to it, not just the macro path
 // that made it reachable from a home-screen button.
@@ -189,7 +190,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "The restart guard suppresses a shutdown insid
 
     CHECK(EmergencyStopOverlayTestAccess::recovery_reason(estop) == RecoveryReason::NONE);
     // Well inside the window it is still in flight, so the dialog stays away.
-    lv_tick_inc(RecoverySuppression::RESTART_FLAG_TIMEOUT / 2);
+    lv_tick_inc(recovery_suppression::kRestartFlagTimeout / 2);
     CHECK(estop.is_expected_restart());
 
     estop.show_recovery_for(RecoveryReason::SHUTDOWN);
@@ -210,7 +211,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
 
     // No klippy READY is ever delivered here, so nothing in production clears
     // the window - the backstop is the only thing that can end it.
-    lv_tick_inc(RecoverySuppression::RESTART_FLAG_TIMEOUT + 1000);
+    lv_tick_inc(recovery_suppression::kRestartFlagTimeout + 1000);
     CHECK_FALSE(estop.is_expected_restart());
 
     // And the printer is still down, which the user now has to be told.
@@ -265,17 +266,17 @@ TEST_CASE_METHOD(LVGLTestFixture,
                  "[recovery][suppress]") {
     auto& estop = EmergencyStopOverlay::instance();
 
-    estop.suppress_recovery_dialog(RecoverySuppression::LONG);
+    estop.suppress_recovery_dialog(recovery_suppression::LONG);
     REQUIRE(estop.is_recovery_suppressed());
 
     // Still suppressed across the immediate SAVE_CONFIG restart it exists for.
-    lv_tick_inc(RecoverySuppression::LONG / 2);
+    lv_tick_inc(recovery_suppression::LONG / 2);
     REQUIRE(estop.is_recovery_suppressed());
 
     // A genuine shutdown at ~57s (the observed real-world case) MUST reach the
     // user. This assertion fails if LONG is widened to cover chained restarts.
-    lv_tick_inc(57000 - (RecoverySuppression::LONG / 2));
-    INFO("RecoverySuppression::LONG = " << RecoverySuppression::LONG);
+    lv_tick_inc(57000 - (recovery_suppression::LONG / 2));
+    INFO("recovery_suppression::LONG = " << recovery_suppression::LONG);
     REQUIRE_FALSE(estop.is_recovery_suppressed());
     REQUIRE_FALSE(estop.is_expected_restart());
 }
@@ -283,14 +284,14 @@ TEST_CASE_METHOD(LVGLTestFixture,
 TEST_CASE("Recovery suppression - LONG stays short enough to surface a real shutdown",
           "[recovery][suppress]") {
     // Ordering invariant across the tiers.
-    REQUIRE(RecoverySuppression::SHORT < RecoverySuppression::NORMAL);
-    REQUIRE(RecoverySuppression::NORMAL < RecoverySuppression::LONG);
+    REQUIRE(recovery_suppression::SHORT < recovery_suppression::NORMAL);
+    REQUIRE(recovery_suppression::NORMAL < recovery_suppression::LONG);
 
     // Hard ceiling: a real unrecoverable shutdown was seen 57s after
     // SAVE_CONFIG. The window must close comfortably before that, or the
     // edge-triggered check swallows it. Do NOT raise this to chase chained
     // config writes — that regression is why this bound exists.
-    REQUIRE(RecoverySuppression::LONG < 30000);
+    REQUIRE(recovery_suppression::LONG < 30000);
 }
 
 // ============================================================================
@@ -320,13 +321,17 @@ TEST_CASE("RecoveryReason enum values", "[recovery]") {
 // test_timezone_env assertion failure.
 #ifndef __APPLE__
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - SHUTDOWN shows dialog",
-                 "[recovery][integration]") {
+TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - SHUTDOWN shows dialog and wakes",
+                 "[recovery][integration][2037]") {
     auto& estop = EmergencyStopOverlay::instance();
+    int wakes = 0;
+    helix::set_display_wake_handler([&wakes] { ++wakes; });
 
     // Trigger SHUTDOWN via show_recovery_for (bypasses observer, tests the method directly)
     estop.show_recovery_for(RecoveryReason::SHUTDOWN);
     process_lvgl(50); // Allow async callback to execute
+    helix::set_display_wake_handler(nullptr);
+    CHECK(wakes == 1);
 
     // Dialog should be visible - find it by the backdrop name
     lv_obj_t* dialog = lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card");
@@ -338,12 +343,39 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - SHUTDOWN shows di
     REQUIRE(std::string(lv_label_get_text(title)).find("Shutdown") != std::string::npos);
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - DISCONNECTED shows dialog",
-                 "[recovery][integration]") {
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Recovery dialog - a restart tap refused while one is in flight keeps the dialog",
+                 "[recovery][integration][restart_in_flight]") {
     auto& estop = EmergencyStopOverlay::instance();
+    estop.show_recovery_for(RecoveryReason::SHUTDOWN);
+    process_lvgl(50);
+    REQUIRE(lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card") != nullptr);
+
+    EmergencyStopOverlayTestAccess::set_restart_in_progress(estop, true);
+    SECTION("Firmware Restart") {
+        EmergencyStopOverlayTestAccess::recovery_firmware_restart_clicked();
+    }
+    SECTION("Restart Klipper") {
+        EmergencyStopOverlayTestAccess::recovery_restart_klipper_clicked();
+    }
+    process_lvgl(50);
+
+    CHECK(lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card") != nullptr);
+
+    EmergencyStopOverlayTestAccess::set_restart_in_progress(estop, false);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Unified recovery dialog - DISCONNECTED shows dialog without waking",
+                 "[recovery][integration][2037]") {
+    auto& estop = EmergencyStopOverlay::instance();
+    int wakes = 0;
+    helix::set_display_wake_handler([&wakes] { ++wakes; });
 
     estop.show_recovery_for(RecoveryReason::DISCONNECTED);
     process_lvgl(50);
+    helix::set_display_wake_handler(nullptr);
+    CHECK(wakes == 0);
 
     lv_obj_t* dialog = lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card");
     REQUIRE(dialog != nullptr);
@@ -387,7 +419,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - deduplication",
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Unified recovery dialog - returns after a backdrop dismiss",
                  "[recovery][integration]") {
-    // helix::ui::modal_show() unconditionally wires Modal::backdrop_click_cb, so
+    // Every modal wires Modal::backdrop_click_cb unconditionally, so
     // a tap outside the card dismisses the recovery dialog without ever reaching
     // dismiss_recovery_dialog(). EmergencyStopOverlay is then holding a pointer to
     // a modal that has left the ModalStack, and the NEXT shutdown must still
@@ -508,11 +540,11 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - SHUTDOWN shows all button
     REQUIRE(dismiss_btn != nullptr);
 
     // All buttons visible for SHUTDOWN (can restart)
-    REQUIRE_FALSE(lv_obj_has_flag(restart_row, LV_OBJ_FLAG_HIDDEN));
-    REQUIRE_FALSE(lv_obj_has_flag(dismiss_btn, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(restart_row));
+    REQUIRE_FALSE(lv_obj_is_hidden(dismiss_btn));
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - DISCONNECTED hides restart buttons",
+TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - DISCONNECTED offers both restarts",
                  "[recovery][buttons]") {
     auto& estop = EmergencyStopOverlay::instance();
 
@@ -528,13 +560,12 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - DISCONNECTED hides restar
     REQUIRE(restart_row != nullptr);
     REQUIRE(dismiss_btn != nullptr);
 
-    // Restart row hidden when disconnected (can't restart). Hiding the wrapper takes
-    // modal_button_row's leading divider with it, so no orphaned rule is left behind.
-    REQUIRE(lv_obj_has_flag(restart_row, LV_OBJ_FLAG_HIDDEN));
+    // A Klippy host that is gone is restarted through the recovery chain, so the
+    // restarts stay on offer.
+    REQUIRE_FALSE(lv_obj_is_hidden(restart_row));
 
-    // The close X is always visible, and with the restart row hidden it is the
-    // only way out, so it must actually close the dialog.
-    REQUIRE_FALSE(lv_obj_has_flag(dismiss_btn, LV_OBJ_FLAG_HIDDEN));
+    // The close X is always visible and closes the dialog.
+    REQUIRE_FALSE(lv_obj_is_hidden(dismiss_btn));
     lv_obj_send_event(dismiss_btn, LV_EVENT_CLICKED, nullptr);
     process_lvgl(50);
     CHECK(lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card") == nullptr);
@@ -562,7 +593,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - close X sits in the heade
           static_cast<int32_t>(lv_obj_get_child_count(dialog)) - 1);
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - SHUTDOWN then DISCONNECTED updates buttons",
+TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - SHUTDOWN then DISCONNECTED retitles it",
                  "[recovery][buttons]") {
     auto& estop = EmergencyStopOverlay::instance();
 
@@ -575,14 +606,15 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - SHUTDOWN then DISCONNECTE
 
     lv_obj_t* restart_row = lv_obj_find_by_name(dialog, "recovery_restart_actions");
     REQUIRE(restart_row != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(restart_row, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(restart_row));
 
-    // Connection drops - DISCONNECTED fires, buttons should update
+    // Klippy drops off altogether: the same dialog says so and keeps its restarts.
     estop.show_recovery_for(RecoveryReason::DISCONNECTED);
     process_lvgl(50);
 
-    // Restart row should now be hidden
-    REQUIRE(lv_obj_has_flag(restart_row, LV_OBJ_FLAG_HIDDEN));
+    CHECK(std::string(lv_subject_get_string(lv_xml_get_subject(nullptr, "recovery_title"))) ==
+          "Printer Firmware Disconnected");
+    CHECK_FALSE(lv_obj_is_hidden(restart_row));
 }
 
 // ============================================================================
@@ -682,7 +714,7 @@ std::string recovery_texts(lv_obj_t* dialog, std::string& out_code) {
     REQUIRE(message != nullptr);
     lv_obj_t* code = lv_obj_find_by_name(dialog, "recovery_code");
     REQUIRE(code != nullptr);
-    out_code = lv_obj_has_flag(code, LV_OBJ_FLAG_HIDDEN) ? "" : lv_label_get_text(code);
+    out_code = lv_obj_is_hidden(code) ? "" : lv_label_get_text(code);
     return lv_label_get_text(message);
 }
 
@@ -739,6 +771,38 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - embedded JSON state_messa
     REQUIRE(displayed.find("MCU 'mcu' shutdown") != std::string::npos);
     REQUIRE(displayed.find("{") == std::string::npos);
     REQUIRE(code == "key9001");
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - U1 coded shutdown shows msg and footer",
+                 "[recovery][state_message][json][firmware_error_envelope]") {
+    auto& estop = EmergencyStopOverlay::instance();
+    auto& ps = get_printer_state();
+    estop.init(ps, nullptr);
+
+    ps.network_state().set_klippy_state_message(
+        R"({"coded": "0003-0522-0002-0008", "oneshot": 0, "msg":"Lost communication with MCU 'e0'"})"
+        "\nOnce the underlying issue is corrected, use the\n"
+        "\"FIRMWARE_RESTART\" command to reset the firmware, reload the\n"
+        "config, and restart the host software.\n"
+        "Printer is shutdown\n");
+
+    estop.show_recovery_for(RecoveryReason::SHUTDOWN);
+    process_lvgl(100);
+
+    lv_obj_t* dialog = lv_obj_find_by_name(lv_screen_active(), "klipper_recovery_card");
+    REQUIRE(dialog != nullptr);
+
+    std::string code;
+    std::string displayed = recovery_texts(dialog, code);
+
+    // The envelope's prose is Klipper's own sentence: worded above it, kept below.
+    const auto msg_at = displayed.find("Lost communication with MCU 'e0'");
+    REQUIRE(msg_at != std::string::npos);
+    REQUIRE(msg_at > 0);
+    REQUIRE(displayed.find("FIRMWARE_RESTART") != std::string::npos);
+    REQUIRE(displayed.find("{") == std::string::npos);
+    REQUIRE(displayed.find("coded") == std::string::npos);
+    REQUIRE(code == "0003-0522-0002-0008");
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Recovery dialog - known CFS code gets curated text",

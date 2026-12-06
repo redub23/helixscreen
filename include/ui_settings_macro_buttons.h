@@ -6,13 +6,14 @@
  * @brief Macro Buttons overlay - configures quick action buttons and standard macro slots
  *
  * This overlay allows users to configure:
- * - Quick Buttons: Assign any standard macro slot to the two quick action buttons
+ * - Quick Buttons: Assign a standard macro slot, or the light toggle, to each of
+ *   the four quick action buttons
  * - Standard Macros: Override auto-detected macros for each operation slot
  *
  * Standard Macro Slots:
  * - LoadFilament, UnloadFilament, Purge
  * - Pause, Resume, Cancel
- * - BedMesh, BedLevel, CleanNozzle, HeatSoak
+ * - BedMesh, BedLevel, CleanNozzle, HeatSoak, ParkToolhead
  *
  * @pattern Overlay (lazy init)
  * @threading Main thread only
@@ -23,33 +24,77 @@
 
 #pragma once
 
+#include "core/static_panel_registry.h"
 #include "overlay_base.h"
 #include "standard_macros.h"
-#include "static_panel_registry.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace helix::settings {
+
+/// The printer's discovered gcode_macros, sorted; empty when not connected.
+std::vector<std::string> sorted_printer_macros();
+
+/**
+ * @brief The macro pickers' lists and selections, as subjects the rows bind.
+ *
+ * `macro_quick_options` is the four Quick Button pickers' list ("(Empty)", the standard
+ * slots, the light) and `macro_quick_<n>_selected` each one's index. Per standard slot,
+ * `macro_slot_<slot_name>_options` is its list (the automatic entry, then the printer's
+ * macros) and `macro_slot_<slot_name>_selected` the index of its configured macro.
+ * Created on first use: the overlays that bind them and Web Setup call this first.
+ */
+void init_macro_choice_subjects();
+
+/// Fills every macro picker's list and selection from StandardMacros, the stored quick
+/// buttons and the printer's macros, in the current language. A list that did not change
+/// is not set again; a selection is always re-sent, so a dropdown that moved without a
+/// change follows it back.
+void publish_macro_choices();
+
+/// What a Quick Button picker's change runs, on the screen and from a browser: stores the
+/// slot @p index names (0 empty, then the standard slots, then the light) for @p button
+/// (0-3), then publishes.
+void apply_quick_button_pick(size_t button, int index);
+
+/// What a standard macro picker's change runs, on the screen and from a browser: index 0
+/// clears the slot's configured macro (the automatic entry), index i sets the (i-1)th macro
+/// of the list last published for @p slot. Then publishes. An index past that list changes
+/// nothing.
+void apply_standard_macro_pick(StandardMacroSlot slot, int index);
+
+/// Puts a setting back as it was saved; false when that is no longer possible.
+using MacroRestore = std::function<bool()>;
+
+/// The stored value of Quick Button @p button, or its absence: the restore writes the value
+/// back, or removes the key so the default (and the light's fill) applies again.
+MacroRestore save_quick_button(size_t button);
+
+/// The macro configured for @p slot, by name: the restore sets it again, or reports false
+/// when the printer no longer lists it.
+MacroRestore save_standard_macro(StandardMacroSlot slot);
 
 /**
  * @class MacroButtonsOverlay
  * @brief Overlay for configuring quick action buttons and standard macro slots
  *
  * This overlay provides dropdowns for:
- * - Quick Button 1 & 2: Select which StandardMacroSlot to trigger
- * - Standard Slots (10 total): Select which printer macro to use for each operation
+ * - Quick Buttons 1-4: Select which StandardMacroSlot (or the light) to trigger
+ * - Standard Slots (11 rows): Select which printer macro to use for each operation
  *
  * ## State Management:
  *
- * Quick buttons are stored in Config at /standard_macros/quick_button_1 and _2.
+ * Quick buttons are stored in Config at /standard_macros/quick_button_1 to _4
+ * (kQuickButtonKeys).
  * Standard macros are managed by the StandardMacros singleton.
  *
  * ## Usage:
  *
  * @code
  * auto& overlay = helix::settings::get_macro_buttons_overlay();
- * overlay.show(parent_screen);  // Creates overlay if needed, populates dropdowns, shows
+ * overlay.show(parent_screen);  // Creates overlay if needed, publishes the lists, shows
  * @endcode
  */
 class MacroButtonsOverlay : public OverlayBase {
@@ -74,11 +119,10 @@ class MacroButtonsOverlay : public OverlayBase {
      */
     void register_callbacks() override;
 
-    /**
-     * @brief Called when overlay becomes visible
-     *
-     * Populates dropdowns with current macro data.
-     */
+    /// The pickers bind the macro choice subjects.
+    void init_subjects() override;
+
+    /// Publishes the pickers' lists: the printer's macros may have changed since.
     void on_activate() override;
 
     //
@@ -91,36 +135,6 @@ class MacroButtonsOverlay : public OverlayBase {
      * @return Slot name or empty string
      */
     static std::string quick_button_index_to_slot_name(int index);
-
-    /**
-     * @brief Handle standard macro slot dropdown change
-     * @param slot The slot being changed
-     * @param dropdown The dropdown widget (to read selected value)
-     */
-    void handle_standard_macro_changed(StandardMacroSlot slot, lv_obj_t* dropdown);
-
-  private:
-    //
-    // === Internal Methods ===
-    //
-
-    /**
-     * @brief Populate all dropdown options from current printer state
-     */
-    void populate_dropdowns();
-
-    /**
-     * @brief Get selected macro name from standard macro dropdown
-     * @param dropdown The dropdown widget
-     * @return Macro name or empty string (for auto-detection)
-     */
-    static std::string get_selected_macro_from_dropdown(lv_obj_t* dropdown);
-
-    //
-    // === State ===
-    //
-
-    std::vector<std::string> printer_macros_; ///< Cached sorted list of printer macros
 };
 
 /**

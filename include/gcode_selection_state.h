@@ -5,15 +5,12 @@
  * @file gcode_selection_state.h
  * @brief Which objects are excluded or selected, and what a change to that costs.
  *
- * Two jobs, both of which the renderers previously did by hand and inconsistently.
+ * Two jobs, done here once so every renderer does them the same way.
  *
  * 1. Per-segment classification, on the INTERNED INDEX rather than the name.
- *    The old shape was `resolve_object_name(idx)` followed by
- *    `!name.empty() && set.count(name) > 0`, repeated in eight places across
- *    three files. On the isometric view's hot Bresenham cache path,
+ *    On the isometric view's hot Bresenham cache path,
  *    GCodeLayerRenderer::resolve_object_name() returns std::string BY VALUE, so
- *    every segment of every layer allocated a string purely to ask whether its
- *    object was selected.
+ *    classifying by name allocates a string for every segment of every layer.
  *
  *    That signature cannot simply be changed to return a reference:
  *    GCodeStreamingController::get_object_name() copies under name_table_mutex_
@@ -34,7 +31,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -45,8 +44,8 @@ enum class InvalidationScope {
     /// Not `None`: X11 defines that as a macro (`#define None 0L`), so any build
     /// that reaches an X11 header - the Debian and Raspberry Pi desktop targets -
     /// preprocesses `InvalidationScope::None` into a numeric constant and fails to
-    /// compile. The printer targets never include X11, which is why this only ever
-    /// broke on those three platforms.
+    /// compile. The printer targets never include X11, so only the desktop
+    /// targets hit it.
     Nothing,       ///< contents unchanged; do not touch either cache
     SolidAndGhost, ///< both: the ghost pass dims exclusions and draws the selection
 };
@@ -56,6 +55,10 @@ struct SelectionFlags {
     bool excluded = false;
     bool highlighted = false;
 };
+
+/// Whether an object name marks support material: "support" anywhere in it,
+/// any case.
+bool name_looks_like_support(std::string_view name);
 
 class SelectionState {
   public:
@@ -92,6 +95,25 @@ class SelectionState {
         return SelectionFlags{(f & kExcludedBit) != 0, (f & kHighlightedBit) != 0};
     }
 
+    /**
+     * @brief Whether the object at an interned index is support material.
+     *
+     * Hot path, like classify(): decided once per name when the map is built,
+     * so a segment loop never copies a name to ask. An index of -1 is not
+     * support. An index past the snapshot returns nullopt rather than a guess:
+     * streaming interns objects as layers load, and the caller resolves that
+     * name itself.
+     */
+    std::optional<bool> is_support(int16_t index) const {
+        if (index < 0) {
+            return false;
+        }
+        if (static_cast<size_t>(index) >= flags_.size()) {
+            return std::nullopt;
+        }
+        return (flags_[static_cast<size_t>(index)] & kSupportBit) != 0;
+    }
+
     /// Gate for the halo and shell passes, which is what makes an unselected
     /// plate cost nothing.
     bool any_highlighted() const {
@@ -124,6 +146,7 @@ class SelectionState {
   private:
     static constexpr uint8_t kExcludedBit = 1u << 0;
     static constexpr uint8_t kHighlightedBit = 1u << 1;
+    static constexpr uint8_t kSupportBit = 1u << 2;
 
     void refresh_flags();
 
@@ -134,7 +157,7 @@ class SelectionState {
     /// the map was built can refresh it without waiting for another rebuild.
     std::vector<std::string> name_table_;
 
-    /// Parallel to name_table_: kExcludedBit | kHighlightedBit per index.
+    /// Parallel to name_table_: kExcludedBit | kHighlightedBit | kSupportBit per index.
     std::vector<uint8_t> flags_;
 
     size_t highlighted_hash_ = 0;

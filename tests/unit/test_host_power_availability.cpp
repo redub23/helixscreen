@@ -13,7 +13,6 @@
  */
 
 #include "ui_split_button.h"
-#include "ui_status_pill.h"
 
 #include "../../src/ui/panel_widgets/shutdown_widget.h"
 #include "../lvgl_ui_test_fixture.h"
@@ -88,26 +87,9 @@ class AdvancedPowerGroupFixture : public XMLTestFixture {
   public:
     AdvancedPowerGroupFixture() : XMLTestFixture() {
         setting_group_register();
-        ui_status_pill_register_widget();
         REQUIRE(register_component("setting_group_header"));
         REQUIRE(register_component("setting_action_row"));
-        REQUIRE(register_component("beta_feature"));
         REQUIRE(register_component("advanced_panel"));
-
-        // XMLTestFixture (unlike LVGLUITestFixture) does not route through the
-        // app_globals stub, so ensure the host-power subject exists before the
-        // panel's bindings resolve. STATIC, deliberately: the XML subject
-        // registry is process-global and never forgets an entry, so a fixture
-        // member here dangles after this test and any later consumer of the
-        // name (the home panel's shutdown-widget gate walk, XML
-        // bind_state_if_eq) dereferences a freed lv_subject_t — the nightly
-        // TSan SIGSEGV at setup_gate_observers and the 2026-08-16 ASan
-        // heap-buffer-overflow in lv_subject_add_observer_obj were both this.
-        if (!lv_xml_get_subject(nullptr, "platform_host_power_supported")) {
-            static lv_subject_t host_power_subject;
-            lv_subject_init_int(&host_power_subject, 1);
-            lv_xml_register_subject(nullptr, "platform_host_power_supported", &host_power_subject);
-        }
 
         panel_ = create_component("advanced_panel");
         REQUIRE(panel_ != nullptr);
@@ -133,18 +115,18 @@ TEST_CASE_METHOD(AdvancedPowerGroupFixture,
                  "[android][advanced][power]") {
     // Sanity: a platform that supports host power shows the group.
     REQUIRE(lv_subject_get_int(host_power_subject()) == 1);
-    CHECK_FALSE(lv_obj_has_flag(group_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(group_));
 
     // The feature: unsupported platforms hide the whole POWER group — rows and
     // header, no orphaned "POWER" heading left behind.
     lv_subject_set_int(host_power_subject(), 0);
     process_lvgl(10);
-    CHECK(lv_obj_has_flag(group_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(group_));
 
     // And it comes back when the platform supports it again.
     lv_subject_set_int(host_power_subject(), 1);
     process_lvgl(10);
-    CHECK_FALSE(lv_obj_has_flag(group_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(group_));
 }
 
 TEST_CASE_METHOD(XMLTestFixture, "show_shutdown_dialog is a no-op without host power support",
@@ -198,5 +180,5 @@ TEST_CASE("platform_host_power_supported outlives its registering fixture",
         lv_subject_add_observer(subj, [](lv_observer_t*, lv_subject_t*) {}, nullptr);
     REQUIRE(obs != nullptr);
     lv_subject_set_int(subj, 1);
-    lv_observer_remove(obs);
+    lv_observer_delete(obs);
 }

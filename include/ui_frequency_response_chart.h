@@ -38,30 +38,37 @@
  *
  * When set_data is called with more points than max_points for the current tier,
  * the data is automatically downsampled while preserving frequency range endpoints.
+ * Downsampling picks points, so on BASIC a narrow peak can fall between picks.
+ *
+ * A non-finite amplitude is a gap: the built-in renderer skips it
+ * (LV_CHART_POINT_NONE) and the styled and muted passes stroke and fill only
+ * fr_chart_finite_runs(). Points are still placed by index, so a caller
+ * drawing a partial curve passes the full grid with NaN where it has no value.
  *
  * @see platform_capabilities.h for tier definitions
- * @see docs/INPUT_SHAPING_IMPLEMENTATION.md for design rationale
+ * @see docs/devel/INPUT_SHAPER.md for design rationale
  */
 
 #include "lvgl/lvgl.h"
 #include "platform_capabilities.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
-// Forward declaration
 struct ui_frequency_response_chart_t;
 
-// ============================================================================
 // Creation/Destruction
-// ============================================================================
 
 /**
  * @brief Create a new frequency response chart widget
  *
  * Creates a chart configured for displaying frequency domain data from input
- * shaper calibration. Initially in EMBEDDED mode until configured with
- * configure_for_platform().
+ * shaper calibration. Until configure_for_platform() it is EMBEDDED in table
+ * mode (no lv_chart, every point kept).
  *
  * @param parent Parent LVGL object (must not be NULL)
  * @return Pointer to chart structure, or NULL on error
@@ -78,9 +85,7 @@ ui_frequency_response_chart_t* ui_frequency_response_chart_create(lv_obj_t* pare
  */
 void ui_frequency_response_chart_destroy(ui_frequency_response_chart_t* chart);
 
-// ============================================================================
 // Series Management
-// ============================================================================
 
 /**
  * @brief Add a new data series to the chart
@@ -177,6 +182,58 @@ void ui_frequency_response_chart_set_y_labels_visible(ui_frequency_response_char
                                                       bool visible);
 
 /**
+ * @brief Width of the amplitude-label gutter for @p font
+ *
+ * The widest label the gutter draws ("100%", "99.5k", "99.5m", "99.5u",
+ * "100e9"), never less than 36 px. The chart adds space_xs on top of it.
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+int32_t ui_frequency_response_chart_y_gutter_width(const lv_font_t* font);
+
+/**
+ * @brief The amplitude gutter's labels, top (amp_max) to bottom (amp_min) (pure)
+ *
+ * divisions + 1 labels at amp_max - i * (amp_max - amp_min) / divisions.
+ * Percent mode prints "%.0f%%". Otherwise one SI suffix for the whole axis,
+ * picked from the larger end's magnitude (e9, M, k, none, m, u), and the
+ * fewest decimals (0 to 2) that keep every label distinct; an exact 0 reads "0".
+ * {0, 0.022}: "22m", "16.5m", "11m", "5.5m", "0".
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+[[nodiscard]] std::vector<std::string> fr_chart_amplitude_labels(float amp_min, float amp_max,
+                                                                 int divisions, bool percent);
+
+/**
+ * @brief Half the box each frequency label is centred in, for @p font
+ *
+ * Room for "100 Hz" on one line, never less than 32 px.
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+int32_t ui_frequency_response_chart_x_label_half_width(const lv_font_t* font);
+
+/**
+ * @brief Centre of a frequency label's box for a tick at @p tick_x
+ *
+ * The tick itself, moved in just enough that a box of @p half_w either side
+ * stays within [@p x_min, @p x_max]; the chart clips anything past its edges.
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+int32_t ui_frequency_response_chart_x_label_center(int32_t tick_x, int32_t half_w, int32_t x_min,
+                                                   int32_t x_max);
+
+/**
+ * @brief Where a peak's frequency label goes, inside the plot @p plot
+ *
+ * Centred above the dot (@p clearance past its centre) when the box clears the
+ * top gridline at plot.y1; otherwise beside the dot, right of it unless that
+ * runs past plot.x2, with its top kept below the gridline.
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+lv_area_t ui_frequency_response_chart_peak_label_area(int32_t dot_x, int32_t dot_y,
+                                                      int32_t clearance, int32_t half_w,
+                                                      int32_t label_h, const lv_area_t& plot);
+
+/**
  * @brief Label the amplitude gridlines as percentages
  *
  * For callers that normalise their data to 0-100 and set the amplitude range
@@ -212,11 +269,16 @@ struct FrChartSeriesStyle {
     bool fill = false; ///< vertical gradient from 35% of the series color to transparent
 };
 
+/// The measured curve's look on every chart that draws one, live and final:
+/// filled and glowing, so a live preview hands over to its CSV curve seamlessly.
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+inline constexpr FrChartSeriesStyle kFrMeasuredCurveStyle{3, true, true};
+
 /**
  * @brief What a tier may draw (pure)
  *
- * EMBEDDED never reaches here (no chart); BASIC drops glow; STANDARD with
- * animations keeps everything.
+ * Glow needs STANDARD with animations; every other tier drops it. Fill is
+ * kept on every tier.
  */
 // NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
 [[nodiscard]] FrChartSeriesStyle fr_chart_effective_style(const FrChartSeriesStyle& requested,
@@ -287,9 +349,54 @@ void ui_frequency_response_chart_set_cursor(ui_frequency_response_chart_t* chart
 // NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
 void ui_frequency_response_chart_clear_cursor(ui_frequency_response_chart_t* chart);
 
-// ============================================================================
+/**
+ * @brief A run of consecutive finite amplitudes, [begin, end)
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+struct FrChartRun {
+    size_t begin = 0;
+    size_t end = 0;
+};
+
+/**
+ * @brief Where a series can be stroked (pure)
+ *
+ * Every maximal run of finite values at least two points long, in order. A
+ * non-finite amplitude is a gap: no segment or fill touches it, and a lone
+ * finite point between two gaps draws nothing.
+ * {1, 2, NaN, 3, 4, 5, NaN} -> {[0,2), [3,6)}.
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+[[nodiscard]] std::vector<FrChartRun> fr_chart_finite_runs(const float* amps, size_t count);
+
+/// Fill opacity right under the curve; it fades linearly to transparent at the
+/// plot bottom.
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+inline constexpr lv_opa_t kFrFillTopOpa = 90;
+
+/// Gradient start opacities for one segment's two fill triangles: @c first is
+/// (top_a, top_b, bottom under a), whose top row is the segment's higher point;
+/// @c second is (top_b, bottom under b, bottom under a), whose top row is top_b.
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+struct FrFillSegmentOpa {
+    lv_opa_t first;
+    lv_opa_t second;
+};
+
+/**
+ * @brief Fill gradient for one curve segment, top rows @p top_a_y / @p top_b_y (pure)
+ *
+ * The tint follows the curve: kFrFillTopOpa at the segment's higher point,
+ * however low on the plot that is, fading to 0 at @p bottom_y. LVGL spans a
+ * triangle's vertical gradient over that triangle's own bounding box, so the
+ * lower-topped triangle starts at the ramp's value for its top row and both
+ * triangles shade every row they share alike.
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+[[nodiscard]] FrFillSegmentOpa fr_chart_fill_segment_opa(int32_t top_a_y, int32_t top_b_y,
+                                                         int32_t bottom_y);
+
 // Data Management
-// ============================================================================
 
 /**
  * @brief Set frequency response data for a series
@@ -317,9 +424,7 @@ void ui_frequency_response_chart_set_data(ui_frequency_response_chart_t* chart, 
  */
 void ui_frequency_response_chart_clear(ui_frequency_response_chart_t* chart);
 
-// ============================================================================
 // Peak Marking
-// ============================================================================
 
 /**
  * @brief Mark a resonance peak on a series
@@ -334,6 +439,20 @@ void ui_frequency_response_chart_clear(ui_frequency_response_chart_t* chart);
  */
 void ui_frequency_response_chart_mark_peak(ui_frequency_response_chart_t* chart, int series_id,
                                            float peak_freq, float peak_amplitude);
+
+/**
+ * @brief Label only the axis ends (freq_min and freq_max), each with its unit,
+ *        instead of round ticks across the range
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+void ui_frequency_response_chart_set_x_end_labels_only(ui_frequency_response_chart_t* chart,
+                                                       bool end_only);
+
+/**
+ * @brief Write each marked peak's frequency ("52.4 Hz") above its dot
+ */
+// NAMESPACE_OK: matches this file's C-style chart API
+void ui_frequency_response_chart_set_peak_labels(ui_frequency_response_chart_t* chart, bool on);
 
 /**
  * @brief Clear the peak marker for a series
@@ -381,9 +500,7 @@ ui_frequency_response_chart_get_series_amplitudes(ui_frequency_response_chart_t*
 [[nodiscard]] std::vector<FrChartMarker>
 ui_frequency_response_chart_get_markers(ui_frequency_response_chart_t* chart, int series_id);
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 /**
  * @brief Set the frequency axis range
@@ -396,6 +513,13 @@ void ui_frequency_response_chart_set_freq_range(ui_frequency_response_chart_t* c
                                                 float max);
 
 /**
+ * @brief The frequency axis range last set, as {min, max} ({0, 0} for null)
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+[[nodiscard]] std::pair<float, float>
+ui_frequency_response_chart_get_freq_range(ui_frequency_response_chart_t* chart);
+
+/**
  * @brief Set the amplitude axis range
  *
  * @param chart Chart instance
@@ -404,6 +528,13 @@ void ui_frequency_response_chart_set_freq_range(ui_frequency_response_chart_t* c
  */
 void ui_frequency_response_chart_set_amplitude_range(ui_frequency_response_chart_t* chart,
                                                      float min, float max);
+
+/**
+ * @brief The amplitude axis range last set, as {min, max} ({0, 0} for null)
+ */
+// NAMESPACE_OK: joins this header's global ui_frequency_response_chart_* API
+[[nodiscard]] std::pair<float, float>
+ui_frequency_response_chart_get_amplitude_range(ui_frequency_response_chart_t* chart);
 
 /**
  * @brief Get the underlying LVGL object
@@ -415,9 +546,7 @@ void ui_frequency_response_chart_set_amplitude_range(ui_frequency_response_chart
  */
 lv_obj_t* ui_frequency_response_chart_get_obj(ui_frequency_response_chart_t* chart);
 
-// ============================================================================
 // Hardware Adaptation
-// ============================================================================
 
 /**
  * @brief Configure chart for a specific platform tier
@@ -458,7 +587,7 @@ void ui_frequency_response_chart_configure_for_platform(ui_frequency_response_ch
  * platform tier. Data beyond this limit will be downsampled.
  *
  * @param chart Chart instance
- * @return Max points (200 for STANDARD, 50 for BASIC/EMBEDDED)
+ * @return Max points (200 for STANDARD, 50 for BASIC/EMBEDDED, 0 before configuring)
  */
 size_t ui_frequency_response_chart_get_max_points(ui_frequency_response_chart_t* chart);
 
@@ -466,9 +595,43 @@ size_t ui_frequency_response_chart_get_max_points(ui_frequency_response_chart_t*
  * @brief Check if chart mode is enabled
  *
  * Returns whether the chart is rendering as a graphical chart (true) or
- * as a data table (false). Table mode is used on EMBEDDED tier hardware.
+ * as a data table (false). Table mode lasts only until configure_for_platform(),
+ * which selects chart mode on every tier.
  *
  * @param chart Chart instance
  * @return true if chart mode, false if table mode or NULL chart
  */
 bool ui_frequency_response_chart_is_chart_mode(ui_frequency_response_chart_t* chart);
+
+// Axis unit and shaded x-bands
+
+/// One shaded stretch of the x axis, in the axis' own unit.
+// NAMESPACE_OK: extends this header's file-scope C chart API
+struct FrChartBand {
+    float x_lo;
+    float x_hi;
+};
+
+/// The unit the first x tick carries ("Hz" by default, "mm/s" for a speed sweep).
+// NAMESPACE_OK: extends this header's file-scope C chart API
+void ui_frequency_response_chart_set_x_unit(ui_frequency_response_chart_t* chart, const char* unit);
+// NAMESPACE_OK: extends this header's file-scope C chart API
+const char* ui_frequency_response_chart_get_x_unit(ui_frequency_response_chart_t* chart);
+
+/// Shade these stretches of the plot behind the series; nullptr or 0 clears them.
+// NAMESPACE_OK: extends this header's file-scope C chart API
+void ui_frequency_response_chart_set_bands(ui_frequency_response_chart_t* chart,
+                                           const FrChartBand* bands, size_t count);
+// NAMESPACE_OK: extends this header's file-scope C chart API
+size_t ui_frequency_response_chart_get_band_count(ui_frequency_response_chart_t* chart);
+
+/// The text of one x tick: the value, and the unit on the first tick only.
+// NAMESPACE_OK: extends this header's file-scope C chart API
+std::string ui_frequency_response_chart_format_x_label(float value, bool first, const char* unit);
+
+/// The pixel columns a band covers on a plot spanning [x1, x2] for values
+/// [min, max], clipped to the plot; nullopt when it lies wholly outside.
+// NAMESPACE_OK: extends this header's file-scope C chart API
+std::optional<std::pair<int32_t, int32_t>>
+ui_frequency_response_chart_band_pixels(FrChartBand band, float min, float max, int32_t x1,
+                                        int32_t x2);

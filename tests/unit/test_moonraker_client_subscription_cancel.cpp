@@ -37,6 +37,7 @@
 #include "../../include/moonraker_client.h"
 #include "../../include/moonraker_client_mock.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -49,9 +50,7 @@
 #include "../catch_amalgamated.hpp"
 
 using namespace helix;
-// ============================================================================
 // Test Fixture Base
-// ============================================================================
 
 /**
  * @brief Fixture for Moonraker client lifecycle tests
@@ -140,9 +139,7 @@ struct BorrowedEventLoopGuard {
     }
 };
 
-// ============================================================================
 // Subscription ID / Unsubscribe API Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient register_notify_update returns valid SubscriptionId",
@@ -152,7 +149,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     SECTION("First subscription returns ID >= 1") {
         SubscriptionId id = client.register_notify_update([](json) {});
         REQUIRE(id >= 1);
-        REQUIRE(id != INVALID_SUBSCRIPTION_ID);
+        REQUIRE(id != kInvalidSubscriptionId);
     }
 
     SECTION("Consecutive subscriptions return unique incrementing IDs") {
@@ -167,7 +164,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
     SECTION("Null callback returns INVALID_SUBSCRIPTION_ID") {
         SubscriptionId id = client.register_notify_update(nullptr);
-        REQUIRE(id == INVALID_SUBSCRIPTION_ID);
+        REQUIRE(id == kInvalidSubscriptionId);
     }
 }
 
@@ -178,7 +175,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
     SECTION("Unsubscribe with valid ID returns true") {
         SubscriptionId id = client.register_notify_update([](json) {});
-        REQUIRE(id != INVALID_SUBSCRIPTION_ID);
+        REQUIRE(id != kInvalidSubscriptionId);
 
         bool result = client.unsubscribe_notify_update(id);
         REQUIRE(result == true);
@@ -195,7 +192,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     }
 
     SECTION("Unsubscribe with INVALID_SUBSCRIPTION_ID returns false") {
-        bool result = client.unsubscribe_notify_update(INVALID_SUBSCRIPTION_ID);
+        bool result = client.unsubscribe_notify_update(kInvalidSubscriptionId);
         REQUIRE(result == false);
     }
 
@@ -219,7 +216,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             callback_count++;
             cv.notify_all();
         });
-        REQUIRE(id != INVALID_SUBSCRIPTION_ID);
+        REQUIRE(id != kInvalidSubscriptionId);
 
         mock.connect("ws://mock/websocket", []() {}, []() {});
 
@@ -239,17 +236,14 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         [[maybe_unused]] SubscriptionId id2 =
             mock.register_notify_update([&callback2_count](json) { callback2_count++; });
 
-        // Unsubscribe callback 1 before connecting
         mock.unsubscribe_notify_update(id1);
 
         mock.connect("ws://mock/websocket", []() {}, []() {});
 
-        // Wait for callback 2 to receive notification
         REQUIRE(wait_for_count(callback2_count, 1, 1000));
 
         mock.stop_temperature_simulation();
 
-        // Callback 1 should not have been invoked
         REQUIRE(callback1_count.load() == 0);
         REQUIRE(callback2_count.load() >= 1);
 
@@ -270,15 +264,12 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
         mock.connect("ws://mock/websocket", []() {}, []() {});
 
-        // Wait for all to receive initial notification
         REQUIRE(wait_for_count(callback1_count, 1, 1000));
         REQUIRE(wait_for_count(callback2_count, 1, 1000));
         REQUIRE(wait_for_count(callback3_count, 1, 1000));
 
-        // Unsubscribe only callback 2
         mock.unsubscribe_notify_update(id2);
 
-        // Allow more notifications to arrive
         std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
         mock.stop_temperature_simulation();
@@ -292,9 +283,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     }
 }
 
-// ============================================================================
 // Method Callback Handler Names / Unregister Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient method callback registration with handler names",
@@ -306,7 +295,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         client.register_method_callback("notify_gcode_response", "test_handler",
                                         [&called](json) { called = true; });
 
-        // Unregister should succeed
         bool result = client.unregister_method_callback("notify_gcode_response", "test_handler");
         REQUIRE(result == true);
     }
@@ -320,7 +308,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         client.register_method_callback("notify_gcode_response", "handler2",
                                         [&handler2_called](json) { handler2_called = true; });
 
-        // Both should be unregisterable independently
         bool result1 = client.unregister_method_callback("notify_gcode_response", "handler1");
         bool result2 = client.unregister_method_callback("notify_gcode_response", "handler2");
 
@@ -332,15 +319,12 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         client.register_method_callback("notify_gcode_response", "handler1", [](json) {});
         client.register_method_callback("notify_gcode_response", "handler2", [](json) {});
 
-        // Remove handler1
         bool result1 = client.unregister_method_callback("notify_gcode_response", "handler1");
         REQUIRE(result1 == true);
 
-        // handler2 should still exist
         bool result2 = client.unregister_method_callback("notify_gcode_response", "handler2");
         REQUIRE(result2 == true);
 
-        // handler1 should no longer exist
         bool result3 = client.unregister_method_callback("notify_gcode_response", "handler1");
         REQUIRE(result3 == false);
     }
@@ -373,7 +357,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         bool result2 = client.unregister_method_callback("method2", "shared_name");
         REQUIRE(result2 == true);
 
-        // Both should now be gone
         bool result3 = client.unregister_method_callback("method1", "shared_name");
         bool result4 = client.unregister_method_callback("method2", "shared_name");
         REQUIRE(result3 == false);
@@ -381,9 +364,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     }
 }
 
-// ============================================================================
 // Request Cancellation API Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient send_jsonrpc returns valid RequestId",
@@ -392,11 +373,11 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
     SECTION("send_jsonrpc with callback returns ID >= 1 when connected (but fails send)") {
         // Note: Without connection, send will fail but registration happens first
-        // The implementation should return INVALID_REQUEST_ID if send fails
+        // The implementation should return kInvalidRequestId if send fails
         RequestId id = client.send_jsonrpc("printer.info", json(), [](json) {});
 
-        // Without connection, send fails and returns INVALID_REQUEST_ID
-        REQUIRE(id == INVALID_REQUEST_ID);
+        // Without connection, send fails and returns kInvalidRequestId
+        REQUIRE(id == kInvalidRequestId);
     }
 
     SECTION("Consecutive requests return unique IDs (when mock connected)") {
@@ -423,7 +404,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     MoonrakerClient client;
 
     SECTION("Cancel with INVALID_REQUEST_ID returns false") {
-        bool result = client.cancel_request(INVALID_REQUEST_ID);
+        bool result = client.cancel_request(kInvalidRequestId);
         REQUIRE(result == false);
     }
 
@@ -469,9 +450,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     // must not be written inline here.
 }
 
-// ============================================================================
 // Mock Client Request ID Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClientMock send_jsonrpc returns valid RequestId",
@@ -482,14 +461,14 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     SECTION("send_jsonrpc with single callback returns valid ID") {
         RequestId id = mock.send_jsonrpc("server.files.list", json(), [](json) {});
         REQUIRE(id >= 1);
-        REQUIRE(id != INVALID_REQUEST_ID);
+        REQUIRE(id != kInvalidRequestId);
     }
 
     SECTION("send_jsonrpc with success/error callbacks returns valid ID") {
         RequestId id = mock.send_jsonrpc(
             "server.files.list", json(), [](json) {}, [](const MoonrakerError&) {});
         REQUIRE(id >= 1);
-        REQUIRE(id != INVALID_REQUEST_ID);
+        REQUIRE(id != kInvalidRequestId);
     }
 
     SECTION("Multiple requests return incrementing IDs") {
@@ -499,7 +478,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             ids.push_back(id);
         }
 
-        // Verify all IDs are unique and incrementing
         for (size_t i = 1; i < ids.size(); i++) {
             REQUIRE(ids[i] > ids[i - 1]);
         }
@@ -509,9 +487,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     mock.disconnect();
 }
 
-// ============================================================================
 // force_reconnect() Method Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient force_reconnect when not connected",
@@ -537,7 +513,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "MoonrakerClientMock force_rec
 
         mock.connect("ws://mock/websocket", [&connected_count]() { connected_count++; }, []() {});
 
-        // Wait for initial connection
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
         REQUIRE(connected_count.load() == 1);
 
@@ -575,6 +550,12 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "MoonrakerClientMock force_rec
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient force_reconnect state transitions",
                  "[connection][eventloop][slow]") {
+    // The state callback runs on the loop thread until the guard below joins
+    // it, so what it writes must outlive the guard: declared first, destroyed
+    // last.
+    std::vector<ConnectionState> state_history;
+    std::mutex state_mutex;
+
     auto loop_thread = std::make_shared<hv::EventLoopThread>();
     loop_thread->start();
 
@@ -582,9 +563,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     BorrowedEventLoopGuard guard{&client, loop_thread};
 
     SECTION("force_reconnect transitions through DISCONNECTED state") {
-        std::vector<ConnectionState> state_history;
-        std::mutex state_mutex;
-
         client.set_state_change_callback(
             [&state_history, &state_mutex]([[maybe_unused]] ConnectionState old_state,
                                            ConnectionState new_state) {
@@ -595,7 +573,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         // Connect to a non-existent server (will fail quickly)
         client.connect("ws://127.0.0.1:19999/websocket", []() {}, []() {});
 
-        // Wait for connection attempt
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
         // Clear history and force reconnect
@@ -606,30 +583,25 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
         client.force_reconnect();
 
-        // Wait for state transitions
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-        // Should have gone through DISCONNECTED state
-        {
+        // Should go through DISCONNECTED. Polled against a deadline rather than
+        // one fixed sleep, which a loaded sanitizer run outlasts.
+        auto saw_disconnected = [&state_history, &state_mutex] {
             std::lock_guard<std::mutex> lock(state_mutex);
-            bool found_disconnected = false;
-            for (const auto& state : state_history) {
-                if (state == ConnectionState::DISCONNECTED) {
-                    found_disconnected = true;
-                    break;
-                }
-            }
-            REQUIRE(found_disconnected);
+            return std::find(state_history.begin(), state_history.end(),
+                             ConnectionState::DISCONNECTED) != state_history.end();
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!saw_disconnected() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        REQUIRE(saw_disconnected());
     }
 
     // force_reconnect() above scheduled a reconnect timer; BorrowedEventLoopGuard
     // disarms it and joins the loop before `client` destructs.
 }
 
-// ============================================================================
 // Thread Safety Tests
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClient subscription ID generation is thread-safe",
@@ -641,7 +613,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         std::vector<SubscriptionId> ids(100);
         std::atomic<int> completed{0};
 
-        // Spawn 10 threads, each registering 10 callbacks
         for (int t = 0; t < 10; t++) {
             threads.emplace_back([&client, &ids, &completed, t]() {
                 for (int i = 0; i < 10; i++) {
@@ -652,17 +623,15 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             });
         }
 
-        // Wait for all threads
         for (auto& thread : threads) {
             thread.join();
         }
 
         REQUIRE(completed.load() == 100);
 
-        // Verify all IDs are unique
         std::set<SubscriptionId> unique_ids(ids.begin(), ids.end());
-        // Remove any INVALID_SUBSCRIPTION_ID entries
-        unique_ids.erase(INVALID_SUBSCRIPTION_ID);
+        // Remove any kInvalidSubscriptionId entries
+        unique_ids.erase(kInvalidSubscriptionId);
         REQUIRE(unique_ids.size() == 100);
     }
 }
@@ -679,11 +648,10 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         std::vector<SubscriptionId> ids;
         std::mutex ids_mutex;
 
-        // Producer thread: register callbacks
         std::thread producer([&]() {
             while (running.load()) {
                 SubscriptionId id = client.register_notify_update([](json) {});
-                if (id != INVALID_SUBSCRIPTION_ID) {
+                if (id != kInvalidSubscriptionId) {
                     std::lock_guard<std::mutex> lock(ids_mutex);
                     ids.push_back(id);
                     subscribe_count++;
@@ -692,10 +660,9 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             }
         });
 
-        // Consumer thread: unregister callbacks
         std::thread consumer([&]() {
             while (running.load()) {
-                SubscriptionId id_to_remove = INVALID_SUBSCRIPTION_ID;
+                SubscriptionId id_to_remove = kInvalidSubscriptionId;
                 {
                     std::lock_guard<std::mutex> lock(ids_mutex);
                     if (!ids.empty()) {
@@ -703,7 +670,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                         ids.pop_back();
                     }
                 }
-                if (id_to_remove != INVALID_SUBSCRIPTION_ID) {
+                if (id_to_remove != kInvalidSubscriptionId) {
                     client.unsubscribe_notify_update(id_to_remove);
                     unsubscribe_count++;
                 }
@@ -711,22 +678,18 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             }
         });
 
-        // Run for a short duration
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         running.store(false);
 
         producer.join();
         consumer.join();
 
-        // Should have completed without crashes
         REQUIRE(subscribe_count.load() >= 0);
         REQUIRE(unsubscribe_count.load() >= 0);
     }
 }
 
-// ============================================================================
 // Mock Parity Tests - Verify Mock behaves like Real Client
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
                  "MoonrakerClientMock subscription API matches MoonrakerClient",
@@ -746,13 +709,13 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
         SubscriptionId real_id = real_client.register_notify_update(nullptr);
         SubscriptionId mock_id = mock_client.register_notify_update(nullptr);
 
-        REQUIRE(real_id == INVALID_SUBSCRIPTION_ID);
-        REQUIRE(mock_id == INVALID_SUBSCRIPTION_ID);
+        REQUIRE(real_id == kInvalidSubscriptionId);
+        REQUIRE(mock_id == kInvalidSubscriptionId);
     }
 
     SECTION("Both return false for unsubscribing invalid ID") {
-        bool real_result = real_client.unsubscribe_notify_update(INVALID_SUBSCRIPTION_ID);
-        bool mock_result = mock_client.unsubscribe_notify_update(INVALID_SUBSCRIPTION_ID);
+        bool real_result = real_client.unsubscribe_notify_update(kInvalidSubscriptionId);
+        bool mock_result = mock_client.unsubscribe_notify_update(kInvalidSubscriptionId);
 
         REQUIRE(real_result == false);
         REQUIRE(mock_result == false);
@@ -788,8 +751,8 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     MoonrakerClientMock mock_client(MoonrakerClientMock::PrinterType::VORON_24);
 
     SECTION("Both return false for cancelling INVALID_REQUEST_ID") {
-        bool real_result = real_client.cancel_request(INVALID_REQUEST_ID);
-        bool mock_result = mock_client.cancel_request(INVALID_REQUEST_ID);
+        bool real_result = real_client.cancel_request(kInvalidRequestId);
+        bool mock_result = mock_client.cancel_request(kInvalidRequestId);
 
         REQUIRE(real_result == false);
         REQUIRE(mock_result == false);
@@ -804,9 +767,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     }
 }
 
-// ============================================================================
 // Edge Cases and Error Handling
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "MoonrakerClient handles subscription edge cases",
                  "[connection][edge_cases][eventloop][slow]") {
@@ -821,18 +782,15 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "MoonrakerClient handles subsc
             ids.push_back(id);
         }
 
-        // All should be valid
         for (const auto& id : ids) {
             REQUIRE(id >= 1);
         }
 
-        // All should be unsubscribeable
         for (const auto& id : ids) {
             bool result = client.unsubscribe_notify_update(id);
             REQUIRE(result == true);
         }
 
-        // All should now be invalid
         for (const auto& id : ids) {
             bool result = client.unsubscribe_notify_update(id);
             REQUIRE(result == false);
@@ -844,7 +802,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "MoonrakerClient handles subsc
         for (int i = 0; i < 100; i++) {
             SubscriptionId id = client.register_notify_update([](json) {});
             REQUIRE(id != 0);
-            REQUIRE(id != INVALID_SUBSCRIPTION_ID);
+            REQUIRE(id != kInvalidSubscriptionId);
         }
     }
 }
@@ -915,7 +873,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
 
             client.dispatch_status_update(status);
             REQUIRE(callback_count->load() == 10);
-            // Client destroyed here
         }
 
         // Sole remaining owner: all 10 stored callbacks went away with the client.
@@ -944,7 +901,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
             mock.dispatch_status_update(status);
             dispatched_while_alive = callback_count->load();
             REQUIRE(dispatched_while_alive >= before + 10);
-            // Mock destroyed here
         }
 
         REQUIRE(callback_count.use_count() == 1);
@@ -955,9 +911,7 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture,
     }
 }
 
-// ============================================================================
 // Integration Test - Full Workflow
-// ============================================================================
 
 TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "Full subscription workflow with mock client",
                  "[connection][integration][eventloop][slow]") {
@@ -967,29 +921,24 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "Full subscription workflow wi
     std::vector<SubscriptionId> subscription_ids;
     std::mutex ids_mutex;
 
-    // Register 5 subscriptions
     for (int i = 0; i < 5; i++) {
         SubscriptionId id =
             mock.register_notify_update([&total_notifications](json) { total_notifications++; });
-        REQUIRE(id != INVALID_SUBSCRIPTION_ID);
+        REQUIRE(id != kInvalidSubscriptionId);
         subscription_ids.push_back(id);
     }
 
-    // Connect
     mock.connect("ws://mock/websocket", []() {}, []() {});
 
-    // Wait for initial notifications
     REQUIRE(wait_for_count(total_notifications, 5, 1000)); // All 5 should get initial notification
 
-    // Unsubscribe 2 of them
     mock.unsubscribe_notify_update(subscription_ids[0]);
     mock.unsubscribe_notify_update(subscription_ids[1]);
 
-    // Reset counter
     total_notifications.store(0);
 
     // Wait for more notifications from simulation. The mock dispatches every
-    // NOTIFICATION_INTERVAL_TICKS physics ticks (~1s), so the window has to
+    // kNotificationIntervalTicks physics ticks (~1s), so the window has to
     // span at least one full dispatch interval — a fixed sub-second sleep
     // always lands in the gap between two of them and observes nothing.
     REQUIRE(wait_for_count(total_notifications, 1, 3000));
@@ -999,11 +948,8 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "Full subscription workflow wi
     int final_count = total_notifications.load();
     // Should have received notifications, but from only 3 active subscriptions.
     // The exact count depends on simulation timing; that it is non-zero does
-    // not. The assertion was `>= 0`, which an int can never fail.
-    //
-    // This is now a real ordering assertion where it used to be decoration. If
-    // it ever flakes, that is a finding about subscription-cancel timing - do
-    // not weaken it back to `>= 0`.
+    // not. This is a real ordering assertion: if it ever flakes, that is a
+    // finding about subscription-cancel timing, not a reason to loosen it.
     REQUIRE(final_count > 0);
 
     // Force reconnect - note: mock doesn't store callbacks, so reconnect won't
@@ -1011,7 +957,6 @@ TEST_CASE_METHOD(MoonrakerClientLifecycleFixture, "Full subscription workflow wi
     // The subscriptions themselves remain registered though.
     REQUIRE_NOTHROW(mock.force_reconnect());
 
-    // Cleanup - unsubscribe remaining 3
     mock.unsubscribe_notify_update(subscription_ids[2]);
     mock.unsubscribe_notify_update(subscription_ids[3]);
     mock.unsubscribe_notify_update(subscription_ids[4]);

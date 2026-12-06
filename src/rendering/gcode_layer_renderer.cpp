@@ -13,8 +13,8 @@
 #include "lv_draw_buf_guard.h"
 #include "memory_monitor.h"
 #include "memory_utils.h"
+#include "render_theme.h"
 #include "system/crash_handler.h"
-#include "theme_manager.h"
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
@@ -24,15 +24,14 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <string>
 #include <thread>
 
 namespace helix {
 namespace gcode {
 
-// ============================================================================
 // Named Color Constants
-// ============================================================================
 
 namespace {
 
@@ -44,12 +43,12 @@ namespace {
 /// reads clearly. Hue is kept (low wash) so it still reads as the object's color.
 /// Combined with the reduced blit opacity in blit_ghost_cache(), this gives the ghostly
 /// look. Dial these to taste: lower infill/opacity = fainter, higher wash = paler.
-constexpr int GHOST_INFILL_BRIGHT_PERCENT = 12; // sparse infill nearly vanishes → see-through
-constexpr int GHOST_WALL_BRIGHT_PERCENT = 100;  // solid surfaces = visible washed shell
+constexpr int kGhostInfillBrightPercent = 12; // sparse infill nearly vanishes → see-through
+constexpr int kGhostWallBrightPercent = 100;  // solid surfaces = visible washed shell
 
 /// Ghost wash factor: % blend of the base/tool color toward white. Kept low so the ghost
 /// keeps its hue (teal stays teal) rather than graying out — just a touch of lift.
-constexpr int GHOST_WASH_PERCENT = 15;
+constexpr int kGhostWashPercent = 15;
 
 /// Lerp a single 8-bit channel toward white (255) by pct%.
 inline uint8_t wash_to_white(uint8_t c, int pct) {
@@ -79,23 +78,19 @@ inline bool is_ghost_solid_surface(FeatureType t) {
 }
 
 /// Default extrusion width when metadata is unavailable (mm)
-constexpr float DEFAULT_EXTRUSION_WIDTH_MM = 0.4f;
+constexpr float kDefaultExtrusionWidthMm = 0.4f;
 
 /// Extrusion pixel width clamp range
-constexpr int MIN_EXTRUSION_PIXEL_WIDTH = 1;
-constexpr int MAX_EXTRUSION_PIXEL_WIDTH = 8;
+constexpr int kMinExtrusionPixelWidth = 1;
+constexpr int kMaxExtrusionPixelWidth = 8;
 
 } // namespace
 
-// ============================================================================
 // Construction
-// ============================================================================
 
 GCodeLayerRenderer::GCodeLayerRenderer() {
-    // Initialize default colors from theme
     reset_colors();
 
-    // Load configuration values
     load_config();
 }
 
@@ -107,18 +102,16 @@ GCodeLayerRenderer::~GCodeLayerRenderer() {
     destroy_ghost_cache();
 }
 
-// ============================================================================
 // Data Source
-// ============================================================================
 
 void GCodeLayerRenderer::set_gcode(const ParsedGCodeFile* gcode) {
     // Cancel ghost thread before changing pointers it reads (race fix for #387)
     cancel_background_ghost_render();
     gcode_ = gcode;
-    streaming_controller_ = nullptr; // Clear streaming mode
+    streaming_controller_ = nullptr;
     bounds_valid_ = false;
     current_layer_ = 0;
-    warmup_frames_remaining_ = WARMUP_FRAMES; // Allow panel to render before heavy caching
+    warmup_frames_remaining_ = kWarmupFrames; // Allow panel to render before heavy caching
     refresh_selection_index_map(/*force=*/true);
     invalidate_cache();
 
@@ -132,10 +125,10 @@ void GCodeLayerRenderer::set_streaming_controller(GCodeStreamingController* cont
     // Cancel ghost thread before changing pointers it reads (race fix for #387)
     cancel_background_ghost_render();
     streaming_controller_ = controller;
-    gcode_ = nullptr; // Clear full-file mode
+    gcode_ = nullptr;
     bounds_valid_ = false;
     current_layer_ = 0;
-    warmup_frames_remaining_ = WARMUP_FRAMES; // Allow panel to render before heavy caching
+    warmup_frames_remaining_ = kWarmupFrames; // Allow panel to render before heavy caching
     refresh_selection_index_map(/*force=*/true);
     invalidate_cache();
 
@@ -147,9 +140,7 @@ void GCodeLayerRenderer::set_streaming_controller(GCodeStreamingController* cont
     }
 }
 
-// ============================================================================
 // Layer Selection
-// ============================================================================
 
 void GCodeLayerRenderer::set_current_layer(int layer) {
     int max_layer = get_layer_count() - 1;
@@ -168,9 +159,7 @@ int GCodeLayerRenderer::get_layer_count() const {
     return gcode_ ? static_cast<int>(gcode_->layers.size()) : 0;
 }
 
-// ============================================================================
 // Canvas Setup
-// ============================================================================
 
 void GCodeLayerRenderer::set_canvas_size(int width, int height) {
     // Ensure minimum dimensions to prevent division by zero in auto_fit()
@@ -210,13 +199,10 @@ void GCodeLayerRenderer::set_framing(FitFraming framing) {
 }
 
 void GCodeLayerRenderer::set_content_offset_y(float offset_percent) {
-    // Clamp to reasonable range
     content_offset_y_percent_ = std::clamp(offset_percent, -1.0f, 1.0f);
 }
 
-// ============================================================================
 // Colors
-// ============================================================================
 
 void GCodeLayerRenderer::set_extrusion_color(lv_color_t color) {
     if (use_custom_extrusion_color_ && lv_color_eq(color_extrusion_, color)) {
@@ -271,7 +257,6 @@ void GCodeLayerRenderer::set_tool_color_overrides(const std::vector<uint32_t>& a
     // Clear any single-color override since per-tool overrides supersede it
     tool_palette_.has_override = false;
 
-    // Invalidate caches so new colors take effect
     invalidate_cache();
 
     // Log the values, not just the count: an override that silently resolves to
@@ -290,7 +275,7 @@ void GCodeLayerRenderer::set_tool_color_overrides(const std::vector<uint32_t>& a
 
 lv_color_t GCodeLayerRenderer::default_extrusion_color() {
     // Info blue reads against the dark preview background.
-    return theme_manager_get_color("info");
+    return helix::render_theme::color("info");
 }
 
 void GCodeLayerRenderer::reset_colors() {
@@ -301,10 +286,10 @@ void GCodeLayerRenderer::reset_colors() {
     color_extrusion_ = default_extrusion_color();
 
     // Travel: subtle secondary color (grey)
-    color_travel_ = theme_manager_get_color("text_muted");
+    color_travel_ = helix::render_theme::color("text_muted");
 
     // Support: orange/warning color to distinguish from model
-    color_support_ = theme_manager_get_color("warning");
+    color_support_ = helix::render_theme::color("warning");
 
     // Selection cues from ui_xml/gcode_tokens.xml. Resolved here, on the main
     // thread, because every consumer is either a rasterizer inner loop or the
@@ -379,9 +364,7 @@ void GCodeLayerRenderer::refresh_selection_index_map(bool force) {
     }
 }
 
-// ============================================================================
 // Viewport Control
-// ============================================================================
 
 void GCodeLayerRenderer::auto_fit() {
     int layer_count = get_layer_count();
@@ -392,7 +375,6 @@ void GCodeLayerRenderer::auto_fit() {
         return;
     }
 
-    // Get bounding box from either full file or streaming index stats
     AABB bb;
     if (streaming_controller_) {
         // The index scan accumulates true XY bounds over every extruding move,
@@ -441,7 +423,6 @@ void GCodeLayerRenderer::auto_fit() {
         return;
     }
 
-    // Use shared auto-fit computation
     ViewMode current_view = get_view_mode();
     auto fit = helix::gcode::compute_auto_fit(bb, current_view, canvas_width_, canvas_height_,
                                               0.05f, bottom_occlusion_, framing_);
@@ -451,7 +432,6 @@ void GCodeLayerRenderer::auto_fit() {
     offset_z_ = fit.offset_z;
     content_offset_y_percent_ = fit.content_offset_y_percent;
 
-    // Store bounds for reference (including Z for depth shading)
     bounds_min_x_ = bb.min.x;
     bounds_max_x_ = bb.max.x;
     bounds_min_y_ = bb.min.y;
@@ -478,9 +458,7 @@ void GCodeLayerRenderer::set_offset(float x, float y) {
     offset_y_ = y;
 }
 
-// ============================================================================
 // Layer Information
-// ============================================================================
 
 float GCodeLayerRenderer::current_layer_z() const {
     const int count = get_layer_count();
@@ -508,7 +486,6 @@ GCodeLayerRenderer::LayerInfo GCodeLayerRenderer::get_layer_info() const {
     }
 
     if (streaming_controller_) {
-        // Streaming mode: get Z height from controller, segments on demand
         info.z_height = streaming_controller_->get_layer_z(static_cast<size_t>(current_layer_));
 
         // Get segments to compute counts (this will cache the layer)
@@ -533,14 +510,12 @@ GCodeLayerRenderer::LayerInfo GCodeLayerRenderer::get_layer_info() const {
             }
         }
     } else if (gcode_) {
-        // Full file mode
         const Layer& layer = gcode_->layers[current_layer_];
         info.z_height = layer.z_height;
         info.segment_count = layer.segments.size();
         info.extrusion_count = layer.segment_count_extrusion;
         info.travel_count = layer.segment_count_travel;
 
-        // Check for support segments in this layer
         info.has_supports = false;
         for (const auto& seg : layer.segments) {
             if (is_support_segment(seg)) {
@@ -563,9 +538,7 @@ bool GCodeLayerRenderer::has_support_detection() const {
     return gcode_ && !gcode_->objects.empty();
 }
 
-// ============================================================================
 // Rendering
-// ============================================================================
 
 void GCodeLayerRenderer::destroy_cache() {
     if (cache_buf_) {
@@ -584,7 +557,6 @@ void GCodeLayerRenderer::destroy_cache() {
 }
 
 void GCodeLayerRenderer::invalidate_solid_cache() {
-    // Clear the cache buffer content but keep the buffer allocated
     if (cache_buf_) {
         lv_draw_buf_clear(cache_buf_, nullptr);
     }
@@ -595,12 +567,130 @@ void GCodeLayerRenderer::invalidate_solid_cache() {
     ssao_cache_valid_ = false;
     selection_rim_stamped_ = false;
     exclusion_hatch_stamped_ = false;
+    reset_crease_grids();
+    crease_deferred_layer_ = -1;
+    unreadable_layer_ = -1;
+    unreadable_retries_ = 0;
+}
+
+void GCodeLayerRenderer::reset_crease_grids() {
+    for (auto& slot : crease_slots_) {
+        slot.layer = -1;
+        slot.grid.release();
+    }
+}
+
+float GCodeLayerRenderer::layer_z(int layer) const {
+    if (streaming_controller_) {
+        return streaming_controller_->get_layer_z(static_cast<size_t>(layer));
+    }
+    return gcode_ ? gcode_->layers[static_cast<size_t>(layer)].z_height : 0.0f;
+}
+
+bool GCodeLayerRenderer::streamed_read_failed(int layer,
+                                              const std::vector<ToolpathSegment>* segments) const {
+    return streaming_controller_ && segments && segments->empty() &&
+           streaming_controller_->get_layer_line_count(static_cast<size_t>(layer)) > 0;
+}
+
+bool GCodeLayerRenderer::prepare_crease_layer(int layer_idx, CreaseCursor& cur, bool allow_load) {
+    // Distances come from the layer index, not from segment Z: a spiral-vase
+    // layer climbs through its whole height, so segment Z near the end of a
+    // revolution sits almost on the next layer.
+    const int count = get_layer_count();
+    const float z = layer_z(layer_idx);
+    for (const int dir : {-1, 1}) {
+        crease::NeighbourSide& side = dir < 0 ? cur.below : cur.above;
+        for (int k = 1; k <= crease::kNeighbourDepth; ++k) {
+            const int n = layer_idx + dir * k;
+            if (n < 0 || n >= count) {
+                break;
+            }
+            const float dz = (layer_z(n) - z) * static_cast<float>(dir);
+            if (!crease::plausible_neighbour_dz(dz)) {
+                break;
+            }
+            const crease::WallGrid* grid = nullptr;
+            const CreaseFetch fetch = crease_grid(n, layer_idx, allow_load, grid);
+            if (fetch == CreaseFetch::NotResident) {
+                return false;
+            }
+            if (fetch == CreaseFetch::LoadFailed) {
+                side.unreadable = true;
+                break;
+            }
+            side.add(grid, dz);
+        }
+    }
+    return true;
+}
+
+float GCodeLayerRenderer::crease_shade(const ToolpathSegment& seg, int screen_len,
+                                       CreaseCursor& cur) {
+    if (!cur.spacer.needs_sample(seg)) {
+        return cur.factor;
+    }
+    if (screen_len < crease::kMinSamplePx) {
+        if (!cur.spacer.continued()) {
+            cur.factor = 1.0f;
+        }
+        return cur.factor;
+    }
+    const glm::vec2 mid((seg.start.x + seg.end.x) * 0.5f, (seg.start.y + seg.end.y) * 0.5f);
+    cur.factor = crease::crease_brightness(
+        crease::profile_bend(cur.below.lookup(mid), cur.above.lookup(mid)));
+    return cur.factor;
+}
+
+GCodeLayerRenderer::CreaseFetch GCodeLayerRenderer::crease_grid(int layer, int drawing,
+                                                                bool allow_load,
+                                                                const crease::WallGrid*& out) {
+    CreaseSlot* victim = &crease_slots_[0];
+    for (auto& slot : crease_slots_) {
+        if (slot.layer == layer) {
+            out = &slot.grid;
+            return CreaseFetch::Ready;
+        }
+        // Evict whichever slot is furthest from the layer being drawn; an
+        // empty slot is furthest of all.
+        const int dist =
+            slot.layer < 0 ? std::numeric_limits<int>::max() : std::abs(slot.layer - drawing);
+        const int victim_dist =
+            victim->layer < 0 ? std::numeric_limits<int>::max() : std::abs(victim->layer - drawing);
+        if (dist > victim_dist) {
+            victim = &slot;
+        }
+    }
+
+    std::shared_ptr<const std::vector<ToolpathSegment>> holder;
+    const std::vector<ToolpathSegment>* segments = nullptr;
+    if (streaming_controller_) {
+        const auto index = static_cast<size_t>(layer);
+        holder = allow_load ? streaming_controller_->get_layer_segments(index)
+                            : streaming_controller_->try_get_layer_segments(index);
+        if (!holder && !allow_load) {
+            streaming_controller_->request_layer(index);
+            return CreaseFetch::NotResident;
+        }
+        if (streamed_read_failed(layer, holder.get())) {
+            return CreaseFetch::LoadFailed;
+        }
+        segments = holder.get();
+    } else if (gcode_) {
+        segments = &gcode_->layers[static_cast<size_t>(layer)].segments;
+    }
+    if (!segments) {
+        return CreaseFetch::LoadFailed;
+    }
+    victim->grid.build(*segments);
+    victim->layer = layer;
+    out = &victim->grid;
+    return CreaseFetch::Ready;
 }
 
 void GCodeLayerRenderer::invalidate_cache() {
     invalidate_solid_cache();
 
-    // Cancel any in-progress background ghost rendering
     cancel_background_ghost_render();
 
     // A finished-but-uncopied build describes pre-invalidate state (old
@@ -609,21 +699,14 @@ void GCodeLayerRenderer::invalidate_cache() {
     // valid - and a valid cache is never rebuilt. The thread is joined above,
     // so the raw buffer has no concurrent writer.
     ghost_thread_ready_.store(false);
+    destroy_ghost_cache();
     ghost_raw_buffer_.reset();
     ghost_raw_width_ = 0;
     ghost_raw_height_ = 0;
     ghost_raw_stride_ = 0;
-
-    // Also invalidate ghost cache (new gcode = need new ghost)
-    if (ghost_buf_) {
-        lv_draw_buf_clear(ghost_buf_, nullptr);
-    }
-    ghost_cache_valid_ = false;
 }
 
-// ============================================================================
 // SSAO Post-Processing
-// ============================================================================
 
 helix::gcode::RenderMemoryReport GCodeLayerRenderer::memory_report() const {
     helix::gcode::RenderMemoryReport r;
@@ -636,12 +719,20 @@ helix::gcode::RenderMemoryReport GCodeLayerRenderer::memory_report() const {
     };
 
     r.add("solid_cache", draw_buf_bytes(cache_buf_));
-    r.add("ghost_cache", draw_buf_bytes(ghost_buf_));
-    r.add("ghost_raw",
-          ghost_raw_buffer_ ? ghost_raw_stride_ * static_cast<size_t>(ghost_raw_height_) : 0);
-    // Not a canvas any more. The SSAO pass records only the pixels it darkens,
-    // so this line is the measurement of that trade rather than a buffer.
+    // One buffer either way: ghost_buf_ is a view over ghost_raw_buffer_ once
+    // published, so it is counted once, under the name of what it is now.
+    const size_t ghost_bytes =
+        ghost_raw_buffer_ ? ghost_raw_stride_ * static_cast<size_t>(ghost_raw_height_) : 0;
+    r.add("ghost_cache", ghost_buf_ ? ghost_bytes : 0);
+    r.add("ghost_raw", ghost_buf_ ? 0 : ghost_bytes);
+    // The SSAO pass records only the pixels it darkens, so this line is the
+    // measurement of that trade rather than a buffer.
     r.add("ssao_undo", ssao_undo_.capacity() * sizeof(SsaoUndoEntry));
+    size_t crease_bytes = 0;
+    for (const auto& slot : crease_slots_) {
+        crease_bytes += slot.grid.memory_bytes();
+    }
+    r.add("crease_grids", crease_bytes);
     return r;
 }
 
@@ -692,15 +783,13 @@ void GCodeLayerRenderer::apply_ssao() {
 
     uint32_t start_ms = lv_tick_get();
 
-    // =========================================================================
     // Silhouette outline: 1px dark border on alpha boundary.
     //
     // Runs IN PLACE on the render cache. That is safe for one specific reason:
     // the pass reads only the ALPHA of its neighbours and writes only RGB, so a
     // pixel it has already rewritten still answers every later neighbour test
     // identically, so no second buffer is needed.
-    // =========================================================================
-    constexpr float OUTLINE_DARKEN = 0.3f; // Outline brightness (0=black, 1=original)
+    constexpr float kOutlineDarken = 0.3f; // Outline brightness (0=black, 1=original)
 
     size_t filled_px = 0; // pixels with any coverage at all
 
@@ -732,9 +821,9 @@ void GCodeLayerRenderer::apply_ssao() {
 
                 if (on_edge) {
                     ssao_undo_.push_back(SsaoUndoEntry{offset, pixel});
-                    const uint8_t r = static_cast<uint8_t>(((pixel >> 16) & 0xFF) * OUTLINE_DARKEN);
-                    const uint8_t g = static_cast<uint8_t>(((pixel >> 8) & 0xFF) * OUTLINE_DARKEN);
-                    const uint8_t b = static_cast<uint8_t>((pixel & 0xFF) * OUTLINE_DARKEN);
+                    const uint8_t r = static_cast<uint8_t>(((pixel >> 16) & 0xFF) * kOutlineDarken);
+                    const uint8_t g = static_cast<uint8_t>(((pixel >> 8) & 0xFF) * kOutlineDarken);
+                    const uint8_t b = static_cast<uint8_t>((pixel & 0xFF) * kOutlineDarken);
                     px[offset] = (static_cast<uint32_t>(alpha) << 24) |
                                  (static_cast<uint32_t>(r) << 16) |
                                  (static_cast<uint32_t>(g) << 8) | b;
@@ -753,7 +842,6 @@ void GCodeLayerRenderer::apply_ssao() {
 }
 
 void GCodeLayerRenderer::ensure_cache(int width, int height) {
-    // Recreate cache if dimensions changed
     if (cache_buf_ && (cached_width_ != width || cached_height_ != height)) {
         destroy_cache();
     }
@@ -769,7 +857,6 @@ void GCodeLayerRenderer::ensure_cache(int width, int height) {
             return;
         }
 
-        // Clear to transparent
         lv_draw_buf_clear(cache_buf_, nullptr);
 
         cached_width_ = width;
@@ -796,7 +883,6 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     // log would then restore a colour the new geometry had already replaced.
     restore_ssao_shading();
 
-    // Need either gcode file or streaming controller
     if (!gcode_ && !streaming_controller_)
         return from_layer - 1;
 
@@ -809,8 +895,7 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     int layer_count = get_layer_count();
     size_t segments_rendered = 0;
     int last_rendered = from_layer - 1;
-    const auto batch_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(SOLID_BATCH_BUDGET_MS);
+    const auto batch_deadline = batch_clock_() + std::chrono::milliseconds(kSolidBatchBudgetMs);
 
     // Breadcrumb the streaming render range. A SIGBUS has been seen here when
     // the gcode object-name lookup table held a corrupted node (bundle
@@ -822,14 +907,19 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     // flooding the ring.
     crash_handler::breadcrumb::note("gcode", "render_cache", static_cast<long>(to_layer));
 
-    // Compute extrusion line width in pixels (scale-dependent)
     int line_width = get_extrusion_pixel_width();
+
+    const bool crease_on = crease_shading_.load(std::memory_order_relaxed) &&
+                           depth_shading_.load(std::memory_order_relaxed) &&
+                           ssao_enabled_.load(std::memory_order_relaxed) &&
+                           get_view_mode() == ViewMode::FRONT;
+    const float crease_spacing = crease::sample_spacing_mm(scale_);
 
     for (int layer_idx = from_layer; layer_idx <= to_layer; ++layer_idx) {
         // The first layer always renders (the deadline is ahead of it), so a
         // batch makes progress however expensive a single layer is; after
         // that, yield the remainder to the next frame once the budget is spent.
-        if (layer_idx > from_layer && std::chrono::steady_clock::now() >= batch_deadline) {
+        if (layer_idx > from_layer && batch_clock_() >= batch_deadline) {
             spdlog::debug("[GCodeLayerRenderer] Batch budget hit after layer {}", last_rendered);
             break;
         }
@@ -847,12 +937,10 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
         const std::vector<ToolpathSegment>* segments = nullptr;
 
         if (streaming_controller_) {
-            // Streaming mode: get segments from controller (returns shared_ptr)
             segments_holder =
                 streaming_controller_->get_layer_segments(static_cast<size_t>(layer_idx));
             segments = segments_holder.get();
         } else if (gcode_) {
-            // Full file mode: get segments from parsed file
             segments = &gcode_->layers[layer_idx].segments;
         }
 
@@ -878,6 +966,38 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
             return last_rendered;
         }
 
+        if (streamed_read_failed(layer_idx, segments)) {
+            if (unreadable_layer_ != layer_idx) {
+                unreadable_layer_ = layer_idx;
+                unreadable_retries_ = 0;
+            }
+            if (unreadable_retries_ < kMaxUnreadableRetries) {
+                // Drop the cached empty result and stop here, exactly as for a
+                // null load: the next frame reads the layer again.
+                ++unreadable_retries_;
+                streaming_controller_->evict_layer(static_cast<size_t>(layer_idx));
+                spdlog::debug(
+                    "[GCodeLayerRenderer] Read of layer {} failed, retry {}/{} next frame",
+                    layer_idx, unreadable_retries_, kMaxUnreadableRetries);
+                break;
+            }
+            spdlog::warn("[GCodeLayerRenderer] Layer {} unreadable after {} retries, skipping it",
+                         layer_idx, kMaxUnreadableRetries);
+            last_rendered = layer_idx;
+            continue;
+        }
+
+        // A layer waits a frame rather than loading a neighbour synchronously,
+        // which the batch budget could not cut short; on its retry it loads.
+        CreaseCursor crease_cursor(crease_spacing);
+        if (crease_on && std::any_of(segments->begin(), segments->end(), crease::is_crease_wall)) {
+            const bool allow_load = !streaming_controller_ || crease_deferred_layer_ == layer_idx;
+            if (!prepare_crease_layer(layer_idx, crease_cursor, allow_load)) {
+                crease_deferred_layer_ = layer_idx;
+                break;
+            }
+        }
+
         for (const auto& seg : *segments) {
             if (!should_render_segment(seg))
                 continue;
@@ -886,11 +1006,9 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
             if (!seg.is_extrusion)
                 continue;
 
-            // Convert world coordinates to screen using cached transform
             glm::ivec2 p1 = world_to_screen_raw(transform, seg.start.x, seg.start.y, seg.start.z);
             glm::ivec2 p2 = world_to_screen_raw(transform, seg.end.x, seg.end.y, seg.end.z);
 
-            // Skip zero-length segments
             if (p1.x == p2.x && p1.y == p2.y)
                 continue;
 
@@ -901,7 +1019,6 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
             }
             uint8_t r = seg_color.red, g = seg_color.green, b = seg_color.blue;
 
-            // Calculate color with depth shading for 3D-like appearance
             if (depth_shading_.load(std::memory_order_relaxed) &&
                 get_view_mode() == ViewMode::FRONT) {
                 float avg_z = (seg.start.z + seg.end.z) * 0.5f;
@@ -921,12 +1038,12 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
                         float nx = -dy / len;
                         float ny = dx / len;
                         // Dot product with light direction (-0.707, -0.707)
-                        constexpr float LIGHT_X = -0.707f;
-                        constexpr float LIGHT_Y = -0.707f;
-                        float ndotl = nx * LIGHT_X + ny * LIGHT_Y;
+                        constexpr float kLightX = -0.707f;
+                        constexpr float kLightY = -0.707f;
+                        float ndotl = nx * kLightX + ny * kLightY;
                         // Map [-1, 1] → brightness modifier
-                        constexpr float NORMAL_STRENGTH = 0.12f;
-                        float normal_mod = 1.0f + ndotl * NORMAL_STRENGTH;
+                        constexpr float kNormalStrength = 0.12f;
+                        float normal_mod = 1.0f + ndotl * kNormalStrength;
                         brightness *= normal_mod;
                         if (brightness > 1.0f)
                             brightness = 1.0f;
@@ -935,9 +1052,21 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
                     }
                 }
 
-                r = apply_shading(r, brightness);
-                g = apply_shading(g, brightness);
-                b = apply_shading(b, brightness);
+                if (crease_on && crease::is_crease_wall(seg)) {
+                    const int screen_len = std::max(std::abs(p2.x - p1.x), std::abs(p2.y - p1.y));
+                    brightness *= crease_shade(seg, screen_len, crease_cursor);
+                }
+
+                // Outer walls catch a rim light where they turn edge-on, which
+                // outlines a dark part against the backdrop while its faces
+                // stay dark.
+                const float rim =
+                    is_outer_wall(seg.feature_type)
+                        ? outer_wall_rim(seg.end.x - seg.start.x, seg.end.y - seg.start.y)
+                        : 0.0f;
+                r = apply_shading(r, brightness, rim);
+                g = apply_shading(g, brightness, rim);
+                b = apply_shading(b, brightness, rim);
             }
 
             // Selection and exclusion, classified on the interned index — no
@@ -994,40 +1123,21 @@ void GCodeLayerRenderer::blit_cache(lv_layer_t* target) {
     lv_draw_image(target, &dsc, &coords);
 }
 
-// ============================================================================
 // Ghost Cache (faded preview of all layers)
-// ============================================================================
 
 void GCodeLayerRenderer::destroy_ghost_cache() {
-    // ghost_buf_ feeds dsc.src in blit_ghost_cache() — same
-    // parallel-render UAF pattern as cache_buf_ (#929).
-    helix::safe_draw_buf_destroy(ghost_buf_, "ghost_buf");
+    // ghost_buf_ feeds dsc.src in blit_ghost_cache() — same parallel-render
+    // UAF pattern as cache_buf_ (#929). Its pixels are ghost_raw_buffer_, which
+    // the next build draws into, so no draw unit may still be reading them.
+    helix::safe_draw_buf_release(ghost_buf_, "ghost_buf");
     ghost_cached_width_ = 0;
     ghost_cached_height_ = 0;
     ghost_cache_valid_ = false;
 }
 
 void GCodeLayerRenderer::ensure_ghost_cache(int width, int height) {
-    // Recreate if dimensions changed (tracked independently from solid cache)
     if (ghost_buf_ && (ghost_cached_width_ != width || ghost_cached_height_ != height)) {
         destroy_ghost_cache();
-    }
-
-    if (!ghost_buf_) {
-        ghost_buf_ = lv_draw_buf_create(width, height, LV_COLOR_FORMAT_ARGB8888, LV_STRIDE_AUTO);
-        if (!ghost_buf_) {
-            spdlog::error("[GCodeLayerRenderer] Failed to create ghost buffer {}x{}", width,
-                          height);
-            return;
-        }
-
-        lv_draw_buf_clear(ghost_buf_, nullptr);
-        ghost_cached_width_ = width;
-        ghost_cached_height_ = height;
-        ghost_cache_valid_ = false;
-        spdlog::debug("[GCodeLayerRenderer] Created ghost cache buffer: {}x{}", width, height);
-        helix::MemoryMonitor::log_now("gcode_ghost_buffer_created");
-        log_memory_report("ghost cache created");
     }
 }
 
@@ -1067,49 +1177,39 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
     // background ghost worker is handed its copy below.
     refresh_selection_index_map();
 
-    // Store widget screen offset for world_to_screen()
     if (widget_area) {
         widget_offset_x_ = widget_area->x1;
         widget_offset_y_ = widget_area->y1;
     }
 
-    // Auto-fit if bounds not yet computed
     if (!bounds_valid_) {
         auto_fit();
     }
 
     size_t segments_rendered = 0;
 
-    // Incremental cache with progressive rendering
     int target_layer = std::min(current_layer_, layer_count - 1);
 
-    // Ensure cache buffers exist and are correct size
     ensure_cache(canvas_width_, canvas_height_);
     if (ghost_mode_enabled_.load(std::memory_order_relaxed)) {
         ensure_ghost_cache(canvas_width_, canvas_height_);
     }
 
-    // =====================================================================
     // GHOST CACHE: Background thread rendering (non-blocking)
     // Uses unified background thread for both streaming and non-streaming modes.
-    // The background thread renders all layers to a raw buffer, then we copy
-    // to LVGL buffer on main thread when ready.
-    // =====================================================================
+    // The background thread renders all layers to a raw buffer, which is
+    // published to LVGL on the main thread when ready.
     bool ghost_enabled = ghost_mode_enabled_.load(std::memory_order_relaxed);
-    if (ghost_enabled && ghost_buf_ && !ghost_cache_valid_) {
+    if (ghost_enabled && !ghost_cache_valid_) {
         if (ghost_thread_ready_.load()) {
-            // Background thread finished - copy to LVGL buffer
-            copy_raw_to_ghost_buf();
+            publish_ghost_build();
         } else if (!ghost_thread_running_.load()) {
-            // Start background thread if not running
             start_background_ghost_render();
         }
         // else: background thread is running, wait for it
     }
 
-    // =====================================================================
     // WARM-UP FRAMES: Skip heavy rendering to let panel layout complete
-    // =====================================================================
     if (warmup_frames_remaining_ > 0) {
         warmup_frames_remaining_--;
         // Just blit ghost cache (if available) and return - no heavy caching yet
@@ -1121,11 +1221,8 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
         return;
     }
 
-    // =====================================================================
     // SOLID CACHE: Progressive rendering up to current print layer
-    // =====================================================================
     if (cache_buf_) {
-        // Check if we need to render new layers
         if (target_layer > cached_up_to_layer_) {
             // The rim is stamped into the cache as pixels, so appending onto a
             // cache that already carries one leaves white behind wherever the
@@ -1149,7 +1246,7 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
             // If we haven't caught up yet, caller should check needs_more_frames()
             // and invalidate the widget to trigger another frame
             if (cached_up_to_layer_ < target_layer) {
-                spdlog::debug(
+                spdlog::trace(
                     "[GCodeLayerRenderer] Progressive: rendered to layer {}/{}, more needed",
                     cached_up_to_layer_, target_layer);
             }
@@ -1167,13 +1264,11 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
         }
         // else: same layer, just blit cached image
 
-        // =====================================================================
         // SELECTION RIM: derive the white silhouette from the alpha tag.
         //
         // Only on a complete cache — a rim over a half-built stack would
         // trace the top of whatever has been drawn so far. Runs once per
         // build, and only while something is selected.
-        // =====================================================================
         if (!cache_build_reported_ && cached_up_to_layer_ >= target_layer &&
             cache_build_start_ms_ != 0) {
             cache_build_reported_ = true;
@@ -1206,29 +1301,31 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
             ssao_cache_valid_ = false;
         }
 
-        // =====================================================================
         // BLIT: Ghost first (underneath), then solid on top
-        // =====================================================================
         if (ghost_enabled && ghost_buf_) {
             blit_ghost_cache(layer);
         }
 
         // Apply SSAO post-processing when enabled and cache is fully built.
-        // There is one buffer now, so both branches blit the same thing; the
-        // difference is only whether the shading has been applied to it.
+        // There is a single buffer, so the only difference between a shaded
+        // and an unshaded frame is whether the shading has been applied to it.
         const bool ssao_on = ssao_enabled_.load(std::memory_order_relaxed);
         const bool cache_complete = (cached_up_to_layer_ >= target_layer);
         if (ssao_on && cache_complete && !ssao_cache_valid_) {
             apply_ssao();
         }
+        // The wall indexes only serve the build. A new layer arriving later
+        // rebuilds the two it reads, which is cheaper than holding them.
+        if (cache_complete && std::any_of(crease_slots_.begin(), crease_slots_.end(),
+                                          [](const CreaseSlot& c) { return c.layer >= 0; })) {
+            reset_crease_grids();
+        }
         blit_cache(layer);
         segments_rendered = last_segment_count_;
     }
 
-    // Draw selection brackets on top of everything
     render_selection_brackets(layer);
 
-    // Track render time for diagnostics
     last_render_time_ms_ = lv_tick_get() - start_time;
     last_frame_render_ms_ = last_render_time_ms_;
     last_segment_count_ = segments_rendered;
@@ -1238,7 +1335,6 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
         adapt_layers_per_frame();
     }
 
-    // Log performance if layer changed or slow render
     if (current_layer_ != last_rendered_layer_ || last_render_time_ms_ > 50) {
         spdlog::trace("[GCodeLayerRenderer] Layer {}: {}ms (cached_up_to={}, lpf={})",
                       current_layer_, last_render_time_ms_, cached_up_to_layer_, layers_per_frame_);
@@ -1254,7 +1350,6 @@ bool GCodeLayerRenderer::needs_more_frames() const {
 
     int target_layer = std::min(current_layer_, layer_count - 1);
 
-    // Solid cache incomplete?
     if (cached_up_to_layer_ < target_layer) {
         return true;
     }
@@ -1279,9 +1374,7 @@ bool GCodeLayerRenderer::should_render_segment(const ToolpathSegment& seg) const
                             show_travels_.load(std::memory_order_relaxed));
 }
 
-// ============================================================================
 // Transformation - Single Source of Truth
-// ============================================================================
 
 GCodeLayerRenderer::TransformParams GCodeLayerRenderer::capture_transform_params() const {
     return TransformParams{
@@ -1297,7 +1390,6 @@ GCodeLayerRenderer::TransformParams GCodeLayerRenderer::capture_transform_params
 }
 
 glm::ivec2 GCodeLayerRenderer::world_to_screen(float x, float y, float z) const {
-    // Use the shared transformation logic
     TransformParams params = capture_transform_params();
     glm::ivec2 raw = world_to_screen_raw(params, x, y, z);
 
@@ -1317,37 +1409,14 @@ std::string GCodeLayerRenderer::resolve_object_name(int16_t index) const {
     return {};
 }
 
-/// Case-insensitive check for "support" substring in an object name.
-/// Used by both the main-thread member function and the background ghost thread.
-static bool name_looks_like_support(const std::string& name) {
-    static constexpr const char SUPPORT[] = "support";
-    static constexpr size_t SUPPORT_LEN = 7;
-
-    if (name.size() < SUPPORT_LEN)
-        return false;
-
-    for (size_t i = 0; i <= name.size() - SUPPORT_LEN; ++i) {
-        bool match = true;
-        for (size_t j = 0; j < SUPPORT_LEN; ++j) {
-            if (std::tolower(static_cast<unsigned char>(name[i + j])) != SUPPORT[j]) {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-            return true;
-    }
-    return false;
-}
-
 bool GCodeLayerRenderer::is_support_segment(const ToolpathSegment& seg) const {
-    if (seg.object_name_index < 0)
-        return false;
+    if (const std::optional<bool> support = selection_.is_support(seg.object_name_index)) {
+        return *support;
+    }
     return name_looks_like_support(resolve_object_name(seg.object_name_index));
 }
 
 std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int screen_y) const {
-    // Need data source
     if (!gcode_ && !streaming_controller_)
         return std::nullopt;
 
@@ -1359,7 +1428,6 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
     TransformParams transform = capture_transform_params();
     const glm::vec2 click_pos(static_cast<float>(screen_x), static_cast<float>(screen_y));
 
-    // ------------------------------------------------------------------
     // Stage 1: candidate objects by projected bounding box.
     //
     // render() draws every layer up to current_layer_, so the hit test has to
@@ -1375,9 +1443,8 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
     //
     // Streaming mode has no object list (set_streaming_controller() clears
     // gcode_), so it falls through to the segment walk with no filter.
-    // ------------------------------------------------------------------
-    constexpr size_t MAX_CANDIDATES = 32;
-    const std::string* candidate_names[MAX_CANDIDATES];
+    constexpr size_t kMaxCandidates = 32;
+    const std::string* candidate_names[kMaxCandidates];
     size_t candidate_count = 0;
     bool candidate_overflow = false;
     const bool objects_known = gcode_ && !gcode_->objects.empty() &&
@@ -1390,9 +1457,9 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
         // the Z the parser stored for a layer versus the Z it stored on that
         // layer's segments - orders of magnitude below the thinnest layer
         // height anyone slices, so it can never admit an undrawn layer.
-        constexpr float Z_VISIBLE_EPSILON_MM = 1e-4f;
+        constexpr float kZVisibleEpsilonMm = 1e-4f;
         const float visible_top_z =
-            gcode_->layers[static_cast<size_t>(current_layer_)].z_height + Z_VISIBLE_EPSILON_MM;
+            gcode_->layers[static_cast<size_t>(current_layer_)].z_height + kZVisibleEpsilonMm;
         const bool supports_hidden = !show_supports_.load(std::memory_order_relaxed);
 
         for (const auto& [name, obj] : gcode_->objects) {
@@ -1443,7 +1510,7 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
                 click_pos.y > max_sy + selection::kPickThresholdPx)
                 continue;
 
-            if (candidate_count < MAX_CANDIDATES) {
+            if (candidate_count < kMaxCandidates) {
                 candidate_names[candidate_count++] = &name;
             } else {
                 candidate_overflow = true;
@@ -1465,7 +1532,7 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
     // Overlapping footprints only. On overflow (a degenerate plate with >32
     // objects under one tap) fall back to an unfiltered walk rather than
     // dropping objects on the floor.
-    int16_t candidate_indices[MAX_CANDIDATES];
+    int16_t candidate_indices[kMaxCandidates];
     size_t candidate_index_count = 0;
     const bool restrict_to_candidates = objects_known && !candidate_overflow && candidate_count > 1;
 
@@ -1487,11 +1554,9 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
             return std::nullopt;
     }
 
-    // ------------------------------------------------------------------
     // Stage 2: disambiguate by segment distance. Walk layers from
     // current_layer_ downward and stop at the first layer that produces any
     // hit, so a tap over a stack picks whatever is actually on top of it.
-    // ------------------------------------------------------------------
     for (int layer_idx = current_layer_; layer_idx >= 0; --layer_idx) {
         std::shared_ptr<const std::vector<ToolpathSegment>> segments_holder;
         const std::vector<ToolpathSegment>* segments = nullptr;
@@ -1535,7 +1600,6 @@ std::optional<std::string> GCodeLayerRenderer::pick_object_at(int screen_x, int 
             if (!should_render_segment(seg))
                 continue;
 
-            // Project segment endpoints to screen space
             glm::ivec2 p1 = world_to_screen_raw(transform, seg.start.x, seg.start.y, seg.start.z);
             glm::ivec2 p2 = world_to_screen_raw(transform, seg.end.x, seg.end.y, seg.end.z);
 
@@ -1581,7 +1645,6 @@ lv_color_t GCodeLayerRenderer::get_segment_color(const ToolpathSegment& seg) con
 }
 
 void GCodeLayerRenderer::render_selection_brackets(lv_layer_t* layer) {
-    // Only render if we have highlighted objects and full gcode data
     if (!selection_.any_highlighted() || !gcode_) {
         return;
     }
@@ -1601,7 +1664,6 @@ void GCodeLayerRenderer::render_selection_brackets(lv_layer_t* layer) {
             continue;
         }
 
-        // Set up line drawing style
         lv_draw_line_dsc_t dsc;
         lv_draw_line_dsc_init(&dsc);
         dsc.color = lv_color_hex(sel_palette_.bracket);
@@ -1620,9 +1682,7 @@ void GCodeLayerRenderer::render_selection_brackets(lv_layer_t* layer) {
     }
 }
 
-// ============================================================================
 // Background Thread Ghost Rendering
-// ============================================================================
 // LVGL drawing APIs are not thread-safe. To avoid blocking the UI during
 // ghost cache generation, we render to a raw pixel buffer in a background
 // thread using software Bresenham line drawing, then copy to the LVGL
@@ -1653,6 +1713,13 @@ GCodeLayerRenderer::GhostSnapshot GCodeLayerRenderer::capture_ghost_snapshot() c
 
     snap.line_width = get_extrusion_pixel_width();
     snap.layer_count = get_layer_count();
+    if (streaming_controller_) {
+        snap.samples_per_z_row =
+            ghost_samples_per_z_row(streaming_controller_->index_throughput_mb_per_cpu_s());
+    }
+    if (bounds_valid_ && snap.transform.view_mode == ViewMode::FRONT) {
+        snap.model_z_rows = front_view_z_rows(bounds_max_z_ - bounds_min_z_, snap.transform.scale);
+    }
 
     snap.gcode = gcode_;
     snap.streaming = streaming_controller_;
@@ -1660,32 +1727,50 @@ GCodeLayerRenderer::GhostSnapshot GCodeLayerRenderer::capture_ghost_snapshot() c
 }
 
 void GCodeLayerRenderer::start_background_ghost_render() {
-    // Cancel any existing render first
     cancel_background_ghost_render();
 
-    // Need either gcode or streaming controller
     int layer_count = get_layer_count();
     if (layer_count == 0) {
         return;
     }
 
-    // Allocate raw buffer if dimensions changed or not allocated
+    // The snapshot below projects with the current fit. pump_offscreen_build()
+    // reaches here straight after set_canvas_size() dropped it, without the
+    // render() that would otherwise re-fit first.
+    if (!bounds_valid_) {
+        auto_fit();
+    }
+
+    // The buffer the worker draws into is the one a published ghost shows.
+    destroy_ghost_cache();
+
     int width = canvas_width_;
     int height = canvas_height_;
     size_t stride = static_cast<size_t>(width) * 4; // ARGB8888 = 4 bytes per pixel
     size_t buffer_size = stride * static_cast<size_t>(height);
 
     if (ghost_raw_width_ != width || ghost_raw_height_ != height || !ghost_raw_buffer_) {
-        ghost_raw_buffer_ = std::make_unique<uint8_t[]>(buffer_size);
+        // Free first: holding the old buffer through the allocation would
+        // briefly cost two.
+        ghost_raw_buffer_.reset();
+        ghost_raw_buffer_.reset(new (std::nothrow) uint8_t[std::max<size_t>(buffer_size, 4)]);
+        if (!ghost_raw_buffer_) {
+            spdlog::error("[GCodeLayerRenderer] Failed to allocate ghost buffer {}x{}", width,
+                          height);
+            ghost_raw_width_ = 0;
+            ghost_raw_height_ = 0;
+            ghost_raw_stride_ = 0;
+            return;
+        }
         ghost_raw_width_ = width;
         ghost_raw_height_ = height;
         ghost_raw_stride_ = stride;
+        helix::MemoryMonitor::log_now("gcode_ghost_buffer_created");
+        log_memory_report("ghost buffer created");
     }
 
-    // Clear buffer to transparent black (ARGB = 0x00000000)
     std::memset(ghost_raw_buffer_.get(), 0, buffer_size);
 
-    // Reset flags
     ghost_thread_cancel_.store(false);
     ghost_thread_ready_.store(false);
     ghost_layers_done_.store(0);
@@ -1707,8 +1792,8 @@ void GCodeLayerRenderer::start_background_ghost_render() {
         // Snapshot on THIS thread, then hand it over. std::thread copies the
         // argument on the spawning side, so everything the worker reads was
         // sampled while the main thread still owned it.
-        ghost_thread_ = helix::make_thread(&GCodeLayerRenderer::background_ghost_render_thread,
-                                           this, capture_ghost_snapshot());
+        ghost_thread_ = helix::make_background_thread(
+            &GCodeLayerRenderer::background_ghost_render_thread, this, capture_ghost_snapshot());
     } catch (const std::system_error& e) {
         // No worker exists to clear the claim above, so unwind it here.
         ghost_thread_running_.store(false);
@@ -1718,6 +1803,27 @@ void GCodeLayerRenderer::start_background_ghost_render() {
 
     spdlog::debug("[GCodeLayerRenderer] Started background ghost render thread ({}x{})", width,
                   height);
+}
+
+bool GCodeLayerRenderer::build_ghost_blocking() {
+    start_background_ghost_render();
+    if (!ghost_thread_.joinable()) {
+        return false;
+    }
+    ghost_thread_.join();
+    return ghost_thread_ready_.load();
+}
+
+std::vector<uint8_t> GCodeLayerRenderer::copy_ghost_pixels(int& width, int& height) const {
+    width = 0;
+    height = 0;
+    if (!ghost_thread_ready_.load() || !ghost_raw_buffer_) {
+        return {};
+    }
+    width = ghost_raw_width_;
+    height = ghost_raw_height_;
+    const size_t bytes = ghost_raw_stride_ * static_cast<size_t>(ghost_raw_height_);
+    return std::vector<uint8_t>(ghost_raw_buffer_.get(), ghost_raw_buffer_.get() + bytes);
 }
 
 void GCodeLayerRenderer::cancel_background_ghost_render() {
@@ -1732,9 +1838,7 @@ void GCodeLayerRenderer::cancel_background_ghost_render() {
     ghost_thread_cancel_.store(false); // Reset for next run
 }
 
-// =============================================================================
 // Ghost Build Progress
-// =============================================================================
 
 float GCodeLayerRenderer::get_ghost_build_progress() const {
     if (ghost_thread_ready_.load() || !ghost_thread_running_.load()) {
@@ -1782,15 +1886,12 @@ bool GCodeLayerRenderer::pump_offscreen_build(int width, int height) {
     }
 
     ensure_ghost_cache(width, height);
-    if (!ghost_buf_) {
-        return has_first_output();
-    }
 
     // Same ordering render() uses: take a finished result before considering a
     // respawn, so a completed build is never thrown away and restarted.
     if (!ghost_cache_valid_) {
         if (ghost_thread_ready_.load()) {
-            copy_raw_to_ghost_buf();
+            publish_ghost_build();
         } else if (!ghost_thread_running_.load()) {
             start_background_ghost_render();
         }
@@ -1811,7 +1912,6 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
     size_t segments_rendered = 0;
     const int total_layers = snap.layer_count;
 
-    // =========================================================================
     // THREAD SAFETY
     //
     // Everything non-atomic this function needs was captured by
@@ -1826,7 +1926,6 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
     //     start_background_ghost_render() after it has joined this thread
     // Anything else is a data race: the main thread is free to write the
     // colors, palette and transform while this runs.
-    // =========================================================================
     const TransformParams& transform = snap.transform;
     const bool local_show_travels = snap.show_travels;
     const bool local_show_extrusions = snap.show_extrusions;
@@ -1856,16 +1955,20 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
         return {};
     };
 
-    // Visibility check for a segment given its pre-resolved object name.
-    // Uses name_looks_like_support() (shared with is_support_segment()) to avoid duplication.
-    auto local_should_render = [&](const ToolpathSegment& seg,
-                                   const std::string& obj_name) -> bool {
-        // The draw rule lives in segment_drawable(); this wrapper only feeds
-        // it the thread-safe snapshot values the worker captured at spawn.
-        // Support is resolved for extrusions only - the name scan is not free
-        // and travels never read it.
-        const bool support =
-            seg.is_extrusion && seg.object_name_index >= 0 && name_looks_like_support(obj_name);
+    // The snapshot's index map answers for every object it has seen; one
+    // interned by a layer this walk loaded is resolved by name.
+    auto is_support_object = [&](int16_t index) -> bool {
+        if (const std::optional<bool> support = local_selection.is_support(index)) {
+            return *support;
+        }
+        return name_looks_like_support(local_resolve_name(index));
+    };
+
+    // The draw rule lives in segment_drawable(); this wrapper only feeds it the
+    // thread-safe snapshot values the worker captured at spawn. Support is
+    // resolved for extrusions only: travels never read it.
+    auto local_should_render = [&](const ToolpathSegment& seg) -> bool {
+        const bool support = seg.is_extrusion && is_support_object(seg.object_name_index);
         return segment_drawable(seg, support, local_show_supports, local_show_extrusions,
                                 local_show_travels);
     };
@@ -1875,19 +1978,19 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
     // then apply per-feature brightness. ARGB8888: A in high byte, RGB lower. Full
     // alpha here — the translucency is applied at blit time. Infill is dimmed;
     // walls keep full washed brightness (silhouette).
-    const uint8_t wash_r = wash_to_white(local_color_extrusion.red, GHOST_WASH_PERCENT);
-    const uint8_t wash_g = wash_to_white(local_color_extrusion.green, GHOST_WASH_PERCENT);
-    const uint8_t wash_b = wash_to_white(local_color_extrusion.blue, GHOST_WASH_PERCENT);
+    const uint8_t wash_r = wash_to_white(local_color_extrusion.red, kGhostWashPercent);
+    const uint8_t wash_g = wash_to_white(local_color_extrusion.green, kGhostWashPercent);
+    const uint8_t wash_b = wash_to_white(local_color_extrusion.blue, kGhostWashPercent);
 
-    uint8_t ghost_r = wash_r * GHOST_INFILL_BRIGHT_PERCENT / 100;
-    uint8_t ghost_g = wash_g * GHOST_INFILL_BRIGHT_PERCENT / 100;
-    uint8_t ghost_b = wash_b * GHOST_INFILL_BRIGHT_PERCENT / 100;
+    uint8_t ghost_r = wash_r * kGhostInfillBrightPercent / 100;
+    uint8_t ghost_g = wash_g * kGhostInfillBrightPercent / 100;
+    uint8_t ghost_b = wash_b * kGhostInfillBrightPercent / 100;
     uint8_t ghost_a = 255; // Full alpha; blit_ghost_cache() applies the translucency
     uint32_t ghost_color = (ghost_a << 24) | (ghost_r << 16) | (ghost_g << 8) | ghost_b;
 
-    uint8_t wall_r = wash_r * GHOST_WALL_BRIGHT_PERCENT / 100;
-    uint8_t wall_g = wash_g * GHOST_WALL_BRIGHT_PERCENT / 100;
-    uint8_t wall_b = wash_b * GHOST_WALL_BRIGHT_PERCENT / 100;
+    uint8_t wall_r = wash_r * kGhostWallBrightPercent / 100;
+    uint8_t wall_g = wash_g * kGhostWallBrightPercent / 100;
+    uint8_t wall_b = wash_b * kGhostWallBrightPercent / 100;
     uint32_t ghost_wall_color = (255u << 24) | (wall_r << 16) | (wall_g << 8) | wall_b;
 
     // Render the ghost to the raw buffer.
@@ -1899,11 +2002,12 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
     // core for minutes on a 133MB file once large files moved onto streaming.
     // There the pass is bounded to an even sample that still spans the model.
     // See gcode_ghost_sampling.h.
-    // transform.canvas_height is the ghost buffer's height, captured above - the
-    // most layers this projection can draw as distinct rows in the default FRONT
-    // view, and so the most worth visiting.
-    const GhostSamplePlan ghost_plan =
-        plan_ghost_sampling(total_layers, local_streaming != nullptr, transform.canvas_height);
+    // The budget is the rows the model's own Z extent spans on this canvas,
+    // capped by the ghost buffer's height: between two samples a row apart,
+    // every layer is painted over by the next.
+    const GhostSamplePlan ghost_plan = plan_ghost_sampling_budget(
+        total_layers, local_streaming != nullptr,
+        ghost_model_budget(transform.canvas_height, snap.model_z_rows, snap.samples_per_z_row));
     if (local_streaming && ghost_plan.step > 1) {
         spdlog::debug("[GCodeLayerRenderer] Ghost sampling {} of {} layers (every {})",
                       ghost_plan.count, total_layers, ghost_plan.step);
@@ -1912,7 +2016,6 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
 
     for (int sample = 0; sample < ghost_plan.count; ++sample) {
         const int layer_idx = sample * ghost_plan.step;
-        // Check for cancellation periodically
         if (ghost_thread_cancel_.load()) {
             spdlog::debug("[GCodeLayerRenderer] Ghost render cancelled at layer {}/{}", layer_idx,
                           total_layers);
@@ -1954,33 +2057,28 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
         }
 
         for (const auto& seg : *segments) {
-            // Resolve object name once per segment (used for support detection)
-            const std::string obj_name = local_resolve_name(seg.object_name_index);
-
-            if (!local_should_render(seg, obj_name))
+            if (!local_should_render(seg))
                 continue;
 
             // Use unified world_to_screen_raw - includes content offset!
             glm::ivec2 p1 = world_to_screen_raw(transform, seg.start.x, seg.start.y, seg.start.z);
             glm::ivec2 p2 = world_to_screen_raw(transform, seg.end.x, seg.end.y, seg.end.z);
 
-            // Skip zero-length segments
             if (p1.x == p2.x && p1.y == p2.y)
                 continue;
 
             // Solid/visible surfaces stay at full washed brightness; only sparse infill
             // is dimmed to near-invisible so the shell reads as see-through.
             const bool is_solid = is_ghost_solid_surface(seg.feature_type);
-            const int bright_pct =
-                is_solid ? GHOST_WALL_BRIGHT_PERCENT : GHOST_INFILL_BRIGHT_PERCENT;
+            const int bright_pct = is_solid ? kGhostWallBrightPercent : kGhostInfillBrightPercent;
 
             // Per-segment ghost color (tool palette or single color)
             uint32_t seg_color = is_solid ? ghost_wall_color : ghost_color;
             if (local_tool_palette.has_tool_colors()) {
                 lv_color_t tc = local_tool_palette.resolve(seg.tool_index, local_color_extrusion);
-                uint8_t tr = wash_to_white(tc.red, GHOST_WASH_PERCENT) * bright_pct / 100;
-                uint8_t tg = wash_to_white(tc.green, GHOST_WASH_PERCENT) * bright_pct / 100;
-                uint8_t tb = wash_to_white(tc.blue, GHOST_WASH_PERCENT) * bright_pct / 100;
+                uint8_t tr = wash_to_white(tc.red, kGhostWashPercent) * bright_pct / 100;
+                uint8_t tg = wash_to_white(tc.green, kGhostWashPercent) * bright_pct / 100;
+                uint8_t tb = wash_to_white(tc.blue, kGhostWashPercent) * bright_pct / 100;
                 seg_color = (255u << 24) | (tr << 16) | (tg << 8) | tb;
             }
             // Same tags the solid cache applies, for the same reason: the rim and
@@ -1995,7 +2093,6 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
             }
             seg_color = (static_cast<uint32_t>(ghost_style.opa) << 24) | (seg_color & 0xFFFFFF);
 
-            // Draw line using Bresenham algorithm (width-aware)
             helix::gcode::thick_line(ghost_target(), p1.x, p1.y, p2.x, p2.y, seg_color,
                                      local_line_width, helix::gcode::Aa::Off);
             ++segments_rendered;
@@ -2006,7 +2103,7 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
         // an uninterrupted pass leaves touch unserviced for its whole duration.
         // Full load walks resident memory and needs no such yield.
         if (local_streaming) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(GHOST_STREAM_YIELD_MS));
+            std::this_thread::sleep_for(std::chrono::milliseconds(kGhostStreamYieldMs));
         }
         ghost_layers_done_.store(sample + 1);
     }
@@ -2027,7 +2124,6 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
                                            local_palette.outline, helix::gcode::ChannelOrder::Bgra);
     }
 
-    // Mark as ready for main thread to copy
     ghost_thread_ready_.store(true);
     ghost_thread_running_.store(false);
 
@@ -2040,61 +2136,47 @@ void GCodeLayerRenderer::background_ghost_render_thread(GhostSnapshot snap) {
         ghost_plan.count, total_layers, segments_rendered, elapsed);
 }
 
-void GCodeLayerRenderer::copy_raw_to_ghost_buf() {
-    if (!ghost_thread_ready_.load() || !ghost_raw_buffer_ || !ghost_buf_) {
+void GCodeLayerRenderer::publish_ghost_build() {
+    if (!ghost_thread_ready_.load() || !ghost_raw_buffer_) {
         return;
     }
-
-    // Validate dimensions match - if canvas was resized during background render,
-    // the raw buffer dimensions won't match the LVGL buffer
-    // LVGL 9: dimensions are in the header struct
-    uint32_t lvgl_width = ghost_buf_->header.w;
-    uint32_t lvgl_height = ghost_buf_->header.h;
-    if (ghost_raw_width_ != static_cast<int>(lvgl_width) ||
-        ghost_raw_height_ != static_cast<int>(lvgl_height)) {
-        spdlog::warn("[GCodeLayerRenderer] Ghost buffer dimension mismatch (raw {}x{} vs LVGL "
-                     "{}x{}), discarding",
-                     ghost_raw_width_, ghost_raw_height_, lvgl_width, lvgl_height);
-        ghost_thread_ready_.store(false);
-        return;
-    }
-
-    // Get LVGL buffer stride (may differ from our raw stride due to alignment)
-    // LVGL 9: stride is in the header struct
-    uint32_t lvgl_stride = ghost_buf_->header.stride;
-
-    if (static_cast<size_t>(lvgl_stride) == ghost_raw_stride_) {
-        // Fast path: strides match, single memcpy
-        size_t buffer_size = ghost_raw_stride_ * static_cast<size_t>(ghost_raw_height_);
-        std::memcpy(ghost_buf_->data, ghost_raw_buffer_.get(), buffer_size);
-    } else {
-        // Slow path: strides differ, copy row by row
-        spdlog::debug("[GCodeLayerRenderer] Stride mismatch (raw {} vs LVGL {}), row-by-row copy",
-                      ghost_raw_stride_, lvgl_stride);
-        for (int y = 0; y < ghost_raw_height_; ++y) {
-            std::memcpy(static_cast<uint8_t*>(ghost_buf_->data) + y * lvgl_stride,
-                        ghost_raw_buffer_.get() + y * ghost_raw_stride_,
-                        ghost_raw_width_ * 4); // Copy only actual pixel data (4 bytes per pixel)
-        }
-    }
-
-    ghost_cache_valid_ = true;
     ghost_thread_ready_.store(false); // Consumed
 
-    const int copied_width = ghost_raw_width_;
-    const int copied_height = ghost_raw_height_;
+    // A build for a canvas that has since been resized is discarded; the next
+    // frame starts one at the new size.
+    if (ghost_raw_width_ != canvas_width_ || ghost_raw_height_ != canvas_height_) {
+        spdlog::debug("[GCodeLayerRenderer] Ghost built at {}x{}, canvas is now {}x{}: rebuilding",
+                      ghost_raw_width_, ghost_raw_height_, canvas_width_, canvas_height_);
+        // Nothing else restarts it: the frame gate asks for frames only while a
+        // build is running or ready.
+        start_background_ghost_render();
+        return;
+    }
 
-    // The pixels now live in ghost_buf_; the scratch buffer (w*h*4 bytes) is dead weight until
-    // the next ghost build, and start_background_ghost_render() reallocates when it is null.
-    // The background thread is finished with it — ghost_thread_ready_ is only set after its
-    // last write — and start_background_ghost_render() joins before touching these fields.
-    ghost_raw_buffer_.reset();
-    ghost_raw_width_ = 0;
-    ghost_raw_height_ = 0;
-    ghost_raw_stride_ = 0;
+    // The worker is finished with the buffer: ghost_thread_ready_ is set after
+    // its last write, and start_background_ghost_render() joins and releases
+    // this view before the next build writes it.
+    const size_t bytes = ghost_raw_stride_ * static_cast<size_t>(ghost_raw_height_);
+    if (lv_draw_buf_init(&ghost_view_, static_cast<uint32_t>(ghost_raw_width_),
+                         static_cast<uint32_t>(ghost_raw_height_), LV_COLOR_FORMAT_ARGB8888,
+                         static_cast<uint32_t>(ghost_raw_stride_), ghost_raw_buffer_.get(),
+                         static_cast<uint32_t>(bytes)) != LV_RESULT_OK) {
+        spdlog::error("[GCodeLayerRenderer] Could not wrap the ghost buffer ({}x{})",
+                      ghost_raw_width_, ghost_raw_height_);
+        return;
+    }
+    // MODIFIABLE, as a created buffer has: the pixels change on every rebuild.
+    // Not ALLOCATED: that marks a buffer lv_draw_buf_destroy() may free, and
+    // this header is a member over memory ghost_raw_buffer_ owns.
+    ghost_view_.header.flags = LV_IMAGE_FLAGS_MODIFIABLE;
+    ghost_buf_ = &ghost_view_;
+    ghost_cached_width_ = ghost_raw_width_;
+    ghost_cached_height_ = ghost_raw_height_;
+    ghost_cache_valid_ = true;
 
-    spdlog::debug("[GCodeLayerRenderer] Copied raw ghost buffer to LVGL ({}x{})", copied_width,
-                  copied_height);
+    spdlog::debug("[GCodeLayerRenderer] Published ghost ({}x{})", ghost_cached_width_,
+                  ghost_cached_height_);
+    log_memory_report("ghost published");
 }
 
 helix::gcode::RasterTarget GCodeLayerRenderer::cache_target() const {
@@ -2110,7 +2192,7 @@ helix::gcode::RasterTarget GCodeLayerRenderer::ghost_target() const {
 }
 
 int GCodeLayerRenderer::get_extrusion_pixel_width() const {
-    float width_mm = DEFAULT_EXTRUSION_WIDTH_MM;
+    float width_mm = kDefaultExtrusionWidthMm;
 
     if (gcode_) {
         // Full-file mode: prefer extrusion_width_mm, then nozzle_diameter_mm
@@ -2123,51 +2205,46 @@ int GCodeLayerRenderer::get_extrusion_pixel_width() const {
     // Streaming mode: no metadata available, use default 0.4mm
 
     int pixel_width = static_cast<int>(std::round(width_mm * scale_));
-    const int clamped =
-        std::clamp(pixel_width, MIN_EXTRUSION_PIXEL_WIDTH, MAX_EXTRUSION_PIXEL_WIDTH);
+    const int clamped = std::clamp(pixel_width, kMinExtrusionPixelWidth, kMaxExtrusionPixelWidth);
     spdlog::trace("[GCodeLayerRenderer] extrusion width: {}mm * scale {} = {}px (clamped {})",
                   width_mm, scale_, pixel_width, clamped);
     return clamped;
 }
 
-// ============================================================================
 // Configuration
-// ============================================================================
 
 void GCodeLayerRenderer::load_config() {
     auto* config = Config::get_instance();
 
     // Load layers_per_frame: 0 = adaptive, 1-100 = fixed
     config_layers_per_frame_ = config->get<int>("/gcode_viewer/layers_per_frame", 0);
-    config_layers_per_frame_ = std::clamp(config_layers_per_frame_, 0, MAX_LAYERS_PER_FRAME);
+    config_layers_per_frame_ = std::clamp(config_layers_per_frame_, 0, kMaxLayersPerFrame);
 
     if (config_layers_per_frame_ > 0) {
-        // Fixed value from config
         layers_per_frame_ =
-            std::clamp(config_layers_per_frame_, MIN_LAYERS_PER_FRAME, MAX_LAYERS_PER_FRAME);
+            std::clamp(config_layers_per_frame_, kMinLayersPerFrame, kMaxLayersPerFrame);
         spdlog::info("[GCodeLayerRenderer] Using fixed layers_per_frame: {}", layers_per_frame_);
     } else {
         // Adaptive mode - start with default, adjust based on render time
-        layers_per_frame_ = DEFAULT_LAYERS_PER_FRAME;
+        layers_per_frame_ = kDefaultLayersPerFrame;
         spdlog::debug("[GCodeLayerRenderer] Using adaptive layers_per_frame (starting at {})",
                       layers_per_frame_);
     }
 
     // Load adaptive target (only used when config_layers_per_frame_ == 0)
     adaptive_target_ms_ =
-        config->get<int>("/gcode_viewer/adaptive_layer_target_ms", DEFAULT_ADAPTIVE_TARGET_MS);
+        config->get<int>("/gcode_viewer/adaptive_layer_target_ms", kDefaultAdaptiveTargetMs);
     adaptive_target_ms_ = std::clamp(adaptive_target_ms_, 1, 100); // Sensible bounds
 
     spdlog::debug("[GCodeLayerRenderer] Adaptive target: {}ms", adaptive_target_ms_);
 
-    // Detect device tier and apply appropriate limits for constrained devices
     auto mem_info = ::helix::get_system_memory_info();
     is_constrained_device_ = mem_info.is_constrained_device();
 
     if (is_constrained_device_) {
-        max_layers_per_frame_ = CONSTRAINED_MAX_LPF;
+        max_layers_per_frame_ = kConstrainedMaxLpf;
         if (config_layers_per_frame_ == 0) { // Adaptive mode
-            layers_per_frame_ = CONSTRAINED_START_LPF;
+            layers_per_frame_ = kConstrainedStartLpf;
         }
         spdlog::info(
             "[GCodeLayerRenderer] Constrained device detected: lpf capped at {}, starting at {}",
@@ -2175,46 +2252,44 @@ void GCodeLayerRenderer::load_config() {
     }
 }
 
+int next_adaptive_layers_per_frame(int lpf, uint32_t frame_ms, int target_ms, float growth_cap,
+                                   int max_lpf) {
+    constexpr int kMinLpf = 1;
+    if (frame_ms == 0 || target_ms <= 0) {
+        return std::clamp(lpf, kMinLpf, std::max(kMinLpf, max_lpf));
+    }
+    const auto target = static_cast<uint32_t>(target_ms);
+    int next = lpf;
+    if (frame_ms < target) {
+        float ratio =
+            std::min(static_cast<float>(target_ms) / static_cast<float>(frame_ms), growth_cap);
+        int scaled = static_cast<int>(static_cast<float>(lpf) * ratio);
+        // Averaging smooths the climb; the +1 floor keeps it moving at small values,
+        // where both the scaling and the average round back to lpf.
+        next = std::max(lpf + 1, (lpf + scaled) / 2);
+    } else if (frame_ms > target * 2) {
+        float ratio = static_cast<float>(target_ms) / static_cast<float>(frame_ms);
+        next = static_cast<int>(static_cast<float>(lpf) * ratio);
+    } else if (frame_ms > target) {
+        next = lpf * 3 / 4;
+    }
+    return std::clamp(next, kMinLpf, std::max(kMinLpf, max_lpf));
+}
+
 void GCodeLayerRenderer::adapt_layers_per_frame() {
-    // Only adapt when in adaptive mode (config value == 0)
     if (config_layers_per_frame_ != 0) {
         return;
     }
 
-    // Skip adaptation if no meaningful render time yet
     if (last_frame_render_ms_ == 0) {
         return;
     }
 
-    // Adaptive algorithm:
-    // - If render time < target: increase layers_per_frame to cache faster
-    // - If render time > target: decrease layers_per_frame to avoid UI stutter
-    // - Use exponential moving average to smooth adjustments
-
     int old_lpf = layers_per_frame_;
+    layers_per_frame_ = next_adaptive_layers_per_frame(
+        layers_per_frame_, last_frame_render_ms_, adaptive_target_ms_,
+        is_constrained_device_ ? kConstrainedGrowthCap : kGrowthCap, max_layers_per_frame_);
 
-    if (last_frame_render_ms_ < static_cast<uint32_t>(adaptive_target_ms_)) {
-        // Under budget - can render more layers
-        // Scale up proportionally but cap growth (conservative on constrained devices)
-        float ratio = static_cast<float>(adaptive_target_ms_) / std::max(1u, last_frame_render_ms_);
-        float max_growth = is_constrained_device_ ? CONSTRAINED_GROWTH_CAP : 2.0f;
-        ratio = std::min(ratio, max_growth);
-        int new_lpf = static_cast<int>(layers_per_frame_ * ratio);
-        // Smooth increase (take average of current and target)
-        layers_per_frame_ = (layers_per_frame_ + new_lpf) / 2;
-    } else if (last_frame_render_ms_ > static_cast<uint32_t>(adaptive_target_ms_ * 2)) {
-        // Significantly over budget - reduce aggressively
-        float ratio = static_cast<float>(adaptive_target_ms_) / std::max(1u, last_frame_render_ms_);
-        layers_per_frame_ = static_cast<int>(layers_per_frame_ * ratio);
-    } else if (last_frame_render_ms_ > static_cast<uint32_t>(adaptive_target_ms_)) {
-        // Slightly over budget - reduce gradually
-        layers_per_frame_ = layers_per_frame_ * 3 / 4; // 75% of current
-    }
-
-    // Clamp to valid range (using device-aware max)
-    layers_per_frame_ = std::clamp(layers_per_frame_, MIN_LAYERS_PER_FRAME, max_layers_per_frame_);
-
-    // Log significant changes
     if (layers_per_frame_ != old_lpf) {
         spdlog::trace("[GCodeLayerRenderer] Adaptive lpf: {} -> {} (render={}ms, target={}ms)",
                       old_lpf, layers_per_frame_, last_frame_render_ms_, adaptive_target_ms_);
