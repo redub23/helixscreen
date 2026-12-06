@@ -414,6 +414,8 @@ translations:
   CALIBRATION: CALIBRATION
   CAPABILITIES: CAPABILITIES
   CARTOGRAPHER: CARTOGRAPHER
+  CFS bus: CFS bus
+  CFS error: CFS error
   CFS is busy: CFS is busy
   CFS motor overloaded: CFS motor overloaded
   CFS system error: CFS system error

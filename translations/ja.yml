@@ -399,6 +399,8 @@ translations:
   CALIBRATION: キャリブレーション
   CAPABILITIES: 機能
   CARTOGRAPHER: CARTOGRAPHER
+  CFS bus: CFSバス
+  CFS error: CFSエラー
   CFS is busy: CFS がビジー状態です
   CFS motor overloaded: CFS モーターが過負荷です
   CFS system error: CFS システムエラー

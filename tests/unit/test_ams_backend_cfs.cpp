@@ -7339,3 +7339,34 @@ TEST_CASE("CFS clear_slot_override clears the Box profile on Fork only", "[ams][
 
     REQUIRE(backend.captured == std::vector<std::string>{"_BOX_SLOT_CLEAR SLOT=2"});
 }
+
+TEST_CASE("CFS fork: box.errors raises and clears a CFS error", "[ams][cfs][fork][errors]") {
+    CfsRemapHelper backend;
+    CfsTestAccess::handle_status(backend, make_cfs_notification(make_flat_fork_box()));
+    REQUIRE(backend.get_system_info().action == AmsAction::IDLE);
+
+    json errors = json::array();
+    errors.push_back({{"box", 1},
+                      {"code", 10},
+                      {"status", "FEED_TIMEOUT"},
+                      {"detail", "(FEED_TIMEOUT): Feed timed out."},
+                      {"severity", "fatal"}});
+    CfsTestAccess::handle_status(backend, make_cfs_notification(json{{"errors", errors}}));
+
+    auto info = backend.get_system_info();
+    REQUIRE(info.action == AmsAction::ERROR);
+    REQUIRE(info.operation_detail == "CFS 1 (FEED_TIMEOUT): Feed timed out.");
+    auto fault = backend.current_error();
+    REQUIRE(fault.has_value());
+
+    CfsTestAccess::handle_status(backend, make_cfs_notification(json{{"errors", json::array()}}));
+    REQUIRE(backend.get_system_info().action == AmsAction::IDLE);
+    REQUIRE(backend.get_system_info().operation_detail.empty());
+}
+
+TEST_CASE("CFS fork: describe_fork_errors names each box", "[ams][cfs][fork][errors]") {
+    json errors = json::array();
+    errors.push_back({{"box", 2}, {"status", "SLOT_EMPTY"}, {"detail", ""}});
+    errors.push_back({{"box", nullptr}, {"status", "BUS"}, {"detail", "bus wedged"}});
+    REQUIRE(AmsBackendCfs::describe_fork_errors(errors) == "CFS 2 SLOT_EMPTY\nCFS bus bus wedged");
+}

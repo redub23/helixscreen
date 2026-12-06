@@ -392,6 +392,8 @@
   <translation tag="CALIBRATION" ru="КАЛИБРОВКА"/>
   <translation tag="CAPABILITIES" ru="ВОЗМОЖНОСТИ"/>
   <translation tag="CARTOGRAPHER" ru="CARTOGRAPHER"/>
+  <translation tag="CFS bus" ru="Шина CFS"/>
+  <translation tag="CFS error" ru="Ошибка CFS"/>
   <translation tag="CFS is busy" ru="CFS занят"/>
   <translation tag="CFS motor overloaded" ru="Двигатель CFS перегружен"/>
   <translation tag="CFS system error" ru="Системная ошибка CFS"/>

@@ -427,6 +427,8 @@ translations:
   CALIBRATION: CALIBRACIÓN
   CAPABILITIES: CAPACIDADES
   CARTOGRAPHER: CARTOGRAPHER
+  CFS bus: Bus CFS
+  CFS error: Error de CFS
   CFS is busy: El CFS está ocupado
   CFS motor overloaded: Motor del CFS sobrecargado
   CFS system error: Error del sistema CFS

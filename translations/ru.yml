@@ -421,6 +421,8 @@ translations:
   CALIBRATION: КАЛИБРОВКА
   CAPABILITIES: ВОЗМОЖНОСТИ
   CARTOGRAPHER: CARTOGRAPHER
+  CFS bus: Шина CFS
+  CFS error: Ошибка CFS
   CFS is busy: CFS занят
   CFS motor overloaded: Двигатель CFS перегружен
   CFS system error: Системная ошибка CFS

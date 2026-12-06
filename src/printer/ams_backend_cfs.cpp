@@ -1642,6 +1642,13 @@ void AmsBackendCfs::handle_box_frame(const nlohmann::json& box, bool print_holds
         }
     }
 
+    if (macro_variant_ == CfsMacroVariant::Fork) {
+        auto errors_it = box.find("errors");
+        if (errors_it != box.end() && errors_it->is_array()) {
+            apply_fork_errors(*errors_it);
+        }
+    }
+
     // Partial updates (measuring_wheel, etc.): skip — don't touch state
     if (!is_full_update) {
         return;
@@ -3994,8 +4001,64 @@ std::optional<helix::ErrorEvent> AmsBackendCfs::current_error() const {
     // Tracked with the rest of the K1 hardware work in #968.
     std::vector<helix::RecoveryAction> actions;
     actions.push_back({lv_tr("Reset CFS"), reset_gcode(), "cfs::error_clear", "danger"});
-    return helix::make_ams_fault_event(helix::ErrorSource::CFS, lv_tr("Filament operation failed"),
+    return helix::make_ams_fault_event(helix::ErrorSource::CFS,
+                                       firmware_error_shown_ ? lv_tr("CFS error")
+                                                             : lv_tr("Filament operation failed"),
                                        system_info_.operation_detail, std::move(actions));
+}
+
+std::string AmsBackendCfs::describe_fork_errors(const nlohmann::json& errors) {
+    std::string text;
+    for (const auto& entry : errors) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        const int box = helix::json_util::safe_int(entry, "box", -1);
+        const std::string detail = helix::json_util::safe_string(entry, "detail", "");
+        const std::string status = helix::json_util::safe_string(entry, "status", "");
+        std::string line = box >= 0 ? "CFS " + std::to_string(box) : std::string(lv_tr("CFS bus"));
+        line += " ";
+        line += detail.empty() ? status : detail;
+        if (!text.empty()) {
+            text += "\n";
+        }
+        text += line;
+    }
+    return text;
+}
+
+void AmsBackendCfs::apply_fork_errors(const nlohmann::json& errors) {
+    const std::string text = describe_fork_errors(errors);
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!text.empty()) {
+            // A running operation keeps its phase; its own end decides the
+            // outcome, and the next frame still carries the list.
+            const bool idle_or_error =
+                system_info_.action == AmsAction::IDLE || system_info_.action == AmsAction::ERROR;
+            if (idle_or_error && !phase_tracker_.active &&
+                (system_info_.action != AmsAction::ERROR || firmware_error_shown_) &&
+                system_info_.operation_detail != text) {
+                spdlog::warn("[AMS CFS] Firmware reports CFS errors: {}", text);
+                system_info_.action = AmsAction::ERROR;
+                system_info_.operation_detail = text;
+                firmware_error_shown_ = true;
+                changed = true;
+            }
+        } else if (firmware_error_shown_) {
+            firmware_error_shown_ = false;
+            if (system_info_.action == AmsAction::ERROR) {
+                spdlog::info("[AMS CFS] Firmware CFS errors cleared");
+                system_info_.action = AmsAction::IDLE;
+                system_info_.operation_detail.clear();
+                changed = true;
+            }
+        }
+    }
+    if (changed) {
+        emit_event(EVENT_STATE_CHANGED);
+    }
 }
 
 std::string AmsBackendCfs::reset_gcode() {

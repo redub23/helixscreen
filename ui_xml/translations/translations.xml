@@ -392,6 +392,8 @@
   <translation tag="CALIBRATION" de="KALIBRIERUNG" en="CALIBRATION" es="CALIBRACIÓN" fr="CALIBRATION" it="CALIBRAZIONE" ja="キャリブレーション" pt="CALIBRAÇÃO" ru="КАЛИБРОВКА" zh="校准"/>
   <translation tag="CAPABILITIES" de="FÄHIGKEITEN" en="CAPABILITIES" es="CAPACIDADES" fr="CAPACITÉS" it="FUNZIONALITÀ" ja="機能" pt="CAPACIDADES" ru="ВОЗМОЖНОСТИ" zh="功能"/>
   <translation tag="CARTOGRAPHER" de="CARTOGRAPHER" en="CARTOGRAPHER" es="CARTOGRAPHER" fr="CARTOGRAPHER" it="CARTOGRAPHER" ja="CARTOGRAPHER" pt="CARTOGRAPHER" ru="CARTOGRAPHER" zh="CARTOGRAPHER"/>
+  <translation tag="CFS bus" de="CFS-Bus" en="CFS bus" es="Bus CFS" fr="Bus CFS" it="Bus CFS" ja="CFSバス" pt="Barramento CFS" ru="Шина CFS" zh="CFS 总线"/>
+  <translation tag="CFS error" de="CFS-Fehler" en="CFS error" es="Error de CFS" fr="Erreur CFS" it="Errore CFS" ja="CFSエラー" pt="Erro do CFS" ru="Ошибка CFS" zh="CFS 错误"/>
   <translation tag="CFS is busy" de="CFS ist beschäftigt" en="CFS is busy" es="El CFS está ocupado" fr="Le CFS est occupé" it="Il CFS è occupato" ja="CFS がビジー状態です" pt="O CFS está ocupado" ru="CFS занят" zh="CFS 正忙"/>
   <translation tag="CFS motor overloaded" de="CFS-Motor überlastet" en="CFS motor overloaded" es="Motor del CFS sobrecargado" fr="Moteur du CFS en surcharge" it="Motore CFS sovraccarico" ja="CFS モーターが過負荷です" pt="Motor do CFS sobrecarregado" ru="Двигатель CFS перегружен" zh="CFS 电机过载"/>
   <translation tag="CFS system error" de="CFS-Systemfehler" en="CFS system error" es="Error del sistema CFS" fr="Erreur système du CFS" it="Errore di sistema CFS" ja="CFS システムエラー" pt="Erro de sistema do CFS" ru="Системная ошибка CFS" zh="CFS 系统错误"/>

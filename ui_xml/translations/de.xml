@@ -392,6 +392,8 @@
   <translation tag="CALIBRATION" de="KALIBRIERUNG"/>
   <translation tag="CAPABILITIES" de="FÄHIGKEITEN"/>
   <translation tag="CARTOGRAPHER" de="CARTOGRAPHER"/>
+  <translation tag="CFS bus" de="CFS-Bus"/>
+  <translation tag="CFS error" de="CFS-Fehler"/>
   <translation tag="CFS is busy" de="CFS ist beschäftigt"/>
   <translation tag="CFS motor overloaded" de="CFS-Motor überlastet"/>
   <translation tag="CFS system error" de="CFS-Systemfehler"/>

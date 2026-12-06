@@ -392,6 +392,8 @@
   <translation tag="CALIBRATION" ja="キャリブレーション"/>
   <translation tag="CAPABILITIES" ja="機能"/>
   <translation tag="CARTOGRAPHER" ja="CARTOGRAPHER"/>
+  <translation tag="CFS bus" ja="CFSバス"/>
+  <translation tag="CFS error" ja="CFSエラー"/>
   <translation tag="CFS is busy" ja="CFS がビジー状態です"/>
   <translation tag="CFS motor overloaded" ja="CFS モーターが過負荷です"/>
   <translation tag="CFS system error" ja="CFS システムエラー"/>

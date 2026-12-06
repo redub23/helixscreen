@@ -1122,6 +1122,20 @@ class AmsBackendCfs : public AmsSubscriptionBackend {
     // debug; not yet surfaced to the UI.
     int last_filament_useup_ = -1;
 
+    // The fork firmware's own fault list (box.errors) put the backend in ERROR,
+    // as opposed to a phase-verification failure. Only that kind clears when
+    // the list empties. Guarded by mutex_.
+    bool firmware_error_shown_ = false;
+
+    /// Apply a fork `errors` array: raise ERROR with every fault named, or
+    /// clear an ERROR this list raised once it is empty.
+    void apply_fork_errors(const nlohmann::json& errors);
+
+  public:
+    /// One readable line per fork `errors` entry, joined with newlines.
+    [[nodiscard]] static std::string describe_fork_errors(const nlohmann::json& errors);
+
+  private:
     // Capture op-start state (filament + extruder target). Sets phase_tracker_.active.
     // Caller must hold mutex_.
     void begin_phase_tracking();

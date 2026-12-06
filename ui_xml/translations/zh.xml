@@ -392,6 +392,8 @@
   <translation tag="CALIBRATION" zh="校准"/>
   <translation tag="CAPABILITIES" zh="功能"/>
   <translation tag="CARTOGRAPHER" zh="CARTOGRAPHER"/>
+  <translation tag="CFS bus" zh="CFS 总线"/>
+  <translation tag="CFS error" zh="CFS 错误"/>
   <translation tag="CFS is busy" zh="CFS 正忙"/>
   <translation tag="CFS motor overloaded" zh="CFS 电机过载"/>
   <translation tag="CFS system error" zh="CFS 系统错误"/>
