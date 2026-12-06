@@ -56,12 +56,12 @@ jobs:
     - name: Name the pull request's base for the branch gates
       if: github.event_name == 'pull_request'
       run: |
-        base=HEAD^1
         if [ "${{ github.head_ref }}" = automated-upstream-sync ] || [[ "${{ github.head_ref }}" == upstream-* ]]; then
           git fetch -q --no-tags https://github.com/prestonbrown/helixscreen.git main
-          base=$(git merge-base HEAD FETCH_HEAD)
+          git update-ref "refs/remotes/origin/${{ github.base_ref }}" "$(git merge-base HEAD FETCH_HEAD)"
+        else
+          git update-ref "refs/remotes/origin/${{ github.base_ref }}" HEAD^1
         fi
-        git update-ref "refs/remotes/origin/${{ github.base_ref }}" "$base"
         git log --oneline -1 "origin/${{ github.base_ref }}"
 
     # lib/helix-xml is a submodule, and quality-checks.sh regenerates the XML
