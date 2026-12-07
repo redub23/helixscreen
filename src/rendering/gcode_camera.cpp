@@ -36,7 +36,6 @@ void GCodeCamera::rotate(float delta_azimuth, float delta_elevation) {
     azimuth_ += delta_azimuth;
     elevation_ += delta_elevation;
 
-    // Wrap azimuth to [0, 360)
     while (azimuth_ >= 360.0f)
         azimuth_ -= 360.0f;
     while (azimuth_ < 0.0f)
@@ -61,7 +60,6 @@ void GCodeCamera::pan(float delta_x, float delta_y) {
     // Up vector in camera space (perpendicular to view and right)
     glm::vec3 camera_up = glm::normalize(glm::cross(right, view_dir));
 
-    // Apply pan
     target_ += right * delta_x;
     target_ += camera_up * delta_y;
 
@@ -71,7 +69,7 @@ void GCodeCamera::pan(float delta_x, float delta_y) {
 void GCodeCamera::zoom(float factor) {
     zoom_level_ *= factor;
 
-    // Clamp zoom to reasonable range (increased max for close inspection)
+    // Clamp zoom to reasonable range (the 100x max allows close inspection)
     zoom_level_ = std::clamp(zoom_level_, 0.1f, 100.0f);
 
     update_matrices();
@@ -117,7 +115,6 @@ void GCodeCamera::fit_to_bounds(const AABB& raw_bounds) {
         return;
     }
 
-    // Set target to center of bounding box
     target_ = bounds.center();
 
     // Set distance far enough for near/far clipping planes
@@ -181,20 +178,21 @@ void GCodeCamera::fit_to_bounds(const AABB& raw_bounds) {
         zoom_for_height = fill * side * distance_ / (proj_height * viewport_h);
         zoom_for_width = fill * side * distance_ / (proj_width * viewport_h);
     } else {
-        // Compute zoom so the projected model fits with ~5% margin on each side
+        // Compute zoom so the projected model fills kMargin (0.80) of the usable
+        // area, which leaves about 10% margin on each side of the limiting axis
         // ortho_size = distance / (2 * zoom), visible = 2 * ortho_size (vertical)
-        // We need: proj_height <= 2 * ortho_size * margin, and
+        // We need: proj_height <= 2 * ortho_size * usable_height_frac * margin, and
         //          proj_width  <= 2 * ortho_size * aspect * margin
-        constexpr float MARGIN = 0.80f; // ~10% margin on each side
+        constexpr float kMargin = 0.80f; // ~10% margin on each side
 
         // Same shape rule as compute_auto_fit(): only a model markedly taller
         // than it is wide keeps the full viewport height and runs under the
         // bottom UI strip. Anything squatter is framed to sit above it.
-        const bool elongated = proj_height > projection::ELONGATION_LIMIT * proj_width;
+        const bool elongated = proj_height > projection::kElongationLimit * proj_width;
         const float usable_height_frac = elongated ? 1.0f : (1.0f - bottom_occlusion_);
 
-        zoom_for_height = distance_ * usable_height_frac / (proj_height / MARGIN);
-        zoom_for_width = distance_ * aspect / (proj_width / MARGIN);
+        zoom_for_height = distance_ * usable_height_frac / (proj_height / kMargin);
+        zoom_for_width = distance_ * aspect / (proj_width / kMargin);
     }
     zoom_level_ = std::min(zoom_for_height, zoom_for_width);
     zoom_level_ = std::clamp(zoom_level_, 0.1f, 100.0f);
@@ -249,7 +247,6 @@ void GCodeCamera::set_isometric_view() {
 
 void GCodeCamera::set_azimuth(float azimuth) {
     azimuth_ = azimuth;
-    // Wrap azimuth to [0, 360)
     while (azimuth_ >= 360.0f)
         azimuth_ -= 360.0f;
     while (azimuth_ < 0.0f)
@@ -264,7 +261,7 @@ void GCodeCamera::set_elevation(float elevation) {
 }
 
 void GCodeCamera::set_zoom_level(float zoom) {
-    // Clamp zoom to reasonable range (increased max for close inspection)
+    // Clamp zoom to reasonable range (the 100x max allows close inspection)
     zoom_level_ = std::clamp(zoom, 0.1f, 100.0f);
     update_matrices();
 }
@@ -325,7 +322,7 @@ void GCodeCamera::update_matrices() {
 
         projection_matrix_ = glm::ortho(left, right, bottom, top, near_plane_, far_plane_);
     } else {
-        // Perspective projection (not used in Phase 1)
+        // Perspective projection (not fully implemented)
         float fov = glm::radians(60.0f / zoom_level_);
         projection_matrix_ = glm::perspective(fov, aspect_ratio, near_plane_, far_plane_);
     }

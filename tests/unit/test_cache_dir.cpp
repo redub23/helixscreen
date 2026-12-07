@@ -9,19 +9,22 @@
  * config, platform, XDG, HOME, /var/tmp, /tmp fallbacks.
  */
 
+#include "../test_helpers/scoped_env.h"
+#include "../test_helpers/unique_temp_dir.h"
 #include "app_globals.h"
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <optional>
 #include <unistd.h>
 
 #include "../catch_amalgamated.hpp"
 
 // Helper: create a unique temp directory for test isolation
 static std::string make_test_tmpdir(const std::string& label) {
-    std::string path = std::string("/tmp/helix_test_cache_") + label + "_" +
-                       std::to_string(static_cast<unsigned long>(time(nullptr)));
+    std::string path = helix::test::unique_temp_dir("helix_test_cache_" + label);
     std::filesystem::create_directories(path);
     return path;
 }
@@ -32,36 +35,12 @@ static void cleanup_dir(const std::string& path) {
     std::filesystem::remove_all(path, ec);
 }
 
-// RAII guard for env vars - restores original value on destruction
-namespace {
-struct EnvGuard {
-    std::string name;
-    std::string original;
-    bool was_set;
-
-    explicit EnvGuard(const char* env_name) : name(env_name) {
-        const char* val = std::getenv(env_name);
-        was_set = (val != nullptr);
-        if (was_set)
-            original = val;
-    }
-
-    ~EnvGuard() {
-        if (was_set) {
-            setenv(name.c_str(), original.c_str(), 1);
-        } else {
-            unsetenv(name.c_str());
-        }
-    }
-};
-} // namespace
-
 // ============================================================================
 // get_helix_cache_dir() Tests
 // ============================================================================
 
 TEST_CASE("get_helix_cache_dir HELIX_CACHE_DIR override", "[cache]") {
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     std::string tmpdir = make_test_tmpdir("env_override");
 
     SECTION("Uses HELIX_CACHE_DIR when set") {
@@ -88,10 +67,12 @@ TEST_CASE("get_helix_cache_dir HELIX_CACHE_DIR override", "[cache]") {
 }
 
 TEST_CASE("get_helix_cache_dir falls through on empty env", "[cache]") {
-    EnvGuard helix_guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv helix_guard("HELIX_CACHE_DIR");
     unsetenv("HELIX_CACHE_DIR");
 
-    std::string result = get_helix_cache_dir("fallthrough_test");
+    // The fallback root is every shard's, so the subdirectory is this process's own.
+    const std::string result =
+        get_helix_cache_dir("fallthrough_test_" + helix::test::unique_suffix());
 
     // Should still resolve to something valid (XDG, HOME, /var/tmp, or /tmp)
     REQUIRE(!result.empty());
@@ -101,11 +82,11 @@ TEST_CASE("get_helix_cache_dir falls through on empty env", "[cache]") {
 }
 
 TEST_CASE("get_helix_cache_dir falls through on invalid env path", "[cache]") {
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     // Set to a path that can't be created (nested under /nonexistent)
     setenv("HELIX_CACHE_DIR", "/nonexistent/readonly/cache", 1);
 
-    std::string result = get_helix_cache_dir("invalid_test");
+    const std::string result = get_helix_cache_dir("invalid_test_" + helix::test::unique_suffix());
 
     // Should gracefully fall through to a working directory
     REQUIRE(!result.empty());
@@ -115,7 +96,7 @@ TEST_CASE("get_helix_cache_dir falls through on invalid env path", "[cache]") {
 }
 
 TEST_CASE("get_helix_cache_dir result is writable", "[cache]") {
-    std::string result = get_helix_cache_dir("writable_test");
+    const std::string result = get_helix_cache_dir("writable_test_" + helix::test::unique_suffix());
     REQUIRE(!result.empty());
 
     // Verify we can actually write a file there
@@ -132,8 +113,9 @@ TEST_CASE("get_helix_cache_dir result is writable", "[cache]") {
 }
 
 TEST_CASE("get_helix_cache_dir different subdirs get different paths", "[cache]") {
-    std::string dir_a = get_helix_cache_dir("subdir_alpha");
-    std::string dir_b = get_helix_cache_dir("subdir_beta");
+    const std::string suffix = "_" + helix::test::unique_suffix();
+    const std::string dir_a = get_helix_cache_dir("subdir_alpha" + suffix);
+    const std::string dir_b = get_helix_cache_dir("subdir_beta" + suffix);
 
     REQUIRE(dir_a != dir_b);
     REQUIRE(dir_a.find("subdir_alpha") != std::string::npos);
@@ -147,11 +129,11 @@ TEST_CASE("get_helix_cache_dir different subdirs get different paths", "[cache]"
 // peek_helix_cache_dir() — resolution without materialization
 // ============================================================================
 //
-// The cascade used to answer "where does the cache go?" by calling ensure_dir()
-// and reading success as the verdict, so asking the question created the
-// answer. Anything that only wanted the path — a sweep classifying a directory
-// found on disk as live-or-stale, a diagnostic printing the location — left a
-// directory tree behind as the cost of asking.
+// The cascade must not answer "where does the cache go?" by calling ensure_dir()
+// and reading success as the verdict: asking the question would create the
+// answer, and anything that only wants the path (a sweep classifying a
+// directory found on disk as live-or-stale, a diagnostic printing the location)
+// would leave a directory tree behind as the cost of asking.
 
 // Unique per run so the /var/tmp and /tmp rungs of the cascade can be asserted
 // absent without colliding with a real cache or a previous test run.
@@ -161,7 +143,7 @@ static std::string unique_subdir(const std::string& label) {
 }
 
 TEST_CASE("peek_helix_cache_dir resolves without creating", "[cache]") {
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     std::string tmpdir = make_test_tmpdir("peek_nocreate");
     setenv("HELIX_CACHE_DIR", tmpdir.c_str(), 1);
     const std::string sub = unique_subdir("nocreate");
@@ -180,7 +162,7 @@ TEST_CASE("peek_helix_cache_dir resolves without creating", "[cache]") {
 }
 
 TEST_CASE("peek agrees with get, and only get creates", "[cache]") {
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     std::string tmpdir = make_test_tmpdir("peek_agrees");
     setenv("HELIX_CACHE_DIR", tmpdir.c_str(), 1);
     const std::string sub = unique_subdir("agrees");
@@ -200,7 +182,7 @@ TEST_CASE("peek agrees with get, and only get creates", "[cache]") {
 }
 
 TEST_CASE("get_helix_cache_dir creates only the winning tier", "[cache]") {
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     std::string tmpdir = make_test_tmpdir("only_winner");
     setenv("HELIX_CACHE_DIR", tmpdir.c_str(), 1);
     const std::string sub = unique_subdir("winner");
@@ -211,7 +193,9 @@ TEST_CASE("get_helix_cache_dir creates only the winning tier", "[cache]") {
 
     // Lower rungs of the cascade must be untouched — the override won, so
     // nothing below it had any reason to be materialized.
+    // FIXED_TMP_OK: read-only input: the case asks whether anything was made there
     REQUIRE_FALSE(std::filesystem::exists("/var/tmp/helix_" + sub));
+    // FIXED_TMP_OK: read-only input: the case asks whether anything was made there
     REQUIRE_FALSE(std::filesystem::exists("/tmp/helix_" + sub));
 
     cleanup_dir(tmpdir);
@@ -219,11 +203,10 @@ TEST_CASE("get_helix_cache_dir creates only the winning tier", "[cache]") {
 
 TEST_CASE("a candidate under an unwritable parent is skipped, not created", "[cache]") {
     if (geteuid() == 0) {
-        SUCCEED("running as root — mode bits do not deny access");
-        return;
+        SKIP("running as root: mode bits do not deny access");
     }
 
-    EnvGuard guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv guard("HELIX_CACHE_DIR");
     std::string locked = make_test_tmpdir("locked_parent");
     std::filesystem::permissions(locked, std::filesystem::perms::owner_read |
                                              std::filesystem::perms::owner_exec);
@@ -343,8 +326,8 @@ TEST_CASE("the sweep reclaims NOTHING on a host build", "[cache]") {
     // rung defined, the XDG/HOME rung IS the live cache, so a sweep that ran
     // here would treat a developer's real ~/.cache/helix as stale. Seed every
     // lower rung and require all of them to survive.
-    EnvGuard cache_guard("HELIX_CACHE_DIR");
-    EnvGuard xdg_guard("XDG_CACHE_HOME");
+    helix::ScopedEnv cache_guard("HELIX_CACHE_DIR");
+    helix::ScopedEnv xdg_guard("XDG_CACHE_HOME");
 
     std::string root = make_test_tmpdir("sweep_noop");
     setenv("HELIX_CACHE_DIR", (root + "/pinned").c_str(), 1);
@@ -381,9 +364,11 @@ bool all_viable(const std::string&) {
 std::vector<CacheCandidate> device_shape() {
     return {
         {"/usr/data/helixscreen/cache/helix_thumbs", "HELIX_CACHE_DIR", false},
-        {"/usr/data/helixscreen/cache/helix_thumbs", "MIPS", true},
+        {"/usr/data/helixscreen-state/cache/helix_thumbs", "k1", true},
         {"/root/.cache/helix/helix_thumbs", nullptr, false},
+        // FIXED_TMP_OK: read-only input: a candidate select_stale_paths only compares
         {"/var/tmp/helix_helix_thumbs", nullptr, false},
+        // FIXED_TMP_OK: read-only input: a candidate select_stale_paths only compares
         {"/tmp/helix_helix_thumbs", nullptr, false},
     };
 }
@@ -405,7 +390,7 @@ TEST_CASE("select_stale_paths never reclaims a deliberate rung", "[cache]") {
     std::vector<CacheCandidate> c = {
         {"/pinned/helix_thumbs", "HELIX_CACHE_DIR", false},
         {"/configured/helix_thumbs", "config", false},
-        {"/platform/helix_thumbs", "MIPS", true},
+        {"/platform/helix_thumbs", "k1", true},
         {"/home/dev/.cache/helix/helix_thumbs", nullptr, false},
     };
     const std::vector<std::string> stale = select_stale_paths(c, all_viable);
@@ -419,6 +404,7 @@ TEST_CASE("select_stale_paths returns nothing without a platform rung", "[cache]
     std::vector<CacheCandidate> c = {
         {"/pinned/helix_thumbs", "HELIX_CACHE_DIR", false},
         {"/home/dev/.cache/helix/helix_thumbs", nullptr, false},
+        // FIXED_TMP_OK: read-only input: a candidate select_stale_paths only compares
         {"/tmp/helix_helix_thumbs", nullptr, false},
     };
     CHECK(select_stale_paths(c, all_viable).empty());
@@ -526,4 +512,193 @@ TEST_CASE("migrate_state_root drops empty legacy scaffolding", "[cache]") {
     REQUIRE(std::filesystem::exists(current + "/logs/marker"));
 
     cleanup_dir(root);
+}
+
+// ---------------------------------------------------------------------------
+// migrate_state_identity() - the telemetry identity follows a state root move
+// ---------------------------------------------------------------------------
+
+using helix::cache_internal::migrate_state_identity;
+
+namespace {
+void write_identity(const std::string& root, const std::string& uuid) {
+    std::filesystem::create_directories(root);
+    std::ofstream(root + "/telemetry_device.json")
+        << R"({"uuid":")" << uuid << R"(","salt":"s-)" << uuid << R"("})";
+}
+
+std::string read_text(const std::string& path) {
+    std::ifstream in(path);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+} // namespace
+
+TEST_CASE("migrate_state_identity moves the identity into a new state root", "[cache][2092]") {
+    const std::string root = make_test_tmpdir("identity_move");
+    const std::string legacy = root + "/srv/helixscreen-state";
+    const std::string current = root + "/mod_data/helixscreen-state";
+    write_identity(legacy, "old-uuid");
+    seed_state(legacy, "cache");
+
+    REQUIRE(migrate_state_identity(legacy, current));
+    CHECK(read_text(current + "/telemetry_device.json").find("old-uuid") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(legacy + "/telemetry_device.json"));
+    // The cache rebuilds wherever the root is: it stays behind.
+    CHECK(std::filesystem::exists(legacy + "/cache/marker"));
+    CHECK_FALSE(std::filesystem::exists(current + "/cache"));
+
+    // Once moved there is nothing left to move.
+    CHECK_FALSE(migrate_state_identity(legacy, current));
+    cleanup_dir(root);
+}
+
+TEST_CASE("migrate_state_identity never replaces an identity the new root holds", "[cache][2092]") {
+    const std::string root = make_test_tmpdir("identity_keep");
+    const std::string legacy = root + "/srv/helixscreen-state";
+    const std::string current = root + "/mod_data/helixscreen-state";
+    write_identity(legacy, "old-uuid");
+    write_identity(current, "new-uuid");
+
+    CHECK_FALSE(migrate_state_identity(legacy, current));
+    CHECK(read_text(current + "/telemetry_device.json").find("new-uuid") != std::string::npos);
+    CHECK(read_text(legacy + "/telemetry_device.json").find("old-uuid") != std::string::npos);
+    cleanup_dir(root);
+}
+
+TEST_CASE("migrate_state_identity does nothing without a legacy identity", "[cache][2092]") {
+    const std::string root = make_test_tmpdir("identity_none");
+    const std::string legacy = root + "/srv/helixscreen-state";
+    const std::string current = root + "/mod_data/helixscreen-state";
+    seed_state(legacy, "cache");
+
+    CHECK_FALSE(migrate_state_identity(legacy, current));
+    CHECK_FALSE(std::filesystem::exists(current));
+    cleanup_dir(root);
+}
+
+// ---------------------------------------------------------------------------
+// board_cache_candidates() - the platform rung is a per-board table
+// ---------------------------------------------------------------------------
+
+#include "board_identity.h"
+#include "platform_info.h"
+
+using helix::FlashForgeModTree;
+using helix::board::Board;
+using helix::cache_internal::board_cache_candidates;
+
+namespace {
+/// The paths of @p rungs, in order, after checking each is a labelled platform rung.
+std::vector<std::string> rung_paths(const std::vector<CacheCandidate>& rungs, Board board) {
+    std::vector<std::string> out;
+    for (const auto& c : rungs) {
+        CHECK(c.platform);
+        CHECK(std::string(c.tier) == helix::board::info(board).key);
+        out.push_back(c.path);
+    }
+    return out;
+}
+} // namespace
+
+TEST_CASE("board_cache_candidates names each board's rung", "[cache]") {
+    using V = std::vector<std::string>;
+    auto paths = [](Board b, FlashForgeModTree t) {
+        return rung_paths(board_cache_candidates(b, t, "x"), b);
+    };
+
+    CHECK(paths(Board::Ad5m, FlashForgeModTree::None) == V{"/data/.helixscreen/cache/x"});
+    CHECK(paths(Board::Cc1, FlashForgeModTree::None) ==
+          V{"/user-resource/helixscreen-state/cache/x"});
+    CHECK(paths(Board::K2, FlashForgeModTree::None) ==
+          V{"/mnt/UDISK/helixscreen-state/cache/x", "/usr/data/helixscreen-state/cache/x"});
+    CHECK(paths(Board::K1, FlashForgeModTree::None) == V{"/usr/data/helixscreen-state/cache/x"});
+    CHECK(paths(Board::SnapmakerU1, FlashForgeModTree::None) ==
+          V{"/userdata/helixscreen-state/cache/x"});
+    CHECK(paths(Board::Generic, FlashForgeModTree::None).empty());
+
+    // The FlashForge MIPS boards split on the mod tree: Z-Mod keeps state under /srv,
+    // Forge-X under the mod's own durable config directory.
+    for (Board b : {Board::Ad5x, Board::Creator5, Board::Creator5Pro}) {
+        INFO("board: " << helix::board::info(b).key);
+        CHECK(paths(b, FlashForgeModTree::Zmod) == V{"/srv/helixscreen-state/cache/x"});
+        CHECK(paths(b, FlashForgeModTree::None) == V{"/srv/helixscreen-state/cache/x"});
+        CHECK(paths(b, FlashForgeModTree::ForgeX) ==
+              V{"/opt/config/mod_data/helixscreen-state/cache/x"});
+    }
+}
+
+#include "helix_install_roots.h"
+
+TEST_CASE("every board's cache rung lives under a known state root", "[cache]") {
+    // A state root missing from kStateRoots is logs and crash files a debug bundle cannot
+    // find, and a tree the uninstaller never sweeps.
+    for (int i = 0; i < helix::board::kBoardCount; ++i) {
+        for (FlashForgeModTree tree :
+             {FlashForgeModTree::None, FlashForgeModTree::Zmod, FlashForgeModTree::ForgeX}) {
+            const Board board = static_cast<Board>(i);
+            for (const auto& rung : board_cache_candidates(board, tree, "x")) {
+                bool known = false;
+                for (const char* root : helix::kStateRoots) {
+                    known = known || rung.path.rfind(std::string(root) + "/", 0) == 0;
+                }
+                INFO("board " << helix::board::info(board).key << " rung " << rung.path);
+                CHECK(known);
+            }
+        }
+    }
+}
+
+TEST_CASE("the Forge-X state root is a known state root", "[cache]") {
+    bool found = false;
+    for (const char* root : helix::kStateRoots) {
+        found = found || std::string(root) == "/opt/config/mod_data/helixscreen-state";
+    }
+    CHECK(found);
+}
+
+TEST_CASE("only a Forge-X tree moves its identity off the Z-Mod state root", "[cache][2092]") {
+    using helix::cache_internal::state_identity_migration;
+    using P = std::optional<std::pair<std::string, std::string>>;
+    const P forgex{{"/srv/helixscreen-state", "/opt/config/mod_data/helixscreen-state"}};
+
+    for (const Board board : {Board::Ad5x, Board::Creator5, Board::Creator5Pro}) {
+        INFO("board " << helix::board::info(board).key);
+        CHECK(state_identity_migration(board, FlashForgeModTree::ForgeX) == forgex);
+        CHECK(state_identity_migration(board, FlashForgeModTree::Zmod) == P{});
+        CHECK(state_identity_migration(board, FlashForgeModTree::None) == P{});
+    }
+    for (const Board board : {Board::Ad5m, Board::K1, Board::SnapmakerU1, Board::Generic}) {
+        INFO("board " << helix::board::info(board).key);
+        CHECK(state_identity_migration(board, FlashForgeModTree::ForgeX) == P{});
+    }
+}
+
+TEST_CASE("state_root_candidates puts the board's state roots before the host fallbacks",
+          "[cache][2085]") {
+    using helix::cache_internal::state_root_candidates;
+    using V = std::vector<std::string>;
+
+    // The telemetry identity resolves here; the board's root is the one beside
+    // the payload, never inside it and never under printer_data.
+    CHECK(state_root_candidates(Board::K1, FlashForgeModTree::None, "/var/lib/hs", "/h/.hs") ==
+          V{"/usr/data/helixscreen-state", "/var/lib/hs", "/h/.hs"});
+    CHECK(state_root_candidates(Board::Ad5x, FlashForgeModTree::Zmod, "/var/lib/hs", "/h/.hs") ==
+          V{"/srv/helixscreen-state", "/var/lib/hs", "/h/.hs"});
+    CHECK(
+        state_root_candidates(Board::K2, FlashForgeModTree::None, "/var/lib/hs", "/h/.hs") ==
+        V{"/mnt/UDISK/helixscreen-state", "/usr/data/helixscreen-state", "/var/lib/hs", "/h/.hs"});
+    CHECK(state_root_candidates(Board::Generic, FlashForgeModTree::None, "/var/lib/hs", "/h/.hs") ==
+          V{"/var/lib/hs", "/h/.hs"});
+
+    // The cache rungs are the same roots, so the two can never name different trees.
+    for (int i = 0; i < helix::board::kBoardCount; ++i) {
+        const Board board = static_cast<Board>(i);
+        V from_rungs;
+        for (const auto& rung : board_cache_candidates(board, FlashForgeModTree::Zmod, "x"))
+            from_rungs.push_back(
+                rung.path.substr(0, rung.path.size() - std::string("/cache/x").size()));
+        V roots = state_root_candidates(board, FlashForgeModTree::Zmod, "a", "b");
+        roots.resize(roots.size() - 2);
+        CHECK(roots == from_rungs);
+    }
 }

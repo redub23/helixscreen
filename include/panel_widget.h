@@ -3,11 +3,12 @@
 
 #pragma once
 
+#include "ui_obj_flags.h"
+
+#include "json_fwd.h"
 #include "lvgl/lvgl.h"
 
 #include <string>
-
-#include "hv/json.hpp"
 
 namespace helix {
 
@@ -21,12 +22,12 @@ class TileSizing;
 ///
 /// LVGL gives us four user flag bits. Before claiming one, check the ledger:
 ///   USER_1  free
-///   USER_2  ui_utils.h           EDIT_CLICK_SUPPRESSED_FLAG, clicks edit mode took
+///   USER_2  ui_utils.h           kEditClickSuppressedFlag, clicks edit mode took
 ///   USER_3  here                 home panel widget tile
 ///   USER_4  ui_sound_preview_*   suppress the button tap sound
 /// USER_3 deliberately over USER_2: helix-xml's flag_to_enum() maps user_1 and
 /// user_2 for <bind_flag_if_*>, so USER_3 is the one XML cannot reach.
-constexpr lv_obj_flag_t PANEL_WIDGET_TILE_FLAG = LV_OBJ_FLAG_USER_3;
+constexpr lv_obj_flag_t kPanelWidgetTileFlag = LV_OBJ_FLAG_USER_3;
 
 /// Base class for home widget instances: behavior, sizing and lifecycle hooks.
 /// A def with no factory (ams) is created as pure XML with no instance; tiles
@@ -110,6 +111,15 @@ class PanelWidget {
     /// widget that measures needs the last granted size, so the base keeps it
     /// rather than each widget carrying its own copy
     /// (prestonbrown/helixscreen#1490).
+    /// Record which home page this tile sits on and whether it covers that whole
+    /// page while it is not the main page (cell_fills_extra_page()). The manager
+    /// calls this right before every notify_size_changed(), so on_size_changed()
+    /// reads the placement it belongs to.
+    void set_page_placement(int page_index, bool fills_extra_page) {
+        page_index_ = page_index;
+        fills_extra_page_ = fills_extra_page;
+    }
+
     void notify_size_changed(int colspan, int rowspan, int width_px, int height_px) {
         granted_colspan_ = colspan;
         granted_rowspan_ = rowspan;
@@ -239,6 +249,14 @@ class PanelWidget {
     int granted_height_px() const {
         return granted_height_px_;
     }
+    /// The home page the manager last placed this tile on (set_page_placement()).
+    int page_index() const {
+        return page_index_;
+    }
+    /// Whether the tile covers a whole page other than the main page.
+    bool fills_extra_page() const {
+        return fills_extra_page_;
+    }
 
     /// Re-run the layout decision against the last granted size.
     ///
@@ -278,6 +296,9 @@ class PanelWidget {
      * and async-guard expiry ONLY. Never reset observers or reparent/clean
      * widgets from here — those need a live tree and a non-delete context
      * (detach() and the destructor still run later on the normal paths).
+     * The one exception is a subtree the tile borrowed from an owner that
+     * outlives it (FullPageContent::host_deleting()): the event fires before
+     * LVGL deletes the children, so handing it back here is what keeps it.
      */
     virtual void on_hooked_root_deleted() {}
 
@@ -301,18 +322,25 @@ class PanelWidget {
     int granted_rowspan_ = 0;
     int granted_width_px_ = 0;
     int granted_height_px_ = 0;
+    int page_index_ = 0;
+    bool fills_extra_page_ = false;
 };
 
-/// Safe recovery of PanelWidget pointer from event callback.
-/// Returns nullptr if widget was detached or obj has no user_data.
+/// Safe recovery of PanelWidget pointer from event callback: the widget bound to
+/// the tile that holds the widget that fired. A ui_button in the tile keeps its own
+/// user_data, so a tile answers for all its children through its root. A widget
+/// outside every tile carries its owner in its own user_data. Returns nullptr if the
+/// widget was detached or there is no owner.
 template <typename T> T* panel_widget_from_event(lv_event_t* e) {
     auto* obj = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
     if (!obj)
         return nullptr;
-    auto* raw = lv_obj_get_user_data(obj);
-    if (!raw)
-        return nullptr;
-    return static_cast<T*>(raw);
+    for (lv_obj_t* o = obj; o; o = lv_obj_get_parent(o)) {
+        if (helix::ui::obj_has_flags(o, kPanelWidgetTileFlag)) {
+            return static_cast<T*>(lv_obj_get_user_data(o));
+        }
+    }
+    return static_cast<T*>(lv_obj_get_user_data(obj));
 }
 
 } // namespace helix

@@ -4,10 +4,10 @@
 
 #include "color_utils.h"
 #include "config.h"
+#include "core/observer_factory.h"
 #include "json_utils.h"
 #include "led/led_color_utils.h"
 #include "led/led_controller.h"
-#include "observer_factory.h"
 #include "printer_state.h"
 
 #include <spdlog/spdlog.h>
@@ -255,23 +255,19 @@ void LedAutoState::unsubscribe_observers() {
     spdlog::debug("[LedAutoState] Unsubscribed from printer state observers");
 }
 
-// ============================================================================
 // Config persistence
-// ============================================================================
 
 void LedAutoState::load_config() {
     auto* cfg = Config::get_instance();
 
     // NOTE: the one-time fold of the legacy /led/auto_state/ block into the
-    // active printer lives in migrate_v19_to_v20() (config.cpp). It used to run
-    // here on every load_config(), and its get_json() probes re-created the
+    // active printer lives in migrate_v19_to_v20() (config.cpp), not here:
+    // a get_json() probe of that block on every load_config() re-creates the
     // /led orphan on every boot (#1129).
 
-    // Enabled flag
     enabled_ = cfg->get<bool>(cfg->df() + "leds/auto_state/enabled", false);
-    strips_ = cfg->get_string_array(cfg->df() + AUTO_STATE_STRIPS_PATH);
+    strips_ = cfg->get_string_array(cfg->df() + kAutoStateStripsPath);
 
-    // Mappings
     mappings_.clear();
     const nlohmann::json* mappings_json = cfg->try_get_json(cfg->df() + "leds/auto_state/mappings");
     if (mappings_json != nullptr && mappings_json->is_object()) {
@@ -336,9 +332,9 @@ void LedAutoState::save_config() {
 
     // An absent key already means the chamber light, and an array there marks the
     // legacy selection as migrated, so an empty list is only written over an array.
-    const nlohmann::json* saved_strips = cfg->try_get_json(cfg->df() + AUTO_STATE_STRIPS_PATH);
+    const nlohmann::json* saved_strips = cfg->try_get_json(cfg->df() + kAutoStateStripsPath);
     if (!strips_.empty() || (saved_strips != nullptr && saved_strips->is_array())) {
-        cfg->set(cfg->df() + AUTO_STATE_STRIPS_PATH, nlohmann::json(strips_));
+        cfg->set(cfg->df() + kAutoStateStripsPath, nlohmann::json(strips_));
     }
 
     cfg->save();
@@ -349,9 +345,9 @@ void stage_light_selection(const SelectionMigration& m) {
     auto* cfg = Config::get_instance();
     // Written directly: LedAutoState::save_config() on an uninitialised instance
     // would save empty mappings over the user's.
-    cfg->set(cfg->df() + AUTO_STATE_STRIPS_PATH, nlohmann::json(m.auto_state_strips));
+    cfg->set(cfg->df() + kAutoStateStripsPath, nlohmann::json(m.auto_state_strips));
     if (!m.light_button.empty()) {
-        cfg->set(cfg->df() + LIGHT_BUTTON_PENDING_PATH, m.light_button);
+        cfg->set(cfg->df() + kLightButtonPendingPath, m.light_button);
     }
     auto& auto_state = LedAutoState::instance();
     if (auto_state.is_initialized()) {

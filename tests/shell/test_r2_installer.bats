@@ -261,7 +261,7 @@ _settings_with_channel() {
     INSTALL_DIR="$BATS_TEST_TMPDIR/install"
     unset MIGRATE_FROM_DIR
     mkdir -p "$INSTALL_DIR/config"
-    printf '{"update":{"channel":%s},"language":"en"}\n' "$1" \
+    printf '{"beta_features": %s,"update":{"channel":%s},"language":"en"}\n' "${2:-false}" "$1" \
         > "$INSTALL_DIR/config/settings.json"
     export INSTALL_DIR
 }
@@ -272,10 +272,24 @@ _settings_with_channel() {
     [ "$R2_CHANNEL" = "beta" ]
 }
 
-@test "resolve_update_channel maps settings channel 2 to dev" {
-    _settings_with_channel 2
+@test "resolve_update_channel maps settings channel 2 to dev whatever beta features says" {
+    # The app follows a stored Dev with beta features off; the installer must
+    # agree, or every run switches the Moonraker entry off for the app to switch
+    # back on.
+    _settings_with_channel 2 false
     resolve_update_channel
-    [ "$R2_CHANNEL" = "dev" ]
+    [ "$R2_CHANNEL" = "dev" ] || fail "without beta features: $R2_CHANNEL"
+}
+
+@test "helix_effective_channel answers the app's channel table" {
+    # tests/fixtures/update_channel_mapping.tsv is read by the [2147] unit test too.
+    local stored want got bad=""
+    while IFS="$(printf '\t')" read -r stored want; do
+        case "$stored" in '#'* | '') continue ;; esac
+        got=$(helix_effective_channel "$stored")
+        [ "$got" = "$want" ] || bad="$bad $stored=$got(want $want)"
+    done < "$BATS_TEST_DIRNAME/../fixtures/update_channel_mapping.tsv"
+    [ -z "$bad" ] || fail "mismatches:$bad"
 }
 
 @test "resolve_update_channel reads through the printer_data symlink" {
@@ -366,6 +380,22 @@ _settings_with_channel() {
     [ "$R2_CHANNEL" = "beta" ]
 }
 
+@test "match_channel_to_version: an alpha on the default channel resolves to dev" {
+    match_channel_to_version "v1.2.0-alpha.4"
+    [ "$R2_CHANNEL" = "dev" ]
+    [ "${_R2_CHANNEL_TO_SEED:-}" = "yes" ]
+}
+
+@test "match_channel_to_version: a channel the app persisted outranks an alpha" {
+    _settings_with_channel 1
+    resolve_update_channel
+
+    match_channel_to_version "v1.2.0-alpha.4"
+
+    [ "$R2_CHANNEL" = "beta" ]
+    [ -z "${_R2_CHANNEL_TO_SEED:-}" ]
+}
+
 @test "match_channel_to_version: a stable version on the default channel stays stable" {
     match_channel_to_version "v1.0.3"
     [ "$R2_CHANNEL" = "stable" ]
@@ -394,12 +424,12 @@ _settings_with_channel() {
     match_channel_to_version "v1.1.0-beta.4"
 
     [ "$R2_CHANNEL" = "beta" ]
-    [ "${_R2_CHANNEL_FROM_VERSION:-}" = "yes" ]
+    [ "${_R2_CHANNEL_TO_SEED:-}" = "yes" ]
 }
 
 @test "match_channel_to_version: only a channel it switched is marked as version-derived" {
     match_channel_to_version "v1.0.3"
-    [ -z "${_R2_CHANNEL_FROM_VERSION:-}" ]
+    [ -z "${_R2_CHANNEL_TO_SEED:-}" ]
 }
 
 @test "match_channel_to_version: a channel the app persisted wins" {

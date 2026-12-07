@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "hv/json.hpp" // JSON_HPP_OK: data held by value
+
 namespace helix {
 
 /**
@@ -27,6 +29,7 @@ struct PrintingTip {
     std::string priority;   // "high", "medium", "low"
     std::vector<std::string> related_settings;
     std::string category; // Category name for easy reference
+    std::string heading;  // Detail dialog title when it differs from `title`; empty uses `title`
 };
 
 /**
@@ -48,7 +51,7 @@ class TipsManager {
     // Derived from `data` at load so the DOM can be released. Categories are
     // stored rather than re-derived from tips_cache because a category whose
     // tips array is missing or empty contributes no cache entries but must
-    // still appear in the list, which is what the old DOM walk returned.
+    // still appear in the list.
     std::vector<std::string> categories_;
     std::string version_ = "unknown";
     std::mutex tips_mutex;
@@ -64,9 +67,8 @@ class TipsManager {
     /**
      * @brief Parse the tips database on first use.
      *
-     * Boot used to call init() unconditionally, parsing a 105 KB JSON file on
-     * every startup for a widget many sessions never display. Idempotent, and
-     * takes no lock itself -- init() does.
+     * Boot does not parse the 105 KB JSON file, since many sessions never
+     * display the widget. Idempotent, and takes no lock itself -- init() does.
      */
     void ensure_loaded();
 
@@ -202,6 +204,11 @@ class TipsManager {
     size_t get_total_tips();
 
     /**
+     * @brief Get every tip's title, in database order
+     */
+    std::vector<std::string> get_all_titles();
+
+    /**
      * @brief Get database version
      *
      * @return Version string from JSON
@@ -215,9 +222,8 @@ class TipsManager {
      */
     static TipsManager* get_instance();
 
-    /// Lets the content-fit sweep pin rotation to one known tip. The widget
-    /// shows a randomly chosen title, so a layout measurement taken against
-    /// whatever tip came up is a different measurement every run.
+    /// Lets the shared test fixture return the singleton, once a case has used
+    /// it, to its never-loaded state (tests/test_helpers/tips_manager_test_access.h).
     friend struct TipsManagerTestAccess;
 };
 

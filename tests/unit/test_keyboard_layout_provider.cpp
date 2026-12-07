@@ -3,6 +3,7 @@
 
 #include "ui_fonts.h"
 
+#include "../lvgl_test_fixture.h"
 #include "keyboard_layout_provider.h"
 
 #include <cstring>
@@ -324,7 +325,6 @@ TEST_CASE("Keyboard Layout: Numbers and symbols - structure", "[ui][layout][numb
     }
 
     SECTION("Contains punctuation") {
-        REQUIRE(button_exists(map, "."));
         REQUIRE(button_exists(map, ","));
         REQUIRE(button_exists(map, "?"));
         REQUIRE(button_exists(map, "!"));
@@ -338,6 +338,25 @@ TEST_CASE("Keyboard Layout: Numbers and symbols - structure", "[ui][layout][numb
 
     SECTION("Contains backspace") {
         REQUIRE(button_exists(map, ICON_BACKSPACE));
+    }
+
+    SECTION("One period and one underscore, the underscore beside the spacebar") {
+        size_t periods = 0;
+        size_t underscores = 0;
+        for (size_t i = 0; map[i][0] != '\0'; i++) {
+            periods += strcmp(map[i], ".") == 0 ? 1 : 0;
+            underscores += strcmp(map[i], "_") == 0 ? 1 : 0;
+        }
+        CHECK(periods == 1);
+        CHECK(underscores == 1);
+
+        int space = find_button_index(map, keyboard_layout_get_spacebar_text());
+        int underscore = find_button_index(map, "_");
+        REQUIRE(space >= 0);
+        CHECK(underscore == space + 1);
+        REQUIRE(underscore >= 0);
+        CHECK(has_flag(ctrl_map[underscore], LV_BUTTONMATRIX_CTRL_POPOVER));
+        CHECK(has_flag(ctrl_map[underscore], LV_BUTTONMATRIX_CTRL_NO_REPEAT));
     }
 }
 
@@ -750,4 +769,51 @@ TEST_CASE("Keyboard Layout: All printable ASCII available", "[ui][layout][comple
         }
         REQUIRE(all_found);
     }
+}
+
+// ============================================================================
+// Installing a layout (prestonbrown/helixscreen#1884)
+// ============================================================================
+
+TEST_CASE_METHOD(LVGLTestFixture, "Keyboard Layout: popovers off strips every preview bubble",
+                 "[ui][layout][keyboard_popover]") {
+    lv_obj_t* kb = lv_keyboard_create(lv_screen_active());
+    lv_keyboard_set_popovers(kb, false);
+
+    for (keyboard_layout_mode_t mode :
+         {KEYBOARD_LAYOUT_ALPHA_LC, KEYBOARD_LAYOUT_ALPHA_UC, KEYBOARD_LAYOUT_NUMBERS_SYMBOLS,
+          KEYBOARD_LAYOUT_ALT_SYMBOLS}) {
+        keyboard_layout_apply(kb, mode, false);
+        const char* const* map = keyboard_layout_get_map(mode, false);
+        const lv_buttonmatrix_ctrl_t* ctrl = keyboard_layout_get_ctrl_map(mode);
+        const size_t buttons = count_buttons(map);
+        size_t popover_keys = 0;
+        for (uint32_t i = 0; i < buttons; ++i) {
+            INFO("mode " << mode << " button " << i);
+            CHECK_FALSE(lv_buttonmatrix_has_button_ctrl(kb, i, LV_BUTTONMATRIX_CTRL_POPOVER));
+            if (ctrl[i] & LV_BUTTONMATRIX_CTRL_POPOVER) {
+                ++popover_keys;
+                // Still types on release, so a long press can offer alternates first.
+                CHECK(lv_buttonmatrix_has_button_ctrl(kb, i, LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
+            }
+        }
+        REQUIRE(popover_keys > 0);
+    }
+    lv_obj_delete(kb);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "Keyboard Layout: popovers on keeps the layout's bubbles",
+                 "[ui][layout][keyboard_popover]") {
+    lv_obj_t* kb = lv_keyboard_create(lv_screen_active());
+    lv_keyboard_set_popovers(kb, true);
+    keyboard_layout_apply(kb, KEYBOARD_LAYOUT_ALPHA_LC, false);
+
+    const lv_buttonmatrix_ctrl_t* ctrl = keyboard_layout_get_ctrl_map(KEYBOARD_LAYOUT_ALPHA_LC);
+    const size_t buttons = count_buttons(keyboard_layout_get_map(KEYBOARD_LAYOUT_ALPHA_LC, false));
+    for (uint32_t i = 0; i < buttons; ++i) {
+        INFO("button " << i);
+        CHECK(lv_buttonmatrix_has_button_ctrl(kb, i, LV_BUTTONMATRIX_CTRL_POPOVER) ==
+              ((ctrl[i] & LV_BUTTONMATRIX_CTRL_POPOVER) != 0));
+    }
+    lv_obj_delete(kb);
 }

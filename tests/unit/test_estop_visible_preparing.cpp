@@ -5,20 +5,18 @@
 //
 // A host-side pre-start block (the K2's forced bed mesh) homes and probes while
 // print_stats.state still reads standby, or the PREVIOUS job's terminal state.
-// EmergencyStopOverlay used to cover that by hand-ORing the raw job state with
-// "print_start_phase != 0" and watching two subjects to catch both halves. That
-// is job_holds_machine(print_lifecycle) spelled out, so it now asks the
-// lifecycle once, through one observer.
+// Hand-ORing the raw job state with "print_start_phase != 0" and watching two
+// subjects would be job_holds_machine(print_lifecycle) spelled out, so
+// EmergencyStopOverlay asks the lifecycle once, through one observer.
 //
-// Nothing about the button's visibility should change - that is the point, and
-// it is why this file exists: nothing previously asserted estop_visible == 1
-// during a pre-print block, so the de-duplication had no safety net.
+// This file asserts estop_visible == 1 during a pre-print block, which nothing
+// else does.
 
 #include "ui_emergency_stop.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/print_state_test_drivers.h"
+#include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "printer_state.h"
 
@@ -38,9 +36,7 @@ struct EstopVisibilityFixture : public LVGLUITestFixture {
     }
 
     static void drain() {
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     void report_job_state(const char* wire) {
@@ -124,5 +120,31 @@ TEST_CASE_METHOD(EstopVisibilityFixture,
     CHECK(visible() == 1);
 
     report_job_state("complete");
+    CHECK(visible() == 0);
+}
+
+TEST_CASE_METHOD(EstopVisibilityFixture,
+                 "estop is visible while the app runs a machine-moving script with no job",
+                 "[recovery][estop][preparing][pa_tuner][machine_busy]") {
+    // A tuner's PRINT_START runs as a console script: the machine homes and
+    // heats while print_stats still reads standby.
+    report_job_state("standby");
+    REQUIRE(visible() == 0);
+    {
+        helix::MachineBusyToken busy;
+        busy.acquire();
+        CHECK(visible() == 1);
+
+        // The script ending into a print keeps the button up across the hand-off.
+        report_job_state("printing");
+        busy.reset();
+        CHECK(visible() == 1);
+        report_job_state("standby");
+        CHECK(visible() == 0);
+
+        busy.acquire();
+        CHECK(visible() == 1);
+    }
+    // Destroying the token (the flow closing) releases it.
     CHECK(visible() == 0);
 }

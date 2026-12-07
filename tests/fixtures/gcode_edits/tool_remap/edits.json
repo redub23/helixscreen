@@ -1,0 +1,16 @@
+{
+  "description": "Swap tools 0 and 1 across every command family; comments and unmapped tools stay, a T with a G-code word after it is a tool change",
+  "edits": [
+    {
+      "line_number": 0,
+      "expect_raw_line": "",
+      "action": "tool_remap",
+      "args": {
+        "map": {
+          "0": 1,
+          "1": 0
+        }
+      }
+    }
+  ]
+}

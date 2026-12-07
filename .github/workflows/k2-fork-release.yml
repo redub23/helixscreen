@@ -110,6 +110,7 @@ jobs:
           helixscreen/toolchain-k2 \
           make PLATFORM_TARGET=k2 HELIX_PACKAGING=1 SKIP_OPTIONAL_DEPS=1 \
             HELIX_RELEASE_OWNER=${{ github.repository_owner }} HELIX_R2_BASE_URL= \
+            HELIX_UPDATE_REPO=${{ github.repository }} \
             -j$(nproc)
 
     - name: Fix build directory ownership
@@ -136,9 +137,11 @@ jobs:
         echo "zip=$zip" >> "$GITHUB_OUTPUT"
         echo "tar=$tar" >> "$GITHUB_OUTPUT"
 
+    # The release creates its tag, and GitHub refuses the workflow token a new
+    # ref whose history touches .github/workflows/; SYNC_TOKEN carries that scope.
     - name: Publish GitHub release
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
         VERSION: ${{ steps.version.outputs.version }}
         NOTES: ${{ inputs.notes }}
       run: |

@@ -11,11 +11,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 
 namespace helix {
 
 // LVGL 9 color format constant (magic comes from lv_image_dsc.h)
-static constexpr uint8_t COLOR_FORMAT_ARGB8888 = 0x10;
+static constexpr uint8_t kColorFormatArgb8888 = 0x10;
 
 namespace {
 
@@ -36,9 +37,37 @@ void ThumbnailProcessor::set_card_size_hint(int card_width, int card_height) {
     g_card_hint_height.store(card_height, std::memory_order_relaxed);
 }
 
+ThumbnailScalePlan plan_thumbnail_scale(int src_w, int src_h, const ThumbnailTarget& target) {
+    ThumbnailScalePlan plan;
+    plan.crop_w = src_w;
+    plan.crop_h = src_h;
+    if (target.fit == ThumbnailFit::Cover) {
+        // The centered window of the source with the box's shape, scaled to the box.
+        const int64_t w = src_w;
+        const int64_t h = src_h;
+        if (w * target.height > h * target.width) {
+            plan.crop_w = static_cast<int>(
+                std::clamp<int64_t>((h * target.width + target.height / 2) / target.height, 1, w));
+            plan.crop_x = (src_w - plan.crop_w) / 2;
+        } else {
+            plan.crop_h = static_cast<int>(
+                std::clamp<int64_t>((w * target.height + target.width / 2) / target.width, 1, h));
+            plan.crop_y = (src_h - plan.crop_h) / 2;
+        }
+        plan.out_w = target.width;
+        plan.out_h = target.height;
+        return plan;
+    }
+    const float scale = std::min(static_cast<float>(target.width) / static_cast<float>(src_w),
+                                 static_cast<float>(target.height) / static_cast<float>(src_h));
+    plan.out_w = std::max(static_cast<int>(static_cast<float>(src_w) * scale), 1);
+    plan.out_h = std::max(static_cast<int>(static_cast<float>(src_h) * scale), 1);
+    return plan;
+}
+
 ThumbnailTarget ThumbnailProcessor::get_target_for_card(int card_width, int card_height) {
     ThumbnailTarget target;
-    target.color_format = COLOR_FORMAT_ARGB8888;
+    target.color_format = kColorFormatArgb8888;
 
     if (card_width <= 0 || card_height <= 0) {
         target.width = 120;
@@ -62,7 +91,7 @@ ThumbnailTarget ThumbnailProcessor::get_target_for_card(int card_width, int card
 ThumbnailTarget ThumbnailProcessor::get_target_for_resolution(int width, int height,
                                                               ThumbnailSize size) {
     ThumbnailTarget target;
-    target.color_format = COLOR_FORMAT_ARGB8888;
+    target.color_format = kColorFormatArgb8888;
 
     // Defensive: treat invalid dimensions as smallest breakpoint
     if (width <= 0 || height <= 0) {
@@ -119,7 +148,6 @@ ThumbnailTarget ThumbnailProcessor::get_target_for_display(ThumbnailSize size) {
         }
     }
 
-    // Get the default display
     lv_display_t* display = lv_display_get_default();
     if (!display) {
         // Fallback if no display initialized yet (shouldn't happen in normal use)
@@ -127,7 +155,6 @@ ThumbnailTarget ThumbnailProcessor::get_target_for_display(ThumbnailSize size) {
         return get_target_for_resolution(800, 480, size);
     }
 
-    // Query display resolution
     int32_t hor_res = lv_display_get_horizontal_resolution(display);
     int32_t ver_res = lv_display_get_vertical_resolution(display);
 

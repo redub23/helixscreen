@@ -5,68 +5,110 @@
   <!-- All ams_* responsive tokens live in ui_xml/ams_tokens.xml (feature-scoped,
        same pattern as fan_tokens.xml). Referenced here via the bare base name
        e.g. #ams_right_col_w — theme_manager picks the per-breakpoint value. -->
+  <!-- One tree, restyled for portrait (ui_is_portrait): landscape is a row, the
+       diagram beside a full-height right column; portrait is a column, the right
+       column's sidebar at the bottom at its own height and the diagram full width
+       above it in the height left, the unit sized down to fit, so nothing scrolls. -->
+  <styles>
+    <style name="panel_row" layout="flex" flex_flow="row"/>
+    <style name="panel_column" layout="flex" flex_flow="column"/>
+    <style name="content_landscape" height="100%" flex_grow="3"/>
+    <style name="content_portrait" width="100%" height="0" flex_grow="1"/>
+    <style name="left_landscape" flex_grow="1"/>
+    <style name="left_portrait" height="0" flex_grow="1"/>
+    <!-- The canvas tucks under the spool box's front edge, where the lanes enter it;
+         deeper in portrait, where every pixel of height goes to the sidebar. -->
+    <!-- The bottom margin gives the endless-spool status below back the height the tuck takes:
+         the canvas reaches down into it only while that row is hidden. -->
+    <style name="path_landscape" flex_grow="1" margin_top="-8" margin_bottom="8"/>
+    <style name="path_portrait" height="0" flex_grow="1" margin_top="-12"/>
+    <style name="waiting_landscape" flex_grow="1"/>
+    <!-- The header names the system: the logo and the name centred on one axis in
+         the header's height. -->
+    <style name="name_centered" height="#ams_header_name_line_h"/>
+    <style name="suffix_centered" flex_track_place="center"/>
+    <style name="right_landscape" width="#ams_right_col_w" height="100%" flex_grow="0" pad_all="#space_sm"/>
+    <style name="right_portrait"
+           width="100%" height="content" flex_grow="0" pad_left="#space_sm" pad_right="#space_sm" pad_top="0"
+           pad_bottom="0"/>
+  </styles>
   <!-- Overlay panel - right-aligned, row layout so right column spans full height -->
   <view name="ams_panel"
         extends="lv_obj" width="#overlay_width_transient" height="100%" align="right_mid" style_pad_all="0"
-        style_border_width="0" style_bg_opa="255" style_bg_color="#card_bg" scrollable="false" flex_flow="row"
-        style_pad_gap="0">
+        style_border_width="0" style_bg_opa="255" style_bg_color="#card_bg" scrollable="false" style_pad_gap="0">
+    <bind_style_if_eq name="panel_row" subject="ui_is_portrait" ref_value="0"/>
+    <bind_style_if_eq name="panel_column" subject="ui_is_portrait" ref_value="1"/>
     <!-- Left section: header + content (column) -->
-    <lv_obj name="overlay_content"
-            height="100%" flex_grow="3" style_pad_all="0" style_pad_gap="0" flex_flow="column" scrollable="false">
+    <lv_obj name="overlay_content" style_pad_all="0" style_pad_gap="0" flex_flow="column" scrollable="false">
+      <bind_style_if_eq name="content_landscape" subject="ui_is_portrait" ref_value="0"/>
+      <bind_style_if_eq name="content_portrait" subject="ui_is_portrait" ref_value="1"/>
       <!-- Header Bar - left-column width only, with system logo + name -->
       <lv_obj name="overlay_header"
-              width="100%" height="#header_height" style_pad_left="#space_xs" style_pad_right="#space_sm"
-              style_pad_top="#space_xs" style_pad_bottom="#space_xs" flex_flow="row" style_flex_main_place="start"
+              width="100%" height="#ams_title_row_height" style_pad_left="#space_xs" style_pad_right="#space_sm"
+              style_pad_top="0" style_pad_bottom="0" flex_flow="row" style_flex_main_place="start"
               style_flex_cross_place="center" style_flex_track_place="center" scrollable="false">
         <!-- Back button: flex_grow region covers arrow + title = large touch target -->
         <lv_obj name="back_button"
                 height="100%" flex_grow="1" style_pad_left="0" style_pad_right="0" style_pad_top="0"
                 style_pad_bottom="0" scrollable="false" clickable="true" style_flex_cross_place="center"
                 style_flex_track_place="center" flex_flow="row" style_pad_gap="#space_xs">
+          <!-- In an ultrawide side band there is nothing to go back to. -->
+          <bind_flag_if_eq subject="ams_in_side_band" flag="clickable" ref_value="0"/>
           <event_cb trigger="clicked" callback="on_header_back_clicked"/>
-          <icon src="back" size="lg" variant="text" clickable="false" event_bubble="true"/>
-          <!-- Title: "Multi-Filament" (colon lives with the backend suffix so it
-               can be hidden together at MICRO/TINY) -->
-          <text_heading name="header_title"
-                        text="Multi-Filament" text_transform="uppercase" long_mode="dots" style_max_width="100%"
-                        style_text_align="left" clickable="false" event_bubble="true" scrollable="false"/>
-          <!-- Backend suffix (":" + logo + name) — hidden at MICRO/TINY where
-               horizontal room is tight. -->
-          <!-- width="1"+flex_grow: the suffix takes what the title and the chip leave,
-               and its name ellipsizes inside that, so the title keeps priority. -->
+          <icon src="back" size="lg" variant="text" clickable="false" event_bubble="true">
+            <bind_flag_if_eq subject="ams_in_side_band" flag="hidden" ref_value="1"/>
+          </icon>
+          <!-- The title is the system: [back] [logo] NAME. width="1"+flex_grow: it takes
+               what the chip leaves, and the name ellipsizes inside that. -->
           <lv_obj name="header_backend_suffix"
                   width="1" height="100%" flex_grow="1" style_pad_all="0" flex_flow="row"
                   style_flex_cross_place="center" style_pad_gap="#space_xs" scrollable="false" clickable="false"
                   event_bubble="true">
-            <bind_flag_if_lt subject="ui_breakpoint" flag="hidden" ref_value="2"/>
-            <text_heading text=":" clickable="false" event_bubble="true" scrollable="false"/>
-            <!-- System logo (bound to ams_system_logo subject). The logos are white
-                 marks, recolored to the heading text so they read in both modes. -->
+            <style name="suffix_centered"/>
+            <!-- System logo (bound to ams_system_logo subject). Mono logos are white marks,
+                 recolored to the heading text so they read in both modes; a full-color
+                 logo (ams_system_logo_color 1) is drawn as is. -->
             <lv_image name="system_logo"
-                      width="20" height="20" bind_src="ams_system_logo" inner_align="contain" clickable="false"
-                      event_bubble="true" style_image_recolor="#text" style_image_recolor_opa="255"/>
+                      width="#ams_header_logo_size" height="#ams_header_logo_size" bind_src="ams_system_logo"
+                      inner_align="contain" clickable="false" event_bubble="true">
+              <bind_flag_if_eq subject="ams_system_has_logo" flag="hidden" ref_value="0"/>
+              <bind_style_if_eq name="styles.ams_logo_mono" subject="ams_system_logo_color" ref_value="0"/>
+            </lv_image>
             <!-- System name (bound to ams_system_name subject) -->
             <text_heading name="system_name_label"
                           width="1" flex_grow="1" bind_text="ams_system_name" text_transform="uppercase"
-                          long_mode="dots" style_max_height="100%" clickable="false" event_bubble="true"
-                          scrollable="false"/>
+                          long_mode="dots" clickable="false" event_bubble="true" scrollable="false">
+              <style name="name_centered"/>
+            </text_heading>
           </lv_obj>
         </lv_obj>
         <!-- Outside the back button so a long system name cannot push it off the header -->
         <ams_disconnected_chip name="system_disconnected_chip" disconnected="ams_all_units_disconnected"/>
+        <!-- Device operations, shown whenever Settings > Printing offers them too -->
+        <header_action name="btn_ams_settings" icon="settings" callback="ams_sidebar_settings_clicked">
+          <bind_flag_if_eq subject="ams_has_device_ops" flag="hidden" ref_value="0"/>
+        </header_action>
+      </lv_obj>
+      <!-- Portrait: the loaded strip stands here, above the diagram, the status line at the
+           end of its row. AmsOperationSidebar moves them in from the sidebar and back on
+           rotation. -->
+      <lv_obj name="portrait_summary_slot"
+              width="100%" height="content" style_pad_left="#space_sm" style_pad_right="#space_sm" style_pad_top="0"
+              style_pad_bottom="#space_xxs" style_pad_row="#space_xxs" flex_flow="column"
+              style_flex_cross_place="center" scrollable="false">
+        <bind_flag_if_eq subject="ui_is_portrait" flag="hidden" ref_value="0"/>
       </lv_obj>
       <!-- Left column content (unit visualization + path canvas) -->
       <lv_obj name="left_column"
-              width="100%" flex_grow="1" style_pad_all="#space_sm" style_pad_top="0" style_pad_gap="#space_xs"
-              flex_flow="column" style_flex_main_place="start" style_flex_cross_place="center" scrollable="false">
+              width="100%" style_pad_all="#space_sm" style_pad_top="0" style_pad_gap="#space_xs" flex_flow="column"
+              style_flex_main_place="start" style_flex_cross_place="center" scrollable="false">
+        <bind_style_if_eq name="left_landscape" subject="ui_is_portrait" ref_value="0"/>
+        <bind_style_if_eq name="left_portrait" subject="ui_is_portrait" ref_value="1"/>
+        <!-- No slots means the backend has not reported its units yet: the waiting
+             state below stands in for a diagram with nothing to draw. -->
+        <bind_flag_if_eq subject="ams_slot_count" flag="hidden" ref_value="0"/>
         <!-- Disable content when printer not connected or klippy not ready -->
         <bind_state_if_not_eq subject="nav_buttons_enabled" state="disabled" ref_value="1"/>
-        <!-- Backend selector (hidden by default, shown when multiple backends present) -->
-        <lv_obj name="backend_selector_row"
-                width="100%" height="content" style_pad_all="0" style_pad_bottom="#space_sm" flex_flow="row"
-                style_flex_main_place="center" style_pad_gap="#space_xs" scrollable="false" hidden="true">
-          <!-- Segments created dynamically in C++ -->
-        </lv_obj>
         <!-- System logo + name now displayed in header bar (setup_system_header) -->
         <!-- AMS Unit Card - contains the slot grid with tray effect -->
         <ui_card name="ams_unit_card"
@@ -91,8 +133,10 @@
         <!-- Path Canvas - shows routing from slots to nozzle (no card border)
              Uses flex_grow="1" to fill remaining vertical space in left column -->
         <lv_obj name="path_container"
-                width="100%" flex_grow="1" style_pad_all="0" style_margin_top="-8" flex_flow="column"
-                overflow_visible="true" style_flex_main_place="start" style_flex_cross_place="center" scrollable="false">
+                width="100%" style_pad_all="0" flex_flow="column" overflow_visible="true" style_flex_main_place="start"
+                style_flex_cross_place="center" scrollable="false">
+          <bind_style_if_eq name="path_landscape" subject="ui_is_portrait" ref_value="0"/>
+          <bind_style_if_eq name="path_portrait" subject="ui_is_portrait" ref_value="1"/>
           <!-- Filament Path Canvas
                Shows schematic view of filament routing:
                - Slots at top (entry points)
@@ -107,7 +151,7 @@
 
                Uses flex_grow="1" so canvas height scales with screen size.
                All vertical segments scale proportionally via Y ratios. -->
-          <filament_path_canvas name="path_canvas" width="100%" flex_grow="1"/>
+          <filament_path_canvas name="path_canvas" width="100%" flex_grow="1" bind_motion="filament_manual_motion"/>
         </lv_obj>
         <!-- Endless-spool status: the sentence that explains the arrows above
              (or their absence). Last child of the left column so it sits at the
@@ -117,11 +161,26 @@
              surface. Self-hiding when the backend has no such mechanism. -->
         <ams_endless_status name="endless_status" hide_when_healthy="1"/>
       </lv_obj>
+      <!-- Portrait takes the diagram's height; landscape grows into the column. -->
+      <lv_obj name="units_waiting"
+              width="100%" height="#ams_portrait_path_h" style_pad_all="0" scrollable="false" hidden="true">
+        <bind_style_if_eq name="waiting_landscape" subject="ui_is_portrait" ref_value="0"/>
+        <bind_flag_if_not_eq subject="ams_slot_count" flag="hidden" ref_value="0"/>
+        <centered_column style_pad_hor="#space_md">
+          <spinner size="lg"/>
+          <text_muted width="100%"
+                      text="Waiting for the filament system to report its state" long_mode="wrap"
+                      style_text_align="center"/>
+        </centered_column>
+      </lv_obj>
     </lv_obj>
-    <!-- Right column (status + action buttons) - spans full panel height -->
+    <!-- Right column (status + action buttons): full panel height beside the diagram
+         in landscape, the full-width bottom section in portrait -->
     <lv_obj name="right_column"
-            width="#ams_right_col_w" height="100%" style_pad_all="#space_sm" style_pad_gap="#space_sm"
-            flex_flow="column" style_flex_main_place="start" style_flex_cross_place="start" scrollable="false">
+            style_pad_gap="#space_sm" flex_flow="column" style_flex_main_place="start" style_flex_cross_place="start"
+            scrollable="false">
+      <bind_style_if_eq name="right_landscape" subject="ui_is_portrait" ref_value="0"/>
+      <bind_style_if_eq name="right_portrait" subject="ui_is_portrait" ref_value="1"/>
       <bind_state_if_not_eq subject="nav_buttons_enabled" state="disabled" ref_value="1"/>
       <ams_sidebar name="ams_operation_sidebar"/>
     </lv_obj>

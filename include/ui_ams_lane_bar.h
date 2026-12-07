@@ -48,7 +48,7 @@ namespace helix::ui {
  * 8's measured-layout exception), the per-lane rendering stays in the widget.
  */
 void ams_lane_bar_create_range(lv_obj_t* parent, int first_slot_index, int slot_count,
-                               int32_t bar_width, int32_t bar_height);
+                               int32_t bar_width, int32_t bar_height, uint32_t skip_mask = 0);
 
 /**
  * @brief Re-apply create-time sizing to an existing bar.
@@ -58,6 +58,14 @@ void ams_lane_bar_create_range(lv_obj_t* parent, int first_slot_index, int slot_
  * same meaning as the create attrs.
  */
 void ams_lane_bar_resize(lv_obj_t* bar, int32_t bar_width, int32_t bar_height);
+
+/**
+ * @brief Paint a bar bound to no slot (an ams_lane_bar created without a
+ * slot_index, for a node with no per-slot subjects such as the bypass) with
+ * the lane look: full and filled with @p color_rgb when @p has_spool, an
+ * outline with no fill when not, and the loaded lane's outline when @p active.
+ */
+void ams_lane_bar_paint_unbound(lv_obj_t* bar, bool has_spool, uint32_t color_rgb, bool active);
 
 /// The slot @p obj is bound to, or -1 when @p obj is not a live ams_lane_bar.
 int ams_lane_bar_slot_index(lv_obj_t* obj);

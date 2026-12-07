@@ -30,12 +30,24 @@ namespace wizard {
 // Printer identification
 constexpr const char* PRINTER_NAME = "printer_name";
 // The hostname the printer's Klipper reports; how mDNS re-finds it at a new address
-constexpr const char* HOSTNAME = "hostname";
+constexpr const char* kHostname = "hostname";
 constexpr const char* PRINTER_TYPE = "type";
-// Which saved printer type the one-time saved-vs-detected mismatch warning
-// (HardwareSetupPrompter::maybe_warn_type_mismatch) was last shown for. Changing the
-// saved type re-arms the warning once.
+// The preset whose printer block was merged into this printer. A printer added without
+// the wizard counts as provisioned once it is set: later applies of that preset only
+// fill in what the printer lacks, as for a printer whose wizard completed.
+constexpr const char* kPresetApplied = "preset_applied";
+// Prefix of kPresetApplied's value on a printer whose type's preset was merged under no
+// recorded name; the type it had then follows. The preset that type resolves to, or one of
+// its firmware variants, counts as the one applied until a merge records the real name.
+constexpr const char* kPresetAppliedForType = "@type:";
+// On a saved sensor (<printer>/<sensors key>/sensors[i]): true once the user chose its role,
+// "none" included. A preset's later passes leave such a sensor's role alone.
+constexpr const char* kSensorRoleUserSet = "role_user_set";
+// The saved and detected printer types the saved-vs-detected mismatch warning
+// (HardwareSetupPrompter::maybe_warn_type_mismatch) was last answered for. A change to
+// either one re-arms the warning once.
 constexpr const char* TYPE_MISMATCH_SHOWN_FOR = "type_mismatch_shown_for";
+constexpr const char* kTypeMismatchShownForDetected = "type_mismatch_shown_for_detected";
 
 // Bed hardware
 constexpr const char* BED_HEATER = "heaters/bed";
@@ -50,7 +62,7 @@ constexpr const char* HOTEND_FAN = "fans/hotend";
 constexpr const char* PART_FAN = "fans/part";
 constexpr const char* CHAMBER_FAN = "fans/chamber";
 constexpr const char* EXHAUST_FAN = "fans/exhaust";
-constexpr const char* AUX_FAN = "fans/aux";
+constexpr const char* kAuxFan = "fans/aux";
 
 // Chamber hardware (sensor and heater — distinct from chamber_fan above)
 constexpr const char* CHAMBER_SENSOR = "temp_sensors/chamber";
@@ -61,22 +73,25 @@ constexpr const char* CHAMBER_HEATER = "heaters/chamber";
 // on one network can be mid-migration and expose different command names.
 constexpr const char* FEEDER_OPEN_MACRO = "toolchanger/feeder_open_macro";
 constexpr const char* FEEDER_CLOSE_MACRO = "toolchanger/feeder_close_macro";
+// How far a mount-to-feed load purges past the nozzle, in mm. Per-printer: it
+// follows that machine's hot ends.
+constexpr const char* kMountFeedPurgeMm = "toolchanger/purge_length_mm";
 
 // ACE bypass macros. The ACE Pro has no bypass command, so the master switch
 // that disables its filament path is thrown by macros. "auto" detects the
 // conventional names; a printer exposing neither reports no bypass. Per-printer,
 // because the wrapper macros are the owner's own and differ between machines.
-constexpr const char* ACE_BYPASS_ON_MACRO = "ams/ace_bypass_on_macro";
-constexpr const char* ACE_BYPASS_OFF_MACRO = "ams/ace_bypass_off_macro";
+constexpr const char* kAceBypassOnMacro = "ams/ace_bypass_on_macro";
+constexpr const char* kAceBypassOffMacro = "ams/ace_bypass_off_macro";
 
-// LED hardware. LED_AUTO_STATE_STRIPS holds the devices the user chose (the wizard's
-// LED step stages its pick there). LED_SELECTED_STRIPS is the older selection
+// LED hardware. kLedAutoStateStrips holds the devices the user chose (the wizard's
+// LED step stages its pick there). kLedSelectedStrips is the older selection
 // LedController still reads. LED_STRIP is the wizard's own record of the user's pick
 // (written by the LED step, read by the summary) and LED_SELECTED its array form.
 // None are kept in step, so hardware_validator.cpp asks each in that order before
 // deciding no LED is configured.
-constexpr const char* LED_AUTO_STATE_STRIPS = "leds/auto_state/strips";
-constexpr const char* LED_SELECTED_STRIPS = "leds/selected_strips";
+constexpr const char* kLedAutoStateStrips = "leds/auto_state/strips";
+constexpr const char* kLedSelectedStrips = "leds/selected_strips";
 constexpr const char* LED_STRIP = "leds/strip";
 constexpr const char* LED_SELECTED = "leds/selected";
 

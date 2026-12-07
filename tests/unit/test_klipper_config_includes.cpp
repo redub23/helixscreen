@@ -1,11 +1,16 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "core/update_queue.h"
 #include "klipper_config_includes.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
+#include "printer_state.h"
 
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -106,6 +111,10 @@ TEST_CASE("config_get_directory - extracts parent directory", "[config][includes
 // ---------------------------------------------------------------------------
 
 TEST_CASE("config_resolve_path - resolves include relative to current file", "[config][includes]") {
+    SECTION("Absolute include ignores the including file's directory") {
+        REQUIRE(config_resolve_path("conf.d/a.cfg", "/abs/x.cfg") == "/abs/x.cfg");
+    }
+
     SECTION("Root-level include from root file") {
         REQUIRE(config_resolve_path("printer.cfg", "macros.cfg") == "macros.cfg");
     }
@@ -117,6 +126,18 @@ TEST_CASE("config_resolve_path - resolves include relative to current file", "[c
     SECTION("Nested include from subdirectory file") {
         REQUIRE(config_resolve_path("conf.d/base.cfg", "extras/more.cfg") ==
                 "conf.d/extras/more.cfg");
+    }
+
+    SECTION("Dot segments reduce to the path Moonraker lists") {
+        CHECK(config_resolve_path("printer.cfg", "./mod/config/a.cfg") == "mod/config/a.cfg");
+        CHECK(config_resolve_path("mod/config/a.cfg", "../macros/base.cfg") ==
+              "mod/macros/base.cfg");
+        CHECK(config_resolve_path("conf.d/a.cfg", "./*.cfg") == "conf.d/*.cfg");
+    }
+
+    SECTION("A path above the root keeps its dots, so it matches nothing") {
+        CHECK(config_resolve_path("a.cfg", "../b.cfg") == "../b.cfg");
+        CHECK(config_resolve_path("conf.d/a.cfg", "../../b.cfg") == "../b.cfg");
     }
 }
 
@@ -375,8 +396,8 @@ namespace {
 struct DeferredDownloads {
     struct Pending {
         std::string path;
-        std::function<void(std::string)> ok;
-        std::function<void(std::string, bool)> fail;
+        helix::SharedCallback<void(std::string)> ok;
+        helix::SharedCallback<void(std::string, bool)> fail;
     };
 
     std::map<std::string, std::string> server;
@@ -385,8 +406,8 @@ struct DeferredDownloads {
     size_t max_outstanding = 0;
 
     ConfigDownloadFn fn() {
-        return [this](const std::string& path, std::function<void(std::string)> ok,
-                      std::function<void(std::string, bool)> fail) {
+        return [this](const std::string& path, helix::SharedCallback<void(std::string)> ok,
+                      helix::SharedCallback<void(std::string, bool)> fail) {
             requested.push_back(path);
             pending.push_back({path, std::move(ok), std::move(fail)});
             max_outstanding = std::max(max_outstanding, pending.size());
@@ -538,8 +559,8 @@ TEST_CASE("download_include_graph - a download rejected before it returns report
     int errors = 0;
     download_include_graph(
         listing, "printer.cfg",
-        [&server](const std::string& path, std::function<void(std::string)> ok,
-                  std::function<void(std::string, bool)> fail) {
+        [&server](const std::string& path, helix::SharedCallback<void(std::string)> ok,
+                  helix::SharedCallback<void(std::string, bool)> fail) {
             if (path == "printer.cfg")
                 ok(server.at(path));
             else
@@ -569,8 +590,8 @@ TEST_CASE("download_include_graph - a full queue is backpressure while downloads
     GraphResult r;
     download_include_graph(
         dl.listing(), "printer.cfg",
-        [&](const std::string& path, std::function<void(std::string)> ok,
-            std::function<void(std::string, bool)> fail) {
+        [&](const std::string& path, helix::SharedCallback<void(std::string)> ok,
+            helix::SharedCallback<void(std::string, bool)> fail) {
             if (path == "c.cfg" && rejections_left > 0) {
                 --rejections_left;
                 dl.requested.push_back(path);
@@ -644,8 +665,8 @@ TEST_CASE("download_include_graph - a request refused for anything but a full qu
     GraphResult r;
     download_include_graph(
         dl.listing(), "printer.cfg",
-        [&](const std::string& path, std::function<void(std::string)> ok,
-            std::function<void(std::string, bool)> fail) {
+        [&](const std::string& path, helix::SharedCallback<void(std::string)> ok,
+            helix::SharedCallback<void(std::string, bool)> fail) {
             if (path == "b.cfg") {
                 dl.requested.push_back(path);
                 fail("invalid path", false); // before returning, with a.cfg in flight
@@ -666,4 +687,455 @@ TEST_CASE("download_include_graph - a request refused for anything but a full qu
     REQUIRE(r.errors == 1);
     CHECK(r.error.find("b.cfg") != std::string::npos);
     CHECK(std::count(dl.requested.begin(), dl.requested.end(), "b.cfg") == 1);
+}
+
+// ---------------------------------------------------------------------------
+// api_config_download: the walk never reaches a destroyed API
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// One printer whose API the test can destroy mid-walk.
+struct TornDownPrinter {
+    helix::PrinterState state;
+    MoonrakerClientMock client;
+    std::unique_ptr<MoonrakerAPIMock> api = std::make_unique<MoonrakerAPIMock>(client, state);
+
+    TornDownPrinter() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        api->set_config_files({{"printer.cfg", "[include a.cfg]\n[printer]\n"},
+                               {"a.cfg", "[include b.cfg]\n[a]\n"},
+                               {"b.cfg", "[b]\n"}});
+    }
+
+    /// Runs the request queued for the walk's next download.
+    static void step() {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+};
+
+} // namespace
+
+TEST_CASE("api_config_download issues no request once the API is destroyed",
+          "[config][includes][include_walk_lifetime]") {
+    TornDownPrinter printer;
+    int completions = 0;
+    std::string error;
+    resolve_active_config_files_with_content(
+        *printer.api,
+        [&](const std::set<std::string>&, const std::map<std::string, std::string>&) {
+            ++completions;
+        },
+        [&](const std::string& err) { error = err; });
+
+    TornDownPrinter::step(); // printer.cfg arrives; a.cfg is requested
+    printer.api.reset();     // printer teardown, between two downloads
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(completions == 0);
+    CHECK(error.find("disconnected") != std::string::npos);
+}
+
+TEST_CASE("api_config_download walks the whole chain while the API lives",
+          "[config][includes][include_walk_lifetime]") {
+    TornDownPrinter printer;
+    std::set<std::string> active;
+    std::string error;
+    resolve_active_config_files_with_content(
+        *printer.api,
+        [&](const std::set<std::string>& files, const std::map<std::string, std::string>&) {
+            active = files;
+        },
+        [&](const std::string& err) { error = err; });
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(error.empty());
+    CHECK(active == std::set<std::string>{"printer.cfg", "a.cfg", "b.cfg"});
+}
+
+TEST_CASE("api_config_download stops when its caller no longer wants the walk",
+          "[config][includes][include_walk_lifetime]") {
+    TornDownPrinter printer;
+    bool wanted = true;
+    int completions = 0;
+    std::string error;
+    download_config_include_graph(
+        *printer.api, "printer.cfg", ".cfg",
+        [&](const std::set<std::string>&, const std::map<std::string, std::string>&) {
+            ++completions;
+        },
+        [&](const std::string& err) { error = err; },
+        api_config_download(*printer.api, [&wanted] { return wanted; }));
+
+    TornDownPrinter::step();
+    wanted = false;
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(completions == 0);
+    CHECK_FALSE(error.empty());
+}
+
+TEST_CASE("download_include_graph - a full queue reported after the call returns is backpressure",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {
+        {"printer.cfg", "[include a.cfg]\n[include b.cfg]\n"},
+        {"a.cfg", "[a]\n"},
+        {"b.cfg", "[b]\n"},
+    };
+    // b.cfg is handed off and refused later, while a.cfg is still in flight.
+    helix::SharedCallback<void(std::string, bool)> refuse_b;
+    auto deferred = dl.fn();
+    GraphResult r;
+    download_include_graph(
+        dl.listing(), "printer.cfg",
+        [&](const std::string& path, helix::SharedCallback<void(std::string)> ok,
+            helix::SharedCallback<void(std::string, bool)> fail) {
+            if (path == "b.cfg" && !refuse_b) {
+                dl.requested.push_back(path);
+                refuse_b = std::move(fail);
+                return;
+            }
+            deferred(path, std::move(ok), std::move(fail));
+        },
+        [&r](const std::set<std::string>& active, const std::map<std::string, std::string>&) {
+            ++r.completions;
+            r.active = active;
+        },
+        [&r](const std::string& err) {
+            ++r.errors;
+            r.error = err;
+        });
+    dl.answer_next(); // printer.cfg: a.cfg and b.cfg are requested
+    REQUIRE(refuse_b);
+    refuse_b("HTTP request could not be queued", true);
+    dl.answer_all();
+
+    CHECK(r.errors == 0);
+    REQUIRE(r.completions == 1);
+    CHECK(r.active == std::set<std::string>{"printer.cfg", "a.cfg", "b.cfg"});
+    CHECK(std::count(dl.requested.begin(), dl.requested.end(), "b.cfg") == 2);
+}
+
+namespace {
+
+/// Answers listings from DeferredDownloads::server, recording what was asked for.
+struct RecordingLister {
+    const DeferredDownloads& dl;
+    std::vector<std::string> dirs;
+    int whole_trees = 0;
+
+    ConfigListFn fn() {
+        return [this](const std::string& dir, bool whole_tree,
+                      helix::SharedCallback<void(std::vector<std::string>)> ok,
+                      helix::SharedCallback<void(std::string, bool)>) {
+            if (whole_tree)
+                ++whole_trees;
+            else
+                dirs.push_back(dir);
+            std::vector<std::string> out;
+            for (const auto& [path, _] : dl.server) {
+                if (whole_tree || config_get_directory(path) == dir)
+                    out.push_back(path);
+            }
+            ok(std::move(out));
+        };
+    }
+};
+
+void run_walk(DeferredDownloads& dl, ConfigListFn list, GraphResult& r) {
+    walk_include_graph(
+        "printer.cfg", std::move(list), dl.fn(),
+        [&r](const std::set<std::string>& active, const std::map<std::string, std::string>& c) {
+            ++r.completions;
+            r.active = active;
+            r.contents = c;
+        },
+        [&r](const std::string& err) {
+            ++r.errors;
+            r.error = err;
+        });
+}
+
+} // namespace
+
+TEST_CASE("walk_include_graph lists only the directories the includes name",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {
+        {"printer.cfg", "[include macros.cfg]\n[include conf.d/*.cfg]\n[include conf.d/z.cfg]\n"},
+        {"macros.cfg", "[m]\n"},
+        {"conf.d/a.cfg", "[a]\n"},
+        {"conf.d/z.cfg", "[z]\n"},
+        {"mod/huge/never.cfg", "[never]\n"},
+    };
+    RecordingLister lister{dl};
+    GraphResult r;
+    run_walk(dl, lister.fn(), r);
+    dl.answer_all();
+
+    CHECK(lister.whole_trees == 0);
+    CHECK(std::set<std::string>(lister.dirs.begin(), lister.dirs.end()) ==
+          std::set<std::string>{"", "conf.d"});
+    CHECK(lister.dirs.size() == 2); // a directory is listed once
+    REQUIRE(r.completions == 1);
+    CHECK(r.active ==
+          std::set<std::string>{"printer.cfg", "macros.cfg", "conf.d/a.cfg", "conf.d/z.cfg"});
+}
+
+TEST_CASE("walk_include_graph follows includes spelled with dot segments",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {
+        {"printer.cfg", "[include ./mod/config/a.cfg]\n"},
+        {"mod/config/a.cfg", "[include ../macros/*.cfg]\n"},
+        {"mod/macros/base.cfg", "[gcode_macro PRINT_START]\n"},
+    };
+    RecordingLister lister{dl};
+    GraphResult r;
+    run_walk(dl, lister.fn(), r);
+    dl.answer_all();
+    dl.answer_all();
+
+    REQUIRE(r.completions == 1);
+    CHECK(r.active ==
+          std::set<std::string>{"printer.cfg", "mod/config/a.cfg", "mod/macros/base.cfg"});
+    CHECK(lister.whole_trees == 0);
+}
+
+TEST_CASE("walk_include_graph needs the whole tree only for a wildcard directory",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {
+        {"printer.cfg", "[include */x.cfg]\n[include deep/**/y.cfg]\n"},
+        {"a/x.cfg", "[x]\n"},
+        {"deep/b/c/y.cfg", "[y]\n"},
+    };
+    RecordingLister lister{dl};
+    GraphResult r;
+    run_walk(dl, lister.fn(), r);
+    dl.answer_all();
+
+    CHECK(lister.whole_trees == 1);
+    REQUIRE(r.completions == 1);
+    CHECK(r.active == std::set<std::string>{"printer.cfg", "a/x.cfg", "deep/b/c/y.cfg"});
+}
+
+TEST_CASE("walk_include_graph skips an include whose directory holds nothing",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {{"printer.cfg", "[include gone/a.cfg]\n[include ../b.cfg]\n[include /c.cfg]\n"
+                                 "[include a..b/d.cfg]\n"}};
+    RecordingLister lister{dl};
+    GraphResult r;
+    run_walk(dl, lister.fn(), r);
+    dl.answer_all();
+
+    CHECK(r.errors == 0);
+    REQUIRE(r.completions == 1);
+    CHECK(r.active == std::set<std::string>{"printer.cfg"});
+    // A path no listing can name is never asked about.
+    CHECK(std::set<std::string>(lister.dirs.begin(), lister.dirs.end()) ==
+          std::set<std::string>{"", "gone"});
+}
+
+TEST_CASE("walk_include_graph completes empty when the root file is absent",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {{"other.cfg", "[o]\n"}};
+    RecordingLister lister{dl};
+    GraphResult r;
+    run_walk(dl, lister.fn(), r);
+
+    REQUIRE(r.completions == 1);
+    CHECK(r.errors == 0);
+    CHECK(r.active.empty());
+    CHECK(dl.requested.empty());
+}
+
+TEST_CASE("walk_include_graph reports a failed listing as an error",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {{"printer.cfg", "[p]\n"}};
+    ConfigListFn list = [](const std::string&, bool,
+                           helix::SharedCallback<void(std::vector<std::string>)>,
+                           helix::SharedCallback<void(std::string, bool)> fail) {
+        fail("connection reset", false);
+    };
+    GraphResult r;
+    run_walk(dl, std::move(list), r);
+
+    CHECK(r.completions == 0);
+    REQUIRE(r.errors == 1);
+    CHECK(r.error == "Failed to list config files: connection reset");
+}
+
+TEST_CASE("walk_include_graph retries a listing refused for a full queue",
+          "[config][includes][include_graph]") {
+    DeferredDownloads dl;
+    dl.server = {
+        {"printer.cfg", "[include one/a.cfg]\n[include two/b.cfg]\n"},
+        {"one/a.cfg", "[a]\n"},
+        {"two/b.cfg", "[b]\n"},
+    };
+    using Ok = helix::SharedCallback<void(std::vector<std::string>)>;
+    std::vector<std::pair<std::string, Ok>> held;
+    int two_requests = 0;
+    ConfigListFn list = [&](const std::string& dir, bool, Ok ok,
+                            helix::SharedCallback<void(std::string, bool)> fail) {
+        if (dir == "two" && ++two_requests == 1) {
+            fail("queue full", true); // "one" is still outstanding
+            return;
+        }
+        held.emplace_back(dir, std::move(ok));
+    };
+    GraphResult r;
+    run_walk(dl, std::move(list), r);
+    auto answer_held = [&] {
+        while (!held.empty()) {
+            auto [dir, ok] = std::move(held.front());
+            held.erase(held.begin());
+            std::vector<std::string> out;
+            for (const auto& [path, _] : dl.server) {
+                if (config_get_directory(path) == dir)
+                    out.push_back(path);
+            }
+            ok(std::move(out));
+        }
+    };
+    answer_held();
+    dl.answer_all();
+    answer_held();
+    dl.answer_all();
+    answer_held();
+    dl.answer_all();
+
+    CHECK(two_requests == 2);
+    CHECK(r.errors == 0);
+    REQUIRE(r.completions == 1);
+    CHECK(r.active == std::set<std::string>{"printer.cfg", "one/a.cfg", "two/b.cfg"});
+}
+
+namespace {
+
+/// Counts every whole-root listing the API layer is asked for.
+class ListingSpyFiles : public MoonrakerFileAPIMock {
+  public:
+    using MoonrakerFileAPIMock::MoonrakerFileAPIMock;
+    int whole_root_lists = 0;
+    std::vector<std::string> dirs_listed;
+
+    bool refuse_listings = false;
+
+    void get_directory(const std::string& root, const std::string& path,
+                       FileListCallback on_success, ErrorCallback on_error) override {
+        dirs_listed.push_back(path);
+        if (refuse_listings) {
+            MoonrakerError err;
+            err.type = MoonrakerErrorType::UNKNOWN;
+            err.message = "listing refused";
+            on_error(err);
+            return;
+        }
+        inside_directory_ = true;
+        MoonrakerFileAPIMock::get_directory(root, path, std::move(on_success), std::move(on_error));
+        inside_directory_ = false;
+    }
+
+    int whole_root_recursive_lists = 0;
+
+    void list_files(const std::string& root, const std::string& path, bool recursive,
+                    FileListCallback on_success, ErrorCallback on_error) override {
+        if (!inside_directory_) {
+            ++whole_root_lists;
+            whole_root_recursive_lists += recursive ? 1 : 0;
+        }
+        MoonrakerFileAPIMock::list_files(root, path, recursive, std::move(on_success),
+                                         std::move(on_error));
+    }
+
+  private:
+    bool inside_directory_ = false;
+};
+
+class ListingSpyApi : public MoonrakerAPIMock {
+  public:
+    ListingSpyApi(helix::MoonrakerClient& client, helix::PrinterState& state)
+        : MoonrakerAPIMock(client, state), spy_(client) {}
+    MoonrakerFileAPI& files() override {
+        return spy_;
+    }
+    ListingSpyFiles spy_;
+};
+
+} // namespace
+
+TEST_CASE("download_config_include_graph lists the whole config root only for a wildcard directory",
+          "[config][includes][include_graph]") {
+    MoonrakerClientMock client;
+    helix::PrinterState state;
+    ListingSpyApi api(client, state);
+    std::map<std::string, std::string> files;
+    std::set<std::string> expected;
+    int whole_root_lists = 0;
+    SECTION("plain includes list only the directories they name") {
+        files = {
+            {"printer.cfg", "[include conf.d/*.cfg]\n"},
+            {"conf.d/a.cfg", "[a]\n"},
+            {"conf.d/b.txt", "[not a config]\n"},
+            {"mod_data/helixscreen/config/z.cfg", "[z]\n"},
+        };
+        expected = {"printer.cfg", "conf.d/a.cfg"};
+    }
+    SECTION("a wildcard directory lists the whole tree, recursively") {
+        files = {{"printer.cfg", "[include */x.cfg]\n"}, {"a/x.cfg", "[x]\n"}};
+        expected = {"printer.cfg", "a/x.cfg"};
+        whole_root_lists = 1;
+    }
+    api.set_config_files(files);
+    api.spy_.set_config_files(files);
+
+    std::set<std::string> active;
+    std::string error;
+    download_config_include_graph(
+        api, "printer.cfg", ".cfg",
+        [&](const std::set<std::string>& a, const std::map<std::string, std::string>&) {
+            active = a;
+        },
+        [&](const std::string& err) { error = err; });
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(error.empty());
+    CHECK(active == expected);
+    CHECK(api.spy_.whole_root_lists == whole_root_lists);
+    CHECK(api.spy_.whole_root_recursive_lists == whole_root_lists);
+    if (whole_root_lists == 0) {
+        CHECK(std::set<std::string>(api.spy_.dirs_listed.begin(), api.spy_.dirs_listed.end()) ==
+              std::set<std::string>{"", "conf.d"});
+    }
+}
+
+TEST_CASE("download_config_include_graph reports a refused directory listing as its error",
+          "[config][includes][include_graph]") {
+    MoonrakerClientMock client;
+    helix::PrinterState state;
+    ListingSpyApi api(client, state);
+    const std::map<std::string, std::string> files = {{"printer.cfg", "[include conf.d/a.cfg]\n"},
+                                                      {"conf.d/a.cfg", "[a]\n"}};
+    api.set_config_files(files);
+    api.spy_.set_config_files(files);
+    api.spy_.refuse_listings = true;
+
+    int completions = 0;
+    std::string error;
+    download_config_include_graph(
+        api, "printer.cfg", ".cfg",
+        [&](const std::set<std::string>&, const std::map<std::string, std::string>&) {
+            ++completions;
+        },
+        [&](const std::string& err) { error = err; });
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(completions == 0);
+    CHECK(error.find("listing refused") != std::string::npos);
 }

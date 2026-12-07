@@ -10,15 +10,14 @@
 # `InvalidationScope::0L` and the compiler reports something that looks nothing
 # like the cause.
 #
-# That shipped. v0.99.118 tagged, then failed to build on x86_64 Debian, Raspberry
-# Pi and Raspberry Pi 32-bit because include/gcode_selection_state.h declared
-#   enum class InvalidationScope { None, SolidCache, SolidAndGhost };
-# and src/rendering/gcode_gles_renderer.cpp includes <SDL.h>, whose Linux include
-# chain reaches <X11/X.h>. Every printer target built clean -- none of them link
-# X11 -- and no local build reproduces it either, because our SDL is built without
-# X11 (no .d file under build/obj mentions X11/X.h). Nothing saw it until the
-# release job ran, after the tag was cut. Fixed by renaming the enumerator to
-# `Nothing` (3ec0c17be).
+# Only the x86_64 Debian and Raspberry Pi (64- and 32-bit) release builds see
+# it. An enumerator such as `InvalidationScope::None`, in a header that
+# src/rendering/gcode_gles_renderer.cpp includes, breaks there because that
+# file includes <SDL.h>, whose Linux include chain reaches <X11/X.h>. Every printer target builds
+# clean -- none of them link X11 -- and no local build reproduces it either,
+# because our SDL is built without X11 (no .d file under build/obj mentions
+# X11/X.h). Without this gate the release job, after the tag is cut, is the
+# first build to fail. The fix is a rename (that enumerator is `Nothing`).
 #
 # WHAT IS FLAGGED -- every hit is fatal, there is no advisory class
 #   A colliding identifier used in one of the two shapes the preprocessor rewrites:
@@ -87,7 +86,7 @@
 #   include/ams_types.h safe when main.cpp pulls it in early and something else
 #   would have pulled it late. A header exposed in ANY TU is exposed everywhere:
 #   a `::None` in include/theme_manager.h really would break src/main.cpp, even
-#   though src/ui/theme_manager.cpp includes that header first thing.
+#   though src/ui/theme/theme_manager.cpp includes that header first thing.
 #
 #   Includes behind #ifdef are followed -- <SDL.h> in application.cpp sits under
 #   `#ifdef HELIX_DISPLAY_SDL`, which is exactly the desktop build that has X11.
@@ -103,13 +102,9 @@
 #
 #   X.h and nothing else, because X.h is what SDL's include chain reaches.
 #   Xlib.h / Xutil.h sit a level further out and are pulled only by SDL_syswm.h /
-#   SDL_egl.h, which nothing here includes. The tree proves it: this repo's
-#   src/application/application.cpp includes <SDL.h> AND writes
-#   `UpdateChecker::Status` (line 2377). `Status` is `#define Status int` in
-#   Xlib.h and appears nowhere in X.h -- if that macro were reachable the line
-#   would preprocess to `UpdateChecker::int` and fail -- and that file compiles on
-#   all three platforms the `None` collision broke. An Xlib tier would therefore
-#   contribute exactly one finding to this tree, and that finding would be wrong.
+#   SDL_egl.h, which nothing here includes, so their macros (`#define Status int`
+#   in Xlib.h, for one) never reach a translation unit through <SDL.h>. An Xlib
+#   tier would only report names that cannot collide.
 #
 #   Embedded rather than read at runtime, because the gate has to give the same
 #   verdict on a CI container and on a printer, neither of which ships X11
@@ -128,6 +123,8 @@ import argparse
 import os
 import re
 import sys
+
+from source_strip import blank_cxx
 
 SCAN_DIRS = ['src', 'include']
 SCAN_EXTS = ('.cpp', '.cc', '.cxx', '.c', '.h', '.hpp', '.hxx')
@@ -249,52 +246,6 @@ def qualified_re(names):
 # `enum`, optional class/struct, optional name, optional `: underlying`, then a body.
 ENUM_HEAD_RE = re.compile(r'\benum\b(?:\s+(?:class|struct))?(?:\s+[\w:]+)?'
                           r'(?:\s*:\s*[\w:\s<>,]+?)?\s*\{')
-
-
-def blank_comments_and_strings(src):
-    """Replace every comment / string / char literal with spaces, preserving length
-    and newlines so offsets and line numbers stay exact."""
-    out = list(src)
-    i, n = 0, len(src)
-    while i < n:
-        c = src[i]
-        if c == '/' and i + 1 < n and src[i + 1] == '/':
-            while i < n and src[i] != '\n':
-                out[i] = ' '
-                i += 1
-        elif c == '/' and i + 1 < n and src[i + 1] == '*':
-            out[i] = out[i + 1] = ' '
-            i += 2
-            while i < n and not (src[i] == '*' and i + 1 < n and src[i + 1] == '/'):
-                if src[i] != '\n':
-                    out[i] = ' '
-                i += 1
-            if i + 1 < n:
-                out[i] = out[i + 1] = ' '
-                i += 2
-        elif c in '"\'':
-            quote = c
-            out[i] = ' '
-            i += 1
-            while i < n and src[i] != quote:
-                if src[i] == '\\' and i + 1 < n:
-                    if src[i] != '\n':
-                        out[i] = ' '
-                    i += 1
-                    if i < n and src[i] != '\n':
-                        out[i] = ' '
-                    i += 1
-                    continue
-                if src[i] != '\n':
-                    out[i] = ' '
-                i += 1
-            if i < n:
-                out[i] = ' '
-                i += 1
-        else:
-            i += 1
-    assert len(out) == n
-    return ''.join(out)
 
 
 def enum_bodies(code):
@@ -441,7 +392,7 @@ def taint_lines(directives):
 
 
 def scan_file(path, src, macros, taint_from):
-    code = blank_comments_and_strings(src)
+    code = blank_cxx(src)
     lines = src.split('\n')
     hits = []
 

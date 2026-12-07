@@ -22,9 +22,13 @@
 #include "ui_fonts.h"
 
 #include "backlight_backend.h"
+#include "board_identity.h"
 #include "config.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
+#include "core/file_io.h"
+#include "core/text_io.h"
 #include "display_backend.h"
+#include "install_root_cwd.h"
 #ifdef HELIX_DISPLAY_DRM
 #include "display_backend_drm.h"
 #endif
@@ -32,7 +36,13 @@
 #include "display_backend_fbdev.h"
 #endif
 #include "app_constants.h"
+#include "helix_version.h"
 #include "logging_init.h"
+#include "proc_comm.h"
+#include "system/crash_record.h"
+#include "system/kernel_log.h"
+#include "system/update_rollback.h"
+#include "watchdog_isolated_dialog.h"
 #include "watchdog_restart_policy.h"
 
 #include <spdlog/spdlog.h>
@@ -48,9 +58,11 @@
 #include <filesystem>
 #include <fstream>
 #include <lvgl.h>
+#include <optional>
 #include <signal.h>
 #include <string>
 #include <sys/reboot.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -59,14 +71,14 @@
 // Constants
 // =============================================================================
 
-static constexpr int DEFAULT_WIDTH = 800;
-static constexpr int DEFAULT_HEIGHT = 480;
-static constexpr int FRAME_DELAY_US = 16000; // ~60 FPS
-static constexpr int DEFAULT_AUTO_RESTART_SEC = 30;
+static constexpr int kDefaultWidth = 800;
+static constexpr int kDefaultHeight = 480;
+static constexpr int kFrameDelayUs = 16000; // ~60 FPS
+static constexpr int kDefaultAutoRestartSec = 30;
 
 // Restart-loop detection: if the child exits non-zero (deliberate failure exit,
 // not a crash signal) too often within a short window, the watchdog gives up
-// and exits with RESTART_LOOP_EXIT_CODE so the system service manager (systemd,
+// and exits with kRestartLoopExitCode so the system service manager (systemd,
 // inittab, init script) sees the failure rather than the watchdog quietly
 // busy-restarting forever. Typical trigger: "another instance is already
 // running", config-validation failure, missing shared library — conditions that
@@ -82,10 +94,32 @@ static constexpr int DEFAULT_AUTO_RESTART_SEC = 30;
 // far larger budget — see watchdog_restart_policy.h. Under memory pressure
 // execv() of an intact binary can fail with ENOEXEC/ENOMEM; spending the small
 // budget above on those turns a passing squeeze into a permanently black screen.
-// The budget itself (RESTART_LOOP_MAX_FAILURES), the counting and the pacing
+// The budget itself (kRestartLoopMaxFailures), the counting and the pacing
 // live in the policy header so they can be unit tested on hosts that never
 // build this binary.
-static constexpr int RESTART_LOOP_EXIT_CODE = 42;
+static constexpr int kRestartLoopExitCode = 42;
+
+// Is helix-launcher.sh's automatic-update rollback guard armed? The launcher
+// exports the directory; the app writes the marker after the install.
+static bool rollback_marker_present() {
+    const char* dir = getenv(helix::update::kRollbackDirEnv);
+    if (dir == nullptr || dir[0] == '\0') {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(std::string(dir) + "/" + helix::update::kRollbackArmedFile, ec);
+}
+
+// A stop or shutdown during the rollback guard's window is not a failed
+// update: tell the launcher, which would otherwise restore the previous version.
+static void note_rollback_stop() {
+    if (!rollback_marker_present()) {
+        return;
+    }
+    const std::string path = std::string(getenv(helix::update::kRollbackDirEnv)) + "/" +
+                             helix::update::kRollbackStoppingFile;
+    std::ofstream(path).put('\n');
+}
 
 // Crash-loop detection (separate window from non-zero-exit loops above).
 // When the same crash signal repeats N times within M seconds, blind retry
@@ -94,18 +128,18 @@ static constexpr int RESTART_LOOP_EXIT_CODE = 42;
 // f75b961d8 family). Don't give up; instead, expand the recovery dialog to
 // offer a Safe Mode boot that defers Moonraker connection so the user can
 // reach Settings and fix the underlying state without crashing again.
-static constexpr int CRASH_LOOP_MAX_CRASHES = 3;
-static constexpr int CRASH_LOOP_WINDOW_SEC = 90;
+static constexpr int kCrashLoopMaxCrashes = 3;
+static constexpr int kCrashLoopWindowSec = 90;
 
 // UI Colors (dark theme, matches main app)
-static constexpr uint32_t BG_COLOR_DARK = 0x121212;
-static constexpr uint32_t CONTAINER_BG = 0x1E1E1E;
-static constexpr uint32_t BORDER_ERROR = 0xF44336;
+static constexpr uint32_t kBgColorDark = 0x121212;
+static constexpr uint32_t kContainerBg = 0x1E1E1E;
+static constexpr uint32_t kBorderError = 0xF44336;
 static constexpr uint32_t BUTTON_PRIMARY = 0x2196F3; // Blue - restart app
-static constexpr uint32_t BUTTON_DANGER = 0xF44336;  // Red - restart system
-static constexpr uint32_t TEXT_PRIMARY = 0xFFFFFF;
-static constexpr uint32_t TEXT_SECONDARY = 0xAAAAAA;
-static constexpr uint32_t TEXT_MUTED = 0x888888;
+static constexpr uint32_t kButtonDanger = 0xF44336;  // Red - restart system
+static constexpr uint32_t kTextPrimary = 0xFFFFFF;
+static constexpr uint32_t kTextSecondary = 0xAAAAAA;
+static constexpr uint32_t kTextMuted = 0x888888;
 
 // =============================================================================
 // Global State
@@ -129,6 +163,9 @@ struct CrashInfo {
     bool was_signaled = false;
     std::string signal_name;
     time_t crash_time = 0;
+    time_t started = 0; ///< wall clock at launch, for write_record_if_absent()
+    std::chrono::steady_clock::time_point died_mono{}; ///< when the death was reaped
+    helix::crash_record::KillEvidence kill_evidence;   ///< filled for a SIGKILL death only
 };
 
 // =============================================================================
@@ -174,7 +211,7 @@ static int read_auto_restart_timeout() {
     std::string path;
     const auto timeout = helix::read_settings_int("auto_restart_sec", &path);
     if (!timeout) {
-        return DEFAULT_AUTO_RESTART_SEC;
+        return kDefaultAutoRestartSec;
     }
     spdlog::debug("[Watchdog] Read auto_restart_sec={} from {}", *timeout, path);
     return *timeout;
@@ -208,8 +245,8 @@ static void print_usage(const char* program) {
             "Usage: %s [-w width] [-h height] [--splash-bin=<path>] [--splash-pid=N] -- "
             "<helix-screen> [args...]\n",
             program);
-    fprintf(stderr, "  -w <width>          Screen width (default: %d)\n", DEFAULT_WIDTH);
-    fprintf(stderr, "  -h <height>         Screen height (default: %d)\n", DEFAULT_HEIGHT);
+    fprintf(stderr, "  -w <width>          Screen width (default: %d)\n", kDefaultWidth);
+    fprintf(stderr, "  -h <height>         Screen height (default: %d)\n", kDefaultHeight);
     fprintf(stderr,
             "  -r <degrees>        Display rotation: 0, 90, 180, 270 (default: from config)\n");
     fprintf(stderr, "  --splash-bin=<path> Path to splash screen binary (optional)\n");
@@ -270,16 +307,15 @@ static volatile pid_t g_splash_pid = 0;
  * skip the external splash and let the main app show its internal LVGL splash.
  */
 static bool would_use_drm() {
-    const char* env = std::getenv("HELIX_DISPLAY_BACKEND");
-    if (env != nullptr) {
-        return strcmp(env, "drm") == 0;
-    }
-    // Auto mode: DRM is tried first in create_auto(), check if it's available
+    const auto forced = helix::parse_forced_display_backend(std::getenv("HELIX_DISPLAY_BACKEND"));
 #ifdef HELIX_DISPLAY_DRM
+    // Asked even for a forced drm or egl rung: without libdrm or a usable card
+    // the app falls back to fbdev, and skipping the splash would leave the
+    // screen black while it loads.
     DisplayBackendDRM drm;
-    return drm.is_available();
+    return helix::drm_will_own_panel(forced, drm.is_available());
 #else
-    return false;
+    return helix::drm_will_own_panel(forced, false);
 #endif
 }
 
@@ -336,28 +372,7 @@ static pid_t start_splash_process(const WatchdogArgs& args) {
  * — better to leak a splash than kill the wrong process.
  */
 static bool pid_is_our_splash(pid_t pid) {
-    if (pid <= 0) {
-        return false;
-    }
-    char comm_path[64];
-    snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
-    FILE* f = fopen(comm_path, "r");
-    if (!f) {
-        return false;
-    }
-    char comm[64] = {0};
-    bool got_line = (fgets(comm, sizeof(comm), f) != nullptr);
-    fclose(f);
-    if (!got_line) {
-        return false;
-    }
-    // Strip trailing newline
-    size_t n = strlen(comm);
-    if (n > 0 && comm[n - 1] == '\n') {
-        comm[n - 1] = '\0';
-    }
-    // Linux truncates /proc/<pid>/comm to 15 chars. "helix-splash" is 12, fits.
-    return strcmp(comm, "helix-splash") == 0;
+    return helix::proc_comm_is(pid, "helix-splash");
 }
 
 /**
@@ -430,6 +445,124 @@ static void cleanup_splash(pid_t splash_pid) {
 // =============================================================================
 
 /**
+ * @brief What classify_death() needs to know about @p crash
+ * @param update_restart Whether the app left the update-restart marker
+ */
+static helix::crash_record::DeathFacts death_facts(const CrashInfo& crash, const WatchdogArgs& args,
+                                                   bool update_restart) {
+    helix::crash_record::DeathFacts facts;
+    facts.was_signaled = crash.was_signaled;
+    facts.signal = crash.signal_num;
+    facts.stop_requested = g_quit != 0;
+    facts.update_restart = update_restart;
+    facts.test_child = std::find(args.child_args.begin(), args.child_args.end(), "--test") !=
+                       args.child_args.end();
+    return facts;
+}
+
+/**
+ * @brief Fill @p ev with the kernel's account of the OOM kill that took @p victim_pid
+ *
+ * The OOM killer's report and its "Killed process" line are in the ring well before
+ * the victim is reaped. Reading needs what dmesg needs (root, or dmesg_restrict off);
+ * without it the record carries the counters alone.
+ */
+static void read_oom_invocation(pid_t victim_pid, helix::crash_record::KillEvidence& ev) {
+    helix::crash_record::OomReportScanner scanner(static_cast<long>(victim_pid));
+    const std::string source = helix::kernel_log::read_lines(
+        [&scanner](std::string line) { scanner.feed(line); },
+        [&scanner, victim_pid] {
+            scanner = helix::crash_record::OomReportScanner(static_cast<long>(victim_pid));
+        });
+    if (source.empty()) {
+        spdlog::info("[Watchdog] Kernel log unreadable; the OOM counters alone describe the kill");
+        return;
+    }
+    ev.oom_victim_logged = scanner.victim_killed() ? 1 : 0;
+    ev.oom = scanner.result();
+    if (ev.oom) {
+        spdlog::warn("[Watchdog] Kernel OOM report: {} invoked the OOM killer (function {}, "
+                     "order {}) and it killed PID {}",
+                     ev.oom->invoker, ev.oom->function.empty() ? "unknown" : ev.oom->function,
+                     ev.oom->order, victim_pid);
+    } else if (scanner.victim_killed()) {
+        spdlog::warn("[Watchdog] The OOM killer killed PID {}; its report header was not logged",
+                     victim_pid);
+    } else {
+        spdlog::warn("[Watchdog] An OOM kill happened during the run, but the kernel log ({}) "
+                     "does not name PID {}: not counted as an OOM kill",
+                     source, victim_pid);
+    }
+}
+
+/**
+ * @brief Hold the relaunch until the machine's OOM kills stop
+ *
+ * A relaunch inside the burst of kills that took the app becomes the next victim
+ * seconds into its startup. The recovery dialog has usually used up most of the
+ * wait by the time this runs. Reads /proc/vmstat once a second, for
+ * at most kOomSettleMaxSec, and yields at once to a shutdown request.
+ */
+static void wait_out_oom_episode(const helix::crash_record::KillEvidence& ev,
+                                 std::chrono::steady_clock::time_point died_at) {
+    using helix::watchdog::OomEpisode;
+    OomEpisode episode(ev.at_death.system);
+    spdlog::warn("[Watchdog] The kernel OOM killer took the app; holding the relaunch until no "
+                 "OOM kill for {}s, or {}s once another follows (at most {}s from the death)",
+                 helix::watchdog::kOomFirstQuietSec, helix::watchdog::kOomQuietSec,
+                 helix::watchdog::kOomSettleMaxSec);
+    auto verdict = OomEpisode::Verdict::Wait;
+    long waited = 0;
+    while (!g_quit) {
+        waited = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                       std::chrono::steady_clock::now() - died_at)
+                                       .count());
+        const long long before = episode.later_kills();
+        verdict = episode.observe(waited, helix::crash_record::read_oom_counters().system);
+        if (episode.later_kills() > before) {
+            spdlog::warn("[Watchdog] {} more OOM kill(s) on the system {}s after the app's",
+                         episode.later_kills() - before, waited);
+        }
+        if (verdict != OomEpisode::Verdict::Wait) {
+            break;
+        }
+        sleep(1);
+    }
+    if (verdict == OomEpisode::Verdict::Quiet) {
+        spdlog::info("[Watchdog] OOM kills have stopped; relaunching {}s after the death ({} "
+                     "later kill(s))",
+                     waited, episode.later_kills());
+    } else if (verdict == OomEpisode::Verdict::Capped) {
+        spdlog::warn("[Watchdog] OOM kills still coming after {}s ({} later kill(s)); relaunching "
+                     "anyway",
+                     waited, episode.later_kills());
+    }
+}
+
+/**
+ * @brief After a kill by the machine's OOM killer, wait out the episode with the
+ *        splash on screen
+ *
+ * The splash is a static image in framebuffer memory, cheap during the shortage, and
+ * keeps the panel from sitting black or frozen, which invites a power cycle that
+ * would end a print Klipper is still running. A DRM board has no external splash
+ * (it would fight the app for the display), so its panel stays dark for whatever
+ * of the wait the dialog did not already cover.
+ */
+static void settle_before_relaunch(const WatchdogArgs& args, const CrashInfo& crash) {
+    if (g_quit || !crash.was_signaled || crash.signal_num != SIGKILL ||
+        !helix::crash_record::killed_by_system_oom(crash.kill_evidence)) {
+        return;
+    }
+    pid_t splash = 0;
+    if (!would_use_drm() && !args.splash_binary.empty()) {
+        splash = start_splash_process(args);
+    }
+    wait_out_oom_episode(crash.kill_evidence, crash.died_mono);
+    cleanup_splash(splash);
+}
+
+/**
  * @brief Fork and exec helix-screen, wait for it to exit
  * @param args Watchdog arguments
  * @param splash_pid PID of splash process to pass to helix-screen (0 if none)
@@ -437,6 +570,11 @@ static void cleanup_splash(pid_t splash_pid) {
  */
 static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
     CrashInfo crash = {};
+    const time_t started = time(nullptr);
+    const auto started_mono = std::chrono::steady_clock::now();
+    crash.started = started;
+    // The baseline a SIGKILL's OOM-kill deltas are measured from: a few small reads.
+    crash.kill_evidence.at_start = helix::crash_record::read_oom_counters();
 
     // Build argv for execv - need to own the strings for splash_pid arg
     std::vector<std::string> arg_strings;
@@ -536,9 +674,11 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
 
     // Parent: wait for child with proper EINTR handling
     // Use waitpid(-1) to reap any child, including splash process
+    // wait4, not waitpid: the reaped child's rusage carries its peak RSS for free.
     int status;
+    struct rusage usage {};
     while (true) {
-        pid_t result = waitpid(-1, &status, 0);
+        pid_t result = wait4(-1, &status, 0, &usage);
 
         if (result == child_pid) {
             // helix-screen exited
@@ -588,6 +728,7 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
     }
 
     crash.crash_time = time(nullptr);
+    crash.died_mono = std::chrono::steady_clock::now();
 
     if (WIFEXITED(status)) {
         crash.exit_code = WEXITSTATUS(status);
@@ -599,6 +740,33 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
         crash.signal_name = strsignal(crash.signal_num);
         spdlog::warn("[Watchdog] Child killed by signal {} ({})", crash.signal_num,
                      crash.signal_name);
+        if (crash.signal_num == SIGKILL) {
+            // Read now, while the pressure that led to the kill is still in the averages.
+            // The victim's own memory is already freed, so MemAvailable reads after it.
+            auto& ev = crash.kill_evidence;
+            ev.uptime_sec = static_cast<long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                  std::chrono::steady_clock::now() - started_mono)
+                                                  .count());
+            ev.peak_rss_kb = static_cast<long long>(usage.ru_maxrss); // kB on Linux
+            ev.meminfo = helix::text_io::read_file("/proc/meminfo", 8192).value_or("");
+            ev.pressure = helix::text_io::read_file("/proc/pressure/memory", 512).value_or("");
+            ev.at_death = helix::crash_record::read_oom_counters();
+            if (helix::crash_record::killed_by_oom(ev)) {
+                read_oom_invocation(child_pid, ev);
+            }
+        }
+        // The app's handler records the crash signals it catches; one it does not
+        // catch, or one that kills it before the handler writes, leaves no record
+        // unless this one. A crash signal is a crash whatever the stop and update
+        // state, so it is written here; a SIGKILL waits for run_watchdog(), which
+        // knows whether the update-restart marker explains it.
+        if (helix::crash_record::classify_death(death_facts(crash, args, false)) ==
+                helix::crash_record::DeathRecord::CrashSignal &&
+            helix::crash_record::write_external(helix::writable_path("crash.txt"), crash.signal_num,
+                                                HELIX_VERSION, static_cast<long>(crash.crash_time),
+                                                "watchdog", static_cast<long>(started))) {
+            spdlog::info("[Watchdog] Wrote a crash record for signal {}", crash.signal_num);
+        }
     }
 
     return crash;
@@ -787,7 +955,7 @@ static bool write_safe_mode_marker() {
 static void on_screen_pressed(lv_event_t* /*e*/) {
     if (g_countdown_seconds > 0 && g_countdown_label) {
         g_countdown_seconds = 0;
-        lv_obj_add_flag(g_countdown_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(g_countdown_label, true);
         spdlog::debug("[Watchdog] Countdown cancelled by touch");
     }
 }
@@ -808,7 +976,7 @@ static lv_obj_t* create_button(lv_obj_t* parent, const char* text, uint32_t colo
     lv_obj_t* label = lv_label_create(btn);
     lv_label_set_text(label, text);
     lv_obj_set_style_text_font(label, &noto_sans_bold_16, 0);
-    lv_obj_set_style_text_color(label, lv_color_hex(TEXT_PRIMARY), 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(kTextPrimary), 0);
     lv_obj_center(label);
 
     return btn;
@@ -827,9 +995,9 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
                                 const CrashInfo& crash, int auto_restart_sec,
                                 bool crash_loop_detected) {
     // Dark background
-    lv_obj_set_style_bg_color(screen, lv_color_hex(BG_COLOR_DARK), 0);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(kBgColorDark), 0);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
-    lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(screen, false);
 
     // Touch anywhere cancels countdown
     lv_obj_add_event_cb(screen, on_screen_pressed, LV_EVENT_PRESSED, nullptr);
@@ -838,29 +1006,29 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
     lv_obj_t* container = lv_obj_create(screen);
     lv_obj_set_size(container, LV_PCT(85), LV_SIZE_CONTENT);
     lv_obj_center(container);
-    lv_obj_set_style_bg_color(container, lv_color_hex(CONTAINER_BG), 0);
+    lv_obj_set_style_bg_color(container, lv_color_hex(kContainerBg), 0);
     lv_obj_set_style_bg_opa(container, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(container, 2, 0);
-    lv_obj_set_style_border_color(container, lv_color_hex(BORDER_ERROR), 0);
+    lv_obj_set_style_border_color(container, lv_color_hex(kBorderError), 0);
     lv_obj_set_style_radius(container, 12, 0);
     lv_obj_set_style_pad_all(container, 24, 0);
     lv_obj_set_flex_flow(container, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_flex_align(container, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER,
                           LV_FLEX_ALIGN_CENTER);
-    lv_obj_clear_flag(container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(container, false);
 
     // Warning icon
     lv_obj_t* icon = lv_label_create(container);
     lv_label_set_text(icon, ICON_TRIANGLE_EXCLAMATION);
     lv_obj_set_style_text_font(icon, &mdi_icons_64, 0);
-    lv_obj_set_style_text_color(icon, lv_color_hex(BORDER_ERROR), 0);
+    lv_obj_set_style_text_color(icon, lv_color_hex(kBorderError), 0);
 
     // Title
     lv_obj_t* title = lv_label_create(container);
     lv_label_set_text(title,
                       crash_loop_detected ? "HelixScreen Keeps Crashing" : "HelixScreen Crashed");
     lv_obj_set_style_text_font(title, &noto_sans_bold_24, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(TEXT_PRIMARY), 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(kTextPrimary), 0);
     lv_obj_set_style_pad_top(title, 16, 0);
 
     // Crash details
@@ -872,7 +1040,7 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
         lv_label_set_text_fmt(details, "Exit code: %d", crash.exit_code);
     }
     lv_obj_set_style_text_font(details, &noto_sans_14, 0);
-    lv_obj_set_style_text_color(details, lv_color_hex(TEXT_SECONDARY), 0);
+    lv_obj_set_style_text_color(details, lv_color_hex(kTextSecondary), 0);
     lv_obj_set_style_pad_top(details, 8, 0);
 
     // Loop hint: when the same crash repeats, restarting won't help on its
@@ -881,11 +1049,12 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
         lv_obj_t* hint = lv_label_create(container);
         lv_label_set_text(hint, "Same crash 3+ times in a row. Try Safe Mode\n"
                                 "(boots without connecting to the printer) so\n"
-                                "you can adjust settings.");
-        lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+                                "you can adjust settings. Safe Mode starts\n"
+                                "by itself in 2 minutes.");
+        lv_label_set_long_mode(hint, LV_LABEL_LONG_MODE_WRAP);
         lv_obj_set_width(hint, LV_PCT(100));
         lv_obj_set_style_text_font(hint, &noto_sans_14, 0);
-        lv_obj_set_style_text_color(hint, lv_color_hex(TEXT_SECONDARY), 0);
+        lv_obj_set_style_text_color(hint, lv_color_hex(kTextSecondary), 0);
         lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_set_style_pad_top(hint, 12, 0);
     }
@@ -899,11 +1068,11 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
         lv_label_set_text_fmt(g_countdown_label, "Auto-restart in %d seconds...",
                               g_countdown_seconds);
         lv_obj_set_style_text_font(g_countdown_label, &noto_sans_14, 0);
-        lv_obj_set_style_text_color(g_countdown_label, lv_color_hex(TEXT_MUTED), 0);
+        lv_obj_set_style_text_color(g_countdown_label, lv_color_hex(kTextMuted), 0);
         lv_obj_set_style_pad_top(g_countdown_label, 12, 0);
     } else {
         g_countdown_seconds = 0;
-        lv_obj_add_flag(g_countdown_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(g_countdown_label, true);
     }
 
     // Button container
@@ -917,32 +1086,35 @@ static void create_crash_dialog(lv_obj_t* screen, int /*width*/, int /*height*/,
                           LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_top(btn_container, 24, 0);
     lv_obj_set_style_pad_column(btn_container, 16, 0);
-    lv_obj_clear_flag(btn_container, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scrollable(btn_container, false);
 
     if (crash_loop_detected) {
         // Loop dialog: Safe Mode is the primary action since plain restart
         // is provably futile here.
         create_button(btn_container, "Safe Mode", BUTTON_PRIMARY, on_safe_mode_clicked);
-        create_button(btn_container, "Restart App", BUTTON_DANGER, on_restart_app_clicked);
+        create_button(btn_container, "Restart App", kButtonDanger, on_restart_app_clicked);
     } else {
         // Normal dialog: standard two-button layout.
         create_button(btn_container, "Restart App", BUTTON_PRIMARY, on_restart_app_clicked);
-        create_button(btn_container, "Restart System", BUTTON_DANGER, on_restart_system_clicked);
+        create_button(btn_container, "Restart System", kButtonDanger, on_restart_system_clicked);
     }
 }
 
 /**
- * @brief Show crash dialog and wait for user choice
- * @return User's choice
+ * @brief Body of the dialog process: draws the dialog and exits with the choice.
+ *
+ * Runs only in the child forked by show_crash_dialog().
  */
-static DialogChoice show_crash_dialog(int width, int height, int rotation, const CrashInfo& crash,
-                                      bool crash_loop_detected) {
+static DialogChoice run_crash_dialog(int width, int height, int rotation, const CrashInfo& crash,
+                                     bool crash_loop_detected) {
     int auto_restart_sec = read_auto_restart_timeout();
 
     spdlog::info("[Watchdog] Showing crash dialog (auto_restart={}s)", auto_restart_sec);
 
-    // Initialize config so touch calibration data is available
-    helix::Config::get_instance()->init(helix::writable_path("settings.json"));
+    // Load the config for the touch calibration, to read only: the app owns
+    // the migrations and the saves.
+    helix::Config::get_instance()->init(helix::writable_path("settings.json"),
+                                        helix::Config::LoadPolicy::kReadOnly);
 
     // Initialize LVGL
     lv_init();
@@ -976,8 +1148,16 @@ static DialogChoice show_crash_dialog(int width, int height, int rotation, const
 
     // Apply rotation to crash dialog display
     if (rotation != 0) {
-        lv_display_set_rotation(display, degrees_to_lv_rotation(rotation));
-        spdlog::info("[Watchdog] Crash dialog rotated {}°", rotation);
+        const bool rotated =
+            helix::settle_standalone_rotation(backend, display, rotation, width, height, [] {
+                return DisplayBackend::create(DisplayBackendType::FBDEV);
+            });
+        if (!display) {
+            spdlog::error("[Watchdog] No display left after the rotation fallback");
+            return DialogChoice::RESTART_APP;
+        }
+        spdlog::info("[Watchdog] Crash dialog {} {}° on {}",
+                     rotated ? "rotated" : "left unrotated, wanted", rotation, backend->name());
     }
 
     // Turn on backlight
@@ -997,10 +1177,18 @@ static DialogChoice show_crash_dialog(int width, int height, int rotation, const
     // Event loop with countdown
     g_dialog_choice = DialogChoice::NONE;
     uint32_t last_second = get_ticks_ms() / 1000;
+    const uint32_t shown_at_ms = get_ticks_ms();
 
     while (g_dialog_choice == DialogChoice::NONE && !g_quit) {
         lv_timer_handler();
-        usleep(FRAME_DELAY_US);
+        usleep(kFrameDelayUs);
+
+        if (helix::watchdog::crash_loop_deadline_passed(crash_loop_detected, shown_at_ms,
+                                                        get_ticks_ms())) {
+            spdlog::warn("[Watchdog] Nobody answered the crash-loop dialog, starting Safe Mode");
+            g_dialog_choice = DialogChoice::RESTART_SAFE_MODE;
+            break;
+        }
 
         // Update countdown every second
         uint32_t current_second = get_ticks_ms() / 1000;
@@ -1019,15 +1207,59 @@ static DialogChoice show_crash_dialog(int width, int height, int rotation, const
         }
     }
 
-    DialogChoice result = g_dialog_choice;
-
-    // Cleanup LVGL
-    lv_deinit();
+    const DialogChoice result =
+        g_dialog_choice == DialogChoice::NONE ? DialogChoice::RESTART_APP : g_dialog_choice;
 
     spdlog::info("[Watchdog] User choice: {}",
                  result == DialogChoice::RESTART_SYSTEM ? "restart system" : "restart app");
+    spdlog::default_logger()->flush();
 
-    return result == DialogChoice::NONE ? DialogChoice::RESTART_APP : result;
+    // The process ends here and the kernel releases the framebuffer and touch
+    // device. Tearing LVGL down first would only add a way to strand the
+    // supervisor behind a screen that no longer responds.
+    _exit(static_cast<int>(result));
+}
+
+/**
+ * @brief Show the recovery dialog in its own process and return the choice.
+ *
+ * A dialog that cannot start, crashes or is interrupted ends in RESTART_APP, so
+ * the supervisor goes on to relaunch helix-screen. The wait has no deadline: the
+ * user may cancel the countdown and read the dialog for as long as they like.
+ */
+static DialogChoice show_crash_dialog(int width, int height, int rotation, const CrashInfo& crash,
+                                      bool crash_loop_detected) {
+    using helix::watchdog::IsolatedDialogOutcome;
+
+    const auto result = helix::watchdog::run_isolated_dialog(
+        [&] {
+            return static_cast<int>(
+                run_crash_dialog(width, height, rotation, crash, crash_loop_detected));
+        },
+        g_quit);
+
+    switch (result.outcome) {
+    case IsolatedDialogOutcome::COMPLETED:
+        switch (static_cast<DialogChoice>(result.exit_code)) {
+        case DialogChoice::RESTART_SYSTEM:
+            return DialogChoice::RESTART_SYSTEM;
+        case DialogChoice::RESTART_SAFE_MODE:
+            return DialogChoice::RESTART_SAFE_MODE;
+        default:
+            return DialogChoice::RESTART_APP;
+        }
+    case IsolatedDialogOutcome::FORK_FAILED:
+        spdlog::error("[Watchdog] Could not fork the crash dialog: {}", strerror(result.os_errno));
+        break;
+    case IsolatedDialogOutcome::CHILD_DIED:
+        spdlog::error("[Watchdog] Crash dialog died (signal {}, errno {})", result.term_signal,
+                      result.os_errno);
+        break;
+    case IsolatedDialogOutcome::INTERRUPTED:
+        spdlog::info("[Watchdog] Crash dialog stopped for shutdown");
+        break;
+    }
+    return DialogChoice::RESTART_APP;
 }
 
 // =============================================================================
@@ -1063,7 +1295,7 @@ static int run_watchdog(WatchdogArgs args) {
 
     // Rolling window of recent crash signatures (signal_num for SIGNAL crashes,
     // or exit_code for crash-handler 128..159 exits). Detecting the same
-    // signature ≥ CRASH_LOOP_MAX_CRASHES times within CRASH_LOOP_WINDOW_SEC
+    // signature ≥ kCrashLoopMaxCrashes times within kCrashLoopWindowSec
     // means the same crash is reproducing every restart — blind retry won't
     // fix it. See the CRASH_LOOP_* constants for rationale.
     struct CrashEvent {
@@ -1073,6 +1305,9 @@ static int run_watchdog(WatchdogArgs args) {
     std::deque<CrashEvent> recent_crashes;
 
     while (!g_quit) {
+        // An in-app update moves and deletes the tree the watchdog started in; re-resolve from
+        // the launcher's binary path (not /proc/self/exe) before the config read and the spawn.
+        helix::board::chdir_to_install_root(args.child_binary);
         const int launch_rotation = helix::watchdog::rotation_for_launch(
             args.cli_rotation, [] { return read_config_rotation(0); });
         if (launch_rotation != args.rotation) {
@@ -1122,7 +1357,7 @@ static int run_watchdog(WatchdogArgs args) {
         // Written by UpdateChecker before _exit(0) after a successful update install.
         bool was_update_restart = false;
         {
-            std::string marker = AppConstants::Update::update_restart_marker_path();
+            std::string marker = helix::app_constants::update::update_restart_marker_path();
             namespace fs = std::filesystem;
             std::error_code ec;
             if (fs::exists(marker, ec) && !ec) {
@@ -1132,9 +1367,28 @@ static int run_watchdog(WatchdogArgs args) {
             }
         }
 
+        // A SIGKILL leaves no record of its own. One that a stop request or an update
+        // restart explains is not a crash; any other one is recorded before the dialog.
+        {
+            if (helix::crash_record::classify_death(death_facts(crash, args, was_update_restart)) ==
+                helix::crash_record::DeathRecord::Killed) {
+                const std::string record = helix::crash_record::format_kill_record(
+                    crash.kill_evidence, HELIX_VERSION, static_cast<long>(crash.crash_time),
+                    "watchdog");
+                if (helix::crash_record::write_record_if_absent(helix::writable_path("crash.txt"),
+                                                                record,
+                                                                static_cast<long>(crash.started))) {
+                    spdlog::info("[Watchdog] Wrote a crash record for SIGKILL (uptime {}s, peak "
+                                 "RSS {} kB)",
+                                 crash.kill_evidence.uptime_sec, crash.kill_evidence.peak_rss_kb);
+                }
+            }
+        }
+
         // Check if we're shutting down
         if (g_quit) {
             spdlog::info("[Watchdog] Shutting down");
+            note_rollback_stop();
             break;
         }
 
@@ -1157,10 +1411,10 @@ static int run_watchdog(WatchdogArgs args) {
         // Normal exit (code 0) - just restart silently
         if (!crash.was_signaled && crash.exit_code == 0) {
             if (helix::watchdog::hand_clean_exit_to_service_manager(
-                    was_update_restart, getenv("HELIX_SERVICE_RESTARTS"))) {
-                spdlog::info(
-                    "[Watchdog] Update restart under a restarting service - exiting so the "
-                    "service restarts and refreshes its units");
+                    was_update_restart, getenv("HELIX_SERVICE_RESTARTS"),
+                    rollback_marker_present())) {
+                spdlog::info("[Watchdog] Update restart - exiting so the launcher or the service "
+                             "starts the new version");
                 break;
             }
             spdlog::info("[Watchdog] Child exited normally, restarting");
@@ -1197,10 +1451,9 @@ static int run_watchdog(WatchdogArgs args) {
                 failure_count = launch_failures.record(exec_class);
                 spdlog::warn("[Watchdog] Child launch failed transiently (exit {}); "
                              "consecutive transient failures: {}/{}, cooldown rounds used {}/{}",
-                             crash.exit_code, failure_count,
-                             helix::watchdog::TRANSIENT_MAX_FAILURES,
+                             crash.exit_code, failure_count, helix::watchdog::kTransientMaxFailures,
                              launch_failures.cooldown_rounds,
-                             helix::watchdog::TRANSIENT_MAX_COOLDOWN_ROUNDS);
+                             helix::watchdog::kTransientMaxCooldownRounds);
             } else {
                 // Genuine non-zero exit (no crash): deliberate exit() with a
                 // failure code — "another instance running", config validation,
@@ -1223,17 +1476,17 @@ static int run_watchdog(WatchdogArgs args) {
                         "[Watchdog] Transient launch failures never cleared: {} cooldown "
                         "rounds exhausted (last exit code: {}). Exiting watchdog with code "
                         "{} so the service manager sees it.",
-                        launch_failures.cooldown_rounds, crash.exit_code, RESTART_LOOP_EXIT_CODE);
+                        launch_failures.cooldown_rounds, crash.exit_code, kRestartLoopExitCode);
                 } else {
                     spdlog::critical(
                         "[Watchdog] Restart loop detected: child exited non-zero {} times "
                         "in a row (last exit code: {}). Giving up to avoid busy-loop; "
                         "exiting watchdog with code {}. Investigate the underlying failure "
                         "(another instance running, bad config, missing library, etc.).",
-                        failure_count, crash.exit_code, RESTART_LOOP_EXIT_CODE);
+                        failure_count, crash.exit_code, kRestartLoopExitCode);
                 }
                 cleanup_splash(g_splash_pid);
-                return RESTART_LOOP_EXIT_CODE;
+                return kRestartLoopExitCode;
             }
 
             if (decision.action == RestartAction::COOLDOWN_RETRY) {
@@ -1242,7 +1495,7 @@ static int run_watchdog(WatchdogArgs args) {
                 spdlog::warn("[Watchdog] Transient launch failures outlasted the backoff "
                              "budget; cooling down {}s before retrying (round {}/{})",
                              decision.delay_seconds, launch_failures.cooldown_rounds,
-                             helix::watchdog::TRANSIENT_MAX_COOLDOWN_ROUNDS);
+                             helix::watchdog::kTransientMaxCooldownRounds);
             } else {
                 spdlog::warn("[Watchdog] Child exited with code {} ({}, not a crash), "
                              "restarting in {}s (failure {})",
@@ -1259,6 +1512,7 @@ static int run_watchdog(WatchdogArgs args) {
         if (crash.was_signaled && (crash.signal_num == SIGTERM || crash.signal_num == SIGINT)) {
             spdlog::info("[Watchdog] Child received {} ({}), shutting down gracefully",
                          crash.signal_num, crash.signal_name);
+            note_rollback_stop();
             break;
         }
 
@@ -1277,7 +1531,7 @@ static int run_watchdog(WatchdogArgs args) {
         {
             int signature = crash.was_signaled ? crash.signal_num : crash.exit_code;
             auto now = std::chrono::steady_clock::now();
-            const auto window = std::chrono::seconds(CRASH_LOOP_WINDOW_SEC);
+            const auto window = std::chrono::seconds(kCrashLoopWindowSec);
             while (!recent_crashes.empty() && (now - recent_crashes.front().at) > window) {
                 recent_crashes.pop_front();
             }
@@ -1285,22 +1539,22 @@ static int run_watchdog(WatchdogArgs args) {
         }
 
         // Loop detected when we have ≥ N entries in the window AND at least
-        // CRASH_LOOP_MAX_CRASHES of them share a signature. Same-signature
+        // kCrashLoopMaxCrashes of them share a signature. Same-signature
         // matters: alternating crashes from different bugs aren't a single
         // deterministic state, so blind retry might still help.
         bool crash_loop_detected = false;
-        if (static_cast<int>(recent_crashes.size()) >= CRASH_LOOP_MAX_CRASHES) {
+        if (static_cast<int>(recent_crashes.size()) >= kCrashLoopMaxCrashes) {
             int last_sig = recent_crashes.back().signature;
             int matches = 0;
             for (const auto& ev : recent_crashes) {
                 if (ev.signature == last_sig)
                     ++matches;
             }
-            if (matches >= CRASH_LOOP_MAX_CRASHES) {
+            if (matches >= kCrashLoopMaxCrashes) {
                 crash_loop_detected = true;
                 spdlog::critical("[Watchdog] Crash loop detected: signature {} repeated {} times "
                                  "in the last {}s. Offering Safe Mode.",
-                                 last_sig, matches, CRASH_LOOP_WINDOW_SEC);
+                                 last_sig, matches, kCrashLoopWindowSec);
             }
         }
 
@@ -1308,10 +1562,12 @@ static int run_watchdog(WatchdogArgs args) {
         spdlog::warn("[Watchdog] Crash detected, showing recovery dialog{}",
                      crash_loop_detected ? " (loop detected)" : "");
 
-        // standalone_rotation adds the kernel's panel_orientation, which args.rotation
-        // leaves out: forwarding it to the app would override the app's own probe.
+        // standalone_rotation adds the kernel's panel_orientation and the board's
+        // mount, which args.rotation leaves out: forwarding either to the app would
+        // override the app's own first-boot decision.
         DialogChoice choice =
-            show_crash_dialog(args.width, args.height, helix::standalone_rotation(args.rotation),
+            show_crash_dialog(args.width, args.height,
+                              helix::standalone_rotation(args.rotation, args.width, args.height),
                               crash, crash_loop_detected);
 
         if (choice == DialogChoice::RESTART_SYSTEM) {
@@ -1336,10 +1592,12 @@ static int run_watchdog(WatchdogArgs args) {
             // the loop dialog if Safe Mode itself crashes once for unrelated
             // reasons (less likely without Moonraker, but possible).
             recent_crashes.clear();
+            settle_before_relaunch(args, crash);
             spdlog::info("[Watchdog] Restarting helix-screen in Safe Mode");
             continue;
         }
 
+        settle_before_relaunch(args, crash);
         // RESTART_APP: loop continues, will fork new child with splash
         spdlog::info("[Watchdog] Restarting helix-screen");
     }
@@ -1384,10 +1642,16 @@ int main(int argc, char** argv) {
         }
         // Fall back to defaults if detection failed
         if (args.width == 0 || args.height == 0) {
-            args.width = DEFAULT_WIDTH;
-            args.height = DEFAULT_HEIGHT;
+            args.width = kDefaultWidth;
+            args.height = kDefaultHeight;
             spdlog::info("[Watchdog] Using default resolution: {}x{}", args.width, args.height);
         }
+    }
+
+    // Relative config/ paths (rotation, crash dialog settings) resolve from the install root.
+    const std::string install_root = helix::board::chdir_to_install_root(args.child_binary);
+    if (!install_root.empty()) {
+        spdlog::info("[Watchdog] Working directory: {}", install_root);
     }
 
     args.rotation = helix::watchdog::rotation_for_launch(args.cli_rotation,

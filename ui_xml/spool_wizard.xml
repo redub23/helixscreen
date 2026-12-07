@@ -13,7 +13,9 @@
         style_pad_all="0" style_bg_opa="255" style_bg_color="#card_bg" scrollable="false" flex_flow="column">
 
     <!-- ==================== HEADER ==================== -->
-    <header_bar name="overlay_header" title="New Spool: Step 1 of 3" title_tag="New Spool"/>
+    <header_bar name="overlay_header"
+                z_offset_save_subject="" title="New Spool: Step 1 of 3" title_tag="New Spool"
+                title_subject="spool_wizard_step_label"/>
 
     <!-- ==================== CONTENT AREA ==================== -->
     <lv_obj name="overlay_content"
@@ -82,19 +84,16 @@
               <wizard_catalog_row index="$i"/>
             </repeat>
           </lv_obj>
-          <centered_column name="catalog_empty_state" flex_grow="1" hidden="true">
-            <bind_flag_if_not_eq subject="spool_db_state" flag="hidden" ref_value="3"/>
-            <text_small text="No matches in SpoolmanDB" style_text_align="center" style_text_color="#text_muted"/>
-          </centered_column>
+          <empty_state name="catalog_empty_state"
+                       flex_grow="1" icon="" text="" hint="No matches in SpoolmanDB" shown_subject="spool_db_state"
+                       shown_value="3"/>
         </lv_obj>
 
         <!-- Empty state for vendor list -->
-        <centered_column name="vendor_empty_state" flex_grow="1" hidden="true">
+        <empty_state name="vendor_empty_state" flex_grow="1" icon_size="xl" text="No vendors found">
           <bind_flag_if cond="spool_wizard_vendor_count ne 0 or (spool_db_available eq 1 and spool_db_state ne 0)"
                         flag="hidden"/>
-          <icon src="inbox_outline" size="xl" variant="secondary"/>
-          <text_body text="No vendors found" style_text_align="center" style_text_color="#text_muted"/>
-        </centered_column>
+        </empty_state>
 
         <!-- Loading state for vendor list -->
         <centered_column name="vendor_loading_state" flex_grow="1" hidden="true">
@@ -131,11 +130,8 @@
                 style_pad_right="#space_md" style_pad_top="0" style_pad_bottom="0" style_pad_gap="#space_xs"/>
 
         <!-- Empty state for filament list -->
-        <centered_column name="filament_empty_state" flex_grow="1" hidden="true">
-          <bind_flag_if_not_eq subject="spool_wizard_filament_count" flag="hidden" ref_value="0"/>
-          <icon src="inbox_outline" size="xl" variant="secondary"/>
-          <text_body text="No filaments found" style_text_align="center" style_text_color="#text_muted"/>
-        </centered_column>
+        <empty_state name="filament_empty_state"
+                     flex_grow="1" icon_size="xl" text="No filaments found" shown_subject="spool_wizard_filament_count"/>
 
         <!-- Loading state for filament list -->
         <centered_column name="filament_loading_state" flex_grow="1" hidden="true">
@@ -156,10 +152,9 @@
         <ui_card name="summary_card"
                  width="100%" height="content" style_pad_all="#space_sm" flex_flow="row" style_pad_gap="#space_sm"
                  style_flex_cross_place="center">
-          <lv_obj name="summary_color_swatch" width="28" height="28" style_radius="14" style_bg_opa="255">
-            <bind_style_prop prop="bg_color" subject="wizard_summary_color"/>
-            <bind_style_if_eq name="styles.contrast_edge" subject="wizard_summary_edge" ref_value="1"/>
-          </lv_obj>
+          <color_dot name="summary_color_swatch"
+                     color_subject="wizard_summary_color" colors_subject="wizard_summary_colors"
+                     finish_subject="wizard_summary_finish" size="#swatch_grid_size"/>
           <lv_obj height="content"
                   flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="0" scrollable="false">
             <text_small name="summary_vendor" bind_text="wizard_summary_vendor"/>

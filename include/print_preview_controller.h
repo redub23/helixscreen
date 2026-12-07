@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include "ui_widget_ref.h"
+
+#include "async_lifetime_guard.h"
 #include "gcode_preview_fetcher.h"
 #include "lvgl.h"
 #include "print_lifecycle_state.h"
@@ -55,8 +58,12 @@ class PrintPreviewController {
         fetcher_.set_api(api);
     }
 
-    /// Point the controller at the panel's preview widgets. Either may be null.
-    void attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewer);
+    /// Point the controller at the panel's preview widgets. Any may be null.
+    /// @p checklist_thumbnail is the pre-print checklist's picture: it binds
+    /// the thumbnail path itself, and is written here only on firmware, where
+    /// the image is a PSRAM buffer no path names.
+    void attach_widgets(lv_obj_t* thumbnail, lv_obj_t* viewer,
+                        lv_obj_t* checklist_thumbnail = nullptr);
 
     /// Forget the widgets before their tree is deleted: the viewer must not
     /// report a load into a controller whose widgets are gone.
@@ -95,8 +102,9 @@ class PrintPreviewController {
     void load_for_viewing(const std::string& filename);
 
     /// Load the local file @p file_path into the viewer as print @p print_filename's
-    /// G-code.
-    void load_file(const char* file_path, const std::string& print_filename);
+    /// G-code. @p layer_index_sidecar: the plugin's layer index for it, or empty.
+    void load_file(const char* file_path, const std::string& print_filename,
+                   std::string layer_index_sidecar = {});
 
     /// Re-color the viewer's extrusion with the AMS lane colors.
     bool apply_tool_colors();
@@ -133,6 +141,7 @@ class PrintPreviewController {
 
   private:
     bool is_load_for_effective_print(const std::string& print_filename) const;
+    bool try_adopt_handoff(const std::string& filename);
     void schedule_deferred_load();
     static void on_viewer_loaded(lv_obj_t* viewer, void* user_data, bool success);
 
@@ -143,8 +152,9 @@ class PrintPreviewController {
     IMoonrakerAPI* api_ = nullptr;
     GcodePreviewFetcher fetcher_;
 
-    lv_obj_t* print_thumbnail_ = nullptr;
-    lv_obj_t* gcode_viewer_ = nullptr;
+    helix::ui::WidgetRef print_thumbnail_;
+    helix::ui::WidgetRef gcode_viewer_;
+    helix::ui::WidgetRef checklist_thumbnail_;
 
     std::string displayed_file_;
     std::string gcode_displayed_file_;
@@ -167,6 +177,8 @@ class PrintPreviewController {
     /// Main-thread only (its destructor drops the LVGL image cache entry).
     std::shared_ptr<EspPsramThumbnail> esp_thumbnail_;
 #endif
+
+    AsyncLifetimeGuard lifetime_;
 };
 
 } // namespace helix::ui

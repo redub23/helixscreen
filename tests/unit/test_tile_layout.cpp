@@ -13,6 +13,7 @@
  * Run with: ./build/bin/helix-tests "[tile][layout]"
  */
 
+#include "../test_helpers/sample_checks.h"
 #include "src/ui/panel_widgets/tile_layout.h"
 
 #include "../catch_amalgamated.hpp"
@@ -91,6 +92,7 @@ TEST_CASE("a size that fits keeps fitting as it grows", "[tile][layout][1559]") 
     // nearest one; a non-monotonic answer makes that walk stop at the wrong
     // size or not terminate.
     int fitting = 0;
+    helix::test::SampleChecks samples;
     for (int w = 8; w <= 400; w += 4) {
         for (int h = 8; h <= 400; h += 4) {
             if (!verdict_at(w, h).fits) {
@@ -98,11 +100,12 @@ TEST_CASE("a size that fits keeps fitting as it grows", "[tile][layout][1559]") 
             }
             ++fitting;
             INFO("fits at " << w << "x" << h << " so it must still fit larger");
-            CHECK(verdict_at(w + 4, h).fits);
-            CHECK(verdict_at(w, h + 4).fits);
-            CHECK(verdict_at(w + 4, h + 4).fits);
+            SAMPLE_CHECK(samples, verdict_at(w + 4, h).fits, w * 1000 + h);
+            SAMPLE_CHECK(samples, verdict_at(w, h + 4).fits, w * 1000 + h);
+            SAMPLE_CHECK(samples, verdict_at(w + 4, h + 4).fits, w * 1000 + h);
         }
     }
+    samples.done(3 * fitting);
     // A sweep where nothing ever fits would pass every CHECK above vacuously.
     CHECK(fitting > 100);
 }
@@ -131,19 +134,24 @@ TEST_CASE("a value-less tile is never refused a size a valued one accepts",
     // The seven action tiles draw no value, so their floor must not be set by
     // one. Dropping content can only ever make a box easier to satisfy.
     int value_only_refusals = 0;
+    helix::test::SampleChecks samples;
+    std::size_t valued_fits = 0;
     for (int w = 12; w <= 200; w += 4) {
         for (int h = 12; h <= 200; h += 4) {
             const bool with = verdict_at(w, h, /*has_value=*/true).fits;
             const bool without = verdict_at(w, h, /*has_value=*/false).fits;
             if (with) {
-                INFO("valued tile fits at " << w << "x" << h << " so a value-less one must");
-                CHECK(without);
+                ++valued_fits;
+                SAMPLE_CHECK(samples, without,
+                             "valued tile fits at " + std::to_string(w) + "x" + std::to_string(h) +
+                                 " so a value-less one must");
             }
             if (without && !with) {
                 ++value_only_refusals;
             }
         }
     }
+    samples.done(valued_fits);
     // If the two never diverged the loop would prove nothing about the value
     // being what sets the floor.
     CHECK(value_only_refusals > 0);
@@ -230,4 +238,31 @@ TEST_CASE("a row gives up its side inset before it draws", "[tile][layout][1559]
     CHECK(bare.direction == TileDirection::Row);
     const TileVerdict inset = decide_tile_layout(60, 30, kGap, kMedium, true, false, 0, 20);
     CHECK_FALSE((inset.fits && inset.direction == TileDirection::Row && inset.icon_rung >= 1));
+}
+
+TEST_CASE("a detail line under the label costs a column its height and a row nothing",
+          "[tile][layout][1805]") {
+    // Value-less, so rung 3 stacks 48+4+22 = 74 without the line and
+    // 74+4+18 = 96 with it.
+    TileRungMetrics with_detail[kTileRungs];
+    for (int r = 0; r < kTileRungs; ++r) {
+        with_detail[r] = kMedium[r];
+        with_detail[r].detail_h = 18;
+    }
+    const TileVerdict plain = decide_tile_layout(110, 96, kGap, kMedium, false, true);
+    const TileVerdict tight = decide_tile_layout(110, 95, kGap, with_detail, false, true);
+    const TileVerdict exact = decide_tile_layout(110, 96, kGap, with_detail, false, true);
+    REQUIRE(plain.direction == TileDirection::Column);
+    REQUIRE(plain.label == TileLabelRung::Label);
+    CHECK(exact.icon_rung == 3);
+    CHECK(exact.direction == TileDirection::Column);
+    CHECK(tight.icon_rung < 3);
+
+    // A row never draws the line, so a box too short to stack decides as it would without it.
+    const TileVerdict row_plain = decide_tile_layout(160, 38, kGap, kMedium, false, true);
+    const TileVerdict row_detail = decide_tile_layout(160, 38, kGap, with_detail, false, true);
+    REQUIRE(row_plain.direction == TileDirection::Row);
+    CHECK(row_detail.direction == row_plain.direction);
+    CHECK(row_detail.icon_rung == row_plain.icon_rung);
+    CHECK(row_detail.label == row_plain.label);
 }

@@ -11,6 +11,8 @@
  * - Observer notification when data changes
  */
 
+#include "../../include/core/gcode_filename.h"
+#include "../../include/core/update_queue.h"
 #include "../../include/json_utils.h"
 #include "../../include/moonraker_api.h"
 #include "../../include/moonraker_client_mock.h"
@@ -19,12 +21,10 @@
 #include "../../include/print_history_manager.h"
 #include "../../include/print_history_parse.h"
 #include "../../include/printer_state.h"
-#include "../../include/ui_filename_utils.h"
-#include "../../include/ui_update_queue.h"
 #include "../../lvgl/lvgl.h"
+#include "../lvgl_test_fixture.h"
 #include "../test_helpers/history_call_counting_api.h"
 #include "../test_helpers/print_history_manager_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
 
 #include <atomic>
@@ -37,32 +37,9 @@
 
 using namespace helix;
 using namespace helix::ui;
-// ============================================================================
-// Global LVGL Initialization
-// ============================================================================
-
-namespace {
-struct LVGLInitializerHistoryManager {
-    LVGLInitializerHistoryManager() {
-        static bool initialized = false;
-        if (!initialized) {
-            lv_init_safe();
-            lv_display_t* disp = lv_display_create(800, 480);
-            alignas(64) static lv_color_t buf[800 * 10];
-            lv_display_set_buffers(disp, buf, NULL, sizeof(buf), LV_DISPLAY_RENDER_MODE_PARTIAL);
-            initialized = true;
-        }
-    }
-};
-
-static LVGLInitializerHistoryManager lvgl_init;
-} // namespace
-
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
-class HistoryManagerTestFixture {
+class HistoryManagerTestFixture : public LVGLTestFixture {
     static bool queue_initialized;
 
   public:
@@ -86,7 +63,7 @@ class HistoryManagerTestFixture {
         client_.disconnect();
 
         // Drain pending callbacks
-        UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
 
         // Shutdown queue
         helix::ui::update_queue_shutdown();
@@ -100,7 +77,7 @@ class HistoryManagerTestFixture {
     /// defers (invalidate -> fetch -> success defer) room to finish.
     void pump(int rounds = 20) {
         for (int i = 0; i < rounds; ++i) {
-            UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+            helix::ui::UpdateQueue::instance().drain();
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
     }
@@ -171,8 +148,8 @@ class HistoryManagerTestFixture {
     /// Wait for async fetch to complete
     bool wait_for_loaded(int timeout_ms = 500) {
         for (int i = 0; i < timeout_ms / 10; ++i) {
-            // Drain the update queue to process callbacks scheduled via ui_queue_update
-            UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+            // Drain the update queue to process callbacks scheduled via queue_update
+            helix::ui::UpdateQueue::instance().drain();
 
             if (manager_->is_loaded(HistoryScope::RECENT)) {
                 return true;
@@ -189,9 +166,7 @@ class HistoryManagerTestFixture {
 };
 bool HistoryManagerTestFixture::queue_initialized = false;
 
-// ============================================================================
 // Basic Functionality Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager starts unloaded",
                  "[history_manager]") {
@@ -202,10 +177,8 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager starts unloaded
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager fetches history from API",
                  "[history_manager]") {
-    // When: fetch is called
     manager_->fetch(HistoryScope::COMPLETE);
 
-    // Then: wait for async completion
     REQUIRE(wait_for_loaded());
 
     // And: jobs are populated
@@ -215,11 +188,9 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager fetches history
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager builds filename stats map",
                  "[history_manager]") {
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
-    // Then: filename stats map is populated
     const auto& stats = manager_->get_filename_stats();
     REQUIRE_FALSE(stats.empty());
 
@@ -232,17 +203,13 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager builds filename
     }
 }
 
-// ============================================================================
 // Aggregation Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager aggregates success count correctly", "[history_manager]") {
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
-    // Then: check that COMPLETED jobs are counted as successes
     const auto& jobs = manager_->get_jobs();
     const auto& stats = manager_->get_filename_stats();
 
@@ -265,7 +232,6 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
 
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager aggregates failure count correctly", "[history_manager]") {
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
@@ -291,7 +257,6 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager tracks most recent job status",
                  "[history_manager]") {
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
@@ -324,14 +289,11 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager tracks most rec
     }
 }
 
-// ============================================================================
 // Path Stripping Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager strips path from filename for aggregation",
                  "[history_manager]") {
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
@@ -343,23 +305,18 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     }
 }
 
-// ============================================================================
 // Observer Pattern Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager notifies observers on fetch",
                  "[history_manager]") {
     std::atomic<int> callback_count{0};
 
-    // Given: an observer is registered (store in variable, pass pointer)
     HistoryChangedCallback callback = [&callback_count]() { callback_count++; };
     manager_->add_observer(&callback);
 
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
-    // Then: observer was notified
     REQUIRE(callback_count.load() >= 1);
 }
 
@@ -368,17 +325,14 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager supports multip
     std::atomic<int> callback1_count{0};
     std::atomic<int> callback2_count{0};
 
-    // Given: multiple observers registered (store in variables, pass pointers)
     HistoryChangedCallback callback1 = [&callback1_count]() { callback1_count++; };
     HistoryChangedCallback callback2 = [&callback2_count]() { callback2_count++; };
     manager_->add_observer(&callback1);
     manager_->add_observer(&callback2);
 
-    // When: fetch completes
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
 
-    // Then: both observers were notified
     REQUIRE(callback1_count.load() >= 1);
     REQUIRE(callback2_count.load() >= 1);
 }
@@ -386,13 +340,12 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager supports multip
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager skips observers removed during notification",
                  "[history_manager]") {
-    // Regression: notify_observers() iterated a snapshot of the observer list
-    // and called through each raw HistoryChangedCallback* without re-checking it
-    // against the live set. If an observer's backing object was destroyed during
-    // the same dispatch pass — e.g. a PrintStatusWidget torn down on panel
-    // teardown, whose destructor calls remove_observer() — the stale snapshot
-    // still dereferenced the now-freed std::function pointer (SIGSEGV, debug
-    // bundle S52DJB5W: fault ~0x800020c during nav-away + reconnect).
+    // notify_observers() iterates a snapshot of the observer list and must
+    // re-check each raw HistoryChangedCallback* against the live set before
+    // calling through it. If an observer's backing object is destroyed during
+    // the same dispatch pass (e.g. a PrintStatusWidget torn down on panel
+    // teardown, whose destructor calls remove_observer()), the stale snapshot
+    // would dereference a freed std::function pointer.
     std::atomic<int> victim_count{0};
 
     // The "victim" models that torn-down widget: it is removed mid-dispatch and
@@ -413,43 +366,33 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE(victim_count.load() == 0);
 }
 
-// ============================================================================
 // Cache Invalidation Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager invalidate clears loaded state",
                  "[history_manager]") {
-    // Given: manager has loaded data
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
     REQUIRE(manager_->is_loaded(HistoryScope::RECENT));
 
-    // When: invalidate is called
     manager_->invalidate();
 
-    // Then: loaded state is cleared
     REQUIRE_FALSE(manager_->is_loaded(HistoryScope::RECENT));
 }
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager can re-fetch after invalidate",
                  "[history_manager]") {
-    // Given: manager was loaded then invalidated
     manager_->fetch(HistoryScope::COMPLETE);
     REQUIRE(wait_for_loaded());
     manager_->invalidate();
     REQUIRE_FALSE(manager_->is_loaded(HistoryScope::RECENT));
 
-    // When: fetch is called again
     manager_->fetch(HistoryScope::COMPLETE);
 
-    // Then: data is reloaded
     REQUIRE(wait_for_loaded());
     REQUIRE_FALSE(manager_->get_jobs().empty());
 }
 
-// ============================================================================
 // File-list Notification Tests
-// ============================================================================
 // Deleting a gcode file fires notify_filelist_changed, NOT
 // notify_history_changed: Moonraker only emits the latter when a job is added
 // or the history is cleared. Subscribing to history alone left the cache
@@ -633,17 +576,14 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE_FALSE(manager_->get_jobs().empty());
 }
 
-// ============================================================================
 // Lazy load vs invalidation
-// ============================================================================
 //
 // fetch() and ensure_loaded() are two intents behind one request. fetch() means
 // "the cached list is wrong"; ensure_loaded() means "I need it populated, by
-// whoever". Collapsing them cost a real double fetch: three panels ask for
-// history during startup, all of them landed while the first request was still
-// out, and every one was read as an invalidation. On an AD5X the 500-job list
-// took 10.4s and ~800 KB, then went straight out again for nothing (bundles
-// MG34LYR4 / VXYB9JPQ, v0.99.116).
+// whoever". Treating them as one would double fetch: three panels ask for
+// history during startup, all land while the first request is still out, and
+// each would read as an invalidation. On an AD5X the 500-job list takes 10.4s
+// and ~800 KB, so a second fetch is pure waste.
 
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager does not re-fetch for lazy loads that land mid-flight",
@@ -759,9 +699,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE(notified.load() == 0);
 }
 
-// ============================================================================
 // Newest-surviving-job Accessor Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture,
                  "PrintHistoryManager skips deleted jobs when picking the newest",
@@ -801,9 +739,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE(manager_->get_newest_existing_job() == nullptr);
 }
 
-// ============================================================================
 // Edge Case Tests
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager handles concurrent fetch calls",
                  "[history_manager]") {
@@ -817,7 +753,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager handles concurr
     // the server has measurable RTT. With the synchronous mock client the
     // success callback fires inline and clears the guard before the next
     // fetch() executes, so all three calls may proceed. We assert the weaker
-    // invariant the fix (1f719d0e2) actually guarantees: at least one fetch
+    // invariant the guard actually guarantees: at least one fetch
     // completes, and the guard is never stranded (subsequent fetches proceed).
     manager_->fetch(HistoryScope::COMPLETE);
     manager_->fetch(HistoryScope::COMPLETE);
@@ -843,9 +779,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "PrintHistoryManager handles empty h
     (void)stats.size();
 }
 
-// ============================================================================
 // UUID/Size-Based Matching Tests
-// ============================================================================
 // These tests verify the UUID and file size fields that enable precise
 // history matching (prevents false positives with same-named files).
 
@@ -955,9 +889,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE(found_stats_with_size);
 }
 
-// ============================================================================
 // Staleness across a dropped connection
-// ============================================================================
 //
 // notify_history_changed and notify_filelist_changed only reach a live socket.
 // Anything added or deleted while the WebSocket is down is therefore never
@@ -1035,9 +967,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     REQUIRE_FALSE(manager_->get_jobs().empty());
 }
 
-// ============================================================================
 // Fidelity
-// ============================================================================
 // The cache is populated at two fidelities: a small slice at startup, the whole
 // list once a consumer that aggregates over all of history asks. A consumer
 // that cannot tell the two apart renders a boot-time slice as the complete
@@ -1140,9 +1070,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "A queued re-issue keeps the widest 
     REQUIRE(api_->history_last_limit() == PrintHistoryManager::kCompleteJobLimit);
 }
 
-// ============================================================================
 // Weekly coverage
-// ============================================================================
 // PrintStatsWidget aggregates a seven-day window on every update, so a startup
 // slice that stops short of it undercounts on a busy printer.
 
@@ -1227,9 +1155,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "A cold cache is covered by loading 
     REQUIRE(api_->history_last_limit() == PrintHistoryManager::kRecentJobLimit);
 }
 
-// ============================================================================
 // Notification payload
-// ============================================================================
 // notify_history_changed carries the complete job it announces, including the
 // `exists` flag Moonraker recomputes against the file manager. Re-pulling the
 // list to learn what the notification already said costs ~714KB of JSON and
@@ -1379,9 +1305,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "A history notification on a cold ca
     REQUIRE(api_->history_list_calls() > before);
 }
 
-// ============================================================================
 // Invalidation coalescing
-// ============================================================================
 
 TEST_CASE_METHOD(HistoryManagerTestFixture, "A burst of invalidations costs one request",
                  "[history_manager][filelist][debounce]") {
@@ -1434,9 +1358,7 @@ TEST_CASE_METHOD(HistoryManagerTestFixture, "An invalidation refetches at the lo
     CHECK(api_->history_last_limit() == PrintHistoryManager::kCompleteJobLimit);
 }
 
-// ============================================================================
 // A job printed from a rewritten copy is presented as the original's print
-// ============================================================================
 
 namespace {
 PrintHistoryJob history_job(const std::string& filename, double start_time) {
@@ -1601,4 +1523,56 @@ TEST_CASE_METHOD(HistoryManagerTestFixture,
     table.release(0); // the stale one, answered from before the invalidation
     pump();
     CHECK(manager_->get_jobs().front().exists);
+}
+
+TEST_CASE_METHOD(
+    HistoryManagerTestFixture,
+    "PrintHistoryManager: a plate staged from an archive records the archive and plate",
+    "[history_manager][reprint][three_mf]") {
+    // The printer keeps no metadata for the archive; its listing still has it.
+    FileInfo archive;
+    archive.filename = "Door.gcode.3mf";
+    archive.modified = 9.0;
+    api_->metadata_table().directories["parts"] = {archive};
+    const std::string staged = helix::gcode::make_extracted_plate_path("parts/Door.gcode.3mf", 9);
+
+    install_live_cache({history_job(staged, 300.0)});
+    pump();
+
+    const PrintHistoryJob& job = manager_->get_jobs().front();
+    CHECK(job.filename == "parts/Door.gcode.3mf");
+    CHECK(job.archive_plate == 9);
+    CHECK(job.from_rewrite);
+    CHECK(job.exists);
+
+    SECTION("gone from the listing too: missing") {
+        api_->metadata_table().directories["parts"] = {};
+        manager_->invalidate();
+        PrintHistoryManagerTestAccess::set_loaded_jobs(*manager_, {history_job(staged, 300.0)});
+        pump();
+        CHECK_FALSE(manager_->get_jobs().front().exists);
+    }
+}
+
+TEST_CASE_METHOD(HistoryManagerTestFixture,
+                 "PrintHistoryManager: archives in one directory share one listing",
+                 "[history_manager][reprint][three_mf]") {
+    FileInfo door;
+    door.filename = "Door.gcode.3mf";
+    door.modified = 9.0;
+    FileInfo hinge;
+    hinge.filename = "Hinge.gcode.3mf";
+    hinge.modified = 11.0;
+    api_->metadata_table().directories["parts"] = {door, hinge};
+
+    install_live_cache(
+        {history_job(helix::gcode::make_extracted_plate_path("parts/Door.gcode.3mf", 9), 300.0),
+         history_job(helix::gcode::make_extracted_plate_path("parts/Hinge.gcode.3mf", 2), 200.0)});
+    pump();
+
+    CHECK(api_->metadata_table().listings == 1);
+    for (const auto& job : manager_->get_jobs()) {
+        CAPTURE(job.filename);
+        CHECK(job.exists);
+    }
 }

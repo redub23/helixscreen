@@ -28,6 +28,12 @@ setup_file() {
     local art="$BATS_FILE_TMPDIR/e2e"
     mkdir -p "$art/stubs" "$art/seed"
     bash "$WORKTREE_ROOT/scripts/bundle-installer.sh" -o "$art/install.sh" >/dev/null
+    # The stub systemctl brings a unit up at once, so the installer's one-second
+    # waits for a service to start measure nothing here and were most of this
+    # file's run time. BusyBox ash runs sleep in-process, out of reach of a
+    # bound stub, so this copy of the bundle shadows it with a function that
+    # still waits on the real clock, briefly.
+    sed -i '1a sleep() { command sleep 0.02; }' "$art/install.sh"
 
     _make_release "$art" 1 v1.0.0
     _make_release "$art" 2 v1.0.1
@@ -124,6 +130,9 @@ _make_release() {
     # config (mk/cross.mk release-x86): tracked files only, so a dev tree's
     # ignored settings.json never reaches the fake payload.
     (cd "$WORKTREE_ROOT" && git ls-files -z config | xargs -0 cp --parents -t "$pkg")
+    # The release ships assets/config whole (RELEASE_ASSETS); the installer reads
+    # the platform hooks and the Klipper recovery table from its platform/ dir.
+    (cd "$WORKTREE_ROOT" && git ls-files -z assets/config/platform | xargs -0 cp --parents -t "$pkg")
     rm -f "$pkg/config/settings.json" "$pkg/config/helixconfig.json"
     echo "$version" > "$pkg/ui_xml/e2e-release.txt"
     # The release bakes this in (mk/cross.mk write-release-info).
@@ -236,11 +245,13 @@ snap_resolve() {
     echo "$root$path"
 }
 
-@test "install.sh e2e: a fresh install lays down the payload, the unit and the updater entry" {
+@test "install.sh e2e: a no-terminal fresh install lays down the payload, the unit and the updater entry, and prints the golden transcript" {
     run_scenario install
     local s
     s=$(snap 1-install)
 
+    lacks "Continue?" "$output"
+    matches_golden fresh 1
     contains "HelixScreen v1.0.0 is running" "$output"
     lacks "=====" "$output"
     [ "$(grep -c '^HelixScreen installer v1.0.0' <<< "$output")" -eq 1 ] \
@@ -268,6 +279,19 @@ snap_resolve() {
     # Config lives in printer_data, and the payload's config links to it.
     [ -f "$s$USER_CFG/helixscreen.env" ] || fail "no helixscreen.env in printer_data"
     [ "$(readlink "$s$INST/config/helixscreen.env")" = "$USER_CFG/helixscreen.env" ]
+}
+
+@test "install.sh e2e: an install run under umask 077 still leaves every tree it made readable and searchable by everyone" {
+    run_scenario install-umask077
+    local s
+    s=$(snap 1-install-umask077)
+
+    [ -x "$s$INST/bin/helix-screen" ] || fail "no payload binary at $INST"
+    local bad
+    bad=$(find "$s$INST" "$s$USER_CFG" "$s/root/printer_data/logs" -type d ! -perm -755 \
+        -exec stat -c '%a %n' {} + 2>/dev/null | head -5)
+    [ -z "$bad" ] || fail "directories short of 0755: $bad"
+    [ -z "$(find "$s$INST/bin" -type f ! -perm -755 | head -1)" ] || fail "a binary is not 0755"
 }
 
 @test "install.sh e2e: an update replaces the payload and carries config and env across" {
@@ -375,7 +399,7 @@ snap_resolve() {
         || fail "--clean kept the old settings.json"
 }
 
-@test "install.sh e2e: --version of a prerelease with no saved channel moves app and Moonraker to beta" {
+@test "install.sh e2e: --version of a prerelease with no saved channel moves the app to beta and switches its Moonraker entry off" {
     # The stub CDN is a curl stub bound over the host's own curl.
     [ -x /usr/bin/curl ] || [ -x /usr/sbin/curl ] || [ -x /bin/curl ] || [ -x /sbin/curl ] \
         || skip "no curl on this host for the stub CDN to bind over"
@@ -388,24 +412,36 @@ snap_resolve() {
 
     [ "$(cat "$s$INST/ui_xml/e2e-release.txt")" = "v1.1.0-beta.1" ]
     contains "SHA256 verified" "$output"
-    grep -qx "channel: beta" "$s/root/printer_data/config/moonraker.conf" \
-        || fail "update_manager still on $(grep '^channel:' "$s/root/printer_data/config/moonraker.conf")"
+    # Moonraker lists HelixScreen on the stable channel only (#2147): on beta the
+    # entry is kept switched off, naming stable.
+    local mconf="$s/root/printer_data/config/moonraker.conf"
+    ! grep -q '^\[update_manager helixscreen\]' "$mconf" \
+        || fail "update_manager still listed: $(grep -A4 '^\[update_manager helixscreen\]' "$mconf")"
+    grep -qx '#~ \[update_manager helixscreen\]' "$mconf" || fail "no switched-off entry: $(cat "$mconf")"
+    grep -qx '#~ channel: stable' "$mconf" || fail "the switched-off entry does not name stable"
     [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["update"]["channel"])' "$settings")" = "1" ] \
         || fail "settings.json has no beta channel: $(cat "$settings")"
     grep -q '"e2e_user_value": "kept"' "$settings" || fail "user settings lost"
 }
 
-@test "install.sh e2e: a --local prerelease archive leaves the update channel alone" {
-    # Installing an archive by hand picks a build, not a channel to follow.
+@test "install.sh e2e: a --local prerelease archive with no saved channel moves the app to beta and switches its Moonraker entry off" {
+    # seed-user writes a settings.json with no update channel, so the beta
+    # archive decides it, as a prerelease --version does.
     run_scenario install seed-user update-beta-local
     local s settings
     s=$(snap 3-update-beta-local)
     settings=$(snap_resolve "$s" "$INST/config/settings.json")
 
     [ "$(cat "$s$INST/ui_xml/e2e-release.txt")" = "v1.1.0-beta.1" ]
-    grep -qx "channel: stable" "$s/root/printer_data/config/moonraker.conf" \
-        || fail "update_manager moved to $(grep '^channel:' "$s/root/printer_data/config/moonraker.conf")"
-    lacks '"channel"' "$(cat "$settings")"
+    # Moonraker lists HelixScreen on the stable channel only (#2147): on beta the
+    # entry is kept switched off, naming stable.
+    local mconf="$s/root/printer_data/config/moonraker.conf"
+    ! grep -q '^\[update_manager helixscreen\]' "$mconf" \
+        || fail "update_manager still listed: $(grep -A4 '^\[update_manager helixscreen\]' "$mconf")"
+    grep -qx '#~ \[update_manager helixscreen\]' "$mconf" || fail "no switched-off entry: $(cat "$mconf")"
+    grep -qx '#~ channel: stable' "$mconf" || fail "the switched-off entry does not name stable"
+    [ "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["update"]["channel"])' "$settings")" = "1" ] \
+        || fail "settings.json has no beta channel: $(cat "$settings")"
     grep -q '"e2e_user_value": "kept"' "$settings" || fail "user settings lost"
 }
 
@@ -418,12 +454,13 @@ snap_resolve() {
         || fail "the scenario sees more than a loopback: $(printf '%s\n' "$output" | grep NET_IFACES)"
 }
 
-@test "install.sh e2e: --dry-run checks the release, prints the plan and changes nothing" {
+@test "install.sh e2e: --dry-run checks the release, prints the golden plan and changes nothing" {
     need_cdn_stub
     run_scenario dry-run
     local s
     s=$(snap 1-dry-run)
 
+    matches_golden dry-run 1
     contains "Dry run, nothing changed." "$output"
     contains "SHA256 available" "$output"
     # It asked the stub CDN, so the release check really ran.
@@ -476,23 +513,11 @@ $output"
     grep -qx "systemctl start helixscreen" "$s/var/log/e2e-systemctl.log"
 }
 
-@test "install.sh e2e: a no-terminal install prints the golden transcript" {
-    run_scenario install
-    lacks "Continue?" "$output"
-    matches_golden fresh 1
-}
-
 @test "install.sh e2e: a no-terminal update prints the golden transcript" {
     run_scenario install update
     lacks "Continue?" "$(step_output 2 "$output")"
     contains "  Update     v1.0.0 → v1.0.1 (stable)" "$(step_output 2 "$output")"
     matches_golden update 2
-}
-
-@test "install.sh e2e: --dry-run prints the golden transcript" {
-    need_cdn_stub
-    run_scenario dry-run
-    matches_golden dry-run 1
 }
 
 @test "install.sh e2e: a failed step reports the command, the state and the log" {

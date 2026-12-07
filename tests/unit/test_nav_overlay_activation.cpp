@@ -5,47 +5,53 @@
  * @file test_nav_overlay_activation.cpp
  * @brief Overlay-close activation and expected-disconnect latches (#1245)
  *
- * Two latches in NavigationManager, both of which used to be inferred from state
+ * Two latches in NavigationManager, neither of which may be inferred from state
  * that other code paths rewrite:
  *
  * 1. Closing an overlay must activate the panel it restored EXACTLY ONCE, and
- *    only after that panel has been un-hidden. Four call sites used to race for
- *    it (animation-complete callback, the two animations-disabled paths, and
- *    go_back's own synchronous call), so a close with animations off activated
- *    twice — enough to trip PrintSelectPanel's Print-Last activation counter and
- *    to start FirstRunTour twice. Activating before the un-hide is worse: an
- *    on_activate() that navigates (PrintSelectPanel calls set_active(Home)) had
+ *    only after that panel has been un-hidden. Four call sites can race for it
+ *    (animation-complete callback, the two animations-disabled paths, and
+ *    go_back's own synchronous call); a close with animations off activating
+ *    twice trips PrintSelectPanel's Print-Last activation counter and starts
+ *    FirstRunTour twice. Activating before the un-hide is worse: an
+ *    on_activate() that navigates (PrintSelectPanel calls set_active(Home)) has
  *    its work undone by go_back's own lv_obj_remove_flag two lines later.
  *
  * 2. mark_disconnect_expected() must survive a still-undrained CONNECTED apply.
- *    It used to spoof previous_connection_state_, which every deferred
- *    connection handler overwrites — so a CONNECTED callback queued before the
- *    app backgrounded restored was_connected==true and the synthetic disconnect
- *    behind it cleared the overlay stack and bounced the user to Home.
+ *    Spoofing previous_connection_state_ is not enough: every deferred
+ *    connection handler overwrites it, so a CONNECTED callback queued before the
+ *    app backgrounded would restore was_connected==true and the synthetic
+ *    disconnect behind it would clear the overlay stack and bounce the user Home.
  */
 
 #include "ui_nav.h"
 #include "ui_nav_manager.h"
 #include "ui_panel_base.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/log_capture.h"
 #include "../test_helpers/navigation_manager_test_access.h"
-#include "../test_helpers/snapshot_backdrops_mode.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "../test_helpers/scoped_platform_tier.h"
 #include "app_globals.h"
 #include "connection_state.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
 #include "panel_lifecycle.h"
 #include "platform_capabilities.h"
 #include "printer_state.h"
+#include "system/telemetry_manager.h"
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <string>
+
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using namespace helix;
 
@@ -69,7 +75,7 @@ class RecordingPanel : public PanelBase {
     void on_activate() override {
         ++activates;
         if (widget) {
-            visible_on_last_activate = !lv_obj_has_flag(widget, LV_OBJ_FLAG_HIDDEN);
+            visible_on_last_activate = !lv_obj_is_hidden(widget);
         }
         if (navigate_to_home_on_activate) {
             // One-shot, mirroring PrintSelectPanel's Print-Last flow: on_activate
@@ -89,29 +95,12 @@ class RecordingPanel : public PanelBase {
     bool navigate_to_home_on_activate = false;
 };
 
-/// Sets the platform_tier subject for one scope.
-class ScopedTier {
-  public:
-    explicit ScopedTier(helix::PlatformTier tier)
-        : subject_(lv_xml_get_subject(nullptr, "platform_tier")),
-          saved_(lv_subject_get_int(subject_)) {
-        lv_subject_set_int(subject_, static_cast<int>(tier));
-    }
-    ~ScopedTier() {
-        lv_subject_set_int(subject_, saved_);
-    }
-
-  private:
-    lv_subject_t* subject_;
-    int saved_;
-};
-
 /// Unhidden children of the top layer, where the loading pill lives.
 uint32_t shown_top_layer_children() {
     uint32_t shown = 0;
     lv_obj_t* layer = lv_layer_top();
     for (uint32_t i = 0; i < lv_obj_get_child_count(layer); ++i) {
-        if (!lv_obj_has_flag(lv_obj_get_child(layer, i), LV_OBJ_FLAG_HIDDEN)) {
+        if (!lv_obj_is_hidden(lv_obj_get_child(layer, i))) {
             ++shown;
         }
     }
@@ -160,7 +149,7 @@ class OverlayActivationFixture : public LVGLUITestFixture {
         home_widget_ = lv_obj_create(test_screen());
         controls_widget_ = lv_obj_create(test_screen());
 
-        lv_obj_t* panels[UI_PANEL_COUNT] = {nullptr};
+        lv_obj_t* panels[kUiPanelCount] = {nullptr};
         panels[static_cast<int>(PanelId::Home)] = home_widget_;
         panels[static_cast<int>(PanelId::Controls)] = controls_widget_;
         nav.set_panels(panels); // active is Home by default → stack = [home_widget_]
@@ -171,7 +160,7 @@ class OverlayActivationFixture : public LVGLUITestFixture {
         nav.register_panel_instance(PanelId::Controls, &controls_panel_);
 
         overlay_ = lv_obj_create(test_screen());
-        lv_obj_add_flag(overlay_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(overlay_, true);
         nav.register_overlay_instance(overlay_, &overlay_lifecycle_);
     }
 
@@ -188,7 +177,7 @@ class OverlayActivationFixture : public LVGLUITestFixture {
     }
 
     static void drain() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// Open the overlay over whatever main panel is active, and settle.
@@ -212,10 +201,13 @@ TEST_CASE_METHOD(OverlayActivationFixture, "Overlay close activates the main pan
                  "[navigation][overlay][lifecycle][1245]") {
     auto& nav = NavigationManager::instance();
 
+    // A destination overlay hides the panel it covers; a transient one leaves it
+    // drawn through the dim backdrop.
+    overlay_lifecycle_.destination = true;
     open_overlay();
     REQUIRE(nav.has_open_overlays());
     // Premise: pushing the overlay hid the panel underneath it.
-    REQUIRE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(home_widget_));
 
     home_panel_.activates = 0;
     home_panel_.visible_on_last_activate = false;
@@ -233,7 +225,7 @@ TEST_CASE_METHOD(OverlayActivationFixture, "Overlay close activates the main pan
     // when it is told it is active, or anything on_activate() does to the
     // visible panel stack is undone by go_back's own un-hide right after.
     REQUIRE(home_panel_.visible_on_last_activate);
-    REQUIRE_FALSE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(home_widget_));
     REQUIRE_FALSE(nav.has_open_overlays());
 }
 
@@ -245,7 +237,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     open_overlay();
 
     lv_obj_t* second = lv_obj_create(test_screen());
-    lv_obj_add_flag(second, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(second, true);
     RecordingOverlay second_lifecycle;
     nav.register_overlay_instance(second, &second_lifecycle);
     nav.push_overlay(second);
@@ -273,8 +265,9 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     drain();
     REQUIRE(nav.get_active() == PanelId::Controls);
 
+    overlay_lifecycle_.destination = true; // hides the panel it covers
     open_overlay();
-    REQUIRE(lv_obj_has_flag(controls_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(controls_widget_));
 
     // The Print-Last shape: the panel beneath the overlay decides, from its own
     // on_activate(), that it is finished and hands off to Home.
@@ -288,8 +281,8 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     REQUIRE(controls_panel_.activates == 1);
     REQUIRE(nav.get_active() == PanelId::Home);
     REQUIRE(nav.is_panel_in_stack(home_widget_));
-    REQUIRE_FALSE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
-    REQUIRE(lv_obj_has_flag(controls_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(home_widget_));
+    REQUIRE(lv_obj_is_hidden(controls_widget_));
 }
 
 TEST_CASE_METHOD(OverlayActivationFixture,
@@ -305,7 +298,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     // not wait for the queued active_panel observer to un-hide it.
     REQUIRE(controls_panel_.activates == 1);
     REQUIRE(controls_panel_.visible_on_last_activate);
-    REQUIRE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(home_widget_));
 }
 
 namespace {
@@ -412,7 +405,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     drain();
 
     REQUIRE_FALSE(nav.has_open_overlays());
-    REQUIRE_FALSE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(home_widget_));
 
     // The panel is back on screen, so it must have been told it is active
     // again. Without this, it stays visible-but-deactivated forever and
@@ -488,7 +481,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     drain();
 
     REQUIRE_FALSE(nav.has_open_overlays());
-    REQUIRE_FALSE(lv_obj_has_flag(controls_widget_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(controls_widget_));
     REQUIRE(controls_panel_.activates == 1);
 }
 
@@ -511,7 +504,7 @@ TEST_CASE_METHOD(OverlayActivationFixture, "go_back while a push is pending drop
     CHECK(home_panel_.deactivates == 0);
     CHECK_FALSE(nav.is_push_pending(overlay_));
     CHECK_FALSE(nav.has_open_overlays());
-    CHECK(lv_obj_has_flag(overlay_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(overlay_));
 }
 
 TEST_CASE_METHOD(OverlayActivationFixture, "go_back with a pending push still pops what is shown",
@@ -787,10 +780,9 @@ TEST_CASE_METHOD(OverlayActivationFixture,
 }
 
 TEST_CASE_METHOD(OverlayActivationFixture,
-                 "Over a dim-layer backdrop only a transient overlay leaves the panel drawn",
+                 "Over the dim-layer backdrop only a transient overlay leaves the panel drawn",
                  "[navigation][backdrop][overlay]") {
     auto& nav = NavigationManager::instance();
-    SnapshotBackdropsMode snapshots(false);
 
     SECTION("a transient overlay shows the panel through the dim layer") {
         open_overlay();
@@ -799,7 +791,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
         REQUIRE_FALSE(lv_obj_check_type(backdrop, &lv_image_class));
         REQUIRE(lv_obj_get_width(overlay_) < lv_obj_get_width(test_screen()));
         // Hidden, it would leave dimmed emptiness beside the narrow overlay.
-        CHECK_FALSE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+        CHECK_FALSE(lv_obj_is_hidden(home_widget_));
         CHECK(lv_obj_get_index(backdrop) > lv_obj_get_index(home_widget_));
         CHECK(lv_obj_get_index(backdrop) < lv_obj_get_index(overlay_));
     }
@@ -810,12 +802,12 @@ TEST_CASE_METHOD(OverlayActivationFixture,
         REQUIRE_FALSE(
             lv_obj_check_type(NavigationManagerTestAccess::overlay_backdrop(nav), &lv_image_class));
         // Drawn under a full-width overlay, it would redraw for hours unseen.
-        CHECK(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_hidden(home_widget_));
     }
 
     nav.go_back();
     drain();
-    CHECK_FALSE(lv_obj_has_flag(home_widget_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(home_widget_));
     CHECK_FALSE(nav.has_open_overlays());
 }
 
@@ -847,7 +839,7 @@ TEST_CASE_METHOD(OverlayActivationFixture, "Overlay slides follow the tier's sty
         nav.go_back();
         drain();
         CHECK(lv_anim_get(overlay_, nullptr) == nullptr);
-        CHECK(lv_obj_has_flag(overlay_, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_hidden(overlay_));
         CHECK_FALSE(nav.has_open_overlays());
         process_lvgl(50); // the close callback runs on the next tick
         drain();
@@ -868,4 +860,83 @@ TEST_CASE_METHOD(OverlayActivationFixture, "Overlay slides follow the tier's sty
         process_lvgl(500);
         CHECK(closes == 1);
     }
+}
+
+TEST_CASE_METHOD(OverlayActivationFixture,
+                 "push_overlay reports the root's object name to telemetry, not the display name",
+                 "[navigation][overlay][telemetry]") {
+    auto& tm = TelemetryManager::instance();
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("helix_nav_telemetry_" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(dir);
+    tm.shutdown();
+    tm.init(dir.string());
+    tm.set_enabled(true);
+    tm.clear_queue();
+
+    lv_obj_set_name(overlay_, "recording_overlay");
+    open_overlay();
+    tm.record_panel_usage();
+
+    auto queue = tm.get_queue_snapshot();
+    tm.set_enabled(false);
+    tm.shutdown();
+    std::filesystem::remove_all(dir);
+
+    auto it = std::find_if(queue.begin(), queue.end(), [](const nlohmann::json& e) {
+        return e.value("event", "") == "panel_usage";
+    });
+    REQUIRE(it != queue.end());
+    const auto& visits = (*it)["overlay_visits"];
+    CHECK(visits.value("recording_overlay", 0) == 1);
+    CHECK_FALSE(visits.contains("RecordingOverlay"));
+}
+
+TEST_CASE_METHOD(OverlayActivationFixture,
+                 "The top overlay published for telemetry follows pushes and pops",
+                 "[navigation][overlay][telemetry]") {
+    auto& nav = NavigationManager::instance();
+    lv_obj_set_name(overlay_, "first_overlay");
+
+    open_overlay();
+    CHECK(telemetry_context::top_overlay() == "first_overlay");
+
+    lv_obj_t* second = lv_obj_create(test_screen());
+    lv_obj_set_hidden(second, true);
+    RecordingOverlay second_lifecycle; // unnamed root: the lifecycle name stands in
+    nav.register_overlay_instance(second, &second_lifecycle);
+    nav.push_overlay(second);
+    drain();
+    CHECK(telemetry_context::top_overlay() == "RecordingOverlay");
+
+    nav.go_back();
+    drain();
+    CHECK(telemetry_context::top_overlay() == "first_overlay");
+
+    nav.push_overlay(second);
+    drain();
+    nav.close_overlay(overlay_); // buried under `second`
+    drain();
+    CHECK(telemetry_context::top_overlay() == "RecordingOverlay");
+
+    nav.go_back();
+    drain();
+    CHECK(telemetry_context::top_overlay().empty());
+
+    open_overlay();
+    REQUIRE(telemetry_context::top_overlay() == "first_overlay");
+    NavigationManagerTestAccess::switch_to_panel(nav, PanelId::Home); // clears the stack
+    drain();
+    CHECK(telemetry_context::top_overlay().empty());
+
+    open_overlay();
+    REQUIRE(telemetry_context::top_overlay() == "first_overlay");
+    NavigationManagerTestAccess::clear_overlay_stack(nav); // connection loss
+    drain();
+    CHECK(telemetry_context::top_overlay().empty());
+
+    nav.unregister_overlay_instance(second);
+    drain();
+    lv_obj_delete(second);
 }

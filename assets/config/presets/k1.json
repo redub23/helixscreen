@@ -2,8 +2,6 @@
   "preset": "k1",
   "wizard_completed": false,
   "display": {
-    "rotate": 270,
-    "rotation_probed": true,
     "animations_enabled": false
   },
   "printer": {
@@ -40,17 +38,6 @@
           "role": "none",
           "type": "switch"
         }
-      ]
-    },
-    "hardware": {
-      "expected": [
-        "heater_bed",
-        "extruder",
-        "temperature_fan chamber_fan",
-        "heater_fan hotend_fan",
-        "output_pin LED",
-        "output_pin fan0",
-        "filament_switch_sensor filament_sensor"
       ]
     },
     "capability_overrides": {

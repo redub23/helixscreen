@@ -35,6 +35,8 @@ constexpr const char* NOZZLE_CLEAN = "nozzle_clean";
 constexpr const char* HEAT_SOAK = "heat_soak";
 constexpr const char* CHAMBER = "chamber";
 constexpr const char* SPEAKER = "speaker";
+// CONST_NAME_OK: matches the namespace's existing capability names
+constexpr const char* LED = "led"; // NAMESPACE_OK: joins the capability:: name table
 } // namespace capability
 
 /**
@@ -46,15 +48,22 @@ constexpr const char* SPEAKER = "speaker";
  *
  * ## Config Format (settings.json)
  *
+ * Under the active printer, `/printers/<id>/capability_overrides/<name>`, one
+ * entry per capability name:
+ *
  * ```json
  * {
- *   "capability_overrides": {
- *     "bed_leveling": "auto",
- *     "qgl": "auto",
- *     "z_tilt": "auto",
- *     "nozzle_clean": "enable",
- *     "heat_soak": "enable",
- *     "chamber": "disable"
+ *   "printers": {
+ *     "<id>": {
+ *       "capability_overrides": {
+ *         "bed_mesh": "auto",
+ *         "qgl": "auto",
+ *         "z_tilt": "auto",
+ *         "nozzle_clean": "enable",
+ *         "heat_soak": "enable",
+ *         "chamber": "disable"
+ *       }
+ *     }
  *   }
  * }
  * ```
@@ -64,7 +73,7 @@ constexpr const char* SPEAKER = "speaker";
  * ```cpp
  * CapabilityOverrides overrides;
  * overrides.load_from_config();
- * overrides.set_hardware(hardware);
+ * overrides.bind_hardware(hardware);
  *
  * // Check effective capability (with overrides applied)
  * if (overrides.is_available(capability::BED_MESH)) {
@@ -94,11 +103,16 @@ class CapabilityOverrides {
     void load_from_config();
 
     /**
-     * @brief Set the underlying hardware discovery for AUTO lookups
+     * @brief Read AUTO values from @p hardware from now on
+     *
+     * Held by reference, not copied: @p hardware must outlive this object. PrinterState
+     * binds its own discovery once, so every pass and every teardown is seen here with no
+     * copy to keep in step. Unbound, every AUTO value is false.
      *
      * @param hardware Discovered printer hardware
      */
-    void set_hardware(const helix::PrinterDiscovery& hardware);
+    void bind_hardware(const helix::PrinterDiscovery& hardware);
+    void bind_hardware(helix::PrinterDiscovery&&) = delete;
 
     /**
      * @brief Get override state for a capability
@@ -116,6 +130,12 @@ class CapabilityOverrides {
      */
     void set_override(const std::string& name, OverrideState state);
 
+    /// Forget every in-memory override, so each capability reads AUTO; the bound
+    /// hardware stays bound.
+    void clear_overrides() {
+        overrides_.clear();
+    }
+
     /**
      * @brief Check if capability is effectively available
      *
@@ -128,6 +148,15 @@ class CapabilityOverrides {
      * @return true if capability should be shown/available
      */
     [[nodiscard]] bool is_available(const std::string& name) const;
+
+    /**
+     * @brief Whether the user turned a capability on that detection did not find
+     *
+     * True only for an ENABLE override on a capability auto-detection reports
+     * absent. ENABLE on a detected capability changes nothing, so it is not
+     * "forced".
+     */
+    [[nodiscard]] bool is_forced_on(const std::string& name) const;
 
     /**
      * @brief Check bed mesh availability (with overrides)
@@ -179,14 +208,31 @@ class CapabilityOverrides {
     }
 
     /**
+     * @brief Check controllable light availability (with overrides)
+     */
+    [[nodiscard]] bool has_led() const {
+        return is_available(capability::LED);
+    }
+
+    /**
+     * @brief Whether the led capability is turned off, so every light control hides
+     *
+     * Only DISABLE hides lights the LED controller found (WLED, macro lights);
+     * AUTO leaves them to detection.
+     */
+    [[nodiscard]] bool lights_disabled() const {
+        return get_override(capability::LED) == OverrideState::DISABLE;
+    }
+
+    /**
      * @brief Check if the printer is running Kalico firmware
      *
-     * Delegates to the stored PrinterDiscovery's is_kalico() flag,
+     * Delegates to the bound PrinterDiscovery's is_kalico() flag,
      * which is set during the discovery sequence when Kalico-specific
      * objects are detected.
      */
     [[nodiscard]] bool is_kalico() const {
-        return hardware_set_ && hardware_.is_kalico();
+        return hardware_ != nullptr && hardware_->is_kalico();
     }
 
     /**
@@ -217,6 +263,16 @@ class CapabilityOverrides {
     bool save_to_config();
 
     /**
+     * @brief Save one capability's override to settings.json
+     *
+     * Writes only @p name, so the other capabilities keep whatever settings.json
+     * holds for them (absent means auto).
+     *
+     * @return true if save succeeded
+     */
+    bool save_override_to_config(const std::string& name);
+
+    /**
      * @brief Get summary string for logging
      */
     [[nodiscard]] std::string summary() const;
@@ -241,6 +297,5 @@ class CapabilityOverrides {
     [[nodiscard]] bool get_auto_value(const std::string& name) const;
 
     std::map<std::string, OverrideState> overrides_;
-    helix::PrinterDiscovery hardware_;
-    bool hardware_set_ = false;
+    const helix::PrinterDiscovery* hardware_ = nullptr;
 };

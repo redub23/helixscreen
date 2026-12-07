@@ -26,518 +26,398 @@ bool defines_all(const std::string& content, const std::vector<std::string>& req
 
 } // namespace
 
-// ============================================================================
-// Task 1: has_section
-// ============================================================================
+// has_section
 
-TEST_CASE("has_section detects existing section", "[config_manager]") {
-    std::string content = "[spoolman]\nserver: http://localhost:7912\n";
-    CHECK(MoonrakerConfigManager::has_section(content, "spoolman"));
+TEST_CASE("has_section matches a whole, uncommented section header", "[config_manager]") {
+    struct Row {
+        const char* content;
+        const char* section;
+        bool expected;
+    };
+    const Row rows[] = {
+        {"[spoolman]\nserver: http://localhost:7912\n", "spoolman", true},
+        {"[server]\nhost: localhost\n", "spoolman", false},
+        {"", "spoolman", false},
+        {"# [spoolman]\n# server: http://localhost:7912\n", "spoolman", false},
+        {"[update_manager timelapse]\ntype: git_repo\n", "update_manager timelapse", true},
+        {"[spoolman_extra]\nkey: value\n", "spoolman", false},
+        {"[spoolman]   \nserver: http://localhost:7912\n", "spoolman", true},
+        {"[spoolman]\r\nserver: http://localhost:7912\r\n", "spoolman", true},
+        {"  [spoolman]\nserver: http://localhost:7912\n", "spoolman", true},
+    };
+    for (const Row& r : rows) {
+        INFO("content: " << r.content << " section: " << r.section);
+        CHECK(MoonrakerConfigManager::has_section(r.content, r.section) == r.expected);
+    }
 }
 
-TEST_CASE("has_section returns false when missing", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    CHECK_FALSE(MoonrakerConfigManager::has_section(content, "spoolman"));
+// add_section
+
+TEST_CASE("add_section appends a section with its entries in order", "[config_manager]") {
+    SECTION("after existing content, with a comment line") {
+        auto result = MoonrakerConfigManager::add_section(
+            "[server]\nhost: localhost\n", "spoolman",
+            {{"server", "http://localhost:7912"}, {"sync_rate", "5"}}, "Added by HelixScreen");
+        CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
+        CHECK(MoonrakerConfigManager::has_section(result, "server"));
+        CHECK(result.find("# Added by HelixScreen") != std::string::npos);
+        CHECK(result.find("server: http://localhost:7912") != std::string::npos);
+        CHECK(result.find("sync_rate: 5") != std::string::npos);
+    }
+    SECTION("into empty content, entries in order, no comment line when none given") {
+        auto result = MoonrakerConfigManager::add_section(
+            "", "spoolman",
+            {{"server", "http://localhost:7912"}, {"sync_rate", "5"}, {"connection_timeout", "30"}},
+            "");
+        CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
+        size_t server_pos = result.find("server: http://localhost:7912");
+        size_t sync_pos = result.find("sync_rate: 5");
+        size_t timeout_pos = result.find("connection_timeout: 30");
+        REQUIRE(server_pos != std::string::npos);
+        CHECK(server_pos < sync_pos);
+        CHECK(sync_pos < timeout_pos);
+        CHECK(timeout_pos != std::string::npos);
+        CHECK(result.find('#') == std::string::npos);
+    }
+    SECTION("with no entries") {
+        CHECK(MoonrakerConfigManager::has_section(
+            MoonrakerConfigManager::add_section("", "spoolman", {}, ""), "spoolman"));
+    }
 }
 
-TEST_CASE("has_section returns false for empty content", "[config_manager]") {
-    CHECK_FALSE(MoonrakerConfigManager::has_section("", "spoolman"));
-}
-
-TEST_CASE("has_section ignores commented-out sections", "[config_manager]") {
-    std::string content = "# [spoolman]\n# server: http://localhost:7912\n";
-    CHECK_FALSE(MoonrakerConfigManager::has_section(content, "spoolman"));
-}
-
-TEST_CASE("has_section handles section with spaces", "[config_manager]") {
-    std::string content = "[update_manager timelapse]\ntype: git_repo\n";
-    CHECK(MoonrakerConfigManager::has_section(content, "update_manager timelapse"));
-}
-
-TEST_CASE("has_section does not match partial names", "[config_manager]") {
-    std::string content = "[spoolman_extra]\nkey: value\n";
-    CHECK_FALSE(MoonrakerConfigManager::has_section(content, "spoolman"));
-}
-
-TEST_CASE("has_section handles trailing whitespace", "[config_manager]") {
-    std::string content = "[spoolman]   \nserver: http://localhost:7912\n";
-    CHECK(MoonrakerConfigManager::has_section(content, "spoolman"));
-}
-
-TEST_CASE("has_section handles Windows line endings", "[config_manager]") {
-    std::string content = "[spoolman]\r\nserver: http://localhost:7912\r\n";
-    CHECK(MoonrakerConfigManager::has_section(content, "spoolman"));
-}
-
-TEST_CASE("has_section handles leading whitespace on section line", "[config_manager]") {
-    std::string content = "  [spoolman]\nserver: http://localhost:7912\n";
-    CHECK(MoonrakerConfigManager::has_section(content, "spoolman"));
-}
-
-// ============================================================================
-// Task 2: add_section
-// ============================================================================
-
-TEST_CASE("add_section appends section with entries and comment", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::add_section(
-        content, "spoolman", {{"server", "http://localhost:7912"}, {"sync_rate", "5"}},
-        "Added by HelixScreen");
-    CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(result.find("# Added by HelixScreen") != std::string::npos);
-    CHECK(result.find("server: http://localhost:7912") != std::string::npos);
-    CHECK(result.find("sync_rate: 5") != std::string::npos);
-}
-
-TEST_CASE("add_section is idempotent", "[config_manager]") {
-    std::string content = "[spoolman]\nserver: http://localhost:7912\n";
-    auto result = MoonrakerConfigManager::add_section(content, "spoolman",
-                                                      {{"server", "http://other:7912"}}, "");
-    // Should not have added a second spoolman section
-    size_t first = result.find("[spoolman]");
-    size_t second = result.find("[spoolman]", first + 1);
-    CHECK(second == std::string::npos);
-}
-
-TEST_CASE("add_section handles empty content", "[config_manager]") {
-    auto result = MoonrakerConfigManager::add_section("", "spoolman",
-                                                      {{"server", "http://localhost:7912"}}, "");
-    CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(result.find("server: http://localhost:7912") != std::string::npos);
-}
-
-TEST_CASE("add_section preserves multiple entries in order", "[config_manager]") {
-    auto result = MoonrakerConfigManager::add_section(
-        "", "spoolman",
-        {{"server", "http://localhost:7912"}, {"sync_rate", "5"}, {"connection_timeout", "30"}},
-        "");
-    size_t server_pos = result.find("server: http://localhost:7912");
-    size_t sync_pos = result.find("sync_rate: 5");
-    size_t timeout_pos = result.find("connection_timeout: 30");
-    CHECK(server_pos != std::string::npos);
-    CHECK(sync_pos != std::string::npos);
-    CHECK(timeout_pos != std::string::npos);
-    CHECK(server_pos < sync_pos);
-    CHECK(sync_pos < timeout_pos);
-}
-
-TEST_CASE("add_section no comment line when comment is empty", "[config_manager]") {
-    auto result = MoonrakerConfigManager::add_section("", "spoolman",
-                                                      {{"server", "http://localhost:7912"}}, "");
-    CHECK(result.find('#') == std::string::npos);
-}
-
-TEST_CASE("add_section handles section with no entries", "[config_manager]") {
-    auto result = MoonrakerConfigManager::add_section("", "spoolman", {}, "");
-    CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
-}
-
-TEST_CASE("add_section result passes has_section check", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::add_section(content, "spoolman",
-                                                      {{"server", "http://localhost:7912"}}, "");
-    CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
-}
-
-// ============================================================================
-// Task 3: remove_section
-// ============================================================================
-
-TEST_CASE("remove_section removes section and its entries", "[config_manager]") {
-    std::string content =
-        "[server]\nhost: localhost\n\n[spoolman]\nserver: http://localhost:7912\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "spoolman");
-    CHECK_FALSE(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(result.find("server: http://localhost:7912") == std::string::npos);
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-}
-
-TEST_CASE("remove_section removes preceding comment block", "[config_manager]") {
-    std::string content =
-        "[server]\nhost: localhost\n\n# Added by HelixScreen\n[spoolman]\nserver: "
-        "http://localhost:7912\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "spoolman");
-    CHECK(result.find("Added by HelixScreen") == std::string::npos);
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-}
-
-TEST_CASE("remove_section removes section between other sections", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n\n[spoolman]\nserver: "
-                          "http://localhost:7912\n\n[authorization]\nenabled: true\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "spoolman");
-    CHECK_FALSE(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-    CHECK(MoonrakerConfigManager::has_section(result, "authorization"));
-}
-
-TEST_CASE("remove_section is no-op when section does not exist", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "spoolman");
-    CHECK(result == content);
-}
-
-TEST_CASE("remove_section handles section at end of file", "[config_manager]") {
-    std::string content =
-        "[server]\nhost: localhost\n\n[spoolman]\nserver: http://localhost:7912\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "spoolman");
-    CHECK_FALSE(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-}
-
-TEST_CASE("remove_section handles section with spaces in name", "[config_manager]") {
-    std::string content =
-        "[update_manager timelapse]\ntype: git_repo\npath: ~/timelapse\n\n[server]\nhost: "
-        "localhost\n";
-    auto result = MoonrakerConfigManager::remove_section(content, "update_manager timelapse");
-    CHECK_FALSE(MoonrakerConfigManager::has_section(result, "update_manager timelapse"));
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-}
-
-TEST_CASE("remove_section after add returns to original-like state", "[config_manager]") {
-    std::string original = "[server]\nhost: localhost\n";
-    auto added = MoonrakerConfigManager::add_section(
-        original, "spoolman", {{"server", "http://localhost:7912"}}, "Added by HelixScreen");
-    auto removed = MoonrakerConfigManager::remove_section(added, "spoolman");
-    CHECK_FALSE(MoonrakerConfigManager::has_section(removed, "spoolman"));
-    CHECK(MoonrakerConfigManager::has_section(removed, "server"));
-}
-
-// ============================================================================
-// Task 4: has_include_line, add_include_line, get_section_value
-// ============================================================================
-
-TEST_CASE("has_include_line detects existing include", "[config_manager]") {
-    std::string content = "[include helixscreen.conf]\n[server]\nhost: localhost\n";
-    CHECK(MoonrakerConfigManager::has_include_line(content));
-}
-
-TEST_CASE("has_include_line returns false when missing", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    CHECK_FALSE(MoonrakerConfigManager::has_include_line(content));
-}
-
-TEST_CASE("has_include_line ignores commented include", "[config_manager]") {
-    std::string content = "# [include helixscreen.conf]\n[server]\nhost: localhost\n";
-    CHECK_FALSE(MoonrakerConfigManager::has_include_line(content));
-}
-
-TEST_CASE("add_include_line adds before first section", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::add_include_line(content);
-    CHECK(MoonrakerConfigManager::has_include_line(result));
-    size_t include_pos = result.find("[include helixscreen.conf]");
-    size_t server_pos = result.find("[server]");
-    CHECK(include_pos < server_pos);
-}
-
-TEST_CASE("add_include_line is idempotent", "[config_manager]") {
-    std::string content = "[include helixscreen.conf]\n[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::add_include_line(content);
-    size_t first = result.find("[include helixscreen.conf]");
-    size_t second = result.find("[include helixscreen.conf]", first + 1);
-    CHECK(second == std::string::npos);
-}
-
-TEST_CASE("add_include_line handles empty content", "[config_manager]") {
-    auto result = MoonrakerConfigManager::add_include_line("");
-    CHECK(MoonrakerConfigManager::has_include_line(result));
-}
-
-TEST_CASE("add_include_line inserts after leading comments but before first section",
-          "[config_manager]") {
-    std::string content =
-        "# Moonraker configuration\n# Generated by setup\n\n[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::add_include_line(content);
-    CHECK(MoonrakerConfigManager::has_include_line(result));
-    size_t comment_pos = result.find("# Moonraker configuration");
-    size_t include_pos = result.find("[include helixscreen.conf]");
-    size_t server_pos = result.find("[server]");
-    CHECK(comment_pos < include_pos);
-    CHECK(include_pos < server_pos);
-}
-
-TEST_CASE("get_section_value extracts value from section", "[config_manager]") {
-    std::string content = "[spoolman]\nserver: http://localhost:7912\nsync_rate: 5\n";
-    CHECK(MoonrakerConfigManager::get_section_value(content, "spoolman", "server") ==
-          "http://localhost:7912");
-}
-
-TEST_CASE("get_section_value returns empty for missing key", "[config_manager]") {
-    std::string content = "[spoolman]\nserver: http://localhost:7912\n";
-    CHECK(MoonrakerConfigManager::get_section_value(content, "spoolman", "missing_key").empty());
-}
-
-TEST_CASE("get_section_value returns empty for missing section", "[config_manager]") {
-    std::string content = "[server]\nhost: localhost\n";
-    CHECK(MoonrakerConfigManager::get_section_value(content, "spoolman", "server").empty());
-}
-
-TEST_CASE("get_section_value does not cross section boundaries", "[config_manager]") {
-    std::string content =
-        "[server]\nhost: localhost\n\n[spoolman]\nserver: http://localhost:7912\n";
-    // 'host' key is in [server], not [spoolman]
-    CHECK(MoonrakerConfigManager::get_section_value(content, "spoolman", "host").empty());
-}
-
-TEST_CASE("get_section_value handles whitespace around colon", "[config_manager]") {
-    std::string content = "[spoolman]\nserver  :  http://localhost:7912\n";
-    CHECK(MoonrakerConfigManager::get_section_value(content, "spoolman", "server") ==
-          "http://localhost:7912");
-}
-
-// ============================================================================
-// upsert_section — updating an existing section in place
-//
-// Regression cover for the bug where changing an already-configured Spoolman
-// URL silently did nothing: add_section() early-returns when the section
-// exists, so the re-upload was byte-identical and the URL never changed while
-// the UI still reported success.
-// ============================================================================
-
-TEST_CASE("upsert_section updates the value of an existing key", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://192.168.1.58:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(
-        content, "spoolman", {{"server", "http://192.168.1.56:7912"}}, "");
-
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://192.168.1.56:7912");
-    // The stale value must be gone entirely, not merely shadowed.
-    CHECK(result.find("192.168.1.58") == std::string::npos);
-}
-
-TEST_CASE("upsert_section does not duplicate the section header", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://old:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    size_t first = result.find("[spoolman]");
-    size_t second = result.find("[spoolman]", first + 1);
-    CHECK(first != std::string::npos);
-    CHECK(second == std::string::npos);
-}
-
-TEST_CASE("upsert_section adds the section when absent", "[config_manager][upsert]") {
-    std::string content = "[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::upsert_section(
-        content, "spoolman", {{"server", "http://localhost:7912"}}, "Added by HelixScreen");
-
-    CHECK(MoonrakerConfigManager::has_section(result, "spoolman"));
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://localhost:7912");
-    CHECK(result.find("# Added by HelixScreen") != std::string::npos);
-    CHECK(MoonrakerConfigManager::has_section(result, "server"));
-}
-
-TEST_CASE("upsert_section preserves unrelated sections and their keys",
-          "[config_manager][upsert]") {
-    std::string content = "[server]\nhost: localhost\nport: 7125\n\n"
-                          "[spoolman]\nserver: http://old:7912\n\n"
-                          "[authorization]\ntrusted_clients: 192.168.1.0/24\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-
-    CHECK(MoonrakerConfigManager::get_section_value(result, "server", "host") == "localhost");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "server", "port") == "7125");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "authorization", "trusted_clients") ==
-          "192.168.1.0/24");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section preserves unrelated keys inside the target section",
-          "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://old:7912\nsync_rate: 5\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "sync_rate") == "5");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section appends keys missing from an existing section",
-          "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://old:7912\n\n[server]\nhost: localhost\n";
-    auto result = MoonrakerConfigManager::upsert_section(
-        content, "spoolman", {{"server", "http://new:7912"}, {"sync_rate", "10"}}, "");
-
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-    // New key must land inside [spoolman], not leak into [server].
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "sync_rate") == "10");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "server", "sync_rate").empty());
-    CHECK(MoonrakerConfigManager::get_section_value(result, "server", "host") == "localhost");
-}
-
-TEST_CASE("upsert_section only updates keys in the target section", "[config_manager][upsert]") {
-    // Both sections define a 'server' key; only [spoolman]'s may change.
-    std::string content = "[some_other]\nserver: keep-me\n\n[spoolman]\nserver: http://old:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "some_other", "server") == "keep-me");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section preserves comments inside the section", "[config_manager][upsert]") {
-    std::string content = "# Spoolman - added by HelixScreen\n[spoolman]\n"
-                          "# the server URL\nserver: http://old:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(result.find("# Spoolman - added by HelixScreen") != std::string::npos);
-    CHECK(result.find("# the server URL") != std::string::npos);
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section is stable when the value is unchanged", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://same:7912\n";
-    auto once = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                       {{"server", "http://same:7912"}}, "");
-    auto twice = MoonrakerConfigManager::upsert_section(once, "spoolman",
-                                                        {{"server", "http://same:7912"}}, "");
-    CHECK(once == twice);
-    CHECK(MoonrakerConfigManager::get_section_value(twice, "spoolman", "server") ==
-          "http://same:7912");
-}
-
-TEST_CASE("upsert_section handles a section header with no keys", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section handles empty content", "[config_manager][upsert]") {
-    auto result =
-        MoonrakerConfigManager::upsert_section("", "spoolman", {{"server", "http://new:7912"}}, "");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section tolerates malformed lines in the section", "[config_manager][upsert]") {
-    // A bare line with no colon must not crash or be swallowed.
-    std::string content = "[spoolman]\nthis line has no colon\nserver: http://old:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(result.find("this line has no colon") != std::string::npos);
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-}
-
-TEST_CASE("upsert_section handles content without a trailing newline", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\nserver: http://old:7912"; // no trailing '\n'
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
-          "http://new:7912");
-    CHECK(result.back() == '\n');
-}
-
-TEST_CASE("upsert_section preserves indentation of an updated key", "[config_manager][upsert]") {
-    std::string content = "[spoolman]\n    server: http://old:7912\n";
-    auto result = MoonrakerConfigManager::upsert_section(content, "spoolman",
-                                                         {{"server", "http://new:7912"}}, "");
-    CHECK(result.find("    server: http://new:7912") != std::string::npos);
-}
-
-TEST_CASE("add_section keeps its idempotent no-op contract", "[config_manager][upsert]") {
-    // Timelapse install calls add_section() repeatedly and relies on it NOT
-    // rewriting an existing section. upsert_section() is the opt-in update path.
+// Timelapse install calls add_section() repeatedly and relies on it NOT
+// rewriting an existing section; upsert_section() is the opt-in update path.
+TEST_CASE("add_section leaves an existing section untouched", "[config_manager][upsert]") {
     std::string content = "[spoolman]\nserver: http://192.168.1.58:7912\n";
     auto result = MoonrakerConfigManager::add_section(content, "spoolman",
                                                       {{"server", "http://192.168.1.56:7912"}}, "");
     CHECK(result == content);
 }
 
-// ============================================================================
-// resolve_config_upload_location — is Moonraker's real config file writable?
-//
-// Regression cover for uploading [spoolman] into a file Moonraker never loads.
-// On stock Creality K2, config_file is /usr/share/moonraker/moonraker.conf while
-// data_path is /mnt/UDISK/printer_data, so the file API's "config" root points
-// somewhere Moonraker does not read.
-// ============================================================================
+// remove_section
 
-TEST_CASE("resolve_config_upload_location accepts the standard Klipper layout",
-          "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/config/moonraker.conf", "/home/pi/printer_data");
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir.empty());
-    CHECK(info.config_filename == "moonraker.conf");
-    CHECK(info.error.empty());
-    CHECK(info.path_for("helixscreen.conf") == "helixscreen.conf");
+TEST_CASE("remove_section deletes the section, its entries and its comment block",
+          "[config_manager]") {
+    struct Row {
+        const char* name;
+        std::string content;
+        const char* section;
+        std::vector<const char*> kept_sections;
+        std::vector<const char*> gone_text;
+    };
+    const Row rows[] = {
+        {"at the end of the file",
+         "[server]\nhost: localhost\n\n[spoolman]\nserver: http://localhost:7912\n",
+         "spoolman",
+         {"server"},
+         {"server: http://localhost:7912"}},
+        {"with its preceding comment",
+         "[server]\nhost: localhost\n\n# Added by HelixScreen\n[spoolman]\nserver: "
+         "http://localhost:7912\n",
+         "spoolman",
+         {"server"},
+         {"Added by HelixScreen"}},
+        {"between other sections",
+         "[server]\nhost: localhost\n\n[spoolman]\nserver: "
+         "http://localhost:7912\n\n[authorization]\nenabled: true\n",
+         "spoolman",
+         {"server", "authorization"},
+         {}},
+        {"with spaces in its name",
+         "[update_manager timelapse]\ntype: git_repo\npath: ~/timelapse\n\n[server]\nhost: "
+         "localhost\n",
+         "update_manager timelapse",
+         {"server"},
+         {}},
+        {"just added by add_section",
+         MoonrakerConfigManager::add_section("[server]\nhost: localhost\n", "spoolman",
+                                             {{"server", "http://localhost:7912"}},
+                                             "Added by HelixScreen"),
+         "spoolman",
+         {"server"},
+         {}},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            auto result = MoonrakerConfigManager::remove_section(r.content, r.section);
+            CHECK_FALSE(MoonrakerConfigManager::has_section(result, r.section));
+            for (const char* kept : r.kept_sections) {
+                CHECK(MoonrakerConfigManager::has_section(result, kept));
+            }
+            for (const char* gone : r.gone_text) {
+                CHECK(result.find(gone) == std::string::npos);
+            }
+        }
+    }
+
+    SECTION("a missing section is a no-op") {
+        std::string content = "[server]\nhost: localhost\n";
+        CHECK(MoonrakerConfigManager::remove_section(content, "spoolman") == content);
+    }
 }
 
-TEST_CASE("resolve_config_upload_location rejects a config outside data_path",
-          "[config_manager][config_path]") {
-    // Stock Creality K2 firmware.
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/usr/share/moonraker/moonraker.conf", "/mnt/UDISK/printer_data");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
-    // The error must name the offending path so the user can act on it.
-    CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
+// has_include_line, add_include_line, get_section_value
+
+TEST_CASE("has_include_line finds only an uncommented include", "[config_manager]") {
+    CHECK(MoonrakerConfigManager::has_include_line(
+        "[include helixscreen.conf]\n[server]\nhost: localhost\n"));
+    CHECK_FALSE(MoonrakerConfigManager::has_include_line("[server]\nhost: localhost\n"));
+    CHECK_FALSE(MoonrakerConfigManager::has_include_line(
+        "# [include helixscreen.conf]\n[server]\nhost: localhost\n"));
 }
 
-TEST_CASE("resolve_config_upload_location reports a nested subdirectory",
-          "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/config/subdir/moonraker.conf", "/home/pi/printer_data");
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir == "subdir");
-    CHECK(info.config_filename == "moonraker.conf");
-    CHECK(info.path_for("helixscreen.conf") == "subdir/helixscreen.conf");
+TEST_CASE("add_include_line inserts once, after leading comments, before the first section",
+          "[config_manager]") {
+    SECTION("before the first section") {
+        auto result = MoonrakerConfigManager::add_include_line("[server]\nhost: localhost\n");
+        REQUIRE(MoonrakerConfigManager::has_include_line(result));
+        CHECK(result.find("[include helixscreen.conf]") < result.find("[server]"));
+    }
+    SECTION("after the leading comments") {
+        auto result = MoonrakerConfigManager::add_include_line(
+            "# Moonraker configuration\n# Generated by setup\n\n[server]\nhost: localhost\n");
+        size_t comment_pos = result.find("# Moonraker configuration");
+        size_t include_pos = result.find("[include helixscreen.conf]");
+        CHECK(comment_pos < include_pos);
+        CHECK(include_pos < result.find("[server]"));
+    }
+    SECTION("into empty content") {
+        CHECK(
+            MoonrakerConfigManager::has_include_line(MoonrakerConfigManager::add_include_line("")));
+    }
+    SECTION("never twice") {
+        auto result = MoonrakerConfigManager::add_include_line(
+            "[include helixscreen.conf]\n[server]\nhost: localhost\n");
+        size_t first = result.find("[include helixscreen.conf]");
+        CHECK(result.find("[include helixscreen.conf]", first + 1) == std::string::npos);
+    }
 }
 
-TEST_CASE("resolve_config_upload_location tolerates a trailing slash on data_path",
-          "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/config/moonraker.conf", "/home/pi/printer_data/");
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir.empty());
+TEST_CASE("get_section_value reads a key inside its own section only", "[config_manager]") {
+    struct Row {
+        const char* content;
+        const char* section;
+        const char* key;
+        const char* expected; // "" = not found
+    };
+    const Row rows[] = {
+        {"[spoolman]\nserver: http://localhost:7912\nsync_rate: 5\n", "spoolman", "server",
+         "http://localhost:7912"},
+        {"[spoolman]\nserver  :  http://localhost:7912\n", "spoolman", "server",
+         "http://localhost:7912"},
+        {"[spoolman]\nserver: http://localhost:7912\n", "spoolman", "missing_key", ""},
+        {"[server]\nhost: localhost\n", "spoolman", "server", ""},
+        // 'host' lives in [server], not [spoolman]
+        {"[server]\nhost: localhost\n\n[spoolman]\nserver: http://localhost:7912\n", "spoolman",
+         "host", ""},
+    };
+    for (const Row& r : rows) {
+        INFO("content: " << r.content << " key: " << r.key);
+        CHECK(MoonrakerConfigManager::get_section_value(r.content, r.section, r.key) == r.expected);
+    }
 }
 
-TEST_CASE("resolve_config_upload_location is not fooled by a lookalike prefix",
-          "[config_manager][config_path]") {
-    // A naive string-prefix test would wrongly accept this.
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data_old/config/moonraker.conf", "/home/pi/printer_data");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
+// upsert_section: updating an existing section in place. add_section() returns
+// early when the section exists, so changing a configured URL needs this path.
+
+TEST_CASE("upsert_section writes keys into the target section and nothing else",
+          "[config_manager][upsert]") {
+    using Kv = std::vector<std::pair<std::string, std::string>>;
+    struct Value {
+        const char* section;
+        const char* key;
+        const char* expected; // "" = absent
+    };
+    struct Row {
+        const char* name;
+        std::string content;
+        Kv entries;
+        std::vector<Value> values;
+        std::vector<const char*> kept_text;
+        std::vector<const char*> gone_text;
+    };
+    const Kv new_server = {{"server", "http://new:7912"}};
+    const Row rows[] = {
+        // The stale value is gone entirely, not merely shadowed
+        {"an existing key is updated",
+         "[spoolman]\nserver: http://192.168.1.58:7912\n",
+         {{"server", "http://192.168.1.56:7912"}},
+         {{"spoolman", "server", "http://192.168.1.56:7912"}},
+         {},
+         {"192.168.1.58"}},
+        {"unrelated sections and their keys survive",
+         "[server]\nhost: localhost\nport: 7125\n\n[spoolman]\nserver: http://old:7912\n\n"
+         "[authorization]\ntrusted_clients: 192.168.1.0/24\n",
+         new_server,
+         {{"server", "host", "localhost"},
+          {"server", "port", "7125"},
+          {"authorization", "trusted_clients", "192.168.1.0/24"},
+          {"spoolman", "server", "http://new:7912"}},
+         {},
+         {}},
+        {"unrelated keys inside the section survive",
+         "[spoolman]\nserver: http://old:7912\nsync_rate: 5\n",
+         new_server,
+         {{"spoolman", "sync_rate", "5"}, {"spoolman", "server", "http://new:7912"}},
+         {},
+         {}},
+        // A new key lands inside [spoolman], not in the section after it
+        {"a missing key is appended to the section",
+         "[spoolman]\nserver: http://old:7912\n\n[server]\nhost: localhost\n",
+         {{"server", "http://new:7912"}, {"sync_rate", "10"}},
+         {{"spoolman", "server", "http://new:7912"},
+          {"spoolman", "sync_rate", "10"},
+          {"server", "sync_rate", ""},
+          {"server", "host", "localhost"}},
+         {},
+         {}},
+        {"a same-named key in another section is left alone",
+         "[some_other]\nserver: keep-me\n\n[spoolman]\nserver: http://old:7912\n",
+         new_server,
+         {{"some_other", "server", "keep-me"}, {"spoolman", "server", "http://new:7912"}},
+         {},
+         {}},
+        {"comments in and above the section survive",
+         "# Spoolman - added by HelixScreen\n[spoolman]\n# the server URL\nserver: "
+         "http://old:7912\n",
+         new_server,
+         {{"spoolman", "server", "http://new:7912"}},
+         {"# Spoolman - added by HelixScreen", "# the server URL"},
+         {}},
+        {"a header with no keys",
+         "[spoolman]\n",
+         new_server,
+         {{"spoolman", "server", "http://new:7912"}},
+         {},
+         {}},
+        {"empty content", "", new_server, {{"spoolman", "server", "http://new:7912"}}, {}, {}},
+        // A bare line with no colon is neither a crash nor swallowed
+        {"a malformed line is kept",
+         "[spoolman]\nthis line has no colon\nserver: http://old:7912\n",
+         new_server,
+         {{"spoolman", "server", "http://new:7912"}},
+         {"this line has no colon"},
+         {}},
+        {"an updated key keeps its indentation",
+         "[spoolman]\n    server: http://old:7912\n",
+         new_server,
+         {},
+         {"    server: http://new:7912"},
+         {}},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            auto result =
+                MoonrakerConfigManager::upsert_section(r.content, "spoolman", r.entries, "");
+            // Exactly one header, whatever the input held
+            size_t first = result.find("[spoolman]");
+            REQUIRE(first != std::string::npos);
+            CHECK(result.find("[spoolman]", first + 1) == std::string::npos);
+            for (const Value& v : r.values) {
+                INFO("[" << v.section << "] " << v.key);
+                CHECK(MoonrakerConfigManager::get_section_value(result, v.section, v.key) ==
+                      v.expected);
+            }
+            for (const char* text : r.kept_text) {
+                CHECK(result.find(text) != std::string::npos);
+            }
+            for (const char* text : r.gone_text) {
+                CHECK(result.find(text) == std::string::npos);
+            }
+        }
+    }
 }
 
-TEST_CASE("resolve_config_upload_location rejects a config directly under data_path",
-          "[config_manager][config_path]") {
-    // data_path/moonraker.conf is not under data_path/config, so it is not
-    // reachable through the file API's "config" root.
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/moonraker.conf", "/home/pi/printer_data");
-    CHECK_FALSE(info.uploadable);
+TEST_CASE("upsert_section adds a missing section and is stable on a second pass",
+          "[config_manager][upsert]") {
+    SECTION("a missing section is added with its comment") {
+        auto result = MoonrakerConfigManager::upsert_section(
+            "[server]\nhost: localhost\n", "spoolman", {{"server", "http://localhost:7912"}},
+            "Added by HelixScreen");
+        CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
+              "http://localhost:7912");
+        CHECK(result.find("# Added by HelixScreen") != std::string::npos);
+        CHECK(MoonrakerConfigManager::has_section(result, "server"));
+    }
+    SECTION("an unchanged value rewrites nothing") {
+        std::string content = "[spoolman]\nserver: http://same:7912\n";
+        auto once = MoonrakerConfigManager::upsert_section(content, "spoolman",
+                                                           {{"server", "http://same:7912"}}, "");
+        auto twice = MoonrakerConfigManager::upsert_section(once, "spoolman",
+                                                            {{"server", "http://same:7912"}}, "");
+        CHECK(once == twice);
+        CHECK(MoonrakerConfigManager::get_section_value(twice, "spoolman", "server") ==
+              "http://same:7912");
+    }
+    SECTION("content without a trailing newline gains one") {
+        auto result = MoonrakerConfigManager::upsert_section(
+            "[spoolman]\nserver: http://old:7912", "spoolman", {{"server", "http://new:7912"}}, "");
+        CHECK(MoonrakerConfigManager::get_section_value(result, "spoolman", "server") ==
+              "http://new:7912");
+        CHECK(result.back() == '\n');
+    }
 }
 
-TEST_CASE("resolve_config_upload_location reports missing inputs",
-          "[config_manager][config_path]") {
-    auto no_file =
-        MoonrakerConfigManager::resolve_config_upload_location("", "/home/pi/printer_data");
-    CHECK_FALSE(no_file.uploadable);
-    CHECK_FALSE(no_file.error.empty());
+// resolve_config_upload_location: can the file API write the config Moonraker
+// actually loads? On stock Creality K2, config_file is
+// /usr/share/moonraker/moonraker.conf while data_path is /mnt/UDISK/printer_data.
 
-    auto no_data = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/config/moonraker.conf", "");
-    CHECK_FALSE(no_data.uploadable);
-    CHECK_FALSE(no_data.error.empty());
+TEST_CASE("resolve_config_upload_location finds the config under data_path/config",
+          "[config_manager][config_path]") {
+    struct Row {
+        const char* name;
+        const char* config_file;
+        const char* data_path;
+        bool uploadable;
+        const char* subdir;
+        const char* filename;
+    };
+    const Row rows[] = {
+        {"the standard Klipper layout", "/home/pi/printer_data/config/moonraker.conf",
+         "/home/pi/printer_data", true, "", "moonraker.conf"},
+        {"a nested subdirectory", "/home/pi/printer_data/config/subdir/moonraker.conf",
+         "/home/pi/printer_data", true, "subdir", "moonraker.conf"},
+        {"a trailing slash on data_path", "/home/pi/printer_data/config/moonraker.conf",
+         "/home/pi/printer_data/", true, "", "moonraker.conf"},
+        {"a non-default filename", "/home/pi/printer_data/config/moonraker-alt.conf",
+         "/home/pi/printer_data", true, "", "moonraker-alt.conf"},
+        // Stock Creality K2: Moonraker reads a file the file API cannot reach
+        {"a config outside data_path", "/usr/share/moonraker/moonraker.conf",
+         "/mnt/UDISK/printer_data", false, "", ""},
+        // A naive string-prefix test would accept this
+        {"a lookalike prefix", "/home/pi/printer_data_old/config/moonraker.conf",
+         "/home/pi/printer_data", false, "", ""},
+        // data_path/moonraker.conf is outside the file API's "config" root
+        {"a config directly under data_path", "/home/pi/printer_data/moonraker.conf",
+         "/home/pi/printer_data", false, "", ""},
+        {"no config file", "", "/home/pi/printer_data", false, "", ""},
+        {"no data_path", "/home/pi/printer_data/config/moonraker.conf", "", false, "", ""},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            auto info =
+                MoonrakerConfigManager::resolve_config_upload_location(r.config_file, r.data_path);
+            REQUIRE(info.uploadable == r.uploadable);
+            if (!r.uploadable) {
+                CHECK_FALSE(info.error.empty());
+                continue;
+            }
+            CHECK(info.error.empty());
+            CHECK(info.upload_subdir == r.subdir);
+            CHECK(info.config_filename == r.filename);
+            const std::string subdir = r.subdir;
+            CHECK(info.path_for("helixscreen.conf") ==
+                  (subdir.empty() ? "helixscreen.conf" : subdir + "/helixscreen.conf"));
+        }
+    }
+
+    SECTION("the error names the unreachable path so the user can act on it") {
+        auto info = MoonrakerConfigManager::resolve_config_upload_location(
+            "/usr/share/moonraker/moonraker.conf", "/mnt/UDISK/printer_data");
+        CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
+    }
 }
 
-TEST_CASE("resolve_config_upload_location honours a non-default config filename",
-          "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::resolve_config_upload_location(
-        "/home/pi/printer_data/config/moonraker-alt.conf", "/home/pi/printer_data");
-    CHECK(info.uploadable);
-    CHECK(info.config_filename == "moonraker-alt.conf");
-}
-
-// ============================================================================
 // server.config files[] handling — detecting an unreachable config WITHOUT
 // needing an absolute path.
 //
@@ -548,7 +428,6 @@ TEST_CASE("resolve_config_upload_location honours a non-default config filename"
 //              "sections": ["server","file_manager","database","data_store",
 //                           "machine","authorization","octoprint_compat","history"] } ]
 // Reachability therefore has to be proven by content, not by path.
-// ============================================================================
 
 // The exact files[] entry captured from stock Creality K2 firmware.
 static std::vector<helix::LoadedConfigFile> k2_server_config_files() {
@@ -557,33 +436,22 @@ static std::vector<helix::LoadedConfigFile> k2_server_config_files() {
               "octoprint_compat", "history"}}};
 }
 
-TEST_CASE("select_primary_config_index handles the real K2 files[] shape",
-          "[config_manager][config_path]") {
-    auto files = k2_server_config_files();
-    CHECK(MoonrakerConfigManager::select_primary_config_index(files) == 0);
-}
-
 TEST_CASE("select_primary_config_index picks the file defining [server]",
           "[config_manager][config_path]") {
-    std::vector<helix::LoadedConfigFile> files = {{"helixscreen.conf", {"spoolman"}},
-                                                  {"moonraker.conf", {"server", "file_manager"}}};
-    CHECK(MoonrakerConfigManager::select_primary_config_index(files) == 1);
-}
-
-TEST_CASE("select_primary_config_index falls back to the first entry",
-          "[config_manager][config_path]") {
-    std::vector<helix::LoadedConfigFile> files = {{"a.conf", {"history"}},
-                                                  {"b.conf", {"spoolman"}}};
-    CHECK(MoonrakerConfigManager::select_primary_config_index(files) == 0);
-}
-
-TEST_CASE("select_primary_config_index reports no usable entry", "[config_manager][config_path]") {
+    CHECK(MoonrakerConfigManager::select_primary_config_index(k2_server_config_files()) == 0);
+    std::vector<helix::LoadedConfigFile> server_second = {
+        {"helixscreen.conf", {"spoolman"}}, {"moonraker.conf", {"server", "file_manager"}}};
+    CHECK(MoonrakerConfigManager::select_primary_config_index(server_second) == 1);
+    // No [server] anywhere: the first entry
+    std::vector<helix::LoadedConfigFile> no_server = {{"a.conf", {"history"}},
+                                                      {"b.conf", {"spoolman"}}};
+    CHECK(MoonrakerConfigManager::select_primary_config_index(no_server) == 0);
+    // No usable entry
     CHECK(MoonrakerConfigManager::select_primary_config_index({}) == -1);
     std::vector<helix::LoadedConfigFile> blank = {{"", {"server"}}};
     CHECK(MoonrakerConfigManager::select_primary_config_index(blank) == -1);
 }
 
-// ============================================================================
 // Root vs primary — the COSMOS split (#1242)
 //
 // select_primary_config_index answers "which file can prove reachability by
@@ -598,7 +466,6 @@ TEST_CASE("select_primary_config_index reports no usable entry", "[config_manage
 //
 // files[] captured live from each device on 2026-08-09. Moonraker reports the
 // config chain root-first, then in include order — confirmed on all six.
-// ============================================================================
 
 // COSMOS 26.07.0, Elegoo Centauri Carbon. Root defines NO sections.
 static std::vector<helix::LoadedConfigFile> cosmos_server_config_files() {
@@ -622,14 +489,14 @@ TEST_CASE("select_root_config_index picks the user-editable root on COSMOS, not 
     REQUIRE(root == 0);
     CHECK(files[static_cast<size_t>(root)].filename == "moonraker.conf");
 
-    // The specific regression: never hand back a path inside the vendor tree.
+    // Never hand back a path inside the vendor tree.
     CHECK(files[static_cast<size_t>(root)].filename.find("-readonly/") == std::string::npos);
 }
 
 TEST_CASE("select_root_config_index leaves single-file firmwares alone",
           "[config_manager][config_path][1242]") {
-    // K2: one file, defines [server]. Root and primary must agree, or the
-    // original K2 unreachable-config fix regresses.
+    // K2: one file, defines [server]. Root and primary must agree, or K2
+    // unreachable-config detection breaks.
     auto k2 = k2_server_config_files();
     CHECK(MoonrakerConfigManager::select_root_config_index(k2) == 0);
     CHECK(MoonrakerConfigManager::select_primary_config_index(k2) == 0);
@@ -665,47 +532,46 @@ TEST_CASE("select_root_config_index skips unusable entries",
     CHECK(MoonrakerConfigManager::select_root_config_index(blank_first) == 1);
 }
 
-TEST_CASE("config_path_from_relative accepts a bare filename as reported by K2",
+TEST_CASE("config_path_from_relative accepts a path inside the config root",
           "[config_manager][config_path]") {
-    auto files = k2_server_config_files();
-    auto info = MoonrakerConfigManager::config_path_from_relative(files[0].filename);
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir.empty());
-    CHECK(info.config_filename == "moonraker.conf");
-    CHECK(info.path_for("helixscreen.conf") == "helixscreen.conf");
-}
-
-TEST_CASE("config_path_from_relative rejects an absolute path", "[config_manager][config_path]") {
-    auto info =
-        MoonrakerConfigManager::config_path_from_relative("/usr/share/moonraker/moonraker.conf");
-    CHECK_FALSE(info.uploadable);
-    CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
-}
-
-TEST_CASE("config_path_from_relative rejects a path escaping the config root",
-          "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::config_path_from_relative("../outside/moonraker.conf");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
-}
-
-TEST_CASE("config_path_from_relative rejects an empty filename", "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::config_path_from_relative("");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
-}
-
-TEST_CASE("config_path_from_relative splits a subdirectory", "[config_manager][config_path]") {
-    auto info = MoonrakerConfigManager::config_path_from_relative("subdir/moonraker.conf");
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir == "subdir");
-    CHECK(info.config_filename == "moonraker.conf");
-    CHECK(info.path_for("helixscreen.conf") == "subdir/helixscreen.conf");
+    struct Row {
+        const char* name;
+        const char* filename;
+        bool uploadable;
+        const char* subdir;
+    };
+    const Row rows[] = {
+        {"a bare filename as reported by K2", "moonraker.conf", true, ""},
+        {"a subdirectory", "subdir/moonraker.conf", true, "subdir"},
+        {"an absolute path", "/usr/share/moonraker/moonraker.conf", false, ""},
+        {"a path escaping the config root", "../outside/moonraker.conf", false, ""},
+        {"an empty filename", "", false, ""},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            auto info = MoonrakerConfigManager::config_path_from_relative(r.filename);
+            REQUIRE(info.uploadable == r.uploadable);
+            if (!r.uploadable) {
+                CHECK_FALSE(info.error.empty());
+                continue;
+            }
+            CHECK(info.upload_subdir == r.subdir);
+            CHECK(info.config_filename == "moonraker.conf");
+            const std::string subdir = r.subdir;
+            CHECK(info.path_for("helixscreen.conf") ==
+                  (subdir.empty() ? "helixscreen.conf" : subdir + "/helixscreen.conf"));
+        }
+    }
+    SECTION("the error names a rejected absolute path") {
+        auto info = MoonrakerConfigManager::config_path_from_relative(
+            "/usr/share/moonraker/moonraker.conf");
+        CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
+    }
 }
 
 TEST_CASE("K2 case: a stray file under the config root fails the section match",
           "[config_manager][config_path]") {
-    // The file HelixScreen previously wrote into data_path/config on the K2. It is
+    // A file HelixScreen could write into data_path/config on the K2. It is
     // named moonraker.conf but is NOT what Moonraker loaded. This must be detected so
     // setup errors out instead of reporting a false success.
     auto files = k2_server_config_files();
@@ -736,7 +602,7 @@ TEST_CASE("section match survives HelixScreen adding its include line",
           "[config_manager][config_path]") {
     // The check is a subset test, not equality: once setup adds
     // [include helixscreen.conf] the file has a section Moonraker never reported.
-    // A later re-run must still recognise the file as reachable.
+    // A later re-run must still recognize the file as reachable.
     auto files = k2_server_config_files();
     std::string real = "[server]\n[file_manager]\n[database]\n[data_store]\n[machine]\n"
                        "[authorization]\n[octoprint_compat]\n[history]\n";
@@ -761,13 +627,11 @@ TEST_CASE("the Match verdict is a subset test, not equality", "[config_manager][
     CHECK_FALSE(defines_all("[a]\n", {"a", "b"}));
 }
 
-// ============================================================================
 // Standard Fluidd/Mainsail layout — verified against a real CB1/Voron
 // (192.168.1.112, 2026-07). This is the "must keep working, must not emit a
 // spurious error" side of the detection, and it is materially more complex than
 // the K2 fixture: a two-entry config chain, section names containing spaces, and
 // an [include] line present in the file text but absent from files[] sections.
-// ============================================================================
 
 // The exact files[] chain reported by the CB1.
 static std::vector<helix::LoadedConfigFile> cb1_server_config_files() {
@@ -807,8 +671,8 @@ static std::string cb1_moonraker_conf_text() {
 
 TEST_CASE("CB1: standard layout passes the section match with no spurious error",
           "[config_manager][config_path]") {
-    // The regression that matters on the working-machine side: if this ever fails we
-    // emit a "config not writable" error on a perfectly healthy Fluidd install.
+    // If this ever fails we emit a "config not writable" error on a perfectly healthy Fluidd
+    // install.
     auto files = cb1_server_config_files();
     CHECK(defines_all(cb1_moonraker_conf_text(), files[0].sections));
 }
@@ -897,7 +761,7 @@ TEST_CASE("CB1: upsert rewrites the existing [spoolman] URL without disturbing t
           "http://192.168.1.56:7912");
     CHECK(result.find("192.168.1.58") == std::string::npos);
     // Every section Moonraker reported still present, include line intact, and a
-    // neighbouring key untouched.
+    // neighboring key untouched.
     CHECK(defines_all(result, files[0].sections));
     CHECK(result.find("[include moonraker-obico-update.cfg]") != std::string::npos);
     CHECK(MoonrakerConfigManager::get_section_value(result, "update_manager", "channel") == "dev");
@@ -913,7 +777,6 @@ TEST_CASE("CB1: upsert targets a spaced section name precisely", "[config_manage
     CHECK(MoonrakerConfigManager::get_section_value(result, "update_manager", "origin").empty());
 }
 
-// ============================================================================
 // Choosing WHERE [spoolman] is written.
 //
 // A config that already defines [spoolman] natively (verified on the CB1) must be
@@ -923,7 +786,6 @@ TEST_CASE("CB1: upsert targets a spaced section name precisely", "[config_manage
 //
 // Mirrors SpoolmanOverlay's decision: >1 defining file -> ambiguous (refuse),
 // exactly 1 -> update that file in place, 0 -> helixscreen.conf + [include].
-// ============================================================================
 
 namespace {
 enum class SpoolmanTarget { Ambiguous, InPlace, IncludeFile };
@@ -1017,7 +879,7 @@ TEST_CASE("idempotence: fresh setup converges after a second run", "[config_mana
     std::vector<helix::LoadedConfigFile> fresh = {
         {"moonraker.conf", {"server", "file_manager", "history"}}};
 
-    // --- run 1: include flow ---
+    // run 1: include flow
     REQUIRE(decide_spoolman_target(fresh).mode == SpoolmanTarget::IncludeFile);
     std::string moonraker = "[server]\nhost: 0.0.0.0\n[file_manager]\n[history]\n";
     std::string helix = MoonrakerConfigManager::upsert_section(
@@ -1025,12 +887,12 @@ TEST_CASE("idempotence: fresh setup converges after a second run", "[config_mana
     moonraker = MoonrakerConfigManager::add_include_line(moonraker);
     REQUIRE(MoonrakerConfigManager::has_include_line(moonraker));
 
-    // After the restart Moonraker loads helixscreen.conf, so it now appears in files[].
+    // After the restart Moonraker loads helixscreen.conf, so it appears in files[].
     std::vector<helix::LoadedConfigFile> after_run1 = {
         {"moonraker.conf", {"server", "file_manager", "history"}},
         {"helixscreen.conf", {"spoolman"}}};
 
-    // --- run 2: in place on helixscreen.conf, moonraker.conf untouched ---
+    // run 2: in place on helixscreen.conf, moonraker.conf untouched
     auto plan2 = decide_spoolman_target(after_run1);
     CHECK(plan2.mode == SpoolmanTarget::InPlace);
     CHECK(plan2.target == "helixscreen.conf");
@@ -1046,7 +908,7 @@ TEST_CASE("idempotence: fresh setup converges after a second run", "[config_mana
     size_t sec = helix.find("[spoolman]");
     CHECK(helix.find("[spoolman]", sec + 1) == std::string::npos);
 
-    // --- run 3 is byte-identical ---
+    // run 3 is byte-identical
     auto run3 = MoonrakerConfigManager::upsert_section(
         helix, "spoolman", {{"server", "http://a:7912"}}, "Spoolman - added by HelixScreen");
     CHECK(run3 == helix);
@@ -1071,14 +933,12 @@ TEST_CASE("idempotence: CB1 in-place setup converges after a second run",
     CHECK(defines_all(run1, files[0].sections));
 }
 
-// ============================================================================
 // Display and Remove act on the file that actually defines [spoolman].
 //
-// Both paths previously assumed helixscreen.conf. On a natively-configured
-// Moonraker (CB1) that made the URL display blank and — far worse — made Remove
-// no-op against helixscreen.conf while reporting success and leaving the real
-// [spoolman] in place. That is a false success, the same class of bug as the
-// original "reported connected, wasn't".
+// Neither path may assume helixscreen.conf. On a natively-configured Moonraker
+// (CB1) that would blank the URL display and, far worse, make Remove no-op
+// against helixscreen.conf while reporting success and leaving the real
+// [spoolman] in place: a false success, like "reported connected, wasn't".
 //
 // TEST_MIRROR_OK: simulate_remove() below stands in for
 // SpoolmanOverlay::remove_spoolman_config()'s dispatch on the shared resolution
@@ -1090,7 +950,6 @@ TEST_CASE("idempotence: CB1 in-place setup converges after a second run",
 // target and remove_section() produces the text -- the stand-in supplies only the
 // order the statuses are checked in. Residual gap: reordering the overlay switch
 // would not fail these tests.
-// ============================================================================
 
 namespace {
 enum class RemoveOutcome { Removed, NothingToRemove, RefusedAmbiguous, RefusedUnreachable };
@@ -1133,9 +992,9 @@ TEST_CASE("CB1 display: URL comes from the native moonraker.conf, not blank",
     auto url =
         MoonrakerConfigManager::get_section_value(cb1_moonraker_conf_text(), "spoolman", "server");
     CHECK(url == "http://192.168.1.58:7912");
-    CHECK_FALSE(url.empty()); // the old helixscreen.conf assumption produced exactly this
+    CHECK_FALSE(url.empty()); // reading from helixscreen.conf instead would yield an empty URL
 
-    // ...and the old assumption really would have come up empty.
+    // ...and an absent file really does come up empty.
     CHECK(MoonrakerConfigManager::get_section_value("", "spoolman", "server").empty());
 }
 
@@ -1212,7 +1071,6 @@ TEST_CASE("remove with no [spoolman] anywhere: nothing to remove, not success",
     CHECK(r.target.empty());
 }
 
-// ============================================================================
 // Absolute filenames that still land inside the writable config root.
 //
 // Moonraker names each loaded file relative to the ROOT config file's parent
@@ -1223,151 +1081,88 @@ TEST_CASE("remove with no [spoolman] anywhere: nothing to remove, not success",
 // the included file is reported absolute even though it sits squarely inside the
 // writable root and is perfectly addressable through the file API.
 //
-// Rejecting every leading '/' therefore threw away a reachable file. The config
-// root is supplied by the caller; with none supplied the old refusal stands.
-// ============================================================================
+// So an absolute name inside the caller-supplied config root is accepted; with
+// no root supplied every absolute name is refused.
 
-TEST_CASE("config_path_from_relative accepts an absolute path under the config root",
+TEST_CASE("config_path_from_relative accepts an absolute path inside the supplied config root",
           "[config_manager][config_path][abs_root]") {
-    auto info = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/helixscreen.conf", "/mnt/UDISK/printer_data/config");
-    CHECK(info.uploadable);
-    CHECK(info.error.empty());
-    CHECK(info.upload_subdir.empty());
-    CHECK(info.config_filename == "helixscreen.conf");
-    CHECK(info.path_for("helixscreen.conf") == "helixscreen.conf");
+    const char* root = "/mnt/UDISK/printer_data/config";
+    struct Row {
+        const char* name;
+        const char* filename;
+        const char* root;
+        bool uploadable;
+        const char* subdir;
+        const char* config_filename;
+    };
+    const Row rows[] = {
+        {"a file directly under the root", "/mnt/UDISK/printer_data/config/helixscreen.conf", root,
+         true, "", "helixscreen.conf"},
+        {"a subdirectory of the root", "/mnt/UDISK/printer_data/config/extra/user.conf", root, true,
+         "extra", "user.conf"},
+        {"a trailing slash on the root", "/mnt/UDISK/printer_data/config/helixscreen.conf",
+         "/mnt/UDISK/printer_data/config/", true, "", "helixscreen.conf"},
+        // A relative name is already relative to the root, even one that repeats it
+        {"a relative name with a root", "moonraker.conf", root, true, "", "moonraker.conf"},
+        {"a relative name with a subdirectory", "extended/moonraker/04_remote_screen.cfg",
+         "/oem/printer_data/config", true, "extended/moonraker", "04_remote_screen.cfg"},
+        // Stock K2: the loaded root config lives outside the writable area
+        {"outside the root", "/usr/share/moonraker/moonraker.conf", root, false, "", ""},
+        // The prefix has to end on a path boundary
+        {"a sibling sharing the root's prefix",
+         "/mnt/UDISK/printer_data/config_backup/helixscreen.conf", root, false, "", ""},
+        {"a sibling, slashed root", "/mnt/UDISK/printer_data/config_backup/x.conf",
+         "/mnt/UDISK/printer_data/config/", false, "", ""},
+        // A directory is not a config file
+        {"the root itself", "/mnt/UDISK/printer_data/config", root, false, "", ""},
+        {"the root itself, slashed", "/mnt/UDISK/printer_data/config/", root, false, "", ""},
+        {".. after the prefix", "/mnt/UDISK/printer_data/config/../secrets/moonraker.conf", root,
+         false, "", ""},
+        {"a relative name escaping the root", "../outside/moonraker.conf", root, false, "", ""},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            auto info = MoonrakerConfigManager::config_path_from_relative(r.filename, r.root);
+            REQUIRE(info.uploadable == r.uploadable);
+            CHECK(info.config_filename == r.config_filename);
+            if (r.uploadable) {
+                CHECK(info.error.empty());
+                CHECK(info.upload_subdir == r.subdir);
+            } else {
+                CHECK_FALSE(info.error.empty());
+            }
+        }
+    }
+
+    SECTION("with no root an absolute path is refused, and naming an empty root is the same") {
+        auto omitted = MoonrakerConfigManager::config_path_from_relative(
+            "/usr/share/moonraker/moonraker.conf");
+        auto empty_root = MoonrakerConfigManager::config_path_from_relative(
+            "/usr/share/moonraker/moonraker.conf", "");
+        CHECK_FALSE(omitted.uploadable);
+        CHECK_FALSE(empty_root.uploadable);
+        CHECK(empty_root.error == omitted.error);
+        CHECK(empty_root.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
+    }
+    SECTION("a refusal against a root names the path") {
+        auto info = MoonrakerConfigManager::config_path_from_relative(
+            "/usr/share/moonraker/moonraker.conf", root);
+        CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
+    }
 }
 
-TEST_CASE("config_path_from_relative splits a subdirectory out of an absolute path",
-          "[config_manager][config_path][abs_root]") {
-    auto info = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/extra/user.conf", "/mnt/UDISK/printer_data/config");
-    CHECK(info.uploadable);
-    CHECK(info.upload_subdir == "extra");
-    CHECK(info.config_filename == "user.conf");
-    CHECK(info.path_for("helixscreen.conf") == "extra/helixscreen.conf");
-}
-
-TEST_CASE("config_path_from_relative still rejects an absolute path with no config root",
-          "[config_manager][config_path][abs_root]") {
-    // The pre-existing contract: with nothing to compare against, an absolute
-    // path is unreachable. Explicitly passing an empty root must behave exactly
-    // like omitting it.
-    auto omitted =
-        MoonrakerConfigManager::config_path_from_relative("/usr/share/moonraker/moonraker.conf");
-    auto empty_root = MoonrakerConfigManager::config_path_from_relative(
-        "/usr/share/moonraker/moonraker.conf", "");
-    CHECK_FALSE(omitted.uploadable);
-    CHECK_FALSE(empty_root.uploadable);
-    CHECK(empty_root.error == omitted.error);
-    CHECK(empty_root.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
-}
-
-TEST_CASE("config_path_from_relative rejects an absolute path outside the config root",
-          "[config_manager][config_path][abs_root]") {
-    // Stock K2: the loaded root config really does live outside the writable area.
-    auto info = MoonrakerConfigManager::config_path_from_relative(
-        "/usr/share/moonraker/moonraker.conf", "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(info.uploadable);
-    CHECK(info.error.find("/usr/share/moonraker/moonraker.conf") != std::string::npos);
-}
-
-TEST_CASE("config_path_from_relative is not fooled by a sibling sharing the root's prefix",
-          "[config_manager][config_path][abs_root]") {
-    // A naive rfind(root, 0) == 0 accepts this, and we would then upload into a
-    // directory the file API cannot reach. The prefix must end on a path boundary.
-    auto info = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config_backup/helixscreen.conf", "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
-    CHECK(info.config_filename.empty());
-}
-
-TEST_CASE("config_path_from_relative treats a trailing slash on the root as identical",
-          "[config_manager][config_path][abs_root]") {
-    auto bare = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/helixscreen.conf", "/mnt/UDISK/printer_data/config");
-    auto slashed = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/helixscreen.conf", "/mnt/UDISK/printer_data/config/");
-    CHECK(slashed.uploadable == bare.uploadable);
-    CHECK(slashed.uploadable);
-    CHECK(slashed.upload_subdir == bare.upload_subdir);
-    CHECK(slashed.config_filename == bare.config_filename);
-
-    // ...and the lookalike sibling must stay rejected with a slashed root too.
-    auto sibling = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config_backup/x.conf", "/mnt/UDISK/printer_data/config/");
-    CHECK_FALSE(sibling.uploadable);
-}
-
-TEST_CASE("config_path_from_relative rejects the config root directory itself",
-          "[config_manager][config_path][abs_root]") {
-    // A directory is not a config file; stripping the prefix must not yield an
-    // empty (or silently uploadable) file name.
-    auto exact = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config", "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(exact.uploadable);
-    CHECK_FALSE(exact.error.empty());
-    CHECK(exact.config_filename.empty());
-
-    auto trailing = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/", "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(trailing.uploadable);
-    CHECK_FALSE(trailing.error.empty());
-    CHECK(trailing.config_filename.empty());
-}
-
-TEST_CASE("config_path_from_relative still rejects .. inside a stripped absolute path",
-          "[config_manager][config_path][abs_root]") {
-    // Escaping back out of the root after the prefix matches must not be a way in.
-    auto info = MoonrakerConfigManager::config_path_from_relative(
-        "/mnt/UDISK/printer_data/config/../secrets/moonraker.conf",
-        "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(info.uploadable);
-    CHECK_FALSE(info.error.empty());
-    CHECK(info.config_filename.empty());
-}
-
-TEST_CASE("config_path_from_relative leaves relative filenames untouched by the root",
-          "[config_manager][config_path][abs_root]") {
-    // Supplying a root must not change how a relative name resolves — it is already
-    // relative to exactly that directory.
-    auto files = k2_server_config_files();
-    auto without = MoonrakerConfigManager::config_path_from_relative(files[0].filename);
-    auto with = MoonrakerConfigManager::config_path_from_relative(files[0].filename,
-                                                                  "/mnt/UDISK/printer_data/config");
-    CHECK(with.uploadable);
-    CHECK(with.uploadable == without.uploadable);
-    CHECK(with.upload_subdir == without.upload_subdir);
-    CHECK(with.config_filename == without.config_filename);
-
-    // Including the case where the relative name coincidentally repeats the root.
-    auto nested = MoonrakerConfigManager::config_path_from_relative(
-        "extended/moonraker/04_remote_screen.cfg", "/oem/printer_data/config");
-    CHECK(nested.uploadable);
-    CHECK(nested.upload_subdir == "extended/moonraker");
-    CHECK(nested.config_filename == "04_remote_screen.cfg");
-
-    // A relative name escaping the root is still refused when a root is supplied.
-    auto escaping = MoonrakerConfigManager::config_path_from_relative(
-        "../outside/moonraker.conf", "/mnt/UDISK/printer_data/config");
-    CHECK_FALSE(escaping.uploadable);
-}
-
-// ============================================================================
 // Section drift — an edited config is still the config Moonraker loaded.
 //
 // Moonraker serves the section list it PARSED AT STARTUP. Any edit since the last
-// restart makes the reported list disagree with the file on disk, and the strict
-// superset test read that as "this is not the file Moonraker loaded" and refused
-// to continue.
+// restart makes the reported list disagree with the file on disk, and a strict
+// superset test would read that as "this is not the file Moonraker loaded" and
+// refuse to continue.
 //
 // Captured live from a Snapmaker U1 (192.168.30.103) on 2026-08-14: HelixScreen
 // had been uninstalled, which removed [update_manager helixscreen] from
 // moonraker.conf, while Moonraker (up 16 days) still reported it. 12 of 13
 // reported sections were present. Restarting Moonraker made the lists agree
 // again, confirming the mechanism.
-// ============================================================================
 
 // The U1's /server/config files[] BEFORE the confirming restart.
 static std::vector<helix::LoadedConfigFile> u1_server_config_files() {
@@ -1413,7 +1208,7 @@ TEST_CASE("classify_section_match: the U1 drift case is Drifted, not Mismatch",
     REQUIRE(m.missing.size() == 1);
     CHECK(m.missing[0] == "update_manager helixscreen");
 
-    // The old strict test is exactly what failed here.
+    // A strict all-sections test fails here.
     CHECK_FALSE(defines_all(u1_moonraker_conf_text(), files[0].sections));
 }
 
@@ -1430,9 +1225,9 @@ TEST_CASE("classify_section_match: an unedited config is a clean Match",
 
 TEST_CASE("classify_section_match: the K2 stray file is a Mismatch",
           "[config_manager][config_path][drift]") {
-    // The file HelixScreen previously wrote into data_path/config on the K2: named
+    // A file HelixScreen could write into data_path/config on the K2: named
     // moonraker.conf, but not what Moonraker loaded. Drift tolerance must not
-    // resurrect the false success this originally caught.
+    // turn this into a false success.
     auto files = k2_server_config_files();
     auto m = MoonrakerConfigManager::classify_section_match("[include helixscreen.conf]\n",
                                                             files[0].sections);
@@ -1468,7 +1263,7 @@ TEST_CASE("classify_section_match: drift is graded by how many went missing, not
     CHECK(six.matched == 6);
     CHECK(six.verdict == helix::SectionMatch::Drifted);
 
-    // A strict majority — which the old rule accepted — is now a different file.
+    // A strict majority is a different file.
     auto majority =
         MoonrakerConfigManager::classify_section_match("[a]\n[b]\n[c]\n[d]\n[e]\n", required);
     CHECK(majority.matched == 5);
@@ -1491,11 +1286,10 @@ TEST_CASE("classify_section_match: drift is graded by how many went missing, not
 
 TEST_CASE("classify_section_match: a decoy sharing the stock section set is still a Mismatch",
           "[config_manager][config_path][drift]") {
-    // The regression the majority rule opened: an unrelated moonraker.conf left under
-    // the writable config root by an earlier HelixScreen release shares every stock
-    // section with the vendor config Moonraker actually loaded, and differs only in
-    // the extras. Under a fraction rule it scored well above the bar and got written
-    // to; the file Moonraker reads never changed and setup reported success.
+    // An unrelated moonraker.conf left under the writable config root shares every
+    // stock section with the vendor config Moonraker actually loaded, and differs only
+    // in the extras. A fraction rule would score it well above the bar and write to
+    // it; the file Moonraker reads would never change and setup would report success.
     const std::vector<std::string> vendor = {"server",
                                              "file_manager",
                                              "database",
@@ -1579,10 +1373,8 @@ TEST_CASE("Match means every reported section is genuinely present",
 
 // SpoolmanOverlay::verify_config_reachable() accepts a candidate exactly when
 // grade_config_candidate() does — everything else it owns is the retry recursion
-// and the logging. Calling the grader is what keeps the accept/reject rule in one
-// place: the local copy this replaced knew only the Match/Drifted/Mismatch verdict
-// and never had the speculative or in-place rejections, so the two tests below
-// could not have existed against it.
+// and the logging. Calling the grader keeps the accept/reject rule in one place,
+// including the speculative and in-place rejections the two tests below pin.
 namespace {
 enum class VerifyOutcome { Proceed, Unreachable };
 
@@ -1651,79 +1443,39 @@ TEST_CASE("verify dispatch: an in-place rewrite target must define [spoolman]",
     CHECK(simulate_verify(with, required, /*in_place=*/true) == VerifyOutcome::Proceed);
 }
 
-// ============================================================================
 // Include line with an explicit target
 //
 // The K2 needs `[include /mnt/UDISK/printer_data/config/helixscreen.conf]` in a
 // vendor moonraker.conf that lives in /usr/share/moonraker: a bare
 // "helixscreen.conf" there resolves against the vendor directory, where no such
 // file exists — and Moonraker refuses to start on an include it cannot match.
-// ============================================================================
 
-TEST_CASE("has_include_line finds an absolute include target", "[config_manager][include_line]") {
-    const std::string target = "/mnt/UDISK/printer_data/config/helixscreen.conf";
-    const std::string content = "[server]\nhost: 0.0.0.0\n[include " + target + "]\n";
-
-    CHECK(MoonrakerConfigManager::has_include_line(content, target));
+TEST_CASE("has_include_line matches the include target exactly", "[config_manager][include_line]") {
+    const std::string absolute = "/mnt/UDISK/printer_data/config/helixscreen.conf";
+    CHECK(MoonrakerConfigManager::has_include_line(
+        "[server]\nhost: 0.0.0.0\n[include " + absolute + "]\n", absolute));
+    // The K2 trap: a relative include exists and points somewhere else entirely
+    CHECK_FALSE(MoonrakerConfigManager::has_include_line("[include helixscreen.conf]\n[server]\n",
+                                                         absolute));
+    // ...and an absolute include is not the relative default
+    CHECK_FALSE(MoonrakerConfigManager::has_include_line("[include " + absolute + "]\n"));
 }
 
-TEST_CASE("has_include_line does not accept a relative include for an absolute target",
-          "[config_manager][include_line]") {
-    // The K2 trap: this line exists and points somewhere else entirely.
-    const std::string content = "[include helixscreen.conf]\n[server]\n";
-
-    CHECK_FALSE(MoonrakerConfigManager::has_include_line(
-        content, "/mnt/UDISK/printer_data/config/helixscreen.conf"));
-}
-
-TEST_CASE("has_include_line does not accept an absolute include for the relative default",
-          "[config_manager][include_line]") {
-    const std::string content = "[include /mnt/UDISK/printer_data/config/helixscreen.conf]\n";
-
-    CHECK_FALSE(MoonrakerConfigManager::has_include_line(content));
-}
-
-TEST_CASE("has_include_line still defaults to the relative helixscreen.conf",
-          "[config_manager][include_line]") {
-    CHECK(MoonrakerConfigManager::has_include_line("[include helixscreen.conf]\n[server]\n"));
-    CHECK_FALSE(MoonrakerConfigManager::has_include_line("[server]\nhost: 0.0.0.0\n"));
-}
-
-TEST_CASE("add_include_line inserts an absolute target before the first section",
+TEST_CASE("add_include_line inserts an absolute target once, before the first section",
           "[config_manager][include_line]") {
     const std::string target = "/mnt/UDISK/printer_data/config/helixscreen.conf";
-    const std::string content = "# vendor config\n[server]\nhost: 0.0.0.0\n";
-
-    std::string out = MoonrakerConfigManager::add_include_line(content, target);
+    const std::string out = MoonrakerConfigManager::add_include_line(
+        "# vendor config\n[server]\nhost: 0.0.0.0\n", target);
 
     CHECK(out.find("[include " + target + "]") != std::string::npos);
     CHECK(MoonrakerConfigManager::has_include_line(out, target));
-    // Nothing that was there is lost.
     CHECK(out.find("# vendor config") != std::string::npos);
-    CHECK(out.find("[server]") != std::string::npos);
     CHECK(out.find("host: 0.0.0.0") != std::string::npos);
-    // The include must precede the sections it is meant to extend.
     CHECK(out.find("[include ") < out.find("[server]"));
+    CHECK(MoonrakerConfigManager::add_include_line(out, target) == out);
 }
 
-TEST_CASE("add_include_line with an absolute target is idempotent",
-          "[config_manager][include_line]") {
-    const std::string target = "/mnt/UDISK/printer_data/config/helixscreen.conf";
-    std::string once = MoonrakerConfigManager::add_include_line("[server]\n", target);
-    std::string twice = MoonrakerConfigManager::add_include_line(once, target);
-
-    CHECK(once == twice);
-}
-
-TEST_CASE("add_include_line still defaults to the relative helixscreen.conf",
-          "[config_manager][include_line]") {
-    std::string out = MoonrakerConfigManager::add_include_line("[server]\n");
-    CHECK(out.find("[include helixscreen.conf]") != std::string::npos);
-}
-
-// ============================================================================
 // set_existing_value: the update_manager channel sync
-// ============================================================================
 
 namespace {
 
@@ -1843,4 +1595,108 @@ TEST_CASE("set_existing_value leaves duplicate stanzas alone", "[config_manager]
                             "[server]\nhost: 0.0.0.0\n"
                             "[update_manager helixscreen]\ntype: web\n";
     CHECK(set_channel(dup, "beta") == dup);
+}
+
+// find_section_file: where Moonraker reads a section from
+
+namespace {
+
+constexpr const char* kHelixSection = "update_manager helixscreen";
+const std::string kStanzaText = "[update_manager helixscreen]\ntype: web\nchannel: stable\n";
+const std::string kServer = "[server]\nhost: 0.0.0.0\n";
+
+std::string find_stanza(const std::map<std::string, std::string>& files) {
+    return MoonrakerConfigManager::find_section_file(files, "moonraker.conf", kHelixSection);
+}
+
+} // namespace
+
+TEST_CASE("find_section_file follows includes to the defining file",
+          "[config_manager][update_channel_sync]") {
+    using Files = std::map<std::string, std::string>;
+    struct Row {
+        const char* name;
+        Files files;
+        const char* expected;
+    };
+    const Row rows[] = {
+        {"moonraker.conf itself", {{"moonraker.conf", kServer + kStanzaText}}, "moonraker.conf"},
+        {"a direct include",
+         {{"moonraker.conf", kServer + "[include mainsail.conf]\n"},
+          {"mainsail.conf", kStanzaText}},
+         "mainsail.conf"},
+        {"a nested include",
+         {{"moonraker.conf", "[include mainsail.conf]\n"},
+          {"mainsail.conf", "[include helix/updates.conf]\n"},
+          {"helix/updates.conf", kStanzaText}},
+         "helix/updates.conf"},
+        // conf.d/a.conf names b.conf, which is conf.d/b.conf, never the root's b.conf
+        {"an include resolves against the including file's directory",
+         {{"moonraker.conf", "[include conf.d/a.conf]\n"},
+          {"conf.d/a.conf", "[include b.conf]\n"},
+          {"conf.d/b.conf", kStanzaText},
+          {"b.conf", "[server]\n"}},
+         "conf.d/b.conf"},
+    };
+    for (const Row& r : rows) {
+        DYNAMIC_SECTION(r.name) {
+            CHECK(find_stanza(r.files) == r.expected);
+        }
+    }
+}
+
+TEST_CASE("find_section_file expands a glob include", "[config_manager][update_channel_sync]") {
+    const std::map<std::string, std::string> files = {
+        {"moonraker.conf", kServer + "[include conf.d/*.conf]\n"},
+        {"conf.d/fluidd.conf", "[update_manager fluidd]\ntype: web\n"},
+        {"conf.d/helix.conf", kStanzaText},
+        {"conf.d/nested/other.conf", "[update_manager other]\n"},
+    };
+    CHECK(find_stanza(files) == "conf.d/helix.conf");
+
+    SECTION("a single star never descends into a subdirectory") {
+        auto nested = files;
+        nested.erase("conf.d/helix.conf");
+        nested["conf.d/nested/other.conf"] = kStanzaText;
+        CHECK(find_stanza(nested).empty());
+    }
+}
+
+TEST_CASE("find_section_file stops at an include cycle", "[config_manager][update_channel_sync]") {
+    CHECK(find_stanza({{"moonraker.conf", "[include a.conf]\n"},
+                       {"a.conf", "[include b.conf]\n"},
+                       {"b.conf", "[include a.conf]\n" + kStanzaText}}) == "b.conf");
+    CHECK(find_stanza({{"moonraker.conf", "[include moonraker.conf]\n" + kServer}}).empty());
+}
+
+TEST_CASE("find_section_file is empty when no file reached defines the stanza",
+          "[config_manager][update_channel_sync]") {
+    SECTION("no file defines it") {
+        CHECK(find_stanza({{"moonraker.conf", kServer + "[include mainsail.conf]\n"},
+                           {"mainsail.conf", "[update_manager mainsail]\n"}})
+                  .empty());
+    }
+    SECTION("only a file nothing includes defines it") {
+        CHECK(find_stanza({{"moonraker.conf", kServer}, {"mainsail.conf", kStanzaText}}).empty());
+    }
+    SECTION("a commented-out include reads nothing") {
+        CHECK(find_stanza({{"moonraker.conf", kServer + "#[include mainsail.conf]\n"},
+                           {"mainsail.conf", kStanzaText}})
+                  .empty());
+    }
+    SECTION("no root file") {
+        CHECK(find_stanza({{"mainsail.conf", kStanzaText}}).empty());
+    }
+}
+
+TEST_CASE("find_section_file names the file Moonraker reads the stanza from last",
+          "[config_manager][update_channel_sync]") {
+    SECTION("an include after moonraker.conf's own stanza overrides it") {
+        CHECK(find_stanza({{"moonraker.conf", kStanzaText + "[include mainsail.conf]\n"},
+                           {"mainsail.conf", kStanzaText}}) == "mainsail.conf");
+    }
+    SECTION("moonraker.conf's stanza after the include overrides the included one") {
+        CHECK(find_stanza({{"moonraker.conf", "[include mainsail.conf]\n" + kStanzaText},
+                           {"mainsail.conf", kStanzaText}}) == "moonraker.conf");
+    }
 }

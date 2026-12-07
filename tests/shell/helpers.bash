@@ -2,6 +2,12 @@
 # Shared test helpers for bats tests
 # Source this from setup() in each .bats file
 
+# A test of test-host-run.sh must not re-exec it under the real caffeinate.
+export HELIX_TEST_AWAKE=1
+
+# Stubbed ssh runs test-host-run.sh's load check here, on a machine that may be busy.
+export HELIX_TEST_MAX_LOAD=0
+
 # Stub out logging functions (not available outside installer)
 log_info() { :; }
 log_warn() { :; }
@@ -13,11 +19,47 @@ export -f log_info log_warn log_error log_success log_note
 # assert on its text, so they run verbose unless a test unsets this.
 export HELIX_INSTALL_VERBOSE=1
 
-# Ensure BATS_TEST_TMPDIR exists (added in bats 1.4.1, Ubuntu 22.04 ships 1.2.1)
-# Each bats test runs in a subshell, so this creates a fresh dir per test.
-if [ -z "$BATS_TEST_TMPDIR" ]; then
-    BATS_TEST_TMPDIR=$(mktemp -d "${BATS_TMPDIR:-/tmp}/bats-test-XXXXXX")
+# Ensure BATS_TEST_TMPDIR exists (added in bats 1.4.1, Ubuntu 22.04 ships 1.2.1).
+# There a file-level load runs before BATS_TEST_NAME is set, a load in a test body runs
+# after it, and the export reaches the next test. So a load with no name starts a new
+# test, and a load with a name keeps its own test's dir and claims an unclaimed one.
+# A dir made here is named for the bats process that owns it (bats-test-<pid>-*),
+# and bats removes none of them: the previous test's dir goes when the next test
+# starts, and the first fill in a process sweeps the dirs of owners that are gone.
+# A dead-looking owner's dir is kept until it is an hour old: a run in another
+# pid namespace sharing this /tmp would otherwise lose its live dirs.
+_helix_sweep_bats_tmpdirs() {
+    local d owner
+    for d in "${BATS_TMPDIR:-/tmp}"/bats-test-[0-9]*-*; do
+        [ -d "$d" ] || continue
+        owner=${d##*/bats-test-}
+        owner=${owner%%-*}
+        case $owner in '' | *[!0-9]*) continue ;; esac
+        kill -0 "$owner" 2>/dev/null && continue
+        [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] && rm -rf -- "$d"
+    done
+}
+if [ -z "$BATS_TEST_TMPDIR" ] || { [ -n "$HELIX_BATS_TMPDIR_FILLED" ] &&
+    { [ -z "$BATS_TEST_NAME" ] ||
+        { [ -n "$HELIX_BATS_TMPDIR_TEST" ] && [ "$HELIX_BATS_TMPDIR_TEST" != "$BATS_TEST_NAME" ]; }; }; }; then
+    if [ -n "$HELIX_BATS_TMPDIR_FILLED" ] && [ -n "$BATS_TEST_TMPDIR" ]; then
+        case $BATS_TEST_TMPDIR in "${BATS_TMPDIR:-/tmp}"/bats-test-$$-*) rm -rf -- "$BATS_TEST_TMPDIR" ;; esac
+    fi
+    if [ "$HELIX_BATS_TMPDIR_SWEPT" != "$$" ]; then
+        _helix_sweep_bats_tmpdirs
+        export HELIX_BATS_TMPDIR_SWEPT=$$
+    fi
+    BATS_TEST_TMPDIR=$(mktemp -d "${BATS_TMPDIR:-/tmp}/bats-test-$$-XXXXXX")
+    export HELIX_BATS_TMPDIR_FILLED=1
 fi
+[ -z "$HELIX_BATS_TMPDIR_FILLED" ] || export HELIX_BATS_TMPDIR_TEST="$BATS_TEST_NAME"
+export BATS_TEST_TMPDIR
+
+# helix-claim treats two claims carrying one session id as one owner. A suite
+# run from inside a session would otherwise make every claim a test takes the
+# same owner, and each "another session holds it" case would pass the take. A
+# test that needs a session id sets it on the command.
+unset HELIX_SESSION_ID CLAUDE_CODE_SESSION_ID
 
 # Where the installer writes systemd drop-ins. A test run as root (the CI and
 # zeus containers) would otherwise write into the real /etc/systemd/system.
@@ -147,6 +189,117 @@ $body
 MOCK_EOF
     chmod +x "$BATS_TEST_TMPDIR/bin/$cmd"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+}
+
+# A clock for code that waits by `date +%s` or by /proc/uptime (read from
+# HELIX_UPTIME_FILE, which this exports), with sleep mocked: `sleep N` moves
+# it N seconds and both read it, so a wait of minutes runs at once. Every
+# other date call reaches the real date. $1, when set, is shell run after each
+# tick with the new time in $now (a process that exits at a given second). The
+# clock file is $BATS_TEST_TMPDIR/clock, starting at 1000.
+mock_fake_clock() {
+    local clock="$BATS_TEST_TMPDIR/clock" real_date
+    real_date=$(command -v date)
+    [ "$real_date" != "$BATS_TEST_TMPDIR/bin/date" ] || real_date=/bin/date
+    echo 1000 > "$clock"
+    export HELIX_UPTIME_FILE="$clock"
+    mock_command_script "sleep" "now=\$((\$(cat '$clock') + \${1%%.*}))
+echo \"\$now\" > '$clock'
+${1:-}"
+    mock_command_script "date" "[ \"\$*\" = +%s ] && exec cat '$clock'
+exec '$real_date' \"\$@\""
+}
+
+# A curl proper that stands in for Moonraker's HTTP API, its state held in
+# files under $1: up (it answers at all), auth (every request is answered
+# 401), print_state (print_stats.state, default standby), version (what
+# /server/helix/status reports; without it a 404), new_version (the version a
+# service restart loads, and an in-place restart when none is loaded yet),
+# inert (a service restart is answered 200 and does nothing, as Moonraker
+# does when its service manager cannot act), refuse (every POST is answered
+# 403), system_info
+# (the body of /machine/system_info; without it one Moonraker running as the
+# "moonraker" service). An accepted
+# restart makes the next request go unanswered, as Moonraker does while it
+# restarts. Every request is logged to $1/log as "METHOD URL".
+# Starts up and idle, with the fake clock (mock_fake_clock) running.
+mock_moonraker_http() {
+    local d="$1"
+    mkdir -p "$d"
+    : > "$d/up"
+    local body
+    body="d='$d'
+$(cat <<'MOCK'
+case "$1" in --version) echo 'curl 8.5.0 (x86_64-pc-linux-gnu)'; exit 0 ;; esac
+method=GET url='' fmt='' fail=''
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -X) method=$2; shift ;;
+        -w) fmt=$2; shift ;;
+        --max-time | --connect-timeout | -o | -A | -m) shift ;;
+        -*f*) fail=1 ;;
+        -*) ;;
+        *) url=$1 ;;
+    esac
+    shift
+done
+printf '%s %s\n' "$method" "$url" >> "$d/log"
+if [ -e "$d/bounce" ]; then
+    # The file holds how many more requests go unanswered; empty means one.
+    left=$(cat "$d/bounce")
+    left=$((${left:-1} - 1))
+    if [ "$left" -gt 0 ]; then echo "$left" > "$d/bounce"; else rm -f "$d/bounce"; fi
+    [ -z "$fmt" ] || printf '\n000'
+    exit 7
+fi
+if [ ! -e "$d/up" ]; then
+    [ -z "$fmt" ] || printf '\n000'
+    exit 7
+fi
+code=200 out='{"result":{}}'
+if [ -e "$d/auth" ]; then
+    code=401 out=''
+elif [ "$method" = POST ]; then
+    if [ -e "$d/refuse" ]; then
+        code=403 out=''
+    else
+        out='{"result":"ok"}'
+        case "$url" in
+            */machine/services/restart*)
+                if [ ! -e "$d/inert" ]; then
+                    # A new process is a while coming up: quiet for two probes.
+                    echo 2 > "$d/bounce"
+                    [ ! -e "$d/new_version" ] || cp "$d/new_version" "$d/version"
+                fi ;;
+            */server/restart)
+                : > "$d/bounce"
+                [ -e "$d/version" ] || [ ! -e "$d/new_version" ] || cp "$d/new_version" "$d/version" ;;
+        esac
+    fi
+else
+    case "$url" in
+        */server/helix/status)
+            if [ -e "$d/version" ]; then
+                out="{\"result\":{\"enabled\":true,\"version\":\"$(cat "$d/version")\"}}"
+            else
+                code=404 out=''
+            fi ;;
+        *print_stats*)
+            out="{\"result\":{\"status\":{\"print_stats\":{\"state\":\"$(cat "$d/print_state" 2>/dev/null || echo standby)\"}}}}" ;;
+        */server/info) out='{"result":{"klippy_state":"ready","components":["file_manager"]}}' ;;
+        */machine/system_info)
+            out=$(cat "$d/system_info" 2>/dev/null ||
+                echo '{"result":{"system_info":{"provider":"systemd_dbus","available_services":["klipper","moonraker"],"instance_ids":{"moonraker":"moonraker","klipper":"klipper"}}}}') ;;
+    esac
+fi
+printf '%s' "$out"
+[ -z "$fmt" ] || printf '\n%s' "$code"
+[ -z "$fail" ] || [ "$code" -lt 400 ] || exit 22
+exit 0
+MOCK
+)"
+    mock_command_script "curl" "$body"
+    mock_fake_clock
 }
 
 # Create temp directory structure mimicking a Pi system
@@ -306,6 +459,19 @@ last_line() {
 # other shell syntax, and `refute_grep` for the common file case (it dumps the
 # file on failure, which is usually what you want to see).
 # ---------------------------------------------------------------------------
+
+# Stop bats tracking the current line, for a file whose tests run installer or
+# launcher code in-process. bats records every simple command through a DEBUG
+# trap that bash inherits into each function (set -T); that costs about 1 ms a
+# command, a third or more of such a file's time. A failing assertion still
+# fails its test, but bats names this function as the place it failed; rerun
+# with HELIX_BATS_TRAP=1, which keeps the trap, to see the failing line. Call
+# right after `load helpers` in setup().
+skip_line_tracking() {
+    [ "${HELIX_BATS_TRAP:-0}" = 1 ] && return 0
+    trap - DEBUG
+    set +T
+}
 
 # Abort the current test with a message. bats-core does not ship `fail` (it
 # comes from the optional bats-assert library), so a test body calling it dies
@@ -538,6 +704,14 @@ helix_app_lock_acquire() {
     done
 }
 
+# Skip unless the app binary at $1 is built. The Shell Tests CI job never
+# builds it, so build.yml's compile job runs every file that calls this against
+# the binary it just linked. A file that skips on a missing app any other way
+# runs in neither job, which scripts/code_lint.sh refuses.
+require_app() {
+    [ -x "$1" ] || skip "helix-screen not built (run 'make -j')"
+}
+
 # Give the shared app lock back. Safe to call from a file-level teardown that
 # runs after tests which never took it, and it drops only a lock this process
 # still owns, so a stale-breaker that already handed it on is not disturbed.
@@ -548,6 +722,27 @@ helix_app_lock_release() {
     [ "$owner" = "$$" ] && rm -rf "$HELIX_APP_LOCK_DIR"
     HELIX_APP_LOCK_HELD=""
     return 0
+}
+
+# A stand-in for another process holding a flock: takes <lock file> on fd 9,
+# writes <holder format> into it (its %s is the test's pid), touches
+# <ready marker> and holds the lock until killed. Prints the holder's pid.
+#
+# Killing that pid releases the lock and ends the holder's sleep with it.
+# Neither keeps bats' output fd 3 open, which bats waits on before it ends
+# the file, so a holder never adds its sleep to the file's run time.
+hold_flock() { # <lock file> <ready marker> <holder format>
+    (
+        exec 9>>"$1"
+        flock 9
+        # shellcheck disable=SC2059
+        printf "$3\n" "$$" >&9
+        sleep 30 9>&- &
+        trap 'kill $! 2>/dev/null; exit 0' TERM
+        touch "$2"
+        wait
+    ) >/dev/null 2>&1 3>&- &
+    echo $!
 }
 
 # A SUDO stand-in that runs everything for real except an rm outside $1.
@@ -624,4 +819,111 @@ platform_branch() {
         inside && /\[ "\$platform" = "/ && /\]; then/ { inside = 0 }
         inside
     ' "$script"
+}
+
+# ---------------------------------------------------------------------------
+# make, kept out of the tree under test.
+#
+# setup_suite blocks a make whose directory is the tree (it races a gate's own
+# lanes, and even a dry run writes there), so a test that needs the real
+# Makefile runs it here instead.
+
+# Prints this file's stand-in for the repo: every top-level entry symlinked,
+# except build/, which is its own and starts empty, .git, left out so nothing
+# reaches the tree's index through it, and .fonts.stamp, copied with its mtime
+# so the fonts read as current exactly when they do in the tree.
+#
+# It is safe for parsing, for print-style targets, and for recipes that write
+# only under build/ or to paths the test overrides. Everything else is a plain
+# link a recipe writes straight through into the tree: compile_commands.json,
+# src/ (the default TRANS_GEN_DIR), .venv, assets/.
+#
+# Built beside its final name and published with one symlink creation, so
+# tests running in parallel in one file see either no tree or a whole one.
+# What it prints is the physical path, which is what pwd -P and make report.
+scratch_tree() {
+    local link="$BATS_FILE_TMPDIR/scratch-tree" root e tmp
+    if [ ! -L "$link" ]; then
+        root="${HELIX_TEST_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}"
+        tmp="$(mktemp -d "$BATS_FILE_TMPDIR/scratch-tree.XXXXXX")"
+        mkdir "$tmp/build"
+        for e in "$root"/* "$root"/.[!.]*; do
+            case "${e##*/}" in
+                build | .git | .worktrees) continue ;;
+                .fonts.stamp) cp -p "$e" "$tmp/" ;;
+                *) ln -s "$e" "$tmp/${e##*/}" ;;
+            esac
+        done
+        ln -sn "$tmp" "$link" 2>/dev/null || rm -rf "$tmp"
+    fi
+    (cd "$link" && pwd -P)
+}
+
+# scratch_make [make args...]: make in scratch_tree.
+scratch_make() {
+    make -C "$(scratch_tree)" --no-print-directory "$@"
+}
+
+# A PATH with no jobpool on it, for a test of a box that never installed one.
+# The sandbox's own directory holds a jobpool blocker, so it is swapped, in
+# place, for a copy of the sandbox without that one entry: the make guard and
+# every other blocker stay on PATH.
+path_without_jobpool() {
+    local d p="" keep="$BATS_TEST_TMPDIR/sandbox-no-jobpool" f
+    if [ -n "${HELIX_TEST_SANDBOX_BIN:-}" ] && [ ! -d "$keep" ]; then
+        mkdir -p "$keep"
+        for f in "$HELIX_TEST_SANDBOX_BIN"/*; do
+            [ "${f##*/}" = jobpool ] || ln -s "$f" "$keep/${f##*/}"
+        done
+    fi
+    local IFS=:
+    for d in $PATH; do
+        if [ -n "${HELIX_TEST_SANDBOX_BIN:-}" ] && [ "$d" = "$HELIX_TEST_SANDBOX_BIN" ]; then
+            d=$keep
+        elif [ -e "$d/jobpool" ]; then
+            continue
+        fi
+        p=${p:+$p:}$d
+    done
+    printf '%s' "$p"
+}
+
+# make_db [make args...]: the Makefile's database, parsed in scratch_tree. The
+# goal is `help`, whose recipe only echoes: with no goal a dry run walks `all`,
+# whose recipe names $(MAKE) and so really runs.
+make_db() {
+    scratch_make -pn help "$@" 2>/dev/null
+}
+
+# mk_fragment <mk file> <first-line-regex> <target>: the lines of <mk file>
+# from the first match through <target>'s recipe.
+mk_fragment() {
+    awk -v first="$2" -v tgt="^$3:" '
+        $0 ~ first { on = 1 }
+        on { print }
+        on && $0 ~ tgt { intgt = 1; next }
+        intgt && /^$/ { exit }' "$1"
+}
+
+# run_mk_fragment <mk file> <first-line-regex> <target> [make args...]: runs
+# make on that fragment alone, as a scratch Makefile under BATS_TEST_TMPDIR,
+# so a recipe is checked without the rest of the build.
+run_mk_fragment() {
+    local dir="$BATS_TEST_TMPDIR/mkfrag"
+    mkdir -p "$dir"
+    { printf 'ECHO := @echo\nQ := @\n'; mk_fragment "$1" "$2" "$3"; } >"$dir/Makefile"
+    grep -q "^$3:" "$dir/Makefile" || { echo "no $3 recipe in the fragment" >&2; return 1; }
+    shift 3
+    (cd "$dir" && make --no-print-directory -f Makefile "$@")
+}
+
+# Create a git repository whose root sits below a `.worktrees/` directory, the
+# way every worktree of this repo does, and print its path. A whole-tree gate
+# run from there must still see the repository's own files; a `.worktrees/`
+# nested INSIDE it is a peer's tree and stays skipped.
+make_worktree_root() {
+    local root="$BATS_TEST_TMPDIR/main/.worktrees/peer"
+    mkdir -p "$root/ui_xml"
+    git -C "$root" init -q
+    printf '%s\n' "$root"
 }

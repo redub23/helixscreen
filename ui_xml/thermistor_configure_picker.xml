@@ -7,11 +7,19 @@
     <!-- Card positioned and height-capped by ContextMenu. The rows apply live,
          so the header offers Done rather than an X. -->
     <context_menu_card title="Select Sensors" close_icon="check" close_text="Done" scrollable="true">
-      <!-- Sensor rows populated dynamically by C++ -->
+      <!-- One checkbox row per sensor, bound to the thermistor_cfg_<i>_* subjects -->
       <lv_obj name="sensor_list"
               width="100%" height="content" flex_flow="column" style_pad_all="#space_xs" style_pad_gap="0"
-              scrollable="true"/>
-      <!-- Separates the sensor list from the icon title and grid C++ appends below -->
+              scrollable="true">
+        <repeat count="thermistor_cfg_rows">
+          <thermistor_picker_row prefix="thermistor_cfg" index="${i}" checkbox_hidden="false"/>
+        </repeat>
+      </lv_obj>
+      <divider_horizontal color="#text_muted" opacity="38" clickable="false" event_bubble="true"/>
+      <unit_text_row value_subject="thermistor_cfg_unit"
+                     custom_subject="thermistor_cfg_unit_custom" row_callback="thermistor_unit_row_cb"
+                     reset_callback="thermistor_unit_reset_cb"/>
+      <!-- Separates the unit row from the icon title and grid C++ appends below -->
       <divider_horizontal color="#text_muted" opacity="38" clickable="false" event_bubble="true"/>
     </context_menu_card>
   </view>

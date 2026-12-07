@@ -5,9 +5,9 @@
 
 #include "ui_ams_context_menu.h"
 #include "ui_bypass_toggle_controller.h"
-#include "ui_observer_guard.h"
 #include "ui_widget_ref.h"
 
+#include "core/observer_guard.h"
 #include "src/ui/panel_widgets/tiled_panel_widget.h"
 
 #include <memory>
@@ -16,7 +16,8 @@ namespace helix {
 
 /// Home-panel Bypass tile. Pure renderer: state comes from the ams_bypass_* /
 /// print_active / ams_external_spool_* subjects; the only C++ behavior is the
-/// click and the dynamic color of the external-spool dot (XML styles cannot
+/// click, the sizing (the spool row is measured only while bypass is engaged)
+/// and the dynamic color of the external-spool dot (XML styles cannot
 /// bind non-constant colors).
 ///
 /// The click opens the external-spool context menu rather than toggling
@@ -46,6 +47,8 @@ class BypassWidget : public TiledPanelWidget {
     std::unique_ptr<helix::ui::AmsContextMenu> context_menu_;
     // External-spool color observer guard (reset in detach()).
     ObserverGuard spool_color_observer_;
+    /// Re-measures the tile when the spool row under its caption comes or goes.
+    ObserverGuard bypass_active_observer_;
 
     void handle_click();
 };

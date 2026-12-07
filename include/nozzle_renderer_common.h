@@ -39,7 +39,7 @@ inline lv_color_t nr_lighten(lv_color_t c, uint8_t amt) {
 /// @param factor Blend factor 0.0-1.0
 /// @return Blended color
 inline lv_color_t nr_blend(lv_color_t c1, lv_color_t c2, float factor) {
-    factor = LV_CLAMP(factor, 0.0f, 1.0f);
+    factor = LV_CLAMP(0.0f, factor, 1.0f);
     return lv_color_make((uint8_t)(c1.red + (c2.red - c1.red) * factor),
                          (uint8_t)(c1.green + (c2.green - c1.green) * factor),
                          (uint8_t)(c1.blue + (c2.blue - c1.blue) * factor));
@@ -185,6 +185,16 @@ void nr_draw_tinted_tip(lv_layer_t* layer, int32_t cx, int32_t top_y, int32_t to
 void nr_draw_filament_tip(lv_layer_t* layer, int32_t cx, int32_t top_y, int32_t top_width,
                           int32_t bottom_width, int32_t height, std::optional<lv_color_t> filament,
                           lv_opa_t opa);
+
+/// @brief Draw a round cooling-fan duct: bezel ring, dark opening, hub, highlight
+/// @param front_mid Body color the bezel is lightened from
+/// @param front_light Body color the highlight is lightened from
+/// @param metal_base Body color the opening and hub are darkened from
+/// @param opa Opacity of the opening and hub; the bezel and highlight stay opaque
+/// @param blade_hints Add faint cross lines over the opening
+void nr_draw_fan_ring(lv_layer_t* layer, int32_t fan_cx, int32_t fan_cy, int32_t fan_radius,
+                      lv_color_t front_mid, lv_color_t front_light, lv_color_t metal_base,
+                      lv_opa_t opa, bool blade_hints = false);
 
 } // namespace helix
 

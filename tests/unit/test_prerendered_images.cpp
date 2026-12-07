@@ -13,6 +13,7 @@
 #include "../../include/lvgl_image_writer.h"
 #include "../../include/prerendered_images.h"
 #include "../../include/printer_image_manager.h"
+#include "helix_fs.h"
 
 #include <array>
 #include <cstdint>
@@ -257,9 +258,9 @@ TEST_CASE("Prerendered image edge cases", "[assets][edge]") {
 //   bytes 4-7: compressed size
 //   bytes 8-11: decompressed size
 
-static constexpr uint8_t LVGL_MAGIC = 0x19;
-static constexpr uint16_t LVGL_FLAG_COMPRESSED = 0x08;
-static constexpr uint32_t LVGL_COMPRESS_LZ4 = 2;
+static constexpr uint8_t kLvglMagic = 0x19;
+static constexpr uint16_t kLvglFlagCompressed = 0x08;
+static constexpr uint32_t kLvglCompressLz4 = 2;
 
 struct LvglBinHeader {
     uint8_t magic;
@@ -286,7 +287,7 @@ static bool read_bin_header(const std::string& path, LvglBinHeader& hdr, LvglCom
     if (!f.good())
         return false;
 
-    if (hdr.flags & LVGL_FLAG_COMPRESSED) {
+    if (hdr.flags & kLvglFlagCompressed) {
         f.read(reinterpret_cast<char*>(&comp), sizeof(comp));
         if (!f.good())
             return false;
@@ -316,16 +317,16 @@ TEST_CASE("LZ4-compressed prerendered images have valid headers", "[assets][lz4]
             LvglCompressBlock comp{};
             INFO("File: " << entry.path().filename().string());
             REQUIRE(read_bin_header(entry.path().string(), hdr, comp));
-            REQUIRE(hdr.magic == LVGL_MAGIC);
+            REQUIRE(hdr.magic == kLvglMagic);
 
-            if ((hdr.flags & LVGL_FLAG_COMPRESSED) == 0) {
+            if ((hdr.flags & kLvglFlagCompressed) == 0) {
                 // Stale or regenerated-without-compression file; warn but don't fail
                 WARN("Uncompressed .bin (stale build artifact?): "
                      << entry.path().filename().string());
                 continue;
             }
 
-            REQUIRE(comp.method == LVGL_COMPRESS_LZ4);
+            REQUIRE(comp.method == kLvglCompressLz4);
             REQUIRE(comp.compressed_size > 0);
             REQUIRE(comp.decompressed_size > comp.compressed_size);
             REQUIRE(hdr.w > 0);
@@ -351,16 +352,16 @@ TEST_CASE("LZ4-compressed prerendered images have valid headers", "[assets][lz4]
             LvglCompressBlock comp{};
             INFO("File: " << entry.path().filename().string());
             REQUIRE(read_bin_header(entry.path().string(), hdr, comp));
-            REQUIRE(hdr.magic == LVGL_MAGIC);
+            REQUIRE(hdr.magic == kLvglMagic);
 
-            if ((hdr.flags & LVGL_FLAG_COMPRESSED) == 0) {
+            if ((hdr.flags & kLvglFlagCompressed) == 0) {
                 // Stale or regenerated-without-compression file; warn but don't fail
                 WARN("Uncompressed .bin (stale build artifact?): "
                      << entry.path().filename().string());
                 continue;
             }
 
-            REQUIRE(comp.method == LVGL_COMPRESS_LZ4);
+            REQUIRE(comp.method == kLvglCompressLz4);
             REQUIRE(comp.compressed_size > 0);
             REQUIRE(comp.decompressed_size > comp.compressed_size);
             checked++;
@@ -578,8 +579,20 @@ TEST_CASE("Printer cache names carry libstdc++'s file_clock tick count", "[asset
         std::ofstream out(src, std::ios::binary);
         out << "twelve bytes";
     }
-    const auto ticks = std::filesystem::last_write_time(src).time_since_epoch().count();
-    const std::string expected = "-" + std::to_string(static_cast<unsigned long long>(ticks)) +
+    // Unix nanoseconds shifted to libstdc++'s file_clock epoch (2174-01-01). The shift is
+    // fixed by the on-disk naming, not by whichever std library builds the test: libc++'s
+    // file_clock counts from the Unix epoch, so std::filesystem's own tick count differs there.
+    constexpr long long kLibstdcxxEpochDiffNs = 6'437'664'000LL * 1'000'000'000LL;
+    const auto unix_ns = helix::fs::mtime_ns(src);
+    REQUIRE(unix_ns.has_value());
+    const long long libstdcxx_ticks = *unix_ns - kLibstdcxxEpochDiffNs;
+#if defined(_GLIBCXX_RELEASE)
+    // Where the build's std library is libstdc++, its own clock must agree with the shift.
+    CHECK(static_cast<long long>(
+              std::filesystem::last_write_time(src).time_since_epoch().count()) == libstdcxx_ticks);
+#endif
+    const std::string expected = "-" +
+                                 std::to_string(static_cast<unsigned long long>(libstdcxx_ticks)) +
                                  "-" + std::to_string(std::filesystem::file_size(src)) + ".bin";
 
     const std::string name = get_cached_printer_image_path(src, 10, 10);

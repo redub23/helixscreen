@@ -2,17 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h"
-
+#include "core/observer_guard.h"
 #include "print_job_ref.h"
 #include "print_lifecycle_state.h"
 
 #include <string>
 
-// Forward declarations
+namespace helix {
 class IMoonrakerAPI;
 
-namespace helix {
+/// Whether the print status screen is on the navigation stack. The UI installs
+/// it; with none installed the user counts as not watching.
+using PrintStatusShownQuery = bool (*)();
+
+/// Install @p query and return the previous one. Not synchronized: the UI installs
+/// it during static initialization, before any print can end.
+PrintStatusShownQuery set_print_status_shown_query(PrintStatusShownQuery query);
 
 /**
  * @brief Initialize print completion notification system
@@ -47,13 +52,12 @@ ObserverGuard init_preparing_exit_observer();
  *    terminal value when the phase clears. The preparing-exit observer cannot
  *    cover it either: the preparing job was retired as `Confirmed` the moment
  *    the printer took the job. Without this, a Klipper fault in `PRINT_START` or
- *    a cancel during a long bed mesh was reported by nothing at all.
+ *    a cancel during a long bed mesh is reported by nothing at all.
  *
  *  - A HOST-side block that is abandoned also derives `Preparing` -> terminal,
  *    but from the PREVIOUS job's stale `print_stats` value. `begin_preparing()`
  *    clears `print_outcome`, so that case reads NONE and is correctly silent -
  *    otherwise abandoning a start would announce the last print's completion.
- *    That is the stale-badge report this module's branch began with.
  *
  * @param outcome PrinterState's `print_outcome`, i.e. whether a terminal state
  *                was actually recorded for THIS attempt.
@@ -76,6 +80,15 @@ bool should_notify_print_ended(PrintState prev, PrintState current, PrintOutcome
  * result away before it had been read.
  */
 [[nodiscard]] bool started_new_job(PrintState lifecycle);
+
+/**
+ * @brief Is @p prev -> @p current the moment a new job begins?
+ *
+ * The edge into Preparing or Printing from a lifecycle with no job running
+ * (Idle or a terminal state). Preparing -> Printing and Paused -> Printing
+ * continue the same job, so anything raised during it still belongs to it.
+ */
+[[nodiscard]] bool began_new_job(PrintState prev, PrintState current);
 
 /**
  * @brief What to do when a job stops being prepared
@@ -102,32 +115,10 @@ struct PreparingExitAction {
 PreparingExitAction decide_preparing_exit_action(PreparingExit reason);
 
 /**
- * @brief Rendered stat strings for the print-completion modal
+ * @brief Clean up stale staged copies on startup
  *
- * Optional fields are empty when the underlying value is unknown; the modal
- * binds their visibility off that.
- */
-struct CompletionStats {
-    std::string duration;
-    std::string estimate;
-    std::string layers;
-    std::string filament;
-};
-
-/**
- * @brief Build the completion modal's stat strings
- *
- * Pure: no subjects, no LVGL objects. Every value routes through the shared
- * formatters in ui_format_utils so the modal cannot disagree with the rest of
- * the UI about how a layer count or a filament length reads.
- */
-CompletionStats build_completion_stats(int duration_secs, int estimated_secs, int total_layers,
-                                       int filament_mm);
-
-/**
- * @brief Clean up stale .helix_temp files on startup
- *
- * Deletes all files in the .helix_temp directory on Moonraker.
+ * Deletes all files in every staging directory on Moonraker
+ * (gcode::staging_dirs(): .helix_temp and helix_staging).
  * These are temp files created when modifying G-code for prints.
  * Should be called after Moonraker connection is established.
  *

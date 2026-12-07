@@ -36,7 +36,7 @@ class TimelapseSettingsOverlay : public OverlayBase {
      * @brief Construct TimelapseSettingsOverlay
      * @param api Pointer to IMoonrakerAPI (may be nullptr in test mode)
      */
-    explicit TimelapseSettingsOverlay(IMoonrakerAPI* api);
+    explicit TimelapseSettingsOverlay(helix::IMoonrakerAPI* api);
 
     [[nodiscard]] const char* get_name() const override {
         return "Timelapse Settings";
@@ -44,7 +44,11 @@ class TimelapseSettingsOverlay : public OverlayBase {
     [[nodiscard]] const char* xml_component() const override {
         return "timelapse_settings_overlay";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
+    void init_subjects() override;
     lv_obj_t* create(lv_obj_t* parent) override;
     void register_callbacks() override;
     void on_activate() override;
@@ -61,9 +65,16 @@ class TimelapseSettingsOverlay : public OverlayBase {
      * @brief Update IMoonrakerAPI pointer
      * @param api New API pointer (may be nullptr)
      */
-    void set_api(IMoonrakerAPI* api) {
+    void set_api(helix::IMoonrakerAPI* api) {
         api_ = api;
     }
+
+    /**
+     * @brief Update settings to Moonraker
+     *
+     * A successful save also refreshes the printer's global timelapse setting.
+     */
+    void save_settings();
 
   private:
     /**
@@ -71,10 +82,8 @@ class TimelapseSettingsOverlay : public OverlayBase {
      */
     void fetch_settings();
 
-    /**
-     * @brief Update settings to Moonraker
-     */
-    void save_settings();
+    /// Show the timelapse macro card when Klipper lacks TIMELAPSE_TAKE_FRAME
+    void refresh_macro_card();
 
     /**
      * @brief Update mode info text based on current selection
@@ -86,7 +95,7 @@ class TimelapseSettingsOverlay : public OverlayBase {
     // === Injected Dependencies ===
     //
 
-    IMoonrakerAPI* api_;
+    helix::IMoonrakerAPI* api_;
 
     // Current settings (loaded from API)
     TimelapseSettings current_settings_;
@@ -99,9 +108,17 @@ class TimelapseSettingsOverlay : public OverlayBase {
     lv_obj_t* framerate_dropdown_ = nullptr;
     lv_obj_t* autorender_switch_ = nullptr;
 
+    void on_ui_destroyed() override {
+        enable_switch_ = nullptr;
+        mode_dropdown_ = nullptr;
+        mode_info_text_ = nullptr;
+        framerate_dropdown_ = nullptr;
+        autorender_switch_ = nullptr;
+    }
+
     // Framerate values for dropdown index mapping
-    static constexpr int FRAMERATE_VALUES[] = {15, 24, 30, 60};
-    static constexpr int FRAMERATE_COUNT = 4;
+    static constexpr int kFramerateValues[] = {15, 24, 30, 60};
+    static constexpr int kFramerateCount = 4;
 
     /**
      * @brief Convert framerate value to dropdown index
@@ -116,7 +133,7 @@ class TimelapseSettingsOverlay : public OverlayBase {
 
 // Global accessor
 TimelapseSettingsOverlay& get_global_timelapse_settings();
-void init_global_timelapse_settings(IMoonrakerAPI* api);
+void init_global_timelapse_settings(helix::IMoonrakerAPI* api);
 
 /// Open the timelapse settings overlay (lazy-creates if needed)
 void open_timelapse_settings();

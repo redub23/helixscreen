@@ -25,7 +25,7 @@ struct Pattern {
 // Every pattern literal the tree hands std::regex, with its icase flag.
 const std::vector<Pattern> kSourcePatterns = {
     {R"re(Prob(?:ing (?:mesh )?point|e point) (\d+)[/\s]+(?:of\s+)?(\d+))re", false},
-    {R"re(Adapted probe count:\s*(\d+)\s*,\s*(\d+))re", false},
+    {R"re(Adapted probe count:\s*\(?\s*(\d+)\s*,\s*(\d+))re", false},
     {R"re(probe at (?:x:\s*)?(-?\d+(?:\.\d+)?)[,\s]+(?:y:\s*)?(-?\d+(?:\.\d+)?)\s+is z=)re", false},
     {R"re("rotate"\s*:\s*(\d+))re", false},
     {R"re(sample:(\d+)\s+pwm:[\d.]+\s+asymmetry:[\d.]+\s+tolerance:(\S+))re", false},
@@ -111,6 +111,7 @@ const std::vector<std::string> kCorpus = {
     "Probe point 12 of 49",
     "Probing mesh point 7 / 16",
     "Adapted probe count: 5, 5",
+    "// Adapted probe count: (7,7)",
     "probe at 120.000,130.500 is z=0.012500",
     "probe at x: -5.5, y: 10 is z=1.2",
     R"({"rotate": 180, "brightness": 55, "dark_mode": true, "auto_restart_sec": 30})",
@@ -214,29 +215,58 @@ const std::vector<std::string> kCorpus = {
     "\r\n",
 };
 
-void require_same(const Pattern& p, const std::string& input) {
+std::string iterator_disagreement(const std::string& where,
+                                  const std::vector<std::pair<size_t, std::string>>& helix_matches,
+                                  const std::vector<std::pair<size_t, std::string>>& std_matches);
+
+/// How helix::Regex and std::regex disagree on `input`, the pattern and the
+/// input first; empty when they agree on everything this file compares.
+std::string disagreement(const Pattern& p, const std::string& input) {
+    const std::string where =
+        "pattern: " + p.text + (p.icase ? " (icase)" : "") + "\ninput: " + input + "\n";
     std::regex sr(p.text, p.icase ? std::regex::icase : std::regex::ECMAScript);
     Regex hr(p.text, p.icase ? Regex::ICase : Regex::None);
-    INFO("pattern: " << p.text << (p.icase ? " (icase)" : "") << "\ninput: " << input);
-    REQUIRE(hr.ok());
-    REQUIRE(hr.mark_count() == sr.mark_count());
+    if (!hr.ok()) {
+        return where + "helix::Regex rejects the pattern";
+    }
+    if (hr.mark_count() != sr.mark_count()) {
+        return where + "mark count: " + std::to_string(hr.mark_count()) + " against " +
+               std::to_string(sr.mark_count());
+    }
 
     std::smatch sm;
     RegexMatch hm;
     const bool s_found = std::regex_search(input, sm, sr);
-    REQUIRE(helix::regex_search(input, hm, hr) == s_found);
+    const bool h_found = helix::regex_search(input, hm, hr);
+    if (h_found != s_found) {
+        return where + "regex_search: helix " + (h_found ? "found" : "found nothing") + ", std " +
+               (s_found ? "found" : "found nothing");
+    }
     if (s_found) {
-        REQUIRE(hm.size() == sm.size());
+        if (hm.size() != sm.size()) {
+            return where + "group count: " + std::to_string(hm.size()) + " against " +
+                   std::to_string(sm.size());
+        }
         for (size_t g = 0; g < sm.size(); ++g) {
-            INFO("group " << g);
-            REQUIRE(hm[g].matched == sm[g].matched);
-            if (sm[g].matched) {
-                REQUIRE(hm.position(g) == static_cast<size_t>(sm.position(g)));
-                REQUIRE(hm.str(g) == sm.str(g));
+            const std::string group = "group " + std::to_string(g) + ": ";
+            if (hm[g].matched != sm[g].matched) {
+                return where + group + "matched on one side only";
+            }
+            if (!sm[g].matched) {
+                continue;
+            }
+            if (hm.position(g) != static_cast<size_t>(sm.position(g))) {
+                return where + group + "position " + std::to_string(hm.position(g)) + " against " +
+                       std::to_string(sm.position(g));
+            }
+            if (hm.str(g) != sm.str(g)) {
+                return where + group + "\"" + hm.str(g) + "\" against \"" + sm.str(g) + "\"";
             }
         }
     }
-    REQUIRE(helix::regex_match(input, hr) == std::regex_match(input, sr));
+    if (helix::regex_match(input, hr) != std::regex_match(input, sr)) {
+        return where + "regex_match differs";
+    }
 
     std::vector<std::pair<size_t, std::string>> s_all, h_all;
     for (auto it = std::sregex_iterator(input.begin(), input.end(), sr);
@@ -244,7 +274,31 @@ void require_same(const Pattern& p, const std::string& input) {
         s_all.emplace_back(static_cast<size_t>(it->position()), it->str());
     for (RegexIterator it(input, hr), end; it != end; ++it)
         h_all.emplace_back(it->position(), it->str());
-    REQUIRE(h_all == s_all);
+    return iterator_disagreement(where, h_all, s_all);
+}
+
+/// Where the two match lists part: the first match they read differently, or
+/// the first one list has and the other does not. Empty when they agree.
+std::string iterator_disagreement(const std::string& where,
+                                  const std::vector<std::pair<size_t, std::string>>& helix_matches,
+                                  const std::vector<std::pair<size_t, std::string>>& std_matches) {
+    const auto describe = [](const std::pair<size_t, std::string>& match) {
+        return "at " + std::to_string(match.first) + " \"" + match.second + "\"";
+    };
+    const size_t shared = std::min(helix_matches.size(), std_matches.size());
+    for (size_t m = 0; m < shared; ++m) {
+        if (helix_matches[m] != std_matches[m]) {
+            return where + "match " + std::to_string(m) + ": helix " + describe(helix_matches[m]) +
+                   ", std " + describe(std_matches[m]);
+        }
+    }
+    if (helix_matches.size() != std_matches.size()) {
+        const bool more = helix_matches.size() > std_matches.size();
+        return where + (more ? "helix finds " : "std finds ") + "match " + std::to_string(shared) +
+               " " + describe(more ? helix_matches[shared] : std_matches[shared]) +
+               ", which the other does not";
+    }
+    return {};
 }
 
 std::vector<Pattern> profile_patterns() {
@@ -365,10 +419,28 @@ TEST_CASE("helix::Regex gives up on catastrophic backtracking", "[regex]") {
     CHECK(helix::regex_search("aaab", re));
 }
 
+TEST_CASE("helix::regex_replace reports a search that gave up", "[regex]") {
+    Regex re("(a+)+b");
+    REQUIRE(re.ok());
+    bool aborted = false;
+    CHECK(helix::regex_replace("x aaab", re, "B", &aborted) == "x B");
+    CHECK_FALSE(aborted);
+    const std::string runaway = "aaab " + std::string(40, 'a');
+    CHECK(helix::regex_replace(runaway, re, "B", &aborted) == "B " + std::string(40, 'a'));
+    CHECK(aborted);
+}
+
 TEST_CASE("helix::Regex matches std::regex on every pattern in the tree", "[regex]") {
+    size_t probes = 0;
     for (const auto& p : kSourcePatterns)
-        for (const auto& input : kCorpus)
-            require_same(p, input);
+        for (const auto& input : kCorpus) {
+            const std::string why = disagreement(p, input);
+            if (!why.empty()) {
+                FAIL(why);
+            }
+            probes++;
+        }
+    CHECK(probes == kSourcePatterns.size() * kCorpus.size());
 }
 
 TEST_CASE("helix::Regex matches std::regex on the print-start profile patterns", "[regex]") {
@@ -407,7 +479,14 @@ TEST_CASE("helix::Regex matches std::regex on the print-start profile patterns",
                               "Rehoming Z",
                               "Smart Park location"})
         lines.emplace_back(extra);
+    size_t probes = 0;
     for (const auto& p : patterns)
-        for (const auto& input : lines)
-            require_same(p, input);
+        for (const auto& input : lines) {
+            const std::string why = disagreement(p, input);
+            if (!why.empty()) {
+                FAIL(why);
+            }
+            probes++;
+        }
+    CHECK(probes == patterns.size() * lines.size());
 }

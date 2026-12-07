@@ -18,22 +18,22 @@
  *    algorithmic colour word, plus the fallback ladder underneath it.
  */
 
-#include "ui_color_picker.h"
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
+#include "../test_helpers/ams_state_test_access.h"
 #include "../test_helpers/backend_user_edit.h"
 #include "../test_helpers/mock_bypass.h"
 #include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "ams_types.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "filament_display_name.h"
 #include "lane_resolver.h"
 #include "lane_source_store.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "moonraker_client_mock_spoolman.h"
 #include "printer_state.h"
 #include "spoolman_manager.h"
 #include "spoolman_slot_saver.h"
@@ -46,11 +46,9 @@
 
 using namespace helix;
 
-// ============================================================================
 // TestAccess — the identity cache has no public reset, and the 5s refresh
 // debounce has to be defeated to poll twice inside one test (L065: friend class,
 // no test-only methods on the production class).
-// ============================================================================
 
 class SpoolmanIdentityTestAccess {
   public:
@@ -131,9 +129,7 @@ std::string material_text() {
 
 } // namespace
 
-// ============================================================================
 // Fixture
-// ============================================================================
 
 class IdentityCacheFixture : public LVGLTestFixture {
   public:
@@ -173,9 +169,7 @@ class IdentityCacheFixture : public LVGLTestFixture {
     }
 };
 
-// ============================================================================
 // 1. Cache semantics
-// ============================================================================
 
 TEST_CASE_METHOD(IdentityCacheFixture, "SpoolmanManager identity: a miss is nullopt",
                  "[spoolman][identity]") {
@@ -326,9 +320,7 @@ TEST_CASE_METHOD(IdentityCacheFixture,
     CHECK(SpoolmanManager::find_identity(43).has_value());
 }
 
-// ============================================================================
 // 2. The poll path — identity from the fetch that already happens
-// ============================================================================
 
 namespace {
 
@@ -470,9 +462,7 @@ TEST_CASE_METHOD(IdentityCacheFixture,
     CHECK(SpoolmanManager::find_identity(900).has_value());
 }
 
-// ============================================================================
 // 3. The label, end to end through AmsState
-// ============================================================================
 
 namespace {
 
@@ -620,7 +610,7 @@ TEST_CASE_METHOD(IdentityCacheFixture,
         ext.global_index = -2;
         ext.color_rgb = 0xFFB6C1;
         ext.material = "PLA";
-        ams.set_external_spool_info_in_memory(ext);
+        helix::AmsStateTestAccess::seed_external_spool(ext);
 
         ams.sync_current_loaded_from_backend();
 
@@ -645,7 +635,7 @@ TEST_CASE_METHOD(IdentityCacheFixture,
         ext.spoolman_id = 55;
         ext.color_rgb = 0xFFB6C1;
         ext.material = "PLA";
-        ams.set_external_spool_info_in_memory(ext);
+        helix::AmsStateTestAccess::seed_external_spool(ext);
 
         SpoolmanManager::cache_identity(make_spool(55, "Polymaker", "Ambrosia Pink", "PLA"));
         ams.sync_current_loaded_from_backend();
@@ -657,9 +647,7 @@ TEST_CASE_METHOD(IdentityCacheFixture,
     ams.deinit_subjects();
 }
 
-// ============================================================================
 // 4. Arming the poll, and telling the UI when an identity lands
-// ============================================================================
 
 TEST_CASE_METHOD(IdentityCacheFixture,
                  "SpoolmanManager polling: a request made before Spoolman is available still arms",
@@ -746,4 +734,70 @@ TEST_CASE_METHOD(IdentityCacheFixture,
     const int settled = lv_subject_get_int(AmsState::instance().get_slots_version_subject());
     h.poll(); // identity already cached, weights still unchanged
     CHECK(lv_subject_get_int(AmsState::instance().get_slots_version_subject()) == settled);
+}
+
+TEST_CASE_METHOD(IdentityCacheFixture,
+                 "SpoolmanManager identity: a late identity names the AMS slot card",
+                 "[spoolman][identity][slot_name]") {
+    // The slot card's brand line reads AmsState's per-slot name subject. A
+    // lane only Spoolman can name paints material-only first, then must pick
+    // the vendor up when the identity lands, with no slot change to carry it.
+    set_spoolman_available(true);
+    PollHarness h;
+
+    SlotInfo slot = h.backend->get_slot_info(0);
+    slot.spoolman_id = 1;
+    slot.spool_name.clear();
+    slot.brand.clear();
+    slot.color_name.clear();
+    slot.remaining_weight_g = 850.0f;
+    slot.total_weight_g = 1000.0f;
+    helix::test::apply_edit(*h.backend, 0, slot);
+    AmsState::instance().sync_from_backend();
+
+    lv_subject_t* name = AmsState::instance().get_slot_name_subject(0);
+    REQUIRE(name != nullptr);
+    REQUIRE(std::string(lv_subject_get_string(name)).empty());
+    REQUIRE(IdTA::cache_size(SpoolmanManager::instance()) == 0);
+
+    h.poll();
+
+    const auto identity = SpoolmanManager::find_identity(1);
+    REQUIRE(identity.has_value());
+    REQUIRE_FALSE(identity->vendor.empty());
+    CHECK(std::string(lv_subject_get_string(name)) == identity->vendor);
+}
+
+TEST_CASE_METHOD(IdentityCacheFixture,
+                 "SpoolmanManager identity: an identity relearned for an unchanged lane renames "
+                 "the slot card",
+                 "[spoolman][identity][slot_name]") {
+    // Spoolman drops out and comes back: the identity cache empties, but the
+    // lane's filed record is the one the next poll returns, so no slot write
+    // carries the name back. Only the identity arriving can.
+    set_spoolman_available(true);
+    PollHarness h;
+
+    SlotInfo slot = h.backend->get_slot_info(0);
+    slot.spoolman_id = 1;
+    slot.spool_name.clear();
+    slot.brand.clear();
+    slot.color_name.clear();
+    slot.remaining_weight_g = 850.0f;
+    slot.total_weight_g = 1000.0f;
+    helix::test::apply_edit(*h.backend, 0, slot);
+    h.poll();
+
+    lv_subject_t* name = AmsState::instance().get_slot_name_subject(0);
+    REQUIRE(name != nullptr);
+    const std::string learned(lv_subject_get_string(name));
+    REQUIRE_FALSE(learned.empty());
+
+    SpoolmanManager::clear_identity_cache();
+    AmsState::instance().sync_from_backend();
+    // The slot itself carries no name: only the identity can supply one.
+    REQUIRE(std::string(lv_subject_get_string(name)).empty());
+
+    h.poll();
+    CHECK(std::string(lv_subject_get_string(name)) == learned);
 }

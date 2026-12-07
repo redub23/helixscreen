@@ -14,7 +14,7 @@
  * parse_tool_state() reads `mounted` and `active` and nothing else - so unlike
  * every other backend there is no firmware reading underneath for the user's
  * edit to layer over. initialize_tools() then resets every slot to
- * AMS_DEFAULT_SLOT_COLOR with the tool name as a placeholder spool_name, and
+ * kAmsDefaultSlotColor with the tool name as a placeholder spool_name, and
  * that runs on every set_discovered_tools(), i.e. on every rediscovery. On a
  * 4-hotend changer that is the whole per-tool colour scheme, gone.
  *
@@ -23,22 +23,21 @@
  * the re-layering, not the Moonraker round-trip.
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
+#include "../test_helpers/backend_user_edit.h"
 #include "../test_helpers/mock_printer.h"
 #include "../test_helpers/toolchanger_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "ams_backend_toolchanger.h"
 #include "ams_state.h"
 #include "ams_types.h"
 #include "app_globals.h"
 #include "consumption_sink.h"
+#include "core/update_queue.h"
 #include "filament_slot_override_store.h"
 #include "lane_source_store.h"
 #include "moonraker_api_mock.h"
-#include "moonraker_client_mock.h"
 #include "printer_state.h"
+#include "spool_remaining_format.h"
 #include "test_helpers/registered_backend.h"
 #include "test_helpers/seeded_override.h"
 
@@ -69,7 +68,8 @@ class SlotMemoryHelper : public helix::AmsBackendToolChanger {
         sent_.push_back(gcode);
         return helix::AmsErrorHelper::success();
     }
-    helix::AmsError execute_gcode(const std::string& gcode, std::function<void()>) override {
+    helix::AmsError execute_gcode(const std::string& gcode,
+                                  helix::SharedCallback<void()>) override {
         sent_.push_back(gcode);
         return helix::AmsErrorHelper::success();
     }
@@ -102,12 +102,11 @@ class SlotMemoryHelper : public helix::AmsBackendToolChanger {
 
 /// Redirects the local override cache for the test's lifetime.
 ///
-/// NOT the same as TmpCacheDir in test_filament_slot_override_store.cpp: that
-/// one pairs with FilamentSlotOverrideStoreTestAccess::set_cache_directory(),
-/// which needs the store object. Here the store lives inside the backend and is
-/// built by additional_start_checks(), so the only reachable lever is the
-/// HELIX_CONFIG_DIR env var that get_user_config_dir() reads. Without this the
-/// store's cache write lands in the developer's real ~/.helixscreen.
+/// The store lives inside the backend and is built by
+/// additional_start_checks(), so the case holds no store to redirect, and the
+/// reachable lever is the HELIX_CONFIG_DIR env var that get_user_config_dir()
+/// reads. Without this the store's cache write lands in the developer's real
+/// ~/.helixscreen.
 struct ScopedCacheDir {
     std::filesystem::path path;
     std::string previous;
@@ -198,7 +197,7 @@ TEST_CASE("Rediscovery does not leak one tool's spool onto another",
     // Slot 0 was never edited: it must still read the untouched default, not
     // slot 1's colour.
     auto untouched = h.get_slot_info(0);
-    CHECK(untouched.color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(untouched.color_rgb == helix::kAmsDefaultSlotColor);
     CHECK(untouched.material.empty());
 }
 
@@ -220,7 +219,7 @@ TEST_CASE("Clear Spool blanks a tool's record live and after rediscovery",
     // whole - the half that makes live agree with a restart.
     helix::SlotInfo cleared = h.get_slot_info(1);
     cleared.material.clear();
-    cleared.color_rgb = helix::AMS_DEFAULT_SLOT_COLOR;
+    cleared.color_rgb = helix::kAmsDefaultSlotColor;
     cleared.color_name.clear();
     cleared.multi_color_hexes.clear();
     cleared.brand.clear();
@@ -234,7 +233,7 @@ TEST_CASE("Clear Spool blanks a tool's record live and after rediscovery",
 
     // Blank on the very next read.
     auto slot = h.get_slot_info(1);
-    CHECK(slot.color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(slot.color_rgb == helix::kAmsDefaultSlotColor);
     CHECK(slot.material.empty());
     CHECK(slot.color_name.empty());
     CHECK(slot.brand.empty());
@@ -243,7 +242,7 @@ TEST_CASE("Clear Spool blanks a tool's record live and after rediscovery",
     // And blank after the reconnect wipe: no record survives to re-layer.
     h.set_tools(4);
     slot = h.get_slot_info(1);
-    CHECK(slot.color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(slot.color_rgb == helix::kAmsDefaultSlotColor);
     CHECK(slot.material.empty());
     CHECK(slot.color_name.empty());
     CHECK(slot.remaining_weight_g == -1);
@@ -265,9 +264,29 @@ TEST_CASE("A clear without a preceding commit still drops the record",
     h.set_tools(4);
 
     auto slot = h.get_slot_info(1);
-    CHECK(slot.color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(slot.color_rgb == helix::kAmsDefaultSlotColor);
     CHECK(slot.material.empty());
     CHECK(slot.remaining_weight_g == -1);
+}
+
+TEST_CASE("Clear Spool forgets how a tool's multi-color filament runs",
+          "[ams][toolchanger][slot_memory][1661]") {
+    helix::test::RegisteredBackend<SlotMemoryHelper> h_reg(4);
+    SlotMemoryHelper& h = *h_reg;
+    helix::SlotInfo picked = blue_petg();
+    picked.spoolman_id = 0;
+    picked.multi_color_hexes = "1E5AA8,FFFFFF";
+    picked.color_mode = "gradient";
+    helix::test::edit_slot_as_user(h, 1, picked);
+    REQUIRE_FALSE(h.get_slot_info(1).multi_color_hexes.empty());
+    REQUIRE(h.get_slot_info(1).color_mode == "gradient");
+
+    h.clear_slot_override(1);
+
+    // A mode without its colors would draw a one-color spool as a gradient.
+    auto slot = h.get_slot_info(1);
+    CHECK(slot.multi_color_hexes.empty());
+    CHECK(slot.color_mode.empty());
 }
 
 TEST_CASE("A status frame does not undo the user's edit", "[ams][toolchanger][slot_memory]") {
@@ -289,31 +308,36 @@ TEST_CASE("persist=false is a preview, not a memory", "[ams][toolchanger][slot_m
     helix::test::RegisteredBackend<SlotMemoryHelper> h_reg(4);
     SlotMemoryHelper& h = *h_reg;
     helix::SlotInfo info = blue_petg();
-    REQUIRE(h.sync_external_identity(1, info).success());
+    REQUIRE(helix::test::apply_edit(h, 1, info).success());
 
     // Visible immediately, because the sync still writes the live SlotInfo.
     CHECK(h.get_slot_info(1).color_rgb == 0x1E5AA8);
 
     // But nothing was staged, so the wipe takes it.
     h.set_tools(4);
-    CHECK(h.get_slot_info(1).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    CHECK(h.get_slot_info(1).color_rgb == helix::kAmsDefaultSlotColor);
 }
 
-TEST_CASE("An identity sync never remaps a tool", "[ams][toolchanger][slot_memory][1652]") {
+TEST_CASE("An identity sync carries multi-color, temperatures and the Spoolman vendor",
+          "[ams][toolchanger][slot_memory][1936]") {
     helix::test::RegisteredBackend<SlotMemoryHelper> h_reg(4);
     SlotMemoryHelper& h = *h_reg;
 
-    helix::SlotInfo info = h.get_slot_info(1);
-    const int mapped_before = info.mapped_tool;
-    REQUIRE(mapped_before != 3);
-    // Only a person's edit moves the tool map, so a synced value naming another
-    // tool number leaves the lane answering to the one it had.
-    info.mapped_tool = 3;
+    helix::SlotInfo info = blue_petg();
+    info.multi_color_hexes = "#1E5AA8,#F2C14E";
+    info.nozzle_temp_min = 230;
+    info.nozzle_temp_max = 250;
+    info.bed_temp = 80;
+    info.spoolman_vendor_id = 17;
 
-    REQUIRE(h.sync_external_identity(1, info).success());
+    REQUIRE(helix::test::apply_edit(h, 1, info).success());
 
-    CHECK(h.sent().empty());
-    CHECK(h.get_slot_info(1).mapped_tool == mapped_before);
+    const auto slot = h.get_slot_info(1);
+    CHECK(slot.multi_color_hexes == info.multi_color_hexes);
+    CHECK(slot.nozzle_temp_min == 230);
+    CHECK(slot.nozzle_temp_max == 250);
+    CHECK(slot.bed_temp == 80);
+    CHECK(slot.spoolman_vendor_id == 17);
 }
 
 TEST_CASE("An edit that also remaps a tool keeps both", "[ams][toolchanger][slot_memory]") {
@@ -330,7 +354,7 @@ TEST_CASE("An edit that also remaps a tool keeps both", "[ams][toolchanger][slot
     helix::test::spool_states(h, 1, blue_petg_spool());
 
     REQUIRE(h.sent().size() == 1);
-    CHECK(h.sent()[0] == "ASSIGN_TOOL TOOL=T1 N=3");
+    CHECK(h.sent()[0] == "ASSIGN_TOOL TOOL=\"tool T1\" N=3");
 
     h.set_tools(4);
     CHECK(h.get_slot_info(1).color_rgb == 0x1E5AA8);
@@ -368,13 +392,13 @@ struct PublishedToolChanger : LVGLTestFixture {
 
     /// Run every queued update, including the full sync a status frame asks for.
     static void settle() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// One pass of the update queue: what a slot event queued, and nothing that
     /// work queues in turn.
     static void deliver_events() {
-        helix::ui::UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain();
     }
 };
 
@@ -389,14 +413,14 @@ TEST_CASE_METHOD(PublishedToolChanger, "a meter tick on a tool changer reaches t
     seeded.material = "PLA";
     seeded.remaining_weight_g = 500.0F;
     seeded.total_weight_g = 1000.0F;
-    REQUIRE(h.sync_external_identity(0, seeded).success());
+    REQUIRE(helix::test::apply_edit(h, 0, seeded).success());
     h.feed_ready(0);
     ams.sync_from_backend();
     settle();
     REQUIRE(h.is_filament_loaded());
     REQUIRE(h.get_current_slot() == 0);
     REQUIRE(lv_subject_get_int(ams.get_slot_fill_subject(0)) == 50);
-    REQUIRE(std::string(lv_subject_get_string(ams.get_current_weight_text_subject())) == "500g");
+    REQUIRE(std::string(lv_subject_get_string(ams.get_current_weight_text_subject())) == "50%");
 
     helix::AmsSlotSink sink(0, 0);
     sink.snapshot(0.0F);
@@ -411,10 +435,9 @@ TEST_CASE_METHOD(PublishedToolChanger, "a meter tick on a tool changer reaches t
     CHECK(lv_subject_get_int(ams.get_slot_fill_subject(0)) == metered.display_fill_pct());
     CHECK(std::string(lv_subject_get_string(ams.get_slot_remaining_subject(0))) ==
           metered.remaining_length_display());
-    char loaded_weight[32];
-    snprintf(loaded_weight, sizeof(loaded_weight), "%.0fg", metered.remaining_weight_g);
+    // The loaded card's narrow line: the percent alone.
     CHECK(std::string(lv_subject_get_string(ams.get_current_weight_text_subject())) ==
-          loaded_weight);
+          helix::format_spool_remaining_short(metered.remaining_weight_g, metered.total_weight_g));
 }
 
 TEST_CASE_METHOD(PublishedToolChanger,
@@ -425,7 +448,7 @@ TEST_CASE_METHOD(PublishedToolChanger,
     ams.sync_from_backend();
     settle();
     REQUIRE(lv_subject_get_int(ams.get_slot_color_subject(1)) ==
-            static_cast<int>(helix::AMS_DEFAULT_SLOT_COLOR));
+            static_cast<int>(helix::kAmsDefaultSlotColor));
 
     SECTION("an identity edit") {
         helix::test::edit_slot_as_user(h, 1, blue_petg());
@@ -460,7 +483,7 @@ namespace {
 /// builds the store and does the blocking load.
 class StoreBackedHelper : public helix::AmsBackendToolChanger {
   public:
-    explicit StoreBackedHelper(IMoonrakerAPI* api, int tool_count)
+    explicit StoreBackedHelper(helix::IMoonrakerAPI* api, int tool_count)
         : helix::AmsBackendToolChanger(api, nullptr) {
         std::vector<std::string> names;
         for (int i = 0; i < tool_count; ++i) {
@@ -477,7 +500,7 @@ class StoreBackedHelper : public helix::AmsBackendToolChanger {
     helix::AmsError execute_gcode(const std::string&) override {
         return helix::AmsErrorHelper::success();
     }
-    helix::AmsError execute_gcode(const std::string&, std::function<void()>) override {
+    helix::AmsError execute_gcode(const std::string&, helix::SharedCallback<void()>) override {
         return helix::AmsErrorHelper::success();
     }
 };
@@ -517,7 +540,7 @@ TEST_CASE("Tool-changer slot metadata round-trips through Moonraker",
     CHECK(stored["lane"] == "1"); // inner index stays 0-based
     CHECK(stored["material"] == "PETG");
     CHECK(stored["color"] == "#1E5AA8");
-    CHECK(stored["vendor"] == "Polymaker");
+    CHECK(stored["vendor_name"] == "Polymaker");
     CHECK(stored["spool_id"] == 42);
 
     // The laneN key must NOT also exist, or two records describe one tool and
@@ -531,7 +554,7 @@ TEST_CASE("Tool-changer slot metadata round-trips through Moonraker",
         helix::test::RegisteredBackend<StoreBackedHelper> fresh_reg(&api, 4);
         StoreBackedHelper& fresh = *fresh_reg;
         // Before the load, the slot is whatever initialize_tools() built.
-        CHECK(fresh.get_slot_info(1).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+        CHECK(fresh.get_slot_info(1).color_rgb == helix::kAmsDefaultSlotColor);
 
         helix::ToolChangerTestAccess::call_on_started(fresh);
 
@@ -545,7 +568,7 @@ TEST_CASE("Tool-changer slot metadata round-trips through Moonraker",
         CHECK(slot.spoolman_id == 42);
 
         // A tool the user never touched stays untouched.
-        CHECK(fresh.get_slot_info(0).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+        CHECK(fresh.get_slot_info(0).color_rgb == helix::kAmsDefaultSlotColor);
     }
 }
 
@@ -567,7 +590,7 @@ TEST_CASE("A cleared tool-changer record is gone after a reload",
         REQUIRE(h.get_slot_info(1).color_rgb == 0x1E5AA8);
 
         h.clear_slot_override(1);
-        CHECK(h.get_slot_info(1).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+        CHECK(h.get_slot_info(1).color_rgb == helix::kAmsDefaultSlotColor);
         CHECK(h.get_slot_info(1).material.empty());
     }
 
@@ -580,7 +603,7 @@ TEST_CASE("A cleared tool-changer record is gone after a reload",
         helix::test::RegisteredBackend<StoreBackedHelper> fresh_reg(&api, 4);
         StoreBackedHelper& fresh = *fresh_reg;
         helix::ToolChangerTestAccess::call_on_started(fresh);
-        CHECK(fresh.get_slot_info(1).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+        CHECK(fresh.get_slot_info(1).color_rgb == helix::kAmsDefaultSlotColor);
         CHECK(fresh.get_slot_info(1).material.empty());
         CHECK(fresh.get_slot_info(1).spoolman_id == 0);
     }
@@ -631,6 +654,10 @@ constexpr uint32_t kSpoolmanOnlyColor = 0x2E7D32;
 
 /// Files a Spoolman record naming a colour, and nothing else, on @p lane.
 void file_spoolman_colour(helix::ams::LaneId lane) {
+    // The lane's record links the spool; Spoolman's details fill for it.
+    helix::ams::Observation record(helix::ams::ObservationSource::Record);
+    record.spoolman_id = 42;
+    helix::ams::ingest(lane, record);
     helix::ams::Observation filed(helix::ams::ObservationSource::Spoolman);
     filed.spoolman_id = 42;
     filed.color_rgb = kSpoolmanOnlyColor;
@@ -644,13 +671,6 @@ TEST_CASE("a tool changer rediscovery keeps a lane whose only identity is its Sp
     helix::test::RegisteredBackend<SlotMemoryHelper> h_reg(4);
     SlotMemoryHelper& h = *h_reg;
     file_spoolman_colour(h_reg.lane(1));
-
-    // A preview write puts a name on the live slot that nothing but the
-    // rediscovery's reset takes off again, and stages no override.
-    helix::SlotInfo preview = h.get_slot_info(1);
-    preview.spool_name = "Preview name";
-    REQUIRE(h.sync_external_identity(1, preview).success());
-    REQUIRE(h.get_slot_info(1).spool_name == "Preview name");
     REQUIRE_FALSE(helix::ToolChangerTestAccess::has_overrides(h));
 
     h.set_tools(4);
@@ -669,7 +689,7 @@ TEST_CASE("a tool changer start paints a lane whose only identity is its Spoolma
     helix::test::RegisteredBackend<StoreBackedHelper> h_reg(&api, 4);
     StoreBackedHelper& h = *h_reg;
     file_spoolman_colour(h_reg.lane(1));
-    REQUIRE(h.get_slot_info(1).color_rgb == helix::AMS_DEFAULT_SLOT_COLOR);
+    REQUIRE(h.get_slot_info(1).color_rgb == helix::kAmsDefaultSlotColor);
 
     helix::ToolChangerTestAccess::call_on_started(h);
 

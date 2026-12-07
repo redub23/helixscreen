@@ -11,17 +11,19 @@
 #include "ui_carousel.h"
 
 #include "../lvgl_test_fixture.h"
+#include "../test_helpers/widget_in_tree.h"
+#include "helix-xml/src/xml/lv_xml.h"
+#include "helix-xml/src/xml/lv_xml_component.h"
 
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
 
 // Needed to access lv_timer_t internals for direct callback invocation in tests
+#include "core/subject.h"
 #include "lib/lvgl/src/misc/lv_timer_private.h"
 
-// ============================================================================
-// Task 2: Basic state and creation tests
-// ============================================================================
+// Basic state and creation tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_get_state returns nullptr for nullptr",
                  "[carousel]") {
@@ -56,7 +58,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel creation produces valid state with c
 
     CarouselState* retrieved = ui_carousel_get_state(container);
     REQUIRE(retrieved != nullptr);
-    REQUIRE(retrieved->magic == CarouselState::MAGIC);
+    REQUIRE(retrieved->magic == CarouselState::kMagic);
     REQUIRE(retrieved->scroll_container != nullptr);
     REQUIRE(retrieved->indicator_row != nullptr);
     REQUIRE(retrieved->real_tiles.empty());
@@ -93,9 +95,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "get_page_count and get_current_page return 0 
     REQUIRE(ui_carousel_get_current_page(plain) == 0);
 }
 
-// ============================================================================
-// Task 3: Tile management tests
-// ============================================================================
+// Tile management tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_add_item creates tiles and increments page count",
                  "[carousel]") {
@@ -104,13 +104,11 @@ TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_add_item creates tiles and increm
     state->scroll_container = lv_obj_create(container);
     lv_obj_set_user_data(container, state);
 
-    // Add first item
     lv_obj_t* item1 = lv_obj_create(test_screen());
     ui_carousel_add_item(container, item1);
     REQUIRE(ui_carousel_get_page_count(container) == 1);
     REQUIRE(state->real_tiles.size() == 1);
 
-    // Verify item was reparented into the tile
     lv_obj_t* tile1 = state->real_tiles[0];
     REQUIRE(tile1 != nullptr);
     REQUIRE(lv_obj_get_parent(item1) == tile1);
@@ -126,7 +124,6 @@ TEST_CASE_METHOD(LVGLTestFixture, "Adding multiple items tracks correct count", 
     state->scroll_container = lv_obj_create(container);
     lv_obj_set_user_data(container, state);
 
-    // Add three items
     lv_obj_t* items[3];
     for (int i = 0; i < 3; i++) {
         items[i] = lv_obj_create(test_screen());
@@ -181,9 +178,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_add_item ignores non-carousel obj
     REQUIRE(ui_carousel_get_page_count(plain) == 0);
 }
 
-// ============================================================================
-// Task 4: Page navigation tests
-// ============================================================================
+// Page navigation tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "Carousel page navigation", "[carousel]") {
     lv_obj_t* container = lv_obj_create(test_screen());
@@ -224,9 +219,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel page navigation", "[carousel]") {
     lv_obj_set_user_data(container, nullptr);
 }
 
-// ============================================================================
-// Task 5: Indicator dot tests
-// ============================================================================
+// Indicator dot tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "Carousel indicator dots", "[carousel]") {
     lv_obj_t* container = lv_obj_create(test_screen());
@@ -263,9 +256,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel indicator dots", "[carousel]") {
     lv_obj_set_user_data(container, nullptr);
 }
 
-// ============================================================================
-// Task 6: Wrap-around behavior tests
-// ============================================================================
+// Wrap-around behavior tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "Carousel wrap-around behavior", "[carousel][wrap]") {
     lv_obj_t* container = lv_obj_create(test_screen());
@@ -321,9 +312,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel wrap-around behavior", "[carousel][w
     lv_obj_set_user_data(container, nullptr);
 }
 
-// ============================================================================
-// Task 7: Auto-advance timer tests
-// ============================================================================
+// Auto-advance timer tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "Carousel auto-advance timer", "[carousel][timer]") {
     lv_obj_t* container = lv_obj_create(test_screen());
@@ -390,9 +379,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel auto-advance timer", "[carousel][tim
     lv_obj_set_user_data(container, nullptr);
 }
 
-// ============================================================================
-// Task 10: Edge case tests
-// ============================================================================
+// Edge case tests
 
 TEST_CASE_METHOD(LVGLTestFixture, "Carousel edge cases", "[carousel][edge]") {
     lv_obj_t* container = lv_obj_create(test_screen());
@@ -453,9 +440,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Carousel edge cases", "[carousel][edge]") {
     lv_obj_set_user_data(container, nullptr);
 }
 
-// ============================================================================
 // ui_carousel_create_obj tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_create_obj creates valid carousel",
                  "[carousel][create_obj]") {
@@ -464,7 +449,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_create_obj creates valid carousel
 
     CarouselState* state = ui_carousel_get_state(carousel);
     REQUIRE(state != nullptr);
-    REQUIRE(state->magic == CarouselState::MAGIC);
+    REQUIRE(state->magic == CarouselState::kMagic);
     REQUIRE(state->scroll_container != nullptr);
     REQUIRE(state->indicator_row != nullptr);
     REQUIRE(state->real_tiles.empty());
@@ -494,22 +479,18 @@ TEST_CASE_METHOD(LVGLTestFixture, "ui_carousel_create_obj carousel supports add_
     REQUIRE(ui_carousel_get_current_page(carousel) == 2);
 }
 
-// ============================================================================
 // set_real_page_count tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "set_real_page_count limits indicator dots",
                  "[carousel][real_page_count]") {
     lv_obj_t* carousel = ui_carousel_create_obj(test_screen());
     CarouselState* state = ui_carousel_get_state(carousel);
 
-    // Add 5 tiles
     for (int i = 0; i < 5; i++) {
         ui_carousel_add_item(carousel, lv_obj_create(test_screen()));
     }
     REQUIRE(lv_obj_get_child_count(state->indicator_row) == 5);
 
-    // Limit indicator dots to 3
     ui_carousel_set_real_page_count(carousel, 3);
     REQUIRE(state->real_page_count == 3);
     REQUIRE(lv_obj_get_child_count(state->indicator_row) == 3);
@@ -562,9 +543,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "set_real_page_count on non-carousel is safe",
     lv_obj_set_user_data(plain, nullptr);
 }
 
-// ============================================================================
 // remove_item tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "remove_item removes tile and adjusts state",
                  "[carousel][remove_item]") {
@@ -576,7 +555,6 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item removes tile and adjusts state",
     }
     REQUIRE(ui_carousel_get_page_count(carousel) == 3);
 
-    // Remove middle item
     ui_carousel_remove_item(carousel, 1);
     REQUIRE(ui_carousel_get_page_count(carousel) == 2);
     REQUIRE(state->real_tiles.size() == 2);
@@ -592,11 +570,10 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item adjusts current_page when removin
         ui_carousel_add_item(carousel, lv_obj_create(test_screen()));
     }
 
-    // Navigate to last page
     ui_carousel_goto_page(carousel, 2, false);
     REQUIRE(state->current_page == 2);
 
-    // Remove last page — current_page should adjust to new last
+    // Remove last page: current_page should adjust to new last
     ui_carousel_remove_item(carousel, 2);
     REQUIRE(state->current_page == 1);
     REQUIRE(ui_carousel_get_page_count(carousel) == 2);
@@ -607,8 +584,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item updates page_subject", "[carousel
     CarouselState* state = ui_carousel_get_state(carousel);
     state->wrap = false;
 
-    lv_subject_t subject;
-    lv_subject_init_int(&subject, 0);
+    helix::Subject subject;
+    subject.init_int(0);
     state->page_subject = &subject;
 
     for (int i = 0; i < 3; i++) {
@@ -618,11 +595,11 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item updates page_subject", "[carousel
     ui_carousel_goto_page(carousel, 2, false);
     REQUIRE(lv_subject_get_int(&subject) == 2);
 
-    // Remove last page — subject should update
+    // Remove last page: subject should update
     ui_carousel_remove_item(carousel, 2);
     REQUIRE(lv_subject_get_int(&subject) == 1);
 
-    lv_subject_deinit(&subject);
+    subject.reset();
     state->page_subject = nullptr;
 }
 
@@ -663,7 +640,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item on non-carousel is safe",
 
     ui_carousel_remove_item(plain, 0);
     REQUIRE(foreign.real_tiles.size() == 1);
-    REQUIRE(lv_obj_is_valid(tile));
+    REQUIRE(helix::test::widget_in_tree(tile));
 
     lv_obj_set_user_data(plain, nullptr);
 }
@@ -679,9 +656,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "remove_item removing all items leaves empty c
     REQUIRE(state->current_page == 0);
 }
 
-// ============================================================================
 // set_bubble_events tests
-// ============================================================================
 
 namespace {
 
@@ -701,7 +676,7 @@ bool reaches_counter(lv_obj_t* page) {
 
 lv_obj_t* add_bubbling_page(lv_obj_t* carousel, lv_obj_t* screen) {
     lv_obj_t* page = lv_obj_create(screen);
-    lv_obj_add_flag(page, LV_OBJ_FLAG_EVENT_BUBBLE);
+    lv_obj_set_event_bubble(page, true);
     ui_carousel_add_item(carousel, page);
     return page;
 }
@@ -753,9 +728,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "a default multi-page carousel keeps page even
     CHECK_FALSE(reaches_counter(first));
 }
 
-// ============================================================================
 // Swipe policy tests
-// ============================================================================
 
 namespace {
 
@@ -770,15 +743,13 @@ lv_obj_t* carousel_with_pages(lv_obj_t* screen, int pages) {
 /// Swipeable: the scroll container scrolls, horizontally.
 bool swipe_live(lv_obj_t* carousel) {
     lv_obj_t* scroll = ui_carousel_get_state(carousel)->scroll_container;
-    return lv_obj_has_flag(scroll, LV_OBJ_FLAG_SCROLLABLE) &&
-           lv_obj_get_scroll_dir(scroll) == LV_DIR_HOR;
+    return lv_obj_is_scrollable(scroll) && lv_obj_get_scroll_dir(scroll) == LV_DIR_HOR;
 }
 
 /// Not swipeable: the scroll container neither scrolls nor has a direction.
 bool swipe_off(lv_obj_t* carousel) {
     lv_obj_t* scroll = ui_carousel_get_state(carousel)->scroll_container;
-    return !lv_obj_has_flag(scroll, LV_OBJ_FLAG_SCROLLABLE) &&
-           lv_obj_get_scroll_dir(scroll) == LV_DIR_NONE;
+    return !lv_obj_is_scrollable(scroll) && lv_obj_get_scroll_dir(scroll) == LV_DIR_NONE;
 }
 
 } // namespace
@@ -834,7 +805,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(dots() == original);
 
     helix::ui::carousel_set_bubble_events(carousel, true);
-    REQUIRE(lv_obj_has_flag(state->real_tiles[0], LV_OBJ_FLAG_EVENT_BUBBLE));
+    REQUIRE(lv_obj_is_event_bubble(state->real_tiles[0]));
     CHECK(dots() == original);
 }
 
@@ -871,9 +842,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "the swipe policy holds through page-count cha
     }
 }
 
-// ============================================================================
 // Page tracking across programmatic and settled scrolls
-// ============================================================================
 
 namespace {
 
@@ -887,7 +856,7 @@ void record_published(lv_observer_t* observer, lv_subject_t* subject) {
 struct RecordedCarousel {
     lv_obj_t* carousel = nullptr;
     CarouselState* state = nullptr;
-    lv_subject_t subject{};
+    helix::Subject subject{};
     std::vector<int> published;
     int32_t page_w = 0;
 
@@ -903,7 +872,7 @@ struct RecordedCarousel {
         page_w = lv_obj_get_content_width(state->scroll_container);
         REQUIRE(page_w > 0);
 
-        lv_subject_init_int(&subject, 0);
+        subject.init_int(0);
         state->page_subject = &subject;
         lv_subject_add_observer(&subject, record_published, &published);
         published.clear(); // adding the observer reports the current value once
@@ -911,7 +880,7 @@ struct RecordedCarousel {
 
     ~RecordedCarousel() {
         state->page_subject = nullptr;
-        lv_subject_deinit(&subject);
+        subject.reset();
     }
 
     RecordedCarousel(const RecordedCarousel&) = delete;
@@ -1063,7 +1032,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
 
     // Flags only: the tile hides, the page stands with nothing published, and
     // the slide runs on to its page.
-    CHECK(lv_obj_has_flag(rc.state->real_tiles[3], LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(rc.state->real_tiles[3]));
     CHECK(ui_carousel_get_current_page(rc.carousel) == 1);
     CHECK(rc.published.empty());
     CHECK(lv_anim_get(scroll, nullptr) != nullptr);
@@ -1073,4 +1042,35 @@ TEST_CASE_METHOD(LVGLTestFixture,
     REQUIRE(lv_anim_get(scroll, nullptr) == nullptr);
     CHECK(ui_carousel_get_current_page(rc.carousel) == 1);
     CHECK(rc.scroll_x() == rc.page_w);
+}
+
+// Pages written as XML children
+
+TEST_CASE_METHOD(LVGLTestFixture, "each XML child of a carousel is a page in its own tile",
+                 "[carousel][xml]") {
+    ui_carousel_init();
+    REQUIRE(lv_xml_register_component_from_data(
+                "carousel_xml_pages_probe",
+                "<component><view name=\"root\">"
+                "<ui_carousel name=\"c\" width=\"200\" height=\"100\" bubble_events=\"true\">"
+                "<lv_obj name=\"first\"><lv_label name=\"inside\"/></lv_obj>"
+                "<lv_label name=\"second\"/>"
+                "</ui_carousel>"
+                "</view></component>") == LV_RESULT_OK);
+    auto* root =
+        static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "carousel_xml_pages_probe", nullptr));
+    REQUIRE(root != nullptr);
+    lv_obj_t* carousel = lv_obj_find_by_name(root, "c");
+    CarouselState* state = ui_carousel_get_state(carousel);
+    REQUIRE(state != nullptr);
+
+    REQUIRE(ui_carousel_get_page_count(carousel) == 2);
+    lv_obj_t* first = lv_obj_find_by_name(root, "first");
+    lv_obj_t* second = lv_obj_find_by_name(root, "second");
+    CHECK(lv_obj_get_parent(first) == state->real_tiles[0]);
+    CHECK(lv_obj_get_parent(second) == state->real_tiles[1]);
+    CHECK(lv_obj_get_parent(lv_obj_find_by_name(root, "inside")) == first);
+    CHECK(lv_obj_get_child_count(state->indicator_row) == 2);
+    CHECK(state->bubble_events);
+    lv_obj_delete(root);
 }

@@ -75,24 +75,22 @@ GCodeStreamingMode get_gcode_streaming_mode() {
 int get_streaming_threshold_percent() {
     Config* config = Config::get_instance();
     int percent = config->get<int>("/gcode_viewer/streaming_threshold_percent", 40);
-    // Clamp to valid range
     return std::clamp(percent, 1, 90);
 
     return 40; // Default
 }
 
 size_t calculate_streaming_threshold(size_t available_memory_kb, int threshold_percent) {
-    // Calculate max memory usage allowed
     float threshold_ratio = static_cast<float>(threshold_percent) / 100.0f;
     size_t max_memory_bytes = available_memory_kb * 1024 * threshold_ratio;
 
-    // Work backwards: max_file_size * EXPANSION_FACTOR = max_memory_bytes
-    // So max_file_size = max_memory_bytes / EXPANSION_FACTOR
-    size_t max_file_size = max_memory_bytes / GCodeMemoryLimits::EXPANSION_FACTOR;
+    // Work backwards: max_file_size * kExpansionFactor = max_memory_bytes
+    // So max_file_size = max_memory_bytes / kExpansionFactor
+    size_t max_file_size = max_memory_bytes / GCodeMemoryLimits::kExpansionFactor;
 
     spdlog::trace("[GCodeStreaming] Threshold calculation: {}MB RAM × {}% / {}x = {}MB max file",
                   available_memory_kb / 1024, threshold_percent,
-                  GCodeMemoryLimits::EXPANSION_FACTOR, max_file_size / (1024 * 1024));
+                  GCodeMemoryLimits::kExpansionFactor, max_file_size / (1024 * 1024));
 
     return max_file_size;
 }

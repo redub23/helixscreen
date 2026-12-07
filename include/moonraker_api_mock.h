@@ -3,9 +3,14 @@
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "moonraker_api.h"
 #include "moonraker_client.h"
+#include "rest_response.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -55,9 +60,9 @@ class MockScrewsTiltState {
      *
      * Returns the "// screw_name : x=… : adjust CW TT:MM" text Klipper would
      * emit, so callers must run it through helix::parse_screws_tilt_line() —
-     * the same parser the live collector uses. Returning pre-built structs is
-     * what let the mock drift to the opposite sign convention from Klipper
-     * and hid the level-verdict bug (prestonbrown/helixscreen#1225).
+     * the same parser the live collector uses. Pre-built structs would let the
+     * mock drift to a sign convention other than Klipper's unnoticed
+     * (prestonbrown/helixscreen#1225).
      *
      * @return One console line per screw, base screw first
      */
@@ -129,18 +134,15 @@ class MoonrakerTimelapseAPIMock : public MoonrakerTimelapseAPI {
                                        const std::string& http_base_url);
     ~MoonrakerTimelapseAPIMock() override = default;
 
+    /// The plugin's defaults while it answers (HELIX_MOCK_TIMELAPSE), a 404 otherwise.
+    void get_timelapse_settings(TimelapseSettingsCallback on_success,
+                                ErrorCallback on_error) override;
     void render_timelapse(SuccessCallback on_success, ErrorCallback on_error) override;
     void save_timelapse_frames(SuccessCallback on_success, ErrorCallback on_error) override;
     void get_last_frame_info(std::function<void(const LastFrameInfo&)> on_success,
                              ErrorCallback on_error) override;
 };
 
-/**
- * @brief Mock REST API for testing without real Moonraker REST endpoints
- *
- * Overrides all MoonrakerRestAPI methods to return mock data.
- * WLED state is tracked internally for toggle/brightness/preset testing.
- */
 /**
  * @brief Mock Advanced API for testing calibration and macro operations
  *
@@ -191,6 +193,12 @@ class MoonrakerAdvancedAPIMock : public MoonrakerAdvancedAPI {
     MockScrewsTiltState mock_bed_state_;
 };
 
+/**
+ * @brief Mock REST API for testing without real Moonraker REST endpoints
+ *
+ * Overrides the MoonrakerRestAPI methods to return mock data.
+ * WLED state is tracked internally for toggle/brightness/preset testing.
+ */
 class MoonrakerRestAPIMock : public MoonrakerRestAPI {
   public:
     using SuccessCallback = MoonrakerRestAPI::SuccessCallback;
@@ -215,7 +223,6 @@ class MoonrakerRestAPIMock : public MoonrakerRestAPI {
     void wled_get_strips(RestCallback on_success, ErrorCallback on_error) override;
     void wled_set_strip(const std::string& strip, const std::string& action, int brightness,
                         int preset, SuccessCallback on_success, ErrorCallback on_error) override;
-    void wled_get_status(RestCallback on_success, ErrorCallback on_error) override;
     void get_server_config(RestCallback on_success, ErrorCallback on_error) override;
 
     // ========================================================================
@@ -265,7 +272,7 @@ class MoonrakerRestAPIMock : public MoonrakerRestAPI {
 
   private:
     bool hold_wled_strips_ = false;
-    std::vector<std::function<void()>> held_wled_strips_;
+    std::vector<helix::SharedCallback<void()>> held_wled_strips_;
 
     /// Mock WLED strip on/off states (strip_id -> is_on)
     std::map<std::string, bool> mock_wled_states_;
@@ -326,6 +333,15 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
     /// Every config path the mock currently holds (for list_files mirroring)
     std::map<std::string, std::string> get_config_files() const;
 
+    /// Make download_file(root == "config", @p path) fail with @p error, as
+    /// Moonraker refuses a file under a reserved path with HTTP 403.
+    void set_config_file_error(const std::string& path, MoonrakerError error);
+
+    /// Every config-root path download_file() was asked for, in call order.
+    [[nodiscard]] const std::vector<std::string>& config_downloads() const {
+        return config_downloads_;
+    }
+
     // ========================================================================
     // Overridden HTTP File Transfer Methods (use local files instead of HTTP)
     // ========================================================================
@@ -340,17 +356,41 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
     void download_file_tail(const std::string& root, const std::string& path, size_t max_bytes,
                             StringCallback on_success, ErrorCallback on_error) override;
 
+    void download_file_range(const std::string& root, const std::string& path, uint64_t offset,
+                             size_t len, StringCallback on_success, ErrorCallback on_error,
+                             CancelFlag cancelled = nullptr) override;
+
+    /// download_file_range() calls served so far.
+    [[nodiscard]] int range_reads() const {
+        return range_reads_.load();
+    }
+
     void download_file_to_path(const std::string& root, const std::string& path,
                                const std::string& dest_path, StringCallback on_success,
-                               ErrorCallback on_error,
-                               ProgressCallback on_progress = nullptr) override;
+                               ErrorCallback on_error, ProgressCallback on_progress = nullptr,
+                               CancelFlag cancelled = nullptr) override;
 
     void upload_file(const std::string& root, const std::string& path, const std::string& content,
                      SuccessCallback on_success, ErrorCallback on_error) override;
 
     void upload_file_with_name(const std::string& root, const std::string& path,
                                const std::string& filename, const std::string& content,
-                               SuccessCallback on_success, ErrorCallback on_error) override;
+                               SuccessCallback on_success, ErrorCallback on_error,
+                               UploadLane lane = UploadLane::Fast) override;
+
+    /// One upload_file_with_name() call, as served.
+    struct NamedUploadRecord {
+        std::string root;
+        std::string path;
+        std::string filename;
+        std::string content;
+        UploadLane lane = UploadLane::Fast;
+    };
+
+    /// Every upload_file_with_name() the mock has served, in call order.
+    [[nodiscard]] const std::vector<NamedUploadRecord>& named_uploads() const {
+        return named_uploads_;
+    }
 
     void upload_file_from_path(const std::string& root, const std::string& dest_path,
                                const std::string& local_path, SuccessCallback on_success,
@@ -408,6 +448,28 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
         hold_path_uploads_ = hold;
     }
 
+    /// Make later ranged reads (download_file_partial(), download_file_range())
+    /// wait: neither callback runs until release_held_range_reads().
+    void mock_hold_range_reads(bool hold = true) {
+        hold_range_reads_ = hold;
+    }
+
+    /// Answer the first @p n held ranged reads (all of them by default), in
+    /// the order they were asked.
+    void release_held_range_reads(size_t n = SIZE_MAX) {
+        n = std::min(n, held_range_reads_.size());
+        std::vector<helix::SharedCallback<void()>> reads(held_range_reads_.begin(),
+                                                         held_range_reads_.begin() + n);
+        held_range_reads_.erase(held_range_reads_.begin(), held_range_reads_.begin() + n);
+        for (auto& read : reads) {
+            read();
+        }
+    }
+
+    [[nodiscard]] size_t held_range_reads() const {
+        return held_range_reads_.size();
+    }
+
     /// Complete every held upload with success.
     void release_held_path_uploads() {
         auto held = std::move(held_path_uploads_);
@@ -435,7 +497,7 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
 
     /// Fallback path prefixes to search (from various CWDs)
     /// Note: Base directory is RuntimeConfig::TEST_GCODE_DIR (defined in runtime_config.h)
-    static const std::vector<std::string> PATH_PREFIXES;
+    static const std::vector<std::string> kPathPrefixes;
 
     /// One config-root download lookup shared by the transfer entry points.
     /// HELIX_MOCK_PLUGINS_DIR serves helixscreen/plugins/<rel> from a local folder; the
@@ -449,11 +511,23 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
     [[nodiscard]] ConfigRootFile lookup_config_root(const std::string& root,
                                                     const std::string& path) const;
 
+    /// The ranged read behind download_file_partial() and download_file_range():
+    /// @p len bytes at @p offset of a config-root file or a test file.
+    void read_range(const std::string& root, const std::string& path, uint64_t offset, size_t len,
+                    const char* op, StringCallback on_success, ErrorCallback on_error);
+    void serve_range(const std::string& root, const std::string& path, uint64_t offset, size_t len,
+                     const char* op, const StringCallback& on_success,
+                     const ErrorCallback& on_error);
+
     /// Injected config root: full relative path -> content. Empty = use disk.
     std::map<std::string, std::string> config_files_;
+    /// Config paths whose download fails, and how.
+    std::map<std::string, MoonrakerError> config_file_errors_;
+    std::vector<std::string> config_downloads_;
 
     /// Recorded upload_file_from_path() calls (test spy)
     std::vector<PathUploadRecord> path_uploads_;
+    std::vector<NamedUploadRecord> named_uploads_;
     /// Recorded download_file_to_path() destinations (test spy)
     std::vector<std::string> download_destinations_;
     /// When set, upload_file_from_path() reports failure instead of success
@@ -461,6 +535,9 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
     bool hold_path_uploads_ = false;
     bool no_local_copies_ = false;
     std::vector<SuccessCallback> held_path_uploads_;
+    bool hold_range_reads_ = false;
+    std::vector<helix::SharedCallback<void()>> held_range_reads_;
+    std::atomic<int> range_reads_{0};
 };
 
 /**
@@ -479,6 +556,11 @@ class MoonrakerFileAPIMock : public MoonrakerFileAPI {
 
     void list_files(const std::string& root, const std::string& path, bool recursive,
                     FileListCallback on_success, ErrorCallback on_error) override;
+
+    /// The config root answers from the same files list_files("config", ...) reports,
+    /// one directory at a time; a directory holding nothing is reported missing.
+    void get_directory(const std::string& root, const std::string& path,
+                       FileListCallback on_success, ErrorCallback on_error) override;
 
     void delete_file(const std::string& filename, SuccessCallback on_success,
                      ErrorCallback on_error) override;
@@ -501,10 +583,10 @@ class MoonrakerFileAPIMock : public MoonrakerFileAPI {
 /**
  * @brief Mock Job API covering the endpoints MoonrakerClientMock does not serve
  *
- * Only start_modified_print() is intercepted: it reaches Moonraker through the
- * HelixPrint plugin's server.helix.print_modified, which the client mock's RPC
- * registry has no handler for. start_print() is recorded and then forwarded to
- * the real implementation, so the mock print simulation still runs.
+ * Only start_modified_print() and start_edited_print() are intercepted: they
+ * reach Moonraker through the HelixPrint plugin's server.helix.print_modified
+ * and print_edited, which the client mock's RPC registry has no handler for. start_print() is
+ * recorded and then forwarded to the real implementation, so the mock print simulation still runs.
  */
 namespace helix {
 
@@ -523,19 +605,48 @@ class MoonrakerJobAPIMock : public MoonrakerJobAPI {
         std::string original_filename;
         std::string temp_file_path;
         std::vector<std::string> modifications;
+        helix::PrintStartParams extra_params;
     };
 
     void start_print(const std::string& filename, SuccessCallback on_success,
-                     ErrorCallback on_error) override;
+                     ErrorCallback on_error,
+                     const helix::PrintStartParams& extra_params = {}) override;
 
     void start_modified_print(const std::string& original_filename,
                               const std::string& temp_file_path,
                               const std::vector<std::string>& modifications,
-                              ModifiedPrintCallback on_success, ErrorCallback on_error) override;
+                              ModifiedPrintCallback on_success, ErrorCallback on_error,
+                              const helix::PrintStartParams& extra_params = {}) override;
+
+    /// One recorded start_edited_print() call
+    struct EditedPrintRecord {
+        std::string original_filename;
+        std::string temp_file_path;
+        json edits;
+        std::vector<std::string> modifications;
+        uint64_t file_size = 0;
+        helix::PrintStartParams extra_params;
+    };
+
+    void start_edited_print(const std::string& original_filename, const std::string& temp_file_path,
+                            const json& edits, const std::vector<std::string>& modifications,
+                            uint64_t file_size, ModifiedPrintCallback on_success,
+                            ErrorCallback on_error,
+                            const helix::PrintStartParams& extra_params = {}) override;
+
+    /// Recorded start_edited_print() calls, in call order
+    [[nodiscard]] const std::vector<EditedPrintRecord>& edited_prints() const {
+        return edited_prints_;
+    }
 
     /// Filenames handed to start_print(), in call order
     [[nodiscard]] const std::vector<std::string>& started_prints() const {
         return started_prints_;
+    }
+
+    /// The extra parameters each start_print() carried, in call order
+    [[nodiscard]] const std::vector<helix::PrintStartParams>& started_print_params() const {
+        return started_print_params_;
     }
 
     /// Recorded start_modified_print() calls, in call order
@@ -543,16 +654,32 @@ class MoonrakerJobAPIMock : public MoonrakerJobAPI {
         return modified_prints_;
     }
 
-    /// Make every later start_modified_print() call on_error instead of
-    /// on_success. The call is still recorded.
+    /// Make every later start_modified_print() and start_edited_print() call
+    /// on_error instead of on_success. The call is still recorded.
     void mock_fail_modified_prints(bool fail = true) {
         fail_modified_prints_ = fail;
     }
 
+    /// Make every later start_edited_print() call on_error with @p error (nullopt: answer
+    /// as fail_modified_prints says). The call is still recorded.
+    void mock_edited_print_error(std::optional<MoonrakerError> error) {
+        edited_print_error_ = std::move(error);
+    }
+
+    /// Make every later start_modified_print() call on_error with @p error (nullopt: answer
+    /// as fail_modified_prints says). The call is still recorded.
+    void mock_modified_print_error(std::optional<MoonrakerError> error) {
+        modified_print_error_ = std::move(error);
+    }
+
   private:
     std::vector<std::string> started_prints_;
+    std::vector<helix::PrintStartParams> started_print_params_;
     std::vector<ModifiedPrintRecord> modified_prints_;
+    std::vector<EditedPrintRecord> edited_prints_;
     bool fail_modified_prints_ = false;
+    std::optional<MoonrakerError> edited_print_error_;
+    std::optional<MoonrakerError> modified_print_error_;
 };
 
 } // namespace helix
@@ -568,7 +695,7 @@ class MoonrakerJobAPIMock : public MoonrakerJobAPI {
  *   MoonrakerClientMock mock_client;
  *   helix::PrinterState state;
  *   MoonrakerAPIMock mock_api(mock_client, state);
- *   // mock_api.transfers().download_file() now reads from assets/test_gcodes/
+ *   // mock_api.transfers().download_file() reads from assets/test_gcodes/
  */
 class MoonrakerAPIMock : public MoonrakerAPI {
   public:
@@ -583,14 +710,17 @@ class MoonrakerAPIMock : public MoonrakerAPI {
     ~MoonrakerAPIMock() override = default;
 
     // ========================================================================
-    // Overridden Connection/Subscription Proxies (no-ops for mock)
+    // Overridden Connection/Subscription Proxies: subscriptions forward to
+    // MoonrakerAPI (the mock client dispatches notifications itself),
+    // suppress_disconnect_modal() only records, get_gcode_store() answers
+    // canned entries
     // ========================================================================
 
     helix::SubscriptionId
-    subscribe_notifications(std::function<void(const json&)> callback) override;
+    subscribe_notifications(helix::SharedCallback<void(const json&)> callback) override;
     bool unsubscribe_notifications(helix::SubscriptionId id) override;
     void register_method_callback(const std::string& method, const std::string& name,
-                                  std::function<void(const json&)> callback) override;
+                                  helix::SharedCallback<void(const json&)> callback) override;
     bool unregister_method_callback(const std::string& method, const std::string& name) override;
     void suppress_disconnect_modal(uint32_t duration_ms) override;
 
@@ -605,7 +735,7 @@ class MoonrakerAPIMock : public MoonrakerAPI {
     }
     void get_gcode_store(int count,
                          std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
-                         std::function<void(const MoonrakerError&)> on_error) override;
+                         helix::SharedCallback<void(const MoonrakerError&)> on_error) override;
 
     // ========================================================================
     // Overridden Power Device Methods (return mock data)
@@ -739,6 +869,15 @@ class MoonrakerAPIMock : public MoonrakerAPI {
     /// uploaded since seeding. std::nullopt when the path is unknown.
     std::optional<std::string> get_uploaded_config(const std::string& path) const;
 
+    /// The gcode_macro sections query_configfile() answers with, replacing the
+    /// client mock's own. Without this, an injected config root (set_config_files())
+    /// answers with no gcode_macro sections: those files are the printer's config.
+    void set_configfile_macros(json macros);
+
+    /// The client mock's configfile.config, with the gcode_macro sections
+    /// set_configfile_macros() or set_config_files() decide.
+    void query_configfile(JsonCallback on_success, ErrorCallback on_error) override;
+
     /**
      * @brief Get the Timelapse mock sub-API for mock-specific helpers
      *
@@ -760,12 +899,11 @@ class MoonrakerAPIMock : public MoonrakerAPI {
   private:
     // Shared mock state for coordination with MoonrakerClientMock
     std::shared_ptr<MockPrinterState> mock_state_;
+    std::optional<json> configfile_macros_;
+    bool config_files_injected_ = false;
 
     // Mock power device states (for toggle testing)
     std::map<std::string, bool> mock_power_states_;
-
-    // Mock subscription ID counter
-    helix::SubscriptionId mock_next_subscription_id_ = 100;
 
     // Test spy state for suppress_disconnect_modal()
     size_t suppress_disconnect_modal_calls_ = 0;

@@ -24,13 +24,16 @@
 // Adding a machine means adding one Provider to the table in
 // toolchanger_addon.cpp - no call site changes.
 
+#include "core/tool_number_style.h"
+#include "json_fwd.h"
+#include "macro_choice.h"
+#include "toolhead_style.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include "hv/json.hpp"
 
 namespace helix {
 class PrinterDiscovery;
@@ -38,8 +41,7 @@ class PrinterDiscovery;
 
 namespace helix::toolchanger_addon {
 
-/// Sentinel meaning "use the detected default" in the settings picker.
-inline constexpr const char* kAutoMacro = "auto";
+using helix::kAutoMacro;
 
 /// Filament feeder on the frame. Default-constructed is the "no feeder" answer,
 /// so a tool changer nobody told anything exposes nothing.
@@ -74,25 +76,27 @@ struct ToolReading {
     /// KNOW, and acting on a guess would drive the carriage into a dock.
     bool sensor_error = false;
     /// The controller published `sensor_error` itself rather than us deriving it
-    /// from -2. Only Irbis3D publishes the flag, and only the flag is a fault on
+    /// from -2. Only [medusahc] publishes the flag, and only the flag is a fault on
     /// its own: -2 is one value for two answers, a pin fault and "the switch
     /// pattern matches no settled configuration". A swap in flight is always the
     /// second, because the tool is between its dock and the head.
     bool sensor_error_reported = false;
-    /// The machine's phase word, or empty when the frame did not say.
-    ///
-    /// The two controllers do NOT share a vocabulary, and this is deliberately
-    /// the raw word rather than a normalised enum, because callers need to tell
-    /// them apart:
-    ///   Irbis3D MedusaHC-Python-Controller  `operation`: idle/picking/dropping
-    ///   topi314/MedusaHC                    `state`:     uninitialized/ready/
-    ///                                                    changing/error
-    /// Verified against both sources, not inferred: `state` is a COARSER
-    /// vocabulary than `operation`, not another spelling of it.
+    /// The frame carried the controller's `sensor_error` flag at all, true or
+    /// false. Without it, sensor_error_reported = false says nothing.
+    bool sensor_error_named = false;
+    /// The machine's raw phase word, or empty when the frame did not say:
+    /// MedusaHC's `operation` (idle/changing/dropping/picking), or Z-Mod's.
     std::string operation;
-    /// True when `operation` came from the key that names the swap DIRECTION.
-    /// False for a machine whose phase word is only ever "changing", which
-    /// cannot say whether it is docking or picking. Available from the first
+    /// Irbis3D's `last_error`: the message its last failed operation latched,
+    /// empty once the next operation begins. nullopt when the frame did not
+    /// name it.
+    std::optional<std::string> last_error;
+    /// The tool the controller's current or last operation was moving to (or,
+    /// for a park, the tool being parked); -1 for none. nullopt when the frame
+    /// did not name it.
+    std::optional<int> target_tool;
+    /// True when this frame carried a phase word that names the swap DIRECTION
+    /// (dropping vs picking). False when it carried none. Available from the first
     /// status frame, unlike the phase words themselves, which only appear once a
     /// swap is already running - so this is what a caller keys on to decide what
     /// it can render BEFORE anything moves.
@@ -105,15 +109,14 @@ struct ToolReading {
     /// and callers must not conflate them: Moonraker republishes only the fields
     /// that CHANGED.
     ///
-    /// Upstream spells it `sensors` ({"e":1,"t0":1,...}), the fork spells it
-    /// flat `tool<N>_docked` booleans. Same physical answer.
+    /// Spelled `sensors` ({"e":1,"t0":1,...}) on the wire.
     std::vector<std::optional<bool>> docks;
-    /// Whether anything is on the head at all (`sensors.e` / `head_loaded`).
+    /// Whether anything is on the head at all (`sensors.e`).
     /// nullopt when the frame did not say.
     std::optional<bool> head_loaded;
     /// Frame-side gripper released. nullopt when this machine does not report it
-    /// at all. BOTH MedusaHC controllers publish `feeder_open`, so in practice
-    /// every machine carrying [medusahc] fills this in; the nullopt case is a
+    /// at all. [medusahc] publishes `feeder_open`, so in practice every machine
+    /// carrying it fills this in; the nullopt case is a
     /// changer with no such extra. The difference between "closed" and "never
     /// said" is what decides whether the step bar can name the release/grip
     /// phases (see AmsBackendToolChanger::get_operation_step_model).
@@ -123,14 +126,21 @@ struct ToolReading {
 /// How a swap is commanded on a machine where klipper-toolchanger is not the
 /// one doing it. Default-constructed - `present` false - means the printer has
 /// [toolchanger] and its SELECT_TOOL/UNSELECT_TOOL own the swap.
+///
+/// `present` is also the tool-mapping answer: these commands name the physical
+/// tool outright, and klipper-toolchanger's ASSIGN_TOOL does not reach them,
+/// so a remap has to rewrite the job file instead.
 struct ToolCommands {
     bool present = false;
     std::string provider_name; ///< Machine it came from, for logs
     /// Prefixed to the tool number: "T" sends T0, T1, ... Empty when absent.
     std::string select_prefix;
-    /// Unmounts whatever is on the head. Empty when the machine has no such
-    /// command and the tool can only be swapped for another.
+    /// Unmounts whatever is on the head; may be several lines. Empty when the
+    /// machine has no such command and the tool can only be swapped for another.
     std::string unselect;
+    /// klipper-toolchanger runs beside these commands, so INITIALIZE_TOOLCHANGER
+    /// exists even though it does not drive the swap.
+    bool initialize_available = false;
 };
 
 /// Presence of an add-on dock sensor. When set, read_tool() is worth calling on
@@ -144,6 +154,8 @@ struct ToolSensor {
 struct SlotMaterial {
     std::string material;             ///< Empty when the firmware has none set
     std::optional<std::uint32_t> rgb; ///< nullopt when unset or unparseable
+    /// Per-head filament presence, nullopt when the frame did not say.
+    std::optional<bool> filament_present;
 };
 
 /// What a firmware material source said in one status frame. Each field is
@@ -167,6 +179,27 @@ struct MaterialSource {
                                std::uint32_t rgb) = nullptr;
 };
 
+/// Filament feed through a changer's own shim, where the firmware offers one.
+/// Default-constructed means a head's Load is only a tool mount.
+struct ToolFeed {
+    bool present = false;
+    std::string provider_name; ///< Machine it came from, for logs
+    /// The gcode that feeds head n, indexed by head. An empty entry means the
+    /// printer published nothing to feed that head with; callers refuse rather
+    /// than build a command of their own.
+    std::vector<std::string> head_gcode;
+};
+
+/// The feed this printer offers, or an absent capability.
+ToolFeed resolve_tool_feed(const PrinterDiscovery& hw);
+
+/// Whether this printer moves filament only through the mounted tool, so a load
+/// or unload has to mount the tool first (mount_feed_sequence.h).
+bool feeds_through_mount(const PrinterDiscovery& hw);
+
+/// The head this printer's add-on carries (MedusaHC's own), or AUTO when it says nothing.
+ToolheadStyle head_style(const PrinterDiscovery& hw);
+
 /// The firmware material source this printer has, or an absent capability.
 MaterialSource resolve_material_source(const PrinterDiscovery& hw);
 
@@ -176,12 +209,189 @@ std::optional<MaterialReading> read_materials(const nlohmann::json& status, int 
 /// Whether any provider claims this printer.
 bool present(const PrinterDiscovery& hw);
 
+/// True only for a non-empty list where every name has the generated shape ("T0".."T5").
+bool tools_named_by_gcode(const std::vector<std::string>& tool_names);
+
+/// Gcode when the printer is plain klipper-toolchanger (`has_tool_changer()`, no
+/// provider here claiming it) and every `[tool]` section is named T<n>; Physical
+/// otherwise. Discovery invents T<n> names for a multi-extruder printer with no
+/// `[tool]` sections, and those say nothing about how the machine is labeled.
+helix::ui::ToolNumberStyle tool_number_style(const PrinterDiscovery& hw);
+
+/// Whether the Z-Mod Creator 5 changer row claims this printer: `zmod_color`
+/// plus the carriage grab buttons. The AD5X Z-Mod also publishes `zmod_color`
+/// but has no carriage buttons, so it cannot match. Backend selection asks this
+/// to tell Z-Mod's afclite AFC shim (which publishes the `AFC` objects an AFC
+/// panel wants) from a machine that is really a head changer.
+bool zmod_c5_present(const PrinterDiscovery& hw);
+
+/// Whether the firmware picks each tool's lane itself at print time. Z-Mod's
+/// afclite, a lane-picking shim that publishes AFC-shaped objects, asks for the
+/// lanes in its own material prompt when the print starts, and refuses SET_MAP.
+/// Z-Mod's built-in AFC emulation does not: it takes the print's map from the
+/// print start (helix::print_start) and keeps SET_MAP's lane map.
+bool firmware_picks_lanes_at_print(const PrinterDiscovery& hw);
+
+/// The Z-Mod Creator 5 provider row's name, so callers holding machine_name()
+/// or a ToolSensor's provider_name can ask whether the active row speaks the
+/// Z-Mod dialect — whose swap phases arrive as gcode-response markers rather
+/// than a status object's phase word.
+inline constexpr const char* kZmodC5ProviderName = "Creator 5 Pro";
+
+/// Classify one gcode-response line from Z-Mod's Creator 5 changer macros into
+/// the phase word the changer state machine consumes. Z-Mod narrates a swap
+/// through respond_info lines — the grab/unload retry loops ("Grab attempt for
+/// T0: 1 of 5...") and the per-head offset echoes that bracket `_T_IN` /
+/// `_T_OUT` ("X-Offset: 0.0000 _T_IN") — and each marker spells the swap
+/// direction, so each maps onto the picking/dropping vocabulary the MedusaHC
+/// controllers publish. nullopt for every other console line. If a firmware
+/// build does not echo the markers, nothing matches and the operation step bar
+/// stays suppressed — a marker that never arrives cannot paint a wrong step.
+std::optional<ToolReading> parse_zmod_marker(const std::string& line);
+
+/// Classify one line of Z-Mod's T_INFO output (`T_INFO` is read-only: it
+/// answers state, it moves nothing). Each tool row is one dock/carriage fact —
+/// "T1: HEAD" puts tool 1 on the carriage, "T0: home" seats it in its dock,
+/// "ERROR (both)" is a sensor fault, "?" is no news for that tool — so each
+/// line applies on its own and no block buffering is needed. The `Offset:`
+/// line closes the block (it is always last), which is the only place the
+/// answer "nothing is on the carriage" can be stated: every tool row said
+/// `home` and none said HEAD. nullopt for every other console line.
+std::optional<ToolReading> parse_zmod_tinfo_line(const std::string& line, bool& block_ended_out);
+
+/// One step of Z-Mod's Creator 5 extruder calibration (`_T_CALIBRATE_EXTRUDERS`,
+/// run by `CALIBRATE_EXTRUDERS`), as its `[CALIB]` console lines report it.
+struct ZmodCalibrationStep {
+    enum class Kind {
+        Started,  ///< "[CALIB] T1: ...": measuring has begun on this target
+        Skipped,  ///< "[CALIB] T1: Skipped (parameter T1=0)": left out by the T<n>=0 flag
+        Measured, ///< "[CALIB] T1: X=.. Y=.. Z=..": the target's position, in microns
+        Complete, ///< "Calibration complete.": offsets are written
+        Stored,   ///< "T1: X=.. Y=.. Z=..", untagged: the head's position as
+                  ///< extruder.json now holds it, measured this run or kept
+    };
+    Kind kind = Kind::Started;
+    /// The head 0..3, or -1 for the calibration station ("TS") and for Complete.
+    int tool = -1;
+    bool station = false; ///< The line is about the station ("TS"), not a head
+    std::optional<int> x_um;
+    std::optional<int> y_um;
+    std::optional<int> z_um;
+    /// Stored: this is the summary's last line, so every head's has arrived
+    bool closes_summary = false;
+};
+
+/// Classify one gcode-response line of Z-Mod's extruder calibration. The
+/// station is measured first, then each head in turn; a Measured head line
+/// carries the head's absolute position, which Z-Mod writes to extruder.json.
+/// After the completion sentence Z-Mod echoes every head's stored position,
+/// T0 through T3, skipped heads included, as untagged Stored lines: the only
+/// place a client can read extruder.json back, since Moonraker serves no root
+/// that holds it and the zmod_color object publishes none of it. A Stored line
+/// reads like any "T<n>: X=" text, so only a caller that has just seen the
+/// completion sentence may take it as one. A summary-shaped line whose numbers
+/// do not read is still Stored, with those axes empty.
+/// The Russian-language build words Skipped and Complete differently, so those
+/// two key on the parts that are the same in both: the `T<n>=0)` tail, and the
+/// English or Russian completion sentence. nullopt for every other console line.
+std::optional<ZmodCalibrationStep> parse_zmod_calibration_line(const std::string& line);
+
+/// One head's offset from Z-Mod's stored summary, relative to T0, in microns.
+struct ZmodHeadOffset {
+    int tool = -1;
+    int x_um = 0;
+    int y_um = 0;
+    int z_um = 0;
+    /// The head every offset is measured from, zero on every axis by definition
+    bool reference = false;
+};
+
+/// Each head's offset out of one run's Stored lines: its stored position minus
+/// T0's, the X/Y offset Z-Mod's tool change applies (zmod_color.py _T_IN), with
+/// Z on the same footing. T0 first. Nullopt unless every head the summary
+/// carries (T0..T3) is there exactly once: a summary with a garbled or missing
+/// line shows nothing rather than a partial or shifted table.
+std::optional<std::vector<ZmodHeadOffset>>
+zmod_calibration_offsets(const std::vector<ZmodCalibrationStep>& stored);
+
+/// What Z-Mod's afclite shim said in one status frame. The object is the
+/// firmware's own AFC compat surface; the fields read here are the ones whose
+/// semantics a boolean or the bundle evidence fixes. `current_state` is
+/// deliberately carried as an opaque word: its vocabulary beyond "idle" is
+/// unverified, so callers log it rather than act on it.
+struct AfcStateReading {
+    std::string current_state; ///< As published; empty when the frame did not say
+    bool error_state = false;  ///< The shim's own fault flag
+    std::string message;       ///< Its fault text, when it sent one
+    /// `lanes[].map` verbatim ("T0", "T2", ...; a list joined as "T0,T2"), indexed by lane; empty
+    /// when the frame carried no lane table. Read-only visibility: the lane→tool relation is the
+    /// firmware's own, and what it means for head indices is exactly what a field capture has to
+    /// settle before anything acts on it.
+    std::vector<std::string> lane_maps;
+};
+
+/// Pull an AfcStateReading out of a Moonraker status frame carrying the
+/// `zmod_afclite` (or its `AFC` alias) object, or the built-in emulation's
+/// `AFC`. nullopt when the frame carried neither object.
+std::optional<AfcStateReading> read_afc_state(const nlohmann::json& status);
+
+/// One afclite lane's Spoolman spool as its `AFC_lane <name>` object publishes
+/// it; spool_id 0 when the lane has none.
+struct AfcLaneSpool {
+    std::string lane; ///< The shim's lane name ("E0" is head 0)
+    int spool_id = 0;
+};
+
+/// The `spool_id` of every `AFC_lane <name>` object a status frame carries.
+/// nullopt when it carried none: a frame without the field is not a clearing.
+std::optional<std::vector<AfcLaneSpool>> read_afc_lane_spools(const nlohmann::json& status);
+
 /// The dock sensor this printer exposes, or an absent capability.
 ToolSensor resolve_tool_sensor(const PrinterDiscovery& hw);
+
+/// Gcode that brushes the mounted tool's nozzle clean, or empty when the
+/// printer has no such command.
+std::string clean_nozzle_gcode(const PrinterDiscovery& hw);
+
+/// A temperature floor the controller's resume command enforces: before a
+/// print it paused may resume onto a tool it must pick again, that tool's
+/// nozzle must be ABOVE min_nozzle_c.
+struct ResumeRule {
+    int min_nozzle_c = 0; ///< 0 for a controller with no such rule
+    std::string command;  ///< the controller command that enforces it
+};
+
+/// This printer's controller's resume rule, whether or not its RESUME runs it.
+ResumeRule resume_rule(const PrinterDiscovery& hw);
+
+/// Whether @p rule binds: the printer's RESUME macro, as configfile reports
+/// it, runs the command that enforces it. Wiring RESUME to that command is an
+/// install step the owner may skip, so a rule with no caller is no rule.
+bool resume_rule_in_force(const ResumeRule& rule);
 
 /// The swap commands this printer needs, or an absent capability meaning
 /// klipper-toolchanger is there and owns them.
 ToolCommands resolve_tool_commands(const PrinterDiscovery& hw);
+
+/// A macro package that wraps klipper-toolchanger's SELECT_TOOL in `<prefix><n>`
+/// commands (offsets, standby temperatures, a failed-change guard) and expects
+/// every tool change to go through them. klipper-toolchanger still runs
+/// underneath, so ASSIGN_TOOL, UNSELECT_TOOL and the tool listing are unchanged,
+/// unlike ToolCommands, which replaces klipper-toolchanger's swap. Default-
+/// constructed means a mount is klipper-toolchanger's own SELECT_TOOL.
+struct SwapMacro {
+    bool present = false;
+    std::string provider_name; ///< Package it came from, for logs
+    std::string select_prefix; ///< "T" sends T0, T1, ...
+    /// Tool numbers whose command the printer defines.
+    std::vector<int> numbers;
+
+    /// Whether `<select_prefix><number>` exists on this printer.
+    [[nodiscard]] bool has_command(int number) const;
+};
+
+/// The macro package wrapping this printer's tool change, or an absent capability.
+SwapMacro resolve_swap_macro(const PrinterDiscovery& hw);
 
 /// Machine name for logs and the AMS unit label ("MedusaHC"), or empty.
 std::string machine_name(const PrinterDiscovery& hw);
@@ -218,8 +428,12 @@ std::optional<ToolReading> read_tool(const nlohmann::json& status);
 /// neither 0 nor 1, and a switch pattern matching none of the settled
 /// configurations. A tool in transit between its dock and the head is always the
 /// second. So only a flag the controller published itself, or a -2 it still
-/// reports once at rest, is a fault. topi314's controller draws the same line,
-/// escalating -2 to state:"error" only while its machine state is ready.
+/// reports once at rest, is a fault.
+///
+/// Irbis3D's flag is a latch on the last operation, cleared only when the next
+/// one begins, while its current_tool follows the dock sensors live. At rest, a
+/// flag beside a definite carriage reading (-1 or a tool) describes a past
+/// failure: the sensors can tell which tool is mounted.
 [[nodiscard]] bool sensor_error_is_fault(const ToolReading& reading, bool swap_in_flight);
 
 } // namespace helix::toolchanger_addon

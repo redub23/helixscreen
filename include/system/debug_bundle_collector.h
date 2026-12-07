@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "board_identity.h"
+#include "json_fwd.h"
+#include "platform_table.h"
+#include "printer_event_journal.h"
 #include "system/diagnostics.h"
 #include "system/host_census.h"
+#include "system/moonraker_local_probe.h"
 #include "touch_calibration.h"
 
 #include <cstdint>
+#include <ctime>
 #include <functional>
 #include <string>
 #include <vector>
-
-#include "hv/json.hpp"
 
 namespace helix {
 
@@ -27,15 +31,28 @@ namespace helix {
  */
 struct PrinterSnapshot {
     bool captured = false;       ///< false = default-constructed, never filled
-    std::string model;           ///< PrinterState::get_printer_type(), copied
+    std::string model;           ///< PrinterState::profile_state().printer_type(), copied
     std::string klipper_version; ///< klipper_version subject, "" if unset
     int connection_state = -1;   ///< printer_connection_state subject; -1 = unavailable
     int klippy_state = -1;       ///< klippy_state subject; -1 = unavailable
+    /// Whether Klippy ever reported a state. Until it does, klippy_state holds
+    /// the subject's SHUTDOWN placeholder, which must not read as a shutdown.
+    bool klippy_state_reported = true;
     /// Firmware mains-monitor objects this printer publishes
     /// (helix::power_loss::required_status_objects), for the printer-state
     /// query. Empty on a printer without one.
     std::vector<std::string> mains_status_objects;
+    /// The plugin's event_journal feature is ready, so the bundle's
+    /// `event_journal` reads server.helix.journal rather than the screen's own.
+    bool journal_from_plugin = false;
+    /// A print job owns the machine (Preparing, Printing or Paused). Used on
+    /// the worker thread to skip /proc/pagetypeinfo while printing.
+    bool print_active = false;
 };
+
+/// Maps a log's name ("launcher.log", "klippy.log", "moonraker.log") to the
+/// local files that may hold it, in priority order.
+using LogLocator = std::function<std::vector<std::string>(const std::string& log_name)>;
 
 struct BundleOptions {
     bool include_klipper_logs = false;
@@ -45,6 +62,14 @@ struct BundleOptions {
     /// PrinterState itself, so a caller that leaves this uncaptured gets empty
     /// printer and moonraker sections.
     PrinterSnapshot printer;
+    /// The `ui_perf` section as serialized JSON, filled by upload_async() on the main
+    /// thread from the registered provider. Empty leaves the section out.
+    std::string ui_perf_json;
+    /// Where the on-disk logs are. Set, collect() reads every log it names off
+    /// disk, as this host's, and never asks Moonraker for one. Unset, the
+    /// launcher log comes from the install roots and the Klipper logs from
+    /// Moonraker or, for a same-host printer, the running daemons' argv.
+    LogLocator log_locator;
 };
 
 struct BundleResult {
@@ -100,6 +125,18 @@ class DebugBundleCollector {
     using ResultCallback = std::function<void(const BundleResult&)>;
     static void upload_async(const BundleOptions& options, ResultCallback callback);
 
+    /// What a bundle is built from once the main thread has read its share.
+    struct PreparedBundle;
+
+    /// @p options with what only the main thread may read filled in (the printer
+    /// snapshot, the `ui_perf` section) and the collector to run. MAIN THREAD ONLY.
+    /// Every bundle, uploaded or saved, starts here.
+    static PreparedBundle prepare(const BundleOptions& options);
+
+    /// The bundle as gzip-compressed JSON; empty when compression failed. Blocking
+    /// and slow (it asks Moonraker and walks the host): HttpExecutor::slow() only.
+    static std::vector<uint8_t> build_compressed(const PreparedBundle& prepared);
+
     /// Replaces collect() inside upload_async's worker, so a test can exercise the
     /// gate/compress/upload path without walking the host's /proc or asking
     /// systemd. An empty function restores the real collector. Main thread only;
@@ -107,18 +144,24 @@ class DebugBundleCollector {
     using CollectFn = std::function<nlohmann::json(const BundleOptions&)>;
     static void set_collect_override_for_test(CollectFn fn);
 
+    /// The app's UI cost counters live above this layer, so the app registers a
+    /// provider that serializes them. Main thread only; upload_async calls it there.
+    using UiPerfProvider = std::function<std::string()>;
+    static void set_ui_perf_provider(UiPerfProvider provider);
+
     /// Read PrinterState and its LVGL subjects into plain data.
     ///
     /// MAIN THREAD ONLY. lv_subject_get_string() hands back the subject's live
-    /// buffer, and PrinterState::get_printer_type() returns a reference to a
-    /// member with no mutex, so both must be copied where the writer cannot be
+    /// buffer, and the profile state's printer_type() returns a reference to
+    /// a member with no mutex, so both must be copied where the writer cannot be
     /// running concurrently.
     static PrinterSnapshot snapshot_printer_state();
 
     /// Individual collectors (public for testing)
     /// A projection of the caller's Diagnostics onto the legacy `system` keys
     /// (scripts/debug-bundle.sh --summary/--pretty read them), plus the host
-    /// census: distro, failed units and display-contending processes, every
+    /// census: distro, failed units, display-contending processes and the
+    /// kernel's memory-fragmentation tables (`buddyinfo`, `pagetypeinfo`), every
     /// string through sanitize_value(). Pure, so both are testable against a
     /// synthetic snapshot.
     static nlohmann::json collect_system_info(const diagnostics::Diagnostics& diag,
@@ -145,6 +188,26 @@ class DebugBundleCollector {
     /// Pure assembly from a snapshot — touches no LVGL and no PrinterState, so
     /// it is safe on the collect worker and testable without either.
     static nlohmann::json collect_printer_info(const PrinterSnapshot& snap);
+
+    /// The `event_journal` section: @p plugin_response (a server.helix.journal
+    /// reply) when @p from_plugin and it carries a result, else the screen's
+    /// own @p screen entries. Redacted like every other section. Pure.
+    static nlohmann::json build_event_journal(bool from_plugin,
+                                              const nlohmann::json& plugin_response,
+                                              const std::vector<JournalEntry>& screen);
+
+    /// The newest @p tail_bytes of klippy.log as Moonraker serves it, verbatim
+    /// apart from redaction; empty when Moonraker is unreachable. Blocking.
+    static std::string fetch_klipper_log_window(int tail_bytes);
+
+    /**
+     * @brief The hardware name a bundle reports for @p platform on @p board.
+     *
+     * The unified "mips" and "armv7" rows name a board family, so the board's own
+     * display name stands in for it; every other row names its hardware itself. Empty for a
+     * generic host (Pi, x86), which has no printer hardware of its own.
+     */
+    static std::string platform_model_for(const platform::Info* platform, board::Board board);
     /// `num_lines <= 0` (the default) ships the whole ring — see
     /// resolve_log_tail_lines().
     static std::string collect_log_tail(int num_lines = 0);
@@ -209,20 +272,83 @@ class DebugBundleCollector {
     /// desktop that has no evdev touch device at all.
     static nlohmann::json build_touch_info(const TouchRangeDiagnostics& diag);
 
-    static std::string collect_crash_txt();
     static nlohmann::json collect_sanitized_settings();
-    static std::string collect_klipper_log_tail(int num_lines = 2000);
+    /// Where a log tail came from, so the bundle can say how old it is.
+    struct LogOrigin {
+        std::string source;       ///< "moonraker" (served over HTTP) or "local" (read off disk)
+        std::string path;         ///< the local file read; "" for a served log
+        std::time_t modified = 0; ///< the file's last write; 0 when unknown
+    };
+
+    /// The line cap is a backstop; the byte window (kKlipperTailBytes) is what
+    /// bounds history. A chatty host (a CFS logs every RS-485 poll) still
+    /// condenses to thousands of distinct event lines across that window, and
+    /// the bundle upload accepts at most 500 KB gzipped.
+    static std::string collect_klipper_log_tail(int num_lines = 8000, LogOrigin* origin = nullptr,
+                                                const LogLocator& locate = {});
+
+    /// The `-l` / `--logfile` of the first running klippy.py in @p procs, when
+    /// absolute; "" otherwise. That file is the log Klippy is writing now, which
+    /// need not be the klippy.log Moonraker serves: a vendor layout can start
+    /// Klippy with a logfile outside Moonraker's data directory.
+    static std::string live_klippy_log_path(const std::vector<diag::ProcMatch>& procs);
+
+    /// Whether the running Klippy's own logfile should replace Moonraker's
+    /// copy: it was written more than kLogStaleSlackS after the served one, or
+    /// the served one's age is unknown (@p served_modified == 0).
+    static bool prefer_live_klippy_log(std::time_t live_modified, std::time_t served_modified);
+
+    /// The newest wall-clock stamp in a klippy.log tail, "YYYY-MM-DD HH:MM:SS"
+    /// in the printer's local time, or "". Klipper stamps wall time only on
+    /// "Start printer at" and "Log rollover at" lines; a line that opens with an
+    /// ISO date counts too.
+    static std::string last_klippy_log_stamp(const std::string& log);
+
+    /// The latest time Klippy is known to have connected, 0 when none: the last
+    /// "Klippy Connection Established" in @p moonraker_log (local time, read
+    /// only when @p moonraker_clock_is_local) and the last klippy_ready in
+    /// @p journal. @p from names which one won.
+    static std::time_t last_klippy_connection(const std::string& moonraker_log,
+                                              const std::vector<JournalEntry>& journal,
+                                              bool moonraker_clock_is_local, std::string* from);
+
+    /// The `klipper_log_meta` section. `stale` is true when the log was last
+    /// written more than kLogStaleSlackS before Klippy's latest connection (a
+    /// connecting Klippy always writes to its log), null when either time is
+    /// unknown.
+    static nlohmann::json assess_klipper_log(const LogOrigin& origin, const std::string& last_stamp,
+                                             std::time_t klippy_connected_at,
+                                             const std::string& connected_from);
+
+    /// The line a stale klipper_log opens with; "" when @p meta is not stale.
+    static std::string stale_klipper_log_banner(const nlohmann::json& meta);
+
+    /// Clock disagreement tolerated before a log counts as older than an event.
+    static constexpr int kLogStaleSlackS = 120;
+    /// 4 MiB of raw klippy.log is ~80 minutes of Klipper's one Stats line per
+    /// second; condense_klipper_log() strips that padding, so the payload stays
+    /// small while reaching back far enough to contain the incident.
+    static constexpr int kKlipperTailBytes = 4 * 1024 * 1024;
 
     /// Read klippy.log / moonraker.log straight off the local disk, for when
     /// Moonraker cannot serve them. Only for a same-host printer; the paths come
     /// from the daemons' own argv (see candidate_log_paths()), so an unknown
-    /// platform layout returns empty rather than a guess.
+    /// platform layout returns empty rather than a guess. A @p locate names the
+    /// paths instead, and its files count as this host's.
     static std::string collect_local_log_tail(const std::string& log_name, int num_lines,
-                                              int condense_max_repeats = 0);
+                                              int condense_max_repeats = 0,
+                                              LogOrigin* origin = nullptr,
+                                              const LogLocator& locate = {});
+    /// The line a local log fallback opens with: which file it read and how
+    /// long before @p now it was last written, so a stale copy that covers some
+    /// other session cannot pass for the incident's log.
+    static std::string local_log_source_line(const std::string& path, std::time_t modified,
+                                             std::time_t now);
     /// Line cap for moonraker.log. Deliberately far above what the byte budget
-    /// yields (a 2 MiB condensed window measured 4319 lines) so MOONRAKER_TAIL_BYTES
+    /// yields (a 2 MiB condensed window measured 4319 lines) so kMoonrakerTailBytes
     /// is what binds, not an arbitrary line count.
-    static std::string collect_moonraker_log_tail(int num_lines = 8000);
+    static std::string collect_moonraker_log_tail(int num_lines = 8000,
+                                                  const LogLocator& locate = {});
 
     /// One entry from Moonraker's `logs` file root.
     struct LogFileEntry {
@@ -261,14 +387,12 @@ class DebugBundleCollector {
     /// Read crash_report.txt from config_dir (persists after crash.txt consumed)
     static std::string collect_crash_report_txt(const std::string& config_dir);
 
-    /// Read raw crash.txt from config_dir (active crash, before next-boot rotation)
+    /// Read the newest raw crash record: crash.txt in config_dir, then in the
+    /// other config roots, then the rotated crash_1.txt to crash_3.txt
     static std::string collect_crash_txt(const std::string& config_dir);
 
-    /// Read crash_history.json from config_dir (past crash submissions)
-    static nlohmann::json collect_crash_history(const std::string& config_dir);
-
     /// Get double-hashed device ID from telemetry_device.json (for R2 cross-ref)
-    static std::string collect_device_id(const std::string& config_dir);
+    static std::string collect_device_id(const std::string& device_file);
 
     /// Read log tail from an explicit ordered list of paths (testable)
     static std::string collect_log_tail_from_paths(const std::vector<std::string>& paths,
@@ -305,6 +429,84 @@ class DebugBundleCollector {
     /// 865DXBQ7). Returns `{"same_host": false}` for a remote printer, where our
     /// own /proc says nothing about it.
     static nlohmann::json collect_moonraker_local_probe();
+
+    /// The `launcher_log` section: the tail of the freshest file in @p paths
+    /// (helix::logs::launcher_log_paths()), opening with its path and age, at
+    /// most @p max_lines lines and kLauncherLogMaxBytes, scrubbed. "" when none
+    /// exists, as on systemd hosts where the launcher logs to the journal.
+    static std::string collect_launcher_log(const std::vector<std::string>& paths,
+                                            int max_lines = kLauncherLogMaxLines);
+    /// A launcher start-to-exit cycle is a dozen lines, so this spans the last
+    /// couple of dozen restarts and their exit codes.
+    static constexpr int kLauncherLogMaxLines = 300;
+    /// @p name with the MAC address cut from a systemd MAC-based interface name
+    /// ("enx001122334455" -> "enx[MAC]"); any other name unchanged.
+    static std::string redact_mac_interface_name(const std::string& name);
+    /// Syslog or journal lines kept from the runs before this one, when a crash
+    /// record says the last one died: its [PrintHealth] memory samples and what
+    /// it was doing.
+    static constexpr int kPreviousRunLogMaxLines = 600;
+    static constexpr size_t kLauncherLogMaxBytes = 64 * 1024;
+
+    /// The `kernel_log` section: the kernel's kill and crash records from this
+    /// host, each whole OOM report around them, and nothing else. A daemon
+    /// that vanished mid-print was either OOM-killed or crashed, and only the
+    /// kernel says which; the report says by what allocation, and who held the
+    /// memory. Reads `dmesg`, then /dev/kmsg without blocking; a host that
+    /// denies both gets a note.
+    static nlohmann::json collect_kernel_log();
+
+    /// Whether a kernel log line records an OOM kill or a process crash
+    /// (public for testing).
+    static bool is_kernel_kill_line(const std::string& line);
+
+    /// The `kernel_log` section built from raw kernel log text. `lines`: the
+    /// kill and crash lines is_kernel_kill_line() accepts, the newest
+    /// @p max_lines, each truncated and sanitized. `oom_reports`: the newest
+    /// whole OOM reports, the lines from the OOM killer's "invoked oom-killer"
+    /// record to its "Killed process" line (public for testing).
+    static nlohmann::json filter_kernel_log(const std::string& text, const std::string& source,
+                                            size_t max_lines = kKernelLogMaxLines);
+
+    /// Newest kill/crash lines kept in `kernel_log.lines`. A single OOM kill
+    /// is about four matching lines, so this holds the last several incidents.
+    static constexpr size_t kKernelLogMaxLines = 40;
+    /// Longer kernel lines are cut here before scrubbing.
+    static constexpr size_t kKernelLogMaxLineBytes = 512;
+
+    /// Whether a kernel log line opens the kernel's OOM report: the OOM
+    /// killer's "<task> invoked oom-killer: gfp_mask=..., order=..." record.
+    static bool is_kernel_oom_report_start(const std::string& line);
+
+    /// Whether a kernel log line closes the OOM report: the OOM killer's
+    /// "... Killed process <pid> (<name>) total-vm:..." line, or one of its
+    /// no-kill outcomes ("Skip killing the task", "is already exiting",
+    /// "no killable processes").
+    static bool is_kernel_oom_report_end(const std::string& line);
+
+    /// Whether a kernel log line is one of the OOM killer's closing records
+    /// (`oom-kill:`, "Out of memory: Kill...", or an end line above) that may
+    /// pass the report line cap up to kKernelOomReportTailReserve.
+    static bool is_kernel_oom_report_tail(const std::string& line);
+
+    /// Body lines kept from one OOM report. A report is about 150 lines on a
+    /// printer, one per process in its task table; past this the task table's
+    /// middle is left out, a note in its place says how many, and up to
+    /// kKernelOomReportTailReserve closing lines still follow.
+    static constexpr size_t kKernelOomReportMaxLines = 400;
+    /// Closing lines (`oom-kill:`, "Out of memory: Kill...", "Killed process")
+    /// allowed past kKernelOomReportMaxLines. Unrelated fault lines never use
+    /// this reserve.
+    static constexpr size_t kKernelOomReportTailReserve = 3;
+    /// Maximum since-boot timestamp span (seconds) from a report's opening line
+    /// before an unclosed report is closed ahead of the late line, so a report
+    /// that never logs a closing line cannot soak unrelated kernel traffic.
+    static constexpr double kKernelOomReportMaxGapS = 10.0;
+    /// Whole OOM reports kept in `kernel_log.oom_reports`: the newest, except
+    /// that one which killed helix-screen outlives newer reports that did not.
+    /// Kills come in a burst (the first victim frees too little), so this holds
+    /// one incident.
+    static constexpr size_t kKernelOomReportMaxReports = 3;
 
     /// Collect filament system data (AFC, Happy Hare, ACE, Spoolman, tool changers)
     static nlohmann::json collect_filament_system_info(const nlohmann::json& object_list);
@@ -363,14 +565,14 @@ class DebugBundleCollector {
     /// exists is answerable from neither ZMOD's source nor the stock AD5X
     /// printer.cfg, and none of the seven AD5X bundles on hand could settle it.
     ///
-    /// Truncates at MAX_GCODE_MACRO_NAMES, reporting the drop rather than
+    /// Truncates at kMaxGcodeMacroNames, reporting the drop rather than
     /// silently shortening the list.
     static nlohmann::json extract_gcode_macro_names(const nlohmann::json& object_list);
 
     /// Cap on captured macro names. A stock AD5X config defines 5 macros and a
     /// ZMOD one a few hundred; this only bounds a pathological config, and the
     /// bundle records `gcode_macros_truncated` when it bites.
-    static constexpr size_t MAX_GCODE_MACRO_NAMES = 600;
+    static constexpr size_t kMaxGcodeMacroNames = 600;
 
     /// Collect printer.cfg and every config it `[include]`s, sanitized.
     ///
@@ -384,7 +586,7 @@ class DebugBundleCollector {
     /// the log copy arrives head-truncated when the fetch slices through it.
     ///
     /// Every file body goes through sanitize_text_block() (per-LINE
-    /// sanitize_value; see MAX_CONFIG_BYTES for why not whole-file).
+    /// sanitize_value; see kMaxConfigBytes for why not whole-file).
     static nlohmann::json collect_printer_config();
 
     /// Breadth-first walk of `root`'s `[include]` tree (public for testing).
@@ -421,16 +623,16 @@ class DebugBundleCollector {
     /// bodies are sanitized per line rather than whole - the cap here is about
     /// bundle size, not that guard. A ZMOD AD5X config is ~6668 lines / ~250 KB
     /// across its includes, so this holds a full one.
-    static constexpr size_t MAX_CONFIG_BYTES = 512 * 1024;
+    static constexpr size_t kMaxConfigBytes = 512 * 1024;
 
     /// Cap on how many config files are fetched, including printer.cfg itself.
     /// Guards a pathological include tree; the bundle records
     /// `truncated` when either cap bites.
-    static constexpr size_t MAX_CONFIG_FILES = 40;
+    static constexpr size_t kMaxConfigFiles = 40;
 
     /// Shape-collapse threshold for klippy.log. Tuned against Klipper's
     /// per-second Stats line and ZMOD's 4-line toolhead dump.
-    static constexpr int KLIPPER_CONDENSE_MAX_REPEATS = 40;
+    static constexpr int kKlipperCondenseMaxRepeats = 40;
 
     /// Shape-collapse threshold for moonraker.log. Higher than Klipper's because
     /// moonraker's most valuable repeated block is proc_stats._handle_shutdown()'s
@@ -439,7 +641,7 @@ class DebugBundleCollector {
     /// Vger1700's moonraker.log.2026-08-11, which had two 102 lines apart). 100
     /// keeps every block whole while still collapsing the log_request() padding
     /// that dominates a busy file.
-    static constexpr int MOONRAKER_CONDENSE_MAX_REPEATS = 100;
+    static constexpr int kMoonrakerCondenseMaxRepeats = 100;
 
     /// Byte window fetched for moonraker.log. Raised from the 512 KiB default
     /// because condensing shrinks the payload afterwards, so a bigger fetch buys
@@ -448,7 +650,7 @@ class DebugBundleCollector {
     /// shipped 240 KB. moonraker.log is also the log that SURVIVES the events
     /// klippy.log does not — it lives outside the Klipper tree, so a rollback or
     /// reinstall leaves it intact (bundle LYGVE39Y).
-    static constexpr int MOONRAKER_TAIL_BYTES = 2 * 1024 * 1024;
+    static constexpr int kMoonrakerTailBytes = 2 * 1024 * 1024;
 
     /// Collapse repeating noise in a raw klippy.log tail (public for testing).
     ///
@@ -457,14 +659,11 @@ class DebugBundleCollector {
     /// `max_repeats` occurrences, in place. The final `tail_lines` ship verbatim
     /// so the shutdown dump is never thinned.
     ///
-    /// Deliberately shape-based rather than a list of known-noisy prefixes. The
-    /// first version of this special-cased Klipper's per-second "Stats " line,
-    /// which was the only padding in the sample it was written against — on a
-    /// real ZMOD AD5X log the dominant noise turned out to be a 4-line
-    /// `toolhead: max_velocity/max_accel/...` dump repeated 7916 times, which
-    /// sailed straight through and made the shipped payload reach *less* far
-    /// than the unfiltered tail it replaced. Shape-collapse catches both, and
-    /// whatever the next firmware invents.
+    /// Deliberately shape-based rather than a list of known-noisy prefixes. A
+    /// list of Klipper's per-second "Stats " line alone would miss what
+    /// dominates a real ZMOD AD5X log: a 4-line
+    /// `toolhead: max_velocity/max_accel/...` dump repeated 7916 times.
+    /// Shape-collapse catches both, and whatever the next firmware invents.
     ///
     /// Measured on two real AD5X logs: a 4 MiB (~85 min) window of the 11.7 MB
     /// crash log condenses 36142 lines to ~1300 (~340 KiB) while keeping the MCU
@@ -493,7 +692,7 @@ class DebugBundleCollector {
      *
      * Catches MACs, tokens, credentials and emails. It cannot catch an SSID —
      * that is an arbitrary user-chosen string with no pattern — so SSIDs are
-     * kept out of the logs at the call site instead (include/log_redact.h).
+     * kept out of the logs at the call site instead (include/core/log_redact.h).
      */
     static std::string sanitize_text_block(const std::string& body);
 
@@ -501,9 +700,9 @@ class DebugBundleCollector {
     static std::vector<uint8_t> gzip_compress(const std::string& data);
 
   private:
-    static constexpr const char* WORKER_URL = "https://crash.helixscreen.org/v1/debug-bundle";
+    static constexpr const char* kWorkerUrl = "https://crash.helixscreen.org/v1/debug-bundle";
 
-    /// WORKER_URL with the HELIX_BUNDLE_WORKER_URL test override applied. The
+    /// kWorkerUrl with the HELIX_BUNDLE_WORKER_URL test override applied. The
     /// override exists so a test that reaches the real upload path posts to a
     /// loopback listener instead of the CDN — libhv honours no proxy
     /// environment, so this is the only thing keeping an ungated test run
@@ -520,13 +719,16 @@ class DebugBundleCollector {
 
     /// Get the Moonraker HTTP base URL (from IMoonrakerAPI if connected)
     static std::string get_moonraker_url();
+    /// Whether the configured Moonraker runs on this machine, so that our own
+    /// /proc, disk and clock describe the printer's host too.
+    static bool moonraker_on_this_host();
 
     /// Fetch the tail of a log file from Moonraker using HTTP Range requests.
     ///
     /// `condense_max_repeats` of 0 ships the window verbatim; anything positive
     /// runs it through condense_klipper_log() at that threshold. The condenser is
     /// shape-based, not Klipper-specific, so moonraker.log uses it too — with its
-    /// own threshold, see MOONRAKER_CONDENSE_MAX_REPEATS.
+    /// own threshold, see kMoonrakerCondenseMaxRepeats.
     ///
     /// `raw_bytes_out`, when non-null, receives how many bytes the fetch actually
     /// pulled off the wire, before condensing and the line cap. That is the only
@@ -549,6 +751,12 @@ class DebugBundleCollector {
 
     /// Check if a key name matches a sensitive pattern
     static bool is_sensitive_key(const std::string& key);
+};
+
+struct DebugBundleCollector::PreparedBundle {
+    BundleOptions options;
+    /// The collect override when a test set one, else empty (the real collect()).
+    CollectFn collect;
 };
 
 } // namespace helix

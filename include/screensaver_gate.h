@@ -18,27 +18,94 @@
 
 namespace helix::ui {
 
-/// Share of one core a running saver may use: 4 or more cores 0.50, 3 cores 0.37, 2 cores 0.25,
-/// otherwise 0.10 (a core count that failed to parse reads as one core). Halved while printing.
-double saver_budget_share(int cores, bool printing);
+/// Share of one core a running saver may use. Idle: 4 or more cores 1.00 (the
+/// saver is the foreground activity, and one core of a 4+ core board leaves the
+/// machine responsive), or 0.50 when every core is an in-order efficiency design
+/// (PlatformCapabilities::efficiency_cores_only), where a whole core of drawing still
+/// leaves the UI behind; 3 cores 0.75, 2 cores 0.50, otherwise 0.10 (a core count
+/// that failed to parse reads as one core). While printing: 0.25, 0.185, 0.125 and
+/// 0.05, since klippy shares the SoC and a starved host faults the print with
+/// "Timer too close".
+double saver_budget_share(int cores, bool efficiency_cores_only, bool printing);
+
+/// The most threads a saver draws a frame with.
+constexpr size_t kSaverMaxThreads = 2;
+
+/// How a running saver may use the board: the threads it draws a frame with and its budget
+/// as a share of one core.
+struct SaverCpuPlan {
+    size_t threads = 1;
+    double budget_share = 0.0;
+};
+
+/**
+ * @brief The threads and budget for a saver able to draw with `saver_threads` threads
+ *
+ * `fast_cores` is the cores a saver thread may run on at full speed: every core on a board of
+ * one design, the big cores of a big.LITTLE board, and 0 when a board mixes designs it cannot
+ * rank (saver_fast_cores). Idle with 4 or more of them, not all efficiency cores, the budget
+ * is kSaverMaxThreads cores and the saver draws with as many threads as both it and that
+ * budget allow, one core each. Every other board, a print in progress, or a saver that draws
+ * on one thread: one thread and saver_budget_share of all `cores`.
+ */
+SaverCpuPlan saver_cpu_plan(int cores, int fast_cores, bool efficiency_cores_only, bool printing,
+                            size_t saver_threads);
+
+/// saver_cpu_plan's `fast_cores`: `cores` on a board of one design, the fast cores on mixed
+/// cores, 0 on mixed cores none of which can be named fast.
+int saver_fast_cores(int cores, bool mixed_cores, size_t fast_cpu_count);
 
 enum class GateDecision {
     KEEP,      ///< within budget: the level stays
     STEP_DOWN, ///< over budget: run one level lower
     TOO_HEAVY, ///< over budget at the lowest level: the board cannot afford this saver
+    STEP_UP,   ///< comfortably under budget for long enough: run one level higher
 };
 
 /// What a window measuring `share` of one core against `budget` means for a saver running at
-/// `level` of `level_count` levels. A run never steps up.
+/// `level` of `level_count` levels.
 GateDecision decide_saver_level(double share, double budget, size_t level, size_t level_count);
 
-/// The app's CPU rate while no saver runs, over the last idle stretch of up to SPAN_NS.
+/// Consecutive windows a raise asks for, comfortably under budget, so a stored
+/// low level climbs back only after a sustained quiet run.
+inline constexpr int kStepUpWindows = 3;
+
+/// A window counts toward a raise at or below this fraction of the budget:
+/// marginal comfort must not buy a more expensive rung.
+inline constexpr double kStepUpComfort = 0.6;
+
+/// Consecutive-window comfort streak toward a step-up. A window above
+/// kStepUpComfort of the budget resets it, even one still within budget.
+class SaverComfortStreak {
+  public:
+    void add(double share, double budget) {
+        streak_ = share <= budget * kStepUpComfort ? streak_ + 1 : 0;
+    }
+    void reset() {
+        streak_ = 0;
+    }
+    int streak() const {
+        return streak_;
+    }
+
+  private:
+    int streak_ = 0;
+};
+
+/// A raise for a saver at `level` whose comfort streak reached kStepUpWindows.
+/// It never raises above `ceiling`, the highest rung (lowest level number)
+/// still open: 0 is the top rung, and a rung that stepped down this run is
+/// closed, since rungs cost about twice each other and a raise into it would
+/// only step down again.
+GateDecision decide_saver_level_up(size_t level, int comfortable_windows, size_t ceiling);
+
+/// The app's CPU rate while no saver runs, over the last idle stretch of up to kSpanNs.
 class IdleBaseline {
   public:
-    static constexpr uint64_t SPAN_NS = 10000000000ULL;
+    static constexpr uint64_t kSpanNs = 10000000000ULL;
     /// With fewer seconds of samples than this the rate reads as 0, which can only make the
     /// gate step down early, never late.
-    static constexpr uint64_t MIN_SPAN_NS = 3000000000ULL;
+    static constexpr uint64_t kMinSpanNs = 3000000000ULL;
 
     void add(CpuSample sample);
     void reset();
@@ -55,8 +122,8 @@ class IdleBaseline {
 /// Measures one run of a saver: a warm-up, then consecutive windows for as long as it runs.
 class SaverGateSession {
   public:
-    static constexpr uint64_t WARMUP_NS = 1000000000ULL;
-    static constexpr uint64_t WINDOW_NS = 5000000000ULL;
+    static constexpr uint64_t kWarmupNs = 1000000000ULL;
+    static constexpr uint64_t kWindowNs = 5000000000ULL;
 
     /// Starts a run at `start`, with `baseline_rate` cores of idle work to subtract.
     void begin(CpuSample start, double baseline_rate);

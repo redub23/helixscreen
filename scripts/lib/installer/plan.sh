@@ -22,6 +22,11 @@ print_plan() {
 # Steps the run will show, so a no-terminal run can number them [n/N].
 # apply_install skips exactly the steps left out here.
 plan_count_steps() {
+    # Checking system, Downloading, Installing files, Adding to the app menu.
+    if [ "${platform:-}" = "x86-desktop" ]; then
+        STEP_TOTAL=4
+        return 0
+    fi
     STEP_TOTAL=6
     [ -n "$(plan_missing_libs)" ] && STEP_TOTAL=$((STEP_TOTAL + 1))
     [ -n "${COMPETING_UIS_FOUND:-}" ] && STEP_TOTAL=$((STEP_TOTAL + 1))
@@ -35,9 +40,10 @@ plan_missing_libs() {
     echo ${MISSING_UNZIP_PKG:-} ${MISSING_RUNTIME_DEPS:-}
 }
 
-# False on a payload install, whose UI the mod starts at the next boot.
+# False on a payload install whose UI the mod starts at the next boot, true
+# on one that restarts the UI it replaced (mod_payload_restarts_ui).
 plan_starts_ui() {
-    [ "${HOST_SERVICE_MECHANISM:-}" != "mod-managed" ]
+    [ "${HOST_SERVICE_MECHANISM:-}" != "mod-managed" ] || mod_payload_restarts_ui
 }
 
 _plan_sep() { if [ "$UI_UTF8" = 1 ]; then printf ' · '; else printf ', '; fi; }
@@ -58,12 +64,14 @@ plan_adds_line() {
     for _pa in ${MOONRAKER_ADDS:-}; do
         case "$_pa" in
             update-manager) _pa_text="Moonraker update manager" ;;
+            update-manager-off) _pa_text="Moonraker update manager (off while on beta or dev)" ;;
             allowlist) _pa_text="service allowlist" ;;
             *) continue ;;
         esac
         _pal="${_pal:+$_pal$(_plan_sep)}$_pa_text"
     done
     [ -n "${KIAUH_DIR:-}" ] && _pal="${_pal:+$_pal$(_plan_sep)}KIAUH extension"
+    [ "${platform:-}" = "x86-desktop" ] && _pal="${_pal:+$_pal$(_plan_sep)}app menu entry"
     printf '%s' "$_pal"
 }
 
@@ -88,8 +96,10 @@ confirm_point() { # platform version
     fi
     _cp_libs=$(plan_missing_libs)
     _cp_add="$(plan_adds_line)"
+    _cp_mode="$(x86_flavour_plan_text)"
 
     plan_set Printer "$(plan_printer_line "$1")"
+    [ -n "$_cp_mode" ] && plan_set Mode "$_cp_mode"
     [ -d "${INSTALL_DIR:-}" ] && plan_set Found "HelixScreen at $INSTALL_DIR"
     plan_set "$_cp_label" "$_cp_install${PROBE_SIZE_TEXT:+$(_plan_sep)$PROBE_SIZE_TEXT}"
     [ "${clean_mode:-false}" = true ] && plan_set Remove \
@@ -97,10 +107,12 @@ confirm_point() { # platform version
     [ -n "$_cp_libs" ] && plan_set Libraries "$_cp_libs (apt)"
     [ -n "${COMPETING_UIS_FOUND:-}" ] && plan_set Disable "$COMPETING_UIS_FOUND"
     [ -n "$_cp_add" ] && plan_set Add "$_cp_add"
+    [ -n "${KIAUH_WRITE_SKIPPED:-}" ] && plan_set KIAUH \
+        "found at $(display_path "$KIAUH_WRITE_SKIPPED"), not writable without sudo: extension skipped"
     [ -n "${DISK_CHECK_DEFERRED:-}" ] && plan_set Disk "would check after sudo"
     # Under NoNewPrivileges sudo cannot run, and the steps that need it skip.
     if [ -n "${SUDO:-}" ] && ! _has_no_new_privs; then
-        plan_set sudo "needed for: service, ${_cp_libs:+libraries, }udev and polkit rules"
+        plan_set sudo "needed for: service, ${_cp_libs:+libraries, }${KIAUH_SUDO:+KIAUH extension, }udev and polkit rules"
     fi
 
     print_banner "$2" "${R2_CHANNEL:-stable}"
@@ -143,6 +155,7 @@ moonraker_step_detail() {
     for _ma in ${MOONRAKER_ADDS:-}; do
         case "$_ma" in
             update-manager) _ma_text="update manager" ;;
+            update-manager-off) _ma_text="update manager (off while on beta or dev)" ;;
             allowlist) _ma_text="service allowlist" ;;
             *) continue ;;
         esac
@@ -159,12 +172,24 @@ _summary_row() { printf '  %-10s %s\n' "$1" "$2" >&2; }
 print_summary() { # version
     _ps_channel="${R2_CHANNEL:-stable}"
     printf '\n' >&2
+    if [ "${platform:-}" = "x86-desktop" ]; then
+        printf '%b\n\n' "${BOLD}HelixScreen $1 is installed ($_ps_channel channel).${NC}" >&2
+        _summary_row Launch "HelixScreen in your app menu, or $(display_path "$INSTALL_DIR/bin/helix-screen")"
+        _summary_row Printer "the first start asks for it, or add --moonraker ws://PRINTER_IP:7125"
+        _summary_row Config "$(display_path "$INSTALL_DIR/config")"
+        _summary_row Updates "announced in the app; install them by re-running this installer"
+        _summary_row Remove "re-run this installer with --uninstall"
+        [ -z "${INSTALL_LOG_KEPT:-}" ] || _summary_row Log "$(display_path "$INSTALL_LOG_KEPT")"
+        return 0
+    fi
     if plan_starts_ui; then
         printf '%b\n\n' "${BOLD}HelixScreen $1 is running ($_ps_channel channel).${NC}" >&2
     else
         printf '%b\n\n' "${BOLD}HelixScreen $1 is installed ($_ps_channel channel). Reboot to start it.${NC}" >&2
         _summary_row Service "${INIT_SCRIPT_DEST:-}"
-        _summary_row "App log" "$(display_path "$INSTALL_DIR/logs/launcher.log")"
+        # The init script picks the launcher log's folder when it starts, so
+        # name the file and the tool that finds it rather than one guessed path.
+        _summary_row "App log" "launcher.log (Settings > Help & About > Upload Debug Bundle collects it)"
     fi
     if [ -n "${HELIX_CONFIG_EDITABLE:-}" ]; then
         _summary_row Config "$(display_path "$HELIX_CONFIG_EDITABLE")  (editable in Mainsail/Fluidd)"
@@ -180,4 +205,16 @@ print_summary() { # version
     [ -n "${COMPETING_UIS_FOUND:-}" ] && _summary_row Disabled "$COMPETING_UIS_FOUND  (re-enabled by --uninstall)"
     [ -n "${KIAUH_EXT_ADDED:-}" ] && _summary_row KIAUH "restart KIAUH to see the HelixScreen extension"
     [ -z "${INSTALL_LOG_KEPT:-}" ] || _summary_row Log "$(display_path "$INSTALL_LOG_KEPT")"
+}
+
+# The closing hedge on the boards whose display has needed a reboot to show a
+# new install. Printed only when this run did not see the UI come up, so it
+# never follows a summary that says the UI is running.
+print_reboot_note() { # platform
+    case "$1" in
+        ad5m|k1|k2) ;;
+        *) return 0 ;;
+    esac
+    [ "${HELIX_UI_CONFIRMED:-}" = "1" ] && return 0
+    log_note "You may need to reboot for the display to update."
 }

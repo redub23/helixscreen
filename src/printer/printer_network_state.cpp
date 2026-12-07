@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file printer_network_state.cpp
- * @brief Network and connection state management extracted from PrinterState
+ * @brief Network and connection state, one of PrinterState's domain sub-states
  *
  * Manages WebSocket connection state, network connectivity, and Klipper firmware
  * state. Maintains a derived nav_buttons_enabled subject for UI gating.
- *
- * Extracted from PrinterState as part of god class decomposition.
  */
 
 #include "printer_network_state.h"
 
 #include "connection_state.h" // For ConnectionState enum
+#include "error_wording.h"
 #include "json_utils.h"
 #include "printer_state.h" // For KlippyState enum
 #include "state/subject_macros.h"
@@ -22,8 +21,38 @@
 
 namespace helix {
 
+std::optional<KlippyState> parse_klippy_state(std::string_view state) {
+    if (state == "ready")
+        return KlippyState::READY;
+    if (state == "startup")
+        return KlippyState::STARTUP;
+    if (state == "shutdown")
+        return KlippyState::SHUTDOWN;
+    if (state == "error")
+        return KlippyState::ERROR;
+    return std::nullopt;
+}
+
+const char* klippy_state_name(KlippyState state) {
+    switch (state) {
+    case KlippyState::READY:
+        return "ready";
+    case KlippyState::STARTUP:
+        return "startup";
+    case KlippyState::SHUTDOWN:
+        return "shutdown";
+    case KlippyState::ERROR:
+        return "error";
+    }
+    return "error";
+}
+
+bool is_klippy_mcu_connect_error(std::string_view state_message) {
+    const auto c = error_wording::classify(state_message);
+    return c && c->category == error_wording::Category::McuConnect;
+}
+
 PrinterNetworkState::PrinterNetworkState() {
-    // Initialize string buffer
     std::memset(printer_connection_message_buf_, 0, sizeof(printer_connection_message_buf_));
     std::strcpy(printer_connection_message_buf_, "Disconnected");
 }
@@ -48,6 +77,10 @@ void PrinterNetworkState::init_subjects(bool register_xml) {
     // Klipper firmware state subject (default to SHUTDOWN until confirmed ready)
     INIT_SUBJECT_INT(klippy_state, static_cast<int>(KlippyState::SHUTDOWN), subjects_,
                      register_xml);
+    // A fresh subject has heard from no printer, so no reason describes it yet.
+    klippy_state_reported_ = false;
+    klippy_state_message_.clear();
+    klippy_state_message_describes_.reset();
 
     // Combined nav button enabled subject (connected AND klippy ready)
     // Starts disabled (0) - will be updated when connection/klippy state changes
@@ -61,6 +94,11 @@ void PrinterNetworkState::init_subjects(bool register_xml) {
     // resolve to this host. Set on CONNECTED edges by MoonrakerManager; the
     // UI-facing mirror of helix::is_moonraker_on_same_host().
     INIT_SUBJECT_INT(moonraker_is_remote, 0, subjects_, register_xml);
+
+    // Locality verdict for the current connection (MoonrakerLocality). Unlike
+    // moonraker_is_remote it distinguishes "not settled yet" from "local".
+    INIT_SUBJECT_INT(moonraker_locality, static_cast<int>(MoonrakerLocality::Unknown), subjects_,
+                     register_xml);
 
     INIT_SUBJECT_INT(klippy_state_message_seq, 0, subjects_, register_xml);
 
@@ -79,7 +117,6 @@ void PrinterNetworkState::deinit_subjects() {
 }
 
 void PrinterNetworkState::set_printer_connection_state_internal(int state, const char* message) {
-    // Called from main thread via ui_queue_update()
     // Log "Connected" at info level, transitional states at debug to reduce noise
     if (state == static_cast<int>(ConnectionState::CONNECTED)) {
         spdlog::info("[PrinterNetworkState] Printer connection state: Connected");
@@ -88,7 +125,6 @@ void PrinterNetworkState::set_printer_connection_state_internal(int state, const
                       message);
     }
 
-    // Track if we've ever successfully connected
     if (state == static_cast<int>(ConnectionState::CONNECTED) && !was_ever_connected_) {
         was_ever_connected_ = true;
         spdlog::debug(
@@ -101,7 +137,7 @@ void PrinterNetworkState::set_printer_connection_state_internal(int state, const
     lv_subject_set_int(&printer_connection_state_, state);
     spdlog::trace("[PrinterNetworkState] Subject value now: {}",
                   lv_subject_get_int(&printer_connection_state_));
-    lv_subject_copy_string(&printer_connection_message_, message);
+    lv_subject_set_string(&printer_connection_message_, message);
     update_nav_buttons_enabled();
     spdlog::trace("[PrinterNetworkState] Printer connection state update complete, observers "
                   "should be notified");
@@ -114,6 +150,17 @@ void PrinterNetworkState::set_moonraker_is_remote_internal(bool remote) {
     spdlog::info("[PrinterNetworkState] moonraker_is_remote: {} ({} Moonraker)", value,
                  remote ? "remote" : "same-host");
     lv_subject_set_int(&moonraker_is_remote_, value);
+}
+
+void PrinterNetworkState::set_moonraker_locality_internal(MoonrakerLocality locality) {
+    if (!subjects_initialized_) {
+        return;
+    }
+    const int value = static_cast<int>(locality);
+    if (lv_subject_get_int(&moonraker_locality_) == value)
+        return;
+    spdlog::debug("[PrinterNetworkState] moonraker_locality: {}", value);
+    lv_subject_set_int(&moonraker_locality_, value);
 }
 
 void PrinterNetworkState::set_network_status(int status) {
@@ -158,46 +205,26 @@ bool PrinterNetworkState::apply_webhooks(const nlohmann::json& webhooks, double 
         bool applied_state = false;
         auto message_describes = static_cast<KlippyState>(lv_subject_get_int(&klippy_state_));
 
-        if (webhooks.contains("state") && webhooks["state"].is_string()) {
-            std::string klippy_state_str = webhooks["state"].get<std::string>();
-            KlippyState new_state = KlippyState::READY;
-            bool recognized = true;
-
-            if (klippy_state_str == "ready") {
-                new_state = KlippyState::READY;
-            } else if (klippy_state_str == "startup") {
-                new_state = KlippyState::STARTUP;
-            } else if (klippy_state_str == "shutdown") {
-                new_state = KlippyState::SHUTDOWN;
-            } else if (klippy_state_str == "error") {
-                new_state = KlippyState::ERROR;
-            } else {
-                // Klipper documents exactly ready/startup/shutdown/error.
-                // Resolving anything else to READY would be fail-OPEN on a
-                // liveness signal: nav re-enabled and the gcode guards re-opened.
-                // Leave the current state alone instead; a stale-but-known
-                // state is safer than an invented READY. Deduped on the string so a value Klipper
-                // repeats every frame warns once, not per frame.
-                recognized = false;
-                if (last_unknown_klippy_state_ != klippy_state_str) {
-                    last_unknown_klippy_state_ = klippy_state_str;
-                    spdlog::warn("[PrinterNetworkState] Unrecognised webhooks.state '{}' — leaving "
-                                 "klippy state unchanged",
-                                 klippy_state_str);
-                }
-            }
-
-            if (recognized) {
-                changed = set_klippy_state_internal(new_state);
+        if (const auto state = json_util::read_field<std::string>(webhooks, "state")) {
+            const std::string& klippy_state_str = *state;
+            if (const std::optional<KlippyState> parsed = parse_klippy_state(klippy_state_str)) {
+                changed = set_klippy_state_internal(*parsed);
                 applied_state = true;
-                message_describes = new_state;
+                message_describes = *parsed;
+            } else if (last_unknown_klippy_state_ != klippy_state_str) {
+                // Leave the current state alone: a stale-but-known state is
+                // safer than an invented one. Deduped on the string so a value
+                // Klipper repeats every frame warns once, not per frame.
+                last_unknown_klippy_state_ = klippy_state_str;
+                spdlog::warn("[PrinterNetworkState] Unrecognised webhooks.state '{}' — leaving "
+                             "klippy state unchanged",
+                             klippy_state_str);
             }
         }
 
-        // Capture state_message (error/shutdown reason text)
-        if (webhooks.contains("state_message") && webhooks["state_message"].is_string()) {
-            set_klippy_state_message(webhooks["state_message"].get<std::string>(),
-                                     message_describes);
+        if (const auto state_message =
+                json_util::read_field<std::string>(webhooks, "state_message")) {
+            set_klippy_state_message(*state_message, message_describes);
         }
 
         // Only a frame that actually carried a usable state moves the guard.
@@ -234,14 +261,22 @@ void PrinterNetworkState::reset_klippy_state_freshness() {
 bool PrinterNetworkState::set_klippy_state_internal(KlippyState state) {
     const char* state_names[] = {"READY", "STARTUP", "SHUTDOWN", "ERROR"};
     int state_int = static_cast<int>(state);
-    if (lv_subject_get_int(&klippy_state_) == state_int)
+    const bool first_report = !klippy_state_reported_;
+    klippy_state_reported_ = true;
+    if (lv_subject_get_int(&klippy_state_) == state_int) {
+        // The subject's placeholder is SHUTDOWN, so a printer that really is shut
+        // down when first heard from sets no new value. Observers that ignore the
+        // placeholder still have to learn it has become the reported state.
+        if (first_report) {
+            lv_subject_notify(&klippy_state_);
+        }
         return false;
+    }
     spdlog::debug("[PrinterNetworkState] Klippy state changed: {} ({})", state_names[state_int],
                   state_int);
     lv_subject_set_int(&klippy_state_, state_int);
     update_nav_buttons_enabled();
 
-    // Clear state message when returning to READY (error is resolved)
     if (state == KlippyState::READY) {
         set_klippy_state_message("", state);
     }
@@ -272,7 +307,6 @@ void PrinterNetworkState::set_klippy_state_message(const std::string& message,
 }
 
 void PrinterNetworkState::update_nav_buttons_enabled() {
-    // Compute combined state: enabled when connected AND klippy ready
     int connection = lv_subject_get_int(&printer_connection_state_);
     int klippy = lv_subject_get_int(&klippy_state_);
     bool connected = (connection == static_cast<int>(ConnectionState::CONNECTED));

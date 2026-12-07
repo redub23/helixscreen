@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * @file printer_temperature_state.cpp
- * @brief Temperature state management extracted from PrinterState
+ * @brief Temperature state, one of PrinterState's domain sub-states
  *
  * Manages extruder and bed temperature subjects with decidegree precision.
  * Supports multiple extruders via dynamic ExtruderInfo map. The "active extruder"
@@ -10,14 +10,18 @@
 
 #include "printer_temperature_state.h"
 
-#include "ui_temperature_utils.h"
-
 #include "chamber_heater_backend.h"
+#include "core/subject.h"
+#include "core/temp_unit_subject.h"
+#include "core/temperature_units.h"
 #include "display_numbering.h"
+#include "dryer_text.h"
+#include "json_utils.h"
 #include "klipper_extruder_naming.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "state/subject_macros.h"
-#include "unit_conversions.h"
+#include "temperature_rules.h"
+#include "unit_conversions_json.h"
 
 #include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
@@ -45,6 +49,36 @@ static const char* chamber_fault_reason_text(chamber::FaultReason kind) {
     return "";
 }
 
+/// The sentence the user reads for a latched rejection. The fault cause names
+/// the classified fault when the backend reported one.
+static std::string chamber_rejection_text(chamber::CommandRejection kind,
+                                          chamber::RefusalCause cause, const char* fault_text) {
+    switch (kind) {
+    case chamber::CommandRejection::Conflict:
+        return lv_tr("The heater didn't accept the command.");
+    case chamber::CommandRejection::Auth:
+        return lv_tr("The heater did not accept the printer's credentials.");
+    case chamber::CommandRejection::Refused:
+        switch (cause) {
+        case chamber::RefusalCause::TurnedOff:
+            return lv_tr("The heater was turned off at the heater.");
+        case chamber::RefusalCause::Fault:
+            return fault_text && fault_text[0]
+                       ? fmt::format(fmt::runtime(lv_tr("The heater reports a fault: {}.")),
+                                     fault_text)
+                       : std::string(lv_tr("The heater reports a fault."));
+        case chamber::RefusalCause::Inhibited:
+            return lv_tr("The heater is inhibited.");
+        case chamber::RefusalCause::Unspecified:
+            break;
+        }
+        return lv_tr("The heater didn't accept the command.");
+    case chamber::CommandRejection::None:
+        break;
+    }
+    return "";
+}
+
 void PrinterTemperatureState::init_subjects(bool register_xml) {
     if (subjects_initialized_) {
         spdlog::debug("[PrinterTemperatureState] Subjects already initialized, skipping");
@@ -61,24 +95,44 @@ void PrinterTemperatureState::init_subjects(bool register_xml) {
     // before freeing its subject, and a PrinterState owned by a stack-allocated
     // test fixture does not outlive the process, so without it the XML scope
     // keeps resolving these names into storage that has gone away.
-    lv_subject_init_int(&active_extruder_temp_, 0);
+    active_extruder_temp_.init_int(0);
     subjects_.register_subject(&active_extruder_temp_, register_xml ? "extruder_temp" : nullptr);
     if (register_xml) {
         helix::xml::register_subject_in_current_scope("extruder_temp", &active_extruder_temp_);
     }
 
-    lv_subject_init_int(&active_extruder_target_, 0);
+    active_extruder_target_.init_int(0);
     subjects_.register_subject(&active_extruder_target_,
                                register_xml ? "extruder_target" : nullptr);
     if (register_xml) {
         helix::xml::register_subject_in_current_scope("extruder_target", &active_extruder_target_);
     }
 
-    lv_subject_init_int(&active_extruder_power_, -1);
+    active_extruder_power_.init_int(-1);
     subjects_.register_subject(&active_extruder_power_, register_xml ? "extruder_power" : nullptr);
     if (register_xml) {
         helix::xml::register_subject_in_current_scope("extruder_power", &active_extruder_power_);
     }
+
+    active_extruder_pa_.init_int(-1);
+    subjects_.register_subject(&active_extruder_pa_,
+                               register_xml ? "extruder_pressure_advance" : nullptr);
+    if (register_xml) {
+        helix::xml::register_subject_in_current_scope("extruder_pressure_advance",
+                                                      &active_extruder_pa_);
+    }
+
+    active_extruder_pa_nonlinear_.init_int(0);
+    subjects_.register_subject(&active_extruder_pa_nonlinear_,
+                               register_xml ? "extruder_pa_nonlinear" : nullptr);
+    if (register_xml) {
+        helix::xml::register_subject_in_current_scope("extruder_pa_nonlinear",
+                                                      &active_extruder_pa_nonlinear_);
+    }
+
+    // C++ only: the nonlinear tuner's live readout follows it.
+    pa_model_revision_.init_int(0);
+    subjects_.register_subject(&pa_model_revision_, nullptr);
 
     // Heater duty cycle, whole percent, -1 = the heater reports none.
     INIT_SUBJECT_INT(bed_power, -1, subjects_, register_xml);
@@ -132,11 +186,27 @@ void PrinterTemperatureState::init_subjects(bool register_xml) {
     chamber_heater_element_temp_text_lifetime_ = std::make_shared<bool>(true);
     INIT_SUBJECT_STRING(chamber_filter_fan_percent_text, "--", subjects_, register_xml);
     chamber_filter_fan_percent_text_lifetime_ = std::make_shared<bool>(true);
+    INIT_SUBJECT_INT(chamber_heater_command_rejected, 0, subjects_, register_xml);
+    chamber_heater_command_rejected_lifetime_ = std::make_shared<bool>(true);
+    INIT_SUBJECT_INT(chamber_heater_rejection_seq, 0, subjects_, false);
+    chamber_heater_rejection_seq_lifetime_ = std::make_shared<bool>(true);
+    INIT_SUBJECT_STRING(chamber_heater_rejection_text, "", subjects_, register_xml);
     INIT_SUBJECT_INT(chamber_dryer_active, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(chamber_dryer_reported, 0, subjects_, register_xml);
     INIT_SUBJECT_STRING(chamber_dryer_text, "", subjects_, register_xml);
 
     // Extruder version subject (bumped when extruder list changes)
     INIT_SUBJECT_INT(extruder_version, 0, subjects_, register_xml);
+
+    // The numeric subjects stay as they are on a °C/°F switch; only the strings
+    // built here from them are formatted again.
+    unit_observer_ = helix::ui::observe_temp_unit_change(this, [](PrinterTemperatureState* self) {
+        if (!self->subjects_initialized_) {
+            return;
+        }
+        self->publish_chamber_dryer();
+        self->publish_chamber_heater_element_temp();
+    });
 
     subjects_initialized_ = true;
     spdlog::trace("[PrinterTemperatureState] Subjects initialized successfully");
@@ -148,9 +218,11 @@ void PrinterTemperatureState::deinit_subjects() {
     }
 
     spdlog::debug("[PrinterTemperatureState] Deinitializing subjects");
+    unit_observer_.reset();
+    chamber_heater_element_temp_c_.reset();
 
     // Signal subject death FIRST — sets the pointed-to bool to false so that
-    // ALL ObserverGuards detect the subject as dead and skip lv_observer_remove()
+    // ALL ObserverGuards detect the subject as dead and skip lv_observer_delete()
     // on the about-to-be-freed observers. Then reset the shared_ptr. (#816)
     if (bed_temp_lifetime_)
         *bed_temp_lifetime_ = false;
@@ -182,6 +254,12 @@ void PrinterTemperatureState::deinit_subjects() {
     if (chamber_heater_offline_lifetime_)
         *chamber_heater_offline_lifetime_ = false;
     chamber_heater_offline_lifetime_.reset();
+    if (chamber_heater_command_rejected_lifetime_)
+        *chamber_heater_command_rejected_lifetime_ = false;
+    chamber_heater_command_rejected_lifetime_.reset();
+    if (chamber_heater_rejection_seq_lifetime_)
+        *chamber_heater_rejection_seq_lifetime_ = false;
+    chamber_heater_rejection_seq_lifetime_.reset();
     if (chamber_heater_externally_controlled_lifetime_)
         *chamber_heater_externally_controlled_lifetime_ = false;
     chamber_heater_externally_controlled_lifetime_.reset();
@@ -215,21 +293,20 @@ void PrinterTemperatureState::deinit_subjects() {
         info.power_lifetime.reset();
     }
 
-    // Now safe to deinit dynamic per-extruder subjects
+    // Safe to deinit dynamic per-extruder subjects here
     for (auto& [name, info] : extruders_) {
         if (info.temp_subject) {
-            lv_subject_deinit(info.temp_subject.get());
+            info.temp_subject->reset();
         }
         if (info.target_subject) {
-            lv_subject_deinit(info.target_subject.get());
+            info.target_subject->reset();
         }
         if (info.power_subject) {
-            lv_subject_deinit(info.power_subject.get());
+            info.power_subject->reset();
         }
     }
     extruders_.clear();
 
-    // Reset active extruder to default
     active_extruder_name_ = "extruder";
 
     subjects_.deinit_all();
@@ -238,14 +315,29 @@ void PrinterTemperatureState::deinit_subjects() {
 
 namespace {
 
-/// Single extruder: "Nozzle". Multiple: "Nozzle 1", "Nozzle 2", ... in the
-/// current language.
+/// Every field the firmware reports for the model, compared.
+bool same_pa_model(const helix::pa::PaModel& a, const helix::pa::PaModel& b) {
+    return a.kind == b.kind && a.k == b.k && a.linear_advance == b.linear_advance &&
+           a.nonlinear_offset == b.nonlinear_offset &&
+           a.linearization_velocity == b.linearization_velocity && a.time_offset == b.time_offset &&
+           a.smooth_time == b.smooth_time;
+}
+
+/// K as the active pressure-advance subject stores it: x 10000.
+int pa_to_subject(float k) {
+    return static_cast<int>(std::lround(k * 10000.0f));
+}
+
+/// Single extruder: "Nozzle". Multiple: "Nozzle 1", "Nozzle 2", ... ("Nozzle T0"
+/// in the printer's G-code tool number style) in the current language.
 std::string extruder_display_name(size_t index, bool multi) {
     if (!multi) {
         return lv_tr("Nozzle");
     }
+    const int i = static_cast<int>(index);
     return std::string(lv_tr("Nozzle")) + " " +
-           helix::ui::lane_number_text(static_cast<int>(index));
+           helix::ui::tool_number_text(helix::ui::active_tool_number_style(),
+                                       helix::ui::tool_label(i), i);
 }
 
 } // namespace
@@ -272,7 +364,7 @@ void PrinterTemperatureState::init_extruders(const std::vector<std::string>& hea
         // Signal subject death FIRST - sets the pointed-to bool to false so that
         // ALL ObserverGuards (including those in other services that still hold
         // shared_ptr copies) detect the subject as dead and skip
-        // lv_observer_remove() on the about-to-be-freed observers. (#816)
+        // lv_observer_delete() on the about-to-be-freed observers. (#816)
         auto& info = it->second;
         for (auto* lt : {&info.temp_lifetime, &info.target_lifetime, &info.power_lifetime}) {
             if (*lt)
@@ -281,7 +373,7 @@ void PrinterTemperatureState::init_extruders(const std::vector<std::string>& hea
         }
         for (auto* subj : {&info.temp_subject, &info.target_subject, &info.power_subject}) {
             if (*subj)
-                lv_subject_deinit(subj->get());
+                (*subj)->reset();
         }
         it = extruders_.erase(it);
         changed = true;
@@ -295,18 +387,18 @@ void PrinterTemperatureState::init_extruders(const std::vector<std::string>& hea
         info.name = name;
 
         // Create heap-allocated subjects (stable across rehash)
-        info.temp_subject = std::make_unique<lv_subject_t>();
-        lv_subject_init_int(info.temp_subject.get(), 0);
+        info.temp_subject = std::make_unique<helix::Subject>();
+        info.temp_subject->init_int(0);
         info.temp_lifetime = std::make_shared<bool>(true);
 
-        info.target_subject = std::make_unique<lv_subject_t>();
-        lv_subject_init_int(info.target_subject.get(), 0);
+        info.target_subject = std::make_unique<helix::Subject>();
+        info.target_subject->init_int(0);
         info.target_lifetime = std::make_shared<bool>(true);
 
         // Duty in whole percent, -1 until the heater reports one - the same
         // unknown-sentinel the active-extruder and bed power subjects use.
-        info.power_subject = std::make_unique<lv_subject_t>();
-        lv_subject_init_int(info.power_subject.get(), -1);
+        info.power_subject = std::make_unique<helix::Subject>();
+        info.power_subject->init_int(-1);
         info.power_lifetime = std::make_shared<bool>(true);
 
         spdlog::trace("[PrinterTemperatureState] Registered extruder: {}", name);
@@ -345,7 +437,7 @@ void PrinterTemperatureState::refresh_display_names() {
 lv_subject_t* PrinterTemperatureState::get_extruder_temp_subject(const std::string& name) {
     auto it = extruders_.find(name);
     if (it != extruders_.end() && it->second.temp_subject) {
-        return it->second.temp_subject.get();
+        return it->second.temp_subject->get();
     }
     return nullptr;
 }
@@ -355,7 +447,7 @@ lv_subject_t* PrinterTemperatureState::get_extruder_temp_subject(const std::stri
     auto it = extruders_.find(name);
     if (it != extruders_.end() && it->second.temp_subject) {
         lifetime = it->second.temp_lifetime;
-        return it->second.temp_subject.get();
+        return it->second.temp_subject->get();
     }
     lifetime.reset();
     return nullptr;
@@ -364,7 +456,7 @@ lv_subject_t* PrinterTemperatureState::get_extruder_temp_subject(const std::stri
 lv_subject_t* PrinterTemperatureState::get_extruder_target_subject(const std::string& name) {
     auto it = extruders_.find(name);
     if (it != extruders_.end() && it->second.target_subject) {
-        return it->second.target_subject.get();
+        return it->second.target_subject->get();
     }
     return nullptr;
 }
@@ -374,7 +466,7 @@ lv_subject_t* PrinterTemperatureState::get_extruder_target_subject(const std::st
     auto it = extruders_.find(name);
     if (it != extruders_.end() && it->second.target_subject) {
         lifetime = it->second.target_lifetime;
-        return it->second.target_subject.get();
+        return it->second.target_subject->get();
     }
     lifetime.reset();
     return nullptr;
@@ -385,14 +477,13 @@ lv_subject_t* PrinterTemperatureState::get_extruder_power_subject(const std::str
     auto it = extruders_.find(name);
     if (it != extruders_.end() && it->second.power_subject) {
         lifetime = it->second.power_lifetime;
-        return it->second.power_subject.get();
+        return it->second.power_subject->get();
     }
     lifetime.reset();
     return nullptr;
 }
 
 void PrinterTemperatureState::set_active_extruder(const std::string& name) {
-    // Verify the extruder exists in our map
     auto it = extruders_.find(name);
     if (it == extruders_.end()) {
         spdlog::warn("[PrinterTemperatureState] Unknown extruder '{}', keeping '{}'", name,
@@ -411,7 +502,7 @@ void PrinterTemperatureState::set_active_extruder(const std::string& name) {
     // Sync current values from per-extruder subjects to active subjects
     const auto& info = it->second;
     if (info.temp_subject) {
-        int new_temp = lv_subject_get_int(info.temp_subject.get());
+        int new_temp = lv_subject_get_int(info.temp_subject->get());
         int old_temp = lv_subject_get_int(&active_extruder_temp_);
         lv_subject_set_int(&active_extruder_temp_, new_temp);
         if (old_temp == new_temp) {
@@ -419,16 +510,45 @@ void PrinterTemperatureState::set_active_extruder(const std::string& name) {
         }
     }
     if (info.target_subject) {
-        int new_target = lv_subject_get_int(info.target_subject.get());
+        int new_target = lv_subject_get_int(info.target_subject->get());
         lv_subject_set_int(&active_extruder_target_, new_target);
     }
     // Duty resyncs with them: Moonraker deltas omit unchanged fields, so the
     // new tool may not carry a power frame for a long time, and without this
     // the mirror keeps displaying the previous tool's duty.
     if (info.power_subject) {
-        int new_power = lv_subject_get_int(info.power_subject.get());
+        int new_power = lv_subject_get_int(info.power_subject->get());
         lv_subject_set_int(&active_extruder_power_, new_power);
     }
+    publish_active_pa(info.pa_model);
+}
+
+void PrinterTemperatureState::publish_active_pa(const helix::pa::PaModel& m) {
+    // Every temperature frame passes through here: setting an unchanged value
+    // would still notify every PA observer several times a second.
+    const auto v = m.primary_value();
+    const int pa = v ? pa_to_subject(*v) : -1;
+    if (lv_subject_get_int(&active_extruder_pa_) != pa) {
+        lv_subject_set_int(&active_extruder_pa_, pa);
+    }
+    const int nonlinear = m.nonlinear() ? 1 : 0;
+    if (lv_subject_get_int(&active_extruder_pa_nonlinear_) != nonlinear) {
+        lv_subject_set_int(&active_extruder_pa_nonlinear_, nonlinear);
+    }
+}
+
+std::optional<float>
+PrinterTemperatureState::extruder_pressure_advance(const std::string& name) const {
+    auto it = extruders_.find(name);
+    if (it == extruders_.end()) {
+        return std::nullopt;
+    }
+    return it->second.pa_model.primary_value();
+}
+
+helix::pa::PaModel PrinterTemperatureState::extruder_pa_model(const std::string& name) const {
+    auto it = extruders_.find(name);
+    return it == extruders_.end() ? helix::pa::PaModel{} : it->second.pa_model;
 }
 
 const std::string& PrinterTemperatureState::active_extruder_name() const {
@@ -444,15 +564,15 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
             return;
         }
         const auto& obj = status[object];
-        if (!obj.contains("power") || !obj["power"].is_number()) {
+        const auto power = json_util::read_field<double>(obj, "power");
+        if (!power) {
             return;
         }
-        int pct = static_cast<int>(std::lround(obj["power"].get<double>() * 100.0));
+        int pct = static_cast<int>(std::lround(*power * 100.0));
         pct = std::clamp(pct, 0, 100);
         lv_subject_set_int(subject, pct);
     };
 
-    // Update dynamic per-extruder subjects
     for (auto& [name, info] : extruders_) {
         if (!status.contains(name)) {
             // Moonraker status updates are DELTAS — an extruder holding steady
@@ -463,43 +583,58 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
             // flat. Re-notify the last-known value so observers fire and the line
             // keeps advancing. Guard on >0 so a never-initialized head doesn't
             // push a spurious 0 (the chart/history 0-filters would drop it anyway).
-            if (lv_subject_get_int(info.temp_subject.get()) > 0)
-                lv_subject_notify(info.temp_subject.get());
+            if (lv_subject_get_int(info.temp_subject->get()) > 0)
+                lv_subject_notify(info.temp_subject->get());
             continue;
         }
         const auto& data = status[name];
 
-        if (data.contains("temperature") && data["temperature"].is_number()) {
-            int temp_deci = helix::units::json_to_decidegrees(data, "temperature");
-            info.temperature = data["temperature"].get<float>();
-            int old_temp = lv_subject_get_int(info.temp_subject.get());
-            lv_subject_set_int(info.temp_subject.get(), temp_deci);
+        if (const auto temperature = json_util::read_field<double>(data, "temperature")) {
+            int temp_deci = helix::units::to_decidegrees(*temperature);
+            info.temperature = static_cast<float>(*temperature);
+            int old_temp = lv_subject_get_int(info.temp_subject->get());
+            lv_subject_set_int(info.temp_subject->get(), temp_deci);
             if (old_temp == temp_deci) {
-                lv_subject_notify(info.temp_subject.get());
+                lv_subject_notify(info.temp_subject->get());
             }
         }
 
-        if (data.contains("target") && data["target"].is_number()) {
-            int target_deci = helix::units::json_to_decidegrees(data, "target");
-            info.target = data["target"].get<float>();
+        if (const auto target = json_util::read_field<double>(data, "target")) {
+            int target_deci = helix::units::to_decidegrees(*target);
+            info.target = static_cast<float>(*target);
             // Latch the last non-zero target so it survives cooldown-to-0. The
             // swap-preheat guard consults this to keep the nozzle hot enough to
             // purge the previous material even after it has cooled.
             if (info.target > 0.0f) {
                 info.last_nonzero_target = info.target;
             }
-            lv_subject_set_int(info.target_subject.get(), target_deci);
+            lv_subject_set_int(info.target_subject->get(), target_deci);
         }
 
-        publish_power(name, info.power_subject.get());
+        auto pa_model = helix::pa::read_pa_model(data, info.pa_model);
+        if (!same_pa_model(pa_model, info.pa_model)) {
+            info.pa_model = pa_model;
+            lv_subject_set_int(&pa_model_revision_, lv_subject_get_int(&pa_model_revision_) + 1);
+        }
+
+        if (const auto d = json_util::read_field<double>(data, "nozzle_diameter")) {
+            if (std::isfinite(*d) && *d > 0.0) {
+                info.nozzle_diameter = *d;
+            }
+        }
+        if (auto volume_type = json_util::read_field<std::string>(data, "nozzle_volume_type")) {
+            info.nozzle_volume_type = std::move(*volume_type);
+        }
+
+        publish_power(name, info.power_subject->get());
     }
 
     // Update active extruder subjects from the currently active extruder's data
     if (status.contains(active_extruder_name_)) {
         const auto& active = status[active_extruder_name_];
 
-        if (active.contains("temperature") && active["temperature"].is_number()) {
-            int temp_deci = helix::units::json_to_decidegrees(active, "temperature");
+        if (const auto temperature = json_util::read_field<double>(active, "temperature")) {
+            int temp_deci = helix::units::to_decidegrees(*temperature);
             int old_temp = lv_subject_get_int(&active_extruder_temp_);
             lv_subject_set_int(&active_extruder_temp_, temp_deci);
             if (old_temp == temp_deci) {
@@ -507,18 +642,25 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
             }
         }
 
-        if (active.contains("target") && active["target"].is_number()) {
-            int target_deci = helix::units::json_to_decidegrees(active, "target");
+        if (const auto target = json_util::read_field<double>(active, "target")) {
+            int target_deci = helix::units::to_decidegrees(*target);
             lv_subject_set_int(&active_extruder_target_, target_deci);
+        }
+
+        // Status can arrive before init_extruders() lists the active extruder;
+        // its readout still follows the frames.
+        if (const auto it = extruders_.find(active_extruder_name_); it != extruders_.end()) {
+            publish_active_pa(it->second.pa_model);
+        } else {
+            unlisted_active_pa_ = helix::pa::read_pa_model(active, unlisted_active_pa_);
+            publish_active_pa(unlisted_active_pa_);
         }
     }
 
     // Update bed temperature (stored as decidegrees for 0.1C resolution)
-    if (status.contains("heater_bed")) {
-        const auto& bed = status["heater_bed"];
-
-        if (bed.contains("temperature") && bed["temperature"].is_number()) {
-            int temp_deci = helix::units::json_to_decidegrees(bed, "temperature");
+    if (const auto* bed = json_util::find_member(status, "heater_bed")) {
+        if (const auto temperature = json_util::read_field<double>(*bed, "temperature")) {
+            int temp_deci = helix::units::to_decidegrees(*temperature);
             int old_temp = lv_subject_get_int(&bed_temp_);
             lv_subject_set_int(&bed_temp_, temp_deci);
             if (old_temp == temp_deci) {
@@ -528,8 +670,8 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                           temp_deci % 10);
         }
 
-        if (bed.contains("target") && bed["target"].is_number()) {
-            int target_deci = helix::units::json_to_decidegrees(bed, "target");
+        if (const auto target = json_util::read_field<double>(*bed, "target")) {
+            int target_deci = helix::units::to_decidegrees(*target);
             if (lv_subject_get_int(&bed_target_) != target_deci) {
                 lv_subject_set_int(&bed_target_, target_deci);
                 spdlog::trace("[PrinterTemperatureState] Bed target: {}.{}C", target_deci / 10,
@@ -550,8 +692,8 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
     if (!chamber_source.empty() && status.contains(chamber_source)) {
         const auto& chamber = status[chamber_source];
 
-        if (chamber.contains("temperature") && chamber["temperature"].is_number()) {
-            int temp_deci = helix::units::json_to_decidegrees(chamber, "temperature");
+        if (const auto temperature = json_util::read_field<double>(chamber, "temperature")) {
+            int temp_deci = helix::units::to_decidegrees(*temperature);
             if (lv_subject_get_int(&chamber_temp_) != temp_deci) {
                 lv_subject_set_int(&chamber_temp_, temp_deci);
                 spdlog::trace("[PrinterTemperatureState] Chamber temp ({}): {}.{}C", chamber_source,
@@ -570,9 +712,11 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
         // that target flows through the cooling-fan branch below instead and
         // is neutralized by the resting-target comparison in
         // chamber_effective_setpoint().
-        if (chamber_heater_name_.rfind("temperature_fan ", 0) != 0 && chamber.contains("target") &&
-            chamber["target"].is_number()) {
-            int target_deci = helix::units::json_to_decidegrees(chamber, "target");
+        const auto target = chamber_heater_name_.rfind("temperature_fan ", 0) != 0
+                                ? json_util::read_field<double>(chamber, "target")
+                                : std::nullopt;
+        if (target) {
+            int target_deci = helix::units::to_decidegrees(*target);
             if (lv_subject_get_int(&chamber_target_) != target_deci) {
                 lv_subject_set_int(&chamber_target_, target_deci);
                 spdlog::trace("[PrinterTemperatureState] Chamber target: {}.{}C", target_deci / 10,
@@ -588,8 +732,8 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
     // a printer can have both a chamber heater AND a separate cooling fan.
     if (!chamber_cooling_fan_name_.empty() && status.contains(chamber_cooling_fan_name_)) {
         const auto& fan = status[chamber_cooling_fan_name_];
-        if (fan.contains("target") && fan["target"].is_number()) {
-            int target_deci = helix::units::json_to_decidegrees(fan, "target");
+        if (const auto target = json_util::read_field<double>(fan, "target")) {
+            int target_deci = helix::units::to_decidegrees(*target);
             if (lv_subject_get_int(&chamber_fan_target_) != target_deci) {
                 lv_subject_set_int(&chamber_fan_target_, target_deci);
                 spdlog::trace("[PrinterTemperatureState] Chamber cooling-fan target: {}.{}C",
@@ -616,8 +760,8 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                     lv_subject_set_int(&chamber_heater_inhibited_, *d->inhibited ? 1 : 0);
                 }
                 if (d->fault_reason_kind.has_value()) {
-                    lv_subject_copy_string(&chamber_heater_fault_reason_text_,
-                                           chamber_fault_reason_text(*d->fault_reason_kind));
+                    lv_subject_set_string(&chamber_heater_fault_reason_text_,
+                                          chamber_fault_reason_text(*d->fault_reason_kind));
                 }
                 if (d->fault_reason.has_value() && !d->fault_reason->empty()) {
                     // Vendor code is log-only — the UI shows the translated kind.
@@ -626,26 +770,14 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                         backend->id(), *d->fault_reason);
                 }
                 if (d->element_temp_c.has_value()) {
-                    if (std::isnan(*d->element_temp_c)) {
-                        lv_subject_copy_string(&chamber_heater_element_temp_text_, "--");
-                    } else {
-                        // Canonical decimal-drop rule (one decimal <100°C, whole
-                        // degrees at/above) — format_temperature_f wraps
-                        // format_temp_number plus the unit.
-                        helix::ui::temperature::format_temperature_f(
-                            static_cast<float>(*d->element_temp_c),
-                            chamber_heater_element_temp_text_buf_,
-                            sizeof(chamber_heater_element_temp_text_buf_));
-                        lv_subject_copy_string(&chamber_heater_element_temp_text_,
-                                               chamber_heater_element_temp_text_buf_);
-                    }
+                    chamber_heater_element_temp_c_ = static_cast<float>(*d->element_temp_c);
+                    publish_chamber_heater_element_temp();
                 }
                 if (d->filter_fan_percent.has_value()) {
-                    lv_subject_copy_string(
-                        &chamber_filter_fan_percent_text_,
-                        *d->filter_fan_percent < 0
-                            ? "--"
-                            : fmt::format("{}%", *d->filter_fan_percent).c_str());
+                    lv_subject_set_string(&chamber_filter_fan_percent_text_,
+                                          *d->filter_fan_percent < 0
+                                              ? "--"
+                                              : fmt::format("{}%", *d->filter_fan_percent).c_str());
                     chamber_filter_fan_percent_ = *d->filter_fan_percent;
                 }
                 if (d->filter_fan_driver.has_value()) {
@@ -660,7 +792,7 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                     if (*d->device_connected) {
                         chamber_offline_run_ = 0;
                         lv_subject_set_int(&chamber_heater_offline_, 0);
-                    } else if (++chamber_offline_run_ >= CHAMBER_OFFLINE_CONSECUTIVE_REPORTS) {
+                    } else if (++chamber_offline_run_ >= kChamberOfflineConsecutiveReports) {
                         lv_subject_set_int(&chamber_heater_offline_, 1);
                     }
                 }
@@ -672,9 +804,11 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                 }
                 if (d->drying_active.has_value()) {
                     chamber_dryer_running_ = *d->drying_active;
+                    lv_subject_set_int(&chamber_dryer_reported_, 1);
                 }
                 if (d->drying_remaining_s.has_value()) {
                     chamber_dryer_remaining_s_ = *d->drying_remaining_s;
+                    chamber_dryer_remaining_reported_ = true;
                 }
                 if (d->drying_target_c.has_value()) {
                     chamber_dryer_target_c_ = *d->drying_target_c;
@@ -684,16 +818,22 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
                                   "backend={} detail={}",
                                   backend->id(), *d->link_error);
                 }
+                if (d->wait_active.has_value()) {
+                    chamber_wait_active_ = *d->wait_active;
+                }
+                if (d->wait_target_c.has_value()) {
+                    chamber_wait_target_c_ = *d->wait_target_c;
+                }
+                apply_chamber_rejection(*d, backend->id());
             }
         }
     }
     if (!chamber_filter_fan_pin_.empty() && status.contains(chamber_filter_fan_pin_)) {
         const auto& pin = status[chamber_filter_fan_pin_];
-        if (pin.contains("value") && pin["value"].is_number()) {
+        if (const auto value = json_util::read_field<double>(pin, "value")) {
             // The pin is our REQUEST, not the fan: the device also runs this
             // fan on its own (heater warmup, thermal purge).
-            lv_subject_set_int(&chamber_filter_fan_requested_,
-                               pin["value"].get<double>() > 0.5 ? 1 : 0);
+            lv_subject_set_int(&chamber_filter_fan_requested_, *value > 0.5 ? 1 : 0);
         }
     }
     // Filter-fan running state: the speed the backend reports wins when there
@@ -714,39 +854,139 @@ void PrinterTemperatureState::update_from_status(const nlohmann::json& status) {
         publish_chamber_dryer();
     }
 
+    release_chamber_rejection_if_target_followed();
+
     // Effective chamber setpoint + control mode: delegate to the single source of
-    // truth in ui_temperature_utils so the display and data layers can never
+    // truth in temperature_rules.h so the display and data layers can never
     // diverge. Recomputed on EVERY status update so external sets (Mainsail/
     // startup, partial subscription updates touching only one source subject) are
     // always reflected. See chamber_effective_setpoint() for the full rule set.
-    auto sp = helix::ui::temperature::chamber_effective_setpoint(
+    auto sp = helix::temperature_rules::chamber_effective_setpoint(
         lv_subject_get_int(&chamber_target_), lv_subject_get_int(&chamber_fan_target_),
         chamber_fan_resting_deci_);
+    // A drying cycle the appliance runs on its own leaves the heater target at 0, so
+    // the chamber's heading would read no target while the chamber climbs to the
+    // cycle's. The cycle's target is the chamber's setpoint while it runs.
+    if (sp.deci <= 0 && chamber_dryer_running_ && chamber_dryer_target_c_ > 0) {
+        sp = {chamber_dryer_target_c_ * 10, helix::ChamberMode::Heating};
+    }
     lv_subject_set_int(&chamber_effective_target_, sp.deci);
     lv_subject_set_int(&chamber_mode_, sp.mode);
+}
+
+// A rejection latches from the first report of one until the device says
+// nothing is outstanding or the heater's target follows the request. The
+// appliance retries a conflict on its own, so a latch that clears within a
+// frame or two is the common case and only the log hears of it.
+void PrinterTemperatureState::apply_chamber_rejection(const chamber::ChamberHeaterDiagnostics& d,
+                                                      std::string_view backend_id) {
+    if (d.rejection_target_c.has_value()) {
+        chamber_rejection_target_c_ = *d.rejection_target_c;
+    }
+    bool new_event = false;
+    if (d.rejection_seq.has_value() && *d.rejection_seq != chamber_rejection_vendor_seq_) {
+        new_event = chamber_rejection_vendor_seq_ >= 0;
+        chamber_rejection_vendor_seq_ = *d.rejection_seq;
+    }
+    if (d.rejection.has_value()) {
+        chamber_rejection_kind_ = *d.rejection;
+        chamber_refusal_cause_ = d.refusal_cause.value_or(chamber::RefusalCause::Unspecified);
+    }
+    if (chamber_rejection_kind_ == chamber::CommandRejection::None) {
+        clear_chamber_rejection();
+        return;
+    }
+    if (!chamber_rejection_latched_ || new_event) {
+        const std::string code = d.rejection_code.value_or("");
+        if (!chamber_rejection_latched_) {
+            spdlog::warn("[PrinterTemperatureState] Chamber heater rejected a target: backend={} "
+                         "code={} seq={} requested={}",
+                         backend_id, code, chamber_rejection_vendor_seq_,
+                         chamber_rejection_target_c_);
+        } else {
+            spdlog::debug("[PrinterTemperatureState] Chamber heater rejected again: backend={} "
+                          "code={} seq={}",
+                          backend_id, code, chamber_rejection_vendor_seq_);
+        }
+        chamber_rejection_latched_ = true;
+        chamber_target_at_rejection_ = lv_subject_get_int(&chamber_target_);
+        lv_subject_set_int(&chamber_heater_rejection_seq_,
+                           lv_subject_get_int(&chamber_heater_rejection_seq_) + 1);
+    }
+    const std::string text =
+        chamber_rejection_text(chamber_rejection_kind_, chamber_refusal_cause_,
+                               lv_subject_get_string(&chamber_heater_fault_reason_text_));
+    if (text != lv_subject_get_string(&chamber_heater_rejection_text_)) {
+        lv_subject_set_string(&chamber_heater_rejection_text_, text.c_str());
+    }
+    lv_subject_set_int(&chamber_heater_command_rejected_, 1);
+}
+
+// The heater taking a target is the answer a rejection waits for: the one we
+// asked for when the device named it, otherwise any new nonzero target.
+void PrinterTemperatureState::release_chamber_rejection_if_target_followed() {
+    if (!chamber_rejection_latched_) {
+        return;
+    }
+    const int target = lv_subject_get_int(&chamber_target_);
+    if (target <= 0) {
+        return;
+    }
+    const bool followed =
+        !std::isnan(chamber_rejection_target_c_) && chamber_rejection_target_c_ > 0
+            ? std::abs(target - static_cast<int>(std::lround(chamber_rejection_target_c_ * 10))) <=
+                  5
+            : target != chamber_target_at_rejection_;
+    if (followed) {
+        spdlog::info("[PrinterTemperatureState] Chamber heater took target {}°C; rejection cleared",
+                     target / 10.0);
+        chamber_rejection_kind_ = chamber::CommandRejection::None;
+        clear_chamber_rejection();
+    }
+}
+
+void PrinterTemperatureState::clear_chamber_rejection() {
+    if (!chamber_rejection_latched_) {
+        return;
+    }
+    chamber_rejection_latched_ = false;
+    lv_subject_set_int(&chamber_heater_command_rejected_, 0);
+    lv_subject_set_string(&chamber_heater_rejection_text_, "");
 }
 
 // The actual chamber temperature sits beside the cycle's target: an appliance
 // alone often plateaus below target, and the readout shows that as a number
 // rather than a stall. Nothing waits on the target; the appliance's own
-// countdown ends the cycle. The countdown uses the AMS dryer's "H:MM left",
-// minutes rounded up so the last minute reads 0:01, and is omitted until the
-// device reports one.
+// countdown ends the cycle. The line is drying_cycle_text(), the one every dryer
+// surface shows, with minutes rounded up so the last minute still reads as one,
+// and the countdown omitted until the device reports one.
+void PrinterTemperatureState::publish_chamber_heater_element_temp() {
+    if (!chamber_heater_element_temp_c_.has_value()) {
+        return;
+    }
+    if (std::isnan(*chamber_heater_element_temp_c_)) {
+        lv_subject_set_string(&chamber_heater_element_temp_text_, "--");
+        return;
+    }
+    // Canonical decimal-drop rule (one decimal <100°C, whole degrees at/above):
+    // format_temperature_f wraps format_temp_number plus the unit.
+    helix::temperature_rules::format_temperature_f(*chamber_heater_element_temp_c_,
+                                                   chamber_heater_element_temp_text_buf_,
+                                                   sizeof(chamber_heater_element_temp_text_buf_));
+    lv_subject_set_string(&chamber_heater_element_temp_text_,
+                          chamber_heater_element_temp_text_buf_);
+}
+
 void PrinterTemperatureState::publish_chamber_dryer() {
     lv_subject_set_int(&chamber_dryer_active_, chamber_dryer_running_ ? 1 : 0);
     if (!chamber_dryer_running_) {
-        lv_subject_copy_string(&chamber_dryer_text_, "");
+        lv_subject_set_string(&chamber_dryer_text_, "");
         return;
     }
-    const int current_c = static_cast<int>(std::lround(lv_subject_get_int(&chamber_temp_) / 10.0));
-    std::string text = chamber_dryer_target_c_ > 0
-                           ? fmt::format("{}/{}°C", current_c, chamber_dryer_target_c_)
-                           : fmt::format("{}°C", current_c);
+    const float current_c = static_cast<float>(lv_subject_get_int(&chamber_temp_)) / 10.0f;
     const int minutes = (chamber_dryer_remaining_s_ + 59) / 60;
-    if (minutes > 0) {
-        text += fmt::format("  {}:{:02d} {}", minutes / 60, minutes % 60, lv_tr("left"));
-    }
-    lv_subject_copy_string(&chamber_dryer_text_, text.c_str());
+    const std::string text = drying_cycle_text(current_c, chamber_dryer_target_c_, minutes);
+    lv_subject_set_string(&chamber_dryer_text_, text.c_str());
 }
 
 } // namespace helix

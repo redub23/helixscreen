@@ -86,6 +86,10 @@ echo "CJK fonts found - will include Chinese and Japanese support"
 # 欢迎！中文ようこそ！日本語
 WIZARD_CJK="0x3046,0x3053,0x305d,0x3088,0x4e2d,0x6587,0x65e5,0x672c,0x6b22,0x8a9e,0x8fce,0xff01"
 
+# Symbols Noto Sans lacks, taken from the CJK SC font in every size:
+# U+2605 black star (the spool editor's "★ Favorites").
+CJK_FALLBACK_SYMBOLS="0x2605"
+
 # Unicode ranges for Latin/Cyrillic
 UNICODE_RANGES=""
 UNICODE_RANGES+="0x20-0x7F"      # Basic Latin (ASCII)
@@ -98,6 +102,7 @@ UNICODE_RANGES+=",0x2022"        # Bullet
 UNICODE_RANGES+=",0x2026"        # Ellipsis
 UNICODE_RANGES+=",0x20AC"        # Euro sign
 UNICODE_RANGES+=",0x2122"        # Trademark
+UNICODE_RANGES+=",0x215B-0x215E" # Eighth fractions (belt tuning turns)
 
 # Extract ALL CJK characters from translations, C++ sources, XML layouts and
 # the printer database.
@@ -155,7 +160,7 @@ for SIZE in $SIZES_REGULAR; do
 
     lv_font_conv \
         --font "$FONT_REGULAR" --size "$SIZE" --range "$UNICODE_RANGES" \
-        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK" \
+        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK,$CJK_FALLBACK_SYMBOLS" \
         --font "$FONT_CJK_JP" --size "$SIZE" --range "$WIZARD_CJK" \
         --bpp 4 --format lvgl \
         --no-compress \
@@ -177,7 +182,7 @@ for SIZE in $SIZES_LIGHT; do
 
     lv_font_conv \
         --font "$FONT_LIGHT" --size "$SIZE" --range "$UNICODE_RANGES" \
-        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK" \
+        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK,$CJK_FALLBACK_SYMBOLS" \
         --font "$FONT_CJK_JP" --size "$SIZE" --range "$WIZARD_CJK" \
         --bpp 4 --format lvgl \
         --no-compress \
@@ -199,7 +204,7 @@ for SIZE in $SIZES_BOLD; do
 
     lv_font_conv \
         --font "$FONT_BOLD" --size "$SIZE" --range "$UNICODE_RANGES" \
-        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK" \
+        --font "$FONT_CJK_SC" --size "$SIZE" --range "$WIZARD_CJK,$CJK_FALLBACK_SYMBOLS" \
         --font "$FONT_CJK_JP" --size "$SIZE" --range "$WIZARD_CJK" \
         --bpp 4 --format lvgl \
         --no-compress \
@@ -302,6 +307,31 @@ if [ -n "$RUNTIME_CJKCHARS" ]; then
     MANIFEST="assets/fonts/cjk/.cjk_codepoints.manifest"
     echo "$RUNTIME_CJKCHARS" | tr ',' '\n' | sort > "$MANIFEST"
     echo "  Wrote codepoint manifest ($RUNTIME_CJK_COUNT entries) -> $MANIFEST"
+
+    # Print filenames are user text, so they get the common-hanzi + kana set
+    # (translations/cjk_filename_fonts.py), minus what the bins above carry,
+    # at the sizes the filename labels use. CjkFontManager chains a filename
+    # bin behind a translation bin of the same pixel size.
+    FILENAME_CJKCHARS="$(python3 scripts/translations/cjk_filename_fonts.py --codepoints)" || {
+        echo "ERROR: cjk_filename_fonts.py failed - refusing to bake filename fonts" >&2
+        exit 1
+    }
+    FILENAME_SIZES="$(python3 scripts/translations/cjk_filename_fonts.py --sizes)" || exit 1
+    FILENAME_RANGE="$(printf '%s' "$FILENAME_CJKCHARS" | paste -sd, -)"
+    echo ""
+    echo "CJK filename .bin files ($(printf '%s\n' "$FILENAME_CJKCHARS" | wc -l | tr -d ' ') codepoints):"
+    mkdir -p assets/fonts/cjk/filename
+    rm -f assets/fonts/cjk/filename/*.bin
+    for SIZE in $FILENAME_SIZES; do
+        OUTPUT="assets/fonts/cjk/filename/noto_sans_cjk_filename_${SIZE}.bin"
+        echo "    Generating noto_sans_cjk_filename_${SIZE}.bin"
+        lv_font_conv \
+            --font "$FONT_CJK_SC" --size "$SIZE" --range "$FILENAME_RANGE" \
+            --font "$FONT_CJK_JP" --size "$SIZE" --range "$FILENAME_RANGE" \
+            --bpp 4 --format bin \
+            -o "$OUTPUT"
+    done
+    printf '%s\n' "$FILENAME_CJKCHARS" > assets/fonts/cjk/filename/.filename_codepoints.manifest
 else
     echo ""
     echo "WARNING: No CJK characters extracted - skipping .bin generation"

@@ -3,10 +3,14 @@
 
 #include "macro_manager.h"
 
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
+#include "core/text_io.h"
 #include "helix_regex.h"
+#include "json_utils.h"
 #include "preprint_skip_wrappers.h"
-#include "text_io.h"
+#include "signal_macro_names.h"
+#include "sliced_signal_names.h"
+#include "timelapse_local_installer.h"
 
 #include <spdlog/spdlog.h>
 
@@ -15,12 +19,11 @@
 #include <ctime>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 namespace helix {
 
-// ============================================================================
 // File Loading Helpers
-// ============================================================================
 
 namespace {
 
@@ -69,11 +72,10 @@ std::string parse_file_version(const std::string& content) {
 }
 
 /**
- * @brief Parse macro names from file content
+ * @brief Every [gcode_macro NAME] section name in file content, internal ones included
  * @param content File content
- * @return Vector of macro names
  */
-std::vector<std::string> parse_macro_names(const std::string& content) {
+std::vector<std::string> parse_section_macro_names(const std::string& content) {
     std::vector<std::string> names;
     // Anchored to line start: a real Klipper section header always starts in
     // column 0, so this does not also match one quoted inside a comment.
@@ -84,15 +86,42 @@ std::vector<std::string> parse_macro_names(const std::string& content) {
     while (std::getline(stream, line)) {
         helix::RegexMatch match;
         if (helix::regex_search(line, match, macro_pattern)) {
-            std::string name = match[1].str();
-            // Skip internal state macros
-            if (!name.empty() && name[0] != '_') {
-                names.push_back(name);
-            }
+            names.push_back(match[1].str());
         }
     }
-
     return names;
+}
+
+/**
+ * @brief Parse the macro names people run themselves from file content
+ * @param content File content
+ * @return Names without a leading underscore
+ */
+std::vector<std::string> parse_macro_names(const std::string& content) {
+    std::vector<std::string> names = parse_section_macro_names(content);
+    names.erase(std::remove_if(names.begin(), names.end(),
+                               [](const std::string& n) { return n.empty() || n[0] == '_'; }),
+                names.end());
+    return names;
+}
+
+/**
+ * @brief Append the forwarder block after the pack
+ *
+ * The forwarders come last so the pack's own sections stay byte-identical to
+ * the bundled file; a separating comment marks where they start.
+ */
+std::string with_alias_block(std::string content, const std::string& block) {
+    if (block.empty()) {
+        return content;
+    }
+    if (content.back() != '\n') {
+        content += '\n';
+    }
+    content += "\n# Forwarders that keep the signal names without the leading underscore\n"
+               "# callable. HelixScreen writes them; a macro update rewrites the list.\n\n";
+    content += block;
+    return content;
 }
 
 /**
@@ -105,6 +134,19 @@ std::vector<std::string> parse_macro_names(const std::string& content) {
  * matching version bump in helix_macros.cfg).
  */
 std::optional<std::string> parse_installed_version(const PrinterDiscovery& hardware) {
+    if (hardware.has_macro("_HELIX_MATERIAL_PA")) {
+        return "2.4.0";
+    }
+
+    // has_helix_macro() only sees names starting HELIX_.
+    if (hardware.has_helix_macro("HELIX_MATERIAL_OFFSET")) {
+        return "2.3.0";
+    }
+
+    if (hardware.has_macro("_HELIX_PLAN")) {
+        return "2.2.0";
+    }
+
     if (hardware.has_helix_macro("HELIX_UNLOAD_FILAMENT")) {
         return "2.1.0";
     }
@@ -180,8 +222,8 @@ bool has_include(const std::string& content, const std::string& filename) {
 /// one winning, so every user macro must load after ours.
 std::string with_includes(const std::string& content, bool with_skips) {
     std::string out = content;
-    if (!has_include(out, HELIX_MACROS_FILENAME)) {
-        out = with_include_after_last(out, HELIX_MACROS_FILENAME);
+    if (!has_include(out, kHelixMacrosFilename)) {
+        out = with_include_after_last(out, kHelixMacrosFilename);
     }
     if (with_skips && !has_include(out, skip_wrappers::FILENAME)) {
         out = include_line(skip_wrappers::FILENAME) + "\n" + out;
@@ -212,9 +254,7 @@ std::string without_includes(const std::string& content, const std::vector<std::
 
 } // anonymous namespace
 
-// ============================================================================
 // MacroManager Implementation
-// ============================================================================
 
 MacroManager::MacroManager(IMoonrakerAPI& api, const PrinterDiscovery& hardware)
     : api_(api), hardware_(hardware) {}
@@ -230,6 +270,11 @@ MacroInstallStatus MacroManager::get_status() const {
 }
 
 MacroInstallStatus MacroManager::evaluate_status(const PrinterDiscovery& hardware) {
+    return evaluate_status(hardware, signal_macros::recorded_signal_names());
+}
+
+MacroInstallStatus MacroManager::evaluate_status(const PrinterDiscovery& hardware,
+                                                 const std::vector<std::string>& extra_names) {
     // No objects list consumed yet: the printer has not told us anything,
     // and "no helix macros found" in that vacuum would be a claim, not an
     // observation.
@@ -247,7 +292,6 @@ MacroInstallStatus MacroManager::evaluate_status(const PrinterDiscovery& hardwar
         return MacroInstallStatus::INSTALLED;
     }
 
-    // Compare against version from local file
     std::string local_version = get_version();
     if (local_version.empty()) {
         // Can't read local file - assume installed
@@ -266,6 +310,15 @@ MacroInstallStatus MacroManager::evaluate_status(const PrinterDiscovery& hardwar
         if (std::find(active.begin(), active.end(), op) == active.end()) {
             return MacroInstallStatus::OUTDATED;
         }
+    }
+
+    // The loaded signal names differ from what an update would stage: the old
+    // visible pack, a called or recorded name with no definition, or a forwarder
+    // nothing needs.
+    const auto& scan = hardware.signal_macro_scan();
+    if (scan && signal_macros::drift(*scan, extra_names, signal_macros::retired_signal_names()) !=
+                    signal_macros::SignalNameDrift::None) {
+        return MacroInstallStatus::OUTDATED;
     }
 
     return MacroInstallStatus::INSTALLED;
@@ -315,24 +368,68 @@ void MacroManager::install_files(SuccessCallback on_success, ErrorCallback on_er
     // continuation runs there. Every chain that follows hops its own terminal
     // callbacks to main too (see the queue pin test), because the caller's
     // continuation touches LVGL-adjacent state.
-    upload_macro_file(
-        HELIX_MACROS_FILENAME, get_macro_content(),
-        [this, on_success, on_error]() {
-            upload_skips_file(
-                [this, on_success, on_error]() {
-                    spdlog::info("[HelixMacroManager] Macro files uploaded, adding includes...");
-                    add_include_to_config(stages_skips(), on_success, on_error);
-                },
-                on_error);
-        },
-        on_error);
+    resolve_save_variables({}, [this, on_success, on_error](const std::string& save_vars) {
+        upload_macro_file(
+            kHelixMacrosFilename, with_save_variables(macro_content_for(hardware_), save_vars),
+            [this, on_success, on_error]() {
+                upload_skips_file(
+                    [this, on_success, on_error]() {
+                        spdlog::info(
+                            "[HelixMacroManager] Macro files uploaded, adding includes...");
+                        add_include_to_config(stages_skips(), on_success, on_error);
+                    },
+                    on_error);
+            },
+            on_error);
+    });
 }
 
 void MacroManager::update_files(SuccessCallback on_success, ErrorCallback on_error) {
     spdlog::info("[HelixMacroManager] Staging macro update...");
 
+    // The installed file decides whether the regenerated one keeps the
+    // timelapse include; a regeneration that dropped it would silently stop
+    // timelapse frames.
+    auto token = lifetime_.token();
+    api_.transfers().download_file(
+        "config", kHelixMacrosFilename,
+        [this, token, on_success, on_error](const std::string& installed) {
+            token.defer("MacroManager::update_stage",
+                        [this, keep = find_timelapse_include(installed),
+                         save_vars = find_save_variables(installed), on_success,
+                         on_error]() { stage_update(keep, save_vars, on_success, on_error); });
+        },
+        lifetime_.bg_cb("MacroManager::update_read_failed",
+                        [this, on_success, on_error](const MoonrakerError& err) {
+                            if (err.type == MoonrakerErrorType::FILE_NOT_FOUND) {
+                                stage_update({}, {}, on_success, on_error);
+                                return;
+                            }
+                            spdlog::error("[HelixMacroManager] Failed to read the installed {}: {}",
+                                          kHelixMacrosFilename, err.message);
+                            if (on_error) {
+                                on_error(err);
+                            }
+                        }));
+}
+
+void MacroManager::stage_update(const std::string& timelapse_include,
+                                const std::string& installed_save_variables,
+                                SuccessCallback on_success, ErrorCallback on_error) {
+    resolve_save_variables(installed_save_variables, [this, timelapse_include, on_success,
+                                                      on_error](const std::string& save_vars) {
+        std::string content = with_save_variables(macro_content_for(hardware_), save_vars);
+        if (!timelapse_include.empty()) {
+            content = with_timelapse_include(content, timelapse_include);
+        }
+        upload_update(content, on_success, on_error);
+    });
+}
+
+void MacroManager::upload_update(const std::string& content, SuccessCallback on_success,
+                                 ErrorCallback on_error) {
     upload_macro_file(
-        HELIX_MACROS_FILENAME, get_macro_content(),
+        kHelixMacrosFilename, content,
         [this, on_success, on_error]() {
             if (!stages_skips()) {
                 if (on_success) {
@@ -346,6 +443,167 @@ void MacroManager::update_files(SuccessCallback on_success, ErrorCallback on_err
                               on_error);
         },
         on_error);
+}
+
+void MacroManager::include_timelapse_macros(const std::string& repo_dir, SuccessCallback on_success,
+                                            ErrorCallback on_error) {
+    const std::string line = timelapse_include_line(repo_dir);
+    spdlog::info("[HelixMacroManager] Adding {} to {}", line, kHelixMacrosFilename);
+
+    auto token = lifetime_.token();
+    api_.transfers().download_file(
+        "config", kHelixMacrosFilename,
+        [this, token, line, on_success, on_error](const std::string& content) {
+            if (has_timelapse_include(content)) {
+                spdlog::info("[HelixMacroManager] {} already includes the timelapse macros",
+                             kHelixMacrosFilename);
+                token.defer("MacroManager::timelapse_include_present", [on_success]() {
+                    if (on_success) {
+                        on_success();
+                    }
+                });
+                return;
+            }
+            token.defer(
+                "MacroManager::timelapse_include_upload",
+                [this, on_success, on_error, updated = with_timelapse_include(content, line)]() {
+                    upload_macro_file(kHelixMacrosFilename, updated, on_success, on_error);
+                });
+        },
+        lifetime_.bg_cb("MacroManager::timelapse_include_read_failed",
+                        [on_error](const MoonrakerError& err) {
+                            spdlog::warn("[HelixMacroManager] Could not read {}: {}",
+                                         kHelixMacrosFilename, err.message);
+                            if (on_error) {
+                                on_error(err);
+                            }
+                        }));
+}
+
+std::string MacroManager::timelapse_include_line(const std::string& repo_dir) {
+    std::string file = repo_dir + "/" + kTimelapseMacroFile;
+    // The last character as a one-letter class: a glob matching only this file.
+    file.insert(file.size() - 1, "[");
+    file += "]";
+    return "[include " + file + "]";
+}
+
+std::string MacroManager::find_timelapse_include(const std::string& content) {
+    static const std::string suffix = std::string("/") + kTimelapseMacroFile;
+    // timelapse.cfg globbed as timelapse.cf[g], as timelapse_include_line() writes it.
+    const std::string globbed_suffix = suffix.substr(0, suffix.size() - 1) + "[g]]";
+    std::istringstream input(content);
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::string_view t = helix::text_io::trim(line);
+        if (t.rfind("[include /", 0) == 0 && t.size() > globbed_suffix.size() &&
+            t.compare(t.size() - globbed_suffix.size(), globbed_suffix.size(), globbed_suffix) ==
+                0) {
+            return std::string(t);
+        }
+    }
+    return {};
+}
+
+bool MacroManager::has_timelapse_include(const std::string& content) {
+    return !find_timelapse_include(content).empty();
+}
+
+std::string MacroManager::with_timelapse_include(const std::string& content,
+                                                 const std::string& line) {
+    if (has_timelapse_include(content)) {
+        return content;
+    }
+    std::string out = content;
+    if (!out.empty() && out.back() != '\n') {
+        out += '\n';
+    }
+    out += "\n# moonraker-timelapse's macros, added by the HelixScreen timelapse setup\n";
+    out += line;
+    out += '\n';
+    return out;
+}
+
+std::string MacroManager::save_variables_block(const std::string& config_file) {
+    const size_t slash = config_file.rfind('/');
+    if (slash == std::string::npos || slash == 0) {
+        return {};
+    }
+    return "[save_variables]\nfilename: " + config_file.substr(0, slash + 1) +
+           kHelixVariablesFilename + "\n";
+}
+
+std::string MacroManager::find_save_variables(const std::string& content) {
+    std::istringstream input(content);
+    std::string line;
+    bool in_section = false;
+    while (std::getline(input, line)) {
+        const std::string_view t = helix::text_io::trim(line);
+        if (!line.empty() && line[0] == '[') {
+            in_section = helix::text_io::to_lower(t) == "[save_variables]";
+            continue;
+        }
+        if (in_section && helix::text_io::to_lower(t).rfind("filename", 0) == 0) {
+            const size_t sep = t.find_first_of(":=");
+            if (sep != std::string_view::npos) {
+                const std::string_view path = helix::text_io::trim(t.substr(sep + 1));
+                if (!path.empty()) {
+                    return "[save_variables]\nfilename: " + std::string(path) + "\n";
+                }
+            }
+        }
+    }
+    return {};
+}
+
+std::string MacroManager::with_save_variables(const std::string& content,
+                                              const std::string& block) {
+    if (block.empty() || content.empty()) {
+        return content;
+    }
+    std::string out = content;
+    if (out.back() != '\n') {
+        out += '\n';
+    }
+    out += "\n# Per-material Z offsets and pressure advance (HELIX_MATERIAL_OFFSET) are kept\n"
+           "# here. HelixScreen adds this section only to a printer that had no\n"
+           "# [save_variables] of its own.\n";
+    out += block;
+    return out;
+}
+
+void MacroManager::resolve_save_variables(const std::string& installed,
+                                          std::function<void(const std::string&)> then) {
+    // The section this file already carries is ours, and dropping it would
+    // strand the offsets stored through it.
+    if (!installed.empty() || hardware_.has_save_variables()) {
+        then(installed);
+        return;
+    }
+    // Klipper's save_variables takes an absolute path and the config directory
+    // is wherever this printer keeps printer.cfg.
+    api_.get_client().send_jsonrpc(
+        "printer.info", json::object(),
+        lifetime_.bg_cb("MacroManager::save_variables_path",
+                        [then](const json& response) {
+                            const json* result = helix::json_util::find_member(response, "result");
+                            const std::string config_file =
+                                result ? helix::json_util::safe_string(*result, "config_file", "")
+                                       : std::string();
+                            const std::string block = save_variables_block(config_file);
+                            if (block.empty()) {
+                                spdlog::warn("[HelixMacroManager] printer.info names no config "
+                                             "file; [save_variables] not added");
+                            }
+                            then(block);
+                        }),
+        lifetime_.bg_cb("MacroManager::save_variables_path_failed",
+                        [then](const MoonrakerError& err) {
+                            spdlog::warn("[HelixMacroManager] printer.info failed ({}); "
+                                         "[save_variables] not added",
+                                         err.message);
+                            then({});
+                        }));
 }
 
 bool MacroManager::stages_skips() const {
@@ -381,13 +639,13 @@ void MacroManager::uninstall(SuccessCallback on_success, ErrorCallback on_error)
     auto token = lifetime_.token();
 
     remove_include_from_config(
-        {HELIX_MACROS_FILENAME, skip_wrappers::FILENAME},
+        {kHelixMacrosFilename, skip_wrappers::FILENAME},
         [this, token, on_success, on_error]() {
             // L081 Mechanism C: defer chained this-> work to main thread
             // (remove_include cb fires on HTTP bg thread).
             token.defer("MacroManager::uninstall_delete", [this, on_success, on_error]() {
                 delete_macro_file(
-                    HELIX_MACROS_FILENAME,
+                    kHelixMacrosFilename,
                     [this, on_success, on_error]() {
                         delete_macro_file(
                             skip_wrappers::FILENAME,
@@ -420,9 +678,51 @@ std::string MacroManager::get_macro_content() {
     return load_macro_file();
 }
 
+std::string MacroManager::macro_content_for(const PrinterDiscovery& hardware) {
+    return macro_content_for(hardware, signal_macros::recorded_signal_names());
+}
+
+std::string MacroManager::macro_content_for(const PrinterDiscovery& hardware,
+                                            const std::vector<std::string>& extra_names) {
+    std::string content = get_macro_content();
+    if (content.empty()) {
+        return content;
+    }
+    if (!hardware.signal_macro_scan() && !hardware.has_helix_macro("HELIX_READY") &&
+        extra_names.empty()) {
+        return content;
+    }
+    const auto& scan = hardware.signal_macro_scan();
+    if (scan) {
+        return with_alias_block(std::move(content),
+                                signal_macros::alias_block(signal_macros::names_to_alias(
+                                    *scan, extra_names, signal_macros::retired_signal_names())));
+    }
+    std::vector<std::string> all(signal_macros::kVisibleNames.begin(),
+                                 signal_macros::kVisibleNames.end());
+    return with_alias_block(std::move(content), signal_macros::alias_block(all));
+}
+
 std::string MacroManager::get_version() {
     std::string content = load_macro_file();
     return parse_file_version(content);
+}
+
+std::vector<std::string> MacroManager::pack_section_names() {
+    std::vector<std::string> sections;
+    for (const auto& name : parse_section_macro_names(load_macro_file())) {
+        sections.push_back("gcode_macro " + text_io::to_lower(name));
+    }
+    for (auto visible : signal_macros::kVisibleNames) {
+        const std::string name(visible);
+        for (const auto& spelling : {name, signal_macros::hidden_name(name)}) {
+            std::string key = "gcode_macro " + text_io::to_lower(spelling);
+            if (std::find(sections.begin(), sections.end(), key) == sections.end()) {
+                sections.push_back(std::move(key));
+            }
+        }
+    }
+    return sections;
 }
 
 std::vector<std::string> MacroManager::get_macro_names() {
@@ -433,9 +733,7 @@ std::vector<std::string> MacroManager::get_macro_names() {
     return parse_macro_names(content);
 }
 
-// ============================================================================
 // Private Implementation
-// ============================================================================
 
 void MacroManager::upload_macro_file(const std::string& filename, const std::string& content,
                                      SuccessCallback on_success, ErrorCallback on_error) {
@@ -482,7 +780,6 @@ void MacroManager::add_include_to_config(bool with_skips, SuccessCallback on_suc
 
     auto token = lifetime_.token();
 
-    // Download printer.cfg
     api_.transfers().download_file(
         "config", "printer.cfg",
         // Download success — runs on HTTP bg thread.
@@ -568,7 +865,6 @@ void MacroManager::remove_include_from_config(std::vector<std::string> filenames
 
     auto token = lifetime_.token();
 
-    // Download printer.cfg
     api_.transfers().download_file(
         "config", "printer.cfg",
         // Download success — runs on HTTP bg thread.
@@ -591,7 +887,6 @@ void MacroManager::remove_include_from_config(std::vector<std::string> filenames
             token.defer("MacroManager::remove_include_upload", [this, on_success, on_error,
                                                                 modified_content = std::move(
                                                                     modified_content)]() mutable {
-                // Upload modified printer.cfg
                 api_.transfers().upload_file_with_name(
                     "config", "", "printer.cfg", modified_content,
                     lifetime_.bg_cb("MacroManager::remove_include_done",

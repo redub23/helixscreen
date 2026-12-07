@@ -10,8 +10,14 @@
 
 #include "ams_state.h"
 #include "ams_state_internal.h"
+#include "app_globals.h"
 #include "clog_meter_geometry.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "core/observer_factory.h"
+#include "core/text_io.h"
+#include "filament_sensor_manager.h"
+#include "lvgl.h"
+#include "print_lifecycle_state.h"
+#include "printer_state.h"
 
 #include <spdlog/spdlog.h>
 
@@ -19,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 namespace helix {
 using ams_state_detail::assert_main_thread;
@@ -37,20 +44,31 @@ struct ClogReading {
     int danger_pct = 75;
     int peak_pct = 0;
     char mode_text[32] = "";
-    char center[16] = "";
+    char center[32] = "";
     char left[24] = "";
     char right[24] = "";
 };
 
-/// The clog detector's reading. Priority: flowguard > encoder > afc_buffer >
-/// legacy > none. Source override: 0=auto (use priority), 1=encoder,
-/// 2=flowguard, 3=afc; a forced source is used only if this snapshot has it.
-ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
+/// Copy @p src into @p dst, clipped on a codepoint boundary rather than
+/// mid-character the way snprintf would clip a long translation.
+template <size_t N> void copy_utf8(char (&dst)[N], std::string_view src) {
+    const auto clipped = text_io::utf8_prefix(src, N - 1);
+    std::memcpy(dst, clipped.data(), clipped.size());
+    dst[clipped.size()] = '\0';
+}
+
+/// The clog detector's reading. Priority: flowguard > encoder > buffer_fault >
+/// legacy > motion sensor > none. Source override: 0=auto (use priority),
+/// 1=encoder, 2=flowguard, 3=buffer fault; a forced source is used only if this snapshot
+/// has it. The motion sensor is not a pickable source: it stands in only on a
+/// printer with no detector the backend reports, whatever the override says.
+ClogReading detector_reading(const AmsSystemInfo& info, int source_override,
+                             const std::optional<ClogMotionSensor>& motion, bool print_running) {
     // Every text slot below has exactly one job, and no slot repeats another:
     //   mode_text   what is measuring, and nothing else. It is drawn beside a
     //               15%-wide swatch in ams_loaded_card, where the column is
     //               content-sized: anything appended here (a detection length,
-    //               an AFC buffer state) steals width from the material name
+    //               a buffer state) steals width from the material name
     //               and clips it. Keep it to the source's name.
     //   center      the one number that matters
     //   left/right  the two ends of the axis the fill moves along, and only
@@ -63,7 +81,7 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
     const bool forced = source_override >= 1 && source_override <= 3;
     const bool use_encoder = sources.encoder && (!forced || source_override == 1);
     const bool use_flowguard = sources.flowguard && (!forced || source_override == 2);
-    const bool use_afc = sources.afc_buffer && (!forced || source_override == 3);
+    const bool use_buffer_fault = sources.buffer_fault && (!forced || source_override == 3);
 
     if (use_flowguard) {
         // Flowguard mode: bidirectional (-100 to +100)
@@ -78,7 +96,6 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
 
         snprintf(r.mode_text, sizeof(r.mode_text), "FlowGuard");
 
-        // Enhanced clog detection widget subjects
         r.danger_pct = 80;
         float max_clog = std::abs(info.flowguard_info.max_clog);
         float max_tangle = std::abs(info.flowguard_info.max_tangle);
@@ -95,8 +112,7 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
         r.warning = info.encoder_info.is_warning() ? 1 : 0;
 
         // Source, then how it is armed. The detection length is appended below
-        // once it is known to be real — it is configuration, not a scale end,
-        // which is where it used to be drawn.
+        // once it is known to be real — it is configuration, not a scale end.
         if (info.encoder_info.detection_mode == 2) {
             snprintf(r.mode_text, sizeof(r.mode_text), "%s", lv_tr("Clog Auto"));
         } else if (info.encoder_info.detection_mode == 1) {
@@ -121,9 +137,10 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
         // Linear: the fill grows from nothing, so the ends say nothing.
 
     } else {
-        // Check AFC buffer fault detection (buffer_health is per-unit, not per-slot)
+        // Buffer fault detection (buffer_health is per-unit, not per-slot)
         for (const auto& unit : info.units) {
-            if (use_afc && unit.buffer_health && unit.buffer_health->fault_detection_enabled) {
+            if (use_buffer_fault && unit.buffer_health &&
+                unit.buffer_health->fault_detection_enabled) {
                 r.mode = 3;
                 float dist = unit.buffer_health->distance_to_fault;
 
@@ -139,7 +156,9 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
                     r.warning = unit.buffer_health->is_warning() ? 1 : 0;
                 }
 
-                snprintf(r.mode_text, sizeof(r.mode_text), "%s", lv_tr("AFC buffer"));
+                const char* label = ams_type_traits(info.type).buffer_fault_label;
+                snprintf(r.mode_text, sizeof(r.mode_text), "%s",
+                         label ? lv_tr(label) : lv_tr("Buffer"));
 
                 r.danger_pct = BufferHealth::kWarningDangerPct;
                 r.peak_pct = r.value;
@@ -173,6 +192,26 @@ ClogReading detector_reading(const AmsSystemInfo& info, int source_override) {
         }
     }
 
+    const bool backend_detector = sources.flowguard || sources.encoder || sources.buffer_fault;
+    if (r.mode == 0 && !backend_detector && motion) {
+        // A state, not a gauge (#1823): Klipper reports only whether the
+        // sensor is armed and whether it has seen filament move.
+        using helix::ui::ClogMeterMode;
+        r.mode = static_cast<int>(ClogMeterMode::Motion);
+        r.danger_pct = 0;
+        r.peak_pct = 0;
+        copy_utf8(r.mode_text, motion->sensor_name);
+        r.value =
+            helix::ui::motion_sensor_value(motion->armed, motion->filament_moving, print_running);
+        if (r.value == helix::ui::kMotionDisarmedValue) {
+            copy_utf8(r.center, lv_tr("Disarmed"));
+        } else if (r.value == helix::ui::kMotionJammedValue) {
+            r.warning = 1;
+            copy_utf8(r.center, lv_tr("Jammed"));
+        }
+        // Moving: the status glyph's check says it, so the centre stays empty.
+    }
+
     return r;
 }
 
@@ -184,6 +223,7 @@ void publish(const AmsState::ClogMeterSubjects& s, const ClogReading& r) {
     // the same rule, with any threshold override already folded in.
     lv_subject_set_int(s.status, static_cast<int>(helix::ui::clog_meter_status(
                                      r.mode, r.value, r.warning, r.danger_pct)));
+    lv_subject_set_int(s.safe, helix::ui::clog_meter_is_safe(r.mode, r.value) ? 1 : 0);
     copy_string_if_changed(s.mode_text, r.mode_text);
     lv_subject_set_int(s.danger_pct, r.danger_pct);
     lv_subject_set_int(s.peak_pct, r.peak_pct);
@@ -195,15 +235,24 @@ void publish(const AmsState::ClogMeterSubjects& s, const ClogReading& r) {
 } // namespace
 
 AmsState::ClogMeterSubjects AmsState::clog_meter_subjects() {
-    return {&clog_meter_mode_,       &clog_meter_value_,       &clog_meter_warning_,
-            &clog_meter_status_,     &clog_meter_mode_text_,   &clog_meter_danger_pct_,
-            &clog_meter_peak_pct_,   &clog_meter_center_text_, &clog_meter_label_left_,
-            &clog_meter_label_right_};
+    return {&clog_meter_mode_,        &clog_meter_value_,       &clog_meter_warning_,
+            &clog_meter_status_,      &clog_meter_mode_text_,   &clog_meter_danger_pct_,
+            &clog_meter_peak_pct_,    &clog_meter_center_text_, &clog_meter_label_left_,
+            &clog_meter_label_right_, &clog_meter_safe_};
 }
 
 void AmsState::sync_clog_meter_from_info(const AmsSystemInfo& info) {
-    ClogReading r = detector_reading(info, source_override_);
-    if (danger_threshold_override_ > 0) {
+    // During a load half nothing is seated: the lane being loaded is the one moving.
+    const int active_lane = info.current_slot >= 0     ? info.current_slot
+                            : info.loading_slot() >= 0 ? info.loading_slot()
+                                                       : info.current_tool;
+    const bool print_running =
+        print_job_running(get_printer_state().print_state().get_print_lifecycle());
+    ClogReading r = detector_reading(
+        info, source_override_,
+        FilamentSensorManager::instance().clog_motion_sensor(active_lane, info.external_spool_only),
+        print_running);
+    if (danger_threshold_override_ > 0 && !helix::ui::clog_meter_is_state(r.mode)) {
         r.danger_pct = danger_threshold_override_;
     }
     publish(clog_meter_subjects(), r);
@@ -221,27 +270,41 @@ void AmsState::sync_clog_meter_from_info(const AmsSystemInfo& info) {
                   r.warning);
 }
 
+void AmsState::resync_clog_meter() {
+    auto* backend = get_backend();
+    sync_clog_meter_from_info(backend ? backend->get_system_info() : AmsSystemInfo{});
+}
+
+void AmsState::install_print_lifecycle_observer() {
+    print_lifecycle_observer_.reset();
+    auto& print = get_printer_state().print_state();
+    print_lifecycle_observer_ = helix::ui::observe<int>(
+        print.get_print_lifecycle_subject(), this,
+        [](AmsState* self, int /*lifecycle*/) { self->resync_clog_meter(); },
+        print.get_static_subjects_lifetime());
+}
+
+void AmsState::install_motion_sensor_observer() {
+    assert_main_thread();
+    motion_sensor_observer_.reset();
+    auto& sensors = FilamentSensorManager::instance();
+    motion_sensor_observer_ = helix::ui::observe<int>(
+        sensors.get_motion_signature_subject(), this,
+        [](AmsState* self, int /*signature*/) { self->resync_clog_meter(); },
+        sensors.subjects_lifetime());
+}
+
 void AmsState::set_source_override(int source) {
     assert_main_thread();
     source_override_ = source;
     spdlog::debug("[AMS State] Source override set to {}", source);
-    // Re-sync to apply the override
-    auto* backend = get_backend();
-    if (backend) {
-        auto info = backend->get_system_info();
-        sync_clog_meter_from_info(info);
-    }
+    resync_clog_meter();
 }
 
 void AmsState::set_danger_threshold_override(int pct) {
     assert_main_thread();
     danger_threshold_override_ = pct;
     spdlog::debug("[AMS State] Danger threshold override set to {}", pct);
-    // Re-sync to apply the override
-    auto* backend = get_backend();
-    if (backend) {
-        auto info = backend->get_system_info();
-        sync_clog_meter_from_info(info);
-    }
+    resync_clog_meter();
 }
 } // namespace helix

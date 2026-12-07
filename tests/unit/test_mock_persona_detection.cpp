@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "ui_update_queue.h"
-
-#include "../../src/api/moonraker_client_mock_internal.h"
+#include "../../src/mock/moonraker_client_mock_internal.h"
 #include "../helix_test_fixture.h"
+#include "core/update_queue.h"
 #include "mock_persona.h"
 #include "moonraker_client_mock.h"
 #include "printer_detector.h"
@@ -33,7 +32,7 @@ helix::PrinterDiscovery discover(const helix::mock::PersonaEntry& p) {
         hw = mock.hardware();
     }
     // Discovery queues UI-thread callbacks; run them before the test ends.
-    helix::ui::UpdateQueue::instance().drain();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     return hw;
 }
 
@@ -45,7 +44,7 @@ struct Expectation {
 };
 
 // clang-format off
-constexpr Expectation EXPECTED[] = {
+constexpr Expectation kExpected[] = {
     {"voron_24",           "Voron 2.4",                 "",             true},
     {"voron_trident",      "Voron Trident",             "",             false},
     {"k1",                 "Creality K1C",              "k1c",          true},
@@ -53,6 +52,7 @@ constexpr Expectation EXPECTED[] = {
     {"ad5m",               "FlashForge Adventurer 5M",  "ad5m",         true},
     {"creator5",           "FlashForge Creator 5 Pro",  "creator5_pro", true},
     {"creator5_zmod",      "FlashForge Creator 5 Pro",  "creator5_pro", true},
+    {"creator5_afc",       "FlashForge Creator 5 Pro",  "creator5_pro", true},
     {"generic_corexy",     "",                          "",             false},
     {"generic_bedslinger", "",                          "",             false},
     {"multi_extruder",     "",                          "",             false},
@@ -63,6 +63,44 @@ constexpr Expectation EXPECTED[] = {
     {"k2",                 "Creality K2 Plus",          "k2",           true},
 };
 // clang-format on
+
+TEST_CASE("The Voron personas model real centre-origin beds", "[mock][persona]") {
+    const auto find_persona = [](std::string_view id) -> const helix::mock::PersonaEntry* {
+        for (const auto& p : helix::mock::kPersonas) {
+            if (p.id == id) {
+                return &p;
+            }
+        }
+        return nullptr;
+    };
+    const auto* voron = find_persona("voron_24");
+    REQUIRE(voron != nullptr);
+    const auto& v24 = helix::mock::descriptor(voron->type);
+    // A real 2.4 homes to the bed centre: the demo files sliced for
+    // centre-origin printers must fit the default persona.
+    CHECK(v24.axis_min.x == -175.0);
+    CHECK(v24.axis_min.y == -175.0);
+    CHECK(v24.axis_max.x == 175.0);
+    CHECK(v24.axis_max.y == 175.0);
+    const auto* trident = find_persona("voron_trident");
+    REQUIRE(trident != nullptr);
+    const auto& vt = helix::mock::descriptor(trident->type);
+    CHECK(vt.axis_min.x == -125.0);
+    CHECK(vt.axis_max.x == 125.0);
+    // The generic personas stay corner-origin.
+    const auto* corexy = find_persona("generic_corexy");
+    REQUIRE(corexy != nullptr);
+    const auto& gc = helix::mock::descriptor(corexy->type);
+    CHECK(gc.axis_min.x == 0.0);
+    CHECK(gc.axis_max.x == 250.0);
+    // The steppers the fit check and the volume parser read, through the real
+    // discovery path.
+    const auto hw = discover(*voron);
+    CHECK(hw.build_volume().x_min == -175.0f);
+    CHECK(hw.build_volume().x_max == 175.0f);
+    CHECK(hw.build_volume().y_min == -175.0f);
+    CHECK(hw.build_volume().y_max == 175.0f);
+}
 
 /// Every object, heater and fan the real machine reported is one the persona reports.
 void check_mirrors_capture(const helix::PrinterDiscovery& hw, const std::string& slug) {
@@ -88,14 +126,14 @@ void check_mirrors_capture(const helix::PrinterDiscovery& hw, const std::string&
 } // namespace
 
 TEST_CASE("Every persona has a detection expectation", "[mock][persona][detect]") {
-    for (const auto& p : helix::mock::PERSONAS) {
+    for (const auto& p : helix::mock::kPersonas) {
         bool listed = false;
-        for (const auto& e : EXPECTED)
+        for (const auto& e : kExpected)
             listed = listed || e.id == p.id;
         INFO(p.id);
         CHECK(listed);
     }
-    for (const auto& e : EXPECTED) {
+    for (const auto& e : kExpected) {
         INFO(e.id);
         CHECK(helix::mock::find_persona(e.id) != nullptr);
     }
@@ -103,7 +141,7 @@ TEST_CASE("Every persona has a detection expectation", "[mock][persona][detect]"
 
 TEST_CASE_METHOD(HelixTestFixture, "Each mock persona auto-detects as the printer it impersonates",
                  "[mock][persona][detect]") {
-    for (const auto& e : EXPECTED) {
+    for (const auto& e : kExpected) {
         DYNAMIC_SECTION(e.id) {
             const auto* p = helix::mock::find_persona(e.id);
             REQUIRE(p != nullptr);
@@ -150,34 +188,40 @@ TEST_CASE_METHOD(HelixTestFixture, "An env override restores an omitted default"
     }
 }
 
-TEST_CASE_METHOD(HelixTestFixture, "The ad5x persona carries the AD5X preset's expected hardware",
+TEST_CASE_METHOD(HelixTestFixture, "The ad5x persona carries the hardware the AD5X preset maps",
                  "[mock][persona][ad5x]") {
     PersonaEnv env("ad5x");
     const auto hw = discover(*helix::mock::find_persona("ad5x"));
     std::ifstream f("assets/config/presets/ad5x.json");
     REQUIRE(f.good());
     const auto preset = nlohmann::json::parse(f);
-    const auto& expected = preset["printer"]["hardware"]["expected"];
-    REQUIRE_FALSE(expected.empty());
+    std::vector<std::string> mapped;
+    for (const char* group : {"fans", "heaters"}) {
+        for (const auto& [role, name] : preset["printer"][group].items()) {
+            if (name.is_string() && !name.get<std::string>().empty()) {
+                mapped.push_back(name.get<std::string>());
+            }
+        }
+    }
+    REQUIRE_FALSE(mapped.empty());
     const auto& objs = hw.printer_objects();
-    for (const auto& name : expected) {
+    for (const auto& name : mapped) {
         INFO(name);
-        CHECK(std::find(objs.begin(), objs.end(), name.get<std::string>()) != objs.end());
+        CHECK(std::find(objs.begin(), objs.end(), name) != objs.end());
     }
     CHECK(std::find(objs.begin(), objs.end(), "gcode_macro SET_EXTRUDER_SLOT") != objs.end());
 }
 
-TEST_CASE_METHOD(HelixTestFixture, "The ad5x persona does not stand up the production IFS backend",
+TEST_CASE_METHOD(HelixTestFixture, "The ad5x persona is native Z-Mod's IFS, not the module",
                  "[mock][persona][ad5x][ams]") {
     PersonaEnv env("ad5x");
     const auto hw = discover(*helix::mock::find_persona("ad5x"));
-    CHECK(hw.mmu_type() != helix::AmsType::AD5X_IFS);
-    for (const auto& o : hw.printer_objects()) {
-        INFO(o);
-        CHECK(o.rfind("ifs", 0) != 0);
-        CHECK(o.rfind("zmod_ifs", 0) != 0);
-        CHECK(o.find("_ifs_port_sensor") == std::string::npos);
-    }
+    CHECK(hw.mmu_type() == helix::AmsType::AD5X_IFS);
+    const auto& objs = hw.printer_objects();
+    CHECK(std::find(objs.begin(), objs.end(), "zmod_ifs") != objs.end());
+    CHECK(std::find(objs.begin(), objs.end(), "zmod_color") != objs.end());
+    CHECK(std::find(objs.begin(), objs.end(), "ifs") == objs.end());
+    CHECK(std::find(objs.begin(), objs.end(), "mmu") == objs.end());
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "The k2 persona mirrors the K2 Plus capture",
@@ -214,6 +258,6 @@ TEST_CASE_METHOD(HelixTestFixture, "The snapmaker_u1 persona mirrors the U1 capt
     }
     CHECK(extruders == 4);
     CHECK(helix::mock::effective_mock_ams(nullptr, "snapmaker_u1") == "snapmaker");
-    const auto& objs = hw.printer_objects();
-    CHECK(std::find(objs.begin(), objs.end(), "filament_detect") == objs.end());
+    // Its default SnapSwap is mock hardware the production backend claims.
+    CHECK(hw.mmu_type() == helix::AmsType::SNAPMAKER);
 }

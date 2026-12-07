@@ -16,9 +16,10 @@
  *     a picker the user reaches, and that picker carries the auto-color toggle.
  *     Its setting therefore wins both ways.
  *   - A backend that can honor the choice by NEITHER route (ACE) has no picker
- *     anywhere, so nothing can flip the persisted preference. It must always
- *     auto-match on color+type: honoring the persisted default (FALSE) there
- *     falls back to positional matching and picks the wrong lane.
+ *     anywhere, so nothing can flip the persisted preference, and the persisted
+ *     default (FALSE) is nobody's choice. It always auto-matches on color+type.
+ *     Its Print seed does not depend on this: AmsState::seed_tool_mappings()
+ *     seeds each tool on the slot the firmware routes it to.
  *
  * The predicate used to be `caps.editable` alone, which put the Snapmaker U1 in
  * the second bucket. That stopped being true when every remap-capable backend
@@ -44,14 +45,16 @@
 
 #include "ui_panel_print_status.h"
 #include "ui_print_select_detail_view.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
+#include "../test_helpers/backend_harness.h"
 #include "../test_helpers/print_status_panel_test_access.h"
 #include "ams_backend_mock.h"
+#include "ams_backend_snapmaker.h"
 #include "ams_remap.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "settings_manager.h"
 
 #include <memory>
@@ -72,7 +75,7 @@ struct AutoMatchFixture : public LVGLTestFixture {
         // writes one — so WITHOUT this the setter silently does not stick and
         // every case below would read a constant 0 while appearing to drive the
         // setting. Idempotent (early-returns on subjects_initialized_), and the
-        // same call test_afc_spool_reassert.cpp makes for the same reason.
+        // same call the other AFC tests make for the same reason.
         helix::SettingsManager::instance().init_subjects();
         prev_auto_color_ = helix::SettingsManager::instance().get_auto_color_map();
 
@@ -88,29 +91,37 @@ struct AutoMatchFixture : public LVGLTestFixture {
         helix::ui::UpdateQueue::instance().drain();
     }
 
-    /// The three shapes the rule has to tell apart. The mock models all three,
-    /// so no case here is a re-implementation of the predicate.
+    /// The three shapes the rule has to tell apart: the mock for two of them and
+    /// the real U1 backend for the third, so no case here is a re-implementation
+    /// of the predicate.
     enum class Shape {
         Persistent,   ///< AFC / CFS / Happy Hare / QIDI: Native, writes a table
         PreprintOnly, ///< Snapmaker U1: PrePrintSend + requires_preprint_send()
         NeitherRoute, ///< ACE: RemapStrategy::None — no picker exists
     };
 
-    static AmsBackendMock* install_backend(Shape shape) {
+    /// The mock answers Persistent by default and NeitherRoute when told to.
+    static std::unique_ptr<AmsBackend> make_mock(Shape shape) {
         auto mock = std::make_unique<AmsBackendMock>(4);
-        if (shape == Shape::PreprintOnly) {
-            mock->set_snapmaker_mode(true);
-        } else if (shape == Shape::NeitherRoute) {
+        if (shape == Shape::NeitherRoute) {
             // Declared explicitly rather than borrowed from tool-changer mode,
-            // which used to answer "no route" only because the mock contradicted
-            // the real AmsBackendToolChanger. That mode now declares Native, as
-            // the backend it emulates always did.
+            // which declares Native, as AmsBackendToolChanger does.
             mock->set_remap_strategy(AmsBackend::RemapStrategy::None);
         }
-        auto* raw = mock.get();
-        AmsState::instance().set_backend(std::move(mock));
+        return mock;
+    }
 
-        // Load-bearing: if the mock ever stopped modelling a shape, every
+    static AmsBackend* install_backend(Shape shape) {
+        std::unique_ptr<AmsBackend> backend;
+        if (shape == Shape::PreprintOnly) {
+            backend = std::make_unique<helix::test::WiredBackend<AmsBackendSnapmaker>>();
+        } else {
+            backend = make_mock(shape);
+        }
+        auto* raw = backend.get();
+        AmsState::instance().set_backend(std::move(backend));
+
+        // Load-bearing: if a backend ever stopped modelling its shape, every
         // assertion below would still pass while testing only one branch. Pin
         // BOTH inputs to the rule — whether the pick can be carried out at all,
         // and whether the route writes a table — because the second alone is
@@ -145,7 +156,7 @@ struct AutoMatchFixture : public LVGLTestFixture {
 } // namespace
 
 // ============================================================================
-// PrintSelectDetailView — src/ui/ui_print_select_detail_view.cpp
+// PrintSelectDetailView — src/ui/print/ui_print_select_detail_view.cpp
 // Consumed by effective_mappings() (swatches + pre-flight gate).
 // ============================================================================
 
@@ -154,9 +165,8 @@ TEST_CASE_METHOD(AutoMatchFixture,
                  "NEITHER route always auto-matches",
                  "[auto_match][print_select][detail_view][ams]") {
     // ACE: no editable mapping card, no pre-print send. Nothing reaches a picker,
-    // so nothing can have flipped the persisted preference — and the persisted
-    // default (FALSE) would fall back to positional matching, which on a
-    // one-nozzle-many-lane system picks the wrong lane.
+    // so nothing can have flipped the persisted preference, and its default
+    // (FALSE) is no user's choice.
     helix::ui::PrintSelectDetailView view;
     install_backend(Shape::NeitherRoute);
 
@@ -170,6 +180,8 @@ TEST_CASE_METHOD(AutoMatchFixture,
 TEST_CASE_METHOD(AutoMatchFixture,
                  "PrintSelectDetailView::effective_auto_match: editable backend honors the setting",
                  "[auto_match][print_select][detail_view][ams]") {
+    // The pre-print route's hold must not spill onto table-writing backends: they follow the
+    // setting. A hold written one level up (inside can_remap, or as a blanket pin) fails here.
     helix::ui::PrintSelectDetailView view;
     install_backend(Shape::Persistent);
 
@@ -227,24 +239,6 @@ TEST_CASE_METHOD(AutoMatchFixture,
 
     set_auto_color_map(false);
     CHECK(view.effective_auto_match()); // held: still auto-matches
-
-    set_auto_color_map(true);
-    CHECK(view.effective_auto_match());
-}
-
-TEST_CASE_METHOD(AutoMatchFixture,
-                 "PrintSelectDetailView::effective_auto_match: the hold is scoped to the "
-                 "pre-print route only",
-                 "[auto_match][print_select][detail_view][ams]") {
-    // The hold must not spill onto table-writing backends — they have followed
-    // the setting all along and nothing about this branch may change that. A
-    // hold written one level up (inside can_remap, or as a blanket pin) would
-    // fail here.
-    helix::ui::PrintSelectDetailView view;
-    install_backend(Shape::Persistent);
-
-    set_auto_color_map(false);
-    CHECK_FALSE(view.effective_auto_match());
 
     set_auto_color_map(true);
     CHECK(view.effective_auto_match());

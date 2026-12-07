@@ -5,8 +5,7 @@
 
 #include "plugin_dir_watcher.h"
 
-#include "ui_timer_guard.h"
-
+#include "core/timer_guard.h"
 #include "plugin_manifest.h"
 
 #include <spdlog/spdlog.h>
@@ -61,7 +60,7 @@ std::map<std::string, DirSignature> scan_plugin_dir(const std::string& dir) {
     return out;
 }
 
-PluginDirWatcher::PluginDirWatcher(PluginHost& host, std::string dir, uint32_t interval_ms)
+PluginDirWatcher::PluginDirWatcher(PluginHostApi& host, std::string dir, uint32_t interval_ms)
     : host_(host), dir_(std::move(dir)), last_(scan_plugin_dir(dir_)) {
     timer_ = lv_timer_create(&PluginDirWatcher::on_timer, interval_ms, this);
 }

@@ -36,7 +36,7 @@
 
 namespace {
 // Non-fatal: log the call and return. Every Moonraker ErrorCallback in this file
-// is std::function<void(const MoonrakerError&)>, so callers that carry one route
+// is helix::SharedCallback<void(const MoonrakerError&)>, so callers that carry one route
 // through task10_unimplemented_err() below to surface failure to the UI.
 [[maybe_unused]] void task10_unimplemented(const char* sym) {
     ESP_LOGE("helixapp", "task10 stub: %s", sym);
@@ -46,7 +46,8 @@ namespace {
 // unavailable" instead of hanging on a response that will never arrive. Does NOT
 // call any SuccessCallback — that would signal a false success.
 [[maybe_unused]] void
-task10_unimplemented_err(const char* sym, const std::function<void(const MoonrakerError&)>& err) {
+task10_unimplemented_err(const char* sym,
+                         const helix::SharedCallback<void(const MoonrakerError&)>& err) {
     task10_unimplemented(sym);
     if (err) {
         MoonrakerError e;
@@ -123,6 +124,11 @@ void MoonrakerTimelapseAPI::set_timelapse_enabled(bool, SuccessCallback, ErrorCa
     task10_unimplemented("MoonrakerTimelapseAPI::set_timelapse_enabled");
 }
 
+void MoonrakerTimelapseAPI::set_timelapse_values(
+    const std::vector<std::pair<std::string, std::string>>&, SuccessCallback, ErrorCallback) {
+    task10_unimplemented("MoonrakerTimelapseAPI::set_timelapse_values");
+}
+
 void MoonrakerTimelapseAPI::render_timelapse(SuccessCallback, ErrorCallback) {
     task10_unimplemented("MoonrakerTimelapseAPI::render_timelapse");
 }
@@ -138,6 +144,14 @@ void MoonrakerTimelapseAPI::get_last_frame_info(std::function<void(const LastFra
 
 void MoonrakerTimelapseAPI::get_webcam_list(WebcamListCallback, ErrorCallback) {
     task10_unimplemented("MoonrakerTimelapseAPI::get_webcam_list");
+}
+
+void MoonrakerTimelapseAPI::post_webcam(const nlohmann::json&, WebcamCallback, ErrorCallback) {
+    task10_unimplemented("MoonrakerTimelapseAPI::post_webcam");
+}
+
+void MoonrakerTimelapseAPI::delete_webcam(const WebcamInfo&, SuccessCallback, ErrorCallback) {
+    task10_unimplemented("MoonrakerTimelapseAPI::delete_webcam");
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +177,11 @@ MoonrakerSpoolmanAPI::MoonrakerSpoolmanAPI(helix::IMoonrakerClient& client) : cl
 void MoonrakerSpoolmanAPI::get_spoolman_status(std::function<void(bool, int)>, ErrorCallback err,
                                                bool) {
     task10_unimplemented_err("MoonrakerSpoolmanAPI::get_spoolman_status", err);
+}
+
+void MoonrakerSpoolmanAPI::get_spoolman_currency(std::function<void(const std::string&)>,
+                                                 ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::get_spoolman_currency", err);
 }
 
 void MoonrakerSpoolmanAPI::get_spoolman_spools(helix::SpoolListCallback, ErrorCallback err) {
@@ -247,6 +266,33 @@ void MoonrakerSpoolmanAPI::search_spoolman_external_filaments(const std::string&
                                                               helix::ExternalFilamentListCallback,
                                                               ErrorCallback err) {
     task10_unimplemented_err("MoonrakerSpoolmanAPI::search_spoolman_external_filaments", err);
+}
+
+void MoonrakerSpoolmanAPI::get_spoolman_version(std::function<void(const std::string&)>,
+                                                ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::get_spoolman_version", err);
+}
+
+void MoonrakerSpoolmanAPI::find_spoolman_spool_by_tag(const std::string&, bool,
+                                                      std::function<void(std::optional<int>)>,
+                                                      ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::find_spoolman_spool_by_tag", err);
+}
+
+void MoonrakerSpoolmanAPI::link_spoolman_spool_tag(int, const std::string&, SuccessCallback,
+                                                   ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::link_spoolman_spool_tag", err);
+}
+
+void MoonrakerSpoolmanAPI::unlink_spoolman_spool_tag(int, const std::string&, SuccessCallback,
+                                                     ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::unlink_spoolman_spool_tag", err);
+}
+
+void MoonrakerSpoolmanAPI::set_spoolman_filament_extra_number(int, const std::string&,
+                                                              const std::string&, double,
+                                                              SuccessCallback, ErrorCallback err) {
+    task10_unimplemented_err("MoonrakerSpoolmanAPI::set_spoolman_filament_extra_number", err);
 }
 
 // (further symbols appended here as later tasks' link passes demand them)

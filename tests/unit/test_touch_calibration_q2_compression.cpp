@@ -30,6 +30,7 @@
 #include "../test_helpers/touch_calibration_overlay_test_access.h"
 #include "../test_helpers/touch_calibration_panel_test_access.h"
 #include "../test_helpers/update_queue_test_access.h"
+#include "../test_helpers/widget_in_tree.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "misc/lv_event_private.h" // lv_event_dsc_t::filter — no public accessor
 #include "touch_calibration.h"
@@ -48,12 +49,12 @@ using Catch::Approx;
 namespace {
 
 // Micro-tier geometry that reproduces the Q2 panel.
-constexpr int32_t MICRO_W = 480;
-constexpr int32_t MICRO_H = 272;
+constexpr int32_t kMicroW = 480;
+constexpr int32_t kMicroH = 272;
 
 // The reported/physical ratio the reporter's panel exhibits. Any s < 1 anchored
 // at the origin reproduces the trap; 0.6 is the suspected value.
-constexpr double COMPRESSION = 0.6;
+constexpr double kCompression = 0.6;
 
 /// Records what the session installs on the live input device, modelling the
 /// backend: disable_affine() leaves the stored matrix intact, enable_affine()
@@ -123,8 +124,8 @@ helix::TouchCalibration identity_cal() {
 /// anchored compression by `s`, a finger anywhere on the panel reports somewhere
 /// in [0, s*(W-1)] x [0, s*(H-1)] and nowhere else.
 bool reportable(const helix::Point& raw, double s) {
-    return raw.x >= 0 && raw.y >= 0 && raw.x <= static_cast<int>((MICRO_W - 1) * s) &&
-           raw.y <= static_cast<int>((MICRO_H - 1) * s);
+    return raw.x >= 0 && raw.y >= 0 && raw.x <= static_cast<int>((kMicroW - 1) * s) &&
+           raw.y <= static_cast<int>((kMicroH - 1) * s);
 }
 
 /// Is the widget rect centred at (x,y) addressable through `cal`? Invert the
@@ -193,7 +194,7 @@ class Q2CompressionFixture : public XMLTestFixture {
         wired.register_callbacks();
 
         prev_display_ = lv_display_get_default();
-        disp_ = lv_display_create(MICRO_W, MICRO_H);
+        disp_ = lv_display_create(kMicroW, kMicroH);
         REQUIRE(disp_ != nullptr);
         lv_display_set_default(disp_);
         screen_ = lv_obj_create(nullptr);
@@ -206,13 +207,13 @@ class Q2CompressionFixture : public XMLTestFixture {
 
         root_ = overlay_->create(screen_);
         REQUIRE(root_ != nullptr);
-        lv_obj_remove_flag(root_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(root_, false);
 
         // The runtime overlay_width_transient token is not registered in the
         // unit-test XML scope; pin full-screen geometry deterministically.
         lv_obj_set_align(root_, LV_ALIGN_TOP_LEFT);
         lv_obj_set_pos(root_, 0, 0);
-        lv_obj_set_size(root_, MICRO_W, MICRO_H);
+        lv_obj_set_size(root_, kMicroW, kMicroH);
 
         lv_obj_t* header = lv_obj_find_by_name(root_, "overlay_header");
         REQUIRE(header != nullptr);
@@ -223,7 +224,7 @@ class Q2CompressionFixture : public XMLTestFixture {
 
         panel_ = overlay_->get_panel();
         REQUIRE(panel_ != nullptr);
-        panel_->set_screen_size(MICRO_W, MICRO_H);
+        panel_->set_screen_size(kMicroW, kMicroH);
         // Legacy sample-on-press: three on_press() calls per point commit that
         // point without a clock or release edge to model.
         helix::TouchCalibrationPanelTestAccess::set_debounce_enabled(*panel_, false);
@@ -258,7 +259,7 @@ class Q2CompressionFixture : public XMLTestFixture {
         for (int step = 0; step < 3; ++step) {
             const helix::Point target = panel_->get_target_position(step);
             const helix::Point raw{static_cast<int>(target.x * s), static_cast<int>(target.y * s)};
-            for (int i = 0; i < helix::TouchCalibrationPanelTestAccess::samples_required(); ++i) {
+            for (int i = 0; i < panel_->get_progress().total_samples; ++i) {
                 panel_->on_press(raw);
             }
         }
@@ -309,7 +310,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     sink_.affine_enabled = true;
 
     activate_at_idle();
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
 
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
     const helix::TouchCalibration* fresh = panel_->get_calibration();
@@ -317,8 +318,8 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     REQUIRE(fresh->valid);
 
     // The solve must undo the compression: ~1/s on both diagonal terms.
-    CHECK(fresh->a == Approx(1.0 / COMPRESSION).epsilon(0.05));
-    CHECK(fresh->e == Approx(1.0 / COMPRESSION).epsilon(0.05));
+    CHECK(fresh->a == Approx(1.0 / kCompression).epsilon(0.05));
+    CHECK(fresh->e == Approx(1.0 / kCompression).epsilon(0.05));
 
     // Entering VERIFY installs the JUST-COMPUTED matrix, not the pre-session one.
     // Restoring the old matrix here is what made the whole screen unwinnable:
@@ -332,7 +333,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     // (commit() happens only on Accept.)
 
     // --- Reachability of the bottom-anchored Accept button --------------------
-    lv_subject_set_int(state_, 4); // STATE_VERIFY
+    lv_subject_set_int(state_, 4); // kStateVerify
     lv_obj_update_layout(screen_);
     const lv_area_t accept = coords_of("btn_accept");
     const int32_t ax = (accept.x1 + accept.x2) / 2;
@@ -341,17 +342,17 @@ TEST_CASE_METHOD(Q2CompressionFixture,
 
     // Accept sits below the compressed reachable region, so under the OLD matrix
     // no physical finger can address it — the user can never commit.
-    CHECK_FALSE(screen_point_addressable(identity_cal(), ax, ay, COMPRESSION));
+    CHECK_FALSE(screen_point_addressable(identity_cal(), ax, ay, kCompression));
 
     // Under the matrix VERIFY now installs, it is addressable.
-    CHECK(screen_point_addressable(sink_.stored, ax, ay, COMPRESSION));
+    CHECK(screen_point_addressable(sink_.stored, ax, ay, kCompression));
 
     // Same for Retry, the other way out of VERIFY.
     const lv_area_t retry = coords_of("btn_retry");
     const int32_t rx = (retry.x1 + retry.x2) / 2;
     const int32_t ry = (retry.y1 + retry.y2) / 2;
-    CHECK_FALSE(screen_point_addressable(identity_cal(), rx, ry, COMPRESSION));
-    CHECK(screen_point_addressable(sink_.stored, rx, ry, COMPRESSION));
+    CHECK_FALSE(screen_point_addressable(identity_cal(), rx, ry, kCompression));
+    CHECK(screen_point_addressable(sink_.stored, rx, ry, kCompression));
 }
 
 TEST_CASE_METHOD(Q2CompressionFixture,
@@ -367,8 +368,8 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     panel_->start();
     for (int step = 0; step < 3; ++step) {
         const helix::Point t = panel_->get_target_position(step);
-        const helix::Point raw{t.x, (MICRO_H - 1) - t.y}; // Y inverted at capture
-        for (int i = 0; i < helix::TouchCalibrationPanelTestAccess::samples_required(); ++i) {
+        const helix::Point raw{t.x, (kMicroH - 1) - t.y}; // Y inverted at capture
+        for (int i = 0; i < panel_->get_progress().total_samples; ++i) {
             panel_->on_press(raw);
         }
     }
@@ -391,9 +392,9 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     REQUIRE(helix::invert_transform_point(sink_.stored, {ax, ay}, raw));
     INFO("Accept centre (" << ax << "," << ay << ") <- raw (" << raw.x << "," << raw.y << ")");
     CHECK(raw.x >= 0);
-    CHECK(raw.x < MICRO_W);
+    CHECK(raw.x < kMicroW);
     CHECK(raw.y >= 0);
-    CHECK(raw.y < MICRO_H);
+    CHECK(raw.y < kMicroH);
 }
 
 // ============================================================================
@@ -406,8 +407,8 @@ TEST_CASE_METHOD(Q2CompressionFixture,
                  "[touch][calibration][943]") {
     activate_at_idle();
 
-    const int32_t max_x = static_cast<int32_t>((MICRO_W - 1) * COMPRESSION);
-    const int32_t max_y = static_cast<int32_t>((MICRO_H - 1) * COMPRESSION);
+    const int32_t max_x = static_cast<int32_t>((kMicroW - 1) * kCompression);
+    const int32_t max_y = static_cast<int32_t>((kMicroH - 1) * kCompression);
 
     lv_obj_t* capture = lv_obj_find_by_name(screen_, "touch_capture_overlay");
     REQUIRE(capture != nullptr);
@@ -460,13 +461,13 @@ TEST_CASE_METHOD(Q2CompressionFixture,
                  "surface is hidden",
                  "[touch][calibration][943]") {
     activate_at_idle();
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
 
     lv_obj_t* capture = lv_obj_find_by_name(screen_, "touch_capture_overlay");
     REQUIRE(capture != nullptr);
     // The capture surface MUST stay hidden in VERIFY or it covers Accept/Retry.
-    CHECK(lv_obj_has_flag(capture, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(capture));
 
     lv_obj_t* content = lv_obj_find_by_name(screen_, "calibration_content");
     REQUIRE(content != nullptr);
@@ -492,12 +493,12 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     // degenerate rect that makes the chip unclickable once it un-hides.
     activate_at_idle();
 
-    lv_subject_set_int(state_, 1); // STATE_POINT_1 — chip un-hides here
+    lv_subject_set_int(state_, 1); // kStatePoint1 — chip un-hides here
     lv_obj_update_layout(screen_);
 
     lv_obj_t* chip = lv_obj_find_by_name(screen_, "cancel_chip");
     REQUIRE(chip != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(chip, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(chip));
 
     lv_area_t a{};
     lv_obj_get_coords(chip, &a);
@@ -563,8 +564,8 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     // The exit was requested...
     CHECK_FALSE(helix::ui::UpdateQueueTestAccess::queue_empty(q));
     // ...but nothing has been destroyed or moved yet.
-    CHECK(lv_obj_is_valid(root_));
-    CHECK(lv_obj_is_valid(capture));
+    CHECK(helix::test::widget_in_tree(root_));
+    CHECK(helix::test::widget_in_tree(capture));
     CHECK(lv_obj_get_parent(capture) == capture_parent);
 
     // Drop the deferred pop rather than running it: it closes over this
@@ -585,7 +586,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
 
     lv_obj_t* hint = lv_obj_find_by_name(screen_, "hold_hint");
     REQUIRE(hint != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(hint, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(hint));
 
     lv_area_t h{};
     lv_obj_get_coords(hint, &h);
@@ -594,8 +595,8 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     CHECK(lv_area_get_width(&h) > 0);
     CHECK(lv_area_get_height(&h) > 0);
     // On screen, not clipped off the bottom/right edge.
-    CHECK(h.x2 < MICRO_W);
-    CHECK(h.y2 < MICRO_H);
+    CHECK(h.x2 < kMicroW);
+    CHECK(h.y2 < kMicroH);
 
     // Clear of every crosshair — P1 is bottom-CENTER, which is why the hint sits
     // bottom-right rather than bottom-center.
@@ -616,7 +617,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     CHECK_FALSE(overlaps_chip);
 
     // It must not eat touches meant for the capture surface.
-    CHECK_FALSE(lv_obj_has_flag(hint, LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(hint));
 
     // Visible exactly during active capture, like the Cancel chip.
     struct StateVis {
@@ -628,7 +629,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
         lv_subject_set_int(state_, sv.st);
         lv_obj_update_layout(screen_);
         INFO("hold hint in state " << sv.st << " expected hidden=" << sv.hidden);
-        CHECK(lv_obj_has_flag(hint, LV_OBJ_FLAG_HIDDEN) == sv.hidden);
+        CHECK(lv_obj_is_hidden(hint) == sv.hidden);
     }
 }
 
@@ -642,7 +643,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     sink_.stored = identity_cal();
     activate_at_idle();
 
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
 
     // Round 1: the user could not press Accept, so the countdown expired. One
@@ -650,7 +651,7 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     helix::TouchCalibrationPanelTestAccess::fire_verify_timeout(*panel_);
     CHECK(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_1);
 
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
 
     // Round 2: the same thing happened again. Restarting a third time is the
@@ -679,19 +680,19 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     sink_.stored = identity_cal();
     activate_at_idle();
 
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     helix::TouchCalibrationPanelTestAccess::fire_verify_timeout(*panel_);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_1);
 
     // Someone who is actually driving the screen presses Retry; that is evidence
     // they can reach the buttons, so the budget resets rather than counting down
     // toward an abort they did not ask for.
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
     overlay_->handle_retry_clicked();
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_1);
 
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
     helix::TouchCalibrationPanelTestAccess::fire_verify_timeout(*panel_);
     CHECK(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_1);
@@ -706,17 +707,17 @@ TEST_CASE_METHOD(Q2CompressionFixture,
                  "reads",
                  "[touch][calibration][943]") {
     activate_at_idle();
-    capture_three_points(COMPRESSION);
+    capture_three_points(kCompression);
     REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::VERIFY);
 
-    lv_subject_set_int(state_, 4); // STATE_VERIFY
+    lv_subject_set_int(state_, 4); // kStateVerify
     lv_obj_update_layout(screen_);
 
     lv_obj_t* capture = lv_obj_find_by_name(screen_, "touch_capture_overlay");
     REQUIRE(capture != nullptr);
     // The surface that carried the VERIFY press handler is hidden in VERIFY (it
     // has to be, or it covers Accept), which is why the counters never moved.
-    REQUIRE(lv_obj_has_flag(capture, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(capture));
 
     REQUIRE(helix::TouchCalibrationPanelTestAccess::verify_raw_touch_count(*panel_) == 0);
 
@@ -726,14 +727,14 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     // report_verify_touch() and the fast-revert net's counters stayed at zero.
     lv_obj_t* content = lv_obj_find_by_name(screen_, "calibration_content");
     REQUIRE(content != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(content, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(content));
 
     INFO("calibration_content event count = " << lv_obj_get_event_count(content));
     CHECK(lv_obj_get_event_count(content) > 0);
     CHECK(has_event_for(content, LV_EVENT_PRESSED));
     CHECK(has_event_for(content, LV_EVENT_RELEASED));
     // ...and it must be clickable, or LVGL never hit-tests it in the first place.
-    CHECK(lv_obj_has_flag(content, LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(content));
 
     // --- Counting: a delivered VERIFY press arms the fast-revert heuristic ----
     overlay_->handle_screen_touched(nullptr);
@@ -847,7 +848,7 @@ namespace {
 
 // The kernel declares Y as 0..230 on a 272-row panel: lv_evdev scales Y up and
 // clamps the bottom rows, where Accept/Retry sit.
-constexpr int DECLARED_MAX_Y = 230;
+constexpr int kDeclaredMaxY = 230;
 
 int evdev_scale(int v, int in_max, int out_max) {
     return std::max(0, std::min(v * out_max / in_max, out_max));
@@ -861,9 +862,9 @@ void capture_with_raw(helix::TouchCalibrationPanel& panel, double shear) {
     for (int step = 0; step < 3; ++step) {
         const helix::Point target = panel.get_target_position(step);
         const helix::Point raw{target.x + static_cast<int>(target.y * shear), target.y};
-        const helix::Point touch{evdev_scale(raw.x, MICRO_W - 1, MICRO_W - 1),
-                                 evdev_scale(raw.y, DECLARED_MAX_Y, MICRO_H - 1)};
-        for (int i = 0; i < helix::TouchCalibrationPanelTestAccess::samples_required(); ++i) {
+        const helix::Point touch{evdev_scale(raw.x, kMicroW - 1, kMicroW - 1),
+                                 evdev_scale(raw.y, kDeclaredMaxY, kMicroH - 1)};
+        for (int i = 0; i < panel.get_progress().total_samples; ++i) {
             panel.add_sample(touch, &raw);
         }
     }
@@ -873,7 +874,7 @@ void capture_with_raw(helix::TouchCalibrationPanel& panel, double shear) {
 
 TEST_CASE_METHOD(Q2CompressionFixture, "Overlay VERIFY installs the solved evdev range",
                  "[touch][calibration][range-fit][1714]") {
-    sink_.live = helix::LiveTouchRange{{true, false, 0, MICRO_W - 1, 0, DECLARED_MAX_Y},
+    sink_.live = helix::LiveTouchRange{{true, false, 0, kMicroW - 1, 0, kDeclaredMaxY},
                                        helix::TouchRangeSource::Declared};
     helix::ui::TouchCalibrationOverlayTestAccess::begin_session(*overlay_);
 
@@ -882,14 +883,14 @@ TEST_CASE_METHOD(Q2CompressionFixture, "Overlay VERIFY installs the solved evdev
     REQUIRE(panel_->get_range_fit().valid);
 
     INFO("range Y(" << sink_.live.range.min_y << ".." << sink_.live.range.max_y << ")");
-    CHECK(std::abs(sink_.live.range.max_y - (MICRO_H - 1)) <= 3);
+    CHECK(std::abs(sink_.live.range.max_y - (kMicroH - 1)) <= 3);
     CHECK(sink_.live.source == helix::TouchRangeSource::Stored);
 }
 
 TEST_CASE_METHOD(Q2CompressionFixture,
                  "Overlay VERIFY that cannot install its affine reverts the range too",
                  "[touch][calibration][range-fit][1714]") {
-    sink_.live = helix::LiveTouchRange{{true, false, 0, MICRO_W - 1, 0, DECLARED_MAX_Y},
+    sink_.live = helix::LiveTouchRange{{true, false, 0, kMicroW - 1, 0, kDeclaredMaxY},
                                        helix::TouchRangeSource::Declared};
     helix::ui::TouchCalibrationOverlayTestAccess::begin_session(*overlay_);
     sink_.reject_apply = true;
@@ -900,7 +901,37 @@ TEST_CASE_METHOD(Q2CompressionFixture,
     REQUIRE(panel_->get_range_fit().valid);
     REQUIRE(panel_->get_range_fit().residual.valid);
 
-    CHECK(sink_.live.range.max_y == DECLARED_MAX_Y);
+    CHECK(sink_.live.range.max_y == kDeclaredMaxY);
     CHECK(sink_.live.source == helix::TouchRangeSource::Declared);
+    CHECK(sink_.affine_enabled);
+}
+
+// ============================================================================
+// Screensaver: a suspend keeps the capture session
+// ============================================================================
+
+TEST_CASE_METHOD(Q2CompressionFixture,
+                 "Touch calibration: a screensaver wake resumes the capture session",
+                 "[touch][calibration][suspend]") {
+    sink_.stored = identity_cal();
+    helix::ui::TouchCalibrationOverlayTestAccess::begin_session(*overlay_);
+    activate_at_idle();
+    panel_->start();
+    const helix::Point first = panel_->get_target_position(0);
+    for (int i = 0; i < panel_->get_progress().total_samples; ++i) {
+        panel_->on_press(first);
+    }
+    REQUIRE(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_2);
+    REQUIRE_FALSE(sink_.affine_enabled);
+
+    overlay_->on_deactivate(DeactivateReason::Suspended);
+    overlay_->on_activate();
+
+    CHECK(panel_->get_state() == helix::TouchCalibrationPanel::State::POINT_2);
+    CHECK_FALSE(sink_.affine_enabled);
+
+    // Dismissing the overlay still ends the session and re-arms touch.
+    overlay_->on_deactivate(DeactivateReason::NavigateAway);
+    CHECK(panel_->get_state() == helix::TouchCalibrationPanel::State::IDLE);
     CHECK(sink_.affine_enabled);
 }

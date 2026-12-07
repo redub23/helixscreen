@@ -17,9 +17,9 @@
  * memory only, so every power-off silently lost the user's WiFi — matching the
  * field report "WiFi disconnects every time I turn off the printer".
  *
- * The old code took `save_result == "OK\n"` as proof and logged "Configuration
- * saved to disk". These tests pin the rule that replaced it: the config file's
- * contents are the only authority on whether credentials will survive a reboot.
+ * `save_result == "OK\n"` is not proof the credentials were saved. These tests pin
+ * the rule: the config file's contents are the only authority on whether
+ * credentials will survive a reboot.
  */
 
 using helix::wifi::detail::classify_removal_result;
@@ -34,18 +34,18 @@ using helix::wifi::detail::wpa_string_is_valid;
 namespace {
 
 // A wpa_supplicant config the way the U1 leaves it: headers, no networks.
-constexpr const char* EMPTY_CONFIG = "ctrl_interface=/var/run/wpa_supplicant\n"
+constexpr const char* kEmptyConfig = "ctrl_interface=/var/run/wpa_supplicant\n"
                                      "ap_scan=1\n"
                                      "update_config=1\n";
 
-constexpr const char* CONFIG_WITH_NETWORK = "ctrl_interface=/var/run/wpa_supplicant\n"
-                                            "ap_scan=1\n"
-                                            "update_config=1\n"
-                                            "\n"
-                                            "network={\n"
-                                            "\tssid=\"HomeNet\"\n"
-                                            "\tpsk=\"secretpass\"\n"
-                                            "}\n";
+constexpr const char* kConfigWithNetwork = "ctrl_interface=/var/run/wpa_supplicant\n"
+                                           "ap_scan=1\n"
+                                           "update_config=1\n"
+                                           "\n"
+                                           "network={\n"
+                                           "\tssid=\"HomeNet\"\n"
+                                           "\tpsk=\"secretpass\"\n"
+                                           "}\n";
 
 } // namespace
 
@@ -53,48 +53,48 @@ TEST_CASE("SAVE_CONFIG OK with an unwritten config is not persistence",
           "[network][wpa][persistence][regression]") {
     // THE U1 REGRESSION. If this ever returns Persisted again, HelixScreen is
     // back to telling users their WiFi is saved when it is not.
-    REQUIRE(classify_save_result("OK\n", EMPTY_CONFIG, "HomeNet") == SavePersistence::NotPersisted);
+    REQUIRE(classify_save_result("OK\n", kEmptyConfig, "HomeNet") == SavePersistence::NotPersisted);
 }
 
 TEST_CASE("SAVE_CONFIG persistence classification", "[network][wpa][persistence]") {
     SECTION("OK plus the SSID actually on disk is persisted") {
-        REQUIRE(classify_save_result("OK\n", CONFIG_WITH_NETWORK, "HomeNet") ==
+        REQUIRE(classify_save_result("OK\n", kConfigWithNetwork, "HomeNet") ==
                 SavePersistence::Persisted);
     }
 
     SECTION("explicit FAIL is not persisted") {
-        REQUIRE(classify_save_result("FAIL\n", CONFIG_WITH_NETWORK, "HomeNet") ==
+        REQUIRE(classify_save_result("FAIL\n", kConfigWithNetwork, "HomeNet") ==
                 SavePersistence::NotPersisted);
     }
 
     SECTION("empty reply is not persisted") {
-        REQUIRE(classify_save_result("", CONFIG_WITH_NETWORK, "HomeNet") ==
+        REQUIRE(classify_save_result("", kConfigWithNetwork, "HomeNet") ==
                 SavePersistence::NotPersisted);
     }
 
     SECTION("a different SSID on disk does not count as ours") {
-        REQUIRE(classify_save_result("OK\n", CONFIG_WITH_NETWORK, "SomeOtherNet") ==
+        REQUIRE(classify_save_result("OK\n", kConfigWithNetwork, "SomeOtherNet") ==
                 SavePersistence::NotPersisted);
     }
 
     SECTION("OK without a trailing newline still parses") {
-        REQUIRE(classify_save_result("OK", CONFIG_WITH_NETWORK, "HomeNet") ==
+        REQUIRE(classify_save_result("OK", kConfigWithNetwork, "HomeNet") ==
                 SavePersistence::Persisted);
     }
 }
 
 TEST_CASE("wpa_config_has_network matches whole SSID tokens", "[network][wpa][persistence]") {
     SECTION("exact match") {
-        REQUIRE(wpa_config_has_network(CONFIG_WITH_NETWORK, "HomeNet"));
+        REQUIRE(wpa_config_has_network(kConfigWithNetwork, "HomeNet"));
     }
 
     SECTION("a prefix of a longer SSID must not match") {
         // ssid="HomeNet" on disk must not satisfy a request for "Home".
-        REQUIRE_FALSE(wpa_config_has_network(CONFIG_WITH_NETWORK, "Home"));
+        REQUIRE_FALSE(wpa_config_has_network(kConfigWithNetwork, "Home"));
     }
 
     SECTION("a longer SSID than the one on disk must not match") {
-        REQUIRE_FALSE(wpa_config_has_network(CONFIG_WITH_NETWORK, "HomeNetExtra"));
+        REQUIRE_FALSE(wpa_config_has_network(kConfigWithNetwork, "HomeNetExtra"));
     }
 
     SECTION("scan_ssid= must not be mistaken for ssid=") {
@@ -104,8 +104,8 @@ TEST_CASE("wpa_config_has_network matches whole SSID tokens", "[network][wpa][pe
     }
 
     SECTION("empty SSID never matches") {
-        REQUIRE_FALSE(wpa_config_has_network(CONFIG_WITH_NETWORK, ""));
-        REQUIRE_FALSE(wpa_config_has_network(EMPTY_CONFIG, ""));
+        REQUIRE_FALSE(wpa_config_has_network(kConfigWithNetwork, ""));
+        REQUIRE_FALSE(wpa_config_has_network(kEmptyConfig, ""));
     }
 
     SECTION("empty config never matches") {
@@ -128,9 +128,7 @@ TEST_CASE("wpa_config_has_network matches whole SSID tokens", "[network][wpa][pe
 
 // wpa_string_is_valid() is the injection barrier between untrusted SSID/PSK
 // input and wpa_supplicant's quoted `SET_NETWORK <id> ssid "<value>"` command
-// protocol. It and validate_wpa_string() used to be byte-identical, separately
-// maintained rule sets with static (file-only) linkage — never reachable from
-// a test. validate_wpa_string() is now a thin wrapper over this predicate, so
+// protocol. validate_wpa_string() is a thin wrapper over this predicate, so
 // pinning the predicate here covers both.
 TEST_CASE("wpa_string_is_valid rejects command-injection characters",
           "[network][wpa][validation]") {
@@ -186,7 +184,7 @@ TEST_CASE("wpa_string_is_valid rejects command-injection characters",
 /**
  * Forget-network removal verification.
  *
- * AD5X bundles TAU4PW4H / 865DXBQ7 (v0.99.107): the app cannot read the vendor
+ * Two AD5X debug bundles (v0.99.107): the app cannot read the vendor
  * config at /usr/prog/wifi/wpa_supplicant.conf, so the post-save re-read handed
  * the old check an empty string. "SSID not in these contents" then read as a
  * confirmed removal, and the same session logged both "Removal verified on disk"
@@ -199,12 +197,12 @@ TEST_CASE("wpa_string_is_valid rejects command-injection characters",
 TEST_CASE("classify_removal_result separates verified absence from an unread config",
           "[wifi][unit][persistence]") {
     SECTION("read the config and the SSID is gone — verified") {
-        REQUIRE(classify_removal_result(true, true, EMPTY_CONFIG, "HomeNet") ==
+        REQUIRE(classify_removal_result(true, true, kEmptyConfig, "HomeNet") ==
                 RemovalPersistence::Verified);
     }
 
     SECTION("read the config and the SSID is still there — it comes back at boot") {
-        REQUIRE(classify_removal_result(true, true, CONFIG_WITH_NETWORK, "HomeNet") ==
+        REQUIRE(classify_removal_result(true, true, kConfigWithNetwork, "HomeNet") ==
                 RemovalPersistence::StillListed);
     }
 
@@ -236,7 +234,7 @@ TEST_CASE("classify_removal_result separates verified absence from an unread con
 /**
  * SCAN reply classification.
  *
- * Bundle TAU4PW4H: forgetting the connected AP disassociates, the overlay
+ * On an AD5X, forgetting the connected AP disassociates, the overlay
  * restarts scanning immediately, and the user got "WiFi scan failed. Try again."
  * 48 ms after their own Forget tap. FAIL-BUSY means a scan is already running
  * and its SCAN_COMPLETE still arrives, so there is nothing to report.

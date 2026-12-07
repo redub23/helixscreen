@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "json_fwd.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#include "hv/json.hpp"
 
 namespace helix::printer {
 
@@ -68,6 +70,48 @@ class FilamentCatalog {
      */
     static std::shared_ptr<const FilamentCatalog> load_codes_cached(const std::string& scheme);
 
+    /**
+     * @brief OrcaSlicer's preset `filament_id` for catalog product @p catalog_id
+     *
+     * "" when the product carries no `orca_id`, or carries one that another
+     * product in the effective catalog (built-ins plus user overlay) also
+     * carries: a shared id does not name this product exactly. Also "" for an
+     * id is_usable_orca_filament_id() refuses (a Bambu GF code). Keeps only a
+     * flat catalog id -> Orca id map resident, rebuilt after a user-overlay
+     * write. Thread-safe.
+     */
+    static std::string orca_id_for(const std::string& catalog_id);
+    /**
+     * @brief Orca's preset `filament_id` for the Generic preset of a material family
+     *
+     * The bundled "Generic <name>" product whose name is @p material, else the
+     * one whose name is @p match_type (orca_match_type() of it): "PLA Silk" is
+     * Generic PLA Silk, "ABS+" Generic ABS. "" when @p match_type is empty or
+     * neither has a usable id of its own (orca_id_for()). Thread-safe.
+     */
+    static std::string generic_orca_id_for(std::string_view material, std::string_view match_type);
+    /// The map orca_id_for() serves, from explicit paths (tests). An overlay
+    /// entry for a built-in id replaces its Orca id, with none when it carries none.
+    static std::unordered_map<std::string, std::string>
+    orca_id_map_from(const std::string& builtin_path, const std::string& overlay_path);
+
+    /**
+     * @brief The print temperature picked product @p catalog_id states for a
+     *        lane holding @p material, or 0
+     *
+     * 0 also when the product's type is not @p material: such a pick
+     * describes some earlier filament, not the one loaded. Served from the
+     * same resident per-product index as orca_id_for(), rebuilt after a
+     * user-overlay write. An overlay entry speaks for the whole product.
+     * Thread-safe.
+     */
+    static int product_nozzle_temp(const std::string& catalog_id, const std::string& material);
+
+    /// The max volumetric speed (mm³/s) product @p catalog_id states for a lane
+    /// holding @p material, or 0: the same rule and index as product_nozzle_temp().
+    /// A product that states none inherits its type's, which the caller reads.
+    static float product_max_flow(const std::string& catalog_id, const std::string& material);
+
     /// Bumped by every successful user-overlay write; the cache keys off it.
     /// Exposed so tests can assert invalidation rather than infer it.
     static uint64_t user_overlay_generation();
@@ -89,8 +133,8 @@ class FilamentCatalog {
     static std::map<std::string, std::string> load_user_orca_type_map_from(const std::string& path);
 
     /// Atomically replace the user overlay's `filaments` section with
-    /// `products`, preserving its other sections (`types`, `orca_type_map`). Legacy bare-array
-    /// overlays are migrated to object form on first save. Caller provides
+    /// `products`, preserving its other sections (`types`, `orca_type_map`). A bare-array
+    /// overlay is rewritten in object form on save. Caller provides
     /// pre-built product objects (typically from a modal's form fields); each
     /// entry should carry at minimum an `id`. Written via temp-file + rename
     /// (POSIX rename is atomic within a filesystem), so a *process* crash
@@ -113,7 +157,7 @@ class FilamentCatalog {
 
     /// Read the user overlay's authored `filaments` entries as raw JSON objects
     /// (sparse — type inheritance is NOT applied), for read-modify-write by the
-    /// product-edit UI. Accepts both the object form and the legacy bare array.
+    /// product-edit UI. Accepts both the object form and a bare array.
     /// Empty when no overlay exists or it can't be parsed. This is the read half
     /// of the save_user_products round-trip.
     static std::vector<nlohmann::json> load_user_products();
@@ -158,6 +202,40 @@ class FilamentCatalog {
     const EffectiveFilament* resolve_code(const std::string& scheme, const std::string& code) const;
     const EffectiveFilament* resolve_id(const std::string& id) const;
     std::vector<const EffectiveFilament*> products_for_type(const std::string& type) const;
+
+    /// One chip of the spool editor's variant row: the label shown and a real
+    /// catalog type that carries it (the exact spelling an identity emits when
+    /// this variant is chosen — never re-composed by hand).
+    struct FamilyVariant {
+        std::string label;       ///< "Basic", "CF", "Silk", "Recycled", ...
+        std::string sample_type; ///< "PLA", "PLA-CF", "Silk PLA", "rPLA", ...
+    };
+
+    /// Every material family in the catalog (the distinct display_family()
+    /// headings), case-insensitively deduped, alphabetical.
+    std::vector<std::string> all_families() const;
+
+    /// The variant labels the catalog carries for @p family, deduped
+    /// case-insensitively. "Basic" first when the family has a bare type, then
+    /// alphabetical. A family the catalog does not know answers one entry:
+    /// the family itself as "Basic".
+    std::vector<FamilyVariant> variants_in_family(const std::string& family) const;
+
+    /// all_families() narrowed to the types on @p allowed (type_allowed()): a
+    /// family stays when one of its variants' sample types is allowed, and an
+    /// allowed type no variant carries (AD5X's "SILK") is its own family, in
+    /// its list spelling, so a firmware material is never out of reach.
+    std::vector<std::string> families_allowing(const std::vector<std::string>& allowed) const;
+
+    /// Every brand with at least one product in @p family (case-insensitive
+    /// family match on display_family()), deduped case-insensitively and
+    /// alphabetical. "Generic" appears only when a Generic product exists.
+    std::vector<std::string> brands_in_family(const std::string& family) const;
+
+    /// The products @p brand sells in @p family — that brand's lines for that
+    /// material, in sort_for_display() order. Case-insensitive on both arguments.
+    std::vector<const EffectiveFilament*> products_in_family(const std::string& brand,
+                                                             const std::string& family) const;
     std::vector<const EffectiveFilament*> products_for_brand(const std::string& brand) const;
     std::vector<std::string> all_brands() const;
     std::vector<const EffectiveFilament*> all_products() const;
@@ -180,5 +258,19 @@ class FilamentCatalog {
     std::unordered_map<std::string, std::unordered_map<std::string, size_t>> by_code_;
     void index();
 };
+
+/// Order @p products for display under the @p family heading (case-insensitive):
+/// the product named exactly the family ("PLA"), then names that extend it with
+/// no space ("PLA+", "PLA+ 2.0", "PLA-CF"), alphabetical; then everything else,
+/// base-type products ahead of each variant type's own run, alphabetical within
+/// a run with "Support..." last. Stable, so equal rows keep catalog order.
+void sort_for_display(std::vector<const EffectiveFilament*>& products, const std::string& family);
+
+/// Whether @p type is on @p allowed, case-insensitively: a firmware list may
+/// spell "pla" where the catalog says "PLA". No list allows every type. The
+/// one rule for filtering material choices to what a filament system accepts
+/// (AmsBackend::get_supported_materials()).
+[[nodiscard]] bool type_allowed(const std::optional<std::vector<std::string>>& allowed,
+                                const std::string& type);
 
 } // namespace helix::printer

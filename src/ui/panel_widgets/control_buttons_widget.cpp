@@ -5,11 +5,11 @@
 
 #include "ui_button.h"
 
+#include "core/observer_factory.h"
 #include "grid_layout.h"
 #include "helix/ui/text_metrics.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "observe_language.h"
-#include "observer_factory.h"
 #include "panel_widget_registry.h"
 #include "panel_widget_size.h"
 #include "print_control_view.h"
@@ -97,7 +97,7 @@ int ControlButtonsWidget::button_need_px() const {
     // every label print_control_view can give it, translated or not; the stop
     // button's is whatever its label says now.
     std::vector<const char*> primary_labels;
-    for (const char* text : ui::CONTROL_PRIMARY_LABELS) {
+    for (const char* text : ui::kControlPrimaryLabels) {
         primary_labels.push_back(text);
         primary_labels.push_back(lv_tr(text));
     }

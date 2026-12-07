@@ -12,6 +12,7 @@
 // misses every setting it carries. That is how the Elegoo Centauri Carbon shipped
 // with an orphaned cc1.json (#1260).
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -27,14 +28,14 @@ using json = nlohmann::json;
 
 namespace {
 
-constexpr const char* DB_PATH = "assets/config/printer_database.json";
-constexpr const char* PRESET_DIR = "assets/config/presets";
+constexpr const char* kDbPath = "assets/config/printer_database.json";
+constexpr const char* kPresetDir = "assets/config/presets";
 
-// Runtime firmware-variant suffix. apply_preset_with_variants() probes the live
-// printer objects and appends this to the database-resolved base preset, so
+// Runtime firmware-variant suffixes. apply_preset_with_variants() probes the
+// live printer objects and appends one to the database-resolved base preset, so
 // `<base>_zmod.json` is reachable without a database entry of its own — but only
 // if the base itself is referenced.
-constexpr const char* VARIANT_SUFFIX = "_zmod";
+constexpr const char* kVariantSuffixes[] = {"_zmod", "_opencreator"};
 
 json load_json(const std::string& path) {
     INFO("reading " << path << " (tests must run from the repo root)");
@@ -46,7 +47,7 @@ json load_json(const std::string& path) {
 
 // Preset names named by some printer_database.json entry.
 std::set<std::string> database_preset_refs() {
-    json db = load_json(DB_PATH);
+    json db = load_json(kDbPath);
     REQUIRE(db.contains("printers"));
     REQUIRE(db["printers"].is_array());
 
@@ -66,11 +67,11 @@ std::set<std::string> database_preset_refs() {
 
 // Basenames (without ".json") of every shipped preset file.
 std::vector<std::string> preset_file_stems() {
-    INFO("scanning " << PRESET_DIR << " (tests must run from the repo root)");
-    REQUIRE(fs::is_directory(PRESET_DIR));
+    INFO("scanning " << kPresetDir << " (tests must run from the repo root)");
+    REQUIRE(fs::is_directory(kPresetDir));
 
     std::vector<std::string> stems;
-    for (const auto& entry : fs::directory_iterator(PRESET_DIR)) {
+    for (const auto& entry : fs::directory_iterator(kPresetDir)) {
         if (entry.is_regular_file() && entry.path().extension() == ".json") {
             stems.push_back(entry.path().stem().string());
         }
@@ -92,7 +93,7 @@ TEST_CASE("every shipped preset is reachable from printer_database.json",
 
     for (const std::string& stem : preset_file_stems()) {
         CAPTURE(stem);
-        json preset = load_json(std::string(PRESET_DIR) + "/" + stem + ".json");
+        json preset = load_json(std::string(kPresetDir) + "/" + stem + ".json");
 
         // A file with no top-level "preset" key is a reference config, not a
         // platform preset — it cannot trigger preset mode even if it were
@@ -113,11 +114,19 @@ TEST_CASE("every shipped preset is reachable from printer_database.json",
 
         // Not named directly — the only other reachable shape is a runtime
         // firmware variant whose base preset IS named.
-        if (ends_with(stem, VARIANT_SUFFIX)) {
-            std::string base = stem.substr(0, stem.size() - std::string(VARIANT_SUFFIX).size());
-            CAPTURE(base);
-            INFO("'" << stem << "' is a firmware variant, so its base preset must be in the DB");
-            CHECK(refs.count(base) > 0);
+        bool is_variant = false;
+        for (const std::string suffix : kVariantSuffixes) {
+            if (ends_with(stem, suffix)) {
+                std::string base = stem.substr(0, stem.size() - suffix.size());
+                CAPTURE(base);
+                INFO("'" << stem
+                         << "' is a firmware variant, so its base preset must be in the DB");
+                CHECK(refs.count(base) > 0);
+                is_variant = true;
+                break;
+            }
+        }
+        if (is_variant) {
             continue;
         }
 
@@ -131,7 +140,7 @@ TEST_CASE("every printer_database.json preset reference resolves to a file",
           "[printer_detector][presets][assets]") {
     for (const std::string& ref : database_preset_refs()) {
         CAPTURE(ref);
-        std::string path = std::string(PRESET_DIR) + "/" + ref + ".json";
+        std::string path = std::string(kPresetDir) + "/" + ref + ".json";
         INFO("database names preset '" << ref << "' but " << path << " does not exist");
         REQUIRE(fs::exists(path));
 
@@ -149,7 +158,7 @@ TEST_CASE("every printer_database.json preset reference resolves to a file",
 // named in data with "preset_default", so it must be unambiguous.
 TEST_CASE("each preset names at most one printer_database.json default",
           "[printer_detector][presets][assets]") {
-    json db = load_json(DB_PATH);
+    json db = load_json(kDbPath);
     std::map<std::string, std::vector<std::string>> defaults;
     size_t marked = 0;
     for (const auto& printer : db["printers"]) {
@@ -177,7 +186,7 @@ TEST_CASE("each preset names at most one printer_database.json default",
 // already list the base model first.
 TEST_CASE("every preset family with more than one database entry names a default",
           "[printer_detector][presets][assets]") {
-    json db = load_json(DB_PATH);
+    json db = load_json(kDbPath);
     std::map<std::string, std::vector<std::string>> ids_by_preset;
     std::map<std::string, int> defaults_by_preset;
     for (const auto& printer : db["printers"]) {
@@ -199,5 +208,51 @@ TEST_CASE("every preset family with more than one database entry names a default
                         << " database entries and no preset_default marker (or more than "
                            "one); its no-evidence default floats with array order");
         CHECK(defaults_by_preset[preset] == 1);
+    }
+}
+
+// Z-Mod declares [led chamber_light] on every AD5X whether or not a light is
+// wired, and a stock AD5X has none, so the preset turns the led capability off.
+TEST_CASE("the AD5X preset turns the light capability off", "[printer_detector][presets][assets]") {
+    const json ad5x = load_json(std::string(kPresetDir) + "/ad5x.json");
+    const json& printer = ad5x["printer"];
+    REQUIRE(printer.contains("capability_overrides"));
+    CHECK(printer["capability_overrides"].value("led", "") == "disable");
+}
+
+// OpenCreator's runout switches are AFC's tool_start sensors (one per
+// [AFC_extruder extruder<N>], opencreator-fs printer.afc-standalone.cfg), which
+// AFC owns and handles itself (AmsBackendAfc::owns_filament_sensor); its
+// fm_ex<N> wheel sensors are clog-only (printer.filament.cfg), its chamber
+// heater fan is a Kalico heater_fan_throttled (printer.pro.cfg) and its dock
+// macro DOCK_EXISTING_TOOL (printer.macro.cfg). The stock firmware's fd_ex<N>
+// switches, heater_fan chamber_heat_fan and TOOLCHANGE_PARK do not exist
+// there, and naming them raises missing-hardware warnings.
+TEST_CASE("the OpenCreator Creator 5 presets name the hardware OpenCreator has",
+          "[printer_detector][presets][assets]") {
+    auto ends_with_any = [](const std::string& name) {
+        return ends_with(name, "_tool_start") || ends_with(name, "_tool_end");
+    };
+    for (const char* stem : {"creator5_opencreator", "creator5_pro_opencreator"}) {
+        CAPTURE(stem);
+        const json preset = load_json(std::string(kPresetDir) + "/" + stem + ".json");
+        const std::string text = preset.dump();
+        CHECK(text.find("fd_ex") == std::string::npos);
+        CHECK(text.find("\"heater_fan chamber_heat_fan\"") == std::string::npos);
+        CHECK(text.find("TOOLCHANGE_PARK") == std::string::npos);
+
+        // AFC raises its own runout; a runout role on its switches stacks
+        // HelixScreen's handling on top and hides them from Settings.
+        const json* sensors = nullptr;
+        if (preset["printer"].contains("filament_sensors")) {
+            sensors = &preset["printer"]["filament_sensors"]["sensors"];
+        }
+        if (sensors != nullptr && sensors->is_array()) {
+            for (const auto& s : *sensors) {
+                const std::string name = s.value("klipper_name", "");
+                CAPTURE(name);
+                CHECK_FALSE((ends_with_any(name) && s.value("role", "") == "runout"));
+            }
+        }
     }
 }

@@ -11,8 +11,8 @@ plate under a box, flip them midway, let the bed cool before removing them.
 | File | Role |
 |---|---|
 | `include/bed_drying.h` | Every decision as a pure function: enclosure, availability, clearance Z, the material table and its cap, the unload offer, run timing, the cool-down gate, the persisted `RunRecord` |
-| `include/bed_drying_controller.h`, `src/ui/bed_drying_controller.cpp` | `BedDryingController`: the run itself (prepare, confirm_placed, tick, stop, confirm_removed, restore) and its subjects |
-| `include/ui_bed_drying_modal.h`, `src/ui/ui_bed_drying_modal.cpp` | The start modal and the prompts around it (unload offer, place, stop, remove) |
+| `include/bed_drying_controller.h`, `src/ui/filament/bed_drying_controller.cpp` | `BedDryingController`: the run itself (prepare, confirm_placed, tick, stop, confirm_removed, restore) and its subjects |
+| `include/ui_bed_drying_modal.h`, `src/ui/filament/ui_bed_drying_modal.cpp` | The start modal and the prompts around it (unload offer, place, stop, remove) |
 | `include/spool_latch_gate.h` | The send-layer allowlist |
 | `src/api/moonraker_gcode_guards.cpp` | `reject_motion_while_spools_on_bed`, `reject_job_while_spools_on_bed` |
 | `ui_xml/bed_drying_modal.xml`, `ui_xml/components/bed_drying_banner.xml` | Start modal; the banner above every panel |
@@ -120,6 +120,15 @@ slicer. Stock Klipper has no runtime command that refuses a Z move or homing:
 `force_move` only enables moves, and `rename_existing` is config-only. The start modal
 says so. An opt-in `[gcode_macro G28]` guard in `helix_macros.cfg` would cover homing
 only and collides with vendor `G28` wrappers; it is future work.
+
+## Subjects
+
+`bed_drying_state` (the `State` int), `bed_drying_text`, and, while a cycle is `Running`,
+`bed_drying_remaining_min` (minutes left, rounded up) and `bed_drying_progress_pct` (0..100).
+Outside a running cycle both of the last two read -1. The Dryer home widget draws its bed row
+from them (`src/ui/panel_widgets/dryer_model.cpp`). The percentage is `progress_pct_from()` over
+the run record's duration, the same function the box dryers use; how the three drying sources are
+folded into one summary is in [FILAMENT_ENVIRONMENT_ZONES.md](FILAMENT_ENVIRONMENT_ZONES.md#the-dryer-summary).
 
 ## Persistence and interruptions
 

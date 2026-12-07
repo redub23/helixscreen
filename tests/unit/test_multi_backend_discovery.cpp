@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../helix_test_fixture.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
 #include "ams_backend.h"
 #include "ams_state.h"
+#include "core/update_queue.h"
 #include "printer_discovery.h"
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using helix::AmsBackend;
 using helix::AmsState;
@@ -21,7 +22,7 @@ using helix::AmsState;
 /// before HelixTestFixture's own teardown.
 struct MultiBackendFixture : public HelixTestFixture {
     ~MultiBackendFixture() override {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 };
 
@@ -83,6 +84,57 @@ TEST_CASE_METHOD(MultiBackendFixture, "PrinterDiscovery: AFC + toolchanger prefe
     REQUIRE(hw.has_tool_changer());
 }
 
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: a toolchanger beside AFC is a coexisting filament system",
+                 "[ams][multi-backend]") {
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json::array({"toolchanger", "tool T0", "tool T1", "AFC",
+                                            "AFC_stepper lane1", "AFC_stepper lane2", "extruder",
+                                            "extruder1", "heater_bed", "gcode_move"}));
+
+    REQUIRE(hw.mmu_type() == helix::AmsType::AFC);
+    CHECK(hw.has_filament_system(helix::AmsType::AFC));
+    CHECK(hw.has_filament_system(helix::AmsType::TOOL_CHANGER));
+    CHECK_FALSE(hw.has_filament_system(helix::AmsType::HAPPY_HARE));
+    CHECK_FALSE(hw.has_filament_system(helix::AmsType::NONE));
+
+    // A re-parse of a printer without the toolchanger drops it again.
+    hw.parse_objects(nlohmann::json::array(
+        {"AFC", "AFC_stepper lane1", "extruder", "heater_bed", "gcode_move"}));
+    REQUIRE(hw.mmu_type() == helix::AmsType::AFC);
+    CHECK(hw.has_filament_system(helix::AmsType::AFC));
+    CHECK_FALSE(hw.has_filament_system(helix::AmsType::TOOL_CHANGER));
+}
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: the detected system row carries the type's display name",
+                 "[ams][multi-backend]") {
+    helix::PrinterDiscovery hw;
+
+    SECTION("Happy Hare") {
+        hw.parse_objects(nlohmann::json::array({"mmu", "extruder", "heater_bed"}));
+        const auto& systems = hw.detected_ams_systems();
+        REQUIRE(systems.size() == 1);
+        CHECK(systems[0].type == helix::AmsType::HAPPY_HARE);
+        CHECK(systems[0].name == "Happy Hare");
+    }
+    SECTION("AFC") {
+        hw.parse_objects(nlohmann::json::array({"AFC", "AFC_stepper lane1", "extruder"}));
+        const auto& systems = hw.detected_ams_systems();
+        REQUIRE(systems.size() == 1);
+        CHECK(systems[0].type == helix::AmsType::AFC);
+        CHECK(systems[0].name == "AFC");
+    }
+    SECTION("tool changer: one row") {
+        hw.parse_objects(nlohmann::json::array(
+            {"toolchanger", "tool T0", "tool T1", "extruder", "extruder1", "heater_bed"}));
+        const auto& systems = hw.detected_ams_systems();
+        REQUIRE(systems.size() == 1);
+        CHECK(systems[0].type == helix::AmsType::TOOL_CHANGER);
+        CHECK(systems[0].name == "Tool Changer");
+    }
+}
+
 TEST_CASE_METHOD(MultiBackendFixture, "PrinterDiscovery: no AMS detected returns empty",
                  "[ams][multi-backend]") {
     helix::PrinterDiscovery hw;
@@ -93,13 +145,12 @@ TEST_CASE_METHOD(MultiBackendFixture, "PrinterDiscovery: no AMS detected returns
     REQUIRE(hw.mmu_type() == helix::AmsType::NONE);
 }
 
-// #1107: Anycubic Kobra S1 "mainline-Python ACE fork" registers its filament
-// system as `ace_instance_0` (has get_status()), NOT `ace`/`filament_hub`. The
-// config section is [ace] with ace_count=1, but only ace_instance_N appears in
-// printer.objects.list. Detection must match the ace_instance_N prefix and
-// record the object name(s) so the discovery sequence can subscribe them.
+// #1107: the ACEPRO driver registers each ACE unit as `ace_instance_N` (has
+// get_status()). A capture whose printer.objects.list shows only
+// ace_instance_N and no `ace`/`filament_hub` must still detect ACE. Detection must match the
+// ace_instance_N prefix and record the object name(s) so the discovery sequence can subscribe them.
 TEST_CASE_METHOD(MultiBackendFixture,
-                 "PrinterDiscovery: ace_instance_0 (Kobra S1 fork) detected as ACE",
+                 "PrinterDiscovery: ace_instance_0 (ACEPRO driver) detected as ACE",
                  "[ams][ace][multi-backend]") {
     helix::PrinterDiscovery hw;
     nlohmann::json objects =
@@ -111,6 +162,20 @@ TEST_CASE_METHOD(MultiBackendFixture,
     REQUIRE(systems[0].type == helix::AmsType::ACE);
     REQUIRE(hw.mmu_type() == helix::AmsType::ACE);
     REQUIRE(hw.ace_object_names() == std::vector<std::string>{"ace_instance_0"});
+}
+
+// A unit object is `ace_instance_` and its number: a name that only starts
+// with "ace_instance" is some other module's object.
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: ace_instance without the separator is not an ACE unit",
+                 "[ams][ace][multi-backend]") {
+    helix::PrinterDiscovery hw;
+    nlohmann::json objects =
+        nlohmann::json::array({"ace_instances", "ace_instance", "extruder", "heater_bed"});
+    hw.parse_objects(objects);
+
+    CHECK(hw.ace_object_names().empty());
+    CHECK(hw.mmu_type() != helix::AmsType::ACE);
 }
 
 TEST_CASE_METHOD(MultiBackendFixture,
@@ -300,6 +365,182 @@ TEST_CASE_METHOD(MultiBackendFixture,
     REQUIRE(systems[0].type == helix::AmsType::AFC);
 }
 
+// ----------------------------------------------------------------------------
+// Z-Mod's AFC shim on the FlashForge Creator 5
+//
+// Z-Mod 1.7.4 publishes an AFC-shaped surface (the `zmod_afclite` extra
+// registering `AFC`, `AFC_lane E0..E3` and `AFC_unit C5`) so Fluidd and
+// Mainsail draw their AFC panel for the C5's four heads. The machine is a
+// head changer: the shim reports no extruders and no hubs, so an AFC backend
+// infers a hub topology for heads that are each their own path, and most of
+// the op macros it would send (AFC_RESET, AFC_LANE_RESET, SET_SPOOL_ID, ...)
+// do not exist on this firmware. The `zmod_afclite` object plus the changer
+// fingerprint (`zmod_color` + the carriage grab buttons, the same predicate
+// the toolchanger provider rows use) names the machine, and the toolchanger
+// backend keeps it. Object names from field bundle 5WSPTZBL.
+// ----------------------------------------------------------------------------
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: Z-Mod's AFC shim on a Creator 5 keeps the tool changer",
+                 "[ams][afc][toolchanger][multi-backend]") {
+    helix::PrinterDiscovery hw;
+    // The C5's object list under Z-Mod 1.7.4: the four heads, the changer's
+    // dock/grab buttons, zmod_color, and the afclite shim's AFC objects.
+    nlohmann::json objects = nlohmann::json::array({"AFC",
+                                                    "AFC_unit C5",
+                                                    "AFC_lane E0",
+                                                    "AFC_lane E1",
+                                                    "AFC_lane E2",
+                                                    "AFC_lane E3",
+                                                    "zmod_afclite",
+                                                    "zmod_color",
+                                                    "gcode_button extruder_pos1",
+                                                    "gcode_button extruder_grab1",
+                                                    "gcode_button extruder_pos2",
+                                                    "gcode_button extruder_grab2",
+                                                    "gcode_button extruder_pos3",
+                                                    "gcode_button extruder_grab3",
+                                                    "gcode_button extruder_pos4",
+                                                    "gcode_button extruder_grab4",
+                                                    "extruder",
+                                                    "extruder1",
+                                                    "extruder2",
+                                                    "extruder3",
+                                                    "heater_bed",
+                                                    "heater_generic chamber_heater",
+                                                    "filament_switch_sensor fd_ex0",
+                                                    "filament_switch_sensor fd_ex1",
+                                                    "filament_switch_sensor fd_ex2",
+                                                    "filament_switch_sensor fd_ex3",
+                                                    "filament_motion_sensor fm_ex0",
+                                                    "filament_motion_sensor fm_ex1",
+                                                    "filament_motion_sensor fm_ex2",
+                                                    "filament_motion_sensor fm_ex3"});
+    hw.parse_objects(objects);
+
+    // The shim's own marker was seen. Its `AFC_unit C5` also trips the
+    // has_afc_lite fact exactly like PAXX's named stub (`AFC_unit U1`), and the
+    // C5 yields through the zmod rule below rather than the PAXX one: there is
+    // no filament_detect here, so the Snapmaker-scoped rule cannot fire.
+    REQUIRE(hw.has_zmod_afclite());
+    REQUIRE(hw.has_afc_lite());
+
+    // The shim yielded: four heads with no filament system above them register
+    // the tool changer, and nothing else.
+    REQUIRE_FALSE(hw.has_mmu());
+    const auto& systems = hw.detected_ams_systems();
+    REQUIRE(systems.size() == 1);
+    REQUIRE(systems[0].type == helix::AmsType::TOOL_CHANGER);
+    REQUIRE(hw.mmu_type() == helix::AmsType::TOOL_CHANGER);
+}
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: zmod_afclite without the C5 changer fingerprint keeps AFC",
+                 "[ams][afc][multi-backend]") {
+    helix::PrinterDiscovery hw;
+    // An afclite shim on a machine without the carriage grab buttons: the
+    // changer fingerprint does not match, so nothing better is identified and
+    // the AFC claim stands.
+    nlohmann::json objects =
+        nlohmann::json::array({"AFC", "AFC_unit C5", "AFC_lane E0", "zmod_afclite", "extruder",
+                               "heater_bed", "gcode_move"});
+    hw.parse_objects(objects);
+
+    REQUIRE(hw.has_zmod_afclite());
+
+    REQUIRE(hw.has_mmu());
+    REQUIRE(hw.mmu_type() == helix::AmsType::AFC);
+    const auto& systems = hw.detected_ams_systems();
+    REQUIRE(systems.size() == 1);
+    REQUIRE(systems[0].type == helix::AmsType::AFC);
+}
+
+// ----------------------------------------------------------------------------
+// Z-Mod's built-in AFC emulation (Z-Mod's AFC=1, prestonbrown/helixscreen#2033)
+//
+// Current Z-Mod publishes `AFC`, `AFC_IFS <unit>` and `AFC_lane lane1..N` on
+// the AD5X and the Creator 5 Pro, with no `zmod_afclite` object. `zmod_color`
+// beside `AFC` names it. The C5 keeps the tool changer, the AD5X keeps its IFS
+// backend, and a real AFC install (no zmod_color) keeps AFC.
+// ----------------------------------------------------------------------------
+
+namespace {
+nlohmann::json zmod_builtin_afc_objects() {
+    return nlohmann::json::array({"AFC", "AFC_IFS IFS", "AFC_lane lane1", "AFC_lane lane2",
+                                  "AFC_lane lane3", "AFC_lane lane4", "zmod_color", "zmod",
+                                  "extruder", "heater_bed"});
+}
+} // namespace
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: Z-Mod's built-in AFC on a Creator 5 keeps the tool changer",
+                 "[ams][afc][toolchanger][multi-backend][2033]") {
+    helix::PrinterDiscovery hw;
+    auto objects = zmod_builtin_afc_objects();
+    for (int i = 1; i <= 4; ++i) {
+        objects.push_back("gcode_button extruder_pos" + std::to_string(i));
+        objects.push_back("gcode_button extruder_grab" + std::to_string(i));
+    }
+    for (const char* e : {"extruder1", "extruder2", "extruder3"}) {
+        objects.push_back(e);
+    }
+    hw.parse_objects(objects);
+
+    REQUIRE(hw.has_zmod_afc());
+    REQUIRE_FALSE(hw.has_zmod_afclite());
+    REQUIRE_FALSE(hw.has_mmu());
+    const auto& systems = hw.detected_ams_systems();
+    REQUIRE(systems.size() == 1);
+    CHECK(systems[0].type == helix::AmsType::TOOL_CHANGER);
+}
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: Z-Mod's built-in AFC on an AD5X keeps the IFS backend",
+                 "[ams][afc][ad5x][multi-backend][2033]") {
+    helix::PrinterDiscovery hw;
+    auto objects = zmod_builtin_afc_objects();
+    objects.push_back("filament_motion_sensor ifs_motion_sensor");
+    hw.parse_objects(objects);
+
+    REQUIRE(hw.has_zmod_afc());
+    REQUIRE(hw.has_mmu());
+    CHECK(hw.mmu_type() == helix::AmsType::AD5X_IFS);
+    const auto& systems = hw.detected_ams_systems();
+    REQUIRE(systems.size() == 1);
+    CHECK(systems[0].type == helix::AmsType::AD5X_IFS);
+}
+
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "PrinterDiscovery: the full AFC add-on on Z-Mod keeps the AFC backend",
+                 "[ams][afc][ad5x][multi-backend][2033]") {
+    helix::PrinterDiscovery hw;
+    // zmod_afc_full's ad5x_afc.cfg: [AFC], [AFC_extruder extruder], [AFC_hub IFS],
+    // [AFC_IFS IFS] and four lanes, beside Z-Mod's own zmod_color and IFS sensor.
+    auto objects = zmod_builtin_afc_objects();
+    objects.push_back("filament_motion_sensor ifs_motion_sensor");
+    objects.push_back("AFC_extruder extruder");
+    objects.push_back("AFC_hub IFS");
+    objects.push_back("zmod_afc_full");
+    hw.parse_objects(objects);
+
+    REQUIRE(hw.has_mmu());
+    CHECK_FALSE(hw.has_zmod_afc());
+    CHECK(hw.mmu_type() == helix::AmsType::AFC);
+    const auto& systems = hw.detected_ams_systems();
+    REQUIRE(systems.size() == 1);
+    CHECK(systems[0].type == helix::AmsType::AFC);
+}
+
+TEST_CASE_METHOD(MultiBackendFixture, "PrinterDiscovery: AFC lanes without zmod_color stay AFC",
+                 "[ams][afc][multi-backend][2033]") {
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json::array(
+        {"AFC", "AFC_BoxTurtle Turtle_1", "AFC_lane lane1", "AFC_lane lane2", "extruder"}));
+
+    CHECK_FALSE(hw.has_zmod_afc());
+    CHECK(hw.mmu_type() == helix::AmsType::AFC);
+}
+
 // A Snapmaker U1 running a filament system we CAN read keeps that system. The
 // yield is scoped to ACE, not to "any MMU on a U1".
 TEST_CASE_METHOD(MultiBackendFixture,
@@ -320,32 +561,10 @@ TEST_CASE_METHOD(MultiBackendFixture,
 }
 
 // ============================================================================
-// Task 2: Multi-backend storage tests
+// Backend storage: AmsState holds the printer's one backend
 // ============================================================================
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: add_backend stores multiple backends",
-                 "[ams][multi-backend]") {
-    lv_init_safe();
-    AmsState& ams = AmsState::instance();
-    ams.clear_backends();
-    ams.deinit_subjects();
-    ams.init_subjects(false);
-
-    auto mock1 = AmsBackend::create_mock(4);
-    auto mock2 = AmsBackend::create_mock(2);
-    ams.add_backend(std::move(mock1));
-    ams.add_backend(std::move(mock2));
-
-    REQUIRE(ams.backend_count() == 2);
-    REQUIRE(ams.get_backend(0) != nullptr);
-    REQUIRE(ams.get_backend(1) != nullptr);
-    REQUIRE(ams.get_backend(2) == nullptr);
-    REQUIRE(ams.get_backend() == ams.get_backend(0));
-
-    ams.deinit_subjects();
-}
-
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: set_backend replaces all backends",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: set_backend replaces the backend",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
@@ -354,16 +573,19 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: set_backend replaces all backen
     ams.init_subjects(false);
 
     ams.add_backend(AmsBackend::create_mock(4));
-    ams.add_backend(AmsBackend::create_mock(2));
-    REQUIRE(ams.backend_count() == 2);
+    const AmsBackend* first = ams.get_backend();
+    REQUIRE(first != nullptr);
 
-    ams.set_backend(AmsBackend::create_mock(3));
-    REQUIRE(ams.backend_count() == 1);
+    auto replacement = AmsBackend::create_mock(3);
+    const AmsBackend* second = replacement.get();
+    ams.set_backend(std::move(replacement));
+    REQUIRE(ams.get_backend() == second);
+    REQUIRE(lv_subject_get_int(ams.get_backend_count_subject()) == 1);
 
     ams.deinit_subjects();
 }
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: clear_backends removes all",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: clear_backends removes the backend",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
@@ -371,20 +593,20 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: clear_backends removes all",
     ams.init_subjects(false);
 
     ams.add_backend(AmsBackend::create_mock(4));
-    REQUIRE(ams.backend_count() == 1);
+    REQUIRE(ams.get_backend() != nullptr);
 
     ams.clear_backends();
-    REQUIRE(ams.backend_count() == 0);
+    REQUIRE_FALSE(ams.get_backend() != nullptr);
     REQUIRE(ams.get_backend() == nullptr);
 
     ams.deinit_subjects();
 }
 
 // ============================================================================
-// Task 3: Per-backend slot subject accessor tests
+// Slot subject accessors
 // ============================================================================
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: primary backend uses flat slot subjects",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: token'd slot accessors hand out the flat subjects",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
@@ -393,74 +615,18 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: primary backend uses flat slot 
 
     ams.set_backend(AmsBackend::create_mock(4));
 
-    REQUIRE(ams.get_slot_color_subject(0, 0) == ams.get_slot_color_subject(0));
-    REQUIRE(ams.get_slot_color_subject(0, 3) == ams.get_slot_color_subject(3));
-    REQUIRE(ams.get_slot_status_subject(0, 0) == ams.get_slot_status_subject(0));
-    REQUIRE(ams.get_slot_status_subject(0, 3) == ams.get_slot_status_subject(3));
+    SubjectLifetime lt;
+    REQUIRE(ams.get_slot_color_subject(3, lt) == ams.get_slot_color_subject(3));
+    REQUIRE(lt);
+    REQUIRE(ams.get_slot_status_subject(0, lt) == ams.get_slot_status_subject(0));
+    REQUIRE(lt);
+    REQUIRE(ams.get_slot_color_subject(AmsState::kMaxSlots, lt) == nullptr);
+    REQUIRE_FALSE(lt);
 
     ams.deinit_subjects();
 }
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: secondary backend gets separate slot subjects",
-                 "[ams][multi-backend]") {
-    lv_init_safe();
-    AmsState& ams = AmsState::instance();
-    ams.deinit_subjects();
-    ams.init_subjects(false);
-
-    ams.add_backend(AmsBackend::create_mock(4));
-    ams.add_backend(AmsBackend::create_mock(3));
-
-    auto* color_0 = ams.get_slot_color_subject(0, 0);
-    auto* color_1 = ams.get_slot_color_subject(1, 0);
-    REQUIRE(color_0 != nullptr);
-    REQUIRE(color_1 != nullptr);
-    REQUIRE(color_0 != color_1);
-
-    auto* status_0 = ams.get_slot_status_subject(0, 0);
-    auto* status_1 = ams.get_slot_status_subject(1, 0);
-    REQUIRE(status_0 != nullptr);
-    REQUIRE(status_1 != nullptr);
-    REQUIRE(status_0 != status_1);
-
-    // Out of range for secondary (mock2 only has 3 slots: 0, 1, 2)
-    REQUIRE(ams.get_slot_color_subject(1, 3) == nullptr);
-    REQUIRE(ams.get_slot_status_subject(1, 3) == nullptr);
-
-    // Non-existent backend
-    REQUIRE(ams.get_slot_color_subject(2, 0) == nullptr);
-    REQUIRE(ams.get_slot_status_subject(2, 0) == nullptr);
-
-    ams.deinit_subjects();
-}
-
-// ============================================================================
-// Task 4: Per-backend event routing and sync tests
-// ============================================================================
-
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: sync_backend updates correct subjects",
-                 "[ams][multi-backend]") {
-    lv_init_safe();
-    AmsState& ams = AmsState::instance();
-    ams.deinit_subjects();
-    ams.init_subjects(false);
-
-    ams.add_backend(AmsBackend::create_mock(4));
-    ams.add_backend(AmsBackend::create_mock(2));
-
-    // Sync primary
-    ams.sync_backend(0);
-    REQUIRE(lv_subject_get_int(ams.get_slot_count_subject()) > 0);
-
-    // Sync secondary - should update secondary slot subjects
-    ams.sync_backend(1);
-    auto* sec_color = ams.get_slot_color_subject(1, 0);
-    REQUIRE(sec_color != nullptr);
-
-    ams.deinit_subjects();
-}
-
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: update_slot_for_backend delegates to primary",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: update_slot refreshes a slot from the backend",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
@@ -469,31 +635,47 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: update_slot_for_backend delegat
 
     ams.add_backend(AmsBackend::create_mock(4));
 
-    // Backend 0 refreshes the primary slot subjects from the backend.
     lv_subject_t* color = ams.get_slot_color_subject(0);
     REQUIRE(color != nullptr);
-    const auto expected = static_cast<int>(ams.get_backend(0)->get_slot_info(0).color_rgb);
+    const auto expected = static_cast<int>(ams.get_backend()->get_slot_info(0).color_rgb);
     REQUIRE(expected != 0x123456);
     lv_subject_set_int(color, 0x123456);
-    ams.update_slot_for_backend(0, 0);
+    ams.update_slot(0);
     REQUIRE(lv_subject_get_int(color) == expected);
-
-    // Should not crash for out-of-range backend
-    ams.update_slot_for_backend(5, 0);
 
     ams.deinit_subjects();
 }
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: get_backend negative index returns nullptr",
+TEST_CASE_METHOD(MultiBackendFixture,
+                 "AmsState: a backend registered after the first reaches no subject",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
+    ams.clear_backends();
     ams.deinit_subjects();
     ams.init_subjects(false);
 
     ams.add_backend(AmsBackend::create_mock(4));
-    REQUIRE(ams.get_backend(-1) == nullptr);
+    auto owned = AmsBackend::create_mock(2);
+    AmsBackend* second = owned.get();
+    REQUIRE(ams.add_backend(std::move(owned)) == 1);
+    ams.sync_from_backend();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(lv_subject_get_int(ams.get_slot_count_subject()) == 4);
 
+    // A sync would repaint the color from backend 0 and tick the revision.
+    lv_subject_t* color = ams.get_slot_color_subject(0);
+    lv_subject_set_int(color, 0x123456);
+    const int revision = lv_subject_get_int(ams.get_ams_data_revision_subject());
+
+    REQUIRE(second->start().success()); // raises STATE_CHANGED
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    CHECK(lv_subject_get_int(color) == 0x123456);
+    CHECK(lv_subject_get_int(ams.get_slot_count_subject()) == 4);
+    CHECK(lv_subject_get_int(ams.get_ams_data_revision_subject()) == revision);
+
+    second->stop();
+    ams.clear_backends();
     ams.deinit_subjects();
 }
 
@@ -501,7 +683,7 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: get_backend negative index retu
 // Task 5: Multi-backend init flow tests
 // ============================================================================
 
-TEST_CASE_METHOD(MultiBackendFixture, "AmsState: init_backends_from_hardware with single system",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: init_backend_from_hardware with single system",
                  "[ams][multi-backend]") {
     lv_init_safe();
     AmsState& ams = AmsState::instance();
@@ -540,49 +722,29 @@ TEST_CASE_METHOD(MultiBackendFixture, "AmsState: init_backends skips when no sys
 // Task 8: Integration and lifecycle tests
 // ============================================================================
 
-TEST_CASE_METHOD(MultiBackendFixture, "Multi-backend: full lifecycle", "[ams][multi-backend]") {
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: backend full lifecycle", "[ams][multi-backend]") {
     lv_init_safe();
 
     AmsState& ams = AmsState::instance();
     ams.deinit_subjects();
     ams.init_subjects(false);
 
-    // Add two mock backends
     ams.add_backend(AmsBackend::create_mock(4));
-    ams.add_backend(AmsBackend::create_mock(2));
 
-    REQUIRE(ams.backend_count() == 2);
-    REQUIRE(lv_subject_get_int(ams.get_backend_count_subject()) == 2);
+    REQUIRE(ams.get_backend() != nullptr);
+    REQUIRE(lv_subject_get_int(ams.get_backend_count_subject()) == 1);
 
-    // Sync both backends
-    ams.sync_backend(0);
-    ams.sync_backend(1);
-
-    // Primary backend slots via flat accessors
-    REQUIRE(ams.get_slot_color_subject(0) != nullptr);
+    ams.sync_from_backend();
+    REQUIRE(lv_subject_get_int(ams.get_slot_count_subject()) == 4);
     REQUIRE(ams.get_slot_color_subject(3) != nullptr);
-
-    // Secondary backend slots via indexed accessors
-    REQUIRE(ams.get_slot_color_subject(1, 0) != nullptr);
-    REQUIRE(ams.get_slot_color_subject(1, 1) != nullptr);
-    REQUIRE(ams.get_slot_color_subject(1, 2) == nullptr); // mock2 only has 2 slots
-
-    // Active backend selection
-    ams.set_active_backend(1);
-    REQUIRE(ams.active_backend_index() == 1);
-    REQUIRE(lv_subject_get_int(ams.get_active_backend_subject()) == 1);
-
-    // Out of range selection is ignored
-    ams.set_active_backend(5);
-    REQUIRE(ams.active_backend_index() == 1); // unchanged
 
     // Deinit cleans everything up
     ams.deinit_subjects();
-    REQUIRE(ams.backend_count() == 0);
+    REQUIRE_FALSE(ams.get_backend() != nullptr);
     REQUIRE(lv_subject_get_int(ams.get_backend_count_subject()) == 0);
 }
 
-TEST_CASE_METHOD(MultiBackendFixture, "Multi-backend: deinit then re-init is safe",
+TEST_CASE_METHOD(MultiBackendFixture, "AmsState: deinit then re-init is safe",
                  "[ams][multi-backend]") {
     lv_init_safe();
 
@@ -592,33 +754,13 @@ TEST_CASE_METHOD(MultiBackendFixture, "Multi-backend: deinit then re-init is saf
     ams.deinit_subjects();
     ams.init_subjects(false);
     ams.add_backend(AmsBackend::create_mock(4));
-    REQUIRE(ams.backend_count() == 1);
+    REQUIRE(ams.get_backend() != nullptr);
     ams.deinit_subjects();
 
     // Second cycle
     ams.init_subjects(false);
-    REQUIRE(ams.backend_count() == 0);
+    REQUIRE_FALSE(ams.get_backend() != nullptr);
     ams.add_backend(AmsBackend::create_mock(2));
-    REQUIRE(ams.backend_count() == 1);
-    ams.deinit_subjects();
-}
-
-TEST_CASE_METHOD(MultiBackendFixture, "Multi-backend: active backend resets on clear",
-                 "[ams][multi-backend]") {
-    lv_init_safe();
-
-    AmsState& ams = AmsState::instance();
-    ams.deinit_subjects();
-    ams.init_subjects(false);
-
-    ams.add_backend(AmsBackend::create_mock(4));
-    ams.add_backend(AmsBackend::create_mock(2));
-    ams.set_active_backend(1);
-    REQUIRE(ams.active_backend_index() == 1);
-
-    ams.clear_backends();
-    REQUIRE(ams.active_backend_index() == 0);
-    REQUIRE(ams.backend_count() == 0);
-
+    REQUIRE(ams.get_backend() != nullptr);
     ams.deinit_subjects();
 }

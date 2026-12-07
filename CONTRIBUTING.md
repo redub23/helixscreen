@@ -72,7 +72,7 @@ And the single best debugging move: find the closest-shaped sibling in `src/ui/`
 
 1. **Branch** from `main`: `git switch -c feature/short-name` (or `fix/short-name` for bugs).
 2. **Worktree** if the change spans many files: `scripts/setup-worktree.sh feature/short-name`.
-3. **Build and test** locally. `make test-run` for the full suite. Test at multiple breakpoints for UI changes (see [UI Contributor Guide § Screen Breakpoints](docs/devel/UI_CONTRIBUTOR_GUIDE.md)).
+3. **Build and test** locally. `make t F='[tag]'` for the area you touched, `make full-test-run` for the C++ and shell suites once the change is finished. Test at multiple breakpoints for UI changes (see [UI Contributor Guide § Screen Breakpoints](docs/devel/UI_CONTRIBUTOR_GUIDE.md)).
 4. **Commit** using the `type(scope): summary` format — `feat`, `fix`, `docs`, `refactor`, `test`, `chore`, `style`. The pre-commit hook will auto-format via clang-format.
 5. **Open a PR** against `main`. Describe what changed and why. Include screenshots for UI work at multiple breakpoints. Link any related issues.
 
@@ -93,7 +93,7 @@ These are non-negotiable. They're in place because violations have caused real c
 
 1. **No `lv_obj_add_event_cb()` in C++.** Use XML `<event_cb>` + `lv_xml_register_event_cb()`.
 2. **No hardcoded colors or spacing.** Use design tokens (`#card_bg`, `#space_md`).
-3. **No direct `lv_subject_set_*()` calls from background threads.** Use `ui_queue_update()` or the `AsyncLifetimeGuard` pattern.
+3. **No direct `lv_subject_set_*()` calls from background threads.** Use `helix::ui::queue_update()` or the `AsyncLifetimeGuard` pattern.
 4. **No `printf`, `cout`, or `LV_LOG_*`.** Use `spdlog`.
 5. **No `--no-verify` on commits.** If a hook fails, fix the underlying issue.
 6. **No translations on product names, material codes, or URLs.** Wrap sentences that *contain* them, not the names themselves. See [CONTRIBUTOR_GOTCHAS.md](docs/devel/CONTRIBUTOR_GOTCHAS.md).

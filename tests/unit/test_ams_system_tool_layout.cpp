@@ -1,9 +1,15 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../lvgl_test_fixture.h"
+#include "../test_helpers/afc_wire.h"
 #include "ams_backend_mock.h"
 #include "ams_types.h"
+#include "display_numbering.h"
 #include "ui/ams_drawing_utils.h"
+
+#include <string>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 
@@ -17,16 +23,14 @@ using helix::SlotInfo;
  * @file test_ams_system_tool_layout.cpp
  * @brief Unit tests for compute_system_tool_layout()
  *
- * Tests the physical nozzle position calculation that fixes the bug where
- * HUB units with unique per-lane mapped_tool values (real AFC behavior)
- * inflated the total nozzle count in the system path canvas.
+ * Tests the physical nozzle position calculation: HUB units with unique
+ * per-lane mapped_tool values (real AFC behavior) must not inflate the total
+ * nozzle count in the system path canvas.
  */
 
 using namespace ams_draw;
 
-// ============================================================================
 // Core: HUB units with unique per-lane mapped_tools (the user's bug)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: 3 HUB units with unique mapped_tools", "[ams][tool_layout]") {
     // 3 HUB units, slots have mapped_tool {0-3}, {4-7}, {8-11}
@@ -61,14 +65,12 @@ TEST_CASE("SystemToolLayout: 3 HUB units with unique mapped_tools", "[ams][tool_
     }
 }
 
-// ============================================================================
 // User's exact mixed setup (Box Turtle + 2x OpenAMS)
-// ============================================================================
 
-TEST_CASE("SystemToolLayout: user's exact mixed setup", "[ams][tool_layout]") {
-    // HUB(mapped 0-3) + HUB(mapped 4-7) + PARALLEL(mapped 8-11)
-    helix::AmsBackendMock backend(4);
-    backend.set_mixed_topology_mode(true);
+TEST_CASE_METHOD(LVGLTestFixture, "SystemToolLayout: user's exact mixed setup",
+                 "[ams][tool_layout]") {
+    // PARALLEL(mapped 0-3) + HUB(mapped 4-7) + HUB(mapped 8-11)
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("mixed"));
 
     auto info = backend.get_system_info();
 
@@ -97,17 +99,16 @@ TEST_CASE("SystemToolLayout: user's exact mixed setup", "[ams][tool_layout]") {
     CHECK(layout.units[2].tool_count == 1);
 }
 
-// ============================================================================
-// Mock mixed topology (HUB + HUB + PARALLEL)
-// ============================================================================
+// The mixed AFC rig (PARALLEL + HUB + HUB)
 
-TEST_CASE("SystemToolLayout: mock mixed topology", "[ams][tool_layout]") {
-    helix::AmsBackendMock backend(4);
-    backend.set_mixed_topology_mode(true);
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "SystemToolLayout: the mixed AFC rig gives a PARALLEL unit 4 tools",
+                 "[ams][tool_layout]") {
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("mixed"));
 
     auto info = backend.get_system_info();
 
-    // After mock update, HUB units should have unique per-lane mapped_tool values
+    // AFC maps every lane to a tool of its own, the HUB units' lanes included
     auto layout = compute_system_tool_layout(info, &backend);
 
     CHECK(layout.total_physical_tools == 6);
@@ -120,9 +121,7 @@ TEST_CASE("SystemToolLayout: mock mixed topology", "[ams][tool_layout]") {
     CHECK(layout.units[2].tool_count == 1);
 }
 
-// ============================================================================
 // All-PARALLEL system (tool changer, 3 units)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: all-PARALLEL system", "[ams][tool_layout]") {
     AmsSystemInfo info;
@@ -154,9 +153,48 @@ TEST_CASE("SystemToolLayout: all-PARALLEL system", "[ams][tool_layout]") {
     }
 }
 
-// ============================================================================
+TEST_CASE("SystemToolLayout: a unit feeding one nozzle stands left of one fanning out from it",
+          "[ams][tool_layout]") {
+    // multiACE: the SnapSwap's four feeders go to their own heads, and an ACE feeds the first
+    // head too. Drawn on the left, the ACE's line drops straight to that head; on the right it
+    // crosses every feeder's line.
+    AmsSystemInfo info;
+    info.type = AmsType::SNAPMAKER;
+    AmsUnit feeders;
+    feeders.unit_index = 0;
+    feeders.slot_count = 4;
+    feeders.topology = PathTopology::PARALLEL;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = s;
+        slot.mapped_tool = s;
+        slot.extruder_name = s == 0 ? "extruder" : "extruder" + std::to_string(s);
+        feeders.slots.push_back(slot);
+    }
+    AmsUnit ace;
+    ace.unit_index = 1;
+    ace.slot_count = 4;
+    ace.first_slot_global_index = 4;
+    ace.topology = PathTopology::HUB;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = 4 + s;
+        slot.mapped_tool = 0;
+        slot.extruder_name = "extruder";
+        ace.slots.push_back(slot);
+    }
+    info.units = {feeders, ace};
+    info.total_slots = 8;
+
+    const auto layout = compute_system_tool_layout(info, nullptr);
+    REQUIRE(layout.units.size() == 2);
+    REQUIRE(layout.units[1].first_physical_tool == layout.units[0].first_physical_tool);
+    CHECK(layout.display_order == std::vector<int>{1, 0});
+}
+
 // Virtual→physical mapping for active tool highlighting
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: virtual to physical mapping", "[ams][tool_layout]") {
     // HUB unit with mapped_tool {4,5,6,7} → all map to same physical nozzle
@@ -190,9 +228,7 @@ TEST_CASE("SystemToolLayout: virtual to physical mapping", "[ams][tool_layout]")
     }
 }
 
-// ============================================================================
 // Physical→virtual label mapping
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: physical to virtual label mapping", "[ams][tool_layout]") {
     // HUB(mapped 0-3) + HUB(mapped 4-7)
@@ -224,9 +260,7 @@ TEST_CASE("SystemToolLayout: physical to virtual label mapping", "[ams][tool_lay
     CHECK(layout.physical_to_virtual_label[1] == 4); // Min of {4,5,6,7}
 }
 
-// ============================================================================
 // Single HUB unit (no multi-tool)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: single HUB unit", "[ams][tool_layout]") {
     AmsSystemInfo info;
@@ -255,9 +289,7 @@ TEST_CASE("SystemToolLayout: single HUB unit", "[ams][tool_layout]") {
     CHECK(layout.units[0].first_physical_tool == 0);
 }
 
-// ============================================================================
 // Empty system
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: empty system", "[ams][tool_layout]") {
     AmsSystemInfo info;
@@ -271,9 +303,7 @@ TEST_CASE("SystemToolLayout: empty system", "[ams][tool_layout]") {
     CHECK(layout.physical_to_virtual_label.empty());
 }
 
-// ============================================================================
 // PARALLEL unit with no mapped_tool data (fallback)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: PARALLEL with no mapped_tool data", "[ams][tool_layout]") {
     AmsSystemInfo info;
@@ -300,9 +330,7 @@ TEST_CASE("SystemToolLayout: PARALLEL with no mapped_tool data", "[ams][tool_lay
     CHECK(layout.units[0].tool_count == 4);
 }
 
-// ============================================================================
 // HUB unit with no mapped_tool data
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: HUB with no mapped_tool data", "[ams][tool_layout]") {
     AmsSystemInfo info;
@@ -325,17 +353,19 @@ TEST_CASE("SystemToolLayout: HUB with no mapped_tool data", "[ams][tool_layout]"
 
     auto layout = compute_system_tool_layout(info, nullptr);
 
-    CHECK(layout.total_physical_tools == 1);
-    CHECK(layout.units[0].tool_count == 1);
+    // No lane names a tool, an extruder or a label: the hub converges on no
+    // head at all, so it places no nozzle (an unwired unit draws as a hub
+    // whose lanes end there, never a phantom toolhead).
+    CHECK(layout.total_physical_tools == 0);
+    CHECK(layout.units[0].tool_count == 0);
+    CHECK(layout.units[0].hub_group == -1);
 }
 
-// ============================================================================
 // Full user scenario: virtual→physical for active tool in mixed setup
-// ============================================================================
 
-TEST_CASE("SystemToolLayout: mixed setup active tool mapping", "[ams][tool_layout]") {
-    helix::AmsBackendMock backend(4);
-    backend.set_mixed_topology_mode(true);
+TEST_CASE_METHOD(LVGLTestFixture, "SystemToolLayout: mixed setup active tool mapping",
+                 "[ams][tool_layout]") {
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("mixed"));
 
     auto info = backend.get_system_info();
 
@@ -370,9 +400,7 @@ TEST_CASE("SystemToolLayout: mixed setup active tool mapping", "[ams][tool_layou
     }
 }
 
-// ============================================================================
 // hub_tool_label overrides min_virtual_tool for labels
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: hub_tool_label overrides min_virtual_tool for labels",
           "[ams][tool_layout]") {
@@ -402,9 +430,7 @@ TEST_CASE("SystemToolLayout: hub_tool_label overrides min_virtual_tool for label
     CHECK(layout.physical_to_virtual_label[0] == 4);
 }
 
-// ============================================================================
 // hub_tool_label maps to physical nozzle
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: hub_tool_label used for display label not virtual mapping",
           "[ams][tool_layout]") {
@@ -443,9 +469,7 @@ TEST_CASE("SystemToolLayout: hub_tool_label used for display label not virtual m
     CHECK(layout.physical_to_virtual_label[0] == 5);
 }
 
-// ============================================================================
 // Mixed setup correct labels with hub_tool_label
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: mixed setup correct labels with hub_tool_label",
           "[ams][tool_layout]") {
@@ -519,9 +543,7 @@ TEST_CASE("SystemToolLayout: mixed setup correct labels with hub_tool_label",
     CHECK(layout.physical_to_virtual_label[5] == 5);
 }
 
-// ============================================================================
 // Shared toolhead: multiple HUB units feeding into one extruder
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: 3 HUB units sharing same hub_tool_label merge to 1 nozzle",
           "[ams][tool_layout]") {
@@ -615,9 +637,7 @@ TEST_CASE("SystemToolLayout: PARALLEL unit with shared mapped_tools (toolchanger
     CHECK(layout.physical_to_virtual_label[2] == 2);
 }
 
-// ============================================================================
 // PARALLEL: shared extruder deduplication (#364)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: PARALLEL shared extruder dedup via extruder_name",
           "[ams][tool_layout]") {
@@ -682,9 +702,7 @@ TEST_CASE("SystemToolLayout: PARALLEL shared extruder dedup via extruder_name",
     CHECK(layout.physical_to_virtual_label[2] == 1); // extruder2 -> min(T1,T3) = T1
 }
 
-// ============================================================================
 // PARALLEL: cross-unit lane remapping (#363)
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: PARALLEL cross-unit remap does not inflate tool count",
           "[ams][tool_layout]") {
@@ -796,12 +814,11 @@ TEST_CASE("SystemToolLayout: 2 HUB units with different hub_tool_labels stay sep
     CHECK(layout.physical_to_virtual_label[1] == 1);
 }
 
-// ============================================================================
 // MIXED topology tests (lane_is_hub_routed)
-// ============================================================================
 
-TEST_CASE("SystemToolLayout: MIXED topology hub lanes share single nozzle position",
-          "[ams][tool_layout][mixed]") {
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "SystemToolLayout: MIXED topology hub lanes share single nozzle position",
+                 "[ams][tool_layout][mixed]") {
     // 1 MIXED unit: 4 slots, lanes 0,1 direct, lanes 2,3 hub-routed
     // Should produce 3 physical tools (2 direct + 1 hub group), NOT 4
     AmsSystemInfo info;
@@ -826,8 +843,7 @@ TEST_CASE("SystemToolLayout: MIXED topology hub lanes share single nozzle positi
     info.total_slots = 4;
 
     // Need a backend that returns correct slot info for mapped_tool lookup
-    helix::AmsBackendMock backend(4);
-    backend.set_htlf_toolchanger_mode(true);
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("htlf"));
 
     auto layout = compute_system_tool_layout(info, &backend);
 
@@ -837,10 +853,9 @@ TEST_CASE("SystemToolLayout: MIXED topology hub lanes share single nozzle positi
     CHECK(layout.units[0].tool_count == 3);
 }
 
-TEST_CASE("SystemToolLayout: HTLF MIXED + Toolchanger PARALLEL total tools",
-          "[ams][tool_layout][mixed][htlf]") {
-    helix::AmsBackendMock backend(4);
-    backend.set_htlf_toolchanger_mode(true);
+TEST_CASE_METHOD(LVGLTestFixture, "SystemToolLayout: HTLF MIXED + Toolchanger PARALLEL total tools",
+                 "[ams][tool_layout][mixed][htlf]") {
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("htlf"));
 
     auto info = backend.get_system_info();
 
@@ -926,16 +941,13 @@ TEST_CASE("SystemToolLayout: MIXED with all hub lanes gives tool_count 1",
     CHECK(layout.units[0].tool_count == 1);
 }
 
-// ============================================================================
-// Multi-unit mock regression: single toolhead must produce 1 nozzle
-// ============================================================================
+// The multi AFC rig: a single toolhead must produce 1 nozzle
 
-TEST_CASE("SystemToolLayout: multi-unit mock produces 1 physical tool", "[ams][tool_layout]") {
-    // Regression test: multi-unit mock (Box Turtle + Night Owl) both feed
-    // a single T0 toolhead via hub. hub_tool_label must be set so both
-    // units share one physical nozzle position.
-    helix::AmsBackendMock backend(4);
-    backend.set_multi_unit_mode(true);
+TEST_CASE_METHOD(LVGLTestFixture, "SystemToolLayout: the multi AFC rig produces 1 physical tool",
+                 "[ams][tool_layout]") {
+    // A Box Turtle and a Night Owl both feed the one extruder through their
+    // hubs, so both units share one physical nozzle position.
+    helix::test::StartedAfc<> backend(helix::test::afc_rig("multi"));
 
     auto info = backend.get_system_info();
 
@@ -991,9 +1003,7 @@ TEST_CASE("SystemToolLayout: 2 HUB units sharing hub_tool_label=0 merge to 1 noz
     CHECK(layout.units[1].tool_count == 1);
 }
 
-// ============================================================================
 // Absent units: a box held at its address while off the bus
-// ============================================================================
 
 TEST_CASE("SystemToolLayout: an absent unit feeds no nozzle and moves no other unit",
           "[ams][tool_layout][ams_draw][1464]") {
@@ -1034,4 +1044,440 @@ TEST_CASE("SystemToolLayout: an absent unit feeds no nozzle and moves no other u
         CHECK(gap.units[g].first_physical_tool == plain.units[p].first_physical_tool);
         CHECK(gap.units[g].tool_count == plain.units[p].tool_count);
     }
+}
+
+// Hub groups: units whose lanes join one hub on the way to a toolhead
+
+namespace {
+
+// A HUB unit of @p slots lanes on hub @p hub_id and extruder @p extruder, its lanes
+// carrying filament groups starting at @p first_group (groups are not toolheads).
+AmsUnit hub_unit(int index, int first_slot, int slots, const std::string& hub_id,
+                 const std::string& extruder, int first_group) {
+    AmsUnit unit;
+    unit.unit_index = index;
+    unit.slot_count = slots;
+    unit.first_slot_global_index = first_slot;
+    unit.topology = PathTopology::HUB;
+    unit.hub_id = hub_id;
+    for (int s = 0; s < slots; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = first_slot + s;
+        slot.mapped_tool = first_group + s;
+        slot.extruder_name = extruder;
+        unit.slots.push_back(slot);
+    }
+    return unit;
+}
+
+// Two lanes of two units each: fps (extruder) and fps2 (extruder1).
+AmsSystemInfo two_lane_system(const std::string& e0 = "extruder",
+                              const std::string& e1 = "extruder1") {
+    AmsSystemInfo info;
+    info.type = AmsType::OPENAMS;
+    info.units = {hub_unit(0, 0, 1, "fps", e0, 5), hub_unit(1, 1, 4, "fps", e0, 6),
+                  hub_unit(2, 5, 4, "fps2", e1, 41), hub_unit(3, 9, 4, "fps2", e1, 45)};
+    info.total_slots = 13;
+    return info;
+}
+
+} // namespace
+
+TEST_CASE("SystemToolLayout: units on one lane form one hub group, one per toolhead",
+          "[ams][tool_layout][hub_groups]") {
+    const auto layout = compute_system_tool_layout(two_lane_system(), nullptr);
+
+    CHECK(layout.total_physical_tools == 2);
+    REQUIRE(layout.hub_groups.size() == 2);
+    CHECK(layout.hub_groups[0].hub_id == "fps");
+    CHECK(layout.hub_groups[0].units == std::vector<int>{0, 1});
+    CHECK(layout.hub_groups[0].physical_tool == 0);
+    CHECK(layout.hub_groups[1].hub_id == "fps2");
+    CHECK(layout.hub_groups[1].units == std::vector<int>{2, 3});
+    CHECK(layout.hub_groups[1].physical_tool == 1);
+
+    CHECK(layout.units[0].hub_group == 0);
+    CHECK(layout.units[1].hub_group == 0);
+    CHECK(layout.units[2].hub_group == 1);
+    CHECK(layout.units[3].hub_group == 1);
+    CHECK(helix::ui::hub_groups_of_tool(layout, 0) == std::vector<int>{0});
+    CHECK(helix::ui::hub_groups_of_tool(layout, 1) == std::vector<int>{1});
+
+    // The canvas tag: 0 is a hub of one unit, a shared hub is its group + 1.
+    CHECK(helix::ui::overview_hub_group(layout, 0) == 1);
+    CHECK(helix::ui::overview_hub_group(layout, 3) == 2);
+    // Every unit of a hub reads the buffer of the hub's first unit.
+    CHECK(helix::ui::overview_buffer_unit(layout, 1) == 0);
+    CHECK(helix::ui::overview_buffer_unit(layout, 3) == 2);
+}
+
+TEST_CASE("SystemToolLayout: a unit with no hub_id is a hub of its own",
+          "[ams][tool_layout][hub_groups]") {
+    // Two units on one extruder and no hub_id: one toolhead, two hubs.
+    AmsSystemInfo info;
+    info.type = AmsType::AFC;
+    info.units = {hub_unit(0, 0, 4, "", "extruder", 0), hub_unit(1, 4, 4, "", "extruder", 4)};
+    info.total_slots = 8;
+    auto layout = compute_system_tool_layout(info, nullptr);
+
+    CHECK(layout.total_physical_tools == 1);
+    REQUIRE(layout.hub_groups.size() == 2);
+    CHECK(layout.hub_groups[0].units == std::vector<int>{0});
+    CHECK(layout.hub_groups[1].units == std::vector<int>{1});
+    CHECK(helix::ui::hub_groups_of_tool(layout, 0) == std::vector<int>{0, 1});
+    CHECK(helix::ui::overview_hub_group(layout, 0) == 0);
+    CHECK(helix::ui::overview_hub_group(layout, 1) == 0);
+    CHECK(helix::ui::overview_buffer_unit(layout, 1) == 1);
+
+    // A named hub on the same toolhead stays apart from them.
+    info.units.push_back(hub_unit(2, 8, 1, "fps", "extruder", 8));
+    info.total_slots = 9;
+    layout = compute_system_tool_layout(info, nullptr);
+    CHECK(layout.total_physical_tools == 1);
+    CHECK(layout.hub_groups.size() == 3);
+    CHECK(helix::ui::hub_groups_of_tool(layout, 0).size() == 3);
+}
+
+TEST_CASE("SystemToolLayout: absent and parallel units have no hub group",
+          "[ams][tool_layout][hub_groups]") {
+    AmsSystemInfo info = two_lane_system();
+    info.units[1].absent = true;
+    auto layout = compute_system_tool_layout(info, nullptr);
+    CHECK(layout.units[1].hub_group == -1);
+    CHECK(layout.hub_groups[0].units == std::vector<int>{0});
+    CHECK(helix::ui::overview_hub_group(layout, 1) == 0);
+    CHECK(helix::ui::overview_buffer_unit(layout, 1) == -1);
+
+    AmsSystemInfo parallel;
+    parallel.type = AmsType::TOOL_CHANGER;
+    AmsUnit unit = hub_unit(0, 0, 2, "", "", 0);
+    unit.topology = PathTopology::PARALLEL;
+    parallel.units = {unit};
+    parallel.total_slots = 2;
+    layout = compute_system_tool_layout(parallel, nullptr);
+    CHECK(layout.hub_groups.empty());
+    CHECK(layout.units[0].hub_group == -1);
+}
+
+TEST_CASE("Toolhead badges: several toolheads are named by extruder, never by a filament group",
+          "[ams][tool_layout][hub_groups]") {
+    SECTION("with the extruder identity each lane's toolhead is badged as that head") {
+        const AmsSystemInfo info = two_lane_system();
+        const auto layout = compute_system_tool_layout(info, nullptr);
+        const auto badges = compute_tool_badge_labels(layout, info, -1, -1);
+        REQUIRE(badges.labels.size() == layout.physical_to_extruder_name.size());
+        for (size_t p = 0; p < badges.labels.size(); ++p) {
+            CAPTURE(p);
+            CHECK(badges.labels[p] ==
+                  helix::ui::active_extruder_head_badge_label(layout.physical_to_extruder_name[p]));
+        }
+    }
+
+    SECTION("with none the toolhead is its position, not the lane's group") {
+        // The lanes carry filament groups 5 and 41, which are not toolheads.
+        const AmsSystemInfo info = two_lane_system("", "");
+        const auto layout = compute_system_tool_layout(info, nullptr);
+        REQUIRE(layout.total_physical_tools == 2);
+        const auto badges = compute_tool_badge_labels(layout, info, 5, 0);
+        CHECK(badges.labels ==
+              std::vector<std::string>{helix::ui::active_toolhead_badge_label_for_tool(0),
+                                       helix::ui::active_toolhead_badge_label_for_tool(1)});
+    }
+
+    SECTION("one toolhead keeps the lane alias of the active slot") {
+        AmsSystemInfo info = two_lane_system("", "");
+        info.units.resize(2);
+        info.total_slots = 5;
+        const auto layout = compute_system_tool_layout(info, nullptr);
+        REQUIRE(layout.total_physical_tools == 1);
+        const auto badges = compute_tool_badge_labels(layout, info, 2, 0);
+        REQUIRE(badges.labels.size() == 1);
+        CHECK(badges.labels[0] == helix::ui::tool_label(info.get_slot_global(2)->mapped_tool));
+    }
+}
+
+// A lane naming an already-placed nozzle's extruder shares that nozzle
+
+namespace {
+
+/// The U1 shape: a PARALLEL unit of four head lanes, each naming its own
+/// Klipper extruder ("extruder", "extruder1".."extruder3").
+AmsSystemInfo head_unit_system() {
+    AmsSystemInfo info;
+    info.type = AmsType::SNAPMAKER;
+    AmsUnit& heads = info.units.emplace_back();
+    heads.unit_index = 0;
+    heads.slot_count = 4;
+    heads.first_slot_global_index = 0;
+    heads.topology = PathTopology::PARALLEL;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = s;
+        slot.mapped_tool = s;
+        slot.extruder_name = (s == 0) ? "extruder" : "extruder" + std::to_string(s);
+        heads.slots.push_back(slot);
+    }
+    return info;
+}
+
+/// One storage unit of four bays feeding @p topology routes: head mode passes
+/// HUB with every bay naming one head's extruder, multi mode passes PARALLEL
+/// with bay s naming head s's.
+AmsUnit storage_unit(int index, PathTopology topo) {
+    AmsUnit unit;
+    unit.unit_index = index;
+    unit.slot_count = 4;
+    unit.first_slot_global_index = index * 4;
+    unit.topology = topo;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = index * 4 + s;
+        slot.mapped_tool = (topo == PathTopology::HUB) ? 1 : s;
+        slot.extruder_name = (topo == PathTopology::HUB)
+                                 ? "extruder1"
+                                 : ((s == 0) ? "extruder" : "extruder" + std::to_string(s));
+        unit.slots.push_back(slot);
+    }
+    return unit;
+}
+
+} // namespace
+
+TEST_CASE("SystemToolLayout: a HUB unit shares a PARALLEL lane's nozzle by extruder name",
+          "[ams][tool_layout]") {
+    AmsSystemInfo info = head_unit_system();
+    info.units.push_back(storage_unit(1, PathTopology::HUB));
+    info.total_slots = 8;
+
+    const auto layout = compute_system_tool_layout(info, nullptr);
+
+    // Four heads, four nozzles: the HUB unit's bays converge on head 1's
+    // existing nozzle instead of adding a fifth.
+    CHECK(layout.total_physical_tools == 4);
+    REQUIRE(layout.units.size() == 2);
+    CHECK(layout.units[1].tool_count == 1);
+    CHECK(layout.units[1].first_physical_tool == 1);
+}
+
+TEST_CASE("SystemToolLayout: a PARALLEL unit shares every placed nozzle it names",
+          "[ams][tool_layout]") {
+    AmsSystemInfo info = head_unit_system();
+    for (int u = 1; u <= 4; ++u) {
+        info.units.push_back(storage_unit(u, PathTopology::PARALLEL));
+    }
+    info.total_slots = 20;
+
+    const auto layout = compute_system_tool_layout(info, nullptr);
+
+    // Four storage units, each naming all four extruders: still four nozzles.
+    CHECK(layout.total_physical_tools == 4);
+    REQUIRE(layout.units.size() == 5);
+    for (int u = 1; u <= 4; ++u) {
+        CHECK(layout.units[static_cast<size_t>(u)].tool_count == 4);
+        CHECK(layout.units[static_cast<size_t>(u)].first_physical_tool == 0);
+    }
+}
+
+TEST_CASE("SystemToolLayout: a shared unit labels only the nozzles it feeds",
+          "[ams][tool_layout]") {
+    // Three HUB units place nozzles 0-2 (the HUB branch writes no label
+    // overrides), then a names-PARALLEL unit shares the outer two: phys 0 and
+    // phys 2, skipping phys 1. The nozzle at phys 1 belongs to the middle HUB
+    // alone, and the shared unit must not write a label on it while
+    // numbering its own two.
+    AmsSystemInfo info;
+    info.type = AmsType::AFC;
+    const char* const extruders[3] = {"extruder", "extruder1", "extruder2"};
+    for (int u = 0; u < 3; ++u) {
+        AmsUnit& hub = info.units.emplace_back();
+        hub.unit_index = u;
+        hub.slot_count = 1;
+        hub.first_slot_global_index = u;
+        hub.topology = PathTopology::HUB;
+        SlotInfo slot;
+        slot.slot_index = 0;
+        slot.global_index = u;
+        slot.mapped_tool = u;
+        slot.extruder_name = extruders[u];
+        hub.slots.push_back(slot);
+    }
+    AmsUnit& shares = info.units.emplace_back();
+    shares.unit_index = 3;
+    shares.slot_count = 2;
+    shares.first_slot_global_index = 3;
+    shares.topology = PathTopology::PARALLEL;
+    for (int s = 0; s < 2; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = 3 + s;
+        slot.mapped_tool = 7 + 2 * s; // T7 and T9
+        slot.extruder_name = (s == 0) ? "extruder" : "extruder2";
+        shares.slots.push_back(slot);
+    }
+    info.total_slots = 5;
+
+    const auto layout = compute_system_tool_layout(info, nullptr);
+
+    CHECK(layout.total_physical_tools == 3);
+    REQUIRE(layout.units.size() == 4);
+    CHECK(layout.units[3].tool_count == 2);
+    CHECK(layout.units[3].first_physical_tool == 0);
+    CHECK(layout.virtual_to_physical.at(7) == 0);
+    CHECK(layout.virtual_to_physical.at(9) == 2);
+    // The middle HUB's label on the nozzle between the two shared ones
+    // survives: no override covers it, only the label loop can clobber it.
+    REQUIRE(layout.physical_to_virtual_label.size() == 3);
+    CHECK(layout.physical_to_virtual_label[1] == 1);
+}
+
+namespace {
+
+/// A backend that answers per-lane extruder identities for a hand-built MIXED
+/// unit: the MIXED branch reads lanes through get_slot_info(), unlike the
+/// PARALLEL branch, which reads the unit's own slots.
+class NamedLanesMock : public helix::AmsBackendMock {
+  public:
+    std::map<int, std::pair<int, std::string>> lanes; // global index -> (tool, extruder)
+
+    helix::PathTopology get_unit_topology(int u) const override {
+        // The layout prefers the backend's answer over unit.topology, so the
+        // stub speaks for every unit: PARALLEL heads, then the MIXED unit.
+        return u == 1 ? helix::PathTopology::MIXED : helix::PathTopology::PARALLEL;
+    }
+    helix::SlotInfo get_slot_info(int gi) const override {
+        if (auto it = lanes.find(gi); it != lanes.end()) {
+            helix::SlotInfo slot;
+            slot.slot_index = gi;
+            slot.global_index = gi;
+            slot.mapped_tool = it->second.first;
+            slot.extruder_name = it->second.second;
+            return slot;
+        }
+        return AmsBackendMock::get_slot_info(gi);
+    }
+};
+
+} // namespace
+
+TEST_CASE("SystemToolLayout: a MIXED unit shares placed nozzles too", "[ams][tool_layout]") {
+    NamedLanesMock backend;
+    AmsSystemInfo info = head_unit_system();
+    AmsUnit& mixed = info.units.emplace_back();
+    mixed.unit_index = 1;
+    mixed.slot_count = 4;
+    mixed.first_slot_global_index = 4;
+    mixed.topology = PathTopology::MIXED;
+    mixed.lane_is_hub_routed = {false, false, true, true};
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = 4 + s;
+        slot.mapped_tool = 4 + s;
+        mixed.slots.push_back(slot);
+    }
+    info.total_slots = 8;
+    // Direct lanes: one names head 2's placed extruder, one is new. The hub
+    // lanes agree on head 1's placed extruder.
+    backend.lanes = {
+        {4, {4, "extruder1"}}, {5, {5, "extruder9"}}, {6, {6, "extruder"}}, {7, {7, "extruder"}}};
+
+    const auto layout = compute_system_tool_layout(info, &backend);
+
+    // Four placed nozzles plus the one new extruder: five, not seven.
+    CHECK(layout.total_physical_tools == 5);
+    REQUIRE(layout.units.size() == 2);
+    CHECK(layout.units[1].tool_count == 3); // two direct lanes + the hub group
+    CHECK(layout.units[1].first_physical_tool == 0);
+    CHECK(layout.virtual_to_physical.at(4) == 1); // direct, shared with head 2
+    CHECK(layout.virtual_to_physical.at(5) == 4); // direct, new
+    CHECK(layout.virtual_to_physical.at(6) == 0); // hub group on head 1's nozzle
+}
+
+// unit_feeds_toolhead: whether a unit view draws a route on to a toolhead
+
+TEST_CASE("SystemToolLayout: an unwired hub unit feeds no toolhead and a wired one does",
+          "[ams][tool_layout]") {
+    AmsSystemInfo info;
+    info.type = AmsType::ACE;
+
+    // Unit 0: a hub whose lanes name no tool, no extruder and no hub label.
+    AmsUnit unwired;
+    unwired.unit_index = 0;
+    unwired.slot_count = 4;
+    unwired.first_slot_global_index = 0;
+    unwired.topology = PathTopology::HUB;
+    unwired.hub_tool_label = -1;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = s;
+        slot.mapped_tool = -1;
+        unwired.slots.push_back(slot);
+    }
+    info.units.push_back(unwired);
+
+    // Unit 1: a hub feeding extruder1.
+    AmsUnit wired;
+    wired.unit_index = 1;
+    wired.slot_count = 4;
+    wired.first_slot_global_index = 4;
+    wired.topology = PathTopology::HUB;
+    for (int s = 0; s < 4; ++s) {
+        SlotInfo slot;
+        slot.slot_index = s;
+        slot.global_index = 4 + s;
+        slot.mapped_tool = 1;
+        slot.extruder_name = "extruder1";
+        wired.slots.push_back(slot);
+    }
+    info.units.push_back(wired);
+
+    // Unit 2: a box that is not on the bus.
+    AmsUnit absent = wired;
+    absent.unit_index = 2;
+    absent.first_slot_global_index = 8;
+    absent.absent = true;
+    info.units.push_back(absent);
+    info.total_slots = 12;
+
+    SECTION("one nozzle: the overview joins every present unit to it") {
+        const auto layout = compute_system_tool_layout(info, nullptr);
+        REQUIRE(layout.total_physical_tools == 1);
+        REQUIRE(layout.units[0].tool_count == 0);
+
+        CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, 0));
+        CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, 1));
+        CHECK_FALSE(helix::ui::unit_feeds_toolhead(info, nullptr, 2));
+    }
+
+    SECTION("several nozzles: the unwired hub joins none") {
+        // Unit 3: a hub feeding extruder2.
+        AmsUnit second = wired;
+        second.unit_index = 3;
+        second.first_slot_global_index = 12;
+        for (int s = 0; s < 4; ++s) {
+            second.slots[static_cast<size_t>(s)].global_index = 12 + s;
+            second.slots[static_cast<size_t>(s)].mapped_tool = 2;
+            second.slots[static_cast<size_t>(s)].extruder_name = "extruder2";
+        }
+        info.units.push_back(second);
+        info.total_slots = 16;
+
+        const auto layout = compute_system_tool_layout(info, nullptr);
+        REQUIRE(layout.total_physical_tools == 2);
+        CHECK(layout.units[0].tool_count == 0);
+        CHECK(layout.units[1].tool_count == 1);
+
+        CHECK_FALSE(helix::ui::unit_feeds_toolhead(info, nullptr, 0));
+        CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, 1));
+        CHECK_FALSE(helix::ui::unit_feeds_toolhead(info, nullptr, 2));
+        CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, 3));
+    }
+
+    // The all-units view, and an index past the system, always end at a toolhead.
+    CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, -1));
+    CHECK(helix::ui::unit_feeds_toolhead(info, nullptr, 99));
 }

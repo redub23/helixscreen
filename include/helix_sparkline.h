@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h"
-
+#include "core/observer_guard.h"
 #include "lvgl/lvgl.h"
 
 #include <string>
@@ -42,7 +41,7 @@ class HelixSparkline {
 };
 
 /// Register the helix_sparkline custom widget with the helix-xml engine.
-/// Called once from Application::register_widgets().
+/// Called once from helix::register_custom_widgets().
 void register_helix_sparkline_widget();
 
 } // namespace ui

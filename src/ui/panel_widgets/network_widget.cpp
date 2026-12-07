@@ -5,51 +5,38 @@
 
 #include "ui_event_safety.h"
 #include "ui_overlay_network_settings.h"
-#include "ui_timer_guard.h"
 
+#include "core/log_redact.h"
+#include "core/subject.h"
+#include "core/timer_guard.h"
 #include "ethernet_manager.h"
-#include "log_redact.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "panel_widget_registry.h"
-#include "static_subject_registry.h"
 #include "subject_debug_registry.h"
 #include "subject_managed_panel.h"
+#include "widget_subjects.h"
 #include "wifi_manager.h"
 
 #include <spdlog/spdlog.h>
 
 // Signal polling interval (5 seconds)
-static constexpr uint32_t SIGNAL_POLL_INTERVAL_MS = 5000;
+static constexpr uint32_t kSignalPollIntervalMs = 5000;
 
 // Subjects owned by NetworkWidget module — created before XML bindings resolve
-static lv_subject_t s_network_icon_state;
-static bool s_subjects_initialized = false;
-static SubjectManager s_subjects;
+static helix::Subject s_network_icon_state;
+static helix::WidgetSubjects s_subjects{"NetworkWidgetSubjects"};
 
 static void network_widget_init_subjects() {
-    if (s_subjects_initialized) {
-        return;
-    }
+    s_subjects.ensure_init([] {
+        // Integer subject: 0=disconnected, 1-4=wifi strength, 5=ethernet,
+        // 6=wifi joined without an address yet
+        s_network_icon_state.init_int(0);
+        s_subjects.publish("home_network_icon_state", &s_network_icon_state);
+        HELIX_SUBJECT_DEBUG_REGISTER(&s_network_icon_state, "home_network_icon_state",
+                                     LV_SUBJECT_TYPE_INT);
 
-    // Integer subject: 0=disconnected, 1-4=wifi strength, 5=ethernet
-    lv_subject_init_int(&s_network_icon_state, 0);
-    s_subjects.publish("home_network_icon_state", &s_network_icon_state);
-    SubjectDebugRegistry::instance().register_subject(
-        &s_network_icon_state, "home_network_icon_state", LV_SUBJECT_TYPE_INT, __FILE__, __LINE__);
-
-    s_subjects_initialized = true;
-
-    // Self-register cleanup with StaticSubjectRegistry (co-located with init)
-    // Subjects must be deinitialized AFTER panels remove their observers (Phase 2)
-    StaticSubjectRegistry::instance().register_deinit("NetworkWidgetSubjects", []() {
-        if (s_subjects_initialized && lv_is_initialized()) {
-            s_subjects.deinit_all();
-            s_subjects_initialized = false;
-            spdlog::trace("[NetworkWidget] Subjects deinitialized");
-        }
+        spdlog::debug("[NetworkWidget] Subjects initialized (icon_state)");
     });
-
-    spdlog::debug("[NetworkWidget] Subjects initialized (icon_state + label)");
 }
 
 namespace helix {
@@ -65,8 +52,9 @@ void register_network_widget() {
 
 using namespace helix;
 
-NetworkWidget::NetworkWidget()
-    : TiledPanelWidget("network", TileSizing::Content{"", "", "Network", false}) {}
+NetworkWidget::NetworkWidget(std::shared_ptr<WiFiManager> wifi_manager)
+    : TiledPanelWidget("network", TileSizing::Content{"", "", "Network", false}),
+      injected_wifi_manager_(std::move(wifi_manager)) {}
 
 NetworkWidget::~NetworkWidget() {
     detach();
@@ -77,57 +65,52 @@ void NetworkWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     parent_screen_ = parent_screen;
     active_ = true;
 
-    // Register click handler via per-callback user_data
-    lv_obj_t* btn = lv_obj_find_by_name(widget_obj_, "network_btn");
-    if (btn) {
-        lv_obj_add_event_cb(btn, network_clicked_cb, LV_EVENT_CLICKED, this);
-    }
-
     // Use module-owned subjects (initialized via network_widget_init_subjects)
     network_icon_state_ = &s_network_icon_state;
 
-    // Get WiFiManager for connection and signal status reads
-    wifi_manager_ = get_wifi_manager();
+    // The manager the tile was given, or, at every attach, the global one.
+    wifi_manager_ = injected_wifi_manager_ ? injected_wifi_manager_ : get_wifi_manager();
 
     install_delete_hook(widget_obj_);
 
-    // Initialize EthernetManager for Ethernet status detection
     ethernet_manager_ = std::make_unique<EthernetManager>();
 
     // Subscribe to WiFi backend state changes so the widget refreshes itself
-    // when async init lands (#819 follow-up): NetworkWidget attaches during
-    // home-panel load and races the backend worker thread. Without this, an
-    // initial empty STATUS response pins the widget on 'Disconnected' until
-    // the user navigates away and back.
+    // when async init lands (prestonbrown/helixscreen#819): NetworkWidget
+    // attaches during home-panel load and races the backend worker thread.
+    // Without this, an initial empty STATUS response pins the widget on
+    // 'Disconnected' until the user navigates away and back.
     //
-    // force=true ensures CONNECTED/DISCONNECTED events are always reflected
-    // regardless of current_network_, fixing both the initial connection race
-    // and stale icon after disconnect (prestonbrown/helixscreen#1059).
+    // force=true applies CONNECTED/DISCONNECTED events whatever
+    // current_network_ holds, so neither the initial connection race nor a
+    // disconnect can leave a stale icon up (prestonbrown/helixscreen#1059).
+    // Ethernet is the one state it does not override; detect_network_type()
+    // says why.
     if (wifi_manager_) {
         wifi_manager_->add_state_observer(lifetime_.token(), [this]() {
-            // Mark backend as ready — this fires on READY, CONNECTED, and
-            // DISCONNECTED events. Once true, detect_network_type() will
-            // re-check WiFi status even if current_network_ != Unknown.
+            // Mark backend as ready: this fires on READY, CONNECTED and
+            // DISCONNECTED events. Once true, a non-forced detect_network_type()
+            // re-checks WiFi status while the tile shows Disconnected.
             backend_ready_ = true;
             detect_network_type(true);
             ensure_signal_poll_timer();
         });
     }
 
-    // Detect actual network type (Ethernet vs WiFi vs disconnected)
     detect_network_type();
     ensure_signal_poll_timer();
 
     spdlog::debug("[NetworkWidget] Attached");
 }
 
-// Neuter rather than unlink. Every caller below can run from inside
-// lv_timer_handler - detach() via ~NetworkWidget() during a home-panel rebuild,
-// on_deactivate() and the ethernet probe's defer body via
-// UpdateQueue::process_pending() - and lv_timer_delete() unlinks the timer from
-// the list LVGL is currently walking (#750, #751). lv_timer_cancel_safe() also
-// self-guards on lv_is_initialized(), which is what makes it safe from the
-// destructor after lv_deinit().
+// Neuter rather than unlink. Every caller of cancel_signal_poll_timer() can run
+// from inside lv_timer_handler: on_hooked_root_deleted() through a deferred
+// lv_obj_delete_async() in a home-panel rebuild, detach() through
+// ~NetworkWidget(), on_deactivate(), and the ethernet probe's defer body
+// through UpdateQueue::process_pending(). lv_timer_delete() would unlink the
+// timer from the list LVGL is currently walking (#750, #751).
+// lv_timer_cancel_safe() also self-guards on lv_is_initialized(), which is what
+// makes it safe from the destructor after lv_deinit().
 void NetworkWidget::on_hooked_root_deleted() {
     // Runs inside LVGL's delete event: pointer drops, timer stop, guard expiry.
     //
@@ -151,8 +134,8 @@ void NetworkWidget::ensure_signal_poll_timer() {
     if (!active_ || signal_poll_timer_ || current_network_ != NetworkType::Wifi) {
         return;
     }
-    signal_poll_timer_ = lv_timer_create(signal_poll_timer_cb, SIGNAL_POLL_INTERVAL_MS, this);
-    spdlog::debug("[NetworkWidget] Started signal polling timer ({}ms)", SIGNAL_POLL_INTERVAL_MS);
+    signal_poll_timer_ = lv_timer_create(signal_poll_timer_cb, kSignalPollIntervalMs, this);
+    spdlog::debug("[NetworkWidget] Started signal polling timer ({}ms)", kSignalPollIntervalMs);
 }
 
 void NetworkWidget::cancel_signal_poll_timer() {
@@ -164,7 +147,9 @@ void NetworkWidget::cancel_signal_poll_timer() {
 }
 
 void NetworkWidget::detach() {
-    // Expire pending async ethernet callbacks before tearing down subjects.
+    // Expire every token first: the WiFi status reads, the state observer and
+    // the ethernet probe in flight all capture `this`, and the managers they
+    // run through are reset below.
     lifetime_.invalidate();
     uninstall_delete_hook();
 
@@ -234,15 +219,16 @@ void NetworkWidget::detect_network_type(bool force) {
     // "Disconnected" -> "Ethernet" every time the panel activates while waiting
     // for the async probe to finish.
     //
-    // Exception: if the backend has just signaled READY (backend_ready_ == true)
-    // and we're currently Disconnected, re-check WiFi status. This fixes the
-    // race where the widget attached before the backend finished init and got
-    // pinned on Disconnected before the READY event could trigger a refresh.
+    // Exception: once the backend has fired a state event (backend_ready_ ==
+    // true) and we're currently Disconnected, re-check WiFi status. A widget
+    // that attached before the backend finished init would otherwise stay
+    // pinned on Disconnected, since the READY event came too early to trigger
+    // a refresh.
     //
     // When force=true (from state observer callback), always re-check WiFi so
     // CONNECTED/DISCONNECTED events are reflected even when current_network_
-    // is already Wifi — fixes stale connected icon after disconnect and delayed
-    // initial connection detection (prestonbrown/helixscreen#1059).
+    // is already Wifi; without it a disconnect leaves the connected icon up and
+    // a first connection shows late (prestonbrown/helixscreen#1059).
     //
     // But do NOT force when we're already on Ethernet: Ethernet is the highest
     // priority state, and applying the WiFi/Disconnected fallback would flip
@@ -257,8 +243,9 @@ void NetworkWidget::detect_network_type(bool force) {
 
     auto tok = lifetime_.token();
     ethernet_manager_->get_info_async([this, tok](const EthernetInfo& info) {
-        // No bg-thread tok.expired() check — tok.defer() below gates atomically on the
-        // main thread (CLAUDE.md § Threading; avoids L081 Mechanism C detector fire).
+        // No bg-thread tok.expired() check: tok.defer() below gates atomically on the
+        // main thread (.claude/rules/threading.md rule 2; a bare check here trips
+        // the L081 Mechanism C runtime detector).
         if (!info.connected)
             return; // Wifi/disconnected already reflected
         EthernetInfo info_copy = info;
@@ -278,6 +265,7 @@ void NetworkWidget::apply_wifi_status(const WifiBackend::ConnectionStatus& statu
         return;
     }
     last_wifi_signal_ = status.signal_strength;
+    last_wifi_phase_ = helix::ui::wifi::link_phase(status);
     if (status.connected) {
         spdlog::info("[NetworkWidget] Detected WiFi connection ({})",
                      helix::redact::ssid(status.ssid));
@@ -299,6 +287,7 @@ void NetworkWidget::poll_wifi_signal() {
                                             return;
                                         }
                                         last_wifi_signal_ = status.signal_strength;
+                                        last_wifi_phase_ = helix::ui::wifi::link_phase(status);
                                         update_network_icon_state();
                                     });
 }
@@ -317,10 +306,11 @@ int NetworkWidget::compute_network_icon_state() const {
     // State values:
     // 0 = Disconnected (wifi_off, disabled variant)
     // 1 = WiFi strength 1 (<=25%, warning variant)
-    // 2 = WiFi strength 2 (26-50%, accent variant)
-    // 3 = WiFi strength 3 (51-75%, accent variant)
-    // 4 = WiFi strength 4 (>75%, accent variant)
-    // 5 = Ethernet connected (accent variant)
+    // 2 = WiFi strength 2 (26-50%, secondary variant)
+    // 3 = WiFi strength 3 (51-75%, secondary variant)
+    // 4 = WiFi strength 4 (>75%, secondary variant)
+    // 5 = Ethernet connected (success variant)
+    // 6 = WiFi joined, IPv4 address still pending (wifi_alert, warning variant)
 
     if (current_network_ == NetworkType::Disconnected) {
         spdlog::trace("[NetworkWidget] Network disconnected -> state 0");
@@ -330,6 +320,12 @@ int NetworkWidget::compute_network_icon_state() const {
     if (current_network_ == NetworkType::Ethernet) {
         spdlog::trace("[NetworkWidget] Network ethernet -> state 5");
         return 5;
+    }
+
+    if (last_wifi_phase_ == helix::ui::wifi::LinkPhase::GettingAddress ||
+        last_wifi_phase_ == helix::ui::wifi::LinkPhase::NoAddress) {
+        spdlog::trace("[NetworkWidget] WiFi joined, awaiting address -> state 6");
+        return 6;
     }
 
     // WiFi - the signal strength the last status read returned
@@ -367,7 +363,8 @@ void NetworkWidget::update_network_icon_state() {
 void NetworkWidget::handle_network_clicked() {
     spdlog::info("[NetworkWidget] Network icon clicked - opening network settings directly");
 
-    // Open Network settings overlay directly (same as Settings panel's Network row)
+    // Open Network settings overlay directly (same call as the Network row of
+    // the Connection settings overlay)
     get_network_settings_overlay().show(parent_screen_);
 }
 
@@ -380,7 +377,7 @@ void NetworkWidget::signal_poll_timer_cb(lv_timer_t* timer) {
 
 void NetworkWidget::network_clicked_cb(lv_event_t* e) {
     LVGL_SAFE_EVENT_CB_BEGIN("[NetworkWidget] network_clicked_cb");
-    auto* self = static_cast<NetworkWidget*>(lv_event_get_user_data(e));
+    auto* self = panel_widget_from_event<NetworkWidget>(e);
     if (self) {
         self->record_interaction();
         self->handle_network_clicked();

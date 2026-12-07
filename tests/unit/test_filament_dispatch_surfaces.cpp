@@ -9,13 +9,13 @@
  *
  * test_filament_op_dispatch.cpp pins the decision and
  * test_filament_panel_dispatch_wiring.cpp pins what FilamentPanel does with it.
- * This file pins the two surfaces that never had the ladder at all:
+ * This file pins the two surfaces that need the ladder most:
  *
- *   - AmsOperationSidebar used to `return` silently when there was no AMS
- *     backend. It now falls through to the user's LOAD_FILAMENT macro and then
- *     to raw gcode, like every other surface.
- *   - FilamentRunoutHandler used to navigate the user to the Filament panel for
- *     a load — out from under the live runout dialog. It now dispatches in
+ *   - AmsOperationSidebar must not `return` silently when there is no AMS
+ *     backend: it falls through to the user's LOAD_FILAMENT macro and then to
+ *     raw gcode, like every other surface.
+ *   - FilamentRunoutHandler must not navigate the user to the Filament panel
+ *     for a load — out from under the live runout dialog. It dispatches in
  *     place, and never raises a parameter modal on top of that dialog.
  *
  * The third thing pinned here is the lifetime hazard the sidebar's new tier 2
@@ -32,7 +32,6 @@
 #include "ui_bed_drying_modal.h"
 #include "ui_filament_runout_handler.h"
 #include "ui_nav_manager.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/filament_runout_handler_test_access.h"
@@ -44,6 +43,8 @@
 #include "app_globals.h"
 #include "async_lifetime_guard.h"
 #include "bed_drying_controller.h"
+#include "core/update_queue.h"
+#include "filament_op_execute.h"
 #include "filament_op_router.h"
 #include "macro_executor.h"
 #include "macro_param_cache.h"
@@ -78,7 +79,7 @@ namespace {
 
 /// Gcode the tier-3 load fallback must contain. execute_gcode() annotates the
 /// script, so tests match on a substring rather than the whole string.
-constexpr const char* LOAD_FALLBACK_MARKER = "G1 E56";
+constexpr const char* kLoadFallbackMarker = "G1 E56";
 
 class DispatchSurfaceFixture : public LVGLTestFixture {
   public:
@@ -137,11 +138,20 @@ class DispatchSurfaceFixture : public LVGLTestFixture {
         REQUIRE_FALSE(StandardMacros::instance().get(StandardMacroSlot::LoadFilament).is_empty());
     }
 
+    /// Give StandardMacros a PURGE macro for the Purge slot.
+    void configure_purge_macro() {
+        helix::PrinterDiscovery hardware;
+        hardware.parse_objects(nlohmann::json{"extruder", "gcode_macro PURGE"});
+        StandardMacros::instance().reset();
+        StandardMacros::instance().init(hardware);
+        REQUIRE_FALSE(StandardMacros::instance().get(StandardMacroSlot::Purge).is_empty());
+    }
+
     /// No macro configured anywhere — forces the tier-3 raw gcode fallback.
     ///
     /// reset() alone does not produce that state. It clears detected_macro only;
     /// configured_macro and fallback_macro survive it by design, and
-    /// FALLBACK_MACROS seeds UnloadFilament with HELIX_UNLOAD_FILAMENT in the
+    /// kFallbackMacros seeds UnloadFilament with HELIX_UNLOAD_FILAMENT in the
     /// constructor. A fresh singleton therefore reaches the unload cases with the
     /// slot already non-empty, plan_unload() answers Macro instead of RawGcode,
     /// and the raw-gcode assertion fails. It only passed because an earlier test
@@ -225,14 +235,12 @@ class DispatchSurfaceFixture : public LVGLTestFixture {
     MacroExecuteCallback pending_execute;
 
   private:
-    IMoonrakerAPI* previous_api_ = nullptr;
+    helix::IMoonrakerAPI* previous_api_ = nullptr;
 };
 
 } // namespace
 
-// =============================================================================
 // The params policy — the constraint the runout dialog exists to enforce
-// =============================================================================
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "ParamPolicy::Suppress runs a params-taking macro with no parameters",
@@ -285,9 +293,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     CHECK(runs == 1);
 }
 
-// =============================================================================
 // AmsOperationSidebar — the surface that used to return silently
-// =============================================================================
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Sidebar load with no backend reaches the configured macro",
@@ -314,7 +320,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     sidebar.handle_load_with_preheat(0);
 
     CHECK(prompt_count == 0);
-    CHECK(gcode_sent_containing(LOAD_FALLBACK_MARKER));
+    CHECK(gcode_sent_containing(kLoadFallbackMarker));
 }
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
@@ -352,9 +358,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     CHECK(*reg->last_unload_slot() == -1);
 }
 
-// =============================================================================
 // The lifetime hazard tier 2 introduces on a mortal surface
-// =============================================================================
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "A param-modal Run press after the sidebar is destroyed dispatches nothing",
@@ -397,9 +401,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     CHECK(gcode_sent_containing("LOAD_FILAMENT"));
 }
 
-// =============================================================================
 // FilamentRunoutHandler — the surface that used to navigate away
-// =============================================================================
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Runout load with no backend dispatches the macro instead of navigating",
@@ -445,12 +447,10 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     helix::ui::UpdateQueue::instance().drain();
 
     CHECK(prompt_count == 0);
-    CHECK(gcode_sent_containing(LOAD_FALLBACK_MARKER));
+    CHECK(gcode_sent_containing(kLoadFallbackMarker));
 }
 
-// -----------------------------------------------------------------------------
 // Runout Unload / Purge — the two buttons the ladder conversion missed
-// -----------------------------------------------------------------------------
 //
 // Only Load was converted. set_on_unload_filament and set_on_purge still called
 // StandardMacros::execute() straight: no backend tier, no raw-gcode fallback,
@@ -505,12 +505,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
 
 TEST_CASE_METHOD(DispatchSurfaceFixture, "Runout purge routes through the shared macro tier",
                  "[filament][dispatch][wiring][runout]") {
-    helix::PrinterDiscovery hardware;
-    nlohmann::json objects = {"extruder", "gcode_macro PURGE"};
-    hardware.parse_objects(objects);
-    StandardMacros::instance().reset();
-    StandardMacros::instance().init(hardware);
-    REQUIRE_FALSE(StandardMacros::instance().get(StandardMacroSlot::Purge).is_empty());
+    configure_purge_macro();
 
     FilamentRunoutHandler handler(api.get());
     FilamentRunoutHandlerTestAccess::dispatch_purge(handler);
@@ -534,9 +529,73 @@ TEST_CASE_METHOD(DispatchSurfaceFixture, "Runout purge with no macro falls back 
     CHECK(gcode_sent_containing("G1 E50"));
 }
 
-// =============================================================================
+// Purge preamble: the active backend's "go to the bin" runs before the purge
+
+namespace {
+/// A backend whose purge preamble is fixed, recording what it was asked.
+class PreambleBackend : public helix::AmsBackendMock {
+  public:
+    PreambleBackend() : helix::AmsBackendMock(2) {}
+    std::string preamble = "TEST_BIN_PREAMBLE";
+    mutable std::optional<bool> asked_job_holds;
+    [[nodiscard]] std::string purge_preamble_gcode(bool job_holds_machine) const override {
+        asked_job_holds = job_holds_machine;
+        return preamble;
+    }
+};
+} // namespace
+
+TEST_CASE_METHOD(DispatchSurfaceFixture, "A purge runs only after the backend's purge preamble",
+                 "[filament][dispatch][wiring][purge_preamble]") {
+    helix::test::RegisteredBackend<PreambleBackend> reg;
+    const auto sent = [this](const char* needle) {
+        return mock_client.last_send_script().find(needle) != std::string::npos;
+    };
+
+    SECTION("the macro waits for the preamble's answer") {
+        configure_purge_macro();
+        mock_client.defer_next("printer.gcode.script");
+        helix::ui::execute_filament_purge("[test]");
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(sent("TEST_BIN_PREAMBLE"));
+        CHECK_FALSE(gcode_sent_containing("PURGE"));
+        REQUIRE(reg->asked_job_holds.has_value());
+        CHECK_FALSE(*reg->asked_job_holds);
+
+        mock_client.fire_deferred("printer.gcode.script");
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(mock_client.last_send_script().find("PURGE") == 0);
+    }
+    SECTION("the raw fallback waits for it too") {
+        clear_filament_macros();
+        mock_client.defer_next("printer.gcode.script");
+        helix::ui::execute_filament_purge("[test]");
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(sent("TEST_BIN_PREAMBLE"));
+        CHECK_FALSE(gcode_sent_containing("G1 E50"));
+        mock_client.fire_deferred("printer.gcode.script");
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(sent("G1 E50"));
+    }
+    SECTION("a failed preamble sends no purge") {
+        configure_purge_macro();
+        mock_client.fail_next("printer.gcode.script");
+        helix::ui::execute_filament_purge("[test]");
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(sent("TEST_BIN_PREAMBLE"));
+        CHECK_FALSE(gcode_sent_containing("PURGE"));
+    }
+    SECTION("an empty preamble sends the purge alone") {
+        configure_purge_macro();
+        reg->preamble.clear();
+        helix::ui::execute_filament_purge("[test]");
+        helix::ui::UpdateQueue::instance().drain();
+        REQUIRE(mock_client.gcode_script_history().size() == 1);
+        CHECK(mock_client.gcode_script_history().front().find("PURGE") == 0);
+    }
+}
+
 // Saved parameter defaults on the shared dispatch
-// =============================================================================
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "dispatch_filament_macro runs a saved ask-off record with no prompt",
@@ -663,10 +722,8 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     CHECK(received.variables.empty());
 }
 
-// =============================================================================
 // Values the surface already knows: prefilled, and sent without a prompt when
 // they cover every parameter the macro takes
-// =============================================================================
 
 namespace {
 
@@ -744,7 +801,7 @@ TEST_CASE("nozzle_temp_prefill knows nothing with the heater off and no material
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "A macro whose every parameter is known runs with those values and no prompt",
                  "[filament][dispatch][wiring][params][prefill]") {
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
 
     bool ran = false;
     MacroParamResult seen;
@@ -785,7 +842,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
 TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "With nothing known a params-taking macro prompts with nothing prefilled",
                  "[filament][dispatch][wiring][params][prefill]") {
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
 
     bool ran = false;
     const bool prompted = helix::ui::dispatch_filament_macro(
@@ -818,7 +875,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Sidebar load sends the live nozzle target to a temperature-only macro",
                  "[filament][dispatch][wiring][ams][prefill]") {
     configure_filament_macros();
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     set_extruder_target(260.0);
 
     AmsOperationSidebar sidebar(state);
@@ -871,7 +928,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Sidebar load with the heater off sends the lane's material temperature",
                  "[filament][dispatch][wiring][ams][prefill]") {
     configure_filament_macros();
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     set_extruder_target(0.0);
     AmsScope ams(std::make_unique<helix::test::LaneMaterialBackend>(/*lane=*/1, 240));
 
@@ -887,7 +944,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Sidebar load never sends a live target below the extrusion minimum",
                  "[filament][dispatch][wiring][ams][prefill]") {
     configure_filament_macros();
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     auto limits = api->get_safety_limits();
     limits.min_extrude_temp_celsius = 180.0;
     api->set_safety_limits(limits);
@@ -908,7 +965,7 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
                  "Sidebar load never sends a material temperature above the hotend's maximum",
                  "[filament][dispatch][wiring][ams][prefill]") {
     configure_filament_macros();
-    cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     auto limits = api->get_safety_limits();
     limits.set_max_temp_for("extruder", 280.0);
     api->set_safety_limits(limits);
@@ -926,10 +983,10 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
 }
 
 TEST_CASE_METHOD(DispatchSurfaceFixture,
-                 "Sidebar unload with no printer connection offers its macro no temperature",
+                 "Sidebar unload with no printer connection raises no macro prompt",
                  "[filament][dispatch][wiring][ams][prefill]") {
-    // Unload dispatches its macro inline, so its prefill is read with no printer
-    // connection to take the extrusion limits from.
+    // With no printer to send it to, the shared ladder refuses the macro before
+    // asking for its parameters.
     configure_filament_macros();
     cache_macros({{"UNLOAD_FILAMENT",
                    "{% set t = params.TEMP|default(200)|int %}\nM109 S{t}\nG1 E-60 F600"}});
@@ -940,13 +997,10 @@ TEST_CASE_METHOD(DispatchSurfaceFixture,
     AmsOperationSidebar sidebar(state);
     sidebar.handle_unload(1);
 
-    CHECK(prompt_count == 1);
-    CHECK(prompted_prefill.empty());
+    CHECK(prompt_count == 0);
 }
 
-// -----------------------------------------------------------------------------
 // Bed drying's unload offer
-// -----------------------------------------------------------------------------
 //
 // The plate must not move until the toolhead is clear, so the flow waits on
 // whichever tier ran. A filament system has no reply to wait on; its published

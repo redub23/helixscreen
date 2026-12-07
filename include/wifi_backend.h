@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "ipv4_config.h"
+#include "link_events.h"
 #include "wifi_interface.h"
 
 #include <cstdint>
@@ -23,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 /**
@@ -43,7 +46,9 @@ enum class WiFiResult {
     BACKEND_ERROR,          ///< Internal backend error
     NOT_INITIALIZED,        ///< Backend not started/initialized
     NOT_SUPPORTED,          ///< Capability absent on this backend (nothing failed)
-    UNKNOWN_ERROR           ///< Unexpected error condition
+    UNKNOWN_ERROR,          ///< Unexpected error condition
+    NOT_SAVED,              ///< No credentials are saved for the network
+    UNRESPONSIVE,           ///< WiFi control did not answer in time
 };
 
 /**
@@ -208,6 +213,24 @@ int wifi_signal_percent_from_dbm(int dbm);
  */
 std::optional<bool> wifi_parse_nm_radio_state(const std::string& output);
 
+namespace helix::wifi {
+
+/// What one nmcli GENERAL.STATE value says about the link.
+struct NmDeviceState {
+    bool connected{false};    ///< Joined: 70 (getting IP configuration) to 100 (connected)
+    bool getting_ipv4{false}; ///< 70 (connecting (getting IP configuration))
+};
+
+/**
+ * @brief Parse nmcli's GENERAL.STATE value ("100 (connected)")
+ *
+ * States 70 to 100 count as connected, the way wpa_supplicant's COMPLETED
+ * does: the radio has joined; at 70 the address is still outstanding.
+ */
+NmDeviceState wifi_parse_nm_device_state(const std::string& value);
+
+} // namespace helix::wifi
+
 /**
  * @brief WiFi network information
  */
@@ -218,6 +241,9 @@ struct WiFiNetwork {
     std::string security_type; ///< Security type ("WPA2", "WPA3", "WEP", "Open")
     int frequency_mhz{0};      ///< Frequency of the strongest BSS in MHz (0 = unknown)
     uint8_t band_mask{0};      ///< OR of WiFiBandFlag for every band this SSID was seen on
+    /// The backend holds credentials for this SSID, so connect_saved_network()
+    /// can join it without a password.
+    bool saved{false};
 
     WiFiNetwork() : signal_strength(0), is_secured(false) {}
 
@@ -242,6 +268,31 @@ struct WiFiNetwork {
  */
 std::vector<WiFiNetwork> wifi_merge_networks_by_ssid(const std::vector<WiFiNetwork>& networks);
 
+namespace helix::wifi {
+
+/**
+ * @brief "CONNECTED" event data naming the network the link joined
+ *
+ * A backend that knows the SSID sends this, so WiFiManager can tell a join's
+ * own success from the link settling on another network.
+ */
+std::string wifi_connected_event_data(const std::string& ssid);
+
+/// The SSID in "CONNECTED" event data, or nullopt when the backend named none.
+std::optional<std::string> wifi_connected_event_ssid(const std::string& data);
+
+/**
+ * @brief "CONNECT_FAILED" event data: a join that ended for a reason other
+ *        than a rejected key, reported by WiFiManager with @p result at once
+ */
+std::string wifi_connect_failed_event_data(WiFiResult result, const std::string& message);
+
+/// The result and message in "CONNECT_FAILED" event data (CONNECTION_FAILED
+/// when the data carries no result).
+std::pair<WiFiResult, std::string> wifi_connect_failed_event_parse(const std::string& data);
+
+} // namespace helix::wifi
+
 /**
  * @brief Abstract WiFi backend interface
  *
@@ -255,8 +306,11 @@ std::vector<WiFiNetwork> wifi_merge_networks_by_ssid(const std::vector<WiFiNetwo
  * - Provide async operations with event-based completion
  * - Thread-safe operations where needed
  * - Clean error handling with meaningful messages
+ *
+ * IPv4 configuration comes from helix::net::Ipv4Configurable; its get/apply
+ * BLOCK and run on WiFiManager's control lane.
  */
-class WifiBackend {
+class WifiBackend : public helix::net::Ipv4Configurable {
   public:
     virtual ~WifiBackend() = default;
 
@@ -271,6 +325,16 @@ class WifiBackend {
         std::string mac_address; ///< Device WiFi adapter MAC address
         int signal_strength{0};  ///< Signal strength (0-100%)
         int frequency_mhz{0};    ///< Connected frequency in MHz (0 = unknown)
+        /// Joined, but no IPv4 address yet (DHCP still pending). Only with
+        /// connected, and ip_address is empty while it is set.
+        bool awaiting_ipv4{false};
+        /// Set by WiFiManager, never by a backend: awaiting_ipv4 has held for
+        /// helix::ui::wifi::AddressWait::kNoAddressAfter, so the network is not
+        /// handing out an address.
+        bool ipv4_overdue{false};
+        /// Set by WiFiManager, never by a backend: the control interface has
+        /// stopped answering, and the fields above are the last answer it gave.
+        bool unresponsive{false};
     };
 
     // ========================================================================
@@ -384,6 +448,8 @@ class WifiBackend {
      * - "CONNECTED" - Successfully connected to network
      * - "DISCONNECTED" - Disconnected from network
      * - "AUTH_FAILED" - Authentication failed (wrong password, etc.)
+     * - "REGDOM_CHANGE" - The kernel changed regulatory domain (data: the raw
+     *   event line, which may carry alpha2=XX)
      *
      * One handler per event name: a second registration for a name is ignored.
      *
@@ -449,6 +515,23 @@ class WifiBackend {
                                       bool is_hidden = false) = 0;
 
     /**
+     * @brief Join a network with the credentials the backend already holds (async)
+     *
+     * For a network get_scan_results() reported as `saved`. The stored key is
+     * used as is and never rewritten, so a saved WPA network is not turned into
+     * an open one by an empty password. Results arrive through the same events
+     * as connect_network(); a rejected stored key fires "AUTH_FAILED".
+     *
+     * @return NOT_SAVED when no saved entry exists for @p ssid,
+     *         NOT_SUPPORTED on a backend that keeps no credentials
+     */
+    virtual WiFiError connect_saved_network(const std::string& ssid) {
+        (void)ssid;
+        return WiFiError(WiFiResult::NOT_SUPPORTED, "Backend keeps no saved credentials",
+                         "Enter the network password");
+    }
+
+    /**
      * @brief Disconnect from current network
      *
      * @return WiFiError with detailed status information
@@ -459,9 +542,8 @@ class WifiBackend {
      * @brief Enable or disable the WiFi radio itself
      *
      * Distinct from stop(), which only detaches this process from the WiFi
-     * subsystem. Before this existed the UI toggle called stop() and the
-     * station stayed associated and routed — a debug bundle uploaded over a
-     * connection the UI was reporting as off (9GQXV5VN, v0.99.106).
+     * subsystem. A UI toggle that only called stop() would leave the station
+     * associated and routed while the UI reports the radio as off.
      *
      * Implementations should stop association and, where the platform exposes
      * an rfkill switch, soft-block the radio. They must NOT take the network
@@ -612,6 +694,18 @@ class WifiBackend {
     virtual ConnectionStatus get_status() = 0;
 
     /**
+     * @brief Where an address gained or lost is announced
+     *
+     * For backends whose get_status() reads live state: WiFiManager watches
+     * this while a status says awaiting_ipv4, and re-reads on each event.
+     *
+     * @return nullptr when nothing announces it
+     */
+    virtual std::unique_ptr<helix::net::LinkEvents> open_address_events() {
+        return nullptr;
+    }
+
+    /**
      * @brief Check if WiFi hardware supports 5GHz band
      *
      * Returns true if the WiFi adapter can connect to 5GHz networks.
@@ -625,6 +719,47 @@ class WifiBackend {
     /// A backend that cannot says so, so a missing band is not read as "no band change".
     virtual bool reports_frequency() const {
         return false;
+    }
+
+    // ========================================================================
+    // Regulatory Country
+    // ========================================================================
+
+    /// Whether get_country()/set_country() can read and set the radio's
+    /// regulatory country. False where something else owns the radio (the
+    /// printer's network daemon) or the platform has no such control; the UI
+    /// hides its country control then.
+    virtual bool supports_country() const {
+        return false;
+    }
+
+    /**
+     * @brief Read the radio's regulatory country
+     *
+     * BLOCKING (a control-socket round trip or a subprocess): call it from
+     * WiFiManager's control lane, never the LVGL thread.
+     *
+     * @param[out] code ISO 3166-1 alpha-2 in upper case, or "" for none
+     *                  (the world regulatory domain)
+     * @return SUCCESS with @p code filled; NOT_SUPPORTED where
+     *         supports_country() is false; an error when the read failed
+     */
+    virtual WiFiError get_country(std::string& code) {
+        code.clear();
+        return WiFiError(WiFiResult::NOT_SUPPORTED, "get_country not supported by this backend");
+    }
+
+    /**
+     * @brief Set the radio's regulatory country
+     *
+     * BLOCKING, like get_country(). The kernel may answer with a regulatory
+     * domain change; backends that see it dispatch "REGDOM_CHANGE".
+     *
+     * @param code ISO 3166-1 alpha-2, already validated by the caller
+     */
+    virtual WiFiError set_country(const std::string& code) {
+        (void)code;
+        return WiFiError(WiFiResult::NOT_SUPPORTED, "set_country not supported by this backend");
     }
 
     // ========================================================================

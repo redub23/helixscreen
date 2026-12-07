@@ -1,8 +1,24 @@
-cmake_minimum_required(VERSION 3.10)
+cmake_minimum_required(VERSION 3.14)
 project(HelixScreen)
 
 # Project root is three levels up from android/app/jni/
 get_filename_component(PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../.." ABSOLUTE)
+
+# Every config but Debug is a release build, as every cross target in mk/cross.mk
+# is: XML hot reload defaults off, the theme token table is on, and LVGL's style
+# asserts are off. AGP builds its release buildType as RelWithDebInfo, so this
+# names the one config it excludes rather than the ones it includes. lv_conf.h
+# derives LV_USE_ASSERT_STYLE from it and lv_style_t has a sentinel member only
+# under that assert, so the define is set here at directory scope, ahead of
+# every target: two targets that disagree about it disagree about the layout of
+# every style they share, and nothing at link time notices.
+add_compile_definitions($<$<NOT:$<CONFIG:Debug>>:HELIX_RELEASE_BUILD>)
+
+# CI's debug APK is a compile check that nobody attaches a debugger to, and its
+# DWARF is most of what that job's ccache has to store.
+if(HELIX_NO_DEBUG_INFO)
+    add_compile_options(-g0)
+endif()
 
 # ============================================================================
 # SDL2
@@ -25,7 +41,26 @@ set(WITH_OPENSSL OFF CACHE BOOL "" FORCE)
 set(WITH_NGHTTP2 OFF CACHE BOOL "" FORCE)
 set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(${LIBHV_DIR} libhv)
+
+# libhv's CMakeLists writes its generated hconfig.h (and the include/hv copies)
+# into its own SOURCE directory, the same files the desktop build's ./configure
+# writes with WITH_OPENSSL on. Configuring it in place makes the two builds
+# overwrite each other's config, and an Android build that follows a native one
+# compiles libhv's OpenSSL backend against headers the NDK does not have.
+# Configure a staging directory instead: every libhv entry is a symlink back to
+# the real tree except hconfig.h and include/, which are generated here, so the
+# source tree is read but never written and edits still show up live.
+set(LIBHV_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/libhv-src")
+file(MAKE_DIRECTORY "${LIBHV_STAGE_DIR}")
+file(GLOB _libhv_entries RELATIVE "${LIBHV_DIR}" "${LIBHV_DIR}/*")
+foreach(_entry IN LISTS _libhv_entries)
+    if(_entry STREQUAL "hconfig.h" OR _entry STREQUAL "include")
+        continue()
+    endif()
+    file(REMOVE "${LIBHV_STAGE_DIR}/${_entry}")
+    file(CREATE_LINK "${LIBHV_DIR}/${_entry}" "${LIBHV_STAGE_DIR}/${_entry}" SYMBOLIC)
+endforeach()
+add_subdirectory(${LIBHV_STAGE_DIR} libhv)
 
 # ============================================================================
 # libjpeg-turbo (shared — dlopen'd at runtime by CameraStream)
@@ -101,6 +136,16 @@ ExternalProject_Add(turbojpeg_ext
 )
 
 # ============================================================================
+# libyuv (static) — the timelapse player's YUV scale + convert
+# ============================================================================
+# Its own CMakeLists picks the per-ABI SIMD files and their -march flags (NEON on
+# armeabi-v7a, NEON/SVE/SME on arm64 with runtime dispatch). EXCLUDE_FROM_ALL
+# builds only the static `yuv` target main links, none of its tools.
+set(LIBYUV_DIR "${PROJECT_ROOT}/lib/libyuv")
+set(LIBYUV_DISABLE_JPEG ON CACHE BOOL "" FORCE)
+add_subdirectory(${LIBYUV_DIR} libyuv EXCLUDE_FROM_ALL)
+
+# ============================================================================
 # LVGL (static library from source globs)
 # ============================================================================
 file(GLOB_RECURSE LVGL_SOURCES "${PROJECT_ROOT}/lib/lvgl/src/*.c")
@@ -170,19 +215,36 @@ target_compile_definitions(lv_markdown PUBLIC LV_CONF_INCLUDE_SIMPLE)
 # ============================================================================
 # HelixScreen main library
 # ============================================================================
-file(GLOB_RECURSE HELIX_SOURCES "${PROJECT_ROOT}/src/*.cpp")
+# CONFIGURE_DEPENDS re-globs on every build, so an incremental build picks up a
+# new source file instead of linking without it.
+file(GLOB_RECURSE HELIX_SOURCES CONFIGURE_DEPENDS "${PROJECT_ROOT}/src/*.cpp")
 
 # Exclude files not needed on Android
 list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/test_.*\\.cpp$")
 list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/helix_splash\\.cpp$")
 list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/helix_watchdog\\.cpp$")
-list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/lvgl-demo/.*")
+# helix-verify's own main(); the installer runs that binary, the app never does.
+list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/helix_verify_main\\.cpp$")
 list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/bluetooth/.*\\.cpp$")
 # Remote-control subsystem (helixctl server + folded REPL client) is dev/test-only.
 # The Makefile ships it just for PLATFORM_TARGET=native (ENABLE_REMOTE_CONTROL); Android
 # never defines HELIX_ENABLE_REMOTE_CONTROL, so every call site is #ifdef'd out and these
 # translation units are dead weight — remote_client.cpp additionally needs lib/linenoise.
 list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/remote/.*\\.cpp$")
+# PCM piped to a rootfs aplay exists for K1-family boards only (HELIX_HAS_PCM_PIPE,
+# which Android never defines), and its posix_spawn needs API 28.
+list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/sound/pcm_pipe_sound_backend\\.cpp$")
+# The timelapse player decodes with MediaCodec here
+# (src/print/timelapse_frame_source_android.cpp), never an ffmpeg child.
+list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/print/timelapse_frame_source_ffmpeg\\.cpp$")
+# Mock backends build only where HELIX_ENABLE_MOCKS is defined (Debug, below): the
+# same files the Makefile drops when ENABLE_MOCKS is off.
+if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/(mock|network|platform/usb)/[^/]*_mock[^/]*\\.cpp$")
+    list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/printer/ams_backend_mock\\.cpp$")
+    list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/mock/moonraker_api_mock\\.cpp$")
+    list(FILTER HELIX_SOURCES EXCLUDE REGEX ".*/diagnostics/mock_performance_source\\.cpp$")
+endif()
 
 # Also exclude Objective-C++ files (.mm) - they're macOS only
 # (CMake won't glob them with *.cpp anyway, but be explicit)
@@ -196,9 +258,26 @@ file(GLOB TRANS_SOURCES "${PROJECT_ROOT}/src/generated/*.c")
 # Quirc QR decoder library (vendored)
 file(GLOB QUIRC_SOURCES "${PROJECT_ROOT}/lib/quirc/lib/*.c")
 
-add_library(main SHARED ${HELIX_SOURCES} ${FONT_SOURCES} ${TRANS_SOURCES} ${QUIRC_SOURCES})
+# Monocypher (vendored): BLAKE2b + Ed25519 for release manifest signatures
+file(GLOB MONOCYPHER_SOURCES "${PROJECT_ROOT}/lib/monocypher/*.c")
 
-# Generated git-hash header, required by src/system/helix_version.cpp. Gradle
+# Lua 5.4 for the plugin runtime, built as the Makefile's LUA_SRCS: compiled as
+# C++ so a Lua error unwinds as an exception and a binding's destructors run, and
+# without the io, os, package and debug libraries, which keeps them out of every
+# plugin's reach. A library of its own because main's precompiled header would
+# otherwise be forced into these sources.
+set(LUA_DIR "${PROJECT_ROOT}/lib/lua")
+file(GLOB LUA_SOURCES "${LUA_DIR}/*.c")
+foreach(_excluded lua.c onelua.c ltests.c linit.c liolib.c loslib.c loadlib.c ldblib.c)
+    list(REMOVE_ITEM LUA_SOURCES "${LUA_DIR}/${_excluded}")
+endforeach()
+set_source_files_properties(${LUA_SOURCES} PROPERTIES LANGUAGE CXX)
+add_library(lua STATIC ${LUA_SOURCES})
+target_compile_options(lua PRIVATE -std=c++17 -w)
+
+add_library(main SHARED ${HELIX_SOURCES} ${FONT_SOURCES} ${TRANS_SOURCES} ${QUIRC_SOURCES} ${MONOCYPHER_SOURCES})
+
+# Generated git-hash header, required by src/core/helix_version.cpp. Gradle
 # never runs the Makefile, so run the Makefile's own generator from here rather
 # than reimplementing it: the header's format and its only-rewrite-on-change
 # behaviour then have exactly one author. BUILD_DIR points at the CMake binary
@@ -216,7 +295,7 @@ execute_process(
 )
 if(NOT GIT_HASH_RESULT EQUAL 0)
     message(FATAL_ERROR "gen-git-hash.sh failed (${GIT_HASH_RESULT}); "
-                        "src/system/helix_version.cpp cannot compile without it")
+                        "src/core/helix_version.cpp cannot compile without it")
 endif()
 
 target_include_directories(main PRIVATE
@@ -226,9 +305,9 @@ target_include_directories(main PRIVATE
     "${PROJECT_ROOT}/lib"                   # For lvgl/lvgl.h, spdlog/spdlog.h etc.
     "${PROJECT_ROOT}/lib/lvgl"              # For direct lvgl includes
     "${PROJECT_ROOT}/lib/lvgl/src"          # For drivers/sdl/lv_sdl_window.h etc.
-    "${PROJECT_ROOT}/lib/libhv/include"
-    "${PROJECT_ROOT}/lib/libhv/cpputil"     # For json.hpp (nlohmann)
-    "${PROJECT_ROOT}/lib/libhv"             # For hv/ includes
+    "${LIBHV_STAGE_DIR}/include"            # Android's own generated hv/hconfig.h
+    "${LIBHV_STAGE_DIR}/cpputil"            # For json.hpp (nlohmann)
+    "${LIBHV_STAGE_DIR}"                    # For hv/ includes
     "${PROJECT_ROOT}/lib/spdlog/include"
     "${PROJECT_ROOT}/lib/stb" # For stb_image.h
     "${PROJECT_ROOT}/lib/glm"
@@ -236,6 +315,8 @@ target_include_directories(main PRIVATE
     "${PROJECT_ROOT}/lib/lv_markdown/deps/md4c"
     "${PROJECT_ROOT}/lib/mdns"
     "${PROJECT_ROOT}/lib/quirc/lib"
+    "${PROJECT_ROOT}/lib/monocypher"
+    "${LIBYUV_DIR}/include"
     "${PROJECT_ROOT}/lib/cpp-terminal/include"
     "${PROJECT_ROOT}/assets/fonts"
     "${PROJECT_ROOT}/src/generated"
@@ -247,11 +328,11 @@ target_include_directories(main PRIVATE
 # Read version from VERSION.txt
 file(READ "${PROJECT_ROOT}/VERSION.txt" HELIX_VERSION)
 string(STRIP "${HELIX_VERSION}" HELIX_VERSION)
-# The numeric fields come from the version's core triple only. A prerelease or
-# build suffix has to be cut off first: splitting the full string on "." puts
-# "0-beta" in the patch field, which reaches every translation unit as
-# -DHELIX_VERSION_PATCH=0-beta, and helix_version_at_least() compares that as an
-# integer. Mirrors the HELIX_VERSION_CORE rule in the top-level Makefile.
+# The numeric fields come from the version's core triple only, with a prerelease
+# or build suffix cut off first, so each reaches its translation unit as a plain
+# number. docs_url() in helix_version.h builds the versioned documentation path
+# from HELIX_VERSION_MAJOR and HELIX_VERSION_MINOR. Mirrors the
+# HELIX_VERSION_CORE rule in the top-level Makefile.
 string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" _helix_version_core "${HELIX_VERSION}")
 if(NOT _helix_version_core)
     message(FATAL_ERROR "VERSION.txt does not start with a MAJOR.MINOR.PATCH triple: '${HELIX_VERSION}'")
@@ -271,26 +352,22 @@ target_compile_definitions(main PRIVATE
     HELIX_PLATFORM_ANDROID
     HELIX_HAS_SOUND
     HELIX_HAS_TRACKER
-    # This build bypasses the Makefile, so its `?= 1` feature defaults do not
-    # apply here — an undefined macro in `#if` is 0 and silently selects the
-    # stub implementation.
-    HELIX_HAS_GCODE_VIEWER=1
-    HELIX_HAS_BED_MESH_3D=1
-    # The Lua plugin runtime is not built for Android.
-    HELIX_HAS_PLUGINS=0
-    HELIX_HAS_TIMELAPSE_VIEWER=1
+    # Feature gates keep their defaults from include/helix_features.h, which
+    # lvgl_pch.h brings into every source; only the ones this app changes are
+    # listed. The Belt Tension panel reads Klipper's /tmp results, so it needs
+    # the screen co-located with Klipper.
+    HELIX_HAS_BELT_TUNER=0
+    # An app has no shell of its own to offer, and the Host Terminal is never on Android.
+    HELIX_HAS_HOST_TERMINAL=0
     # FONT_SOURCES above globs every face under assets/fonts/*.c with no tier
-    # filtering, so the 48/64pt and 32/40pt hi-DPI CJK rungs are linked into
-    # libmain.so same as every other tier. Left undefined, HELIX_HAS_HIDPI_FONTS
-    # falls back to a conservative 0 (src/system/cjk_font_manager.cpp and
-    # src/application/asset_manager.cpp both assume "not linked" when unset),
-    # which drops those faces' mappings and asset registrations at compile time
-    # even though the symbols are there. HELIX_MAX_FONT_TIER already falls back
-    # to 6 by the same convention, matching this glob; declared here too so
-    # both macros are explicit rather than one being coincidentally right.
+    # filtering, so every tier is linked.
     HELIX_MAX_FONT_TIER=6
-    HELIX_HAS_HIDPI_FONTS=1
     ENABLE_GLES_3D
+    # The Makefile's ENABLE_SCREENSAVER default; idle handling already
+    # covers Android's own panel sleep.
+    HELIX_ENABLE_SCREENSAVER
+    # Crash reports name the build they came from, as each cross target does.
+    HELIX_BINARY_VARIANT="android"
     $<$<CONFIG:Debug>:HELIX_ENABLE_MOCKS>
     $<$<BOOL:${HELIX_DIAGNOSTIC_UPLOADS}>:HELIX_ENABLE_DIAGNOSTIC_UPLOADS>
     LV_CONF_INCLUDE_SIMPLE
@@ -306,10 +383,20 @@ target_compile_options(main PRIVATE
     -Wno-unused-function
 )
 
-# Use the same precompiled header as the Makefile build — it force-includes
-# lvgl.h, helix_xml.h, spdlog, and common STL headers into every TU.
+# Use the same forced-include header as the Makefile build: lvgl.h, helix_xml.h
+# and common STL headers in every TU. spdlog and json stay out of that header so
+# the Makefile build parses them only where a source includes them; a PCH parses
+# them once, so here they are listed beside it. A generator expression ends at
+# its first '>', so the bracketed name closes with $<ANGLE-R>.
 target_precompile_headers(main PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:${PROJECT_ROOT}/include/lvgl_pch.h>"
+    "$<$<COMPILE_LANGUAGE:CXX>:<spdlog/spdlog.h$<ANGLE-R>>"
+    "$<$<COMPILE_LANGUAGE:CXX>:\"hv/json.hpp\">"
+)
+# A PCH that records its inputs' mtimes differs on every checkout, so ccache
+# could never reuse an object compiled against it.
+target_compile_options(main PRIVATE
+    "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-Xclang -fno-pch-timestamp>"
 )
 
 # Large-file support on 32-bit ABIs (armeabi-v7a), mirroring the per-object
@@ -321,8 +408,8 @@ target_precompile_headers(main PRIVATE
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(HELIX_LFS_SOURCES
         "${PROJECT_ROOT}/src/rendering/gcode_data_source.cpp"
-        "${PROJECT_ROOT}/src/system/text_io.cpp"
-        "${PROJECT_ROOT}/src/system/helix_fs.cpp"
+        "${PROJECT_ROOT}/src/core/text_io.cpp"
+        "${PROJECT_ROOT}/src/core/helix_fs.cpp"
     )
     set_source_files_properties(${HELIX_LFS_SOURCES} PROPERTIES
         SKIP_PRECOMPILE_HEADERS ON
@@ -339,11 +426,14 @@ target_link_libraries(main
     lvgl
     helix_xml
     lv_markdown
+    lua
     hv_static
+    yuv
     GLESv2
     ${log-lib}
     ${z-lib}
     android
+    mediandk   # AMediaExtractor, AMediaCodec, AImageReader (timelapse player)
 )
 
 # libturbojpeg is loaded with dlopen(), never linked, so nothing above pulls it

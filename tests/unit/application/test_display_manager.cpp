@@ -13,12 +13,16 @@
 #include "app_constants.h"
 #include "application_test_fixture.h"
 #include "config.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
 #include "display_manager.h"
 #include "display_settings_manager.h"
+#include "lib/lvgl/src/indev/lv_indev_private.h"
+#include "lib/lvgl/src/misc/lv_timer_private.h"
 #include "runtime_config.h"
 #include "test_helpers/config_test_access.h"
 #include "test_helpers/display_manager_test_access.h"
+#include "test_helpers/scoped_board.h"
+#include "test_helpers/scoped_env.h"
 
 #include <filesystem>
 #include <fstream>
@@ -445,20 +449,20 @@ TEST_CASE("sleep_backlight_off config controls backlight behavior during sleep",
         bool had;
         // Put back the ref we found, not a recomputed $HOME/.helixscreen — the
         // test binary sandboxes this deliberately (see helix_test_fixture.cpp).
-        std::string prev_ref = AppConstants::Update::detail::backup_fallback_dir_ref();
+        std::string prev_ref = helix::app_constants::update::detail::backup_fallback_dir_ref();
         explicit HomeRedirect(const std::string& dir) : had(std::getenv("HOME") != nullptr) {
             if (had)
                 orig = std::getenv("HOME");
             setenv("HOME", dir.c_str(), 1);
-            AppConstants::Update::detail::backup_fallback_dir_ref() =
-                AppConstants::Update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
+            helix::app_constants::update::detail::backup_fallback_dir_ref() =
+                helix::app_constants::update::sanitize_home(std::getenv("HOME")) + "/.helixscreen";
         }
         ~HomeRedirect() {
             if (had)
                 setenv("HOME", orig.c_str(), 1);
             else
                 unsetenv("HOME");
-            AppConstants::Update::detail::backup_fallback_dir_ref() = prev_ref;
+            helix::app_constants::update::detail::backup_fallback_dir_ref() = prev_ref;
         }
     } home_guard(tmp_dir.string());
 
@@ -556,6 +560,29 @@ TEST_CASE_METHOD(ApplicationTestFixture,
     }
 }
 
+// DisplayManager never deletes its keyboard group, so the fixture reset has to:
+// left as LVGL's default, it takes in and focuses the first widget a later test makes.
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "A keyboard group a test leaves behind is gone after the fixture reset",
+                 "[application][display][indev]") {
+    {
+        DisplayManager mgr;
+        DisplayManagerTestAccess::set_backend(mgr, std::make_unique<MockPointerBackend>());
+        DisplayManagerTestAccess::create_input_devices(mgr);
+        REQUIRE(mgr.keyboard_input() != nullptr);
+        lv_indev_delete(mgr.pointer_input());
+        lv_indev_delete(mgr.keyboard_input());
+    }
+    REQUIRE(lv_group_get_default() != nullptr);
+
+    HelixTestFixture::reset_all();
+
+    CHECK(lv_group_get_default() == nullptr);
+    lv_obj_t* button = lv_button_create(lv_screen_active());
+    CHECK_FALSE(lv_obj_has_state(button, LV_STATE_FOCUSED));
+    lv_obj_delete(button);
+}
+
 TEST_CASE_METHOD(ApplicationTestFixture,
                  "DisplayManager clears its own pointer when LVGL deletes the device",
                  "[application][display][indev]") {
@@ -587,6 +614,151 @@ TEST_CASE_METHOD(ApplicationTestFixture,
     lv_indev_delete(keyboard);
 
     CHECK(mgr.keyboard_input() == nullptr);
+}
+
+namespace {
+
+/// A DRM backend whose touch panel can come back after LVGL deleted it, as a
+/// USB controller does when it re-enumerates (prestonbrown/helixscreen#2069).
+class ReopeningPointerBackend : public MockDrmPointerBackend {
+  public:
+    lv_indev_t* reopen_input_pointer() override {
+        ++reopen_calls;
+        if (!device_present) {
+            return nullptr;
+        }
+        return create_input_pointer();
+    }
+    bool can_reopen_input_pointer() const override {
+        return true;
+    }
+
+    bool device_present = false;
+    int reopen_calls = 0;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "DisplayManager reopens the pointer once a deleted device comes back",
+                 "[application][display][indev][2069]") {
+    DisplayManager mgr;
+    auto backend_owner = std::make_unique<ReopeningPointerBackend>();
+    ReopeningPointerBackend* backend = backend_owner.get();
+    DisplayManagerTestAccess::set_backend(mgr, std::move(backend_owner));
+    DisplayManagerTestAccess::create_input_devices(mgr);
+    REQUIRE(mgr.pointer_input() != nullptr);
+    CHECK_FALSE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+
+    // lv_evdev deletes its own device when the controller drops off the bus.
+    lv_indev_delete(mgr.pointer_input());
+    REQUIRE(mgr.pointer_input() == nullptr);
+    REQUIRE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+
+    // Still re-enumerating: the retry keeps going.
+    DisplayManagerTestAccess::run_pointer_reopen_tick(mgr);
+    CHECK(backend->reopen_calls == 1);
+    CHECK(mgr.pointer_input() == nullptr);
+    CHECK(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+
+    backend->device_present = true;
+    DisplayManagerTestAccess::run_pointer_reopen_tick(mgr);
+    CHECK(backend->reopen_calls == 2);
+    lv_indev_t* reopened = mgr.pointer_input();
+    REQUIRE(reopened != nullptr);
+    CHECK_FALSE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+    // The new device gets init()'s pointer setup, sleep-aware wrapper included.
+    CHECK(DisplayManagerTestAccess::pointer_is_sleep_wrapped(mgr));
+    // create_input_devices() set a scroll throw of 25; LVGL's own default is 10.
+    CHECK(reopened->scroll_throw == 25);
+
+    // And it is watched like the first, so a second drop retries again.
+    lv_indev_delete(reopened);
+    CHECK(mgr.pointer_input() == nullptr);
+    CHECK(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+}
+
+namespace {
+
+/// A DRM backend whose USB touch panel enumerates only after the app starts.
+class LatePointerBackend : public ReopeningPointerBackend {
+  public:
+    lv_indev_t* create_input_pointer() override {
+        return device_present ? MockDrmPointerBackend::create_input_pointer() : nullptr;
+    }
+    lv_indev_t* reopen_input_pointer() override {
+        ++reopen_calls;
+        return device_present ? MockDrmPointerBackend::create_input_pointer() : nullptr;
+    }
+};
+
+} // namespace
+
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "DisplayManager adopts a touch panel that appears after startup",
+                 "[application][display][indev][2069]") {
+    DisplayManager mgr;
+    auto backend_owner = std::make_unique<LatePointerBackend>();
+    LatePointerBackend* backend = backend_owner.get();
+    DisplayManagerTestAccess::set_backend(mgr, std::move(backend_owner));
+    DisplayManagerTestAccess::create_input_devices(mgr);
+    REQUIRE(mgr.pointer_input() == nullptr);
+    REQUIRE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+
+    DisplayManagerTestAccess::run_pointer_reopen_tick(mgr);
+    CHECK(backend->reopen_calls == 1);
+    CHECK(mgr.pointer_input() == nullptr);
+
+    backend->device_present = true;
+    DisplayManagerTestAccess::run_pointer_reopen_tick(mgr);
+    lv_indev_t* adopted = mgr.pointer_input();
+    REQUIRE(adopted != nullptr);
+    CHECK_FALSE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+    CHECK(DisplayManagerTestAccess::pointer_is_sleep_wrapped(mgr));
+    CHECK(adopted->scroll_throw == 25);
+
+    lv_indev_delete(adopted);
+    if (mgr.keyboard_input()) {
+        lv_indev_delete(mgr.keyboard_input());
+    }
+}
+
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "DisplayManager arms no pointer retry on a backend that cannot reopen it",
+                 "[application][display][indev][2069]") {
+    DisplayManager mgr;
+    auto backend = std::make_unique<MockDrmPointerBackend>();
+    REQUIRE_FALSE(backend->can_reopen_input_pointer());
+    DisplayManagerTestAccess::set_backend(mgr, std::move(backend));
+    DisplayManagerTestAccess::create_input_devices(mgr);
+    REQUIRE(mgr.pointer_input() != nullptr);
+
+    lv_indev_delete(mgr.pointer_input());
+
+    CHECK(mgr.pointer_input() == nullptr);
+    CHECK_FALSE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+    if (mgr.keyboard_input()) {
+        lv_indev_delete(mgr.keyboard_input());
+    }
+}
+
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "DisplayManager does not retry a pointer deleted during shutdown",
+                 "[application][display][indev][2069]") {
+    DisplayManager mgr;
+    DisplayManagerTestAccess::set_backend(mgr, std::make_unique<ReopeningPointerBackend>());
+    DisplayManagerTestAccess::create_input_devices(mgr);
+    REQUIRE(mgr.pointer_input() != nullptr);
+
+    // lv_deinit() deletes every indev while the manager shuts down.
+    DisplayManagerTestAccess::set_shutting_down(mgr, true);
+    lv_indev_delete(mgr.pointer_input());
+
+    CHECK(mgr.pointer_input() == nullptr);
+    CHECK_FALSE(DisplayManagerTestAccess::pointer_reopen_pending(mgr));
+    if (mgr.keyboard_input()) {
+        lv_indev_delete(mgr.keyboard_input());
+    }
 }
 
 namespace {
@@ -678,6 +850,50 @@ TEST_CASE_METHOD(ApplicationTestFixture,
     lv_timer_delete(timer);
     lv_indev_delete(pointer_a);
     lv_indev_delete(pointer_b);
+}
+
+TEST_CASE_METHOD(ApplicationTestFixture,
+                 "DisplayManager's debug-touch timer runs at frame rate only while the "
+                 "setting is on",
+                 "[application][display][indev]") {
+    DisplayManager mgr;
+    lv_indev_t* pointer = lv_indev_create();
+    lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(pointer, live_pointer_a_read_cb);
+    DisplayManagerTestAccess::set_pointer(mgr, pointer);
+
+    struct InstanceGuard {
+        DisplayManager* prev = DisplayManager::instance();
+        ~InstanceGuard() {
+            DisplayManagerTestAccess::set_active_instance(prev);
+        }
+    } instance_guard;
+    DisplayManagerTestAccess::set_active_instance(&mgr);
+
+    struct DebugTouchesGuard {
+        bool prev = RuntimeConfig::debug_touches();
+        ~DebugTouchesGuard() {
+            RuntimeConfig::set_debug_touches(prev);
+        }
+    } debug_touches_guard;
+
+    RuntimeConfig::set_debug_touches(false);
+    lv_timer_t* timer = DisplayManagerTestAccess::install_debug_touch_timer(mgr);
+    REQUIRE(timer != nullptr);
+    CHECK(timer->period == helix::debug_touch_period_ms(false));
+
+    // The Settings toggle reaches the timer on its next tick, in both directions.
+    RuntimeConfig::set_debug_touches(true);
+    lv_indev_read(pointer);
+    DisplayManagerTestAccess::debug_touch_tick(timer);
+    CHECK(timer->period == helix::debug_touch_period_ms(true));
+
+    RuntimeConfig::set_debug_touches(false);
+    DisplayManagerTestAccess::debug_touch_tick(timer);
+    CHECK(timer->period == helix::debug_touch_period_ms(false));
+
+    lv_timer_delete(timer);
+    lv_indev_delete(pointer);
 }
 
 namespace {
@@ -935,4 +1151,61 @@ TEST_CASE_METHOD(ApplicationTestFixture,
 
     DisplayManagerTestAccess::set_display(mgr, nullptr);
     lv_display_set_rotation(disp, prev);
+}
+
+// ============================================================================
+// First-boot orientation
+// ============================================================================
+
+TEST_CASE("a first boot reports the board's panel mount it applied", "[application][display]") {
+    helix::test::ScopedBoard board(helix::board::Board::K1);
+    helix::ScopedEnv no_force("HELIX_FORCE_ROTATION_PROBE", nullptr);
+    helix::ScopedEnv no_env_rotation("HELIX_DISPLAY_ROTATION", nullptr);
+    // No saved rotation, as on a first boot; the singleton's display block is put back.
+    struct DisplayBlockGuard {
+        nlohmann::json& data = helix::ConfigTestAccess::data(*helix::Config::get_instance());
+        nlohmann::json saved = data.contains("display") ? data["display"] : nlohmann::json();
+        DisplayBlockGuard() {
+            data["display"] = nlohmann::json::object();
+        }
+        ~DisplayBlockGuard() {
+            if (saved.is_null()) {
+                data.erase("display");
+            } else {
+                data["display"] = saved;
+            }
+        }
+    } display_block;
+
+    DisplayManager::Config config;
+    config.first_boot_probe = true;
+    config.kernel_orientation = -1;
+
+    SECTION("the K1 panel: its mount, which Application saves instead of probing") {
+        DisplayManager mgr;
+        DisplayManagerTestAccess::set_size(mgr, 480, 800);
+        DisplayManagerTestAccess::apply_startup_rotation(mgr, config);
+        CHECK(mgr.first_boot_orientation() == 270);
+    }
+    SECTION("another framebuffer: nothing known, the probe runs") {
+        DisplayManager mgr;
+        DisplayManagerTestAccess::set_size(mgr, 800, 480);
+        DisplayManagerTestAccess::apply_startup_rotation(mgr, config);
+        CHECK(mgr.first_boot_orientation() == -1);
+    }
+    SECTION("a kernel panel_orientation is what the boot applied") {
+        config.kernel_orientation = 90;
+        config.rotation = 90;
+        DisplayManager mgr;
+        DisplayManagerTestAccess::set_size(mgr, 480, 800);
+        DisplayManagerTestAccess::apply_startup_rotation(mgr, config);
+        CHECK(mgr.first_boot_orientation() == 90);
+    }
+    SECTION("not a first boot: nothing to report") {
+        config.first_boot_probe = false;
+        DisplayManager mgr;
+        DisplayManagerTestAccess::set_size(mgr, 480, 800);
+        DisplayManagerTestAccess::apply_startup_rotation(mgr, config);
+        CHECK(mgr.first_boot_orientation() == -1);
+    }
 }

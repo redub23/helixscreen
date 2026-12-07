@@ -6,9 +6,9 @@
 #include "ams_backend.h"
 #include "ams_state.h"
 #include "app_globals.h"
-#include "observer_factory.h"
+#include "core/observer_factory.h"
+#include "core/static_subject_registry.h"
 #include "printer_state.h"
-#include "static_subject_registry.h"
 #include "system/crash_handler.h"
 
 #include <spdlog/spdlog.h>
@@ -46,7 +46,7 @@ void FilamentConsumptionTracker::start() {
     // Per-extruder filament_used_mm observers. These are dynamic subjects
     // ([L077]) and share one lifetime token so a single reset() in stop()
     // invalidates every observer before the subjects are deinit'd.
-    for (int idx = 0; idx < MAX_TRACKED_EXTRUDERS; ++idx) {
+    for (int idx = 0; idx < kMaxTrackedExtruders; ++idx) {
         auto* subj =
             printer.print_state().get_extruder_filament_used_subject(idx, extruder_lifetime_);
         if (!subj) {
@@ -79,14 +79,12 @@ void FilamentConsumptionTracker::start() {
     // Self-register with StaticSubjectRegistry so stop() runs as part of
     // deinit_all() in proper LIFO order. Because PrinterState registers
     // earlier (during SubjectInitializer::init_core_and_state() at app
-    // startup), our entry deinits FIRST — which means lv_observer_remove()
-    // sees live PrinterState subjects, the same ordering invariant that
-    // Application::shutdown()'s manual call was trying to provide. Closes
-    // #927: the manual shutdown call ran AFTER StaticPanelRegistry::
-    // destroy_all(), and intervening overlay teardown was apparently freeing
-    // our observer struct out from under us — under self-registration that
-    // window goes away because no other deinit step runs between
-    // FilamentConsumptionTracker::stop() and our observers' creation.
+    // startup), our entry deinits FIRST — which means lv_observer_delete()
+    // sees live PrinterState subjects (#927). Deinit running after
+    // StaticPanelRegistry::destroy_all() lets overlay teardown free our
+    // observer struct out from under us; self-registered, no other deinit step
+    // runs between FilamentConsumptionTracker::stop() and our observers'
+    // creation.
     StaticSubjectRegistry::instance().register_deinit(
         "FilamentConsumptionTracker", []() { FilamentConsumptionTracker::instance().stop(); });
 }
@@ -102,7 +100,7 @@ void FilamentConsumptionTracker::stop() {
 
     // [L077] Reset the lifetime FIRST so the weak_ptr inside each extruder
     // ObserverGuard expires before the guard's destructor runs — otherwise
-    // lv_observer_remove() may fire on a PrinterState subject that is about
+    // lv_observer_delete() may fire on a PrinterState subject that is about
     // to be deinit'd.
     extruder_lifetime_.reset();
     for (auto& o : extruder_obs_) {
@@ -163,6 +161,12 @@ void FilamentConsumptionTracker::unregister_sink(SinkHandle handle) {
     sinks_.erase(it);
 }
 
+void FilamentConsumptionTracker::flush_external_sink() {
+    if (external_sink_raw_) {
+        external_sink_raw_->flush();
+    }
+}
+
 void FilamentConsumptionTracker::on_print_state_changed(PrintJobState state) {
     auto* printer_mm = get_printer_state().print_state().get_print_filament_used_subject();
     const float mm = static_cast<float>(lv_subject_get_int(printer_mm));
@@ -221,9 +225,8 @@ void FilamentConsumptionTracker::on_filament_used_changed(int filament_mm) {
             sink->apply_delta(f_mm);
             continue;
         }
-        // SinkKind::AmsSlot
         auto* ams = static_cast<AmsSlotSink*>(sink.get());
-        AmsBackend* backend = AmsState::instance().get_backend(ams->backend_index());
+        AmsBackend* backend = ams->backend();
         if (!backend) {
             continue;
         }
@@ -231,7 +234,7 @@ void FilamentConsumptionTracker::on_filament_used_changed(int filament_mm) {
         // Skip if ANY extruder on this backend claims a slot mapping — the
         // per-extruder routing path owns this backend.
         bool has_mapping = false;
-        for (int e = 0; e < MAX_TRACKED_EXTRUDERS; ++e) {
+        for (int e = 0; e < kMaxTrackedExtruders; ++e) {
             if (backend->slot_for_extruder(e)) {
                 has_mapping = true;
                 break;
@@ -259,26 +262,19 @@ void FilamentConsumptionTracker::on_extruder_filament_used_changed(int extruder_
     }
     const float f_mm = static_cast<float>(mm);
 
-    // Find any backend that declares a slot mapping for this extruder and
-    // route the delta to the matching AmsSlotSink. A single extruder can map
-    // at most one slot per backend; multiple backends are independent. A slot
-    // mapped to an extruder Klipper never reports gets no delta here;
+    // When the backend declares a slot mapping for this extruder, route the
+    // delta to the matching AmsSlotSink. An extruder maps at most one slot. A
+    // slot mapped to an extruder Klipper never reports gets no delta here;
     // warn_unreported_extruder_mappings() names it at print start.
-    for (int b = 0; b < AmsState::instance().backend_count(); ++b) {
-        AmsBackend* backend = AmsState::instance().get_backend(b);
-        if (!backend) {
-            continue;
-        }
-        auto slot = backend->slot_for_extruder(extruder_idx);
-        if (!slot) {
-            continue;
-        }
+    AmsBackend* const backend = AmsState::instance().get_backend();
+    const auto slot = backend ? backend->slot_for_extruder(extruder_idx) : std::nullopt;
+    if (slot) {
         for (auto& sink : sinks_) {
             if (sink->kind() != SinkKind::AmsSlot) {
                 continue;
             }
             auto* ams = static_cast<AmsSlotSink*>(sink.get());
-            if (ams->backend_index() == b && ams->slot_index() == *slot) {
+            if (ams->backend() == backend && ams->slot_index() == *slot) {
                 ams->apply_delta(f_mm);
             }
         }
@@ -295,21 +291,17 @@ int FilamentConsumptionTracker::warn_unreported_extruder_mappings() {
         return 0;
     }
     int dead = 0;
-    for (int b = 0; b < AmsState::instance().backend_count(); ++b) {
-        AmsBackend* backend = AmsState::instance().get_backend(b);
-        if (!backend) {
-            continue;
-        }
-        for (int e = reported; e < MAX_TRACKED_EXTRUDERS; ++e) {
+    if (AmsBackend* backend = AmsState::instance().get_backend()) {
+        for (int e = reported; e < kMaxTrackedExtruders; ++e) {
             auto slot = backend->slot_for_extruder(e);
             if (!slot) {
                 continue;
             }
             ++dead;
-            spdlog::warn("[FilamentTracker] Backend {} maps slot {} to extruder{}, but Klipper "
+            spdlog::warn("[FilamentTracker] The backend maps slot {} to extruder{}, but Klipper "
                          "reports only {} extruder(s): that slot will not track consumption "
                          "this print",
-                         b, *slot, e, reported);
+                         *slot, e, reported);
         }
     }
     unreported_mappings_at_start_ = dead;

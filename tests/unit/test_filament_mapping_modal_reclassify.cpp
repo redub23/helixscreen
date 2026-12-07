@@ -18,10 +18,10 @@
  */
 
 #include "ui_filament_mapping_modal.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/filament_mapping_modal_test_access.h"
+#include "core/update_queue.h"
 
 #include <vector>
 
@@ -115,6 +115,30 @@ TEST_CASE_METHOD(MappingReclassifyFixture,
     CHECK(result[0].mapped_slot == 2);
     CHECK(result[0].material_mismatch);
     CHECK_FALSE(result[0].color_mismatch);
+}
+
+TEST_CASE_METHOD(MappingReclassifyFixture,
+                 "A row the user sets in the modal is marked as their pick",
+                 "[filament_mapping][modal][routing]") {
+    // Print start sends a remap only for a pick (or an auto color match), and a
+    // card refresh re-seeds every row that is not one. Unmarked, a lane chosen
+    // here would be thrown away on the next AMS update and never sent.
+    SECTION("a lane") {
+        FilamentMappingModal modal;
+        seed(modal);
+        REQUIRE(modal.show(test_screen()));
+        const auto result = pick(modal, {1, 0, false});
+        REQUIRE(result.size() == 1);
+        CHECK(result[0].user_picked);
+    }
+    SECTION("Auto") {
+        FilamentMappingModal modal;
+        seed(modal);
+        REQUIRE(modal.show(test_screen()));
+        const auto result = pick(modal, {-1, -1, true});
+        REQUIRE(result.size() == 1);
+        CHECK(result[0].user_picked);
+    }
 }
 
 TEST_CASE_METHOD(MappingReclassifyFixture, "Choosing auto leaves no pairing to warn about",

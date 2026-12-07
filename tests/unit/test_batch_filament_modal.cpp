@@ -3,16 +3,16 @@
 
 /**
  * @file test_batch_filament_modal.cpp
- * @brief Pure-logic tests for the batch filament picker modal
+ * @brief Pure-logic tests for the head picker modal
  *
- * The widget plumbing is LVGL-driven and covered by driving the mock; these
- * cases pin the two decisions that must hold regardless of the screen.
+ * Which rows it offers is decide_head_picker_rows() (test_filament_action_set.cpp);
+ * these cases pin the text and the batch sift.
  */
 
 #include "ui_batch_filament_modal.h"
 
-#include "ams_backend_snapmaker.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "ams_backend_mock.h"
+#include "lvgl.h"
 
 #include <optional>
 #include <string>
@@ -21,125 +21,7 @@
 #include "../catch_amalgamated.hpp"
 
 using helix::ui::BatchFilamentModal;
-
-namespace {
-/// Every lane holds filament; only heads 0 and 2 are loaded at the toolhead.
-/// This is the live rig state: four channels reporting filament_detected with
-/// two at load_finish and two at preload_finish.
-class DisagreeingBackend : public helix::AmsBackendSnapmaker {
-  public:
-    DisagreeingBackend() : helix::AmsBackendSnapmaker(nullptr, nullptr) {}
-
-    helix::AmsSystemInfo get_system_info() const override {
-        helix::AmsSystemInfo info;
-        info.total_slots = 4;
-        return info;
-    }
-    helix::SlotInfo get_slot_info(int slot_index) const override {
-        helix::SlotInfo slot;
-        slot.slot_index = slot_index;
-        slot.status = helix::SlotStatus::AVAILABLE; // lane has filament
-        return slot;
-    }
-    bool can_unload_from_toolhead(int slot_index) const override {
-        return slot_index == 0 || slot_index == 2;
-    }
-};
-} // namespace
-
-TEST_CASE("BatchFilamentModal head_can_act folds both inputs per direction", "[ams][batch]") {
-    using o = std::optional<bool>;
-
-    SECTION("unload needs the filament at the toolhead, presence is irrelevant") {
-        CHECK(BatchFilamentModal::head_can_act(o(true), o(false), false));
-        CHECK(BatchFilamentModal::head_can_act(o(true), o(), false));
-        CHECK_FALSE(BatchFilamentModal::head_can_act(o(false), o(true), false));
-        CHECK_FALSE(BatchFilamentModal::head_can_act(o(), o(true), false));
-    }
-    SECTION("load needs a fed lane and an empty toolhead") {
-        CHECK(BatchFilamentModal::head_can_act(o(false), o(true), true));
-        CHECK(BatchFilamentModal::head_can_act(o(false), o(), true)); // unpublished: permissive
-        CHECK_FALSE(BatchFilamentModal::head_can_act(o(false), o(false), true)); // empty lane
-        CHECK_FALSE(BatchFilamentModal::head_can_act(o(true), o(true), true));   // already loaded
-    }
-}
-
-TEST_CASE("BatchFilamentModal prefill ticks by direction", "[ams][batch]") {
-    using o = std::optional<bool>;
-    // head 0: loaded at its toolhead; head 1: empty lane; head 2: fed but not
-    // loaded, presence unpublished; head 3: loaded at its toolhead.
-    const std::vector<std::optional<bool>> at_toolhead{o(true), o(false), o(false), o(true)};
-    const std::vector<std::optional<bool>> lane_presence{o(true), o(false), o(), o(true)};
-
-    SECTION("unload ticks only heads with filament at the toolhead") {
-        REQUIRE(BatchFilamentModal::prefill_selection(at_toolhead, lane_presence, false) ==
-                std::vector<bool>{true, false, false, true});
-    }
-    SECTION("load ticks only fed lanes that are not at the toolhead") {
-        // The empty lane (head 1) is NOT loadable: feeding it is the no-op the
-        // firmware refuses. The unpublished presence (head 2) reads as fed.
-        REQUIRE(BatchFilamentModal::prefill_selection(at_toolhead, lane_presence, true) ==
-                std::vector<bool>{false, false, true, false});
-    }
-    SECTION("all feeders empty leaves Load with nothing to tick") {
-        REQUIRE(BatchFilamentModal::prefill_selection(
-                    std::vector<std::optional<bool>>{o(false), o(false)},
-                    std::vector<std::optional<bool>>{o(false), o(false)},
-                    true) == std::vector<bool>{false, false});
-    }
-    SECTION("no slots yields no ticks") {
-        REQUIRE(BatchFilamentModal::prefill_selection({}, {}, true).empty());
-        REQUIRE(BatchFilamentModal::prefill_selection({}, {}, false).empty());
-    }
-}
-
-TEST_CASE("BatchFilamentModal any head answers the direction", "[ams][batch]") {
-    using o = std::optional<bool>;
-    const std::vector<std::optional<bool>> at_toolhead{o(true), o(false), o(false), o(true)};
-    const std::vector<std::optional<bool>> lane_presence{o(true), o(false), o(), o(true)};
-
-    SECTION("unload: a head with filament at the toolhead is enough") {
-        REQUIRE(BatchFilamentModal::any_head_for_direction(at_toolhead, lane_presence, false));
-    }
-    SECTION("unload: no head at any toolhead is not") {
-        REQUIRE_FALSE(BatchFilamentModal::any_head_for_direction(
-            std::vector<std::optional<bool>>{o(false), o(false), o()},
-            std::vector<std::optional<bool>>{o(true), o(true), o()}, false));
-    }
-    SECTION("load: a fed lane away from the toolhead is enough") {
-        REQUIRE(BatchFilamentModal::any_head_for_direction(at_toolhead, lane_presence, true));
-    }
-    SECTION("load: every head already at the toolhead leaves nothing to load") {
-        REQUIRE_FALSE(BatchFilamentModal::any_head_for_direction(
-            std::vector<std::optional<bool>>{o(true), o(true)},
-            std::vector<std::optional<bool>>{o(true), o(true)}, true));
-    }
-    SECTION("load: every feeder empty leaves nothing to load") {
-        REQUIRE_FALSE(BatchFilamentModal::any_head_for_direction(
-            std::vector<std::optional<bool>>{o(false), o(false)},
-            std::vector<std::optional<bool>>{o(false), o(false)}, true));
-    }
-    SECTION("no slots answer neither direction") {
-        REQUIRE_FALSE(BatchFilamentModal::any_head_for_direction({}, {}, true));
-        REQUIRE_FALSE(BatchFilamentModal::any_head_for_direction({}, {}, false));
-    }
-}
-
-TEST_CASE("BatchFilamentModal collects toolhead state separately from lane presence",
-          "[ams][batch]") {
-    DisagreeingBackend backend;
-
-    const auto rows = BatchFilamentModal::collect_rows(backend);
-
-    REQUIRE(rows.slots.size() == 4);
-    CHECK(rows.lane_presence == std::vector<std::optional<bool>>{true, true, true, true});
-    CHECK(rows.at_toolhead == std::vector<std::optional<bool>>{true, false, true, false});
-
-    // The whole point: Unload pre-ticks the loaded heads, not every full lane.
-    CHECK(BatchFilamentModal::prefill_selection(rows.at_toolhead, rows.lane_presence,
-                                                /*for_load=*/false) ==
-          std::vector<bool>{true, false, true, false});
-}
+using helix::ui::HeadPickRow;
 
 TEST_CASE("BatchFilamentModal selected keys convert to slot indices", "[ams][batch]") {
     SECTION("keys in row order become slots") {
@@ -185,6 +67,42 @@ TEST_CASE("BatchFilamentModal row label names the lane contents", "[ams][batch]"
     }
 }
 
+TEST_CASE("BatchFilamentModal row status claims only what the sensor knows", "[ams][batch]") {
+    using helix::SlotInfo;
+    using helix::ui::LaneNoun;
+    SlotInfo pla;
+    pla.material = "PLA";
+
+    SECTION("at the toolhead reads loaded whatever the sensor says") {
+        REQUIRE(BatchFilamentModal::row_label(LaneNoun::Slot, 0, pla, std::nullopt, true) ==
+                std::string("Slot 1 (PLA - ") + lv_tr("loaded") + ")");
+    }
+    SECTION("sensor sees filament: ready to load") {
+        REQUIRE(BatchFilamentModal::row_label(LaneNoun::Slot, 0, pla, true, false) ==
+                std::string("Slot 1 (PLA - ") + lv_tr("ready to load") + ")");
+    }
+    SECTION("sensor sees none: the material and empty") {
+        REQUIRE(BatchFilamentModal::row_label(LaneNoun::Slot, 0, pla, false, false) ==
+                std::string("Slot 1 (PLA - ") + lv_tr("empty") + ")");
+    }
+    SECTION("no sensor: the material alone, no readiness claim") {
+        REQUIRE(BatchFilamentModal::row_label(LaneNoun::Slot, 0, pla, std::nullopt, false) ==
+                "Slot 1 (PLA)");
+    }
+    SECTION("no material and an empty sensor: Empty") {
+        REQUIRE(BatchFilamentModal::row_label(LaneNoun::Slot, 0, SlotInfo{}, false, false) ==
+                std::string("Slot 1 (") + lv_tr("Empty") + ")");
+    }
+}
+
+TEST_CASE("BatchFilamentModal offers All only when every row fits the cap", "[ams][batch]") {
+    CHECK(BatchFilamentModal::show_select_all(6, 0, false));
+    CHECK(BatchFilamentModal::show_select_all(6, 6, false));
+    CHECK_FALSE(BatchFilamentModal::show_select_all(6, 4, false));
+    CHECK_FALSE(BatchFilamentModal::show_select_all(1, 0, false));
+    CHECK_FALSE(BatchFilamentModal::show_select_all(6, 0, true));
+}
+
 TEST_CASE("BatchFilamentModal sifts eligible slots and names the first refusal", "[ams][batch]") {
     using E = helix::AmsBackend::FilamentOpEligibility;
     const std::vector<E> per_slot = {E::Eligible, E::Empty, E::Eligible, E::Busy};
@@ -206,4 +124,58 @@ TEST_CASE("BatchFilamentModal sifts eligible slots and names the first refusal",
         CHECK(sift.eligible == std::vector<int>{0});
         CHECK(sift.dropped == -1); // no reason exists for an undescribable slot
     }
+}
+
+TEST_CASE("Head picker row label names the head by its badge, its slot and why it is disabled",
+          "[ams][batch]") {
+    using helix::SlotInfo;
+    using helix::ui::LaneNoun;
+    const helix::AmsBackendMock backend(8);
+    BatchFilamentModal::HeadRowText text;
+    text.slot_noun = LaneNoun::Slot;
+    text.head = 1;
+    text.slot = 4;
+
+    SECTION("the slot is named only where asked") {
+        text.show_slot = true;
+        CHECK(BatchFilamentModal::head_row_label(backend, text) == "2 \u00b7 Slot 5");
+        text.show_slot = false;
+        CHECK(BatchFilamentModal::head_row_label(backend, text) == "2");
+    }
+    SECTION("contents follow, as on a lane row") {
+        text.info.material = "PLA";
+        text.at_toolhead = true;
+        CHECK(BatchFilamentModal::head_row_label(backend, text) ==
+              std::string("2 (PLA - ") + lv_tr("loaded") + ")");
+    }
+    SECTION("a disabled row says why instead of what it holds") {
+        text.info.material = "PLA";
+        text.show_slot = true;
+        text.reason = "Assign a slot first";
+        CHECK(BatchFilamentModal::head_row_label(backend, text) ==
+              "2 \u00b7 Slot 5 (Assign a slot first)");
+    }
+    SECTION("a row naming no slot is the head alone") {
+        text.slot = -1;
+        text.show_slot = true;
+        text.present = false;
+        CHECK(BatchFilamentModal::head_row_label(backend, text) == "2");
+    }
+}
+
+TEST_CASE("Head picker: a chosen lane row loads that lane alone", "[ams][batch]") {
+    // Head 0 offers two lanes; head 1 its own source. Keys name rows, so
+    // picking the second lane loads it and not its sibling.
+    std::vector<HeadPickRow> rows(3);
+    rows[0] = {.head = 0, .slot = 3, .enabled = true, .lane_choice = true};
+    rows[1] = {.head = 0, .slot = 4, .enabled = true, .lane_choice = true};
+    rows[2] = {.head = 1, .slot = 6, .enabled = true};
+    const auto chosen = BatchFilamentModal::chosen_rows(rows, {"1", "2"});
+    REQUIRE(chosen.size() == 2);
+    CHECK(chosen[0].slot == 4);
+    CHECK(chosen[1].slot == 6);
+    // Two lanes of one head never both run: the first picked stands.
+    const auto both = BatchFilamentModal::chosen_rows(rows, {"0", "1"});
+    REQUIRE(both.size() == 1);
+    CHECK(both[0].slot == 3);
 }

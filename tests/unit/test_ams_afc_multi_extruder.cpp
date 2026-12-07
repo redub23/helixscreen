@@ -13,7 +13,7 @@
  * the add-on source on a live BoxTurtle (v1.1.0-4-g2921371).
  *
  * So these tests exercise a shape production never receives. They are kept
- * because `parse_afc_state()` still parses `system` and that parse is genuine on
+ * because `apply_afc_state()` still parses `system` and that parse is genuine on
  * the webhook surface — it carries per-extruder `lane_loaded`, `lanes` and
  * `tool_stn` distances a bare name array cannot — and because it stays
  * authoritative whenever it IS present. But nothing in this file is evidence
@@ -21,10 +21,8 @@
  *
  * The counterpart is what matters: **test_afc_toolchanger_from_status.cpp**
  * drives the same behaviours from the flat top-level `AFC.extruders` array the
- * firmware actually sends. That file is where toolchanger coverage lives; when
- * `AFC_SELECT_TOOL` was dead on hardware (fixed in 6bcfb067b), every test in
- * THIS file was green. See prestonbrown/helixscreen#1200 and #1154 for the
- * fixture-fidelity class of bug.
+ * firmware actually sends. That file is where toolchanger coverage lives. See
+ * prestonbrown/helixscreen#1200 and #1154 for the fixture-fidelity class of bug.
  *
  * Test tags: [ams][afc][multi_extruder], plus [webhook] on the AFC.system tests
  * and [status] on the ones fed a real status frame.
@@ -43,9 +41,7 @@
 #include "hv/json.hpp"
 
 using namespace helix;
-// ============================================================================
 // Test helper for multi-extruder AFC parsing
-// ============================================================================
 
 namespace helix {
 
@@ -100,7 +96,7 @@ class AmsBackendAfcMultiExtruderHelper : public AmsBackendAfc {
             slot.global_index = i;
             slot.status = SlotStatus::AVAILABLE;
             slot.mapped_tool = i;
-            slot.color_rgb = AMS_DEFAULT_SLOT_COLOR;
+            slot.color_rgb = kAmsDefaultSlotColor;
             unit.slots.push_back(slot);
         }
 
@@ -159,9 +155,7 @@ class AmsBackendAfcMultiExtruderHelper : public AmsBackendAfc {
 };
 } // namespace helix
 
-// ============================================================================
 // AfcExtruderInfo struct tests
-// ============================================================================
 
 TEST_CASE("AfcExtruderInfo default construction", "[ams][afc][multi_extruder]") {
     AfcExtruderInfo info{};
@@ -184,9 +178,7 @@ TEST_CASE("AfcExtruderInfo construction with values", "[ams][afc][multi_extruder
     CHECK(info.available_lanes[1] == "lane2");
 }
 
-// ============================================================================
 // Single extruder (standard AFC, no toolchanger)
-// ============================================================================
 
 TEST_CASE("AFC single extruder: num_extruders defaults to 1", "[ams][afc][multi_extruder]") {
     AmsBackendAfcMultiExtruderHelper helper;
@@ -236,9 +228,7 @@ TEST_CASE("AFC.system webhook: single extruder carries its whole lane list",
     CHECK(ext.available_lanes == std::vector<std::string>{"lane1", "lane2", "lane3", "lane4"});
 }
 
-// ============================================================================
 // Multi-extruder (toolchanger with AFC)
-// ============================================================================
 
 TEST_CASE("AFC.system webhook: num_extruders=2 with two extruder entries",
           "[ams][afc][multi_extruder][webhook]") {
@@ -324,9 +314,7 @@ TEST_CASE("AFC.system webhook: lane_loaded can be empty (no filament loaded)",
     CHECK(extruders[1].lane_loaded.empty());
 }
 
-// ============================================================================
 // Lane-to-extruder mapping
-// ============================================================================
 
 TEST_CASE("AFC.system webhook: each extruder tracks its available lanes",
           "[ams][afc][multi_extruder][webhook]") {
@@ -351,9 +339,7 @@ TEST_CASE("AFC.system webhook: each extruder tracks its available lanes",
     CHECK(extruders[1].available_lanes[0] == "lane5");
 }
 
-// ============================================================================
 // Per-extruder bowden length device action
-// ============================================================================
 
 TEST_CASE("AFC single extruder: single bowden_length action", "[ams][afc][multi_extruder]") {
     AmsBackendAfcMultiExtruderHelper helper;
@@ -434,13 +420,13 @@ TEST_CASE("AFC.system webhook: bowden actions have correct labels",
 
     for (const auto& action : actions) {
         if (action.id == "bowden_T0") {
-            CHECK(action.label.find("T0") != std::string::npos);
+            CHECK(action.tool_index == 0);
             CHECK(action.section == "setup");
             CHECK(action.type == helix::printer::ActionType::SLIDER);
             CHECK(action.unit == "mm");
         }
         if (action.id == "bowden_T1") {
-            CHECK(action.label.find("T1") != std::string::npos);
+            CHECK(action.tool_index == 1);
             CHECK(action.section == "setup");
             CHECK(action.type == helix::printer::ActionType::SLIDER);
             CHECK(action.unit == "mm");
@@ -448,9 +434,7 @@ TEST_CASE("AFC.system webhook: bowden actions have correct labels",
     }
 }
 
-// ============================================================================
 // State update: extruder data updates on subsequent AFC state messages
-// ============================================================================
 
 TEST_CASE("AFC.system webhook: state updates replace extruder data",
           "[ams][afc][multi_extruder][webhook]") {
@@ -482,9 +466,7 @@ TEST_CASE("AFC.system webhook: state updates replace extruder data",
     CHECK(helper.get_extruders()[1].lane_loaded == "lane3");
 }
 
-// ============================================================================
 // Edge cases
-// ============================================================================
 
 // Status shape: a real frame with neither `system` nor `extruders`. This is what
 // a delta update looks like, and it must not disturb what discovery already

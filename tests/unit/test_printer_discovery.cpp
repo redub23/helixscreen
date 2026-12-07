@@ -20,7 +20,10 @@
 // This include will fail until the header is created - that's expected!
 #include "printer_discovery.h"
 
+#include <initializer_list>
 #include <json.hpp> // nlohmann/json from libhv
+#include <string>
+#include <vector>
 
 using json = nlohmann::json;
 using namespace helix;
@@ -126,6 +129,26 @@ TEST_CASE("PrinterDiscovery parses heaters - extruders and bed", "[printer_disco
         REQUIRE(hw.heaters().size() == 2);
         REQUIRE(std::find(hw.heaters().begin(), hw.heaters().end(), "extruder_stepper filament") ==
                 hw.heaters().end());
+    }
+
+    SECTION("Snapmaker U1: a module object sharing the extruder prefix is not a heater") {
+        // The U1's heater-shaped objects, in its objects/list order.
+        json objects = {"heaters",
+                        "heater_bed",
+                        "heater_fan power_fan",
+                        "heater_fan e0_nozzle_fan",
+                        "extruder_offset_calibration",
+                        "heater_fan e1_nozzle_fan",
+                        "heater_generic dragonbreath",
+                        "extruder",
+                        "extruder1",
+                        "extruder2",
+                        "extruder3"};
+        hw.parse_objects(objects);
+
+        REQUIRE(hw.heaters() == std::vector<std::string>{"heater_bed",
+                                                         "heater_generic dragonbreath", "extruder",
+                                                         "extruder1", "extruder2", "extruder3"});
     }
 }
 
@@ -759,14 +782,42 @@ TEST_CASE("PrinterDiscovery detects new AFC object types", "[printer_discovery][
     }
 }
 
-TEST_CASE("PrinterDiscovery detects Happy Hare MMU", "[printer_discovery]") {
-    PrinterDiscovery hw;
-
-    json objects = {"mmu", "extruder", "heater_bed"};
-    hw.parse_objects(objects);
-
-    REQUIRE(hw.has_mmu());
-    REQUIRE(hw.mmu_type() == AmsType::HAPPY_HARE);
+TEST_CASE("PrinterDiscovery picks the filament system from the object list",
+          "[printer_discovery][ams][ad5x_ifs][qidi_box]") {
+    // Happy Hare's [mmu] wins over the sensors and steppers other systems are
+    // recognised by; a plain runout sensor is no filament system at all.
+    struct Row {
+        const char* label;
+        std::vector<std::string> objects;
+        bool has_mmu;
+        AmsType type;
+    };
+    const Row rows[] = {
+        {"Happy Hare", {"mmu", "extruder", "heater_bed"}, true, AmsType::HAPPY_HARE},
+        {"a runout sensor without zmod sensors",
+         {"extruder", "heater_bed", "filament_switch_sensor runout_sensor"},
+         false,
+         AmsType::NONE},
+        {"Happy Hare over IFS port sensors",
+         {"mmu", "filament_switch_sensor _ifs_port_sensor_1"},
+         true,
+         AmsType::HAPPY_HARE},
+        {"Happy Hare over a QIDI Box",
+         {"mmu", "box_stepper slot0", "box_stepper slot1", "box_stepper slot2",
+          "box_stepper slot3"},
+         true,
+         AmsType::HAPPY_HARE},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.label) {
+            PrinterDiscovery hw;
+            hw.parse_objects(json(row.objects));
+            CHECK(hw.has_mmu() == row.has_mmu);
+            CHECK(hw.mmu_type() == row.type);
+            // The box is not counted when another system owns filament.
+            CHECK(hw.qidi_box_slot_count() == 0);
+        }
+    }
 }
 
 TEST_CASE("PrinterDiscovery parses Happy Hare mmu_encoder objects", "[printer_discovery]") {
@@ -1065,10 +1116,11 @@ TEST_CASE("PrinterDiscovery detects accelerometers from config keys", "[printer_
         REQUIRE(hw.has_accelerometer());
     }
 
-    SECTION("detects resonance_tester") {
+    SECTION("a bare resonance_tester names no accelerometer") {
         json config = {{"resonance_tester", json::object()}};
         hw.parse_config_keys(config);
-        REQUIRE(hw.has_accelerometer());
+        REQUIRE_FALSE(hw.has_accelerometer());
+        REQUIRE(hw.sections_of({helix::hw::ObjectKind::Accelerometer}).empty());
     }
 
     SECTION("detects lis3dh") {
@@ -1174,22 +1226,25 @@ TEST_CASE("PrinterDiscovery detects LED capability", "[printer_discovery]") {
     }
 }
 
-TEST_CASE("PrinterDiscovery detects firmware retraction", "[printer_discovery]") {
-    PrinterDiscovery hw;
-
-    json objects = {"extruder", "firmware_retraction"};
-    hw.parse_objects(objects);
-
-    REQUIRE(hw.has_firmware_retraction());
-}
-
-TEST_CASE("PrinterDiscovery detects timelapse plugin", "[printer_discovery]") {
-    PrinterDiscovery hw;
-
-    json objects = {"extruder", "timelapse"};
-    hw.parse_objects(objects);
-
-    REQUIRE(hw.has_timelapse());
+TEST_CASE("PrinterDiscovery reports a capability for its module object",
+          "[printer_discovery][capabilities]") {
+    struct Row {
+        const char* object;
+        bool (PrinterDiscovery::*has)() const;
+    };
+    const Row rows[] = {
+        {"firmware_retraction", &PrinterDiscovery::has_firmware_retraction},
+        {"timelapse", &PrinterDiscovery::has_timelapse},
+        {"screws_tilt_adjust", &PrinterDiscovery::has_screws_tilt},
+    };
+    for (const auto& row : rows) {
+        DYNAMIC_SECTION(row.object) {
+            PrinterDiscovery hw;
+            CHECK_FALSE((hw.*row.has)());
+            hw.parse_objects(json{"extruder", "heater_bed", row.object});
+            CHECK((hw.*row.has)());
+        }
+    }
 }
 
 TEST_CASE("PrinterDiscovery detects chamber heater and sensor", "[printer_discovery]") {
@@ -1542,6 +1597,102 @@ TEST_CASE("PrinterDiscovery chamber heater prefers heater_generic over temperatu
 // Clear/Reset Tests
 // ============================================================================
 
+namespace {
+PrinterDiscovery chamber_parse(std::initializer_list<std::string> objs) {
+    PrinterDiscovery d;
+    json arr = json::array();
+    for (const auto& o : objs)
+        arr.push_back(o);
+    d.parse_objects(arr);
+    return d;
+}
+
+// Object names spanning the keyword tiers, both penalties, case handling and
+// the separator rules (whitespace splits tokens, hyphen does not).
+const std::vector<std::string> kChamberKeywordNames = {
+    "chamber",          // 100 exact keyword
+    "ChAmBeR",          // 100 case-insensitive
+    "chamber_temp",     // 99 compound penalty
+    "my chamber",       // 99 whitespace-separated compound
+    "chamber-tvoc",     // 99 hyphen is not a separator: no air-quality penalty
+    "enclosure",        // 90
+    "enclosure_tvoc",   // 49 air-quality penalty
+    "cavity",           // 85
+    "cavity_pressure",  // 44
+    "box",              // 60 standalone token
+    "box_fan",          // 59
+    "box_gas",          // 19
+    "chamber_humidity", // 59
+};
+
+// Which of the two candidate object names a recorded full name kept.
+std::string picked_chamber_name(const std::string& full, const std::string& prefix,
+                                const std::string& first, const std::string& second) {
+    return full == prefix + first ? first : second;
+}
+} // namespace
+
+TEST_CASE("printer-native chamber wins over appliance name", "[chamber][discovery]") {
+    auto d =
+        chamber_parse({"heater_generic chamber", "heater_generic dragonbreath", "dragonbreath"});
+    CHECK(d.chamber_heater_name() == "heater_generic chamber");
+    CHECK(d.chamber_heater_backend_id() == "generic");
+    CHECK(d.chamber_diagnostics_object().empty());
+}
+
+TEST_CASE("keyword-matched chamber heater uses the generic backend", "[chamber][discovery]") {
+    auto d = chamber_parse({"heater_generic chamber_heater", "temperature_fan chamber_fan"});
+    CHECK(d.chamber_heater_name() == "heater_generic chamber_heater");
+    CHECK(d.chamber_heater_backend_id() == "generic");
+    CHECK(d.chamber_cooling_fan_name() == "temperature_fan chamber_fan");
+    auto none = chamber_parse({"heater_bed", "extruder"});
+    CHECK_FALSE(none.has_chamber_heater());
+    CHECK(none.chamber_heater_backend_id().empty());
+}
+
+TEST_CASE("all three chamber paths rank the same names identically", "[chamber][discovery]") {
+    for (const auto& first : kChamberKeywordNames) {
+        for (const auto& second : kChamberKeywordNames) {
+            if (first == second) {
+                continue;
+            }
+            auto heater = chamber_parse({"heater_generic " + first, "heater_generic " + second});
+            auto sensor =
+                chamber_parse({"temperature_sensor " + first, "temperature_sensor " + second});
+            auto fan = chamber_parse({"temperature_fan " + first, "temperature_fan " + second});
+            // Every path scores the object NAME with the same keyword rule, so
+            // the winner must be path-independent, including on equal scores,
+            // where all three keep whichever object was listed first.
+            std::string heater_pick =
+                picked_chamber_name(heater.chamber_heater_name(), "heater_generic ", first, second);
+            std::string sensor_pick = picked_chamber_name(sensor.chamber_sensor_name(),
+                                                          "temperature_sensor ", first, second);
+            std::string fan_pick = picked_chamber_name(fan.chamber_cooling_fan_name(),
+                                                       "temperature_fan ", first, second);
+            INFO("first=" << first << " second=" << second);
+            CHECK(heater_pick == sensor_pick);
+            CHECK(heater_pick == fan_pick);
+        }
+    }
+}
+
+TEST_CASE("sensor and cooling-fan paths score keywords only", "[chamber][discovery]") {
+    // No chamber keyword: never a sensor or cooling-fan candidate.
+    auto numbered_box = chamber_parse({"temperature_sensor box1_heater"});
+    CHECK_FALSE(numbered_box.has_chamber_sensor());
+    CHECK(numbered_box.chamber_sensor_name().empty());
+    CHECK(chamber_parse({"temperature_fan boxx"}).chamber_cooling_fan_name().empty());
+
+    // Appliance names are match()-only (heater slot). The sensor and
+    // cooling-fan slots are decided by keyword score alone, so an appliance
+    // name never claims them even though match() gives it 95.
+    CHECK_FALSE(chamber_parse({"temperature_sensor dragonbreath"}).has_chamber_sensor());
+    CHECK(chamber_parse({"temperature_fan panda_breath"}).chamber_cooling_fan_name().empty());
+
+    // A floored air-quality chamber sensor stays detectable.
+    CHECK(chamber_parse({"temperature_sensor chamber_humidity"}).has_chamber_sensor());
+}
+
 TEST_CASE("PrinterDiscovery clear resets all state", "[printer_discovery]") {
     PrinterDiscovery hw;
 
@@ -1549,12 +1700,18 @@ TEST_CASE("PrinterDiscovery clear resets all state", "[printer_discovery]") {
     json objects = {"extruder", "heater_bed",      "quad_gantry_level", "bed_mesh",
                     "probe",    "neopixel lights", "gcode_macro FOO"};
     hw.parse_objects(objects);
+    hw.parse_fit_limits(json{{"printer", {{"kinematics", "corexy"}}},
+                             {"stepper_x", {{"position_min", 0}, {"position_max", 120}}}});
 
     REQUIRE(hw.has_qgl());
     REQUIRE(hw.heaters().size() == 2);
+    REQUIRE(hw.fit_machine().has_value());
 
     // Clear should reset everything
     hw.clear();
+
+    // Another printer's limits would judge every file against the wrong travel.
+    REQUIRE_FALSE(hw.fit_machine().has_value());
 
     REQUIRE_FALSE(hw.has_qgl());
     REQUIRE_FALSE(hw.has_bed_mesh());
@@ -1622,16 +1779,6 @@ TEST_CASE("PrinterDiscovery handles full Voron 2.4 config", "[printer_discovery]
 // ============================================================================
 // NOTE: screws_tilt_adjust doesn't implement get_status() in Klipper,
 // so it typically won't appear in objects/list. Must detect from configfile.
-
-TEST_CASE("PrinterDiscovery detects screws_tilt_adjust from objects list", "[printer_discovery]") {
-    // Belt-and-suspenders: if a future Klipper version adds get_status(), this still works
-    PrinterDiscovery hw;
-
-    json objects = {"extruder", "heater_bed", "screws_tilt_adjust"};
-    hw.parse_objects(objects);
-
-    REQUIRE(hw.has_screws_tilt());
-}
 
 TEST_CASE("PrinterDiscovery detects screws_tilt_adjust from config keys", "[printer_discovery]") {
     PrinterDiscovery hw;
@@ -1733,32 +1880,6 @@ TEST_CASE("PrinterDiscovery detects native ZMOD IFS via motion sensor",
                       "filament_switch_sensor head_switch_sensor") != sensors.end());
 }
 
-TEST_CASE("PrinterDiscovery does not detect AD5X IFS without zmod sensors",
-          "[printer_discovery][ad5x_ifs]") {
-    helix::PrinterDiscovery discovery;
-    discovery.parse_objects(nlohmann::json::array({
-        "extruder",
-        "heater_bed",
-        "filament_switch_sensor runout_sensor",
-    }));
-
-    REQUIRE_FALSE(discovery.has_mmu());
-    REQUIRE(discovery.mmu_type() == AmsType::NONE);
-}
-
-TEST_CASE("PrinterDiscovery: Happy Hare takes priority over IFS sensors",
-          "[printer_discovery][ad5x_ifs]") {
-    helix::PrinterDiscovery discovery;
-    // Both MMU and IFS sensors present — MMU wins because it's detected first
-    discovery.parse_objects(nlohmann::json::array({
-        "mmu",
-        "filament_switch_sensor _ifs_port_sensor_1",
-    }));
-
-    REQUIRE(discovery.has_mmu());
-    REQUIRE(discovery.mmu_type() == AmsType::HAPPY_HARE);
-}
-
 // ==========================================================================
 // QIDI Box Detection
 // ==========================================================================
@@ -1837,26 +1958,6 @@ TEST_CASE("PrinterDiscovery counts QIDI Box slots from box_stepper objects",
         discovery.parse_objects(nlohmann::json::array({"extruder", "heater_bed"}));
         REQUIRE(discovery.qidi_box_slot_count() == 0);
     }
-}
-
-TEST_CASE("PrinterDiscovery: Happy Hare takes priority over QIDI Box",
-          "[printer_discovery][qidi_box]") {
-    // Happy Hare is a generic MMU and wins over hardware-specific backends
-    // (matches AD5X IFS priority semantics). If both objects appear in
-    // printer.objects.list, mmu_type() must be HAPPY_HARE.
-    helix::PrinterDiscovery discovery;
-    discovery.parse_objects(nlohmann::json::array({
-        "mmu",
-        "box_stepper slot0",
-        "box_stepper slot1",
-        "box_stepper slot2",
-        "box_stepper slot3",
-    }));
-
-    REQUIRE(discovery.has_mmu());
-    REQUIRE(discovery.mmu_type() == AmsType::HAPPY_HARE);
-    // QIDI slot counter must NOT increment when Happy Hare claims the slot.
-    REQUIRE(discovery.qidi_box_slot_count() == 0);
 }
 
 // ============================================================================
@@ -1944,13 +2045,51 @@ TEST_CASE("PrinterDiscovery: sensor toggle command follows a SET_FILAMENT_SENSOR
     }
 }
 
+TEST_CASE("PrinterDiscovery: a SCREWS_TILT_CALCULATE wrapper's builtin is recorded",
+          "[printer_discovery][screws_tilt]") {
+    helix::PrinterDiscovery discovery;
+    REQUIRE(discovery.screws_tilt_builtin().empty());
+
+    SECTION("no wrapper records nothing") {
+        CHECK_FALSE(discovery.parse_screws_tilt_builtin(
+            json{{"gcode_macro set_filament_sensor", {{"rename_existing", "_SFS"}}}}));
+        CHECK(discovery.screws_tilt_builtin().empty());
+    }
+
+    SECTION("a wrapper's rename_existing names the builtin, and clear() forgets it") {
+        REQUIRE(discovery.parse_screws_tilt_builtin(
+            json{{"gcode_macro screws_tilt_calculate",
+                  {{"rename_existing", "SCREWS_TILT_CALCULATE_BASE"}, {"gcode", "..."}}}}));
+        CHECK(discovery.screws_tilt_builtin() == "SCREWS_TILT_CALCULATE_BASE");
+
+        discovery.clear();
+        CHECK(discovery.screws_tilt_builtin().empty());
+    }
+
+    SECTION("a later configfile without the wrapper drops the builtin") {
+        REQUIRE(discovery.parse_screws_tilt_builtin(
+            json{{"gcode_macro screws_tilt_calculate",
+                  {{"rename_existing", "SCREWS_TILT_CALCULATE_BASE"}}}}));
+        CHECK_FALSE(discovery.parse_screws_tilt_builtin(json::object()));
+        CHECK(discovery.screws_tilt_builtin().empty());
+    }
+
+    SECTION("a wrapper with no usable rename_existing records nothing") {
+        CHECK_FALSE(discovery.parse_screws_tilt_builtin(
+            json{{"gcode_macro screws_tilt_calculate", {{"gcode", "..."}}}}));
+        CHECK_FALSE(discovery.parse_screws_tilt_builtin(
+            json{{"gcode_macro screws_tilt_calculate", {{"rename_existing", 3}}}}));
+        CHECK(discovery.screws_tilt_builtin().empty());
+    }
+}
+
 TEST_CASE("PrinterDiscovery: filament diameter comes from the extruder section",
           "[printer_discovery][filament_diameter]") {
     helix::PrinterDiscovery discovery;
     REQUIRE(discovery.filament_diameter_mm() == Catch::Approx(1.75f));
 
     SECTION("a 2.85 mm extruder is read") {
-        discovery.parse_filament_diameter(json{{"extruder", {{"filament_diameter", 2.85}}}});
+        discovery.parse_extruder_dimensions(json{{"extruder", {{"filament_diameter", 2.85}}}});
         CHECK(discovery.filament_diameter_mm() == Catch::Approx(2.85f));
 
         discovery.clear();
@@ -1958,9 +2097,9 @@ TEST_CASE("PrinterDiscovery: filament diameter comes from the extruder section",
     }
 
     SECTION("a missing, null or non-positive value keeps the default") {
-        discovery.parse_filament_diameter(json{{"heater_bed", {{"max_temp", 120}}}});
-        discovery.parse_filament_diameter(json{{"extruder", {{"filament_diameter", nullptr}}}});
-        discovery.parse_filament_diameter(json{{"extruder", {{"filament_diameter", 0}}}});
+        discovery.parse_extruder_dimensions(json{{"heater_bed", {{"max_temp", 120}}}});
+        discovery.parse_extruder_dimensions(json{{"extruder", {{"filament_diameter", nullptr}}}});
+        discovery.parse_extruder_dimensions(json{{"extruder", {{"filament_diameter", 0}}}});
         CHECK(discovery.filament_diameter_mm() == Catch::Approx(1.75f));
     }
 }
@@ -2074,19 +2213,100 @@ TEST_CASE("PrinterDiscovery: build volume rejects unusable payloads",
     }
 }
 
-TEST_CASE("temperature_sensor_objects adds every heater_generic to the sensors",
-          "[printer_discovery][heater_generic]") {
-    helix::PrinterDiscovery hw;
-    hw.parse_objects(json{"extruder", "heater_bed", "heater_generic chamber",
-                          "heater_generic filament_dryer", "temperature_sensor mcu_temp"});
+// ============================================================================
+// Stored classes: objects_of / sections_of / section / mcus
+// ============================================================================
 
-    const auto objects = helix::temperature_sensor_objects(hw);
-    auto has = [&](const char* name) {
-        return std::find(objects.begin(), objects.end(), name) != objects.end();
-    };
-    CHECK(has("temperature_sensor mcu_temp"));
-    CHECK(has("heater_generic chamber"));
-    CHECK(has("heater_generic filament_dryer"));
-    CHECK_FALSE(has("extruder"));
-    CHECK_FALSE(has("heater_bed"));
+TEST_CASE("PrinterDiscovery objects_of returns objects of the asked kinds in discovery order",
+          "[printer_discovery]") {
+    using helix::hw::ObjectKind;
+    PrinterDiscovery hw;
+    hw.parse_objects(json{"extruder", "temperature_sensor chamber", "fan",
+                          "temperature_fan exhaust", "temperature_sensor mcu_temp",
+                          "heater_generic bed2"});
+
+    CHECK(hw.objects_of({ObjectKind::TemperatureSensor}) ==
+          std::vector<std::string>{"temperature_sensor chamber", "temperature_sensor mcu_temp"});
+    CHECK(hw.objects_of({ObjectKind::TemperatureSensor, ObjectKind::TemperatureFan}) ==
+          std::vector<std::string>{"temperature_sensor chamber", "temperature_fan exhaust",
+                                   "temperature_sensor mcu_temp"});
+    CHECK(hw.objects_of({ObjectKind::Probe}).empty());
+}
+
+TEST_CASE("PrinterDiscovery sections_of and section read the classified config",
+          "[printer_discovery]") {
+    using helix::hw::ObjectKind;
+    PrinterDiscovery hw;
+    hw.parse_config_keys(json{{"adxl345", {{"cs_pin", "PA1"}}},
+                              {"lis2dw toolhead", json::object()},
+                              {"stepper_x", json::object()}});
+
+    CHECK(hw.sections_of({ObjectKind::Accelerometer}) ==
+          std::vector<std::string>{"adxl345", "lis2dw toolhead"});
+    REQUIRE(hw.section("adxl345") != nullptr);
+    CHECK((*hw.section("adxl345"))["cs_pin"] == "PA1");
+    CHECK(hw.section("not_a_section") == nullptr);
+}
+
+TEST_CASE("PrinterDiscovery mcus lists every MCU object", "[printer_discovery]") {
+    PrinterDiscovery hw;
+    hw.parse_objects(json{"mcu", "mcu toolhead", "temperature_sensor mcu_temp", "mcu_stuff"});
+    CHECK(hw.mcus() == std::vector<std::string>{"mcu", "mcu toolhead"});
+}
+
+TEST_CASE("PrinterDiscovery sensors include humidity chips", "[printer_discovery]") {
+    PrinterDiscovery hw;
+    hw.parse_objects(json{"temperature_sensor a", "aht20_f heater_box1", "bme280 enclosure"});
+    CHECK(hw.sensors() == std::vector<std::string>{"temperature_sensor a", "aht20_f heater_box1",
+                                                   "bme280 enclosure"});
+}
+
+TEST_CASE("PrinterDiscovery probe XY offset reads every probe kind's section",
+          "[printer_discovery][probe]") {
+    for (const char* name : {"load_cell_probe", "dockable_probe", "cartographer", "beacon"}) {
+        DYNAMIC_SECTION(name) {
+            PrinterDiscovery hw;
+            hw.parse_probe_xy_offset(json{{name, {{"x_offset", -12.0}, {"y_offset", 3.5}}}});
+            REQUIRE(hw.probe_xy_offset().has_value());
+            CHECK(hw.probe_xy_offset()->x == -12.0);
+            CHECK(hw.probe_xy_offset()->y == 3.5);
+        }
+    }
+}
+
+TEST_CASE("PrinterDiscovery reads stepper_z position_endstop only where Z homes on a switch",
+          "[printer_discovery][zoffset_strategy]") {
+    SECTION("Voron 2.4 or Klicky with a homing_override: a switch and a number") {
+        PrinterDiscovery hw;
+        hw.parse_z_position_endstop(
+            json{{"homing_override", {{"axes", "xyz"}}},
+                 {"stepper_z", {{"endstop_pin", "^PG10"}, {"position_endstop", 0.5}}}});
+        REQUIRE(hw.z_position_endstop().has_value());
+        CHECK(*hw.z_position_endstop() == Catch::Approx(0.5));
+    }
+    SECTION("0.0 is a legal endstop") {
+        PrinterDiscovery hw;
+        hw.parse_z_position_endstop(json{{"stepper_z", {{"position_endstop", 0.0}}}});
+        CHECK(hw.z_position_endstop().has_value());
+    }
+    SECTION("a probe as the virtual endstop reports none") {
+        PrinterDiscovery hw;
+        hw.parse_z_position_endstop(
+            json{{"stepper_z", {{"endstop_pin", "probe:z_virtual_endstop"}}}});
+        CHECK_FALSE(hw.z_position_endstop().has_value());
+        hw.parse_z_position_endstop(json{{"stepper_z", {{"position_endstop", nullptr}}}});
+        CHECK_FALSE(hw.z_position_endstop().has_value());
+    }
+    SECTION("a delta has no stepper_z") {
+        PrinterDiscovery hw;
+        hw.parse_z_position_endstop(json{{"stepper_a", {{"position_endstop", 300.0}}}});
+        CHECK_FALSE(hw.z_position_endstop().has_value());
+    }
+    SECTION("clear() forgets it") {
+        PrinterDiscovery hw;
+        hw.parse_z_position_endstop(json{{"stepper_z", {{"position_endstop", 235.0}}}});
+        REQUIRE(hw.z_position_endstop().has_value());
+        hw.clear();
+        CHECK_FALSE(hw.z_position_endstop().has_value());
+    }
 }

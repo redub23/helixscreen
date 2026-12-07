@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "subject_managed_panel.h"
 
 #include <lvgl/lvgl.h>
@@ -14,14 +14,14 @@
 #include <vector>
 
 // Forward declarations
-class IMoonrakerAPI;
 namespace helix {
+class IMoonrakerAPI;
 class PrinterState;
-}
+} // namespace helix
 
 /**
  * @file ui_print_light_timelapse.h
- * @brief Light and timelapse button controls extracted from PrintStatusPanel
+ * @brief Light and timelapse button controls of PrintStatusPanel
  *
  * Manages the light and timelapse toggle buttons on the print status panel:
  * - Light button: Toggles the chamber light and shows its state
@@ -45,8 +45,8 @@ class PrintLightTimelapseControls {
     /**
      * @brief Initialize subjects for XML binding
      *
-     * Registers light_button_icon, timelapse_button_icon, timelapse_button_label
-     * subjects and XML event callbacks.
+     * Registers the light_button_icon and timelapse_button_icon subjects and
+     * the light XML event callback.
      */
     void init_subjects();
 
@@ -61,9 +61,17 @@ class PrintLightTimelapseControls {
      * @brief Set the Moonraker API for sending commands
      * @param api Pointer to IMoonrakerAPI (can be nullptr for mock mode)
      */
-    void set_api(IMoonrakerAPI* api) {
+    void set_api(helix::IMoonrakerAPI* api) {
         api_ = api;
     }
+
+    /**
+     * @brief Follow the printer's global timelapse setting
+     *
+     * The button shows that setting, and a successful toggle writes it back here,
+     * so the button and the pre-print default cannot disagree.
+     */
+    void set_printer_state(helix::PrinterState& printer_state);
 
     /**
      * @brief Handle light button click
@@ -99,7 +107,8 @@ class PrintLightTimelapseControls {
     // === Dependencies ===
     //
 
-    IMoonrakerAPI* api_ = nullptr;
+    helix::IMoonrakerAPI* api_ = nullptr;
+    helix::PrinterState* printer_state_ = nullptr;
 
     //
     // === Subject Management ===
@@ -114,7 +123,7 @@ class PrintLightTimelapseControls {
 
     ObserverGuard led_state_observer_;
     ObserverGuard language_observer_;
-    lv_subject_t light_button_subject_{};
+    helix::Subject light_button_subject_{};
     char light_button_buf_[8] = "\xF3\xB0\x8C\xB6"; // MDI lightbulb_outline (off state)
 
     //
@@ -122,10 +131,9 @@ class PrintLightTimelapseControls {
     //
 
     bool timelapse_enabled_ = false;
-    lv_subject_t timelapse_button_subject_{};
-    lv_subject_t timelapse_label_subject_{};
+    ObserverGuard timelapse_enabled_observer_;
+    helix::Subject timelapse_button_subject_{};
     char timelapse_button_buf_[8] = ""; // MDI video/video-off icon
-    char timelapse_label_buf_[16] = "Off";
 
     helix::AsyncLifetimeGuard lifetime_;
 };

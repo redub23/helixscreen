@@ -5,6 +5,8 @@
 
 #include "lvgl/lvgl.h"
 
+#include <functional>
+
 /**
  * @file ui_panel_common.h
  * @brief Common helper utilities for panel setup to reduce boilerplate
@@ -14,13 +16,9 @@
  * - Content area padding (responsive vertical, fixed horizontal)
  * - Resize callback registration
  * - Standard back button event handlers
- *
- * These helpers eliminate 50-100 lines of repetitive code per panel.
  */
 
-// ============================================================================
 // HEADER BAR SETUP
-// ============================================================================
 
 /**
  * @brief Setup header bar with responsive height
@@ -35,9 +33,7 @@
  */
 lv_obj_t* ui_panel_setup_header(lv_obj_t* panel, lv_obj_t* parent_screen, const char* header_name);
 
-// ============================================================================
 // CONTENT PADDING SETUP
-// ============================================================================
 
 /**
  * @brief Setup responsive padding for content area
@@ -57,9 +53,7 @@ lv_obj_t* ui_panel_setup_header(lv_obj_t* panel, lv_obj_t* parent_screen, const 
 lv_obj_t* ui_panel_setup_content_padding(lv_obj_t* panel, lv_obj_t* parent_screen,
                                          const char* content_name);
 
-// ============================================================================
 // RESIZE CALLBACK SETUP
-// ============================================================================
 
 /**
  * @brief Context for panel resize callbacks
@@ -88,10 +82,9 @@ struct ui_panel_resize_context_t {
  */
 void ui_panel_setup_resize_callback(ui_panel_resize_context_t* context);
 
-// ============================================================================
 // OVERLAY PANEL SETUP (For panels using overlay_panel.xml wrapper)
-// ============================================================================
 
+namespace helix::ui {
 /**
  * @brief Create an XML component that is hidden for its whole construction
  *
@@ -105,7 +98,6 @@ void ui_panel_setup_resize_callback(ui_panel_resize_context_t* context);
  *
  * @return The component root, hidden and parented to @p parent, or nullptr
  */
-namespace helix::ui {
 lv_obj_t* create_xml_hidden(lv_obj_t* parent, const char* component, const char** attrs = nullptr);
 
 /**
@@ -117,10 +109,12 @@ lv_obj_t* create_xml_hidden(lv_obj_t* parent, const char* component, const char*
  * root invalidates every one of those sizes, most of the screen for a toast.
  * Laid out while hidden, only the final area is redrawn.
  *
+ * @param fill Runs on the root before the layout pass, for content that cannot
+ *             travel as a prop (user text set with set_row_label_text()).
  * @return The component root, visible and parented to @p parent, or nullptr
  */
-lv_obj_t* create_xml_laid_out(lv_obj_t* parent, const char* component,
-                              const char** attrs = nullptr);
+lv_obj_t* create_xml_laid_out(lv_obj_t* parent, const char* component, const char** attrs = nullptr,
+                              const std::function<void(lv_obj_t*)>& fill = {});
 } // namespace helix::ui
 
 /**
@@ -142,19 +136,3 @@ lv_obj_t* create_xml_laid_out(lv_obj_t* parent, const char* component,
 void ui_overlay_panel_setup_standard(lv_obj_t* panel, lv_obj_t* parent_screen,
                                      const char* header_name = "overlay_header",
                                      const char* content_name = "overlay_content");
-
-/**
- * @brief Wire action button in overlay panel header_bar
- *
- * Finds the action button within the header_bar and wires it to the provided
- * callback. Used for confirm/save/action buttons in overlay panels.
- *
- * @param panel Overlay panel root object
- * @param callback Event callback for button click
- * @param header_name Name of header_bar widget (default: "overlay_header")
- * @param user_data Optional user data to pass to callback (default: nullptr)
- * @return Pointer to action button if found, nullptr otherwise
- */
-lv_obj_t* ui_overlay_panel_wire_action_button(lv_obj_t* panel, lv_event_cb_t callback,
-                                              const char* header_name = "overlay_header",
-                                              void* user_data = nullptr);

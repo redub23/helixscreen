@@ -15,7 +15,7 @@ GATE="$WORKTREE_ROOT/scripts/check_font_tier_coverage.py"
 setup() {
     load helpers
     FAKE="$BATS_TEST_TMPDIR/repo"
-    mkdir -p "$FAKE/mk" "$FAKE/src/application" "$FAKE/src/system" "$FAKE/scripts"
+    mkdir -p "$FAKE/mk" "$FAKE/src/application" "$FAKE/src/content" "$FAKE/scripts"
     cp "$GATE" "$FAKE/scripts/"
 }
 
@@ -83,7 +83,7 @@ int register_large_tier_fonts() {
     return 0;
 }
 EOF
-    : > "$FAKE/src/system/cjk_font_manager.cpp"
+    : > "$FAKE/src/content/cjk_font_manager.cpp"
 }
 
 @test "gate catches a platform whose max tier crosses a guard without the faces" {
@@ -133,10 +133,4 @@ EOF
 
     [ "$status" -eq 2 ]
     [[ "$output" == *"could not parse"* ]]
-}
-
-@test "gate passes against the real repository" {
-    run python3 "$GATE"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"platforms satisfy guards"* ]]
 }

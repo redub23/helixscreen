@@ -8,7 +8,12 @@
 # still carrying the ctl server) surfaces for the first time on the tag.
 #
 # usage: scripts/release-gate.sh [fast] [heavy]      (default: both)
-#   fast   VERSION.txt has a CHANGELOG entry and is not tagged yet; installer bundles build
+#   fast   VERSION.txt has a CHANGELOG entry, is not tagged yet and agrees with RELEASE_CHANNEL
+#          (plain X.Y.Z needs stable, a suffixed version must not have it); the Play Store "What's
+#          new" generates (a stable version needs android/whatsnew/<version>.txt);
+#          installer bundles build;
+#          release-health prints the newest beta against stable in telemetry (informational,
+#          never fails; its table is in the step log; RELEASE_HEALTH=0 skips it)
 #   heavy  per target: the packaged docker cross build, `make release-<target>` (which
 #          asserts the binary's feature stamps), splash/watchdog present, no mock symbols
 #
@@ -45,7 +50,8 @@ step() {
         echo "  FAIL: $log" >&2
         grep -E 'error:|undefined reference|\*\*\* \[' "$log" | head -n 20 >&2 || tail -n 25 "$log" >&2
     fi
-    ROWS+=("$(printf '%-4s  %-24s %6ss  %s' "$status" "$name" $((SECONDS - t0)) "$log")")
+    LAST_SECS=$((SECONDS - t0))
+    ROWS+=("$(printf '%-4s  %-24s %6ss  %s' "$status" "$name" "$LAST_SECS" "$log")")
     [ "$status" = PASS ]
 }
 
@@ -58,6 +64,9 @@ check_version() {
     [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not MAJOR.MINOR.PATCH[-PRERELEASE]"; return 1; }
     grep -q "^## \[$v\] - " CHANGELOG.md || { echo "CHANGELOG.md has no '## [$v] - <date>' entry"; return 1; }
     grep -q "^\[$v\]: " CHANGELOG.md || { echo "CHANGELOG.md has no '[$v]:' compare link"; return 1; }
+    # Same rule release.yml applies to the tag: plain X.Y.Z needs RELEASE_CHANNEL=stable,
+    # a suffixed version must not have it.
+    scripts/release-channel.sh --tag "v$v" --field channel || return 1
     if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
         echo "tag v$v already exists: bump VERSION.txt first"
         return 1
@@ -87,14 +96,27 @@ check_binaries() {
 # A packaged build compiles the mock backends out (ENABLE_MOCKS=no).
 check_no_mocks() {
     local sym=build/$1/bin/helix-screen.sym hits
+    local pattern
+    pattern="$(dirname "${BASH_SOURCE[0]}")/mock_symbol_pattern.txt"
     [ -s "$sym" ] || { echo "$sym missing or empty"; return 1; }
-    hits=$(grep -cE 'Mock[A-Z_:]|[a-z]Mock\b|mock_internal' "$sym")
-    [ "$hits" -eq 0 ] || { grep -E 'Mock[A-Z_:]|[a-z]Mock\b|mock_internal' "$sym" | head -20; echo "$hits mock symbols"; return 1; }
+    hits=$(grep -cEf "$pattern" "$sym")
+    [ "$hits" -eq 0 ] || { grep -Ef "$pattern" "$sym" | head -20; echo "$hits mock symbols"; return 1; }
 }
 
 fast() {
     step version check_version
+    step whatsnew scripts/generate-whatsnew.sh "$LOGDIR/whatsnew.txt"
     step installer "$MAKE" --no-print-directory installer
+    if [ "${RELEASE_HEALTH:-1}" = 0 ]; then
+        skip release-health "RELEASE_HEALTH=0"
+    else
+        step release-health scripts/release-health.sh
+        warnings=$(grep -c '^WARN ' "$LOGDIR/release-health.log" || true)
+        if [ "${warnings:-0}" -gt 0 ]; then
+            noun=warnings; [ "$warnings" -eq 1 ] && noun=warning
+            ROWS[$((${#ROWS[@]} - 1))]="$(printf '%-4s  %-24s %6ss  %s' PASS "release-health ($warnings $noun)" "$LAST_SECS" "$LOGDIR/release-health.log")"
+        fi
+    fi
 }
 
 heavy() {

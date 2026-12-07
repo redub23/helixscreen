@@ -33,16 +33,26 @@ struct IdleInputs {
     bool host_resumed = false;   ///< The host powered the panel back on (Android).
     bool is_preview = false;     ///< The running screensaver is a settings preview.
     uint32_t preview_elapsed_ms = 0;
+    /// Someone is watching the screen through the remote screen server. Idle may dim and
+    /// start the screensaver, never sleep: a sleeping panel serves a black or frozen image.
+    bool remote_viewer = false;
+    /// remote_viewer became true this tick. Wakes a sleeping display, as a touch does.
+    bool remote_viewer_arrived = false;
+    /// A job took the machine this tick (the lifecycle left a state without a job). Wakes a
+    /// sleeping or dimmed display whatever sleep-while-printing says.
+    bool print_started = false;
 };
 
 struct IdleDecision {
     IdleAction action = IdleAction::None;
+    /// The sleep timeout has passed and only remote_viewer kept the display out of sleep.
+    bool sleep_held = false;
 };
 
 /// Activity means input within this many milliseconds.
-constexpr uint32_t IDLE_ACTIVITY_WINDOW_MS = 500;
+constexpr uint32_t kIdleActivityWindowMs = 500;
 /// A preview ignores activity this long, so the click that launched it cannot close it.
-constexpr uint32_t PREVIEW_GRACE_MS = 750;
+constexpr uint32_t kPreviewGraceMs = 750;
 
 inline IdleDecision decide_idle(const IdleInputs& in) {
     const uint32_t dim_timeout_ms =
@@ -50,41 +60,47 @@ inline IdleDecision decide_idle(const IdleInputs& in) {
     const uint32_t sleep_timeout_ms = (in.sleep_timeout_sec > 0)
                                           ? static_cast<uint32_t>(in.sleep_timeout_sec) * 1000U
                                           : UINT32_MAX;
-    const bool activity = in.inactive_ms < IDLE_ACTIVITY_WINDOW_MS;
+    const bool activity = in.inactive_ms < kIdleActivityWindowMs;
 
     if (in.state == IdleState::Sleeping) {
-        if (in.wake_requested || activity || in.host_resumed) {
+        if (in.wake_requested || activity || in.host_resumed || in.remote_viewer_arrived ||
+            in.print_started) {
             return {IdleAction::Wake};
         }
         return {IdleAction::None};
     }
 
+    const bool sleep_due = in.sleep_timeout_sec > 0 && in.inactive_ms >= sleep_timeout_ms;
+    const bool sleep_held = !in.inhibit_entry && sleep_due && in.remote_viewer;
+
     if (in.state == IdleState::Dimmed) {
         bool dismiss_on_activity = activity;
-        if (in.is_preview && in.preview_elapsed_ms < PREVIEW_GRACE_MS) {
+        if (in.is_preview && in.preview_elapsed_ms < kPreviewGraceMs) {
             dismiss_on_activity = false;
         }
-        if (in.wake_requested || dismiss_on_activity) {
+        if (in.wake_requested || dismiss_on_activity || in.print_started) {
             return {IdleAction::Wake};
         }
-        if (!in.inhibit_entry && in.sleep_timeout_sec > 0 && in.inactive_ms >= sleep_timeout_ms) {
+        if (!in.inhibit_entry && sleep_due && !in.remote_viewer) {
             return {IdleAction::Sleep};
         }
-        return {IdleAction::None};
+        return {IdleAction::None, sleep_held};
     }
 
     if (in.inhibit_entry) {
         return {IdleAction::None};
     }
-    if (in.sleep_timeout_sec > 0 && in.inactive_ms >= sleep_timeout_ms) {
+    if (sleep_due && !in.remote_viewer) {
         return {IdleAction::Sleep};
     }
-    if (in.dim_timeout_sec > 0 && in.inactive_ms >= dim_timeout_ms &&
-        (in.can_dim || in.has_screensaver)) {
+    // A sleep the viewer holds back dims instead, whatever the dim timeout says.
+    const bool dim_due = (in.dim_timeout_sec > 0 && in.inactive_ms >= dim_timeout_ms) || sleep_held;
+    if (dim_due && (in.can_dim || in.has_screensaver)) {
         return {(!in.saver_running && in.has_screensaver) ? IdleAction::StartSaver
-                                                          : IdleAction::Dim};
+                                                          : IdleAction::Dim,
+                sleep_held};
     }
-    return {IdleAction::None};
+    return {IdleAction::None, sleep_held};
 }
 
 /// Whether a wake shows the lock screen. A screensaver preview is user-initiated from
@@ -184,16 +200,20 @@ constexpr bool platform_is_android() {
  * @param use_hardware_blank   A hardware backlight blank is in use
  * @param can_power_off        Panel power-off is enabled AND a backend exists
  * @param sleep_timeout_sec    Configured Display Sleep timeout (0 = Never)
+ * @param host_never_sleeps    The host is configured never to power the panel off (an
+ *                             Android kiosk tablet). Host sleep would then freeze the
+ *                             last frame on a lit panel, so Android takes the overlay.
  */
 inline SleepMechanism select_sleep_mechanism(bool on_android, bool use_hardware_blank,
-                                             bool can_power_off, int sleep_timeout_sec) {
+                                             bool can_power_off, int sleep_timeout_sec,
+                                             bool host_never_sleeps = false) {
     if (use_hardware_blank) {
         return SleepMechanism::HardwareBlank;
     }
     if (can_power_off) {
         return SleepMechanism::PanelPowerOff;
     }
-    if (on_android && sleep_timeout_sec > 0) {
+    if (on_android && sleep_timeout_sec > 0 && !host_never_sleeps) {
         return SleepMechanism::HostSleep;
     }
     return SleepMechanism::SoftwareOverlay;
@@ -220,6 +240,25 @@ inline SleepMechanism select_sleep_mechanism(bool on_android, bool use_hardware_
 inline bool host_sleep_needs_wake(bool sleeping_via_host, int resume_seq_at_sleep,
                                   int resume_seq_now) {
     return sleeping_via_host && resume_seq_now != resume_seq_at_sleep;
+}
+
+/**
+ * @brief Whether LVGL deleting the touch pointer shows that panel power-off cannot
+ *        work on this panel (prestonbrown/helixscreen#2069). Pure.
+ *
+ * A panel whose touch controller is powered from the panel board drops it off
+ * the bus when the panel is powered down, and it comes back only when the panel
+ * is powered on. Touch is then the one wake path that cannot work. A pointer
+ * lost while asleep under panel power-off therefore wakes the display so the
+ * device can return, and the panel sleeps another way for the rest of the
+ * session, or every sleep would end the same way. That holds even when the user
+ * chose power-off through /display/panel_power_off: on this panel it cannot work.
+ *
+ * @param sleeping  The display is asleep
+ * @param mechanism How the current (or last) sleep cut the panel
+ */
+inline bool pointer_loss_ends_power_off(bool sleeping, SleepMechanism mechanism) {
+    return sleeping && mechanism == SleepMechanism::PanelPowerOff;
 }
 
 } // namespace helix

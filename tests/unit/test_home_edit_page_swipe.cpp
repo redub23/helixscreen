@@ -25,41 +25,52 @@
 
 #include "ui_breakpoint.h"
 #include "ui_carousel.h"
+#include "ui_context_menu.h"
 #include "ui_dialog.h"
+#include "ui_drag_surface.h"
 #include "ui_modal.h"
 #include "ui_nav_manager.h"
+#include "ui_obj_flags.h"
 #include "ui_panel_home.h"
-#include "ui_update_queue.h"
 #include "ui_utils.h"
 #include "ui_widget_catalog_overlay.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_fixtures.h"
+#include "../test_helpers/armed_timers.h"
 #include "../test_helpers/config_test_access.h"
 #include "../test_helpers/grid_edit_mode_test_access.h"
 #include "../test_helpers/home_panel_test_access.h"
+#include "../test_helpers/log_capture.h"
 #include "../test_helpers/mock_config_storage.h"
-#include "../test_helpers/scope_exit.h"
 #include "../test_helpers/scoped_animations_enabled.h"
 #include "../test_helpers/scoped_config_write_counter.h"
 #include "../test_helpers/scoped_pointer_indev.h"
+#include "../test_helpers/scoped_runtime_config.h"
 #include "../test_helpers/scoped_widget_factory.h"
+#include "../test_helpers/widget_in_tree.h"
+#include "../ui_test_utils.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/update_queue.h"
+#include "display_metrics.h"
 #include "display_settings_manager.h"
 #include "grid_edit_cross_page.h"
 #include "grid_edit_mode.h"
+#include "grid_edit_press_motion.h"
 #include "grid_layout.h"
 #include "home_edit_mode_test_helpers.h"
 #include "indev/lv_indev_private.h" // LV_INDEV_VECT_HIST_SIZE: no public accessor
 #include "lvgl_test_fixture.h"
 #include "misc/lv_event_private.h" // lv_event_dsc_t::filter: no public accessor
-#include "misc/lv_timer_private.h" // lv_timer_t::timer_cb, repeat_count: no public accessor
 #include "panel_widget.h"
 #include "panel_widget_config.h"
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
+#include "runtime_config.h"
+#include "scope_exit.h"
 #include "setting_group.h"
+#include "tap_lockout.h"
 #include "theme_manager.h"
 #include "xml_registration.h"
 
@@ -83,15 +94,15 @@ using helix_test::ScopedWidgetFactory;
 
 namespace {
 
-constexpr uint32_t READ_PERIOD_MS = ScopedPointerIndev::READ_PERIOD_MS;
-constexpr int CELL_TRACKS = helix::GridLayout::TRACKS_PER_CELL;
+constexpr uint32_t kReadPeriodMs = ScopedPointerIndev::kReadPeriodMs;
+constexpr int kCellTracks = helix::GridLayout::TRACKS_PER_CELL;
 
 bool is_hidden(lv_obj_t* obj) {
-    return lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return lv_obj_is_hidden(obj);
 }
 
 bool is_clickable(lv_obj_t* obj) {
-    return lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    return lv_obj_is_clickable(obj);
 }
 
 /// Installs a known "home" widget config and puts the prior one back however the
@@ -103,7 +114,7 @@ bool is_clickable(lv_obj_t* obj) {
 class ScopedHomeConfig {
   public:
     explicit ScopedHomeConfig(int populated_pages, int total_pages = 2,
-                              int temperature_colspan = CELL_TRACKS) {
+                              int temperature_colspan = kCellTracks) {
         auto* cfg = helix::Config::get_instance();
         const std::string key = cfg->df() + "panel_widgets/home";
         had_prior_ = cfg->exists(key);
@@ -116,10 +127,10 @@ class ScopedHomeConfig {
         // A different widget id: cross-page drag tests move 'temperature' and
         // must not trip over a same-id twin seeded on the second page.
         if (total_pages >= 2) {
-            pages.push_back(page_json("second", "fan", populated_pages >= 2, CELL_TRACKS));
+            pages.push_back(page_json("second", "fan", populated_pages >= 2, kCellTracks));
         }
         for (int extra = 2; extra < total_pages; ++extra) {
-            pages.push_back(page_json("extra", "clock", false, CELL_TRACKS));
+            pages.push_back(page_json("extra", "clock", false, kCellTracks));
         }
         // Load appends every registry widget the main page does not list, enabled
         // wherever the registry enables it by default, and population would then
@@ -170,7 +181,7 @@ class ScopedHomeConfig {
                                {"col", 0},
                                {"row", 0},
                                {"colspan", colspan},
-                               {"rowspan", CELL_TRACKS}});
+                               {"rowspan", kCellTracks}});
         }
         return {{"id", page_id}, {"widgets", widgets}};
     }
@@ -191,6 +202,12 @@ class ConfigurableTestWidget : public helix::PanelWidget {
     const char* id() const override {
         return "temperature";
     }
+    /// Counts the configure requests; false asks for no rebuild.
+    bool on_edit_configure() override {
+        ++configure_calls;
+        return false;
+    }
+    int configure_calls = 0;
 };
 
 /// The real widget catalog, for a case in which edit mode opens it: its XML
@@ -247,7 +264,7 @@ class ScopedWidgetCatalog {
     }
 
   private:
-    std::array<lv_obj_t*, UI_PANEL_COUNT> root_panels_{};
+    std::array<lv_obj_t*, kUiPanelCount> root_panels_{};
 };
 
 /// Registers the global HomePanel as navigation's Home panel for a scope, as the
@@ -268,13 +285,13 @@ class ScopedHomePanelInstance {
 
 /// The XML component every stand-in tile is created from: a plain object, not
 /// scrollable, so the only thing population gives a tile is its name and cell.
-constexpr const char* STAND_IN_COMPONENT = "edit_swipe_stand_in_widget";
+constexpr const char* kStandInComponent = "edit_swipe_stand_in_widget";
 
-/// A stand-in tile holding one button named FOCUS_CONTROL: a control of a class
+/// A stand-in tile holding one button named kFocusControl: a control of a class
 /// that joins the default input group as it is created and scrolls itself into
 /// view when it gains focus, as a real widget's buttons do.
-constexpr const char* FOCUSABLE_STAND_IN_COMPONENT = "edit_swipe_focusable_stand_in_widget";
-constexpr const char* FOCUS_CONTROL = "focus_control";
+constexpr const char* kFocusableStandInComponent = "edit_swipe_focusable_stand_in_widget";
+constexpr const char* kFocusControl = "focus_control";
 
 /// The widget population places for an id the home config names: its registry
 /// definition (spans, snap steps, resizability) is the real one, and its tile is
@@ -310,7 +327,7 @@ class StandInWidget : public helix::PanelWidget {
     const char* component_;
 };
 
-helix::WidgetFactory stand_in_factory(const char* component = STAND_IN_COMPONENT) {
+helix::WidgetFactory stand_in_factory(const char* component = kStandInComponent) {
     return [component](const std::string& id) -> std::unique_ptr<helix::PanelWidget> {
         return std::make_unique<StandInWidget>(id, component);
     };
@@ -359,7 +376,7 @@ class ScopedBadgeRecorder {
     }
 
     ~ScopedBadgeRecorder() {
-        lv_observer_remove(observer_);
+        lv_observer_delete(observer_);
     }
 
     ScopedBadgeRecorder(const ScopedBadgeRecorder&) = delete;
@@ -458,9 +475,16 @@ class EditHomeFixture : public LVGLTestFixture {
                     "A:ui_xml/components/home_page_container.xml") == LV_RESULT_OK);
         REQUIRE(lv_xml_register_component_from_file(
                     "A:ui_xml/components/home_next_page_slot.xml") == LV_RESULT_OK);
+        REQUIRE(lv_xml_register_component_from_file("A:ui_xml/tile_edit_callout.xml") ==
+                LV_RESULT_OK);
+        // The backdrop's dismiss callback, which the app registers at startup.
+        helix::ui::ContextMenu::register_shared_callbacks();
         REQUIRE(lv_xml_register_component_from_data(
-                    STAND_IN_COMPONENT, "<component><view extends=\"lv_obj\" scrollable=\"false\" "
-                                        "style_pad_all=\"0\"/></component>") == LV_RESULT_OK);
+                    kStandInComponent, "<component><view extends=\"lv_obj\" scrollable=\"false\" "
+                                       "style_pad_all=\"0\"/></component>") == LV_RESULT_OK);
+        // The edit session publishes the navbar's edit-mode and delete-page
+        // subjects, which live there; idempotent.
+        app_globals_init_subjects();
         // The panel's XML event callbacks, as the app registers them before any
         // of its XML is created; once per process.
         if (!panel().are_subjects_initialized()) {
@@ -471,15 +495,15 @@ class EditHomeFixture : public LVGLTestFixture {
         lv_obj_set_size(root_, LV_PCT(100), LV_PCT(100));
         lv_obj_set_style_pad_all(root_, 0, LV_PART_MAIN);
         lv_obj_set_style_border_width(root_, 0, LV_PART_MAIN);
-        lv_obj_remove_flag(root_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_scrollable(root_, false);
 
         lv_obj_t* host = lv_obj_create(root_);
         lv_obj_set_name(host, "carousel_host");
         lv_obj_set_size(host, LV_PCT(100), LV_PCT(100));
         lv_obj_set_style_pad_all(host, 0, LV_PART_MAIN);
         lv_obj_set_style_border_width(host, 0, LV_PART_MAIN);
-        lv_obj_remove_flag(host, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_remove_flag(host, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_set_clickable(host, false);
+        lv_obj_set_scrollable(host, false);
         for (const auto& handler : HomePanelTestAccess::grid_handlers()) {
             lv_obj_add_event_cb(host, handler.cb, handler.code, nullptr);
         }
@@ -514,7 +538,7 @@ class EditHomeFixture : public LVGLTestFixture {
     /// Seed the home widget config (see ScopedHomeConfig), then run the panel's
     /// carousel build on it.
     void build_home(int populated_pages = 2, int total_pages = 2,
-                    int temperature_colspan = CELL_TRACKS) {
+                    int temperature_colspan = kCellTracks) {
         REQUIRE_FALSE(home_config_.has_value());
         home_config_.emplace(populated_pages, total_pages, temperature_colspan);
         HomePanelTestAccess::build_carousel(panel());
@@ -527,7 +551,7 @@ class EditHomeFixture : public LVGLTestFixture {
     /// page 0, 'fan' on page 1 and 'clock' on page 2.
     void build_home_of_three_pages() {
         build_home(2, 3);
-        REQUIRE(config().place_entry("clock", 2, 0, 0, CELL_TRACKS, CELL_TRACKS) >= 0);
+        REQUIRE(config().place_entry("clock", 2, 0, 0, kCellTracks, kCellTracks) >= 0);
         repopulate();
         REQUIRE(HomePanelTestAccess::recount_populated_pages(panel()) == 3);
     }
@@ -536,11 +560,11 @@ class EditHomeFixture : public LVGLTestFixture {
         return get_global_home_panel();
     }
 
-    /// Register FOCUSABLE_STAND_IN_COMPONENT, for a ScopedWidgetFactory that
+    /// Register kFocusableStandInComponent, for a ScopedWidgetFactory that
     /// builds a widget holding a focusable control.
     static void register_focusable_stand_in() {
         REQUIRE(lv_xml_register_component_from_data(
-                    FOCUSABLE_STAND_IN_COMPONENT,
+                    kFocusableStandInComponent,
                     "<component><view extends=\"lv_obj\" scrollable=\"false\" style_pad_all=\"0\">"
                     "<lv_button name=\"focus_control\" width=\"50%\" height=\"50%\"/>"
                     "</view></component>") == LV_RESULT_OK);
@@ -629,8 +653,7 @@ class EditHomeFixture : public LVGLTestFixture {
     /// The carousel swipes: its scroll container scrolls horizontally.
     bool scroll_live() {
         lv_obj_t* scroll = scroller();
-        return lv_obj_has_flag(scroll, LV_OBJ_FLAG_SCROLLABLE) &&
-               lv_obj_get_scroll_dir(scroll) == LV_DIR_HOR;
+        return lv_obj_is_scrollable(scroll) && lv_obj_get_scroll_dir(scroll) == LV_DIR_HOR;
     }
 
     /// The swipe policy the panel last stated to the carousel.
@@ -697,20 +720,21 @@ class EditHomeFixture : public LVGLTestFixture {
         lv_obj_update_layout(root_);
     }
 
-    /// A point on page @p index that no named object covers: the middle of the
-    /// page's bottom-right cell.
+    /// A point on page @p index that no tile covers: the middle of the page's
+    /// bottom-right cell. Floating children (edit mode's event shield and
+    /// selection chrome) sit over the whole page by design and are skipped.
     lv_point_t empty_spot(int index) {
         lv_area_t content;
         const helix::CellMetrics m = page_metrics(index, &content);
         const lv_point_t spot{
             content.x2 -
-                static_cast<int>(helix::grid_track_extent(m.cell_w, m.gutter, CELL_TRACKS) / 2),
+                static_cast<int>(helix::grid_track_extent(m.cell_w, m.gutter, kCellTracks) / 2),
             content.y2 -
-                static_cast<int>(helix::grid_track_extent(m.cell_h, m.gutter, CELL_TRACKS) / 2)};
+                static_cast<int>(helix::grid_track_extent(m.cell_h, m.gutter, kCellTracks) / 2)};
         lv_obj_t* container = page(index);
         for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
             lv_obj_t* child = lv_obj_get_child(container, static_cast<int32_t>(i));
-            if (!lv_obj_get_name(child)) {
+            if (!lv_obj_get_name(child) || lv_obj_is_floating(child)) {
                 continue;
             }
             const lv_area_t area = area_of(child);
@@ -747,16 +771,16 @@ class EditHomeFixture : public LVGLTestFixture {
     /// that many reads before the lift: the snap carries no fling and lands on
     /// the nearest tile the carousel can scroll to.
     void swipe_toward_next_tile(lv_point_t start) {
-        constexpr int MOVES = 8;
-        const int32_t step = (2 * lv_obj_get_content_width(scroller()) / 3) / MOVES;
+        constexpr int kMoves = 8;
+        const int32_t step = (2 * lv_obj_get_content_width(scroller()) / 3) / kMoves;
         REQUIRE(step > 0);
         indev.press(start.x, start.y);
         int32_t x = start.x;
-        for (int i = 0; i < MOVES; ++i) {
+        for (int i = 0; i < kMoves; ++i) {
             x -= step;
             indev.move(x, start.y);
         }
-        indev.hold(LV_INDEV_VECT_HIST_SIZE * READ_PERIOD_MS);
+        indev.hold(LV_INDEV_VECT_HIST_SIZE * kReadPeriodMs);
         REQUIRE(lv_indev_get_scroll_obj(indev.indev()) == scroller());
         indev.release(x, start.y);
         settle();
@@ -843,12 +867,12 @@ class EditHomeFixture : public LVGLTestFixture {
     /// Pump virtual time, with deferred work and one-shot timers run, until no
     /// animation runs (a page slide, a scroll throw).
     void settle() {
-        constexpr uint32_t SETTLE_LIMIT_MS = 5000;
+        constexpr uint32_t kSettleLimitMs = 5000;
         uint32_t waited = 0;
         do {
-            process_lvgl(static_cast<int>(READ_PERIOD_MS));
-            waited += READ_PERIOD_MS;
-        } while (lv_anim_count_running() > 0 && waited < SETTLE_LIMIT_MS);
+            process_lvgl(static_cast<int>(kReadPeriodMs));
+            waited += kReadPeriodMs;
+        } while (lv_anim_count_running() > 0 && waited < kSettleLimitMs);
         REQUIRE(lv_anim_count_running() == 0);
     }
 
@@ -873,14 +897,13 @@ class EditHomeFixture : public LVGLTestFixture {
         lv_obj_t* shield = GridEditModeTestAccess::shield(grid());
         REQUIRE(shield != nullptr);
         // Before anything reads it: a shield the session outlived is freed.
-        REQUIRE(lv_obj_is_valid(shield));
+        REQUIRE(helix::test::widget_in_tree(shield));
         CHECK(lv_obj_get_parent(shield) == container);
-        lv_obj_t* selection_home =
-            GridEditModeTestAccess::dragging(grid()) ? drag_layer() : container;
+        lv_obj_t* selection_home = grid().is_dragging() ? drag_layer() : container;
         for (lv_obj_t* obj :
              {grid().selected_widget(), GridEditModeTestAccess::selection_overlay(grid())}) {
             if (obj) {
-                REQUIRE(lv_obj_is_valid(obj));
+                REQUIRE(helix::test::widget_in_tree(obj));
                 CHECK(lv_obj_get_parent(obj) == selection_home);
             }
         }
@@ -900,9 +923,53 @@ class EditHomeFixture : public LVGLTestFixture {
         REQUIRE(grid().selected_widget() == target);
     }
 
+    /// A tap on widget @p id, which must be the selection, then the tick the
+    /// callout its release asks for opens on.
+    void tap_selected(const char* id) {
+        lv_obj_t* target = widget_on(grid().page_index(), id);
+        REQUIRE(grid().selected_widget() == target);
+        const lv_point_t c = center_of(target);
+        indev.press(c.x, c.y);
+        indev.release(c.x, c.y);
+        process_lvgl(static_cast<int>(kReadPeriodMs));
+    }
+
+    /// Select widget @p id by a tap, then open its callout with a second tap.
+    void open_callout_by_taps(const char* id) {
+        select_by_tap(id);
+        CHECK_FALSE(grid().is_callout_open());
+        tap_selected(id);
+        REQUIRE(grid().is_callout_open());
+    }
+
+    /// The callout's object named @p name, wherever it is on screen.
+    static lv_obj_t* callout_part(const char* name) {
+        return lv_obj_find_by_name(lv_screen_active(), name);
+    }
+
+    /// A tap on the callout row @p name, past the rows' tap lockout. The row
+    /// acts inside the release; nothing deferred runs.
+    void tap_callout_row(const char* name) {
+        lv_obj_t* row = callout_part(name);
+        INFO("callout row " << name);
+        REQUIRE(row != nullptr);
+        lv_point_t r = center_of(row);
+        REQUIRE(lv_indev_search_obj(lv_screen_active(), &r) == row);
+        lv_tick_inc(helix::ui::TapLockout::kDefaultMs);
+        indev.press(r.x, r.y);
+        indev.release(r.x, r.y);
+    }
+
     /// Pointer travel from a press that crosses the drag threshold.
     static int past_drag_threshold() {
         return GridEditModeTestAccess::drag_threshold_px() + 1;
+    }
+
+    /// Move the armed press to (@p x, @p y), past the drag threshold, and keep
+    /// the finger down there until the lift window closes: a grab.
+    void pick_up(int x, int y) {
+        indev.move(x, y);
+        indev.hold(helix::kFlickLiftWindowMs + kReadPeriodMs);
     }
 
     /// The content area a page occupies with the carousel at rest: the carousel
@@ -954,19 +1021,9 @@ class EditHomeFixture : public LVGLTestFixture {
         return *entry;
     }
 
-    /// Timers of the edit session that can still fire: the session is their
-    /// user data, and they keep a callback and a run. A cancel neuters a timer
-    /// and leaves it linked until lv_timer_handler() runs, and the test pump
-    /// never deletes one.
+    /// Timers of the edit session that can still fire: the session is their user data.
     int armed_session_timer_count() {
-        int count = 0;
-        for (lv_timer_t* t = lv_timer_get_next(nullptr); t != nullptr; t = lv_timer_get_next(t)) {
-            if (lv_timer_get_user_data(t) == &grid() && t->timer_cb != nullptr &&
-                t->repeat_count != 0) {
-                ++count;
-            }
-        }
-        return count;
+        return helix::test::armed_timer_count(&grid());
     }
 
     /// Hold still on an empty spot of the session's page until the long press
@@ -1011,8 +1068,8 @@ class EditHomeFixture : public LVGLTestFixture {
         REQUIRE(grid().detect_resize_edge(x, y, wa) == helix::GridEditMode::ResizeEdge::Bottom);
         indev.grab(x, y);
         const helix::CellMetrics m = GridEditModeTestAccess::cell_metrics(grid());
-        const int cell_px = static_cast<int>(std::lround(CELL_TRACKS * (m.cell_h + m.gutter)));
-        indev.move(x, y + past_drag_threshold());
+        const int cell_px = static_cast<int>(std::lround(kCellTracks * (m.cell_h + m.gutter)));
+        pick_up(x, y + past_drag_threshold());
         REQUIRE(GridEditModeTestAccess::resizing(grid()));
         indev.move(x, y + cell_px);
         indev.release(x, y + cell_px);
@@ -1021,17 +1078,17 @@ class EditHomeFixture : public LVGLTestFixture {
     /// Hold a live drag's pointer at height @p y in the edge zone toward @p dir
     /// until the dwell flips a page and the slide settles. Returns the pointer.
     lv_point_t dwell_flip(int dir, int y) {
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        REQUIRE(grid().is_dragging());
         const lv_area_t frame = settled_page_area();
         const int zone = edge_zone_px();
         const lv_point_t pointer{dir > 0 ? frame.x2 - zone / 2 : frame.x1 + zone / 2, y};
         const int landing = grid().page_index() + dir;
         indev.move(pointer.x, pointer.y);
-        process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+        process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
         settle();
         REQUIRE(grid().page_index() == landing);
         REQUIRE(current_page() == landing);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        REQUIRE(grid().is_dragging());
         return pointer;
     }
 
@@ -1042,9 +1099,9 @@ class EditHomeFixture : public LVGLTestFixture {
         const lv_point_t c = center_of(widget);
         indev.grab(c.x, c.y);
         const int start_x = c.x + past_drag_threshold();
-        indev.move(start_x, c.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
-        const lv_point_t carried{start_x + tracks_px(CELL_TRACKS), c.y};
+        pick_up(start_x, c.y);
+        REQUIRE(grid().is_dragging());
+        const lv_point_t carried{start_x + tracks_px(kCellTracks), c.y};
         indev.move(carried.x, carried.y);
         REQUIRE(GridEditModeTestAccess::snap_preview(grid()) != nullptr);
         REQUIRE_FALSE(scroll_live());
@@ -1058,11 +1115,11 @@ class EditHomeFixture : public LVGLTestFixture {
     /// rebuild the end schedules lays it out.
     void check_ended_uncommitted(const helix::PanelWidgetEntry& origin) {
         CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
-        CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
+        CHECK_FALSE(grid().is_dragging());
         CHECK(GridEditModeTestAccess::snap_preview(grid()) == nullptr);
         CHECK(grid().selected_widget() == nullptr);
         CHECK(scroll_live());
-        CHECK_FALSE(lv_obj_has_flag(widget_on(0, origin.id.c_str()), LV_OBJ_FLAG_FLOATING));
+        CHECK_FALSE(lv_obj_is_floating(widget_on(0, origin.id.c_str())));
         const helix::PanelWidgetEntry now = entry_on_page(0, origin.id.c_str());
         CHECK(now.col == origin.col);
         CHECK(now.row == origin.row);
@@ -1084,8 +1141,8 @@ class EditHomeFixture : public LVGLTestFixture {
         REQUIRE(slot_container() != nullptr);
         const lv_point_t c = center_of(widget);
         indev.grab(c.x, c.y);
-        indev.move(c.x + past_drag_threshold(), c.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(c.x + past_drag_threshold(), c.y);
+        REQUIRE(grid().is_dragging());
 
         SlotDrag drag;
         drag.start = {c.x + past_drag_threshold(), c.y};
@@ -1093,7 +1150,7 @@ class EditHomeFixture : public LVGLTestFixture {
         int carousel_page = current_page();
         int session_page = grid().page_index();
         indev.move(drag.pointer.x, drag.pointer.y);
-        indev.hold(2 * helix::CROSS_PAGE_DWELL_MS, [&]() {
+        indev.hold(2 * helix::kCrossPageDwellMs, [&]() {
             if (current_page() != carousel_page) {
                 ++drag.carousel_flips;
                 carousel_page = current_page();
@@ -1105,7 +1162,7 @@ class EditHomeFixture : public LVGLTestFixture {
         });
         REQUIRE(grid().page_index() == page_count());
         REQUIRE(lv_anim_count_running() == 0);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        REQUIRE(grid().is_dragging());
         return drag;
     }
 
@@ -1117,8 +1174,8 @@ class EditHomeFixture : public LVGLTestFixture {
     SlotDrag drag_past_left_border(lv_obj_t* widget) {
         const lv_point_t c = center_of(widget);
         indev.grab(c.x, c.y);
-        indev.move(c.x - past_drag_threshold(), c.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(c.x - past_drag_threshold(), c.y);
+        REQUIRE(grid().is_dragging());
 
         SlotDrag drag;
         drag.start = {c.x - past_drag_threshold(), c.y};
@@ -1126,7 +1183,7 @@ class EditHomeFixture : public LVGLTestFixture {
         int carousel_page = current_page();
         int session_page = grid().page_index();
         indev.move(drag.pointer.x, drag.pointer.y);
-        indev.hold(2 * helix::CROSS_PAGE_DWELL_MS, [&]() {
+        indev.hold(2 * helix::kCrossPageDwellMs, [&]() {
             if (current_page() != carousel_page) {
                 ++drag.carousel_flips;
                 carousel_page = current_page();
@@ -1138,21 +1195,25 @@ class EditHomeFixture : public LVGLTestFixture {
         });
         REQUIRE(grid().page_index() == 0);
         REQUIRE(lv_anim_count_running() == 0);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        REQUIRE(grid().is_dragging());
         return drag;
     }
 };
 
 } // namespace
 
-TEST_CASE_METHOD(EditHomeFixture, "edit mode keeps the carousel swipeable with nothing selected",
-                 "[1638][edit-swipe][home][grid_edit]") {
+TEST_CASE_METHOD(EditHomeFixture,
+                 "edit mode keeps the carousel swipeable; outside it the paging arrows replace it",
+                 "[1638][1978][edit-swipe][home][grid_edit]") {
+    // Test mode builds the panel's paging arrows.
+    const bool arrows = GENERATE(false, true);
+    ScopedRuntimeConfig runtime_config;
+    get_runtime_config()->test_mode = arrows;
     build_home();
 
-    // Precondition: two real pages resolve the swipe policy to swiping, so the
-    // flag this case checks is one edit mode could take away.
+    // Two real pages page by swipe, unless the arrows are there to page them.
     REQUIRE(carousel_state()->real_page_count == 2);
-    REQUIRE(scroll_live());
+    CHECK(scroll_live() == !arrows);
 
     enter_edit_mode();
 
@@ -1160,11 +1221,17 @@ TEST_CASE_METHOD(EditHomeFixture, "edit mode keeps the carousel swipeable with n
     // empty-area drag can flip pages.
     CHECK(scroll_live());
     CHECK(swipe_policy() == CarouselSwipe::Auto);
+
+    panel().exit_grid_edit_mode();
+    CHECK(scroll_live() == !arrows);
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
                  "a single-page home swipes to the next-page slot's +, in edit mode or out of it",
-                 "[1638][edit-swipe][home][grid_edit]") {
+                 "[1638][1978][edit-swipe][home][grid_edit]") {
+    // Test mode builds the paging arrows, which a single page hides.
+    ScopedRuntimeConfig runtime_config;
+    get_runtime_config()->test_mode = GENERATE(false, true);
     build_home(1, 1);
 
     // The only page has the slot's + tile past it, so the strip swipes.
@@ -1200,7 +1267,14 @@ TEST_CASE_METHOD(EditHomeFixture, "leaving edit mode re-enables the carousel swi
     REQUIRE(GridEditModeTestAccess::press_armed(grid()));
     REQUIRE_FALSE(scroll_live());
 
-    panel().exit_grid_edit_mode();
+    // Either exit must release the held gesture, not leave the swipe dead until
+    // the next edit session.
+    SECTION("Done") {
+        panel().exit_grid_edit_mode();
+    }
+    SECTION("deactivation") {
+        panel().on_deactivating(DeactivateReason::NavigateAway);
+    }
     REQUIRE_FALSE(HomePanelTestAccess::edit_mode_active(panel()));
     CHECK(scroll_live());
     CHECK(swipe_policy() == CarouselSwipe::Auto);
@@ -1216,7 +1290,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     // created: the one population places on page 0.
     lv_obj_t* outside = lv_button_create(test_screen());
     ScopedWidgetFactory focusable_temperature{"temperature",
-                                              stand_in_factory(FOCUSABLE_STAND_IN_COMPONENT)};
+                                              stand_in_factory(kFocusableStandInComponent)};
     build_home();
     const int32_t tile_w = lv_obj_get_content_width(scroller());
     REQUIRE(tile_w > 0);
@@ -1224,12 +1298,12 @@ TEST_CASE_METHOD(EditHomeFixture,
     // A focused object that hides passes focus to the next in the group, as Done
     // does when leaving edit mode hides it.
     auto pass_focus_on_from_outside = [&]() {
-        lv_obj_t* control = lv_obj_find_by_name(widget_on(0, "temperature"), FOCUS_CONTROL);
+        lv_obj_t* control = lv_obj_find_by_name(widget_on(0, "temperature"), kFocusControl);
         REQUIRE(control != nullptr);
         REQUIRE(lv_obj_get_group(control) == group.get());
         lv_group_focus_obj(outside);
         REQUIRE(group.focused() == outside);
-        lv_obj_add_flag(outside, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(outside, true);
         REQUIRE(group.focused() == control);
     };
 
@@ -1303,9 +1377,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     enter_edit_mode();
     REQUIRE(scroll_live());
 
-    // The two-step grab: one press selects the widget, and a fresh press on the
-    // selected widget arms on its first PRESSING - the moment the lock must
-    // engage, before any movement could make LVGL adopt the scroll instead.
+    // A press on the widget arms on its first PRESSING - the moment the lock
+    // must engage, before any movement could make LVGL adopt the scroll instead.
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == widget);
@@ -1390,7 +1463,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == widget);
     REQUIRE(GridEditModeTestAccess::press_armed(grid()));
-    REQUIRE_FALSE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE_FALSE(grid().is_dragging());
     REQUIRE_FALSE(scroll_live());
 
     // The press is armed and not yet a drag when the indev resets.
@@ -1405,7 +1478,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     const lv_point_t spot = empty_spot(0);
     indev.prime(spot.x, spot.y);
     indev.move(spot.x, spot.y - past_drag_threshold());
-    CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
+    CHECK_FALSE(grid().is_dragging());
     CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
     CHECK(grid().selected_widget() == nullptr); // tapped empty
     CHECK(scroll_live());
@@ -1424,8 +1497,8 @@ TEST_CASE_METHOD(EditHomeFixture, "a press lost to a wait for release ends the d
     // Input waits for the lift: reads while the finger stays down reach no
     // handler, and the drag stays live until the lift.
     lv_indev_wait_release(indev.indev());
-    indev.move(pointer.x + tracks_px(CELL_TRACKS), pointer.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(pointer.x + tracks_px(kCellTracks), pointer.y);
+    REQUIRE(grid().is_dragging());
     REQUIRE_FALSE(scroll_live());
 
     // The lift sends PRESS_LOST to the press target in place of RELEASED.
@@ -1437,9 +1510,9 @@ TEST_CASE_METHOD(EditHomeFixture, "a press lost to a wait for release ends the d
 
 TEST_CASE_METHOD(EditHomeFixture, "a modal closed mid-drag ends the drag uncommitted",
                  "[1638][edit-swipe][home][grid_edit]") {
-    constexpr const char* MODAL_COMPONENT = "edit_swipe_test_modal";
+    constexpr const char* kModalComponent = "edit_swipe_test_modal";
     REQUIRE(lv_xml_register_component_from_data(
-                MODAL_COMPONENT,
+                kModalComponent,
                 "<component><view extends=\"lv_obj\" width=\"50%\" height=\"50%\"/></component>") ==
             LV_RESULT_OK);
     build_home();
@@ -1451,10 +1524,10 @@ TEST_CASE_METHOD(EditHomeFixture, "a modal closed mid-drag ends the drag uncommi
 
     // Opening a modal over the drag leaves it live: the press stays locked to
     // its target under the new backdrop.
-    lv_obj_t* dialog = Modal::show(MODAL_COMPONENT);
+    lv_obj_t* dialog = Modal::show(kModalComponent);
     REQUIRE(dialog != nullptr);
-    indev.move(pointer.x, pointer.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(pointer.x, pointer.y);
+    REQUIRE(grid().is_dragging());
 
     // Closing it resets input.
     Modal::hide(dialog);
@@ -1478,7 +1551,7 @@ TEST_CASE_METHOD(
     REQUIRE(lv_obj_get_parent(widget) == drag_layer());
 
     lv_indev_reset(nullptr, nullptr);
-    CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
+    CHECK_FALSE(grid().is_dragging());
     CHECK(grid().page_index() == 0);
     CHECK(lv_obj_get_parent(widget) == page(0));
     // The drag went home with the slot still in reach: the carousel is on
@@ -1493,7 +1566,7 @@ TEST_CASE_METHOD(
     // The rebuild the end scheduled laid the widget out on its page again.
     REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
     widget = widget_on(0, "temperature");
-    CHECK_FALSE(lv_obj_has_flag(widget, LV_OBJ_FLAG_FLOATING));
+    CHECK_FALSE(lv_obj_is_floating(widget));
     CHECK(lv_obj_get_child_by_name(slot_container(), "temperature") == nullptr);
     CHECK(current_page() == 0);
     CHECK(grid().page_index() == 0);
@@ -1518,15 +1591,15 @@ TEST_CASE_METHOD(EditHomeFixture, "a drag and its drop leave no timer of the edi
         indev.release(pointer.x, pointer.y);
         settle();
         // The drop committed, so the release ran its whole path.
-        REQUIRE(entry_on_page(0, "temperature").col == origin.col + CELL_TRACKS);
+        REQUIRE(entry_on_page(0, "temperature").col == origin.col + kCellTracks);
     }
     SECTION("a drop while the edge dwell counts") {
         // Grabbed at its center, the widget's majority stays inside the page
         // with the pointer in the edge zone.
         const lv_point_t c = center_of(widget);
         indev.grab(c.x, c.y);
-        indev.move(c.x + past_drag_threshold(), c.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(c.x + past_drag_threshold(), c.y);
+        REQUIRE(grid().is_dragging());
         const lv_point_t zone{frame.x2 - edge_zone_px() / 2, c.y};
         indev.move(zone.x, zone.y);
         REQUIRE(armed_session_timer_count() == 1);
@@ -1539,8 +1612,8 @@ TEST_CASE_METHOD(EditHomeFixture, "a drag and its drop leave no timer of the edi
         const int grab_x = wa.x1 + lv_area_get_width(&wa) * 3 / 10;
         const int y = (wa.y1 + wa.y2) / 2;
         indev.grab(grab_x, y);
-        indev.move(grab_x - past_drag_threshold(), y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(grab_x - past_drag_threshold(), y);
+        REQUIRE(grid().is_dragging());
         indev.move(frame.x2, y);
         REQUIRE(armed_session_timer_count() == 1);
         REQUIRE(grid().page_index() == 0);
@@ -1578,7 +1651,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(indev.indev()->pointer.act_obj == shield);
     indev.release(pointer.x, pointer.y);
     settle();
-    CHECK(entry_on_page(0, "temperature").col == origin.col + CELL_TRACKS);
+    CHECK(entry_on_page(0, "temperature").col == origin.col + kCellTracks);
 }
 
 TEST_CASE_METHOD(EditHomeFixture, "the event shield carries no callback into the edit session",
@@ -1616,19 +1689,19 @@ TEST_CASE_METHOD(EditHomeFixture,
     const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
     lv_point_t pointer = drag_one_cell(widget);
 
-    // Toast teardown resets this way; the test binary stubs ToastManager.
+    // Toast teardown resets input this way, scoped to the dying toast.
     lv_obj_t* other = lv_obj_create(test_screen());
-    lv_obj_add_flag(other, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(other, true);
     helix::ui::reset_input_within(other);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE(grid().is_dragging());
     REQUIRE_FALSE(scroll_live());
 
     // The drag carries on one more cell, and its release commits there.
-    pointer.x += tracks_px(CELL_TRACKS);
+    pointer.x += tracks_px(kCellTracks);
     indev.move(pointer.x, pointer.y);
     indev.release(pointer.x, pointer.y);
     settle();
-    CHECK(entry_on_page(0, "temperature").col == origin.col + 2 * CELL_TRACKS);
+    CHECK(entry_on_page(0, "temperature").col == origin.col + 2 * kCellTracks);
 }
 
 TEST_CASE_METHOD(EditHomeFixture, "leaving edit mode re-arms every page without rebuilding it",
@@ -1652,7 +1725,7 @@ TEST_CASE_METHOD(EditHomeFixture, "leaving edit mode re-arms every page without 
     CHECK(widget_on(1, "fan") == far_widget);
     CHECK(is_clickable(widget));
     CHECK(is_clickable(far_widget));
-    CHECK_FALSE(lv_obj_is_valid(shield));
+    CHECK_FALSE(helix::test::widget_in_tree(shield));
     // Every page's widgets get to re-apply interactivity the restore overwrote.
     for (lv_obj_t* tile : {widget, far_widget}) {
         auto* stand_in = static_cast<StandInWidget*>(lv_obj_get_user_data(tile));
@@ -1691,8 +1764,8 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     // The catalog's reset with defaults naming the same widgets: positions move,
     // the page's id list does not.
-    const int new_col = 2 * CELL_TRACKS;
-    REQUIRE(config().place_entry("temperature", 0, new_col, 0, CELL_TRACKS, CELL_TRACKS) >= 0);
+    const int new_col = 2 * kCellTracks;
+    REQUIRE(config().place_entry("temperature", 0, new_col, 0, kCellTracks, kCellTracks) >= 0);
     config().save();
     helix::PanelWidgetManager::instance().notify_config_changed("home");
     settle();
@@ -1748,7 +1821,7 @@ TEST_CASE_METHOD(EditHomeFixture,
         panel().on_deactivating(DeactivateReason::Rebuild);
     }
     SECTION("the edits settling") {
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
     }
     CHECK_FALSE(config().save_pending());
     CHECK(stored_home_col("temperature") == moved_col);
@@ -1813,16 +1886,16 @@ TEST_CASE_METHOD(EditHomeFixture, "a multi-frame resize commits and tears down i
     // The first frame crosses the drag threshold and starts the resize; the rest
     // carry the edge the remainder of the cell.
     const helix::CellMetrics m = GridEditModeTestAccess::cell_metrics(grid());
-    const int cell_px = static_cast<int>(std::lround(CELL_TRACKS * (m.cell_h + m.gutter)));
+    const int cell_px = static_cast<int>(std::lround(kCellTracks * (m.cell_h + m.gutter)));
     const int start_y = y + past_drag_threshold();
     REQUIRE(cell_px > start_y - y);
-    indev.move(x, start_y);
+    pick_up(x, start_y);
     REQUIRE(GridEditModeTestAccess::resizing(grid()));
     lv_obj_t* preview = GridEditModeTestAccess::resize_preview(grid());
     REQUIRE(preview != nullptr);
-    constexpr int FRAMES = 5;
-    for (int frame = 1; frame <= FRAMES; ++frame) {
-        indev.move(x, start_y + (y + cell_px - start_y) * frame / FRAMES);
+    constexpr int kFrames = 5;
+    for (int frame = 1; frame <= kFrames; ++frame) {
+        indev.move(x, start_y + (y + cell_px - start_y) * frame / kFrames);
     }
     REQUIRE(GridEditModeTestAccess::resizing(grid()));
 
@@ -1830,9 +1903,9 @@ TEST_CASE_METHOD(EditHomeFixture, "a multi-frame resize commits and tears down i
     settle();
 
     const auto committed = config().page_entries(0)[0];
-    CHECK(committed.rowspan == orig.rowspan + CELL_TRACKS); // one cell taller
+    CHECK(committed.rowspan == orig.rowspan + kCellTracks); // one cell taller
     CHECK(GridEditModeTestAccess::resize_preview(grid()) == nullptr);
-    CHECK_FALSE(lv_obj_is_valid(preview)); // nothing it drew is left
+    CHECK_FALSE(helix::test::widget_in_tree(preview)); // nothing it drew is left
     CHECK(GridEditModeTestAccess::snap_preview(grid()) == nullptr);
 
     // The resized tile keeps its tree: it moves to its new span, its widget
@@ -1858,7 +1931,7 @@ TEST_CASE_METHOD(EditHomeFixture, "a multi-frame drag commits its landing cell",
 
     // Two cells right of its origin: the widget follows the pointer from where
     // the drag starts, so a travel of that many track pitches lands it there.
-    const int expected_col = orig.col + 2 * CELL_TRACKS;
+    const int expected_col = orig.col + 2 * kCellTracks;
     const int travel = static_cast<int>(
         std::lround(track_pitch_px() * static_cast<float>(expected_col - orig.col)));
 
@@ -1866,11 +1939,11 @@ TEST_CASE_METHOD(EditHomeFixture, "a multi-frame drag commits its landing cell",
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == widget);
     const int start_x = c.x + past_drag_threshold();
-    indev.move(start_x, c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    constexpr int FRAMES = 6;
-    for (int frame = 1; frame <= FRAMES; ++frame) {
-        indev.move(start_x + travel * frame / FRAMES, c.y);
+    pick_up(start_x, c.y);
+    REQUIRE(grid().is_dragging());
+    constexpr int kFrames = 6;
+    for (int frame = 1; frame <= kFrames; ++frame) {
+        indev.move(start_x + travel * frame / kFrames, c.y);
     }
     REQUIRE(GridEditModeTestAccess::snap_col(grid()) == expected_col);
     indev.release(start_x + travel, c.y);
@@ -1896,22 +1969,22 @@ TEST_CASE_METHOD(EditHomeFixture,
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
-    // Two-step grab, then cross the threshold to arm the move-drag.
+    // Grab, then cross the threshold to start the move-drag.
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == widget);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // Hold the widget in the right edge zone: the dwell flips one page while the
     // drag survives, and the slide settles.
     const lv_area_t frame = settled_page_area();
     indev.move(frame.x2 - edge_zone_px() / 2, c.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     settle();
     CHECK(current_page() == 1);
     CHECK(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     check_session_on_screen();
     // The session is scoped to page 1 while the entry still lives on page 0:
     // the dragged widget's id resolves regardless, so its snap step holds.
@@ -1944,22 +2017,22 @@ TEST_CASE_METHOD(EditHomeFixture, "a drag that flips forth and back drops on the
 
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     const lv_area_t frame = settled_page_area();
     const int zone = edge_zone_px();
     // Flip right to page 1...
     indev.move(frame.x2 - zone / 2, c.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     settle();
     REQUIRE(current_page() == 1);
     // ...and back left to page 0.
     indev.move(frame.x1 + zone / 2, c.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     settle();
     REQUIRE(current_page() == 0);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     check_session_on_screen();
 
     indev.release(c.x, c.y);
@@ -1983,27 +2056,27 @@ TEST_CASE_METHOD(EditHomeFixture, "a move that empties a page removes it",
     const lv_point_t c = center_of(fan);
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == fan);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // Hold in the left edge zone past the dwell: the session flips to page 0
     // with the drag alive.
     const lv_area_t frame = settled_page_area();
     const int zone_x = frame.x1 + edge_zone_px() / 2;
     indev.move(zone_x, c.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     settle();
     REQUIRE(current_page() == 0);
     REQUIRE(grid().page_index() == 0);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE(grid().is_dragging());
 
     // Carry the widget clear of 'temperature' and drop it.
     const auto temperature = config().page_entries(0)[0];
     REQUIRE(temperature.id == "temperature");
     const int drop_x = (frame.x1 + frame.x2) / 2;
-    constexpr int FRAMES = 4;
-    for (int f = 1; f <= FRAMES; ++f) {
-        indev.move(zone_x + (drop_x - zone_x) * f / FRAMES, c.y);
+    constexpr int kFrames = 4;
+    for (int f = 1; f <= kFrames; ++f) {
+        indev.move(zone_x + (drop_x - zone_x) * f / kFrames, c.y);
     }
     const int snap_col = GridEditModeTestAccess::snap_col(grid());
     const int snap_row = GridEditModeTestAccess::snap_row(grid());
@@ -2033,7 +2106,7 @@ TEST_CASE_METHOD(EditHomeFixture,
                  "[1638][1503][edit-swipe][home][grid_edit]") {
     build_home();
     // 'fan' one cell right of 'temperature' on page 0, where the drag aims.
-    REQUIRE(config().place_entry("fan", 0, CELL_TRACKS, 0, CELL_TRACKS, CELL_TRACKS) >= 0);
+    REQUIRE(config().place_entry("fan", 0, kCellTracks, 0, kCellTracks, kCellTracks) >= 0);
     repopulate();
     lv_obj_t* temperature = widget_on(0, "temperature");
     widget_on(0, "fan");
@@ -2044,11 +2117,11 @@ TEST_CASE_METHOD(EditHomeFixture,
     const lv_point_t c = center_of(temperature);
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == temperature);
-    const lv_point_t drop{c.x + past_drag_threshold() + tracks_px(CELL_TRACKS), c.y};
+    const lv_point_t drop{c.x + past_drag_threshold() + tracks_px(kCellTracks), c.y};
 
     SECTION("carried in one read") {
-        indev.move(c.x + past_drag_threshold(), c.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(c.x + past_drag_threshold(), c.y);
+        REQUIRE(grid().is_dragging());
         indev.move(drop.x, drop.y);
     }
     SECTION("carried no further than the scroll limit per read") {
@@ -2059,8 +2132,8 @@ TEST_CASE_METHOD(EditHomeFixture,
         for (int x = c.x + step; x < drop.x; x += step) {
             indev.move(x, c.y);
         }
-        indev.move(drop.x, drop.y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(drop.x, drop.y);
+        REQUIRE(grid().is_dragging());
         REQUIRE_FALSE(lv_indev_get_press_moved(indev.indev()));
     }
 
@@ -2086,21 +2159,21 @@ TEST_CASE_METHOD(EditHomeFixture,
     build_home();
     // A two-cell 'fan' one cell right of 'temperature': swapped, it would span
     // the cell 'temperature' lands on.
-    REQUIRE(config().place_entry("fan", 0, CELL_TRACKS, 0, 2 * CELL_TRACKS, CELL_TRACKS) >= 0);
+    REQUIRE(config().place_entry("fan", 0, kCellTracks, 0, 2 * kCellTracks, kCellTracks) >= 0);
     repopulate();
     lv_obj_t* temperature = widget_on(0, "temperature");
     widget_on(0, "fan");
     enter_edit_mode();
     const helix::PanelWidgetEntry temperature_before = entry_on_page(0, "temperature");
     const helix::PanelWidgetEntry fan_before = entry_on_page(0, "fan");
-    REQUIRE(fan_before.colspan == 2 * CELL_TRACKS);
+    REQUIRE(fan_before.colspan == 2 * kCellTracks);
 
     const lv_point_t c = center_of(temperature);
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == temperature);
-    const lv_point_t drop{c.x + past_drag_threshold() + tracks_px(CELL_TRACKS), c.y};
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    const lv_point_t drop{c.x + past_drag_threshold() + tracks_px(kCellTracks), c.y};
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
     indev.move(drop.x, drop.y);
     REQUIRE(GridEditModeTestAccess::snap_col(grid()) == fan_before.col);
     REQUIRE(GridEditModeTestAccess::snap_row(grid()) == fan_before.row);
@@ -2120,7 +2193,7 @@ TEST_CASE_METHOD(EditHomeFixture,
                  "a tap on a widget inside the selected widget's grab band selects it",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
-    REQUIRE(config().place_entry("fan", 0, CELL_TRACKS, 0, CELL_TRACKS, CELL_TRACKS) >= 0);
+    REQUIRE(config().place_entry("fan", 0, kCellTracks, 0, kCellTracks, kCellTracks) >= 0);
     repopulate();
     lv_obj_t* temperature = widget_on(0, "temperature");
     lv_obj_t* fan = widget_on(0, "fan");
@@ -2144,94 +2217,597 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(grid().selected_widget() == fan);
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "a press that cannot arm selects only where it lands",
+TEST_CASE_METHOD(EditHomeFixture, "a press on empty grid leaves the swipe to the carousel",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
-    // 'fan' one cell below 'temperature' on page 0: a finger sliding between
-    // them travels across the swipe axis, where the carousel cannot take the
-    // gesture from the grid handlers.
-    REQUIRE(config().place_entry("fan", 0, 0, CELL_TRACKS, CELL_TRACKS, CELL_TRACKS) >= 0);
-    repopulate();
-    lv_obj_t* temperature = widget_on(0, "temperature");
-    lv_obj_t* fan = widget_on(0, "fan");
-    const lv_point_t t = center_of(temperature);
-    const lv_point_t f = center_of(fan);
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget);
+    indev.prime(c.x, c.y);
+    indev.release(c.x, c.y);
+    REQUIRE(grid().selected_widget() == widget);
 
-    SECTION("a press on an unselected widget") {
-        enter_edit_mode();
-        indev.press(t.x, t.y);
-        REQUIRE(grid().selected_widget() == temperature);
-    }
-    SECTION("the hold that enters edit mode") {
-        indev.press(t.x, t.y);
-        indev.hold(indev.long_press_hold_ms());
-        REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
-        REQUIRE(grid().selected_widget() == temperature);
-    }
-    REQUIRE_FALSE(GridEditModeTestAccess::press_armed(grid()));
-
-    // The finger slides onto 'fan' and rests there for another read.
-    REQUIRE_FALSE(GridEditModeTestAccess::press_owns_widget(grid(), f, area_of(temperature)));
-    indev.move(f.x, f.y);
-    indev.move(f.x, f.y);
-    REQUIRE(lv_indev_get_scroll_obj(indev.indev()) == nullptr);
-    CHECK(grid().selected_widget() == temperature);
+    // Empty grid deselects on the press and never holds the swipe, however
+    // slowly the finger then moves.
+    const lv_point_t spot = empty_spot(0);
+    indev.press(spot.x, spot.y);
+    CHECK(grid().selected_widget() == nullptr);
     CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
-    indev.release(f.x, f.y);
+    CHECK(scroll_live());
+    indev.settle_press();
+    const int x = spot.x - past_drag_threshold();
+    indev.move(x, spot.y);
+    CHECK(lv_indev_get_scroll_obj(indev.indev()) == scroller());
+    CHECK_FALSE(grid().is_dragging());
+    indev.release(x, spot.y);
+    settle();
 }
 
-TEST_CASE_METHOD(EditHomeFixture,
-                 "a continuous press that selects mid-gesture stays a swipe, not a grab",
+TEST_CASE_METHOD(EditHomeFixture, "a flick that starts on a widget turns the page on its lift",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget);
+
+    SECTION("an unselected widget stays unselected") {}
+    SECTION("a selected widget is not dragged") {
+        indev.prime(c.x, c.y);
+        indev.release(c.x, c.y);
+        REQUIRE(grid().selected_widget() == widget);
+    }
+    lv_obj_t* const selected_before = grid().selected_widget();
+
+    // A recorded flick's shape: the finger rests on the tile a read, crosses
+    // the threshold leftward in the next, and lifts in the one after.
+    indev.press(c.x, c.y);
+    indev.hold(kReadPeriodMs);
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
+    const int x = c.x - 2 * past_drag_threshold();
+    indev.move(x, c.y);
+    // Down past the threshold, the press waits for its lift and holds the page.
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
+    CHECK_FALSE(grid().is_dragging());
+    CHECK(grid().selected_widget() == selected_before);
+    CHECK_FALSE(scroll_live());
+
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(x, c.y);
+    CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
+    CHECK_FALSE(grid().is_dragging());
+    settle();
+    CHECK(current_page() == 1);
+    CHECK(grid().page_index() == 1);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a drag on the page a flick turned to picks up its widget",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home(); // 'temperature' on page 0, 'fan' on page 1
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    const lv_point_t c = center_of(temperature);
+    indev.press(c.x, c.y);
+    indev.hold(kReadPeriodMs);
+    const int x = c.x - 2 * past_drag_threshold();
+    indev.move(x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(x, c.y);
+    settle();
+    REQUIRE(current_page() == 1);
+    REQUIRE(grid().page_index() == 1);
+
+    lv_obj_t* fan = widget_on(1, "fan");
+    const lv_point_t f = center_of(fan);
+    indev.press(f.x, f.y);
+    indev.settle_press();
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
+    pick_up(f.x + past_drag_threshold(), f.y);
+    CHECK(grid().selected_widget() == fan);
+    CHECK(grid().is_dragging());
+    indev.release(f.x + past_drag_threshold(), f.y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a drag that creeps a few px per touch read picks up its widget",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
-    // One continuous press: its first read's PRESSING selects the widget, the
-    // rest drag the finger across it. Selecting mid-gesture must not arm a grab
-    // - a packed grid depends on this gesture reading as a swipe.
+    // A touch panel reports a moving finger every read in small steps, so the
+    // travel passes LVGL's scroll limit in an earlier read than the drag
+    // threshold.
     const lv_point_t c = center_of(widget);
     indev.press(c.x, c.y);
-    REQUIRE(grid().selected_widget() == widget);
-    constexpr int MOVES = 5;
+    indev.settle_press();
     int x = c.x;
-    for (int i = 0; i < MOVES; ++i) {
-        x += past_drag_threshold();
+    for (int i = 0; i < 12; ++i) {
+        x += 3;
         indev.move(x, c.y);
+        lv_tick_inc(kReadPeriodMs);
+        lv_timer_handler_safe();
     }
-    CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
-    CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
-    CHECK(scroll_live()); // the swipe surface never locked
-    // And the carousel's scroll took the gesture.
-    CHECK(lv_indev_get_scroll_obj(indev.indev()) == scroller());
+    CHECK(lv_indev_get_scroll_obj(indev.indev()) == nullptr);
+    CHECK(grid().selected_widget() == widget);
+    CHECK(grid().is_dragging());
     indev.release(x, c.y);
     settle();
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "a hold on an unselected widget grabs it after selection",
+TEST_CASE_METHOD(EditHomeFixture, "a flick onto the next-page slot and back leaves drags working",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home(1);
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    lv_point_t c = center_of(temperature);
+    indev.press(c.x, c.y);
+    indev.hold(kReadPeriodMs);
+    const int x = c.x - 8 * past_drag_threshold();
+    indev.move(x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(x, c.y);
+    settle();
+    INFO("page after the flick: " << current_page() << ", session " << grid().page_index());
+
+    // Back to the first page by a real swipe on the slot's empty grid.
+    const lv_area_t frame = settled_page_area();
+    const int y = (frame.y1 + frame.y2) / 2;
+    int sx = frame.x1 + lv_area_get_width(&frame) / 4;
+    indev.press(sx, y);
+    for (int i = 0; i < 8; ++i) {
+        sx += lv_area_get_width(&frame) / 12;
+        indev.move(sx, y);
+    }
+    indev.hold(LV_INDEV_VECT_HIST_SIZE * kReadPeriodMs);
+    indev.release(sx, y);
+    settle();
+    REQUIRE(current_page() == 0);
+    REQUIRE(grid().page_index() == 0);
+
+    temperature = widget_on(0, "temperature");
+    c = center_of(temperature);
+    indev.press(c.x, c.y);
+    indev.settle_press();
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    CHECK(grid().selected_widget() == temperature);
+    CHECK(grid().is_dragging());
+    indev.release(c.x + past_drag_threshold(), c.y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a press on a widget stays the grid's when an ancestor can scroll",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
-    // One gesture: press the unselected widget, hold past a long press (the
-    // hold grabs what the press selected), keep holding and move. The drag
-    // must start without a release in between.
-    const lv_point_t c = center_of(widget);
-    indev.press(c.x, c.y); // selects: no arm, still a swipe candidate
-    REQUIRE(grid().selected_widget() == widget);
-    CHECK(scroll_live());
+    // Content past the bottom of an ancestor of the grid: LVGL adopts the
+    // travel of a press as that ancestor's scroll once it passes the scroll
+    // limit, unless the chain from the pressed object ends first.
+    lv_obj_t* host = lv_obj_get_parent(carousel());
+    REQUIRE(host != nullptr);
+    lv_obj_add_flag(host, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_t* overflow = lv_obj_create(host);
+    helix::ScopeExit drop_overflow([&] { lv_obj_delete(overflow); });
+    lv_obj_add_flag(overflow, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_set_size(overflow, 10, 10);
+    lv_obj_set_pos(overflow, 0, 3 * lv_obj_get_height(host));
+    lv_obj_update_layout(host);
+    REQUIRE(lv_obj_is_scrollable(host));
+    REQUIRE(lv_obj_get_scroll_bottom(host) > 0);
 
-    indev.hold(indev.long_press_hold_ms()); // its last read dispatches LONG_PRESSED: grab
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    // A finger creeping a few px per touch read: it passes LVGL's scroll limit
+    // a read before the drag threshold.
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.settle_press();
+    int y = c.y;
+    for (int i = 0; i < 12; ++i) {
+        y -= 3;
+        indev.move(c.x, y);
+        lv_tick_inc(kReadPeriodMs);
+        lv_timer_handler_safe();
+    }
+    CHECK(lv_indev_get_scroll_obj(indev.indev()) == nullptr);
+    CHECK(grid().selected_widget() == widget);
+    CHECK(grid().is_dragging());
+    indev.release(c.x, y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "the hold that enters edit mode selects nothing",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    const lv_point_t c = center_of(temperature);
+
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms());
+    REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
+    CHECK(grid().selected_widget() == nullptr);
+
+    // Held on well past the grab deadline, then lifted: still nothing.
+    indev.hold(2 * kFlickLiftWindowMs + indev.long_press_hold_ms());
+    CHECK(grid().selected_widget() == nullptr);
+    CHECK_FALSE(grid().is_dragging());
+    indev.release(c.x, c.y);
+    settle();
+    CHECK(grid().selected_widget() == nullptr);
+    CHECK_FALSE(grid().is_dragging());
+    lv_tick_inc(helix::ui::TapLockout::kDefaultMs);
+
+    // The next press is a tap like any other.
+    temperature = widget_on(0, "temperature");
+    const lv_point_t t = center_of(temperature);
+    indev.press(t.x, t.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(t.x, t.y);
+    CHECK(grid().selected_widget() == temperature);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a lift that is a press's only read past the threshold decides it",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    // Some drivers report the last move with the release, so the lift itself
+    // crosses the threshold, a quick sideways one that a flick makes.
+    build_home();
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_point_t c = center_of(temperature);
+    indev.press(c.x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(c.x - 2 * past_drag_threshold(), c.y);
+    settle();
+    CHECK(current_page() == 1);
+    CHECK(grid().page_index() == 1);
+    CHECK_FALSE(grid().is_dragging());
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a flick's speed does not shrink with the UI scale",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    // At 200% the display reports twice the reference DPI; the finger's travel
+    // in pointer pixels is the same as at 100%.
+    lv_display_t* disp = lv_display_get_default();
+    REQUIRE(disp != nullptr);
+    struct ScaleRestore {
+        lv_display_t* disp;
+        int32_t dpi = lv_display_get_dpi(disp);
+        double scale = helix::DisplayMetrics::active_scale();
+        ~ScaleRestore() {
+            lv_display_set_dpi(disp, dpi);
+            helix::DisplayMetrics::set_active_scale(scale);
+        }
+    } restore{disp};
+    lv_display_set_dpi(disp, 2 * static_cast<int32_t>(helix::DisplayMetrics::kReferenceDpi));
+    helix::DisplayMetrics::set_active_scale(2.0);
+
+    build_home();
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+    // 20 px in 66 ms after the rest: 48 reference mm/s, a slow recorded flick.
+    const lv_point_t c = center_of(temperature);
+    indev.press(c.x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x, c.y);
+    lv_tick_inc(66);
+    indev.move(c.x - 20, c.y);
+    indev.release(c.x - 20, c.y);
+    settle();
+    CHECK_FALSE(grid().is_dragging());
+    CHECK(current_page() == 1);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a tap at the touch read cadence selects the widget it lands on",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget);
+
+    SECTION("an unselected widget") {}
+    SECTION("the selected widget") {
+        indev.prime(c.x, c.y);
+        indev.release(c.x, c.y);
+        REQUIRE(grid().selected_widget() == widget);
+        lv_tick_inc(helix::ui::TapLockout::kDefaultMs);
+        settle();
+    }
+    // Down for three reads with a pixel of jitter, then up.
+    indev.press(c.x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x + 1, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x + 1, c.y + 1);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(c.x + 1, c.y + 1);
+    CHECK(grid().selected_widget() == widget);
+    CHECK_FALSE(grid().is_dragging());
+    CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "after a recorded tablet flick, taps still select",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    int pages = 2;
+    SECTION("a home of two pages") {}
+    SECTION("a home of one page, which the flick leaves for the next-page slot") {
+        pages = 1;
+    }
+    build_home(pages, pages);
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    // The flick a Fire HD 10 logged, read for read, the touch and its mouse
+    // echo arriving as pairs: [+0:0,0 +0:0,0 +5:0,0 +41:0,0 +54:-21,-2
+    // +54:-21,-2 +75:-21,-2 +80:-154,10 +80:-154,10], then the lift.
+    const lv_point_t c = center_of(temperature);
+    struct Read {
+        uint32_t ms;
+        int dx;
+        int dy;
+    };
+    const Read reads[] = {{0, 0, 0},     {5, 0, 0},     {41, 0, 0},     {54, -21, -2},
+                          {54, -21, -2}, {75, -21, -2}, {80, -154, 10}, {80, -154, 10}};
+    indev.press(c.x, c.y);
+    uint32_t at = 0;
+    for (const Read& r : reads) {
+        lv_tick_inc(r.ms - at);
+        at = r.ms;
+        indev.move(c.x + r.dx, c.y + r.dy);
+    }
+    indev.release(c.x - 154, c.y + 10);
+    settle();
+    INFO("carousel page " << current_page() << ", session page " << grid().page_index());
+    REQUIRE(current_page() == 1);
+    // On the slot, as after a swipe there, the session keeps the last page.
+    REQUIRE(grid().page_index() == (pages == 1 ? 0 : 1));
+    lv_tick_inc(helix::ui::TapLockout::kDefaultMs);
+
+    // Back on the first page, a tap selects as ever.
+    show_page(0);
+    settle();
+    REQUIRE(grid().page_index() == 0);
+    temperature = widget_on(0, "temperature");
+    const lv_point_t t = center_of(temperature);
+    indev.press(t.x, t.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(t.x, t.y);
+    CHECK(grid().selected_widget() == temperature);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "the edit session follows the page the carousel comes to rest on",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home(1, 1);
+    lv_obj_t* temperature = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    // A flick turns the carousel onto the next-page slot, as a swipe would, and
+    // the session stays on the page.
+    const lv_point_t c = center_of(temperature);
+    indev.press(c.x, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x - 40, c.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(c.x - 200, c.y);
+    indev.release(c.x - 200, c.y);
+    settle();
+    REQUIRE(current_page() == 1);
+    CHECK(grid().page_index() == 0);
+
+    SECTION("the strip comes to rest back on the page") {
+        settle_swipe_on(0);
+    }
+    SECTION("the session is scoped to the slot when the strip leaves it") {
+        HomePanelTestAccess::show_edit_page(panel(), 1);
+        REQUIRE(grid().page_index() == 1);
+        settle_swipe_on(0);
+    }
+    settle();
+    INFO("carousel page " << current_page() << ", session page " << grid().page_index());
+    CHECK(current_page() == 0);
+    CHECK(grid().page_index() == 0);
+    lv_tick_inc(helix::ui::TapLockout::kDefaultMs);
+
+    temperature = widget_on(0, "temperature");
+    const lv_point_t t = center_of(temperature);
+    indev.press(t.x, t.y);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(t.x, t.y);
+    CHECK(grid().selected_widget() == temperature);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a flick lifted off a widget turns toward its own direction",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget);
+
+    struct Flick {
+        int dx;
+        int dy;
+        int page;
+    };
+    Flick flick{};
+    SECTION("rightward from the first page: no page before it") {
+        flick = {2 * past_drag_threshold(), 0, 0};
+    }
+    SECTION("mostly upward: no sideways page turn") {
+        flick = {-past_drag_threshold() / 2, -2 * past_drag_threshold(), 0};
+    }
+    SECTION("mostly leftward, a little up") {
+        flick = {-2 * past_drag_threshold(), -past_drag_threshold() / 2, 1};
+    }
+    indev.press(c.x, c.y);
+    indev.hold(kReadPeriodMs);
+    indev.move(c.x + flick.dx, c.y + flick.dy);
+    lv_tick_inc(kReadPeriodMs);
+    indev.release(c.x + flick.dx, c.y + flick.dy);
+    settle();
+    CHECK(current_page() == flick.page);
+    CHECK(grid().page_index() == flick.page);
+    CHECK_FALSE(grid().is_dragging());
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a slow drag on an unselected widget selects and moves it",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    REQUIRE(grid().selected_widget() == nullptr);
+
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
+    CHECK_FALSE(scroll_live());
+    CHECK(grid().selected_widget() == nullptr); // nothing decided yet
+
+    SECTION("a drag") {
+        indev.settle_press();
+        const int x = c.x + past_drag_threshold();
+        indev.move(x, c.y);
+        // Down, moving: a flick lifts now, a drag stays.
+        CHECK(GridEditModeTestAccess::press_armed(grid()));
+        CHECK(grid().selected_widget() == nullptr);
+        CHECK_FALSE(grid().is_dragging());
+        indev.hold(helix::kFlickLiftWindowMs + kReadPeriodMs);
+        CHECK(grid().selected_widget() == widget);
+        CHECK(grid().is_dragging());
+        CHECK_FALSE(GridEditModeTestAccess::resizing(grid()));
+        CHECK(lv_indev_get_scroll_obj(indev.indev()) == nullptr);
+        indev.release(x, c.y);
+    }
+    SECTION("a tap") {
+        indev.release(c.x, c.y);
+        CHECK(grid().selected_widget() == widget);
+        CHECK_FALSE(grid().is_dragging());
+    }
+    CHECK(scroll_live());
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a finger that rests past the threshold grabs when the lift window closes",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.settle_press();
+    const int x = c.x + past_drag_threshold();
+    indev.move(x, c.y);
+    REQUIRE(GridEditModeTestAccess::press_armed(grid()));
+    REQUIRE_FALSE(grid().is_dragging());
+
+    // A finger at rest sends no reads: the window closes on its own clock.
+    process_lvgl(static_cast<int>(helix::kFlickLiftWindowMs + kReadPeriodMs));
+    CHECK(grid().selected_widget() == widget);
+    CHECK(grid().is_dragging());
+    CHECK_FALSE(scroll_live());
+    indev.release(x, c.y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold while the lift window is open grabs, raising no callout",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    // The finger rests until a read short of the long press, then crosses the
+    // threshold: the long press lands while its lift is still awaited.
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_ms() - kReadPeriodMs);
+    REQUIRE_FALSE(grid().is_callout_open());
+    const int x = c.x + past_drag_threshold();
+    indev.move(x, c.y);
+    REQUIRE(GridEditModeTestAccess::press_armed(grid()));
+    REQUIRE_FALSE(grid().is_dragging());
+    lv_tick_inc(kReadPeriodMs);
+    indev.move(x + 1, c.y); // dispatches LONG_PRESSED
+    CHECK(grid().selected_widget() == widget);
+    CHECK(grid().is_dragging());
+    CHECK_FALSE(grid().is_callout_open());
+    indev.release(x + 1, c.y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a slow drag from an unselected widget's edge resizes it only when it resizes",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    REQUIRE(grid().selected_widget() == nullptr);
+
+    const lv_area_t wa = area_of(widget);
+    const int mid_y = (wa.y1 + wa.y2) / 2;
+    const helix::CellMetrics m = page_metrics(0);
+    const int edge_x =
+        wa.x1 + GridEditModeTestAccess::edge_hit_band_for_cell(std::min(m.cell_w, m.cell_h)) / 2;
+    REQUIRE(grid().detect_resize_edge(edge_x, mid_y, wa) == helix::GridEditMode::ResizeEdge::Left);
+
+    auto* def = const_cast<helix::PanelWidgetDef*>(helix::find_widget_def("temperature"));
+    REQUIRE(def != nullptr);
+    const helix::PanelWidgetDef saved = *def;
+    helix::ScopeExit restore_def([&] { *def = saved; });
+    bool resizable = true;
+    SECTION("a resizable widget") {
+        REQUIRE(def->is_scalable());
+    }
+    SECTION("a widget of one fixed size") {
+        def->min_colspan = def->max_colspan = def->colspan;
+        def->min_rowspan = def->max_rowspan = def->rowspan;
+        REQUIRE_FALSE(def->is_scalable());
+        resizable = false;
+    }
+
+    indev.press(edge_x, mid_y);
+    indev.settle_press();
+    const int x = edge_x - past_drag_threshold();
+    pick_up(x, mid_y);
+    CHECK(grid().selected_widget() == widget);
+    CHECK(GridEditModeTestAccess::resizing(grid()) == resizable);
+    CHECK(grid().is_dragging() == !resizable);
+    indev.release(x, mid_y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on an unselected widget raises its callout, then grabs",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+
+    // One gesture: press the unselected widget and hold past a long press. The
+    // hold selects it and raises its callout with the finger down; travel
+    // after it grabs at any speed, since the hold already chose the tile.
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms()); // its last read dispatches LONG_PRESSED
+    CHECK(grid().selected_widget() == widget);
+    CHECK(grid().is_callout_open());
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
     CHECK_FALSE(scroll_live());
 
-    int x = c.x;
-    for (int i = 0; i < 3; ++i) {
-        x += past_drag_threshold();
-        indev.move(x, c.y);
-    }
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    // Crossing the threshold grabs in that read: an unheld press would wait
+    // for its lift.
+    const int x = c.x + 5 * past_drag_threshold();
+    indev.move(x, c.y);
+    CHECK(grid().is_dragging());
+    CHECK_FALSE(grid().is_callout_open());
     indev.release(x, c.y);
     CHECK(scroll_live());
 }
@@ -2242,7 +2818,7 @@ TEST_CASE_METHOD(EditHomeFixture,
                  "[1638][edit-swipe][home][grid_edit]") {
     // Two cells wide, so its majority can cross the border while the grab point
     // is still outside the edge zone.
-    build_home(2, 2, 2 * CELL_TRACKS);
+    build_home(2, 2, 2 * kCellTracks);
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
@@ -2251,15 +2827,15 @@ TEST_CASE_METHOD(EditHomeFixture,
     const int cy = (wa.y1 + wa.y2) / 2;
 
     // Grab the widget's left part, clear of its resize band, and cross the
-    // threshold leftward: the drag offset is measured at that point.
+    // threshold leftward: the drag keeps the press point under the finger.
     const int grab_x = wa.x1 + width * 3 / 10;
     REQUIRE(grid().detect_resize_edge(grab_x, cy, wa) == helix::GridEditMode::ResizeEdge::None);
     indev.grab(grab_x, cy);
     REQUIRE(GridEditModeTestAccess::press_armed(grid()));
     const int threshold_x = grab_x - past_drag_threshold();
-    indev.move(threshold_x, cy);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int grab_offset = threshold_x - wa.x1;
+    pick_up(threshold_x, cy);
+    REQUIRE(grid().is_dragging());
+    const int grab_offset = grab_x - wa.x1;
 
     // A pointer spot where the widget's majority is past the settled page's
     // right edge while the pointer is still outside the edge zone, so no dwell
@@ -2272,10 +2848,10 @@ TEST_CASE_METHOD(EditHomeFixture,
     const int x = (crossed_from + zone_from - 1) / 2;
 
     indev.move(x, cy);
-    indev.hold(helix::CROSS_PAGE_CROSSING_DELAY_MS + 3 * READ_PERIOD_MS);
+    indev.hold(helix::kCrossPageCrossingDelayMs + 3 * kReadPeriodMs);
     CHECK(current_page() == 1);
     CHECK(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release(x, cy);
 }
 
@@ -2287,13 +2863,13 @@ TEST_CASE_METHOD(EditHomeFixture, "a crossing held in the edge zone flips exactl
 
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // Pinned inside the right edge zone: the push carries the widget's majority
     // across, the page slides in animated under a pointer that never moves, and
     // the hold runs long past both the crossing and the dwell.
-    const uint32_t hold_ms = 5 * helix::CROSS_PAGE_DWELL_MS / 2;
+    const uint32_t hold_ms = 5 * helix::kCrossPageDwellMs / 2;
     const int x = settled_page_area().x2 - edge_zone_px() / 2;
 
     int carousel_page = current_page();
@@ -2316,8 +2892,51 @@ TEST_CASE_METHOD(EditHomeFixture, "a crossing held in the edge zone flips exactl
     CHECK(session_flips == 1);
     CHECK(current_page() == 1);
     CHECK(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release(x, c.y);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a zone stay spent by a crossing flip stays spent when the widget drifts back "
+                 "inside",
+                 "[2070][edit-swipe][home][grid_edit]") {
+    build_home(2, 3); // a third page, so a second flip has a page to land on
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_area_t frame = settled_page_area();
+
+    const lv_point_t c = center_of(widget);
+    indev.grab(c.x, c.y);
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
+
+    // Grabbed at its center with the pointer in the edge zone, the dwell runs
+    // until the push carries the widget's majority across; that crossing cuts
+    // the dwell off and flips first.
+    const int x = frame.x2 - edge_zone_px() / 2;
+    indev.move(x, c.y);
+    uint32_t held_ms = 0;
+    while (grid().page_index() == 0 && held_ms < 2 * helix::kCrossPageDwellMs) {
+        indev.hold(kReadPeriodMs);
+        held_ms += kReadPeriodMs;
+    }
+    INFO("flipped after " << held_ms << "ms");
+    REQUIRE(grid().page_index() == 1);
+    REQUIRE(held_ms < helix::kCrossPageDwellMs);
+
+    // Back along the zone, far enough that the widget's majority is inside the
+    // new page again, and held there. The zone stay already flipped once, so
+    // neither the dwell nor the push's next crossing flips again.
+    const int back_x = frame.x2 - edge_zone_px() + 2;
+    indev.move(back_x, c.y);
+    const lv_area_t back_area = area_of(widget);
+    REQUIRE_FALSE(
+        helix::cross_page_past_right_border(frame.x2, back_area.x1, lv_area_get_width(&back_area)));
+    indev.hold(2 * helix::kCrossPageDwellMs);
+    CHECK(grid().page_index() == 1);
+    CHECK(current_page() == 1);
+    CHECK(grid().is_dragging());
+    indev.release(back_x, c.y);
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
@@ -2328,8 +2947,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     enter_edit_mode();
     const lv_area_t frame = settled_page_area();
 
-    // Grab left of center and cross the drag threshold leftward. The drag offset
-    // is taken where the threshold is crossed, so the first move to the page's
+    // Grab left of center and cross the drag threshold leftward. The drag keeps
+    // the press point under the finger, so the first move to the page's
     // right edge already has the widget's majority past the border: no move
     // with the widget inside comes first to re-arm the crossing.
     auto grab_and_cross_right = [&]() {
@@ -2338,8 +2957,8 @@ TEST_CASE_METHOD(EditHomeFixture,
         const int y = (wa.y1 + wa.y2) / 2;
         indev.grab(grab_x, y);
         REQUIRE(GridEditModeTestAccess::press_armed(grid()));
-        indev.move(grab_x - past_drag_threshold(), y);
-        REQUIRE(GridEditModeTestAccess::dragging(grid()));
+        pick_up(grab_x - past_drag_threshold(), y);
+        REQUIRE(grid().is_dragging());
         indev.move(frame.x2, y); // majority past the border
         return y;
     };
@@ -2357,14 +2976,114 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     // Second drag goes straight past the same border. Its crossing flips once
     // the crossing delay passes, before the edge dwell could.
-    static_assert(helix::CROSS_PAGE_CROSSING_DELAY_MS + READ_PERIOD_MS <
-                  helix::CROSS_PAGE_DWELL_MS);
+    static_assert(helix::kCrossPageCrossingDelayMs + kReadPeriodMs < helix::kCrossPageDwellMs);
     cy = grab_and_cross_right();
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_CROSSING_DELAY_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageCrossingDelayMs + kReadPeriodMs));
     CHECK(current_page() == 1);
     CHECK(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release((frame.x1 + frame.x2) / 2, cy);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a crossing flips only if the finger stays down past the line for its delay",
+                 "[2070][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_area_t frame = settled_page_area();
+
+    // Grabbed left of center, so one move to the page's right edge carries the
+    // widget's majority past the border.
+    const lv_area_t wa = area_of(widget);
+    const int grab_x = wa.x1 + lv_area_get_width(&wa) * 3 / 10;
+    const int y = (wa.y1 + wa.y2) / 2;
+    indev.grab(grab_x, y);
+    pick_up(grab_x - past_drag_threshold(), y);
+    REQUIRE(grid().is_dragging());
+    indev.move(frame.x2, y);
+    REQUIRE(armed_session_timer_count() == 1);
+
+    // No reads while time passes, so no edge push moves the widget.
+    process_lvgl(static_cast<int>(helix::kCrossPageCrossingDelayMs - kReadPeriodMs));
+    REQUIRE(current_page() == 0);
+    REQUIRE(grid().page_index() == 0);
+
+    SECTION("held: the flip comes once the delay runs out") {
+        process_lvgl(static_cast<int>(2 * kReadPeriodMs));
+        CHECK(current_page() == 1);
+        CHECK(grid().page_index() == 1);
+        CHECK(grid().is_dragging());
+        indev.release((frame.x1 + frame.x2) / 2, y);
+    }
+    SECTION("released during the delay: no flip, ever") {
+        indev.release(frame.x2, y);
+        process_lvgl(static_cast<int>(helix::kCrossPageCrossingDelayMs + kReadPeriodMs));
+        settle();
+        CHECK(current_page() == 0);
+        CHECK(grid().page_index() == 0);
+        CHECK(armed_session_timer_count() == 0);
+    }
+    SECTION("pulled back inside during the delay: the flip is cancelled") {
+        const int mid = (frame.x1 + frame.x2) / 2;
+        indev.move(mid, y);
+        CHECK(armed_session_timer_count() == 0);
+        process_lvgl(static_cast<int>(helix::kCrossPageCrossingDelayMs + kReadPeriodMs));
+        CHECK(current_page() == 0);
+        CHECK(grid().page_index() == 0);
+        CHECK(grid().is_dragging());
+        indev.release(mid, y);
+    }
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "the edge dwell flips only if the pointer stays in the zone for its time",
+                 "[2070][edit-swipe][home][grid_edit]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_area_t frame = settled_page_area();
+
+    // Grabbed at its center, the widget's majority stays inside the page with
+    // the pointer in the edge zone, so only the dwell runs.
+    const lv_point_t c = center_of(widget);
+    indev.grab(c.x, c.y);
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
+    const lv_point_t zone{frame.x2 - edge_zone_px() / 2, c.y};
+    indev.move(zone.x, zone.y);
+    REQUIRE(armed_session_timer_count() == 1);
+
+    // No reads while time passes, so no edge push carries the widget across.
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs - kReadPeriodMs));
+    REQUIRE(current_page() == 0);
+    REQUIRE(grid().page_index() == 0);
+
+    SECTION("held: the flip comes once the dwell runs out") {
+        process_lvgl(static_cast<int>(2 * kReadPeriodMs));
+        CHECK(current_page() == 1);
+        CHECK(grid().page_index() == 1);
+        CHECK(grid().is_dragging());
+        indev.release((frame.x1 + frame.x2) / 2, c.y);
+    }
+    SECTION("released during the dwell: no flip, ever") {
+        indev.release(zone.x, zone.y);
+        process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
+        settle();
+        CHECK(current_page() == 0);
+        CHECK(grid().page_index() == 0);
+        CHECK(armed_session_timer_count() == 0);
+    }
+    SECTION("moved out of the zone during the dwell: the flip is cancelled") {
+        const int mid = (frame.x1 + frame.x2) / 2;
+        indev.move(mid, c.y);
+        CHECK(armed_session_timer_count() == 0);
+        process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
+        CHECK(current_page() == 0);
+        CHECK(grid().page_index() == 0);
+        CHECK(grid().is_dragging());
+        indev.release(mid, c.y);
+    }
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
@@ -2383,21 +3102,21 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
     CHECK(grid().selected_widget() == nullptr);
 
-    // The finger stays down and moves on: a press-move that selects mid-gesture
-    // must read as a swipe, not inherit the dead gesture's can-arm.
-    indev.prime(c.x, c.y); // PRESSING only: selects
+    // The finger stays down and moves on: its next PRESSING arms afresh, and
+    // the travel waits for its lift instead of inheriting the dead grab.
+    indev.prime(c.x, c.y); // PRESSING only
     int x = c.x;
     for (int i = 0; i < 4; ++i) {
         x += past_drag_threshold();
         indev.move(x, c.y);
     }
-    CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
-    CHECK(scroll_live());
+    CHECK_FALSE(grid().is_dragging());
+    CHECK(GridEditModeTestAccess::press_armed(grid()));
     indev.release(x, c.y);
     settle();
 
-    // And the two-step path still arms after the abort, on the widget the
-    // abort's rebuild laid out again.
+    // And a press still arms after the abort, on the widget the abort's
+    // rebuild laid out again.
     widget = widget_on(0, "temperature");
     indev.prime(c.x, c.y);
     indev.release(c.x, c.y);
@@ -2423,9 +3142,9 @@ TEST_CASE_METHOD(EditHomeFixture,
     REQUIRE(grid().detect_resize_edge(grab_x, cy, wa) == helix::GridEditMode::ResizeEdge::None);
     indev.grab(grab_x, cy);
     const int threshold_x = grab_x + past_drag_threshold();
-    indev.move(threshold_x, cy);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int grab_offset = threshold_x - wa.x1;
+    pick_up(threshold_x, cy);
+    REQUIRE(grid().is_dragging());
+    const int grab_offset = grab_x - wa.x1;
 
     // Pinned at the page's edge, inside the edge zone, the pointer alone leaves
     // the widget's majority inside; the push has to carry it the rest of the
@@ -2438,8 +3157,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     REQUIRE(push_needed_px > 0);
     const int speed = push_px_per_s();
     const uint32_t crossed_flip_by_ms = static_cast<uint32_t>(push_needed_px * 1000 / speed) +
-                                        helix::CROSS_PAGE_CROSSING_DELAY_MS + 3 * READ_PERIOD_MS;
-    const uint32_t hold_ms = helix::CROSS_PAGE_DWELL_MS - READ_PERIOD_MS;
+                                        helix::kCrossPageCrossingDelayMs + 3 * kReadPeriodMs;
+    const uint32_t hold_ms = helix::kCrossPageDwellMs - kReadPeriodMs;
     INFO("push " << push_needed_px << "px at " << speed << "px/s, flip by " << crossed_flip_by_ms
                  << "ms, hold " << hold_ms << "ms");
     REQUIRE(crossed_flip_by_ms < hold_ms);
@@ -2448,7 +3167,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     indev.hold(hold_ms);
     CHECK(current_page() == 1);
     CHECK(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release(x, cy);
 }
 
@@ -2466,9 +3185,9 @@ TEST_CASE_METHOD(EditHomeFixture, "a left crossing flips before the edge dwell c
     indev.grab(c.x, c.y);
     REQUIRE(grid().selected_widget() == fan);
     const int threshold_x = c.x - past_drag_threshold();
-    indev.move(threshold_x, c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int grab_offset = threshold_x - wa.x1;
+    pick_up(threshold_x, c.y);
+    REQUIRE(grid().is_dragging());
+    const int grab_offset = c.x - wa.x1;
 
     // Pinned in the left edge zone with the widget's majority still inside the
     // page. Held for less than the dwell, so only the push's crossing can flip.
@@ -2478,8 +3197,8 @@ TEST_CASE_METHOD(EditHomeFixture, "a left crossing flips before the edge dwell c
     REQUIRE(push_needed_px > 0);
     const int speed = push_px_per_s();
     const uint32_t crossed_flip_by_ms = static_cast<uint32_t>(push_needed_px * 1000 / speed) +
-                                        helix::CROSS_PAGE_CROSSING_DELAY_MS + 3 * READ_PERIOD_MS;
-    const uint32_t hold_ms = helix::CROSS_PAGE_DWELL_MS - READ_PERIOD_MS;
+                                        helix::kCrossPageCrossingDelayMs + 3 * kReadPeriodMs;
+    const uint32_t hold_ms = helix::kCrossPageDwellMs - kReadPeriodMs;
     INFO("push " << push_needed_px << "px at " << speed << "px/s, flip by " << crossed_flip_by_ms
                  << "ms, hold " << hold_ms << "ms");
     REQUIRE(crossed_flip_by_ms < hold_ms);
@@ -2488,7 +3207,7 @@ TEST_CASE_METHOD(EditHomeFixture, "a left crossing flips before the edge dwell c
     indev.hold(hold_ms);
     CHECK(current_page() == 0);
     CHECK(grid().page_index() == 0);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release(x, c.y);
 }
 
@@ -2514,6 +3233,31 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     indev.release(drag.pointer.x, drag.pointer.y);
     settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a release while the crossing flip waits stays on the visible page (#2070)",
+                 "[1638][edit-swipe][home][grid_edit]") {
+    build_home(1, 1);
+    lv_obj_t* widget = widget_on(0, "temperature");
+    enter_edit_mode();
+    const lv_area_t frame = settled_page_area();
+    const lv_area_t wa = area_of(widget);
+    const bool right = GENERATE(true, false);
+    CAPTURE(right);
+    const int grab_x = wa.x1 + lv_area_get_width(&wa) * (right ? 3 : 7) / 10;
+    const int y = (wa.y1 + wa.y2) / 2;
+    const int edge_x = right ? frame.x2 : frame.x1;
+    indev.grab(grab_x, y);
+    pick_up(grab_x + (right ? -past_drag_threshold() : past_drag_threshold()), y);
+    REQUIRE(grid().is_dragging());
+    indev.move(edge_x, y);
+    REQUIRE(armed_session_timer_count() == 1);
+
+    indev.release(edge_x, y);
+    settle();
+    CHECK(config().page_count() == 1);
+    CHECK(current_page() == 0);
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
@@ -2570,8 +3314,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     // Carried into the middle of the slot, clear of both edge zones, two cells
     // right of where the drag started. The slot previews that cell, which is not
     // the rightmost columns a drop past the last page's border clamps to.
-    const int expected_col = orig.col + 2 * CELL_TRACKS;
-    const int x = drag.start.x + tracks_px(2 * CELL_TRACKS);
+    const int expected_col = orig.col + 2 * kCellTracks;
+    const int x = drag.start.x + tracks_px(2 * kCellTracks);
     const lv_area_t frame = settled_page_area();
     REQUIRE(x > frame.x1 + edge_zone_px());
     REQUIRE(x < frame.x2 - edge_zone_px());
@@ -2611,15 +3355,15 @@ TEST_CASE_METHOD(EditHomeFixture,
     // and the slide settles.
     const lv_area_t frame = settled_page_area();
     indev.move(frame.x1 + edge_zone_px() / 2, drag.start.y);
-    indev.hold(2 * helix::CROSS_PAGE_DWELL_MS);
+    indev.hold(2 * helix::kCrossPageDwellMs);
     REQUIRE(grid().page_index() == 0);
     REQUIRE(current_page() == 0);
     REQUIRE(lv_anim_count_running() == 0);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE(grid().is_dragging());
 
     // Onto a free cell of its page, two cells right of where the drag started.
-    const int expected_col = orig.col + 2 * CELL_TRACKS;
-    const int x = drag.start.x + tracks_px(2 * CELL_TRACKS);
+    const int expected_col = orig.col + 2 * kCellTracks;
+    const int x = drag.start.x + tracks_px(2 * kCellTracks);
     indev.move(x, drag.start.y);
     REQUIRE(GridEditModeTestAccess::snap_col(grid()) == expected_col);
 
@@ -2660,7 +3404,7 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     // The exit's rebuild laid the widget out on its page again.
     widget = widget_on(0, "temperature");
-    CHECK_FALSE(lv_obj_has_flag(widget, LV_OBJ_FLAG_FLOATING));
+    CHECK_FALSE(lv_obj_is_floating(widget));
     CHECK(lv_obj_get_child_by_name(slot_container(), "temperature") == nullptr);
     CHECK(current_page() == 0);
     CHECK(config().page_count() == 1);
@@ -2676,14 +3420,14 @@ TEST_CASE_METHOD(EditHomeFixture, "a release right after a carried flip drops on
 
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // The dwell flips with no further read, and the release follows in the same
     // read period, with the landing page still sliding in.
     const int x = settled_page_area().x2 - edge_zone_px() / 2;
     indev.move(x, c.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     REQUIRE(grid().page_index() == 1);
     REQUIRE(lv_anim_count_running() > 0);
     indev.release(x, c.y);
@@ -2711,9 +3455,9 @@ TEST_CASE_METHOD(EditHomeFixture,
     const lv_area_t frame = settled_page_area();
     const int x = frame.x1 + edge_zone_px() / 2;
     indev.move(x, drag.start.y);
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     REQUIRE(grid().page_index() == 0);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE(grid().is_dragging());
     indev.release(x, drag.start.y);
     settle();
 
@@ -2730,12 +3474,12 @@ TEST_CASE_METHOD(EditHomeFixture,
                  "at the page cap there is no slot and a drop past the last border stays on its "
                  "page",
                  "[1638][edit-swipe][home][grid_edit]") {
-    const int cap = static_cast<int>(helix::MAX_PAGES);
+    const int cap = static_cast<int>(helix::kMaxPages);
     const int last = cap - 1;
     build_home(1, cap);
     // The widget moves to the last page, where the drag starts.
-    REQUIRE(config().place_entry("temperature", static_cast<size_t>(last), 0, 0, CELL_TRACKS,
-                                 CELL_TRACKS) >= 0);
+    REQUIRE(config().place_entry("temperature", static_cast<size_t>(last), 0, 0, kCellTracks,
+                                 kCellTracks) >= 0);
     repopulate();
     lv_obj_t* widget = widget_on(last, "temperature");
     REQUIRE_FALSE(config().can_add_page());
@@ -2746,14 +3490,14 @@ TEST_CASE_METHOD(EditHomeFixture,
     enter_edit_mode(last);
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // Held at the right edge long enough to cross the border and outlast a dwell.
     const int x = settled_page_area().x2;
     int flips = 0;
     indev.move(x, c.y);
-    indev.hold(2 * helix::CROSS_PAGE_DWELL_MS, [&]() {
+    indev.hold(2 * helix::kCrossPageDwellMs, [&]() {
         if (current_page() != last || grid().page_index() != last) {
             ++flips;
         }
@@ -2773,15 +3517,15 @@ TEST_CASE_METHOD(EditHomeFixture,
 TEST_CASE_METHOD(EditHomeFixture,
                  "a drop on the next-page slot that reaches the page cap comes up on the new page",
                  "[1638][edit-swipe][home][grid_edit]") {
-    const int cap = static_cast<int>(helix::MAX_PAGES);
+    const int cap = static_cast<int>(helix::kMaxPages);
     const int last = cap - 2; // the last page, one below the cap
     build_home(2, cap - 1);
     // Both widgets move to the last page, so the drop leaves its origin page
     // populated and prunes nothing.
-    REQUIRE(config().place_entry("temperature", static_cast<size_t>(last), 0, 0, CELL_TRACKS,
-                                 CELL_TRACKS) >= 0);
-    REQUIRE(config().place_entry("fan", static_cast<size_t>(last), 0, CELL_TRACKS, CELL_TRACKS,
-                                 CELL_TRACKS) >= 0);
+    REQUIRE(config().place_entry("temperature", static_cast<size_t>(last), 0, 0, kCellTracks,
+                                 kCellTracks) >= 0);
+    REQUIRE(config().place_entry("fan", static_cast<size_t>(last), 0, kCellTracks, kCellTracks,
+                                 kCellTracks) >= 0);
     repopulate();
     REQUIRE(config().can_add_page());
     enter_edit_mode(last);
@@ -2861,7 +3605,7 @@ TEST_CASE_METHOD(EditHomeFixture,
 
 TEST_CASE_METHOD(EditHomeFixture, "at the page cap there is no + to tap and no slot to drop on",
                  "[1638][edit-swipe][home][grid_edit]") {
-    const int cap = static_cast<int>(helix::MAX_PAGES);
+    const int cap = static_cast<int>(helix::kMaxPages);
     build_home(2, cap);
     REQUIRE_FALSE(config().can_add_page());
 
@@ -3018,25 +3762,6 @@ TEST_CASE_METHOD(EditHomeFixture,
     settle();
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "a deactivation exit re-enables the carousel swipe",
-                 "[1638][edit-swipe][home][grid_edit]") {
-    build_home();
-    lv_obj_t* widget = widget_on(0, "temperature");
-    enter_edit_mode();
-
-    // A held gesture at the moment of deactivation: the exit below must release
-    // it, not leave the swipe dead until the next edit session.
-    const lv_point_t c = center_of(widget);
-    indev.grab(c.x, c.y);
-    REQUIRE(grid().selected_widget() == widget);
-    REQUIRE_FALSE(scroll_live());
-
-    panel().on_deactivating(DeactivateReason::NavigateAway);
-    REQUIRE_FALSE(HomePanelTestAccess::edit_mode_active(panel()));
-    CHECK(scroll_live());
-    CHECK(swipe_policy() == CarouselSwipe::Auto);
-}
-
 TEST_CASE_METHOD(EditHomeFixture, "a page flip during edit mode re-scopes the edited page",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
@@ -3052,7 +3777,7 @@ TEST_CASE_METHOD(EditHomeFixture, "a page flip during edit mode re-scopes the ed
     // can arm its clicks again, and then only the re-scope disarms it.
     lv_obj_t* fan = widget_on(1, "fan");
     REQUIRE_FALSE(is_clickable(fan));
-    lv_obj_add_flag(fan, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_clickable(fan, true);
 
     // A swipe comes to rest on page 1, and the page observer re-scopes.
     settle_swipe_on(1);
@@ -3070,35 +3795,30 @@ TEST_CASE_METHOD(EditHomeFixture, "a page flip during edit mode re-scopes the ed
     CHECK(swipe_policy() == CarouselSwipe::Auto);
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "a press that follows a swipe begun on a widget arms that widget",
+TEST_CASE_METHOD(EditHomeFixture, "a press that follows a flick begun on a widget arms that widget",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
-    // A swipe that starts on the unselected widget: its first PRESSING selects
-    // it, then the move hands the gesture to the carousel scroll, and the grid
-    // handlers ignore that scroll's PRESSING and RELEASED.
+    // A flick that starts on the unselected widget: its first PRESSING arms
+    // the widget, and its lift is a swipe. Rightward from the first page, so
+    // no page turns and the session stays where the next press lands.
     lv_point_t c = center_of(widget);
     indev.press(c.x, c.y);
-    REQUIRE(grid().selected_widget() == widget);
-    int x = c.x;
-    for (int i = 0; i < 3; ++i) {
-        x -= past_drag_threshold();
-        indev.move(x, c.y);
-    }
-    REQUIRE(lv_indev_get_scroll_obj(indev.indev()) == scroller()); // the carousel took it
-    // Held still for a whole pointer velocity history before the lift, so the
-    // release throws nothing and the carousel settles back on the page the
-    // session is scoped to.
-    indev.hold(LV_INDEV_VECT_HIST_SIZE * READ_PERIOD_MS);
+    REQUIRE(GridEditModeTestAccess::press_armed(grid()));
+    indev.hold(kReadPeriodMs);
+    const int x = c.x + 2 * past_drag_threshold();
+    indev.move(x, c.y);
+    lv_tick_inc(kReadPeriodMs);
     indev.release(x, c.y);
+    REQUIRE_FALSE(GridEditModeTestAccess::press_armed(grid()));
     settle();
     REQUIRE(current_page() == 0);
     REQUIRE(grid().page_index() == 0);
-    REQUIRE(grid().selected_widget() == widget);
+    REQUIRE(grid().selected_widget() == nullptr);
 
-    // A fresh press on the widget, now selected, is the grab's second step.
+    // A fresh press on the widget arms it: nothing of the swipe carries over.
     c = center_of(widget);
     indev.prime(c.x, c.y);
     CHECK(GridEditModeTestAccess::press_armed(grid()));
@@ -3143,14 +3863,10 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
     lv_obj_t* overlay = GridEditModeTestAccess::selection_overlay(grid());
-    lv_obj_t* remove_btn = GridEditModeTestAccess::remove_button(grid());
-    lv_obj_t* configure_btn = GridEditModeTestAccess::configure_button(grid());
     REQUIRE(overlay != nullptr);
-    REQUIRE(remove_btn != nullptr);
-    REQUIRE(configure_btn != nullptr);
 
     // One move into the right edge zone previews a cell on the origin page; the
     // dwell then flips with no further read, and the slide settles.
@@ -3160,18 +3876,15 @@ TEST_CASE_METHOD(EditHomeFixture,
     REQUIRE(GridEditModeTestAccess::snap_preview(grid()) != nullptr);
     const int previewed_col = GridEditModeTestAccess::snap_col(grid());
     const int previewed_row = GridEditModeTestAccess::snap_row(grid());
-    process_lvgl(static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs));
     settle();
     REQUIRE(grid().page_index() == 1);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE(grid().is_dragging());
     check_session_on_screen();
 
     CHECK(lv_obj_get_parent(widget) == drag_layer());
     CHECK(lv_obj_get_parent(overlay) == drag_layer());
-    CHECK(lv_obj_get_parent(remove_btn) == page(1));
-    CHECK(lv_obj_get_parent(configure_btn) == page(1));
-    CHECK(is_clickable(remove_btn));
-    CHECK(is_clickable(configure_btn));
+    CHECK_FALSE(grid().is_callout_open());
 
     // The landing page previews the cell the origin page previewed with no
     // further move, and the next move keeps that target.
@@ -3206,14 +3919,14 @@ TEST_CASE_METHOD(EditHomeFixture,
     REQUIRE(lv_obj_get_style_space_left(page(0), LV_PART_MAIN) > 0);
     REQUIRE(lv_obj_get_style_space_top(page(0), LV_PART_MAIN) > 0);
 
-    // The drag starts where the pointer crosses the drag threshold, with the
-    // widget still laid out, and carries the widget by that point.
+    // The drag carries the widget by the point the press landed on, so the
+    // travel up to the grab is caught up when it starts.
     const lv_area_t at_rest = area_of(widget);
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
     const lv_point_t start{c.x + past_drag_threshold(), c.y};
-    indev.move(start.x, start.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(start.x, start.y);
+    REQUIRE(grid().is_dragging());
 
     const auto check_drawn_where_measured = [&](const char* when) {
         INFO(when);
@@ -3225,12 +3938,12 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     // A move clear of both edge zones: the snap target and the drop measure the
     // widget at the pointer less the grab offset.
-    const lv_point_t carried{start.x + tracks_px(CELL_TRACKS), start.y + past_drag_threshold()};
+    const lv_point_t carried{start.x + tracks_px(kCellTracks), start.y + past_drag_threshold()};
     REQUIRE(carried.x < settled_page_area().x2 - edge_zone_px());
     indev.move(carried.x, carried.y);
     const lv_point_t measured = GridEditModeTestAccess::drag_widget_pos(grid());
-    REQUIRE(measured.x == at_rest.x1 + (carried.x - start.x));
-    REQUIRE(measured.y == at_rest.y1 + (carried.y - start.y));
+    REQUIRE(measured.x == at_rest.x1 + (carried.x - c.x));
+    REQUIRE(measured.y == at_rest.y1 + (carried.y - c.y));
     check_drawn_where_measured("after a drag move");
 
     // A page switch carries the drag onto another page, a page to the right
@@ -3246,7 +3959,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     // laid-out size.
     indev.release(carried.x, carried.y);
     settle();
-    REQUIRE(lv_obj_is_valid(widget));
+    REQUIRE(helix::test::widget_in_tree(widget));
     CHECK(lv_obj_get_parent(widget) == page(0));
     lv_obj_update_layout(widget);
     const lv_area_t landed = area_of(widget);
@@ -3263,20 +3976,20 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // One move into the right edge zone places the widget under the pointer;
     // time then runs a few ms at a time, with no read, until the dwell flips.
     const int x = settled_page_area().x2 - edge_zone_px() / 2;
     indev.move(x, c.y);
     const lv_area_t placed = area_of(widget);
-    constexpr int STEP_MS = 5;
+    constexpr int kStepMs = 5;
     int waited = 0;
     while (grid().page_index() == 0 &&
-           waited < static_cast<int>(helix::CROSS_PAGE_DWELL_MS + READ_PERIOD_MS)) {
-        process_lvgl(STEP_MS);
-        waited += STEP_MS;
+           waited < static_cast<int>(helix::kCrossPageDwellMs + kReadPeriodMs)) {
+        process_lvgl(kStepMs);
+        waited += kStepMs;
     }
     REQUIRE(grid().page_index() == 1);
     REQUIRE(lv_obj_get_parent(widget) == drag_layer());
@@ -3307,7 +4020,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     const lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
     REQUIRE(GridEditModeTestAccess::press_armed(grid()));
-    REQUIRE_FALSE(GridEditModeTestAccess::dragging(grid()));
+    REQUIRE_FALSE(grid().is_dragging());
     REQUIRE_FALSE(scroll_live());
 
     // The carousel comes to rest on page 1 while the press is armed and not yet
@@ -3331,14 +4044,14 @@ TEST_CASE_METHOD(EditHomeFixture, "a drop's page-creating intent ends with its g
 
     lv_point_t c = center_of(widget);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
 
     // Held at the page's right edge until the push carries the widget's majority
     // past it: a release now would create a page.
     const int edge_x = settled_page_area().x2;
     indev.move(edge_x, c.y);
-    indev.hold(helix::CROSS_PAGE_DWELL_MS);
+    indev.hold(helix::kCrossPageDwellMs);
     REQUIRE(GridEditModeTestAccess::drop_wants_new_page(grid()));
 
     // The session ends before the release, which then lands on no session.
@@ -3354,35 +4067,14 @@ TEST_CASE_METHOD(EditHomeFixture, "a drop's page-creating intent ends with its g
 
     // A hold selects the widget and grabs it, released where it grabbed.
     indev.press(c.x, c.y);                  // selects
-    indev.hold(indev.long_press_hold_ms()); // its last read dispatches LONG_PRESSED: grab
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
+    indev.hold(indev.long_press_hold_ms()); // its last read dispatches LONG_PRESSED: arms
+    pick_up(c.x + past_drag_threshold(), c.y);
+    REQUIRE(grid().is_dragging());
+    indev.move(c.x, c.y);
     indev.release(c.x, c.y);
     settle();
 
     CHECK(config().page_count() == 1);
-}
-
-TEST_CASE_METHOD(EditHomeFixture, "the hold that enters edit mode selects and does not grab",
-                 "[1638][edit-swipe][home][grid_edit]") {
-    build_home();
-    // It bubbles, so the hold on it reaches the grid handlers before a shield exists.
-    lv_obj_t* widget = widget_on(0, "temperature");
-
-    const lv_point_t c = center_of(widget);
-    indev.press(c.x, c.y);
-    // Its last read dispatches LONG_PRESSED: edit mode enters and selects the widget.
-    indev.hold(indev.long_press_hold_ms());
-    REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
-    REQUIRE(grid().selected_widget() == widget);
-
-    // The same finger stays down, then moves past the drag threshold across the
-    // swipe axis, where the carousel cannot take the gesture: nothing arms.
-    indev.move(c.x, c.y);
-    CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
-    CHECK(scroll_live());
-    indev.move(c.x, c.y + past_drag_threshold());
-    CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
-    indev.release(c.x, c.y + past_drag_threshold());
 }
 
 TEST_CASE_METHOD(EditHomeFixture, "an edge long-press resize owns the gesture, not the swipe",
@@ -3391,60 +4083,63 @@ TEST_CASE_METHOD(EditHomeFixture, "an edge long-press resize owns the gesture, n
     // The entry hold below lands on the widget, not the page, so it bubbles.
     lv_obj_t* widget = widget_on(0, "temperature");
 
-    // Two-step entry: a hold enters edit mode and SELECTS the widget under the
-    // finger - it arms nothing, so the swipe stays live on a packed grid. Arming
-    // (drag, or resize from the edge band) is a second press on the now-selected
-    // widget.
+    // The hold that enters edit mode selects nothing and arms nothing, so the
+    // swipe stays live. A later press on the widget arms, and a drag-paced move
+    // starts a drag, or a resize from the edge band.
     const lv_area_t wa = area_of(widget);
     const int mid_y = (wa.y1 + wa.y2) / 2;
 
-    auto hold_to_select = [&](int x, int y) {
+    auto hold_to_enter = [&](int x, int y) {
         indev.press(x, y);
         indev.hold(indev.long_press_hold_ms()); // its last read dispatches LONG_PRESSED
     };
 
-    SECTION("entry hold selects without locking; edge press then resizes") {
+    SECTION("entry hold enters without locking; edge press then resizes") {
         // Inside the left edge's grab band, which the session derives from the
         // cell size.
         const helix::CellMetrics m = page_metrics(0);
         const int edge_x =
             wa.x1 +
             GridEditModeTestAccess::edge_hit_band_for_cell(std::min(m.cell_w, m.cell_h)) / 2;
-        hold_to_select(edge_x, mid_y);
+        hold_to_enter(edge_x, mid_y);
 
         REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
-        REQUIRE(grid().selected_widget() == widget);
+        REQUIRE(grid().selected_widget() == nullptr);
         REQUIRE(grid().detect_resize_edge(edge_x, mid_y, wa) ==
                 helix::GridEditMode::ResizeEdge::Left);
-        CHECK(scroll_live()); // selection alone must not own the swipe
+        CHECK(scroll_live());
 
         indev.release(edge_x, mid_y);
+        settle();
         indev.prime(edge_x, mid_y); // a fresh press on the edge: arms pending
         CHECK(GridEditModeTestAccess::press_armed(grid()));
         CHECK_FALSE(scroll_live());
-        indev.move(edge_x + past_drag_threshold(), mid_y); // cross the threshold
-        CHECK(GridEditModeTestAccess::resizing(grid()));   // resize, not a move-drag
+        indev.settle_press();
+        pick_up(edge_x + past_drag_threshold(), mid_y);  // cross the threshold, held
+        CHECK(GridEditModeTestAccess::resizing(grid())); // resize, not a move-drag
         CHECK(slot_in_reach()); // a resize drops nowhere, but the + tile stays shown
 
         indev.release(edge_x + past_drag_threshold(), mid_y);
         CHECK(scroll_live());
     }
 
-    SECTION("entry hold selects without locking; center press then drags") {
+    SECTION("entry hold enters without locking; center press then drags") {
         const int center_x = (wa.x1 + wa.x2) / 2;
-        hold_to_select(center_x, mid_y);
+        hold_to_enter(center_x, mid_y);
 
         REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
-        REQUIRE(grid().selected_widget() == widget);
+        REQUIRE(grid().selected_widget() == nullptr);
         CHECK(scroll_live());
 
         indev.release(center_x, mid_y);
+        settle();
         indev.prime(center_x, mid_y); // a fresh press on the widget: arms pending
         CHECK(GridEditModeTestAccess::press_armed(grid()));
         CHECK_FALSE(scroll_live());
-        indev.move(center_x + past_drag_threshold(), mid_y); // cross the threshold
-        CHECK(GridEditModeTestAccess::dragging(grid()));     // move-drag, not a resize
-        CHECK(slot_in_reach());                              // a drag can drop on the slot
+        indev.settle_press();
+        pick_up(center_x + past_drag_threshold(), mid_y); // cross the threshold, held
+        CHECK(grid().is_dragging());                      // move-drag, not a resize
+        CHECK(slot_in_reach());                           // a drag can drop on the slot
 
         indev.release(center_x + past_drag_threshold(), mid_y);
         CHECK(scroll_live());
@@ -3460,14 +4155,9 @@ TEST_CASE_METHOD(EditHomeFixture,
     // A tap selects widget @p id, the only one on the session's page, and its
     // remove button removes it; the page-set change that makes is watched.
     const auto remove_only_widget = [&](const char* id) {
-        select_by_tap(id);
-        lv_obj_t* remove_button = GridEditModeTestAccess::remove_button(grid());
-        REQUIRE(remove_button != nullptr);
-        lv_point_t r = center_of(remove_button);
-        REQUIRE(lv_indev_search_obj(lv_screen_active(), &r) == remove_button);
+        open_callout_by_taps(id);
         PageSetChange change = watch_page_set_change();
-        indev.press(r.x, r.y);
-        indev.release(r.x, r.y);
+        tap_callout_row("tile_callout_remove");
         return change;
     };
 
@@ -3525,7 +4215,6 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(GridEditModeTestAccess::shield(grid()) == nullptr);
     CHECK(grid().selected_widget() == nullptr);
     CHECK(GridEditModeTestAccess::selection_overlay(grid()) == nullptr);
-    CHECK(GridEditModeTestAccess::remove_button(grid()) == nullptr);
 
     // Shown a page of the rebuilt carousel, the session is whole again.
     settle();
@@ -3569,13 +4258,15 @@ TEST_CASE_METHOD(EditHomeFixture,
     const lv_point_t c = center_of(temperature);
     indev.grab(c.x, c.y);
     const int threshold_x = c.x + past_drag_threshold();
-    indev.move(threshold_x, c.y);
-    const int grab_offset = threshold_x - wa.x1;
+    pick_up(threshold_x, c.y);
+    const int grab_offset = c.x - wa.x1;
     dwell_flip(1, c.y);
 
     // The widget carried over the cell 'fan' holds, with the pointer clear of
-    // both edge zones.
-    const lv_point_t drop{area_of(widget_on(1, "fan")).x1 + grab_offset, c.y};
+    // both edge zones and off the press's screen point, where a release is a
+    // tap.
+    const lv_point_t drop{area_of(widget_on(1, "fan")).x1 + grab_offset,
+                          c.y + past_drag_threshold()};
     const lv_area_t frame = settled_page_area();
     REQUIRE(drop.x > frame.x1 + edge_zone_px());
     REQUIRE(drop.x < frame.x2 - edge_zone_px());
@@ -3594,7 +4285,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(grid().page_index() == 0);
     CHECK(current_page() == 0);
     CHECK(lv_obj_get_parent(temperature) == page(0));
-    CHECK_FALSE(lv_obj_has_flag(temperature, LV_OBJ_FLAG_FLOATING));
+    CHECK_FALSE(lv_obj_is_floating(temperature));
     CHECK(grid().selected_widget() == temperature);
     check_session_on_screen();
 }
@@ -3612,7 +4303,7 @@ TEST_CASE_METHOD(EditHomeFixture, "a commit saves the layout once when edits set
         settle();
         REQUIRE(config().page_count() == 2);
         REQUIRE(count_on_page(1, "temperature") == 1);
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
         CHECK(counter.writes() == 1);
     }
     SECTION("a move that empties its page removes the page") {
@@ -3621,14 +4312,14 @@ TEST_CASE_METHOD(EditHomeFixture, "a commit saves the layout once when edits set
         enter_edit_mode(1);
         const lv_point_t c = center_of(fan);
         indev.grab(c.x, c.y);
-        indev.move(c.x + past_drag_threshold(), c.y);
+        pick_up(c.x + past_drag_threshold(), c.y);
         const lv_point_t zone = dwell_flip(-1, c.y);
         // Carried clear of 'temperature', a cell per read.
         const lv_area_t frame = settled_page_area();
         const int drop_x = (frame.x1 + frame.x2) / 2;
-        constexpr int FRAMES = 4;
-        for (int f = 1; f <= FRAMES; ++f) {
-            indev.move(zone.x + (drop_x - zone.x) * f / FRAMES, c.y);
+        constexpr int kFrames = 4;
+        for (int f = 1; f <= kFrames; ++f) {
+            indev.move(zone.x + (drop_x - zone.x) * f / kFrames, c.y);
         }
         const helix::PanelWidgetEntry temperature = entry_on_page(0, "temperature");
         REQUIRE(GridEditModeTestAccess::snap_col(grid()) >= temperature.col + temperature.colspan);
@@ -3638,23 +4329,19 @@ TEST_CASE_METHOD(EditHomeFixture, "a commit saves the layout once when edits set
         settle();
         REQUIRE(config().page_count() == 1);
         REQUIRE(count_on_page(0, "fan") == 1);
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
         CHECK(counter.writes() == 1);
     }
     SECTION("removing a page's last widget removes the page") {
         build_home(); // 'fan' alone on page 1
         enter_edit_mode(1);
-        select_by_tap("fan");
-        lv_obj_t* remove_button = GridEditModeTestAccess::remove_button(grid());
-        REQUIRE(remove_button != nullptr);
-        const lv_point_t r = center_of(remove_button);
+        open_callout_by_taps("fan");
 
         ScopedConfigWriteCounter counter;
-        indev.press(r.x, r.y);
-        indev.release(r.x, r.y);
+        tap_callout_row("tile_callout_remove");
         settle();
         REQUIRE(config().page_count() == 1);
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
         CHECK(counter.writes() == 1);
     }
     SECTION("a move within its page") {
@@ -3667,32 +4354,39 @@ TEST_CASE_METHOD(EditHomeFixture, "a commit saves the layout once when edits set
         ScopedConfigWriteCounter counter;
         indev.release(pointer.x, pointer.y);
         settle();
-        REQUIRE(entry_on_page(0, "temperature").col == origin.col + CELL_TRACKS);
+        REQUIRE(entry_on_page(0, "temperature").col == origin.col + kCellTracks);
         CHECK(counter.writes() == 0); // each write stalls a slow board's flash
         CHECK(config().save_pending());
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
-        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::SAVE_SETTLE_MS) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
+        process_lvgl(static_cast<int>(helix::PanelWidgetConfig::kSaveSettleMs) + 100);
         CHECK(counter.writes() == 1);
     }
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "the hold that enters edit mode only selects, however long",
+TEST_CASE_METHOD(EditHomeFixture,
+                 "the hold that enters edit mode selects and arms nothing, however long",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
     lv_obj_t* widget = widget_on(0, "temperature");
-    // Past the long press the entry fires, and past the second one a reset
-    // press would reach on the shield.
-    const uint32_t hold_ms = 3 * indev.long_press_hold_ms();
+    // One long press is the read that enters edit mode; three reach past the
+    // second long press a reset press would deliver on the shield.
+    const uint32_t presses = GENERATE(1u, 3u);
+    CAPTURE(presses);
+    const uint32_t hold_ms = presses * indev.long_press_hold_ms();
 
     SECTION("on a widget") {
         const lv_point_t c = center_of(widget);
         indev.press(c.x, c.y);
         indev.hold(hold_ms);
         REQUIRE(HomePanelTestAccess::edit_mode_active(panel()));
-        CHECK(grid().selected_widget() == widget);
+        CHECK(grid().selected_widget() == nullptr);
+        // The same finger stays down: nothing arms, and the swipe stays live.
+        indev.move(c.x, c.y);
+        CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
+        CHECK(scroll_live());
         // Moved across the swipe axis, where the carousel cannot take the gesture.
         indev.move(c.x, c.y + past_drag_threshold());
-        CHECK_FALSE(GridEditModeTestAccess::dragging(grid()));
+        CHECK_FALSE(grid().is_dragging());
         CHECK_FALSE(GridEditModeTestAccess::press_armed(grid()));
         CHECK(scroll_live());
         indev.release(c.x, c.y + past_drag_threshold());
@@ -3802,23 +4496,49 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(HomePanelTestAccess::edit_mode_active(panel()));
 }
 
-TEST_CASE_METHOD(EditHomeFixture, "the next-page slot draws no delete-page button",
+TEST_CASE_METHOD(EditHomeFixture, "the next-page slot offers no delete-page button",
                  "[1638][edit-swipe][home][grid_edit]") {
+    // The offer is read from the global home_edit_page_deletable subject.
+    app_globals_init_subjects();
     build_home(); // 'fan' alone on page 1, the last page
     lv_obj_t* fan = widget_on(1, "fan");
-    enter_edit_mode(1);
-    // A config page other than the main page draws it.
-    REQUIRE(GridEditModeTestAccess::delete_page_button(grid()) != nullptr);
+    enter_edit_mode(0);
+    // The main page offers none.
+    CHECK_FALSE(helix::delete_page_offered());
+    show_page(1);
+    // A config page other than the main page offers it.
+    REQUIRE(helix::delete_page_offered());
 
     const SlotDrag drag = drag_onto_slot(fan);
-    CHECK(GridEditModeTestAccess::delete_page_button(grid()) == nullptr);
+    CHECK_FALSE(helix::delete_page_offered());
 
-    // Ended uncommitted, the drag goes back to page 1, which draws it again.
+    // Ended uncommitted, the drag goes back to page 1, which offers it again.
     lv_indev_reset(nullptr, nullptr);
     indev.release(drag.pointer.x, drag.pointer.y);
     settle();
     REQUIRE(grid().page_index() == 1);
-    CHECK(GridEditModeTestAccess::delete_page_button(grid()) != nullptr);
+    CHECK(helix::delete_page_offered());
+
+    // Leaving edit mode withdraws it.
+    panel().exit_grid_edit_mode();
+    settle();
+    CHECK_FALSE(helix::delete_page_offered());
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "the delete-page button draws nothing over the grid",
+                 "[2023][edit-swipe][home][grid_edit]") {
+    // The offer is read from the global home_edit_page_deletable subject.
+    app_globals_init_subjects();
+    build_home();
+    widget_on(1, "fan");
+    enter_edit_mode(1);
+    REQUIRE(helix::delete_page_offered());
+
+    // The shield only draws the lattice; every tile under it stays uncovered.
+    lv_obj_t* shield = GridEditModeTestAccess::shield(grid());
+    REQUIRE(shield != nullptr);
+    CHECK(lv_obj_get_child_count(shield) == 0);
+    CHECK(lv_obj_find_by_name(lv_screen_active(), "edit_delete_page_btn") == nullptr);
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
@@ -3835,7 +4555,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     const helix::PanelWidgetEntry orig = entry_on_page(0, "temperature");
 
     resize_down_one_cell(widget);
-    REQUIRE(entry_on_page(0, "temperature").rowspan == orig.rowspan + CELL_TRACKS);
+    REQUIRE(entry_on_page(0, "temperature").rowspan == orig.rowspan + kCellTracks);
     REQUIRE(GridEditModeTestAccess::snap_animating(grid()));
 
     // Before the snap ends, a press lands on the resized widget and moves past
@@ -3848,13 +4568,13 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(scroll_live());
 
     // The finger stays down across the rebuild the snap owed, then lifts.
-    indev.hold(10 * READ_PERIOD_MS);
+    indev.hold(10 * kReadPeriodMs);
     indev.release(c.x, c.y + past_drag_threshold());
-    process_lvgl(static_cast<int>(2 * READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(2 * kReadPeriodMs));
 
     CHECK_FALSE(grid().owns_gesture());
     CHECK(scroll_live());
-    CHECK(entry_on_page(0, "temperature").rowspan == orig.rowspan + CELL_TRACKS);
+    CHECK(entry_on_page(0, "temperature").rowspan == orig.rowspan + kCellTracks);
     // The rebuild laid the resized widget out and selected it again.
     CHECK(grid().selected_widget() == widget_on(0, "temperature"));
     check_session_on_screen();
@@ -3871,7 +4591,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     // and the carousel is rebuilt around one page.
     const lv_point_t c = center_of(fan);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
+    pick_up(c.x + past_drag_threshold(), c.y);
     dwell_flip(-1, c.y);
     const lv_area_t frame = settled_page_area();
     const int drop_x = (frame.x1 + frame.x2) / 2;
@@ -3956,7 +4676,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     // Hidden, so the rebuild skips on_activate(), whose Spoolman polling and
     // first-run tour this case does not stand up.
     lv_obj_t* root_before = HomePanelTestAccess::panel_root(panel());
-    lv_obj_add_flag(root_before, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(root_before, true);
     NavigationManager::instance().rebuild_active_views();
     lv_obj_t* rebuilt_root = HomePanelTestAccess::panel_root(panel());
     REQUIRE(rebuilt_root != root_before);
@@ -3969,8 +4689,8 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     // The rebuild appends the new root to its parent, here the screen the
     // catalog sat on; the app's panel parent holds panels only, below it.
-    lv_obj_remove_flag(rebuilt_root, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_background(rebuilt_root);
+    lv_obj_set_hidden(rebuilt_root, false);
+    lv_obj_move_to_index(rebuilt_root, 0);
     adopt_panel_root();
     settle();
 
@@ -4059,8 +4779,6 @@ TEST_CASE_METHOD(EditHomeFixture,
     panel().open_widget_catalog();
     ScopedWidgetCatalog::settle_queue();
     REQUIRE(grid().is_catalog_open());
-    lv_obj_t* remove_button = GridEditModeTestAccess::remove_button(grid());
-    REQUIRE(remove_button != nullptr);
     const lv_point_t c = center_of(widget);
     remove_dismiss_backdrop(c);
 
@@ -4070,11 +4788,11 @@ TEST_CASE_METHOD(EditHomeFixture,
         CHECK_FALSE(grid().owns_gesture());
         indev.release(c.x, c.y + past_drag_threshold());
     }
-    SECTION("a tap on its remove button") {
-        lv_point_t r = center_of(remove_button);
-        REQUIRE(lv_indev_search_obj(lv_screen_active(), &r) == remove_button);
-        indev.press(r.x, r.y);
-        indev.release(r.x, r.y);
+    SECTION("a tap on it opens no callout") {
+        indev.press(c.x, c.y);
+        indev.release(c.x, c.y);
+        process_lvgl(static_cast<int>(kReadPeriodMs));
+        CHECK_FALSE(grid().is_callout_open());
     }
     ScopedWidgetCatalog::settle_queue();
 
@@ -4092,7 +4810,7 @@ TEST_CASE_METHOD(EditHomeFixture,
                  "[1638][edit-swipe][home][grid_edit]") {
     // Two cells wide and grabbed near its trailing side, so the edge push cannot
     // carry its majority across the border before the dwell runs out.
-    build_home(2, 2, 2 * CELL_TRACKS);
+    build_home(2, 2, 2 * kCellTracks);
     lv_obj_t* widget = widget_on(0, "temperature");
     enter_edit_mode();
 
@@ -4103,9 +4821,9 @@ TEST_CASE_METHOD(EditHomeFixture,
     REQUIRE(grid().detect_resize_edge(grab_x, cy, wa) == helix::GridEditMode::ResizeEdge::None);
     indev.grab(grab_x, cy);
     const int threshold_x = grab_x + past_drag_threshold();
-    indev.move(threshold_x, cy);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int grab_offset = threshold_x - wa.x1;
+    pick_up(threshold_x, cy);
+    REQUIRE(grid().is_dragging());
+    const int grab_offset = grab_x - wa.x1;
 
     // At the zone's inner edge, where the push has furthest to carry the widget.
     const lv_area_t frame = settled_page_area();
@@ -4113,21 +4831,21 @@ TEST_CASE_METHOD(EditHomeFixture,
     const int push_needed_px = (frame.x2 - width / 2) - (x - grab_offset) + 1;
     const uint32_t crossing_flip_ms =
         static_cast<uint32_t>(push_needed_px * 1000 / push_px_per_s()) +
-        helix::CROSS_PAGE_CROSSING_DELAY_MS;
+        helix::kCrossPageCrossingDelayMs;
     INFO("push " << push_needed_px << "px, crossing flip after " << crossing_flip_ms << "ms");
-    REQUIRE(crossing_flip_ms > helix::CROSS_PAGE_DWELL_MS + 2 * READ_PERIOD_MS);
+    REQUIRE(crossing_flip_ms > helix::kCrossPageDwellMs + 2 * kReadPeriodMs);
 
     // A read every period, for less than the dwell: nothing flips.
     indev.move(x, cy);
-    indev.hold(helix::CROSS_PAGE_DWELL_MS - READ_PERIOD_MS);
+    indev.hold(helix::kCrossPageDwellMs - kReadPeriodMs);
     CHECK(grid().page_index() == 0);
     CHECK(current_page() == 0);
 
     // The reads carry on past the dwell, and it flips one page.
-    indev.hold(2 * READ_PERIOD_MS);
+    indev.hold(2 * kReadPeriodMs);
     CHECK(grid().page_index() == 1);
     CHECK(current_page() == 1);
-    CHECK(GridEditModeTestAccess::dragging(grid()));
+    CHECK(grid().is_dragging());
     indev.release(x, cy);
     settle();
 }
@@ -4142,16 +4860,16 @@ TEST_CASE_METHOD(EditHomeFixture,
 
     const lv_point_t c = center_of(fan);
     indev.grab(c.x, c.y);
-    indev.move(c.x + past_drag_threshold(), c.y);
+    pick_up(c.x + past_drag_threshold(), c.y);
     const lv_point_t zone = dwell_flip(1, c.y);
     REQUIRE(grid().page_index() == 2);
 
     // Carried out of the edge zone onto empty grid, a few cells per read.
     const lv_area_t frame = settled_page_area();
     const int drop_x = (frame.x1 + frame.x2) / 2;
-    constexpr int FRAMES = 4;
-    for (int f = 1; f <= FRAMES; ++f) {
-        indev.move(zone.x + (drop_x - zone.x) * f / FRAMES, c.y);
+    constexpr int kFrames = 4;
+    for (int f = 1; f <= kFrames; ++f) {
+        indev.move(zone.x + (drop_x - zone.x) * f / kFrames, c.y);
     }
     REQUIRE(GridEditModeTestAccess::snap_col(grid()) >= 0);
     const PageSetChange change = watch_page_set_change();
@@ -4164,91 +4882,6 @@ TEST_CASE_METHOD(EditHomeFixture,
     // The session and the carousel are on the page 'fan' landed on.
     REQUIRE(config().page_count() == 3);
     CHECK(count_on_page(1, "fan") == 1);
-    CHECK(grid().page_index() == 1);
-    check_session_on_screen();
-}
-
-TEST_CASE_METHOD(EditHomeFixture,
-                 "a release with the widget's majority past the last page's border creates the "
-                 "page before any flip and slides there from its origin page",
-                 "[1638][edit-swipe][home][grid_edit]") {
-    build_home(1, 1);
-    lv_obj_t* widget = widget_on(0, "temperature");
-    enter_edit_mode();
-    const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
-
-    // Grabbed left of center, so one move to the page's right edge carries the
-    // widget's majority past the border.
-    const lv_area_t wa = area_of(widget);
-    const int grab_x = wa.x1 + lv_area_get_width(&wa) * 3 / 10;
-    const int y = (wa.y1 + wa.y2) / 2;
-    indev.grab(grab_x, y);
-    REQUIRE(GridEditModeTestAccess::press_armed(grid()));
-    indev.move(grab_x - past_drag_threshold(), y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int edge_x = settled_page_area().x2;
-    indev.move(edge_x, y);
-    REQUIRE(GridEditModeTestAccess::snap_row(grid()) == origin.row);
-
-    // The release follows in the same read period, before the crossing flips.
-    REQUIRE(grid().page_index() == 0);
-    REQUIRE(current_page() == 0);
-    const PageSetChange change = watch_page_set_change();
-    indev.release(edge_x, y);
-    // The origin page survives, and it is the page on screen: the rebuilt
-    // carousel comes up there, and one slide carries it to the new page, where
-    // the session goes.
-    run_page_set_rebuild(change, 0, 1);
-    CHECK(grid().page_index() == 1);
-
-    // The page past the last one is created, with the widget in its rightmost
-    // columns on the row the drag previewed.
-    CHECK(config().page_count() == 2);
-    CHECK(count_on_page(0, "temperature") == 0);
-    REQUIRE(count_on_page(1, "temperature") == 1);
-    const helix::PanelWidgetEntry landed = entry_on_page(1, "temperature");
-    const helix::CellMetrics m = page_metrics(1);
-    CHECK(landed.col == m.cols - origin.colspan);
-    CHECK(landed.row == origin.row);
-    CHECK(grid().page_index() == 1);
-    check_session_on_screen();
-}
-
-TEST_CASE_METHOD(EditHomeFixture,
-                 "a release past the last page's border that empties its origin page lands the "
-                 "new page on the origin's index with nothing to slide",
-                 "[1638][edit-swipe][home][grid_edit]") {
-    build_home(); // 'temperature' on page 0, 'fan' alone on page 1, the last page
-    lv_obj_t* widget = widget_on(1, "fan");
-    enter_edit_mode(1);
-    const helix::PanelWidgetEntry origin = entry_on_page(1, "fan");
-
-    // Grabbed left of center, so one move to the page's right edge carries the
-    // widget's majority past the border, and the release follows in the same
-    // read period, before the crossing flips.
-    const lv_area_t wa = area_of(widget);
-    const int grab_x = wa.x1 + lv_area_get_width(&wa) * 3 / 10;
-    const int y = (wa.y1 + wa.y2) / 2;
-    indev.grab(grab_x, y);
-    indev.move(grab_x - past_drag_threshold(), y);
-    REQUIRE(GridEditModeTestAccess::dragging(grid()));
-    const int edge_x = settled_page_area().x2;
-    indev.move(edge_x, y);
-    REQUIRE(grid().page_index() == 1);
-    REQUIRE(current_page() == 1);
-    const PageSetChange change = watch_page_set_change();
-    indev.release(edge_x, y);
-    // Page 1 emptied and was removed, so the page the drop created is page 1, the
-    // index of the page on screen: the carousel comes up on it with nothing to
-    // slide.
-    REQUIRE(config().page_count() == 2);
-    run_page_set_rebuild(change, 1);
-    settle();
-
-    REQUIRE(count_on_page(1, "fan") == 1);
-    const helix::PanelWidgetEntry landed = entry_on_page(1, "fan");
-    CHECK(landed.col == page_metrics(1).cols - origin.colspan);
-    CHECK(landed.row == origin.row);
     CHECK(grid().page_index() == 1);
     check_session_on_screen();
 }
@@ -4269,9 +4902,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     indev.release(c.x, c.y);
     REQUIRE_FALSE(grid().owns_gesture());
 
-    // Before that tick, a fresh grab arms a press on the shield the rebuild
-    // deletes.
-    indev.grab(c.x, c.y);
+    // Before that tick, a fresh press arms on the shield the rebuild deletes.
+    indev.prime(c.x, c.y);
     REQUIRE(GridEditModeTestAccess::press_armed(grid()));
     REQUIRE_FALSE(scroll_live());
     const lv_obj_t* condemned = GridEditModeTestAccess::shield(grid());
@@ -4279,8 +4911,8 @@ TEST_CASE_METHOD(EditHomeFixture,
     // The rebuild runs with the finger down. It moves the shield off its page
     // before the delete, so the reset the delete sends reaches no grid handler,
     // and the lift that follows reaches no object.
-    process_lvgl(static_cast<int>(READ_PERIOD_MS));
-    process_lvgl(static_cast<int>(READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+    process_lvgl(static_cast<int>(kReadPeriodMs));
     REQUIRE(GridEditModeTestAccess::shield(grid()) != condemned);
     REQUIRE(indev.indev()->pointer.act_obj == nullptr);
     indev.release(c.x, c.y);
@@ -4309,7 +4941,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     enter_edit_mode();
     const helix::PanelWidgetEntry orig = entry_on_page(0, "temperature");
     resize_down_one_cell(widget);
-    REQUIRE(entry_on_page(0, "temperature").rowspan == orig.rowspan + CELL_TRACKS);
+    REQUIRE(entry_on_page(0, "temperature").rowspan == orig.rowspan + kCellTracks);
     REQUIRE(GridEditModeTestAccess::snap_animating(grid()));
 
     // Before the snap ends, a swipe comes to rest on page 1.
@@ -4320,7 +4952,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     // A tap there selects, and the selection outlasts the time the snap would
     // have run.
     select_by_tap("fan");
-    process_lvgl(static_cast<int>(10 * READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(10 * kReadPeriodMs));
     CHECK(grid().selected_widget() == widget_on(1, "fan"));
     check_session_on_screen();
 }
@@ -4346,7 +4978,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     settle_swipe_on(1);
     REQUIRE(grid().page_index() == 1);
     REQUIRE_FALSE(GridEditModeTestAccess::snap_animating(grid()));
-    process_lvgl(static_cast<int>(10 * READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(10 * kReadPeriodMs));
     CHECK(GridEditModeTestAccess::shield(grid()) == shield);
     check_session_on_screen();
     CHECK(widget_on(0, "temperature") == widget);
@@ -4354,12 +4986,23 @@ TEST_CASE_METHOD(EditHomeFixture,
     // And back.
     settle_swipe_on(0);
     REQUIRE(grid().page_index() == 0);
-    process_lvgl(static_cast<int>(10 * READ_PERIOD_MS));
+    process_lvgl(static_cast<int>(10 * kReadPeriodMs));
 
     const lv_area_t now = area_of(widget_on(0, "temperature"));
     INFO("height before " << lv_area_get_height(&before) << ", now " << lv_area_get_height(&now));
     CHECK(lv_area_get_height(&now) > lv_area_get_height(&before));
 }
+
+namespace {
+
+/// Two taps on widget @p id open its callout, and its Remove row removes it.
+void trash_by_tap(EditHomeFixture& f, const char* id) {
+    f.open_callout_by_taps(id);
+    f.tap_callout_row("tile_callout_remove");
+    REQUIRE_FALSE(f.config().is_placed(id));
+}
+
+} // namespace
 
 TEST_CASE_METHOD(EditHomeFixture,
                  "the delete-page button asks first, and its confirmation removes the page",
@@ -4374,21 +5017,27 @@ TEST_CASE_METHOD(EditHomeFixture,
     helix::ui::modal_init_subjects();
     build_home();
     widget_on(1, "fan");
-    enter_edit_mode(1);
+    enter_edit_mode(0);
+    trash_by_tap(*this, "temperature");
+    settle();
+    show_page(1);
 
-    lv_obj_t* button = GridEditModeTestAccess::delete_page_button(grid());
-    REQUIRE(button != nullptr);
-    lv_point_t b = center_of(button);
-    REQUIRE(lv_indev_search_obj(lv_screen_active(), &b) == button);
-    indev.press(b.x, b.y);
-    indev.release(b.x, b.y);
-    process_lvgl(static_cast<int>(READ_PERIOD_MS));
+    REQUIRE(helix::delete_page_offered());
+    panel().request_delete_edit_page();
+    process_lvgl(static_cast<int>(kReadPeriodMs));
 
-    // The tap asks, and removes nothing yet.
+    // The tap asks, and removes nothing yet. It withdraws the removal's Undo,
+    // which would move or re-add pages under the confirmation.
     lv_obj_t* dialog = ModalStack::instance().top_dialog();
     REQUIRE(dialog != nullptr);
     CHECK(config().page_count() == 2);
     CHECK(HomePanelTestAccess::edit_mode_active(panel()));
+    CHECK(helix::ui::last_action_toast_dismissed());
+    CHECK(helix::ui::fire_last_toast_action());
+    CHECK_FALSE(config().is_placed("temperature"));
+    // The confirmation deletes the page it asked about, wherever the session
+    // has moved since.
+    show_page(0);
 
     lv_obj_t* confirm = lv_obj_find_by_name(dialog, "btn_primary");
     REQUIRE(confirm != nullptr);
@@ -4527,15 +5176,15 @@ TEST_CASE_METHOD(XMLTestFixture, "deinit_subjects withdraws the page badge subje
 
     // Published by the constructor, not by init_subjects(), so deinit_subjects()
     // withdraws them whether or not init_subjects() ran.
-    static constexpr std::array<const char*, 2> PANEL_SUBJECTS = {"home_page_badge",
+    static constexpr std::array<const char*, 2> kPanelSubjects = {"home_page_badge",
                                                                   "home_populated_pages"};
-    for (const char* name : PANEL_SUBJECTS) {
+    for (const char* name : kPanelSubjects) {
         INFO(name);
         REQUIRE(lv_xml_get_subject(NULL, name) != nullptr);
     }
 
     panel.deinit_subjects();
-    for (const char* name : PANEL_SUBJECTS) {
+    for (const char* name : kPanelSubjects) {
         INFO(name);
         CHECK(lv_xml_get_subject(NULL, name) == nullptr);
     }
@@ -4558,11 +5207,11 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // the registry and component loader are process-wide, so the case starts
     // from neither: the lookups below resolve only through what
     // register_xml_components() installs.
-    static constexpr std::array<const char*, 2> PAGE_COMPONENTS = {"home_page_container",
+    static constexpr std::array<const char*, 2> kPageComponents = {"home_page_container",
                                                                    "home_next_page_slot"};
     lv_xml_set_component_loader(nullptr);
-    helix::test::ScopeExit restore_loader([] { helix::register_xml_on_first_use(); });
-    for (const char* name : PAGE_COMPONENTS) {
+    helix::ScopeExit restore_loader([] { helix::register_xml_on_first_use(); });
+    for (const char* name : kPageComponents) {
         INFO(name);
         lv_xml_component_unregister(name);
         REQUIRE(lv_xml_component_get_scope(name) == nullptr);
@@ -4570,8 +5219,641 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     helix::register_xml_components();
 
-    for (const char* name : PAGE_COMPONENTS) {
+    for (const char* name : kPageComponents) {
         INFO(name);
         CHECK(lv_xml_component_get_scope(name) != nullptr);
     }
+}
+
+// A page population drains queued work under its own frame. A drained callback
+// that builds or rebuilds the carousel must leave the panel holding only the new
+// carousel, with every page populated on it:
+//  - a full population draining a rebuild;
+//  - a population whose page only flips hardware gates (a partial path with a
+//    drain of its own) draining a rebuild;
+//  - a population draining finalize_setup()'s build, which has no teardown
+//    before it, so the outer population must still read as stale.
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a carousel built by work a page population drains ends up populated",
+                 "[home][drain_reentrancy]") {
+    struct Row {
+        const char* what;
+        bool gate_flip;  // record page 0 as built with its first widget gated
+        bool full_build; // drain build_carousel() rather than rebuild_carousel()
+    };
+    const Row row = GENERATE(Row{"rebuild under a population", false, false},
+                             Row{"rebuild under a gate-flip population", true, false},
+                             Row{"build without teardown under a population", false, true});
+    INFO(row.what);
+
+    build_home();
+    if (row.gate_flip) {
+        auto ids = HomePanelTestAccess::built_ids(panel(), 0);
+        REQUIRE_FALSE(ids.empty());
+        ids[0] += helix::kGatedIdSuffix;
+        HomePanelTestAccess::set_built_ids(panel(), 0, ids);
+    }
+    bool ran = false;
+    helix::ui::UpdateQueue::instance().queue("test::build_mid_populate", [this, &ran, row]() {
+        ran = true;
+        if (row.full_build) {
+            HomePanelTestAccess::build_carousel(panel());
+        } else {
+            HomePanelTestAccess::rebuild_carousel(panel(), 0);
+        }
+    });
+
+    if (row.gate_flip) {
+        HomePanelTestAccess::populate_unforced(panel());
+    } else {
+        HomePanelTestAccess::populate(panel());
+    }
+    REQUIRE(ran);
+    settle();
+
+    REQUIRE(page_count() == 2);
+    for (int i = 0; i < page_count(); ++i) {
+        INFO("page " << i);
+        REQUIRE(helix::test::widget_in_tree(page(i)));
+        CHECK(helix::ui::is_on_active_screen(page(i)));
+    }
+    CHECK(widget_on(0, "temperature") != nullptr);
+    CHECK(widget_on(1, "fan") != nullptr);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a carousel rebuilt by work a teardown drains is torn down with it",
+                 "[home][drain_reentrancy]") {
+    build_home();
+    bool ran = false;
+    helix::ui::UpdateQueue::instance().queue("test::rebuild_mid_teardown", [this, &ran]() {
+        ran = true;
+        HomePanelTestAccess::rebuild_carousel(panel(), 0);
+    });
+
+    HomePanelTestAccess::release_carousel(panel());
+    REQUIRE(ran);
+
+    // Nothing of either carousel is left for the panel to reach.
+    CHECK(page_count() == 0);
+    CHECK(carousel() == nullptr);
+    CHECK(slot_container() == nullptr);
+    settle();
+}
+
+// A build whose page population drains a rebuild that shrinks the page set must
+// stop: its own page count no longer describes the carousel.
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a carousel build whose population drains a smaller rebuild stops there",
+                 "[home][drain_reentrancy]") {
+    build_home();
+    REQUIRE(page_count() == 2);
+
+    // Queued from inside the teardown's frozen drain, so it lands in the first
+    // page population's drain of the build that follows.
+    helix::ui::UpdateQueue::instance().queue("test::requeue_shrink", [this]() {
+        helix::ui::UpdateQueue::instance().queue("test::shrink_and_rebuild", [this]() {
+            REQUIRE(config().remove_page(1));
+            HomePanelTestAccess::rebuild_carousel(panel(), 0);
+        });
+    });
+
+    helix::LogCapture log(512);
+    HomePanelTestAccess::rebuild_carousel(panel(), 0);
+    settle();
+
+    CHECK(log.count_containing("out of range") == 0);
+    REQUIRE(page_count() == 1);
+    CHECK(widget_on(0, "temperature") != nullptr);
+}
+
+// A page that cannot be re-seated in place is populated instead, with a drain of
+// its own. A rebuild run by that drain owns the pages, so the re-seat stops
+// rather than re-seating the rebuild's pages from its stale loop.
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a re-seat whose page population drains a carousel rebuild stops there",
+                 "[home][drain_reentrancy]") {
+    build_home();
+    settle();
+    // An entry with no cell cannot be re-seated, so page 0 is populated.
+    auto& entries = config().page_entries_mut(0);
+    auto temp = std::find_if(entries.begin(), entries.end(), [](const helix::PanelWidgetEntry& e) {
+        return e.id == "temperature";
+    });
+    REQUIRE(temp != entries.end());
+    temp->col = -1;
+    temp->row = -1;
+
+    bool ran = false;
+    helix::ui::UpdateQueue::instance().queue("test::rebuild_mid_reseat", [this, &ran]() {
+        ran = true;
+        HomePanelTestAccess::rebuild_carousel(panel(), 0);
+    });
+
+    helix::LogCapture log(512);
+    CHECK(HomePanelTestAccess::reseat(panel()));
+    REQUIRE(ran);
+    CHECK(log.count_containing("re-seated") == 0);
+    settle();
+    REQUIRE(page_count() == 2);
+    CHECK(widget_on(1, "fan") != nullptr);
+}
+
+// ============================================================================
+// Drag surfaces: a widget's drag-consuming object keeps the hold and the swipe
+// ============================================================================
+
+namespace {
+
+/// A child filling @p widget, bubbling its events the way population makes a
+/// widget's children bubble (set_event_bubble_recursive).
+lv_obj_t* fill_child(lv_obj_t* widget, lv_obj_t* child) {
+    lv_obj_set_size(child, LV_PCT(100), LV_PCT(100));
+    lv_obj_center(child);
+    lv_obj_set_event_bubble(child, true);
+    lv_obj_update_layout(widget);
+    return child;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on a widget's drag surface does not enter edit mode",
+                 "[home][drag_surface]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    lv_obj_t* surface = fill_child(widget, lv_obj_create(widget));
+
+    SECTION("marked: the hold belongs to the surface") {
+        helix::ui::mark_drag_surface(surface);
+        const lv_point_t c = center_of(surface);
+        indev.press(c.x, c.y);
+        indev.hold(indev.long_press_hold_ms());
+        CHECK_FALSE(HomePanelTestAccess::edit_mode_active(panel()));
+        indev.release(c.x, c.y);
+    }
+
+    SECTION("unmarked: the hold enters edit mode") {
+        const lv_point_t c = center_of(surface);
+        indev.press(c.x, c.y);
+        indev.hold(indev.long_press_hold_ms());
+        CHECK(HomePanelTestAccess::edit_mode_active(panel()));
+        indev.release(c.x, c.y);
+    }
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on a fan arc's ring does not enter edit mode",
+                 "[home][drag_surface][fan]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    lv_obj_t* arc = fill_child(widget, lv_arc_create(widget));
+    // The arc's knob track runs around its edge; press on the ring.
+    const lv_point_t ring{center_of(arc).x, area_of(arc).y1 + 4};
+    indev.press(ring.x, ring.y);
+    indev.hold(indev.long_press_hold_ms());
+    CHECK_FALSE(HomePanelTestAccess::edit_mode_active(panel()));
+    indev.release(ring.x, ring.y);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a horizontal drag on a drag surface leaves the page in place",
+                 "[home][drag_surface]") {
+    build_home();
+    REQUIRE(scroll_live());
+    lv_obj_t* widget = widget_on(0, "temperature");
+    lv_obj_t* surface = fill_child(widget, lv_obj_create(widget));
+    helix::ui::mark_drag_surface(surface);
+
+    constexpr int kMoves = 8;
+    const int32_t step = (2 * lv_obj_get_content_width(scroller()) / 3) / kMoves;
+    REQUIRE(step > 0);
+    const lv_point_t c = center_of(surface);
+    indev.press(c.x, c.y);
+    int32_t x = c.x;
+    for (int i = 0; i < kMoves; ++i) {
+        x -= step;
+        indev.move(x, c.y);
+    }
+    indev.hold(LV_INDEV_VECT_HIST_SIZE * kReadPeriodMs);
+    CHECK(lv_indev_get_scroll_obj(indev.indev()) == nullptr);
+    indev.release(x, c.y);
+    settle();
+
+    CHECK(current_page() == 0);
+    CHECK(lv_obj_get_scroll_x(scroller()) == 0);
+    CHECK_FALSE(HomePanelTestAccess::edit_mode_active(panel()));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "mark_drag_surface sets the flag and the input flags it needs",
+                 "[home][drag_surface]") {
+    lv_obj_t* parent = lv_obj_create(test_screen());
+    lv_obj_t* obj = lv_obj_create(parent);
+    lv_obj_set_clickable(obj, false);
+    lv_obj_set_gesture_bubble(obj, true);
+    REQUIRE_FALSE(helix::ui::is_drag_surface_hit(obj, parent));
+
+    helix::ui::mark_drag_surface(obj);
+
+    CHECK(helix::ui::obj_has_flags(obj, helix::ui::kDragSurfaceFlag));
+    CHECK(lv_obj_is_clickable(obj));
+    CHECK(lv_obj_is_press_lock(obj));
+    CHECK_FALSE(lv_obj_is_scrollable(obj));
+    CHECK_FALSE(lv_obj_is_scroll_chain_hor(obj));
+    CHECK_FALSE(lv_obj_is_scroll_chain_ver(obj));
+    CHECK_FALSE(lv_obj_is_gesture_bubble(obj));
+
+    // A press on a child of the surface is a hit; the walk stops at stop_at.
+    lv_obj_t* child = lv_obj_create(obj);
+    CHECK(helix::ui::is_drag_surface_hit(child, parent));
+    CHECK_FALSE(helix::ui::is_drag_surface_hit(parent, parent));
+    CHECK_FALSE(helix::ui::is_drag_surface_hit(child, child));
+}
+
+// ---------------------------------------------------------------------------
+// Undo on the removal toast
+// ---------------------------------------------------------------------------
+
+TEST_CASE_METHOD(EditHomeFixture, "Undo shows the widget back on its own page",
+                 "[undo][home][grid_edit]") {
+    // From another page, and from the next-page slot, where the session stays
+    // scoped to the last page while the carousel shows the slot.
+    const bool from_slot = GENERATE(false, true);
+    build_home(from_slot ? 1 : 2, from_slot ? 1 : 2);
+    enter_edit_mode(0);
+    const helix::PanelWidgetEntry before = entry_on_page(0, "temperature");
+    trash_by_tap(*this, "temperature");
+    settle();
+    if (from_slot) {
+        settle_swipe_on(1);
+    } else {
+        show_page(1);
+    }
+    REQUIRE(current_page() == 1);
+
+    REQUIRE(helix::ui::fire_last_toast_action());
+    settle();
+    CHECK(grid().page_index() == 0);
+    CHECK(grid().selected_widget() == widget_on(0, "temperature"));
+    // Its own cell is free on its own page, whatever the page on screen holds there.
+    CHECK(entry_on_page(0, "temperature").col == before.col);
+    CHECK(entry_on_page(0, "temperature").row == before.row);
+    check_session_on_screen();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "Undo puts back the middle page the removal emptied",
+                 "[undo][home][grid_edit]") {
+    build_home_of_three_pages();
+    enter_edit_mode(1);
+    const PageSetChange removal = watch_page_set_change();
+    trash_by_tap(*this, "fan");
+    run_page_set_rebuild(removal, 1);
+    settle();
+
+    const PageSetChange undo = watch_page_set_change();
+    REQUIRE(helix::ui::fire_last_toast_action());
+    // The page on screen moves to index 2; one slide reaches the page put back.
+    run_page_set_rebuild(undo, 2, 1);
+    settle();
+    CHECK(page_count() == 3);
+    widget_on(1, "fan");
+    widget_on(2, "clock");
+    check_session_on_screen();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "opening the widget catalog withdraws the undo",
+                 "[undo][home][grid_edit]") {
+    build_home();
+    ScopedWidgetCatalog catalog;
+    enter_edit_mode(0);
+    trash_by_tap(*this, "temperature");
+    settle();
+
+    panel().open_widget_catalog();
+    ScopedWidgetCatalog::settle_queue();
+    REQUIRE(grid().is_catalog_open());
+    CHECK(helix::ui::last_action_toast_dismissed());
+    CHECK(helix::ui::fire_last_toast_action());
+    ScopedWidgetCatalog::settle_queue();
+    CHECK_FALSE(config().is_placed("temperature"));
+}
+
+// ---------------------------------------------------------------------------
+// The tile callout (prestonbrown/helixscreen#2025)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool areas_overlap(const lv_area_t& a, const lv_area_t& b) {
+    return !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+}
+
+} // namespace
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a tap on the selected tile opens its callout around it, with no pills",
+                 "[edit-callout][grid_edit][home]") {
+    build_home();
+    enter_edit_mode();
+    select_by_tap("temperature");
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+    // The first tap only selects.
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK(callout_part("tile_callout_remove") == nullptr);
+
+    tap_selected("temperature");
+    REQUIRE(grid().is_callout_open());
+    CHECK(grid().selected_widget() == widget_on(0, "temperature"));
+
+    // The card sits beside the tile, inside the screen, and the ring is on the
+    // tile.
+    const lv_area_t tile = area_of(widget_on(0, "temperature"));
+    lv_obj_t* card = callout_part("context_menu");
+    REQUIRE(card != nullptr);
+    const lv_area_t card_area = area_of(card);
+    CHECK_FALSE(areas_overlap(card_area, tile));
+    const lv_area_t screen = area_of(lv_screen_active());
+    CHECK(card_area.x1 >= screen.x1);
+    CHECK(card_area.x2 <= screen.x2);
+    CHECK(card_area.y1 >= screen.y1);
+    CHECK(card_area.y2 <= screen.y2);
+    lv_obj_t* ring = callout_part("tile_callout_ring");
+    REQUIRE(ring != nullptr);
+    const lv_area_t ring_area = area_of(ring);
+    CHECK(ring_area.x1 == tile.x1);
+    CHECK(ring_area.y1 == tile.y1);
+    CHECK(ring_area.x2 == tile.x2);
+    CHECK(ring_area.y2 == tile.y2);
+    // A widget with no configure action gets only Remove.
+    lv_obj_t* configure = callout_part("tile_callout_configure");
+    REQUIRE(configure != nullptr);
+    CHECK(lv_obj_is_hidden(configure));
+    lv_obj_t* remove = callout_part("tile_callout_remove");
+    REQUIRE(remove != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(remove));
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on a tile raises its callout, and lifting leaves it open",
+                 "[edit-callout][grid_edit][home]") {
+    build_home();
+    enter_edit_mode();
+    const bool preselected = GENERATE(false, true);
+    CAPTURE(preselected);
+    if (preselected) {
+        select_by_tap("temperature");
+    }
+    lv_obj_t* widget = widget_on(0, "temperature");
+    const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms());
+    // Raised with the finger still down; nothing is dragged yet.
+    REQUIRE(grid().is_callout_open());
+    CHECK_FALSE(grid().is_dragging());
+    // A finger settling within the drag threshold leaves it up.
+    const int settle_x = c.x + past_drag_threshold() - 1;
+    indev.move(settle_x, c.y);
+    REQUIRE(grid().is_callout_open());
+    indev.release(settle_x, c.y);
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+
+    // The lift is neither a dismissal nor a tap on a row.
+    REQUIRE(grid().is_callout_open());
+    CHECK(config().is_placed("temperature"));
+    // The widget is back in its cell, selected, and the drop committed nothing.
+    CHECK(lv_obj_get_parent(widget_on(0, "temperature")) == page(0));
+    CHECK(grid().selected_widget() == widget_on(0, "temperature"));
+    const helix::PanelWidgetEntry now = entry_on_page(0, "temperature");
+    CHECK(now.col == origin.col);
+    CHECK(now.row == origin.row);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold that moves the tile drags it and opens no callout",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(1, 1);
+    enter_edit_mode();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
+    const lv_point_t c = center_of(widget);
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms());
+    REQUIRE(grid().is_callout_open());
+    const int to_x = c.x + tracks_px(kCellTracks);
+    indev.move(c.x + 30, c.y);
+    CHECK_FALSE(grid().is_callout_open());
+    REQUIRE(grid().is_dragging());
+    indev.move(to_x, c.y);
+    indev.release(to_x, c.y);
+    settle();
+    CHECK(entry_on_page(0, "temperature").col != origin.col);
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK(callout_part("tile_callout_remove") == nullptr);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "a press on the selected tile that moves, or resizes it, opens no callout",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(1, 1);
+    enter_edit_mode();
+    select_by_tap("temperature");
+    lv_obj_t* widget = widget_on(0, "temperature");
+    SECTION("a press moved one px past the drag threshold and back") {
+        const lv_point_t c = center_of(widget);
+        indev.press(c.x, c.y);
+        indev.move(c.x + past_drag_threshold(), c.y);
+        indev.move(c.x, c.y);
+        indev.release(c.x, c.y);
+    }
+    SECTION("a resize from the edge band") {
+        resize_down_one_cell(widget);
+    }
+    settle();
+    CHECK_FALSE(grid().is_callout_open());
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on the selected tile's resize edge starts the resize",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(1, 1);
+    enter_edit_mode();
+    select_by_tap("temperature");
+    const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
+    const lv_area_t wa = area_of(widget_on(0, "temperature"));
+    const int x = (wa.x1 + wa.x2) / 2;
+    const int y = wa.y2 - 1;
+    REQUIRE(grid().detect_resize_edge(x, y, wa) == helix::GridEditMode::ResizeEdge::Bottom);
+    indev.press(x, y);
+    indev.hold(indev.long_press_hold_ms());
+    CHECK_FALSE(grid().is_callout_open());
+    const int to_y = y + tracks_px(kCellTracks);
+    indev.move(x, to_y);
+    indev.release(x, to_y);
+    settle();
+    CHECK(entry_on_page(0, "temperature").rowspan == origin.rowspan + kCellTracks);
+    CHECK_FALSE(grid().is_callout_open());
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a hold on a fixed-size tile's edge band raises its callout",
+                 "[edit-callout][grid_edit][home]") {
+    helix::RuntimeWidgetDef fixed;
+    fixed.id = "hold_test_fixed_tile";
+    fixed.display_name = "Fixed";
+    fixed.factory = stand_in_factory();
+    REQUIRE(helix::register_runtime_widget_def(std::move(fixed)));
+    helix::ScopeExit cleanup([] { helix::unregister_runtime_widget_def("hold_test_fixed_tile"); });
+    build_home(1, 1);
+    REQUIRE(config().place_entry("hold_test_fixed_tile", 0, 0, kCellTracks, kCellTracks,
+                                 kCellTracks) >= 0);
+    repopulate();
+    enter_edit_mode();
+    select_by_tap("hold_test_fixed_tile");
+    const lv_area_t wa = area_of(widget_on(0, "hold_test_fixed_tile"));
+    const int x = (wa.x1 + wa.x2) / 2;
+    const int y = wa.y2 - 1;
+    REQUIRE(grid().detect_resize_edge(x, y, wa) == helix::GridEditMode::ResizeEdge::Bottom);
+    indev.press(x, y);
+    indev.hold(indev.long_press_hold_ms());
+    CHECK(grid().is_callout_open());
+    indev.release(x, y);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "an indev reset under a hold's callout closes it and ends the arm",
+                 "[edit-callout][grid_edit][home]") {
+    build_home();
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget_on(0, "temperature"));
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms());
+    REQUIRE(grid().is_callout_open());
+    REQUIRE(grid().owns_gesture());
+    REQUIRE_FALSE(scroll_live());
+    lv_indev_reset(indev.indev(), nullptr);
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK_FALSE(grid().owns_gesture());
+    CHECK(scroll_live());
+    indev.release(c.x, c.y);
+    settle();
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a raising finger's lift restarts the callout's row lockout",
+                 "[edit-callout][grid_edit][home]") {
+    build_home();
+    enter_edit_mode();
+    const lv_point_t c = center_of(widget_on(0, "temperature"));
+    indev.press(c.x, c.y);
+    indev.hold(indev.long_press_hold_ms() + 2 * helix::ui::TapLockout::kDefaultMs);
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+    REQUIRE(grid().is_callout_open());
+    indev.release(c.x, c.y);
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+
+    // The bounce, right after the lift.
+    const lv_point_t r = center_of(callout_part("tile_callout_remove"));
+    indev.press(r.x, r.y);
+    indev.release(r.x, r.y);
+    CHECK(grid().is_callout_open());
+    CHECK(config().is_placed("temperature"));
+
+    tap_callout_row("tile_callout_remove");
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK_FALSE(config().is_placed("temperature"));
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "the callout's Configure row closes it and runs the widget's configure",
+                 "[edit-callout][grid_edit][home]") {
+    build_home();
+    lv_obj_t* widget = widget_on(0, "temperature");
+    ConfigurableTestWidget configurable;
+    lv_obj_set_user_data(widget, &configurable);
+    enter_edit_mode();
+    open_callout_by_taps("temperature");
+    lv_obj_t* configure = callout_part("tile_callout_configure");
+    REQUIRE(configure != nullptr);
+    REQUIRE_FALSE(lv_obj_is_hidden(configure));
+
+    SECTION("a tap inside the lockout does nothing") {
+        lv_point_t r = center_of(configure);
+        indev.press(r.x, r.y);
+        indev.release(r.x, r.y);
+        CHECK(configurable.configure_calls == 0);
+        CHECK(grid().is_callout_open());
+    }
+    SECTION("a tap past the lockout configures") {
+        tap_callout_row("tile_callout_configure");
+        CHECK(configurable.configure_calls == 1);
+        CHECK_FALSE(grid().is_callout_open());
+        CHECK(grid().selected_widget() == widget);
+        CHECK(config().is_placed("temperature"));
+    }
+    lv_obj_set_user_data(widget, nullptr);
+}
+
+TEST_CASE_METHOD(EditHomeFixture,
+                 "the callout's Remove row removes the tile and offers Undo, which restores it",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(1, 1);
+    enter_edit_mode();
+    const helix::PanelWidgetEntry origin = entry_on_page(0, "temperature");
+    trash_by_tap(*this, "temperature");
+    CHECK_FALSE(grid().is_callout_open());
+    settle();
+    REQUIRE(helix::ui::fire_last_toast_action());
+    settle();
+    const helix::PanelWidgetEntry back = entry_on_page(0, "temperature");
+    CHECK(back.col == origin.col);
+    CHECK(back.row == origin.row);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "a tap beside the callout closes it and does nothing else",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(2, 2);
+    enter_edit_mode();
+    open_callout_by_taps("temperature");
+    lv_obj_t* widget = widget_on(0, "temperature");
+    const lv_area_t card = area_of(callout_part("context_menu"));
+    // An empty grid spot clear of the card: a tap there with the callout
+    // closed would deselect.
+    const lv_point_t spot = empty_spot(0);
+    REQUIRE_FALSE(areas_overlap(card, lv_area_t{spot.x, spot.y, spot.x, spot.y}));
+    indev.press(spot.x, spot.y);
+    indev.release(spot.x, spot.y);
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK(grid().selected_widget() == widget);
+    CHECK(config().is_placed("temperature"));
+    CHECK(current_page() == 0);
+    CHECK(HomePanelTestAccess::edit_mode_active(panel()));
+    // The backdrop is gone: the next tap reaches the grid again.
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+    indev.press(spot.x, spot.y);
+    indev.release(spot.x, spot.y);
+    CHECK(grid().selected_widget() == nullptr);
+}
+
+TEST_CASE_METHOD(EditHomeFixture, "the callout closes without acting when the session moves on",
+                 "[edit-callout][grid_edit][home]") {
+    build_home(2, 2);
+    enter_edit_mode();
+    open_callout_by_taps("temperature");
+    SECTION("edit mode exits") {
+        panel().exit_grid_edit_mode();
+    }
+    SECTION("the session switches page") {
+        show_page(1);
+        settle();
+    }
+    SECTION("the selection changes") {
+        grid().select_widget(nullptr);
+    }
+    SECTION("the widget catalog opens") {
+        ScopedWidgetCatalog catalog;
+        panel().open_widget_catalog();
+        ScopedWidgetCatalog::settle_queue();
+        CHECK_FALSE(grid().is_callout_open());
+        WidgetCatalogOverlay::close();
+        ScopedWidgetCatalog::settle_queue();
+    }
+    process_lvgl(static_cast<int>(kReadPeriodMs));
+    CHECK_FALSE(grid().is_callout_open());
+    CHECK(callout_part("tile_callout_remove") == nullptr);
+    CHECK(config().is_placed("temperature"));
 }

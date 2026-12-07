@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ams_backend_happy_hare.h"
+#include "core/update_queue.h"
 
 #include <string>
 #include <utility>
@@ -32,9 +33,6 @@ class HappyHareTestAccess {
     // --- private data -------------------------------------------------------
     // `auto&` deduces each member's own type, so adding an accessor never
     // restates a declaration that would then have to track the backend's.
-    template <class B> static auto& mutex(B& b) {
-        return b.mutex_;
-    }
     template <class B> static auto& slots(B& b) {
         return b.slots_;
     }
@@ -52,6 +50,12 @@ class HappyHareTestAccess {
     }
     template <class B> static auto& user_overrides(B& b) {
         return b.user_overrides_;
+    }
+    template <class B> static void console_text(B& b, std::string_view text) {
+        b.on_console_text(text);
+    }
+    template <class B> static auto& job_running_fn(B& b) {
+        return b.job_running_fn_;
     }
     template <class B> static auto& now_fn(B& b) {
         return b.now_fn_;
@@ -112,7 +116,7 @@ class HappyHareTestAccess {
     /// built. Lets a test assert the PRIVATE namespace without reaching for the
     /// store itself, which stays private.
     template <class B> static std::string store_namespace(const B& b) {
-        return b.override_store_ ? b.override_store_->namespace_for_test() : std::string();
+        return b.override_store_ ? b.override_store_->namespace_name() : std::string();
     }
 
     // --- private methods ----------------------------------------------------
@@ -122,12 +126,6 @@ class HappyHareTestAccess {
     template <class B, class... A> static decltype(auto) reapply_overrides(B& b, A&&... a) {
         return b.reapply_overrides(std::forward<A>(a)...);
     }
-    /// Retire a gate's departed-spool identity with no frame behind it, so a
-    /// test can see what the retire itself dropped rather than what the paint
-    /// that follows one in production restates.
-    template <class B, class... A> static decltype(auto) retire_departed_identity(B& b, A&&... a) {
-        return b.retire_departed_identity_locked(std::forward<A>(a)...);
-    }
     template <class B, class... A> static decltype(auto) update_unit_topologies(B& b, A&&... a) {
         return b.update_unit_topologies(std::forward<A>(a)...);
     }
@@ -136,6 +134,8 @@ class HappyHareTestAccess {
     }
     template <class B> static void on_started(B& b) {
         b.on_started();
+        // The store's first read lands through the update queue.
+        helix::ui::UpdateQueue::instance().drain();
     }
     template <class B, class... A> static decltype(auto) apply_heater_config(B& b, A&&... a) {
         return b.apply_heater_config(std::forward<A>(a)...);

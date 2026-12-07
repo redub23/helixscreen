@@ -54,17 +54,13 @@ std::string format_gcode_value(double v) {
 
 } // namespace
 
-// ============================================================================
 // MoonrakerMotionAPI Implementation
-// ============================================================================
 
 MoonrakerMotionAPI::MoonrakerMotionAPI(helix::IMoonrakerClient& client, helix::PrinterState& state,
                                        const SafetyLimits& safety_limits)
     : client_(client), state_(state), safety_limits_(safety_limits) {}
 
-// ============================================================================
 // Motion Control Operations
-// ============================================================================
 
 void MoonrakerMotionAPI::home_axes(const std::string& axes, SuccessCallback on_success,
                                    ErrorCallback on_error) {
@@ -84,17 +80,15 @@ void MoonrakerMotionAPI::home_axes(const std::string& axes, SuccessCallback on_s
     std::string gcode = generate_home_gcode(axes);
     spdlog::info("[Motion API] Homing axes: {} (G-code: {})", axes.empty() ? "all" : axes, gcode);
 
-    execute_gcode(gcode, on_success, on_error, HOMING_TIMEOUT_MS);
+    execute_gcode(gcode, on_success, on_error, kHomingTimeoutMs);
 }
 
 void MoonrakerMotionAPI::move_axis(char axis, double distance, double feedrate,
                                    SuccessCallback on_success, ErrorCallback on_error) {
-    // Reject NaN/Inf before any G-code generation
     if (reject_non_finite({distance, feedrate}, "move_axis", on_error)) {
         return;
     }
 
-    // Validate axis
     if (!is_valid_axis(axis)) {
         report_validation_error(on_error, "move_axis",
                                 "Invalid axis: " + std::string(1, axis) +
@@ -103,7 +97,6 @@ void MoonrakerMotionAPI::move_axis(char axis, double distance, double feedrate,
         return;
     }
 
-    // Validate distance is within safety limits
     if (!is_safe_distance(distance, safety_limits_)) {
         report_validation_error(
             on_error, "move_axis",
@@ -184,12 +177,10 @@ void MoonrakerMotionAPI::move_relative(double dx, double dy, double dz, double x
 
 void MoonrakerMotionAPI::move_to_position(char axis, double position, double feedrate,
                                           SuccessCallback on_success, ErrorCallback on_error) {
-    // Reject NaN/Inf before any G-code generation
     if (reject_non_finite({position, feedrate}, "move_to_position", on_error)) {
         return;
     }
 
-    // Validate axis
     if (!is_valid_axis(axis)) {
         report_validation_error(on_error, "move_to_position",
                                 "Invalid axis character (must be X, Y, Z, or E)",
@@ -197,7 +188,6 @@ void MoonrakerMotionAPI::move_to_position(char axis, double position, double fee
         return;
     }
 
-    // Validate position is within safety limits
     if (!is_safe_position(position, safety_limits_)) {
         report_validation_error(
             on_error, "move_to_position",
@@ -290,9 +280,7 @@ void MoonrakerMotionAPI::move_to(const helix::AxisTarget& target, double xy_feed
     execute_gcode(gcode, on_success, on_error);
 }
 
-// ============================================================================
 // G-code Generation Helpers
-// ============================================================================
 
 std::string MoonrakerMotionAPI::generate_home_gcode(const std::string& axes) {
     if (axes.empty()) {
@@ -340,9 +328,9 @@ std::string MoonrakerMotionAPI::generate_relative_move_gcode(double dx, double d
     // here disagreed with that gate: a cross-axis reversal nets ~1e-17 of float
     // cancellation residue onto one axis while another carries a real delta, and
     // the residue was serialized as a real term ("G0 X1e-17 Y2").
-    const bool move_x = std::abs(dx) > helix::AxisMove::EPSILON_MM;
-    const bool move_y = std::abs(dy) > helix::AxisMove::EPSILON_MM;
-    const bool move_z = std::abs(dz) > helix::AxisMove::EPSILON_MM;
+    const bool move_x = std::abs(dx) > helix::AxisMove::kEpsilonMm;
+    const bool move_y = std::abs(dy) > helix::AxisMove::kEpsilonMm;
+    const bool move_z = std::abs(dz) > helix::AxisMove::kEpsilonMm;
     if (!move_x && !move_y && !move_z) {
         return ""; // includes the all-zero case
     }
@@ -433,9 +421,7 @@ std::string MoonrakerMotionAPI::generate_absolute_move_gcode(char axis, double p
     return gcode;
 }
 
-// ============================================================================
 // G-code Execution
-// ============================================================================
 
 void MoonrakerMotionAPI::execute_gcode(const std::string& gcode, SuccessCallback on_success,
                                        ErrorCallback on_error, uint32_t timeout_ms,
@@ -531,7 +517,7 @@ void MoonrakerMotionAPI::execute_gcode(const std::string& gcode, SuccessCallback
         ps->app_motion_activity().note_sent();
     }
 
-    std::function<void(const json&)> success_wrapper;
+    helix::SharedCallback<void(const json&)> success_wrapper;
     if (on_success || stamp) {
         success_wrapper = [on_success, ps, stamp](json) {
             if (stamp) {

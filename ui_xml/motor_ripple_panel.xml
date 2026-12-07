@@ -1,0 +1,144 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Vertical Artifact Check: a motor ripple speed sweep. One view per ripple_view:
+     0 Start, 1 Running, 2 Results, 3 Error. MotorRipplePanel owns every subject here
+     and draws the chart into ripple_chart. -->
+<component>
+  <styles>
+    <!-- The intro brings its own margins; the other views pad the content. -->
+    <style name="content_padded" pad_all="#space_md" pad_row="#space_sm"/>
+    <style name="content_flush" pad_all="0" pad_row="0"/>
+  </styles>
+  <view name="motor_ripple_panel" extends="overlay_panel" title="Vertical Artifact Check" bg_color="#screen_bg">
+    <overlay_panel-overlay_content scrollable="false" flex_flow="column">
+      <bind_style_if_not_eq name="content_padded" subject="ripple_view" ref_value="0"/>
+      <bind_style_if_eq name="content_flush" subject="ripple_view" ref_value="0"/>
+      <!-- START (0): the intro -->
+      <lv_obj name="ripple_start"
+              width="100%" flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false">
+        <bind_flag_if_not_eq subject="ripple_view" flag="hidden" ref_value="0"/>
+        <calibration_intro name="ripple_intro"
+                           settings_micro_hidden_cond="1" left_label="Now" right_label="What it does"
+                           primary_name="btn_ripple_start" primary_text="Run the check"
+                           primary_callback="on_ripple_start" primary_moves_machine="true"
+                           status_subject="ripple_intro_time">
+          <!-- The last check's speeds to avoid, as the print-start warning uses them -->
+          <lv_obj name="ripple_now_card"
+                  width="100%" height="content" style_radius="#border_radius" style_bg_color="#elevated_bg"
+                  style_bg_opa="24%" style_border_width="0" style_pad_hor="#space_md" style_pad_ver="#space_md"
+                  style_pad_gap="#space_xxs" flex_flow="column" scrollable="false">
+            <text_small name="ripple_now_avoid"
+                        width="100%" text="Speeds to avoid" style_text_font="#cal_font_name" style_text_color="#text">
+              <bind_flag_if_not_eq subject="ripple_now" flag="hidden" ref_value="1"/>
+            </text_small>
+            <text_small name="ripple_now_speeds"
+                        width="100%" bind_text="ripple_now_speeds" style_text_font="#cal_font_mono"
+                        style_text_color="#text">
+              <bind_flag_if_not_eq subject="ripple_now" flag="hidden" ref_value="1"/>
+            </text_small>
+            <text_small name="ripple_now_clear"
+                        width="100%" text="No speed stood out" style_text_font="#cal_font_name" style_text_color="#text">
+              <bind_flag_if_not_eq subject="ripple_now" flag="hidden" ref_value="2"/>
+            </text_small>
+            <text_small name="ripple_now_never"
+                        width="100%" text="Not checked yet" style_text_font="#cal_font_name" style_text_color="#text">
+              <bind_flag_if_not_eq subject="ripple_now" flag="hidden" ref_value="0"/>
+            </text_small>
+          </lv_obj>
+          <text_small name="ripple_now_caption"
+                      width="100%" bind_text="ripple_now_caption" style_text_font="#cal_font_detail"
+                      style_text_color="#text_muted"/>
+          <calibration_intro-settings>
+            <text_small name="ripple_intro_desc"
+                        width="100%" bind_text="ripple_intro_text" style_text_font="#cal_font_subtitle"
+                        style_text_color="#text_muted" style_text_line_space="#space_xxs"/>
+          </calibration_intro-settings>
+          <calibration_intro-badges>
+            <cal_intro_badge name="ripple_badge_loud" text="loud" variant="warm"/>
+            <cal_intro_badge name="ripple_badge_moves" text="homes, then moves fast"/>
+          </calibration_intro-badges>
+        </calibration_intro>
+      </lv_obj>
+
+      <!-- RUNNING (1) and RESULTS (2) share the chart -->
+      <lv_obj name="ripple_chart_view"
+              width="100%" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm"
+              scrollable="false">
+        <bind_flag_if cond="ripple_view ne 1 and ripple_view ne 2" flag="hidden"/>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_xs" scrollable="false">
+          <choice_button name="btn_ripple_motor_x"
+                         flex_grow="1" text="X motor" subject="ripple_motor" value="0" callback="on_ripple_motor"
+                         user_data="0"/>
+          <choice_button name="btn_ripple_motor_y"
+                         flex_grow="1" text="Y motor" subject="ripple_motor" value="1" callback="on_ripple_motor"
+                         user_data="1">
+            <bind_flag_if_eq subject="ripple_has_y" flag="hidden" ref_value="0"/>
+          </choice_button>
+        </lv_obj>
+        <lv_obj name="ripple_chart" width="100%" flex_grow="3" style_pad_all="0" scrollable="false"/>
+        <text_small width="100%"
+                    long_mode="wrap" style_text_color="#text_muted"
+                    text="Faint lines: compensation off. Bright lines: compensation on.">
+          <bind_flag_if cond="ripple_compare eq 0 or ripple_view ne 2" flag="hidden"/>
+        </text_small>
+
+        <!-- RUNNING -->
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
+          <bind_flag_if_not_eq subject="ripple_view" flag="hidden" ref_value="1"/>
+          <text_body width="100%" long_mode="wrap" bind_text="ripple_progress_text"/>
+          <!-- SIZE_OK: a fixed hairline track, as the other progress bars. -->
+          <lv_bar name="ripple_progress_bar"
+                  width="100%" height="6" bind_value="ripple_progress" min_value="0" max_value="100"
+                  style_radius="#border_radius" style_radius-indicator="#border_radius"/>
+          <ui_button name="btn_ripple_cancel" width="100%" text="Cancel" variant="secondary">
+            <event_cb trigger="clicked" callback="on_ripple_close"/>
+          </ui_button>
+        </lv_obj>
+
+        <!-- RESULTS: the text scrolls so the chart keeps its share of the height -->
+        <lv_obj name="ripple_results_text"
+                width="100%" flex_grow="2" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs"
+                scroll_dir="ver">
+          <bind_flag_if_not_eq subject="ripple_view" flag="hidden" ref_value="2"/>
+          <text_body name="ripple_summary" width="100%" long_mode="wrap" bind_text="ripple_summary_text"/>
+          <text_small name="ripple_reduction" width="100%" long_mode="wrap" bind_text="ripple_reduction_text">
+            <bind_flag_if_eq subject="ripple_compare" flag="hidden" ref_value="0"/>
+          </text_small>
+        </lv_obj>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
+          <bind_flag_if_not_eq subject="ripple_view" flag="hidden" ref_value="2"/>
+          <lv_obj width="100%"
+                  height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md" scrollable="false">
+            <ui_button name="btn_ripple_again" flex_grow="1" text="Run Again" variant="secondary">
+              <event_cb trigger="clicked" callback="on_ripple_again"/>
+            </ui_button>
+            <ui_button name="btn_ripple_done" flex_grow="1" text="Done">
+              <event_cb trigger="clicked" callback="on_ripple_close"/>
+            </ui_button>
+          </lv_obj>
+        </lv_obj>
+      </lv_obj>
+
+      <!-- ERROR (3) -->
+      <lv_obj name="ripple_error"
+              width="100%" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm"
+              scrollable="false">
+        <bind_flag_if_not_eq subject="ripple_view" flag="hidden" ref_value="3"/>
+        <text_body width="100%" long_mode="wrap" style_text_color="#danger" bind_text="ripple_error_text"/>
+        <lv_obj width="100%" flex_grow="1" style_pad_all="0" scrollable="false"/>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md" scrollable="false">
+          <ui_button name="btn_ripple_error_again" flex_grow="1" text="Try Again" variant="secondary">
+            <event_cb trigger="clicked" callback="on_ripple_again"/>
+          </ui_button>
+          <ui_button name="btn_ripple_error_close" flex_grow="1" text="Close">
+            <event_cb trigger="clicked" callback="on_ripple_close"/>
+          </ui_button>
+        </lv_obj>
+      </lv_obj>
+    </overlay_panel-overlay_content>
+  </view>
+</component>

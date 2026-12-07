@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "core/subject.h"
+#include "json_fwd.h"
 #include "subject_managed_panel.h"
 
 #include <atomic>
@@ -10,10 +12,8 @@
 #include <optional>
 #include <string>
 
-#include "hv/json.hpp"
-
-// Forward declare ConnectionState and KlippyState (defined in moonraker_client.h and
-// printer_state.h)
+// Forward declare ConnectionState and KlippyState (defined in connection_state.h and
+// klippy_state.h)
 namespace helix {
 enum class ConnectionState;
 }
@@ -23,6 +23,12 @@ enum class KlippyState;
 
 namespace helix {
 
+/// Whether the Moonraker this connection talks to runs on this host. Unknown
+/// until the CONNECTED edge of the current connection settles it, and again
+/// after any other connection edge or a printer switch, so a verdict from an
+/// earlier connection is never read as this one's.
+enum class MoonrakerLocality { Unknown = 0, Local = 1, Remote = 2 };
+
 /**
  * @brief Manages network and connection state subjects for Moonraker connectivity
  *
@@ -30,9 +36,7 @@ namespace helix {
  * and Klipper firmware state. Also maintains a derived nav_buttons_enabled
  * subject that combines connection and klippy state for UI gating.
  *
- * Extracted from PrinterState as part of god class decomposition.
- *
- * Subjects (7 total):
+ * Subjects (9 total):
  * - printer_connection_state_ (int) - ConnectionState enum values
  * - printer_connection_message_ (string, 128-byte buffer) - status message
  * - network_status_ (int) - NetworkStatus enum values
@@ -40,18 +44,24 @@ namespace helix {
  * - nav_buttons_enabled_ (int, derived) - 1 when connected AND klippy ready
  * - moonraker_connection_state_ (int, derived) - 1 when Moonraker WebSocket connected
  * - moonraker_is_remote_ (int) - 1 when the connected Moonraker is NOT this host
+ * - moonraker_locality_ (int) - MoonrakerLocality for the current connection
+ * - klippy_state_message_seq_ (int) - bumped on every state message change
  *
  * Additional state:
- * - was_ever_connected_ (bool) - tracks if ever successfully connected this session
+ * - was_ever_connected_ (bool) - whether this printer has connected since it became the
+ *   current one
  *
- * @note The was_ever_connected_ flag persists across resets - it tracks session lifetime.
+ * @note The was_ever_connected_ flag stays true through disconnects and reconnects. Only
+ * clear_data() clears it. PrinterState::deinit_subjects() runs that through
+ * PrinterState::clear_printer_data(), and a printer switch deinitializes the subjects
+ * before it rebuilds the UI: the status icon then shows the next printer as not connected
+ * yet, not as having lost its connection.
  */
 class PrinterNetworkState {
   public:
     PrinterNetworkState();
     ~PrinterNetworkState() = default;
 
-    // Non-copyable
     PrinterNetworkState(const PrinterNetworkState&) = delete;
     PrinterNetworkState& operator=(const PrinterNetworkState&) = delete;
 
@@ -65,6 +75,14 @@ class PrinterNetworkState {
      * @brief Deinitialize subjects (called by SubjectManager automatically)
      */
     void deinit_subjects();
+
+    /// Forget the printer this state described: the plain members that
+    /// deinit_subjects() leaves alone. PrinterState::clear_printer_data() runs it.
+    void clear_data() {
+        klippy_state_message_.clear();
+        was_ever_connected_ = false;
+        last_unknown_klippy_state_.clear();
+    }
 
     // ========================================================================
     // Setters
@@ -134,6 +152,12 @@ class PrinterNetworkState {
         return klippy_state_from_live_.load();
     }
 
+    /// Whether the klippy_state subject holds a state a source reported, rather
+    /// than the SHUTDOWN placeholder it starts with. Main thread only.
+    bool klippy_state_reported() const {
+        return klippy_state_reported_;
+    }
+
     /// Start a new connection session: clears the watermark and the live latch and
     /// advances klippy_epoch(). Synchronous, any thread.
     void reset_klippy_state_freshness();
@@ -151,6 +175,9 @@ class PrinterNetworkState {
      * resolve to this host (remote screen); 0 = local/unknown.
      */
     void set_moonraker_is_remote_internal(bool remote);
+
+    /// Set the moonraker_locality subject (synchronous, must be on UI thread).
+    void set_moonraker_locality_internal(MoonrakerLocality locality);
 
     // ========================================================================
     // Subject accessors
@@ -190,6 +217,12 @@ class PrinterNetworkState {
     /// Remote-screen verdict (1 = connected Moonraker is not this host; 0 = local/unknown)
     lv_subject_t* get_moonraker_is_remote_subject() {
         return &moonraker_is_remote_;
+    }
+
+    /// Locality verdict for the current connection (MoonrakerLocality: 0 Unknown,
+    /// 1 Local, 2 Remote)
+    lv_subject_t* get_moonraker_locality_subject() {
+        return &moonraker_locality_;
     }
 
     /// Klipper state message (error/shutdown reason from webhooks, e.g. "Max force exceeded...")
@@ -235,20 +268,19 @@ class PrinterNetworkState {
     void update_nav_buttons_enabled();
 
   private:
-    friend class PrinterNetworkStateTestAccess;
-
     SubjectManager subjects_;
     bool subjects_initialized_ = false;
 
     // Network state subjects
-    lv_subject_t printer_connection_state_{};   // Integer: ConnectionState enum values
-    lv_subject_t printer_connection_message_{}; // String buffer
-    lv_subject_t network_status_{};             // Integer: NetworkStatus enum values
-    lv_subject_t klippy_state_{};               // Integer: KlippyState enum values
-    lv_subject_t nav_buttons_enabled_{};        // Derived: 1 when connected AND klippy ready
-    lv_subject_t moonraker_connection_state_{}; // Derived: 1 when Moonraker WebSocket connected
-    lv_subject_t moonraker_is_remote_{};        // 1 when connected Moonraker is not this host
-    lv_subject_t klippy_state_message_seq_{};   // Bumped on every state message change
+    helix::Subject printer_connection_state_{};   // Integer: ConnectionState enum values
+    helix::Subject printer_connection_message_{}; // String buffer
+    helix::Subject network_status_{};             // Integer: NetworkStatus enum values
+    helix::Subject klippy_state_{};               // Integer: KlippyState enum values
+    helix::Subject nav_buttons_enabled_{};        // Derived: 1 when connected AND klippy ready
+    helix::Subject moonraker_connection_state_{}; // Derived: 1 when Moonraker WebSocket connected
+    helix::Subject moonraker_is_remote_{};        // 1 when connected Moonraker is not this host
+    helix::Subject moonraker_locality_{};         // MoonrakerLocality for this connection
+    helix::Subject klippy_state_message_seq_{};   // Bumped on every state message change
 
     // String buffer for connection message
     char printer_connection_message_buf_[128];
@@ -256,6 +288,7 @@ class PrinterNetworkState {
     // Klipper state message (error/shutdown reason from webhooks.state_message)
     std::string klippy_state_message_;
     std::optional<KlippyState> klippy_state_message_describes_;
+    bool klippy_state_reported_ = false;
 
     // Track if we've ever successfully connected (for UI display)
     bool was_ever_connected_ = false;

@@ -22,6 +22,8 @@
 // those predicates are now unconditional. Prefer fixing the data over adding an
 // allowlist back; an allowlist that outlives its fix is just a slower drift.
 
+#include "../test_helpers/afc_wire.h"
+#include "../test_helpers/sample_checks.h"
 #include "ams_backend_ad5x_ifs.h"
 #include "ams_backend_mock.h"
 #include "filament_catalog.h"
@@ -62,23 +64,21 @@ std::string join(const std::set<std::string>& s) {
 
 /// Absolute envelope for an FDM hotend. Nothing real prints at 50 °C or 900 °C;
 /// a value outside this band is a transposed digit, not a material.
-constexpr int NOZZLE_FLOOR = 150;
-constexpr int NOZZLE_CEIL = 450;
+constexpr int kNozzleFloor = 150;
+constexpr int kNozzleCeil = 450;
 
 /// Widest plausible product-vs-type disagreement. A brand may legitimately run
 /// hotter or cooler than the generic type (LW-PLA foams at 260-270 under type
 /// "PLA"), but a 50 °C gulf is the outer edge of "legitimate variant" and past it
 /// you are looking at a units error or a wrong `type` field.
-constexpr int TYPE_DIVERGENCE_TOLERANCE = 50;
+constexpr int kTypeDivergenceTolerance = 50;
 
 } // namespace
 
-// ============================================================================
 // Layer A — physical plausibility
 //
 // These catch data-entry typos: a transposed digit, a dropped decimal point, a
 // value pasted into the wrong column. Every one of them would ship silently.
-// ============================================================================
 
 TEST_CASE("MATERIALS - nozzle range is ordered and physically plausible",
           "[filament][database][invariant]") {
@@ -87,8 +87,8 @@ TEST_CASE("MATERIALS - nozzle range is ordered and physically plausible",
         // Strict: a zero-width range means the "range" carries no information and
         // nozzle_recommended() degenerates to a single point.
         CHECK(mat.nozzle_min < mat.nozzle_max);
-        CHECK(mat.nozzle_min >= NOZZLE_FLOOR);
-        CHECK(mat.nozzle_max <= NOZZLE_CEIL);
+        CHECK(mat.nozzle_min >= kNozzleFloor);
+        CHECK(mat.nozzle_max <= kNozzleCeil);
         // A range wider than 80 °C is not a recommendation, it is a guess. The
         // widest legitimate entry today is PLA-AERO at 60 (foaming grades use
         // temperature as the foaming knob).
@@ -159,9 +159,7 @@ TEST_CASE("MATERIALS - drying temp is safely below the material's softening poin
     }
 }
 
-// ============================================================================
 // Layer A — structural / relational
-// ============================================================================
 
 TEST_CASE("MATERIALS - every compat group is served by a drying preset or is wholly dry",
           "[filament][database][invariant][drying]") {
@@ -170,7 +168,7 @@ TEST_CASE("MATERIALS - every compat group is served by a drying preset or is who
     // is correct, not a bug, but it must stay a deliberate short list. A group
     // silently dropping out of the dryer UI because someone zeroed its last
     // dry_temp_c is exactly the failure this pins.
-    static const std::set<std::string> INTENTIONALLY_NO_PRESET = {
+    static const std::set<std::string> kIntentionallyNoPreset = {
         "PE",  // polyethylene: negligible moisture uptake
         "EVA", // low Vicat point, drying would deform it
     };
@@ -193,7 +191,7 @@ TEST_CASE("MATERIALS - every compat group is served by a drying preset or is who
         } else {
             // Not servable — assert it is one of the known-dry groups so a new
             // all-dry group cannot appear unnoticed.
-            CHECK(INTENTIONALLY_NO_PRESET.count(group) == 1);
+            CHECK(kIntentionallyNoPreset.count(group) == 1);
         }
     }
 
@@ -206,10 +204,10 @@ TEST_CASE("MATERIALS - every compat group is served by a drying preset or is who
 
 TEST_CASE("MATERIALS - a group's drying preset never under-dries any of its members",
           "[filament][database][invariant][drying]") {
-    // get_drying_presets_by_group() emits ONE preset per compat group. It used to
-    // take the FIRST hygroscopic row's values, which silently under-dried 8
-    // materials (PET/PET-CF/PET-GF wanted 65 °C but got PETG's 55; PA66/PA6-CF/
-    // PPA/PPA-CF/PPA-GF wanted 80 °C but got PA's 70). It now takes the group MAX.
+    // get_drying_presets_by_group() emits ONE preset per compat group, taking the
+    // group MAX. The FIRST hygroscopic row's values would silently under-dry 8
+    // materials (PET/PET-CF/PET-GF want 65 °C, not PETG's 55; PA66/PA6-CF/
+    // PPA/PPA-CF/PPA-GF want 80 °C, not PA's 70).
     //
     // Under-drying is the harm; over-drying inside a compat group is not, because
     // group members are chemically interchangeable by construction. So this
@@ -287,15 +285,12 @@ TEST_CASE("drying data has exactly ONE source, and every consumer derives from i
           "[filament][database][invariant][drying]") {
     // THE anti-regression gate for this whole file.
     //
-    // There used to be THREE independent drying opinions:
-    //   (a) `types` dry_temp / dry_time                      <- the real one
-    //   (b) get_drying_presets_by_group()                  <- first-member, under-dried 8
-    //   (c) get_comfort_range()'s own hardcoded 10-row list <- contradicted (a) outright:
-    //                                                          PLA 55 vs 45, PETG 65 vs 55,
-    //                                                          ABS 80 vs 60
-    // (b) and (c) are now both derived from (a). This test fails if anyone
-    // reintroduces an independent opinion in either place, because the moment a
-    // hardcoded number reappears it stops matching the derivation below.
+    // Three places report a drying temperature and time, and only one owns it:
+    //   (a) `types` dry_temp / dry_time   <- the source
+    //   (b) get_drying_presets_by_group() <- derived from (a): the group MAX
+    //   (c) get_comfort_range()           <- reports (b)'s preset for the material
+    // This test fails if anyone gives (b) or (c) an independent opinion, because
+    // the moment a hardcoded number appears it stops matching the derivation below.
     for (const auto& mat : *shipped_materials()) {
         INFO("material: " << mat.name << " (group " << mat.compat_group << ")");
         const auto comfort = get_comfort_range(mat.name);
@@ -318,7 +313,7 @@ TEST_CASE("drying data has exactly ONE source, and every consumer derives from i
     }
 
     // Aliases must not open a side door to different drying numbers.
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         INFO("alias: " << alias.alias << " -> " << alias.canonical);
         const auto via_alias = get_comfort_range(alias.alias);
         const auto via_canonical = get_comfort_range(alias.canonical);
@@ -387,7 +382,7 @@ TEST_CASE("resolve_alias is idempotent", "[filament][database][invariant][alias]
     // Resolving an already-resolved name must be a no-op, otherwise an alias
     // chain (A -> B where B is itself an alias) would resolve differently
     // depending on how many times it was passed through.
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         INFO("alias: " << alias.alias << " -> " << alias.canonical);
         auto once = resolve_alias(alias.alias);
         auto twice = resolve_alias(once);
@@ -420,7 +415,7 @@ TEST_CASE("find_material is case-insensitive for every material and alias",
         }
     }
 
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         std::string up = alias.alias, lo = lower(alias.alias);
         std::transform(up.begin(), up.end(), up.begin(), ::toupper);
 
@@ -437,7 +432,7 @@ TEST_CASE("find_material is case-insensitive for every material and alias",
 TEST_CASE("find_material agrees with resolve_alias", "[filament][database][invariant][alias]") {
     // find_material() runs resolve_alias() first. The two must never disagree, or
     // a caller that pre-resolves gets a different material than one that does not.
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         INFO("alias: " << alias.alias);
         auto via_alias = find_material(alias.alias);
         auto via_canonical = find_material(resolve_alias(alias.alias));
@@ -457,21 +452,28 @@ TEST_CASE("are_materials_compatible is reflexive and symmetric",
     // Endless spool asks this question in an arbitrary argument order. An
     // asymmetric answer means a swap is allowed in one direction and refused in
     // the other, which surfaces as an intermittent, unreproducible bug.
+    helix::test::SampleChecks samples;
+    const std::size_t count = shipped_materials()->size();
     for (const auto& a : *shipped_materials()) {
-        INFO("material: " << a.name);
-        CHECK(are_materials_compatible(a.name, a.name));
+        SAMPLE_CHECK(samples, are_materials_compatible(a.name, a.name), a.name);
         for (const auto& b : *shipped_materials()) {
             const bool ab = are_materials_compatible(a.name, b.name);
             const bool ba = are_materials_compatible(b.name, a.name);
             const bool same_group =
                 std::string_view(a.compat_group) == std::string_view(b.compat_group);
-            INFO("  vs: " << b.name << " (" << a.compat_group << " / " << b.compat_group << ")");
-            CHECK(ab == ba);
-            // Equivalence-relation sanity: same group <=> compatible, since both
-            // names are known here.
-            CHECK(ab == same_group);
+            const bool support = std::string_view(a.category) == "Support" ||
+                                 std::string_view(b.category) == "Support";
+            const bool expected =
+                support ? std::string_view(a.name) == std::string_view(b.name) : same_group;
+            const std::string pair = std::string(a.name) + " vs " + b.name + " (" + a.compat_group +
+                                     " / " + b.compat_group + ")";
+            SAMPLE_CHECK(samples, ab == ba, pair);
+            // Both names are known here: same group <=> compatible, except that a
+            // support material is compatible only with itself.
+            SAMPLE_CHECK(samples, ab == expected, pair);
         }
     }
+    samples.done(count + count * count * 2);
 }
 
 TEST_CASE("are_materials_compatible is DELIBERATELY permissive for unknown materials",
@@ -502,37 +504,40 @@ TEST_CASE("MATERIALS - names survive JSON and Orca string matching",
     // filament type strings, and compared verbatim by AMS backends. A quote,
     // backslash, control character or stray edge whitespace breaks one of those
     // paths without breaking the build.
+    helix::test::SampleChecks samples;
+    std::size_t expected = 0;
     for (const auto& mat : *shipped_materials()) {
         const std::string name = mat.name;
-        INFO("material: [" << name << "]");
-        REQUIRE_FALSE(name.empty()); // front()/back() below need a non-empty string
-        CHECK(name.find('"') == std::string::npos);
-        CHECK(name.find('\\') == std::string::npos);
-        CHECK(name.find(',') == std::string::npos); // breaks CSV-ish gcode params
-        CHECK(name.front() != ' ');
-        CHECK(name.back() != ' ');
+        const std::string label = "material: [" + name + "]";
+        SAMPLE_REQUIRE(samples, !name.empty(),
+                       label); // front()/back() below need a non-empty string
+        SAMPLE_CHECK(samples, name.find('"') == std::string::npos, label);
+        SAMPLE_CHECK(samples, name.find('\\') == std::string::npos, label);
+        SAMPLE_CHECK(samples, name.find(',') == std::string::npos, label); // breaks CSV-ish params
+        SAMPLE_CHECK(samples, name.front() != ' ', label);
+        SAMPLE_CHECK(samples, name.back() != ' ', label);
         for (unsigned char c : name) {
-            INFO("  char: " << static_cast<int>(c));
-            CHECK(c >= 0x20); // no control chars
-            CHECK(c < 0x7F);  // pure ASCII; non-ASCII breaks byte-wise matching
+            const std::string char_label = label + " char: " + std::to_string(c);
+            SAMPLE_CHECK(samples, c >= 0x20, char_label); // no control chars
+            SAMPLE_CHECK(samples, c < 0x7F, char_label);  // pure ASCII; non-ASCII breaks matching
         }
         // Double spaces are almost always an accidental paste artifact.
-        CHECK(name.find("  ") == std::string::npos);
+        SAMPLE_CHECK(samples, name.find("  ") == std::string::npos, label);
+        expected += 7 + 2 * name.size();
     }
+    samples.done(expected);
 }
 
-// ============================================================================
 // Cross-consumer guards — independent hardcoded lists that drift apart
-// ============================================================================
 
 #if HELIX_HAS_IFS
 TEST_CASE("AD5X firmware material whitelist all resolves", "[filament][database][invariant]") {
-    // Derived from AmsBackendAd5xIfs::STOCK_WHITELIST — the same array
+    // Derived from AmsBackendAd5xIfs::kStockWhitelist — the same array
     // get_supported_materials() seeds from, so this cannot drift from the thing it
     // guards. The stock AD5X firmware rejects anything outside the list, so these
     // are the only types that printer's picker can offer. If one stops resolving in
     // Layer A it inherits a 0 °C bed and no drying data, and the picker breaks.
-    for (const auto* type : helix::AmsBackendAd5xIfs::STOCK_WHITELIST) {
+    for (const auto* type : helix::AmsBackendAd5xIfs::kStockWhitelist) {
         INFO("AD5X whitelist type: " << type);
         auto mat = find_material(type);
         REQUIRE(mat.has_value());
@@ -547,7 +552,7 @@ TEST_CASE("AD5X firmware material whitelist all resolves", "[filament][database]
 TEST_CASE("DEFAULT_PRESET_MATERIALS all resolve", "[filament][database][invariant]") {
     // include/material_settings_manager.h — the four types the settings UI seeds
     // temperature-override presets for.
-    for (const auto* name : helix::DEFAULT_PRESET_MATERIALS) {
+    for (const auto* name : helix::kDefaultPresetMaterials) {
         INFO("preset material: " << name);
         auto mat = find_material(name);
         REQUIRE(mat.has_value());
@@ -568,28 +573,22 @@ TEST_CASE_METHOD(HelixTestFixture, "every mock-backend fixture material resolves
     // the mock emits, aliases included.
     //
     // If a fixture string legitimately should not resolve, name it in
-    // NON_RESOLVING_FIXTURE_MATERIALS below with a reason — do not weaken the check.
-    static const std::set<std::string> NON_RESOLVING_FIXTURE_MATERIALS = {
+    // kNonResolvingFixtureMaterials below with a reason — do not weaken the check.
+    static const std::set<std::string> kNonResolvingFixtureMaterials = {
         // (empty) — every mock fixture material currently resolves.
     };
 
     // Each entry drives the mock into one scripted configuration. Adding a new
     // mock mode? Add it here so its fixture strings are covered too.
     using ModeSetter = std::function<void(helix::AmsBackendMock&)>;
-    const std::vector<std::pair<const char*, ModeSetter>> MODES = {
+    const std::vector<std::pair<const char*, ModeSetter>> kModes = {
         {"default", [](helix::AmsBackendMock&) {}},
-        {"tool_changer", [](helix::AmsBackendMock& b) { b.set_tool_changer_mode(true); }},
-        {"afc", [](helix::AmsBackendMock& b) { b.set_afc_mode(true); }},
-        {"multi_unit", [](helix::AmsBackendMock& b) { b.set_multi_unit_mode(true); }},
-        {"mixed_topology", [](helix::AmsBackendMock& b) { b.set_mixed_topology_mode(true); }},
-        {"vivid_mixed", [](helix::AmsBackendMock& b) { b.set_vivid_mixed_mode(true); }},
-        {"htlf_toolchanger", [](helix::AmsBackendMock& b) { b.set_htlf_toolchanger_mode(true); }},
-        {"ifs", [](helix::AmsBackendMock& b) { b.set_ifs_mode(true); }},
-        {"snapmaker", [](helix::AmsBackendMock& b) { b.set_snapmaker_mode(true); }},
     };
 
     size_t checked = 0;
-    for (const auto& [mode_name, apply_mode] : MODES) {
+    std::string silent_modes; // modes that produced no material to check
+    for (const auto& [mode_name, apply_mode] : kModes) {
+        const size_t before = checked;
         helix::AmsBackendMock backend;
         apply_mode(backend);
         backend.start();
@@ -600,29 +599,66 @@ TEST_CASE_METHOD(HelixTestFixture, "every mock-backend fixture material resolves
             if (slot.material.empty()) {
                 continue; // empty slot — nothing to resolve
             }
-            if (NON_RESOLVING_FIXTURE_MATERIALS.count(slot.material) > 0) {
+            if (kNonResolvingFixtureMaterials.count(slot.material) > 0) {
                 continue;
             }
             INFO("mock mode: " << mode_name << " slot " << i << " material: " << slot.material);
             CHECK(find_material(slot.material).has_value());
             ++checked;
         }
+        if (checked == before) {
+            silent_modes += std::string(silent_modes.empty() ? "" : ", ") + mode_name;
+        }
+    }
+
+    // The AFC rigs the --test printer publishes carry their lanes' materials in AFC's own
+    // status objects.
+    constexpr const char* kAfcRigs[] = {"afc",     "multi",   "mixed",    "vivid",
+                                        "htlf",    "torture", "stealth",  "afc_direct",
+                                        "afc_ace", "afc_cfs", "afc_bmcu", "quattro_box"};
+    for (const char* rig : kAfcRigs) {
+        const size_t before = checked;
+        const auto status = helix::test::afc_rig(rig).status;
+        for (auto it = status.begin(); it != status.end(); ++it) {
+            const std::string& key = it.key();
+            if (key.rfind("AFC_lane ", 0) != 0 && key.rfind("AFC_stepper ", 0) != 0) {
+                continue;
+            }
+            const auto field = it.value().find("material");
+            if (field == it.value().end() || !field->is_string()) {
+                continue;
+            }
+            const std::string material = field->get<std::string>();
+            if (material.empty() || kNonResolvingFixtureMaterials.count(material) > 0) {
+                continue;
+            }
+            INFO("AFC rig: " << rig << " " << key << " material: " << material);
+            CHECK(find_material(material).has_value());
+            ++checked;
+        }
+        if (checked == before) {
+            silent_modes += std::string(silent_modes.empty() ? "" : ", ") + rig;
+        }
     }
 
     // Guard the guard: if the mock stops producing slots (API drift, start() failing
     // silently), the loop above would vacuously pass while checking nothing.
-    INFO("materials checked across " << MODES.size() << " mock configurations");
+    INFO("materials checked across " << kModes.size() + std::size(kAfcRigs)
+                                     << " mock configurations");
     CHECK(checked >= 20);
+    // And every configuration in the table took part, or its fixture goes unchecked.
+    INFO("modes with no material checked: " << silent_modes);
+    CHECK(silent_modes.empty());
 }
 
 TEST_CASE("get_comfort_range covers EVERY material, and only real materials",
           "[filament][database][invariant]") {
-    // get_comfort_range() used to carry its own hardcoded 10-name list, which
-    // covered 10 of 66 materials and disagreed with MATERIALS on drying temps.
-    // It is now derived: humidity from the material's compat group, drying from
+    // get_comfort_range() is derived (a hardcoded name list would cover only a
+    // fraction of the materials and disagree with MATERIALS on drying temps):
+    // humidity from the material's compat group, drying from
     // get_drying_presets_by_group(). Coverage is therefore total by construction,
     // and this asserts that construction actually holds — a compat group with no
-    // GROUP_HUMIDITY_RANGES row would fall into the fail-closed nullopt branch and
+    // kGroupHumidityRanges row would fall into the fail-closed nullopt branch and
     // silently drop that material off the AMS humidity indicator.
     for (const auto& mat : *shipped_materials()) {
         INFO("material: " << mat.name << " (group " << mat.compat_group << ")");
@@ -642,7 +678,7 @@ TEST_CASE("get_comfort_range covers EVERY material, and only real materials",
     }
 
     // Aliases resolve; unknown names do not.
-    for (const auto& alias : MATERIAL_ALIASES) {
+    for (const auto& alias : kMaterialAliases) {
         INFO("alias: " << alias.alias);
         CHECK(get_comfort_range(alias.alias).has_value());
     }
@@ -650,7 +686,7 @@ TEST_CASE("get_comfort_range covers EVERY material, and only real materials",
     CHECK_FALSE(get_comfort_range("").has_value());
 
     // Pin the user-visible thresholds that the AMS indicator colour-codes against,
-    // so a careless edit to GROUP_HUMIDITY_RANGES shows up as a test failure rather
+    // so a careless edit to kGroupHumidityRanges shows up as a test failure rather
     // than as a green badge on a wet spool.
     CHECK(get_comfort_range("PLA")->max_humidity_good == Catch::Approx(50.0f));
     CHECK(get_comfort_range("PETG")->max_humidity_good == Catch::Approx(40.0f));
@@ -668,9 +704,9 @@ TEST_CASE("MATERIAL_HUMIDITY_OVERRIDES stay small, real, and earned",
     // AND actually differ from its group, so an entry that merely restates the
     // group value — or one whose group later moved to match it — gets deleted
     // instead of accumulating into the parallel list this replaced.
-    CHECK(std::size(MATERIAL_HUMIDITY_OVERRIDES) <= 6);
+    CHECK(std::size(kMaterialHumidityOverrides) <= 6);
 
-    for (const auto& ovr : MATERIAL_HUMIDITY_OVERRIDES) {
+    for (const auto& ovr : kMaterialHumidityOverrides) {
         INFO("override: " << ovr.group);
         auto mat = find_material(ovr.group);
         REQUIRE(mat.has_value());
@@ -679,7 +715,7 @@ TEST_CASE("MATERIAL_HUMIDITY_OVERRIDES stay small, real, and earned",
         CHECK(ovr.max_humidity_good < ovr.max_humidity_warn);
 
         const GroupHumidityRange* group_row = nullptr;
-        for (const auto& gr : GROUP_HUMIDITY_RANGES) {
+        for (const auto& gr : kGroupHumidityRanges) {
             if (std::string_view(gr.group) == std::string_view(mat->compat_group)) {
                 group_row = &gr;
                 break;
@@ -703,7 +739,7 @@ TEST_CASE("GROUP_HUMIDITY_RANGES covers every compat group exactly once",
         groups.insert(mat.compat_group);
 
     std::set<std::string> rows;
-    for (const auto& gr : GROUP_HUMIDITY_RANGES) {
+    for (const auto& gr : kGroupHumidityRanges) {
         INFO("humidity row: " << gr.group);
         CHECK(gr.max_humidity_good < gr.max_humidity_warn);
         CHECK(gr.max_humidity_warn <= 100.0f);
@@ -715,9 +751,7 @@ TEST_CASE("GROUP_HUMIDITY_RANGES covers every compat group exactly once",
     CHECK(rows == groups); // both directions: no gap, no orphan row
 }
 
-// ============================================================================
 // Layer B — catalog integrity
-// ============================================================================
 
 TEST_CASE_METHOD(HelixTestFixture, "catalog - shipped file loads a substantial catalog",
                  "[filament_data][invariant]") {
@@ -802,31 +836,44 @@ TEST_CASE_METHOD(HelixTestFixture, "catalog - identity fields are present and un
     // fails outright.
     std::map<std::pair<std::string, std::string>, int> pair_counts;
     std::set<std::string> ids;
+    // A CFS RFID tag resolves through codes["cfs"]; a code two products carry
+    // resolves to whichever loaded first.
+    std::set<std::string> cfs_codes;
 
+    helix::test::SampleChecks samples;
+    std::size_t cfs_checked = 0;
     for (const auto* p : all) {
         INFO("product: " << p->id);
         // REQUIRE, not CHECK: front()/back() below are UB on an empty string.
-        REQUIRE_FALSE(p->id.empty());
-        REQUIRE_FALSE(p->brand.empty());
-        REQUIRE_FALSE(p->name.empty());
-        REQUIRE_FALSE(p->type.empty());
+        SAMPLE_REQUIRE(samples, !p->id.empty(), p->id);
+        SAMPLE_REQUIRE(samples, !p->brand.empty(), p->id);
+        SAMPLE_REQUIRE(samples, !p->name.empty(), p->id);
+        SAMPLE_REQUIRE(samples, !p->type.empty(), p->id);
         // No edge whitespace — it survives into settings.json and breaks lookups.
-        CHECK(p->id.front() != ' ');
-        CHECK(p->id.back() != ' ');
-        CHECK(p->brand.front() != ' ');
-        CHECK(p->brand.back() != ' ');
-        CHECK(p->name.front() != ' ');
-        CHECK(p->name.back() != ' ');
-        CHECK(p->type.front() != ' ');
-        CHECK(p->type.back() != ' ');
-        CHECK(ids.insert(p->id).second); // ids are the merge key for the overlay
+        SAMPLE_CHECK(samples, p->id.front() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->id.back() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->brand.front() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->brand.back() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->name.front() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->name.back() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->type.front() != ' ', p->id);
+        SAMPLE_CHECK(samples, p->type.back() != ' ', p->id);
+        // ids are the merge key for the overlay
+        SAMPLE_CHECK(samples, ids.insert(p->id).second, p->id);
         pair_counts[{p->brand, p->name}]++;
+        auto cfs = p->codes.find("cfs");
+        if (cfs != p->codes.end()) {
+            SAMPLE_CHECK(samples, cfs_codes.insert(cfs->second).second, p->id);
+            cfs_checked++;
+        }
     }
 
     for (const auto& [key, count] : pair_counts) {
         INFO("duplicate {brand, name}: " << key.first << " / " << key.second << " x" << count);
-        CHECK(count == 1);
+        SAMPLE_CHECK(samples, count == 1, key.second);
     }
+    // 13 checks per product, one more for each CFS code, one per {brand, name} pair.
+    samples.done(all.size() * 13 + cfs_checked + pair_counts.size());
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "catalog - every effective field is fully resolved",
@@ -846,47 +893,51 @@ TEST_CASE_METHOD(HelixTestFixture, "catalog - every effective field is fully res
     // (build_product() now discards a degenerate Orca range and falls back to the
     // type range, and _assert_no_degenerate_ranges() refuses to emit a catalog
     // containing one from ANY source), so this is now an unconditional gate.
+    helix::test::SampleChecks samples;
+    std::size_t expected = 0;
     for (const auto* p : all) {
-        INFO("product: " << p->id << " (type " << p->type << ")");
-        REQUIRE(find_material(p->type).has_value());
+        const std::string label = p->id + " (type " + p->type + ")";
+        SAMPLE_REQUIRE(samples, find_material(p->type).has_value(), label);
 
-        CHECK(p->nozzle_min > 0);
-        CHECK(p->nozzle_max > 0);
-        CHECK(p->nozzle_min < p->nozzle_max);
-        CHECK(p->nozzle_recommended > 0);
-        CHECK(p->nozzle_min <= p->nozzle_recommended);
-        CHECK(p->nozzle_recommended <= p->nozzle_max);
-        CHECK(p->nozzle_min >= NOZZLE_FLOOR);
-        CHECK(p->nozzle_max <= NOZZLE_CEIL);
+        SAMPLE_CHECK(samples, p->nozzle_min > 0, label);
+        SAMPLE_CHECK(samples, p->nozzle_max > 0, label);
+        SAMPLE_CHECK(samples, p->nozzle_min < p->nozzle_max, label);
+        SAMPLE_CHECK(samples, p->nozzle_recommended > 0, label);
+        SAMPLE_CHECK(samples, p->nozzle_min <= p->nozzle_recommended, label);
+        SAMPLE_CHECK(samples, p->nozzle_recommended <= p->nozzle_max, label);
+        SAMPLE_CHECK(samples, p->nozzle_min >= kNozzleFloor, label);
+        SAMPLE_CHECK(samples, p->nozzle_max <= kNozzleCeil, label);
 
-        CHECK(p->bed_temp >= 20);
-        CHECK(p->bed_temp <= 160);
+        SAMPLE_CHECK(samples, p->bed_temp >= 20, label);
+        SAMPLE_CHECK(samples, p->bed_temp <= 160, label);
 
-        CHECK(p->density_g_cm3 >= 0.80f);
-        CHECK(p->density_g_cm3 <= 2.20f);
+        SAMPLE_CHECK(samples, p->density_g_cm3 >= 0.80f, label);
+        SAMPLE_CHECK(samples, p->density_g_cm3 <= 2.20f, label);
 
-        CHECK_FALSE(p->compat_group.empty());
+        SAMPLE_CHECK_FALSE(samples, p->compat_group.empty(), label);
 
         // chamber/dry are inherited wholesale from the type, so they must match
         // the type row exactly — a mismatch means to_effective() grew a bug.
         auto base = find_material(p->type);
-        CHECK(p->chamber_temp_c == base->chamber_temp_c);
-        CHECK(p->dry_temp_c == base->dry_temp_c);
-        CHECK(p->dry_time_min == base->dry_time_min);
-        CHECK(p->compat_group == std::string(base->compat_group));
+        SAMPLE_CHECK(samples, p->chamber_temp_c == base->chamber_temp_c, label);
+        SAMPLE_CHECK(samples, p->dry_temp_c == base->dry_temp_c, label);
+        SAMPLE_CHECK(samples, p->dry_time_min == base->dry_time_min, label);
+        SAMPLE_CHECK(samples, p->compat_group == std::string(base->compat_group), label);
         // Product-level drying pairing, same rule as Layer A.
         if (p->dry_temp_c == 0)
-            CHECK(p->dry_time_min == 0);
+            SAMPLE_CHECK(samples, p->dry_time_min == 0, label);
         else
-            CHECK(p->dry_time_min > 0);
+            SAMPLE_CHECK(samples, p->dry_time_min > 0, label);
+        expected += 19 + 2 * p->codes.size();
 
         // Code values must be non-empty, or resolve_code() indexes on "".
         for (const auto& [scheme, code] : p->codes) {
-            INFO("  code scheme: " << scheme);
-            CHECK_FALSE(scheme.empty());
-            CHECK_FALSE(code.empty());
+            const std::string code_label = label + " code scheme: " + scheme;
+            SAMPLE_CHECK_FALSE(samples, scheme.empty(), code_label);
+            SAMPLE_CHECK_FALSE(samples, code.empty(), code_label);
         }
     }
+    samples.done(expected);
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "catalog - product temps do not wildly contradict their type",
@@ -903,32 +954,34 @@ TEST_CASE_METHOD(HelixTestFixture, "catalog - product temps do not wildly contra
     REQUIRE(!all.empty());
 
     std::set<std::string> notable;
+    helix::test::SampleChecks samples;
 
     for (const auto* p : all) {
         auto base = find_material(p->type);
-        REQUIRE(base.has_value());
-        INFO("product: " << p->id << " (type " << p->type << ")"
-                         << " nozzle " << p->nozzle_min << "-" << p->nozzle_max << " vs type "
-                         << base->nozzle_min << "-" << base->nozzle_max << ", bed " << p->bed_temp
-                         << " vs type " << base->bed_temp);
+        SAMPLE_REQUIRE(samples, base.has_value(), p->id);
+        INFO("product: " << p->id << " (type " << p->type << ")" << " nozzle " << p->nozzle_min
+                         << "-" << p->nozzle_max << " vs type " << base->nozzle_min << "-"
+                         << base->nozzle_max << ", bed " << p->bed_temp << " vs type "
+                         << base->bed_temp);
 
-        CHECK(p->nozzle_min >= base->nozzle_min - TYPE_DIVERGENCE_TOLERANCE);
-        CHECK(p->nozzle_max <= base->nozzle_max + TYPE_DIVERGENCE_TOLERANCE);
-        CHECK(p->bed_temp >= base->bed_temp - TYPE_DIVERGENCE_TOLERANCE);
-        CHECK(p->bed_temp <= base->bed_temp + TYPE_DIVERGENCE_TOLERANCE);
+        SAMPLE_CHECK(samples, p->nozzle_min >= base->nozzle_min - kTypeDivergenceTolerance, p->id);
+        SAMPLE_CHECK(samples, p->nozzle_max <= base->nozzle_max + kTypeDivergenceTolerance, p->id);
+        SAMPLE_CHECK(samples, p->bed_temp >= base->bed_temp - kTypeDivergenceTolerance, p->id);
+        SAMPLE_CHECK(samples, p->bed_temp <= base->bed_temp + kTypeDivergenceTolerance, p->id);
 
         if (p->nozzle_min < base->nozzle_min - 25 || p->nozzle_max > base->nozzle_max + 25 ||
             std::abs(p->bed_temp - base->bed_temp) > 25) {
             notable.insert(p->id + " (" + p->type + ")");
         }
     }
+    samples.done(all.size() * 5);
 
     WARN("products diverging >25 C from their type's range: " << join(notable));
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "two-layer closure - every material type is reachable or is",
                  "[filament_data][invariant][closure]") {
-    // ============ THE structural guard for two-layer drift ============
+    // THE structural guard for two-layer drift
     //
     // Layer A (`types`) and Layer B (filaments.json, products) drift
     // because nothing forces them to agree, and every gap so far has been found by
@@ -943,8 +996,8 @@ TEST_CASE_METHOD(HelixTestFixture, "two-layer closure - every material type is r
     //
     // So a new type added to filament_database.h now FAILS the build until someone
     // decides, explicitly and in the data, which of the two it is — a Generic seed
-    // entry in scripts/fixtures/cfs_seed.json, or a line in
-    // RESOLUTION_ONLY_MATERIALS with the reason it is not user-selectable.
+    // entry in scripts/fixtures/filament_seed.json, or a line in
+    // kResolutionOnlyMaterials with the reason it is not user-selectable.
     // Neither choice can be made by accident, and neither can silently rot: a
     // RESOLUTION_ONLY entry that later gains a product fails here too.
     auto cat = FilamentCatalog::load_from_file("assets/filaments.json", false, "");
@@ -970,7 +1023,7 @@ TEST_CASE_METHOD(HelixTestFixture, "two-layer closure - every material type is r
     }
 
     std::set<std::string> declared;
-    for (const auto* m : RESOLUTION_ONLY_MATERIALS) {
+    for (const auto* m : kResolutionOnlyMaterials) {
         INFO("RESOLUTION_ONLY entry: " << m);
         // Must name a real row, spelled exactly as MATERIALS spells it.
         auto mat = find_material(m);
@@ -994,6 +1047,24 @@ TEST_CASE_METHOD(HelixTestFixture, "two-layer closure - every material type is r
     }
     // Both at once, so the failure message shows the whole picture.
     CHECK(unreachable == declared);
-    CHECK(declared.size() == RESOLUTION_ONLY_COUNT);
+    CHECK(declared.size() == kResolutionOnlyCount);
     CHECK(reachable.size() + declared.size() == shipped_materials()->size());
+}
+
+// CF and GF are different materials (stiffness, abrasiveness, print temps), so the
+// picker must never collapse them by aliasing one onto the other.
+TEST_CASE("CF and GF variants stay distinct", "[filament_data]") {
+    static const char* kPairs[][2] = {
+        {"ASA-CF", "ASA-GF"},   {"ABS-CF", "ABS-GF"}, {"PC-CF", "PC-GF"}, {"PET-CF", "PET-GF"},
+        {"PETG-CF", "PETG-GF"}, {"PA-CF", "PA-GF"},   {"PP-CF", "PP-GF"}, {"PPA-CF", "PPA-GF"},
+    };
+    for (const auto& pair : kPairs) {
+        INFO("pair: " << pair[0] << " vs " << pair[1]);
+        auto cf = find_material(pair[0]);
+        auto gf = find_material(pair[1]);
+        REQUIRE(cf.has_value());
+        REQUIRE(gf.has_value());
+        CHECK(std::string(cf->name) == pair[0]);
+        CHECK(std::string(gf->name) == pair[1]);
+    }
 }

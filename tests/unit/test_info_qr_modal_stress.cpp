@@ -21,6 +21,7 @@
 #include "ui_modal.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "helix-xml/src/xml/lv_xml.h"
 
 #include <spdlog/spdlog.h>
 
@@ -59,7 +60,7 @@ helix::ui::InfoQrModal::Config qr_config() {
 // catches both the stranded-on-screen and stranded-on-layer shapes.
 size_t widget_census(lv_obj_t* obj) {
     size_t n = 1;
-    for (uint32_t i = 0; i < lv_obj_get_child_cnt(obj); ++i)
+    for (uint32_t i = 0; i < lv_obj_get_child_count(obj); ++i)
         n += widget_census(lv_obj_get_child(obj, i));
     return n;
 }
@@ -76,16 +77,16 @@ lv_obj_t* show_one() {
     auto& stack = ModalStack::instance();
     lv_obj_t* dialog = stack.top_dialog();
     REQUIRE(dialog != nullptr);
-    // The QR canvas is the container's only child; asserting it keeps a
+    // The QR canvas is the qr slot's only child; asserting it keeps a
     // registration regression from turning the whole case into a no-op.
-    lv_obj_t* container = lv_obj_find_by_name(dialog, "qr_container");
-    REQUIRE(container != nullptr);
-    REQUIRE(lv_obj_get_child_cnt(container) == 1);
+    lv_obj_t* frame = lv_xml_component_get_slot(dialog, "qr");
+    REQUIRE(frame != nullptr);
+    REQUIRE(lv_obj_get_child_count(frame) == 1);
     return dialog;
 }
 
 // One device-shaped cycle: build, force the synchronous refresh that hands
-// draw tasks (including the qr_container's transitional layer) to the swdraw
+// draw tasks (including the QR frame's transitional layer) to the swdraw
 // thread, then hide so the async delete races whatever the thread still holds.
 void cycle_modal(LVGLUITestFixture& fx, lv_obj_t* dialog, int ticks) {
     lv_obj_update_layout(dialog);

@@ -16,7 +16,7 @@ using Clock = std::chrono::steady_clock;
 /// See the header for why 3 s: it has to span `!!` broadcast -> AFC
 /// pause_print() -> Moonraker status delta -> AmsAction::ERROR edge, which is
 /// a full round trip on the slowest supported hardware.
-constexpr auto CAUSAL_WINDOW = std::chrono::milliseconds(3000);
+constexpr auto kCausalWindow = std::chrono::milliseconds(3000);
 
 /// Runaway guard. Nothing prunes on a write-only workload — a printer spraying
 /// distinct error strings would otherwise grow this without bound between
@@ -41,7 +41,7 @@ std::deque<Entry>& entries() {
 // Caller must hold mu().
 void prune_locked() {
     const auto now = Clock::now();
-    while (!entries().empty() && (now - entries().front().recorded_at) > CAUSAL_WINDOW) {
+    while (!entries().empty() && (now - entries().front().recorded_at) > kCausalWindow) {
         entries().pop_front();
     }
 }
@@ -66,6 +66,28 @@ bool was_recently_surfaced(const std::string& detail) {
     prune_locked();
     for (const auto& e : entries()) {
         if (e.detail == detail)
+            return true;
+    }
+    return false;
+}
+
+bool only_wraps(const std::string& text, const std::string& cause) {
+    if (cause.empty())
+        return false;
+    if (text == cause)
+        return true;
+    const std::string wrapped = ": " + cause;
+    return text.size() > wrapped.size() &&
+           text.compare(text.size() - wrapped.size(), wrapped.size(), wrapped) == 0;
+}
+
+bool was_recently_surfaced_within(const std::string& detail) {
+    if (detail.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(mu());
+    prune_locked();
+    for (const auto& e : entries()) {
+        if (only_wraps(detail, e.detail))
             return true;
     }
     return false;

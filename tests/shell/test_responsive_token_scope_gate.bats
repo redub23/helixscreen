@@ -1,14 +1,14 @@
 #!/usr/bin/env bats
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Meta-tests for scripts/check_responsive_token_scope.py — the responsive-token
-# location gate.
+# Meta-tests for the responsive-token-scope rule of scripts/check_xml_rules.py,
+# the responsive-token location gate.
 #
 # Token discovery calls theme_manager_find_xml_files() with recursive=false,
-# which skips subdirectories outright (src/ui/theme_token_scan.cpp), so token
+# which skips subdirectories outright (src/ui/theme/theme_token_scan.cpp), so token
 # auto-discovery reads only the top-level ui_xml/*.xml. A responsive token
-# declared in ui_xml/components/, ui_xml/portrait/, ui_xml/micro/ — anywhere but
-# the top level — is never registered, and every `#token` referencing it
+# declared in ui_xml/components/ or anywhere else below the top level is never
+# registered, and every `#token` referencing it
 # silently resolves to nothing. No warning fires on either side (#1211).
 #
 # Recursing was the obvious fix and is the wrong one: discovery is last-wins by
@@ -24,7 +24,7 @@
 
 load helpers
 
-GATE="scripts/check_responsive_token_scope.py"
+GATE="scripts/check_xml_rules.py --rule responsive-token-scope"
 
 setup() {
     cd "$BATS_TEST_DIRNAME/../.." || return 1
@@ -38,7 +38,7 @@ run_gate() {
     local subdir="$1" name="$2" body="$3"
     mkdir -p "$FIXTURE_DIR/ui_xml/$subdir"
     printf '%s\n' "$body" > "$FIXTURE_DIR/ui_xml/$subdir/$name.xml"
-    run python3 "$GATE" "$FIXTURE_DIR/ui_xml/$subdir/$name.xml"
+    run python3 $GATE "$FIXTURE_DIR/ui_xml/$subdir/$name.xml"
 }
 
 # ------------------------------------------------- the shape that breaks the UI
@@ -125,8 +125,8 @@ run_gate() {
 }
 
 @test "silent on a component-local const with no responsive suffix" {
-    # ui_xml/components/color_swatch_grid.xml and friends do exactly this; those
-    # resolve through the component's own <consts> scope, not auto-discovery.
+    # A component's own <consts> block resolves through that component's scope,
+    # not auto-discovery, so an unsuffixed const there is fine.
     run_gate components swatch_grid '<component>
   <consts>
     <px name="grid_gap" value="6"/>
@@ -189,13 +189,20 @@ run_gate() {
 
 # ------------------------------------------------------------- the real tree
 
-@test "the committed ui_xml/ tree is clean" {
-    run python3 "$GATE"
-    [ "$status" -eq 0 ]
-}
-
-@test "the whole-tree run says what it checked" {
-    run python3 "$GATE"
-    [ "$status" -eq 0 ]
-    [[ "$output" == *"✅"* || "$output" == *"✓"* ]]
+@test "a whole-tree run from a root under .worktrees/ scans it; a nested .worktrees/ is not" {
+    local root gate bad='<component>
+  <consts>
+    <px name="card_gutter_small" value="8"/>
+  </consts>
+  <view name="card" extends="lv_obj"/>
+</component>'
+    gate="$PWD/${GATE%% *}"
+    root="$(make_worktree_root)"
+    mkdir -p "$root/ui_xml/components" "$root/ui_xml/.worktrees/other/components"
+    printf '%s\n' "$bad" > "$root/ui_xml/components/own_card.xml"
+    printf '%s\n' "$bad" > "$root/ui_xml/.worktrees/other/components/peer_card.xml"
+    run bash -c 'cd "$1" && python3 "$2" --rule responsive-token-scope' _ "$root" "$gate"
+    [ "$status" -eq 1 ]
+    contains "own_card.xml" "$output"
+    lacks "peer_card.xml" "$output"
 }

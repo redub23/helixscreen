@@ -3,6 +3,11 @@
 
 #pragma once
 
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
 /**
  * @file filament_path_geometry.h
  * @brief Pure-geometry foundation for AMS filament-path rendering.
@@ -48,9 +53,9 @@ struct PathSeg {
 };
 
 struct FilamentPath {
-    static constexpr int MAX_SEGS = 16;
+    static constexpr int kMaxSegs = 16;
 
-    PathSeg segs[MAX_SEGS];
+    PathSeg segs[kMaxSegs];
     int count = 0;
 
     /// Append a straight segment. Zero-length lines are skipped.
@@ -61,6 +66,9 @@ struct FilamentPath {
 
     void clear();
 };
+
+/// Move every segment of @p p by (@p dx, @p dy).
+void translate_path(FilamentPath& p, float dx, float dy);
 
 /// LINE: euclidean distance. ARC: |sweep| * radius.
 float seg_length(const PathSeg& s);
@@ -81,6 +89,10 @@ PathPoint path_point_at(const FilamentPath& p, float d, PathPoint* tangent_out =
 /// before it, @p tail the rest, each continuing where the other stops. A
 /// segment the cut falls inside becomes one piece on either side.
 void split_path(const FilamentPath& p, float d, FilamentPath& head, FilamentPath& tail);
+
+/// Arc-length distance along @p p of the path point nearest @p q (0 for an empty path). If
+/// @p dist_out is non-null it receives the distance from @p q to that point.
+float path_project(const FilamentPath& p, PathPoint q, float* dist_out = nullptr);
 
 /**
  * @brief Orthogonal lane routing from (x0,y0) DOWN to (x1,y1), y1 > y0.
@@ -133,7 +145,7 @@ void route_polyline_filleted(FilamentPath& out, const PathPoint* pts, int n, flo
  * @brief Input descriptor for one lane feeding a hub merge.
  *
  * @p slot_x is the lane's source column (the x it drops from). @p start_y is the
- * y where the diagonal phase begins (just below the lane's sensor / clearance).
+ * y its drop to the bus begins at (its outlet, below the lane's sensor).
  */
 struct MergeLaneIn {
     float slot_x = 0.0f;
@@ -141,60 +153,194 @@ struct MergeLaneIn {
 };
 
 /// Output waypoints for one merge lane: the 4-point polyline
-/// (slot_x,start_y) -> (slot_x,y_bend) -> (entry_x,approach_y) -> (entry_x,hub_top)
+/// (slot_x,start_y) -> (slot_x,bus_y) -> (hub_cx,hub_bus_y) -> (hub_cx,hub_top)
 /// ready to feed route_polyline_filleted.
 struct MergeLaneOut {
     PathPoint pts[4];
 };
 
-/// Fit the hub width to the perpendicular spacing of its incoming tubes, not
-/// just the horizontal spacing of their entries. Sources are ordered left to
-/// right, as in a spool row. Returns a width in [min_width, max_width]; if the
-/// available bounds cannot provide min_separation, returns max_width.
-float merge_fan_width(const MergeLaneIn* lanes, int n, float hub_cx, float hub_top, float min_width,
-                      float max_width, float entry_margin, float fillet_r, float max_slope,
-                      float min_separation);
+/// The line through the first and last lanes' starts, dy/dx: the bus's slope where the caller
+/// knows no edge for the lanes to run parallel to. 0 for one lane, or for lanes stacked in one
+/// column.
+float merge_bus_slope(const MergeLaneIn* lanes, int n);
+
+/// The straight room a bus corner keeps on each of its legs: the fillet and its slack.
+float merge_bus_leg(float fillet_r);
+
+/// The bus's y at @p x: a line at @p slope (merge_bus_slope() where none is given), a drop below
+/// the lanes' starts. The drop is a fillet leg and a half (room for the fillet at each end of
+/// it), or @p min_drop where that is more, and every lane drops at least that far: the lane whose
+/// start lies lowest against the line sets how low the whole bus runs.
+float merge_bus_y_at(const MergeLaneIn* lanes, int n, float x, float fillet_r,
+                     float min_drop = 0.0f, std::optional<float> slope = std::nullopt);
+
+/// The highest a hub's top stands under the bus at @p hub_cx, its lanes dropping into its top:
+/// a fillet leg below the bus.
+float merge_bus_hub_top(const MergeLaneIn* lanes, int n, float hub_cx, float fillet_r,
+                        float min_drop = 0.0f, std::optional<float> slope = std::nullopt);
 
 /**
- * @brief Hub merge fan with parallel diagonals per side.
+ * @brief The lanes' routes into a hub over one shared bus.
  *
- * Computes centerline routes for @p n lanes converging onto a
- * hub box. Lanes on each side of the hub center (left: slot_x < hub_cx, right:
- * mirrored) all run their long diagonal at ONE common slope, so parallel runs
- * cannot converge — perpendicular separation = entry_spacing * sin(atan(m_side)),
- * which can be much smaller than the entry spacing on a short canvas. Callers
- * must allow enough width/height for their stroke gauge (see merge_fan_width).
+ * Every lane drops below its own start onto the bus, a straight line at @p slope (parallel to
+ * the unit's slanted bottom edge; merge_bus_slope() where none is given) a drop below the lanes
+ * (merge_bus_y_at()), runs
+ * along it to the hub's center and drops into the hub's top there. The lanes' runs overlap on
+ * the bus: the hub is only as wide as its own label, wherever the lanes sit.
  *
- * Construction:
- *   - Entry x positions spread evenly across the hub box top edge using most of
- *     its width (leaving ~@p entry_margin px inside each end), ordered identically
- *     to lane order (no crossings).
- *   - Per side, m_side = min(@p max_slope, vertical_budget / max_dx_side), where
- *     vertical_budget = approach_y - min_bend_y and max_dx_side is the largest
- *     |entry_x - slot_x| on that side.
- *   - Fillet room is reserved as a geometry constraint so corners can't starve:
- *     both the final vertical (approach_y -> hub_top) and every first vertical
- *     (start_y -> y_bend) are kept >= fillet_r + 4px. Concretely
- *     approach_y = hub_top - (fillet_r + 4) and min_bend_y = deepest start_y +
- *     (fillet_r + 4). The common slope is recomputed from this reduced budget so
- *     the reservation holds even for the steepest lane.
- *   - lane i: y_bend_i = approach_y - m_side * |entry_x_i - slot_x_i|, clamped to
- *     >= max(min_bend_y, start_y_i + fillet_r + 4). A lane directly above its
- *     entry (dx ~ 0) is a straight vertical (y_bend == approach_y;
- *     route_polyline_filleted handles collinear).
+ * A route never climbs back above the bus: a @p hub_top higher than merge_bus_hub_top() pulls
+ * the whole bus up, shortening every drop, so the drop into the hub keeps its fillet leg; with
+ * no drop left to give, the bus runs along the lanes' own row and ends at the hub's top. A hub
+ * lower than that makes the drop into the hub longer.
  *
- * @param lanes      lane sources (size @p n), ordered left-to-right by slot index.
- * @param n          lane count.
- * @param hub_cx     hub center x.
- * @param hub_top    y of the hub box top edge (the verticals' final destination).
- * @param hub_w      hub box width (entries spread across this minus margins).
- * @param entry_margin inset from each hub-top end for the outermost entries.
- * @param fillet_r   fillet radius the caller will route with (sets approach gap).
- * @param max_slope  per-side slope ceiling (1.2 keeps angles sane on tall hubs).
- * @param out        per-lane waypoints (size @p n).
+ * @param lanes    lane sources (size @p n), ordered left to right.
+ * @param hub_cx   hub center x: where every lane enters the hub.
+ * @param hub_top  y of the hub box's top edge.
+ * @param fillet_r fillet radius the caller routes with (sets the drop and leg room).
+ * @param out      per-lane waypoints (size @p n).
+ * @param min_drop the least drop below each start: room for a sensor band midway down it.
+ * @param slope    the bus's slope; merge_bus_slope() where none is given.
  */
-void build_merge_fan(const MergeLaneIn* lanes, int n, float hub_cx, float hub_top, float hub_w,
-                     float entry_margin, float fillet_r, float max_slope, MergeLaneOut* out);
+void build_merge_bus(const MergeLaneIn* lanes, int n, float hub_cx, float hub_top, float fillet_r,
+                     MergeLaneOut* out, float min_drop = 0.0f,
+                     std::optional<float> slope = std::nullopt);
+
+/// A hub's face standing on its lanes' bus where the bus crosses its center: a box @p half_w
+/// either side of (cx, cy) and @p half_h above and below it, its top and bottom edges at @p slope
+/// (the bus's). The one place a point on the face is worked out.
+struct HubFace {
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float half_w = 0.0f;
+    float half_h = 0.0f;
+    float slope = 0.0f;
+
+    /// How far the face stands lower at @p x than at its center column.
+    float offset(float x) const {
+        return slope * (x - cx);
+    }
+    /// offset() in whole pixels: how far a piece drawn on the face moves at column @p x.
+    int32_t drop(float x) const {
+        return (int32_t)std::lround(offset(x));
+    }
+    /// The y of its top edge (@p side -1), center line (0) or bottom edge (+1) at @p x.
+    float edge_y(float x, int side) const {
+        return cy + (float)side * half_h + offset(x);
+    }
+    /// How far its corners reach past its center column's top and bottom, in whole pixels: 0
+    /// where that comes to under half a pixel, the face then drawn level.
+    int32_t reach() const {
+        const float r = std::fabs(slope) * std::floor(half_w);
+        return r >= 0.5f ? (int32_t)std::ceil(r) : 0;
+    }
+    /// The unit direction across the face's bottom edge, downward: a band lying along that edge.
+    PathPoint across() const {
+        const float norm = std::sqrt(1.0f + slope * slope);
+        return {-slope / norm, 1.0f / norm};
+    }
+};
+
+/**
+ * @brief The lanes' routes onto one bus that runs through @p hub's center.
+ *
+ * The bus is the line at the face's slope through the hub's center. Every lane drops below its
+ * own start onto it (all the same length where their starts lie on the line through the first
+ * and last; one below that line lowers the whole bus) and runs along it to the hub's near side
+ * face: a lane left of the hub ends at its left face, one right of it at its right face, both on
+ * the bus at the face's middle. A lane over the hub drops straight into its top edge. A hub
+ * standing higher than the lanes' starts allow pulls the bus up no further than their own row,
+ * so no route climbs back.
+ *
+ * Per lane: pts[0] its start, pts[1] its corner onto the bus (for a lane over the hub, a point
+ * on its drop), pts[2] where it meets the hub, pts[3] the hub's center. The visible route is
+ * pts[0..2]; pts[2] -> pts[3] runs inside the hub.
+ */
+void build_merge_junction(const MergeLaneIn* lanes, int n, const HubFace& hub, MergeLaneOut* out);
+
+/// One straight piece of a dash. A dash that crosses a bend of the polyline is two or more
+/// pieces sharing @p dash, each ending where the next begins.
+struct DashPiece {
+    PathPoint a;
+    PathPoint b;
+    int dash = 0; ///< index of the dash this piece belongs to
+};
+
+/**
+ * @brief Cut a polyline into dashes with ONE phase along its whole length.
+ *
+ * Starts with a dash and alternates @p dash_len on, @p gap_len off, measured along the
+ * path, so the pattern flows through every bend instead of restarting on each segment. The
+ * last dash is clipped where the path ends; a path shorter than one dash gives one partial
+ * dash. Fewer than two points, a zero-length path or a non-positive @p dash_len give none.
+ * A non-positive @p gap_len draws the path solid.
+ */
+std::vector<DashPiece> dash_polyline(const PathPoint* pts, int n, float dash_len, float gap_len);
+
+/// One chevron: two arms meeting at @p tip, which points the way the filament
+/// travels. Each arm runs from its end (@p left / @p right) to the tip.
+struct Chevron {
+    PathPoint left;
+    PathPoint tip;
+    PathPoint right;
+};
+
+/**
+ * @brief Chevron centered on @p at, its tip pointing along the unit vector @p dir.
+ *
+ * The tip leads the center by half of @p depth and the arm ends trail it by
+ * the other half, spread @p half_width to either side across the travel
+ * direction. "Left" is the side counter-clockwise of @p dir on screen.
+ */
+Chevron chevron_at(PathPoint at, PathPoint dir, float half_width, float depth);
+
+/// Axis-aligned box, inclusive, in the path's coordinates.
+struct PathBox {
+    float x1 = 0.0f, y1 = 0.0f, x2 = 0.0f, y2 = 0.0f;
+};
+
+/// Whether any point of @p c, grown by @p pad, falls inside @p box.
+bool chevron_overlaps(const Chevron& c, const PathBox& box, float pad);
+
+/// Chevron dimensions for a tube or column of one width, all in pixels.
+struct ChevronSize {
+    float half_width = 0.0f; ///< arm spread to each side of the centerline
+    float depth = 0.0f;      ///< tip-to-arm-end length along the travel direction
+    float stroke = 1.0f;     ///< arm line width
+    float spacing = 0.0f;    ///< center-to-center distance along the path
+};
+
+/**
+ * @brief Size chevrons from the width of the tube they stream along.
+ *
+ * The arms spread slightly past the tube walls so the shape reads over the
+ * filament at a 4-8px tube gauge, the stroke is about a third of the gauge
+ * (2px from a 4px gauge up, 1px below it), and chevrons sit three spans apart. A non-positive @p
+ * gauge is treated as 1px.
+ */
+ChevronSize chevron_size_for_gauge(float gauge);
+
+/// The nearest odd pixel width at or above @p gauge, so a vertical tube has a
+/// center pixel a chevron can share.
+int centered_gauge(int gauge);
+
+/// @p size with a whole-pixel arm spread and an odd stroke, so arms rasterize
+/// evenly to each side of a vertical centerline.
+ChevronSize pixel_centered(ChevronSize size);
+
+/**
+ * @brief Chevrons streaming along @p p, written to @p out (at most @p max).
+ *
+ * Centers sit @p size.spacing apart, the first one @p phase past the start of
+ * travel. Travel runs from the path's start to its end, or from its end back
+ * to its start when @p reverse is set (unload, retract); the tips point the way
+ * of travel and a growing @p phase moves the whole stream that way. A chevron
+ * whose tip or arm ends would pass either end of the path is left out, and so
+ * is one reaching into a segment @p seg_shown marks false (a run hidden inside
+ * an opaque box); a null @p seg_shown shows every segment. Returns the count
+ * written; an empty path, a non-positive spacing or a null @p out gives 0.
+ */
+int chevrons_along(const FilamentPath& p, const ChevronSize& size, float phase, bool reverse,
+                   Chevron* out, int max, const bool* seg_shown = nullptr);
 
 } // namespace pathgeo
 } // namespace ui

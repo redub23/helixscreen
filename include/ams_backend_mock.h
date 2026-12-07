@@ -4,6 +4,10 @@
 #pragma once
 
 #include "ams_backend.h"
+#include "ams_dryer.h"
+#include "ams_gate_selector.h"
+#include "ams_print_routing.h"
+#include "ams_slot_material_codes.h"
 #include "slot_registry.h"
 
 #include <atomic>
@@ -27,13 +31,43 @@ namespace helix {
  * - Pre-populated filament colors and materials
  * - Responds to all AmsBackend operations
  */
-class AmsBackendMock : public AmsBackend {
+class AmsBackendMock : public AmsBackend,
+                       public IGateSelector,
+                       public IDryer,
+                       public IPrintRouting,
+                       public helix::ISlotMaterialCodes {
   public:
+    /// The mock keeps whatever an edit gives a slot, colors included, unless
+    /// a test says otherwise (set_stores_multi_color_for_testing()).
+    [[nodiscard]] bool stores_multi_color() const override {
+        return stores_multi_color_;
+    }
+    /// Test hook: answer stores_multi_color() as an extras-only store does.
+    void set_stores_multi_color_for_testing(bool value) {
+        stores_multi_color_ = value;
+    }
+
     friend class AmsBackendMockTimingTestAccess;
+
+    [[nodiscard]] void* capability(helix::TypeTag tag) override {
+        if (tag == helix::type_tag<IGateSelector>()) {
+            return static_cast<IGateSelector*>(this);
+        }
+        if (tag == helix::type_tag<IDryer>()) {
+            return static_cast<IDryer*>(this);
+        }
+        if (tag == helix::type_tag<IPrintRouting>()) {
+            return static_cast<IPrintRouting*>(this);
+        }
+        if (tag == helix::type_tag<helix::ISlotMaterialCodes>()) {
+            return static_cast<helix::ISlotMaterialCodes*>(this);
+        }
+        return AmsBackend::capability(tag);
+    }
 
     /**
      * @brief Construct mock backend with specified slot count
-     * @param slot_count Number of simulated slots (1-16, default 4)
+     * @param slot_count Number of simulated slots (1 to ams::kLanesPerBackend, default 4)
      */
     explicit AmsBackendMock(int slot_count = 4);
 
@@ -75,25 +109,11 @@ class AmsBackendMock : public AmsBackend {
     [[nodiscard]] int get_current_slot() const override;
     [[nodiscard]] bool is_filament_loaded() const override;
 
-    /**
-     * @brief Only the carriage tool is an unmount target, matching the real backend.
-     *
-     * Mirrors AmsBackendToolChanger::can_unload_from_toolhead(). Without this the
-     * mock inherits AmsBackend's PARALLEL rule (slot.is_present()), which holds for
-     * every toolhead forever — so the context menu offered Unload on tools parked in
-     * their docks and, through decide_can_load()'s inverted `!toolhead_unload`
-     * factor, disabled Load on all of them. That is prestonbrown/helixscreen#1199,
-     * fixed in the real backend but never reproduced here, which left the fix
-     * unguarded against regression in every mock-driven check.
-     *
-     * Scoped to tool-changer mode: the mock also stands in for lane-based systems,
-     * where the inherited LOADED-status rule is the correct one.
-     */
-    [[nodiscard]] bool can_unload_from_toolhead(int slot_index) const override;
-
     /// The traits of the backend the current persona stands in for. Three
     /// fields answer from the mock itself instead (see the .cpp).
     [[nodiscard]] BackendTraits traits() const override;
+    /// traits() for a caller that already holds mutex_.
+    [[nodiscard]] BackendTraits traits_locked() const;
 
     /// Mock extruder->slot mapping. Returns slot == extruder_idx when the
     /// identity mapping flag is set (simulates a tool-changer) and
@@ -110,11 +130,29 @@ class AmsBackendMock : public AmsBackend {
 
     /**
      * @brief Test hook: make get_slot_for_extruder / tracks_consumption_natively() return
-     *        the given value. Test-only setter on the mock, not on a production backend
-     *        (per CLAUDE L065 the mock is test infrastructure).
+     *        the given value. Test-only setter on the mock, not on a production backend:
+     *        the mock is test infrastructure.
      */
     void set_tracks_consumption_natively_for_testing(bool value) {
         tracks_consumption_natively_ = value;
+    }
+
+    /// Test hook: answer firmware_owns_lane_identity() as a box-held backend does.
+    void set_firmware_owns_lane_identity_for_testing(bool value) {
+        firmware_owns_lane_identity_ = value;
+    }
+
+    /// Test hook: answer firmware_lacks_slot_material() for every slot.
+    void set_firmware_lacks_slot_material_for_testing(bool value) {
+        firmware_lacks_slot_material_ = value;
+    }
+    [[nodiscard]] bool firmware_lacks_slot_material(int /*slot*/) const override {
+        return firmware_lacks_slot_material_;
+    }
+
+    /// Test hook: report a virtual bypass, drawn only while engaged, as AFC's is.
+    void set_bypass_is_virtual_for_testing(bool value) {
+        bypass_is_virtual_ = value;
     }
 
     /**
@@ -130,29 +168,20 @@ class AmsBackendMock : public AmsBackend {
 
     // Path visualization
     [[nodiscard]] PathTopology get_topology() const override;
-    [[nodiscard]] PathTopology get_unit_topology(int unit_index) const override;
     [[nodiscard]] PathSegment get_filament_segment() const override;
     [[nodiscard]] PathSegment get_slot_filament_segment(int slot_index) const override;
     [[nodiscard]] PathSegment infer_error_segment() const override;
     [[nodiscard]] bool slot_has_prep_sensor(int slot_index) const override;
-    [[nodiscard]] bool slot_has_load_sensor(int slot_index) const override;
 
     // Operations
     AmsError load_filament(int slot_index) override;
     AmsError unload_filament(int slot_index) override;
     AmsError select_slot(int slot_index) override;
     AmsError change_tool(int tool_number) override;
-
     /// Slot index the last accepted unload_filament() ran with, or nullopt when
     /// none has run. The unload itself ignores the slot, so tests asserting
     /// which target a dispatch surface chose read it here.
     [[nodiscard]] std::optional<int> last_unload_slot() const;
-
-    // Batch filament ops: advertised in Snapmaker mode so the picker UI is
-    // drivable in --test. Rehearses the real script (see the .cpp) and then
-    // runs the single-op simulation.
-    AmsError load_filament_batch(const std::vector<int>& slots) override;
-    AmsError unload_filament_batch(const std::vector<int>& slots) override;
 
     // Recovery
     AmsError recover() override;
@@ -161,6 +190,8 @@ class AmsBackendMock : public AmsBackend {
     AmsError clear_fault(int slot_index) override;
     AmsError recover_with_state(const RecoverStateRequest& request) override;
     AmsError preload_lane(int slot_index) override;
+    [[nodiscard]] bool gate_marked_empty(int slot_index) const override;
+    AmsError mark_gate_available(int slot_index) override;
 
     // Gate select / check (Happy Hare selector-based systems only)
     AmsError select_gate(int slot_index) override;
@@ -170,6 +201,9 @@ class AmsBackendMock : public AmsBackend {
     [[nodiscard]] std::string reset_button_label() const override {
         return system_info_.type == AmsType::HAPPY_HARE ? std::string("Home")
                                                         : std::string("Reset");
+    }
+    [[nodiscard]] int get_bowden_progress() const override {
+        return -1;
     }
 
     // Configuration
@@ -182,14 +216,11 @@ class AmsBackendMock : public AmsBackend {
      * tool mapping, and nothing else. Passing a status other than UNKNOWN that
      * differs from the slot's current one logs a warning rather than silently
      * doing nothing — use force_slot_status() to stage a mock slot state.
+     * The edit is also filed as the lane's Record, which echoes the fields the
+     * simulated firmware does not hold.
      */
-    AmsError apply_user_edit(int slot_index, const SlotInfo& info,
-                             const helix::ams::Observation& declared) override;
+    AmsError apply_user_edit(int slot_index, const SlotInfo& info) override;
 
-    /// The same write as apply_user_edit(). The mock has no firmware or store
-    /// behind a slot, so an edit and a sync differ only in what the caller
-    /// says the values are.
-    AmsError sync_external_identity(int slot_index, const SlotInfo& info) override;
     [[nodiscard]] AmsError can_set_tool_mapping(int tool_number, int slot_index) const override;
     /// can_set_tool_mapping() for a caller that holds mutex_.
     [[nodiscard]] AmsError can_set_tool_mapping_locked(int tool_number, int slot_index) const;
@@ -211,9 +242,27 @@ class AmsBackendMock : public AmsBackend {
     [[nodiscard]] std::optional<bool> toolhead_filament_unaccounted() const override;
 
     // Dryer
+    /// Rename a unit, so screens that key on hardware names see a different unit.
+    void rename_unit(int unit_index, const std::string& name);
+
+    /// Report as an Anycubic ACE, so screens that draw that unit can be exercised.
+    void set_ace_identity();
+
+    /// Report as OpenAMS, so screens that draw its units (named by family, e.g. "AMS2") can be
+    /// exercised.
+    void set_openams_identity();
+
     [[nodiscard]] DryerInfo get_dryer_info(int unit = 0) const override;
     AmsError start_drying(float temp_c, int duration_min, int fan_pct = -1, int unit = 0) override;
+    /// Runs the same simulated cycle as start_drying(); the target is logged, not simulated.
+    AmsError start_drying_to_humidity(float temp_c, int duration_min, float humidity_pct,
+                                      int fan_pct = -1, int unit = 0) override;
     AmsError stop_drying(int unit = 0) override;
+    /// The "emu_dryer" rig marks the started gates Active (the first) and Queued (the
+    /// rest), then runs the ordinary simulated cycle. Every other rig answers as the base.
+    AmsError start_drying_request(const DryingRequest& request) override;
+    /// The "emu_dryer" rig cancels just those gates and ends the cycle once none is left.
+    AmsError stop_drying_gates(int unit, const std::vector<int>& gates) override;
 
     /**
      * @brief Report the capped rig's non-running heated zones as Queued.
@@ -229,8 +278,8 @@ class AmsBackendMock : public AmsBackend {
     // Endless spool. The mock keeps its edges in the SlotRegistry, so its config
     // is the same one-liner AFC uses. reset_endless_spool() is NOT overridden -
     // the base's clear-every-slot loop is exactly the behaviour the mock wants,
-    // and its absence is why the mock used to advertise editable=true while
-    // returning NOT_SUPPORTED from reset.
+    // and without it the mock would advertise editable=true while returning
+    // NOT_SUPPORTED from reset.
     /// @note Takes `mutex_`; callers must NOT hold it.
     [[nodiscard]] helix::printer::EndlessSpoolCapabilities
     get_endless_spool_capabilities() const override;
@@ -238,29 +287,14 @@ class AmsBackendMock : public AmsBackend {
     [[nodiscard]] helix::printer::EndlessSpoolConfig get_endless_spool_config() const override;
 
     // Tool mapping
-    /// The APPLIED routing, gated the way the emulated firmware gates it.
-    ///
-    /// In Snapmaker mode that gate is AmsBackendSnapmaker::task_routing(): empty
-    /// until a task is configured, because the U1's idle table is a firmware
-    /// default and not a statement about any file. Returning the attachment map
-    /// there published a confident [0,1,2,3] the real machine never publishes,
-    /// and FilamentMapper::effective_routing() takes any non-empty answer as the
-    /// truth - so every --test run resolved each tool to its own head index and
-    /// rehearsed a branch the hardware does not take.
+    /// The applied routing: the slot table's forward map.
     [[nodiscard]] std::vector<int> get_tool_mapping() const override;
-    /// Four fixed heads in Snapmaker mode, lane-per-tool otherwise. The
-    /// inherited identity agrees for T0-T3 and diverges from T4 up, which is
-    /// exactly where a U1 file with extended tools lands.
-    [[nodiscard]] helix::FirmwareRouting firmware_default_routing() const override;
-    /// PrePrintSend in Snapmaker mode, otherwise whatever
-    /// set_remap_strategy() was given — Native by default, because every other
-    /// mode stands in for a backend that owns its tool->slot table and writes it
-    /// directly (AFC, CFS, Happy Hare, QIDI, the tool changer).
+    /// Whatever set_remap_strategy() was given: Native by default, because
+    /// every mode stands in for a backend that owns its tool->slot table and
+    /// writes it directly (AFC, CFS, Happy Hare, QIDI).
     ///
-    /// It used to answer None for all of those while its retired capability
-    /// query answered "editable", which is the contradiction this pair of knobs
-    /// exists to stop. The cost was not cosmetic: every `can this backend remap`
-    /// gate was dead under --test, so the remap picker those five backends reach
+    /// Answering None for those modes would leave every `can this backend remap`
+    /// gate dead under --test, so the remap picker those five backends reach
     /// could not be opened in a mock run at all.
     [[nodiscard]] RemapStrategy get_remap_strategy() const override;
     [[nodiscard]] bool remap_ready() const override;
@@ -272,26 +306,14 @@ class AmsBackendMock : public AmsBackend {
     /// in order to cover the "card shown, nothing to tap" branch.
     void set_remap_strategy(RemapStrategy strategy);
 
+    /// Emulate a firmware that picks each tool's lane itself at print time.
+    void set_firmware_picks_lanes_at_print(bool picks);
+    [[nodiscard]] bool firmware_picks_lanes_at_print() const override;
+
     /// Emulate a backend built to remap through a firmware object it has not
     /// discovered yet: AD5X IFS before `_IFS_VARS`. Declared route, unusable.
     /// Reached in a mock run with HELIX_MOCK_REMAP_READY=0.
-    ///
-    /// Note that ifs_mode_ does NOT set this — the mock AD5X declares itself
-    /// ready, where the real AmsBackendAd5xIfs answers has_ifs_vars_. That is
-    /// deliberate (a mock that starts unusable makes a poor demo) and it is why
-    /// the knob exists: the pre-discovery shape has to be asked for.
     void set_remap_ready(bool ready);
-
-    /// Emulates the U1's firmware-native pre-print config in Snapmaker mode, ""
-    /// otherwise.
-    ///
-    /// Load-bearing, not cosmetic. requires_preprint_send() tells the
-    /// controller there is work to do, and an empty answer here makes it start
-    /// the print directly, so the user's head pick never reaches the printer
-    /// even though the modal logs a stored mapping. Delegates to
-    /// AmsBackendSnapmaker::preprint_gcode so the bytes are the real ones.
-    [[nodiscard]] std::string build_preprint_gcode(const std::set<int>& tools_used,
-                                                   const std::map<int, int>& remap) const override;
 
     // Device actions
     [[nodiscard]] std::vector<helix::printer::DeviceSection> get_device_sections() const override;
@@ -303,10 +325,6 @@ class AmsBackendMock : public AmsBackend {
     // Mock-specific methods (for testing)
     // ========================================================================
 
-    /**
-     * @brief Simulate an error condition
-     * @param error The error to trigger
-     */
     void simulate_error(AmsResult error);
 
     /**
@@ -332,6 +350,16 @@ class AmsBackendMock : public AmsBackend {
     void set_operation_delay(int delay_ms);
 
     /**
+     * @brief Hold every simulated operation in flight until released
+     *
+     * While held, an operation's thread waits before its first phase, so the
+     * transient AmsAction it set stays put for as long as a caller needs to
+     * look at it, at any operation delay. cancel() and destruction still end
+     * a held operation.
+     */
+    void hold_operations(bool held);
+
+    /**
      * @brief Block until the current simulated operation has finished
      *
      * Every load / unload / tool change runs on a real std::thread spawned by
@@ -352,6 +380,9 @@ class AmsBackendMock : public AmsBackend {
      * @param status New status
      */
     void force_slot_status(int slot_index, SlotStatus status);
+
+    /// Clear a slot to an empty bay with nothing known about a spool (for testing).
+    void force_slot_cleared(int slot_index);
 
     /**
      * @brief Force a slot's remaining filament length in metres (for testing)
@@ -435,12 +466,18 @@ class AmsBackendMock : public AmsBackend {
 
     /**
      * @brief Set environment sensor simulation mode
-     * @param mode One of: "passive", "dryer", "slot", "" (auto-detect)
+     * @param mode One of: "passive", "dryer", "emu_dryer", "mixed", "capped",
+     *             "configured", "" (auto-detect)
      *
-     * Controls mock environment data on units/slots:
+     * Controls mock environment data on units. Every reading is the unit's own, as every
+     * real backend reports it; no lane carries one.
      * - "passive": Per-unit temp/humidity, no dryer capability
      * - "dryer": Per-unit temp/humidity + dryer supported (default when dryer enabled)
-     * - "slot": Per-slot temp/humidity (different values per slot)
+     * - "emu_dryer": A heater per lane; the dryer takes a gate selection and rotation,
+     *   and a cycle is already running on lanes 1-3
+     * - "mixed": The first unit heated, the rest passive
+     * - "capped": Every unit heated, one heater's power between them
+     * - "configured": A unit configured with a sensor whose first reading has not come yet
      * - "" or unset: auto-detect from dryer state (dryer enabled → "dryer", else "passive")
      *
      * Can also be set via HELIX_MOCK_AMS_ENV environment variable.
@@ -457,6 +494,22 @@ class AmsBackendMock : public AmsBackend {
      * - Support start_drying() and stop_drying() commands
      */
     void set_dryer_enabled(bool enabled);
+
+    /**
+     * @brief Whether the simulated dryers take a humidity target
+     *
+     * Off by default, the answer every dryer gives that has no humidity-terminated
+     * cycle. Can also be set via HELIX_MOCK_DRYER_HUMIDITY_TARGET=1.
+     */
+    void set_dryer_humidity_target(bool enabled);
+
+    /**
+     * @brief The target a start with none applies, reported as
+     *        DryerInfo::default_humidity_target while the dryers take a target
+     *
+     * Unset by default. Can also be set via HELIX_MOCK_DRYER_DEFAULT_HUMIDITY=<pct>.
+     */
+    void set_dryer_default_humidity(std::optional<float> pct);
 
     /**
      * @brief Set dryer simulation speed multiplier
@@ -495,186 +548,26 @@ class AmsBackendMock : public AmsBackend {
      */
     [[nodiscard]] bool is_realistic_mode() const;
 
-    /**
-     * @brief Enable tool changer simulation mode
-     * @param enabled true to simulate a tool changer, false for filament system
-     *
-     * When enabled, the mock will:
-     * - Report type as TOOL_CHANGER instead of HAPPY_HARE
-     * - Use PARALLEL path topology (each slot → own toolhead)
-     * - Disable bypass mode (not applicable for tool changers)
-     * - Label slots as "T0", "T1", etc.
-     *
-     * Can also be set via HELIX_MOCK_AMS=toolchanger environment variable.
-     */
-    void set_tool_changer_mode(bool enabled);
+    /// Set the hardware model the first unit reports, as a real Happy Hare vendor would, and
+    /// the path that unit's lanes take.
+    void set_unit_model(const std::string& model, PathTopology topology = PathTopology::LINEAR);
 
-    /**
-     * @brief Check if tool changer mode is enabled
-     * @return true if simulating a tool changer
-     */
-    [[nodiscard]] bool is_tool_changer_mode() const;
+    /// Split the lanes into Happy Hare units of @p lanes_per_unit lanes each, in order,
+    /// as a Happy Hare machine with several MMU units reports them. The counts must add
+    /// up to the slot count; call it before set_environment_mode(), which sizes the
+    /// per-unit dryers from the units there are.
+    void set_unit_layout(const std::vector<int>& lanes_per_unit);
 
-    /**
-     * @brief Enable AFC simulation mode
-     * @param enabled true to simulate an AFC Box Turtle, false for Happy Hare
-     *
-     * When enabled, the mock will:
-     * - Report type as AFC instead of HAPPY_HARE
-     * - Use HUB path topology (4 lanes merge through hub)
-     * - Configure 4 lanes with realistic AFC filament data
-     * - Set AFC-specific device sections and actions (calibration, maintenance, etc.)
-     * - Use CUT tip method
-     *
-     * Can also be set via HELIX_MOCK_AMS=afc environment variable.
-     */
-    void set_afc_mode(bool enabled);
-
-    /**
-     * @brief Check if AFC mode is enabled
-     * @return true if simulating an AFC Box Turtle
-     */
-    [[nodiscard]] bool is_afc_mode() const;
-
-    /**
-     * @brief The lane noun for whichever backend type this mock is configured to
-     *        simulate.
-     *
-     * Mirrors the per-backend overrides (AFC -> Lane, Happy Hare -> Gate,
-     * TOOL_CHANGER -> Tool) keyed on get_type() rather than on class identity,
-     * since one mock instance stands in for any of them. Every other AmsType
-     * this mock can report (ACE, AD5X IFS, CFS, SNAPMAKER, QIDI_BOX) shares the
-     * base class's Slot default.
-     */
-    [[nodiscard]] helix::ui::LaneNoun lane_noun() const override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return lane_noun_locked();
-    }
-
-    /// The same answer for a caller that already holds mutex_. Every operation
-    /// here resolves the noun while reporting a bad index, and mutex_ is not
-    /// recursive, so the locking accessor above would deadlock there.
+    /// lane_noun() for a caller that already holds mutex_. Every operation here
+    /// resolves the noun while reporting a bad index, and mutex_ is not recursive,
+    /// so the locking traits() would deadlock there.
     [[nodiscard]] helix::ui::LaneNoun lane_noun_locked() const {
-        switch (system_info_.type) {
-        case AmsType::AFC:
-            return helix::ui::LaneNoun::Lane;
-        case AmsType::HAPPY_HARE:
-            return helix::ui::LaneNoun::Gate;
-        case AmsType::TOOL_CHANGER:
-            return helix::ui::LaneNoun::Tool;
-        case AmsType::SNAPMAKER:
-            return helix::ui::LaneNoun::Feeder;
-        default:
-            return helix::ui::LaneNoun::Slot;
-        }
+        return traits_locked().lane_noun;
     }
 
-    /// Mirrors AmsBackendSnapmaker::tool_noun() for the Snapmaker persona;
-    /// every other type this mock simulates uses the base class's Tool.
-    [[nodiscard]] helix::ui::LaneNoun tool_noun() const override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return system_info_.type == AmsType::SNAPMAKER ? helix::ui::LaneNoun::Toolhead
-                                                       : helix::ui::LaneNoun::Tool;
-    }
-
-    /**
-     * @brief Enable multi-unit mode for testing overview panel
-     *
-     * Creates a Box Turtle (4 slots) + Night Owl (2 slots) = 6 total slots.
-     * All units feed a single toolhead via combiner (virtual tools).
-     *
-     * @param enabled true to enable multi-unit, false to revert to single unit
-     */
-    void set_multi_unit_mode(bool enabled);
-
-    /**
-     * @brief Enable the multi-unit torture profile (HELIX_MOCK_AMS=torture).
-     *
-     * Five units / 16 lanes / 4 Klipper extruders, modelled on a user rig
-     * captured 2026-08-16: Box Turtle + Claymore both feed e0, ViViD + EMU both
-     * feed e3, and a 2-tool Toolchanger sits between them. Two lanes are
-     * deliberately unmapped and the AFC tool aliases are neither dense nor
-     * unit-ordered.
-     *
-     * This is the only profile whose unit-card row overflows its container, so
-     * it is the only way to exercise the overview's card-row scrolling, its
-     * off-canvas connector clamping, and shared-nozzle hub placement. Every
-     * other profile tops out at 3 units, which always fit.
-     */
-    void set_torture_mode(bool enabled);
-
-    /**
-     * @brief Check if multi-unit mode is active
-     */
-    [[nodiscard]] bool is_multi_unit_mode() const;
-
-    /**
-     * @brief Enable mixed topology mode for testing multi-unit mixed hardware
-     *
-     * Simulates J0eB0l's real hardware: 6-tool toolchanger with mixed AFC:
-     * - Unit 0: "Turtle_1" (Box Turtle) - 4 lanes, PARALLEL, 1:1 lane->tool
-     * - Unit 1: "AMS_1" (OpenAMS) - 4 lanes, HUB, 4:1 lane->T4
-     * - Unit 2: "AMS_2" (OpenAMS) - 4 lanes, HUB, 4:1 lane->T5
-     *
-     * @param enabled true to enable mixed topology mode
-     */
-    void set_mixed_topology_mode(bool enabled);
-
-    /**
-     * @brief Check if mixed topology mode is active
-     */
-    [[nodiscard]] bool is_mixed_topology_mode() const;
-
-    /**
-     * @brief Enable ViViD mixed mode for testing 2x BoxTurtle + 1x ViViD
-     *
-     * Simulates the user's real hardware:
-     * - Unit 0: "Turtle_1" (Box Turtle) - lanes 1-4, HUB topology
-     * - Unit 1: "Turtle_2" (Box Turtle) - lanes 5-8, HUB topology (shared hub)
-     * - Unit 2: "vivid_1" (ViViD) - lanes 13-16, HUB topology
-     *
-     * @param enabled true to enable ViViD mixed mode
-     */
-    void set_vivid_mixed_mode(bool enabled);
-
-    /**
-     * @brief Set AD5X IFS mode (4 slots, LINEAR, bypass + tool mapping)
-     */
-    void set_ifs_mode(bool enabled);
-
-    /**
-     * @brief Set HTLF + Toolchanger mixed topology mode
-     *
-     * Simulates the user's real HTLF+TC setup: HTLF_1 (4 lanes, MIXED — 2 direct + 2 hub-routed)
-     * and Toolchanger Tools (3 standalone toolheads, PARALLEL).
-     *
-     * @param enabled true to enable HTLF+Toolchanger mode
-     */
-    void set_htlf_toolchanger_mode(bool enabled);
-
-    /**
-     * @brief Set Snapmaker U1 SnapSwap mode (4 slots, PARALLEL, NON-editable
-     *        tool mapping, PrePrintSend remap strategy).
-     *
-     * Mirrors AmsBackendSnapmaker: the FilamentMappingCard still renders its
-     * two-tone chips, but the mapping is not editable inline and a tap opens
-     * the native remap picker, exactly as on the device. Test/dev only (gated
-     * by HELIX_MOCK_AMS=snapmaker).
-     */
-    void set_snapmaker_mode(bool enabled);
-
-    /**
-     * @brief Configure (or clear) the simulated Snapmaker print task.
-     *
-     * The U1 publishes a routing only while a task is set up; idle it holds a
-     * default table nobody may act on. Enabling Snapmaker mode starts with no
-     * task, which is the idle machine.
-     *
-     * @param routing Index = logical tool, value = physical head. EMPTY clears
-     *        the task. On a U1 head N owns lane N, so these are also the slot
-     *        indices HELIX_MOCK_REMAP names.
-     */
-    void set_snapmaker_print_task(std::vector<int> routing);
+    /// Hold @p slot_index's filament at its feeder: its entry sensor reads it,
+    /// its toolhead has not taken it (HELIX_MOCK_AMS_STATE=feeder).
+    void set_slot_at_feeder(int slot_index);
 
     /**
      * @brief Seed per-tool→slot firmware mappings from a "tool:slot" CSV.
@@ -685,16 +578,6 @@ class AmsBackendMock : public AmsBackend {
      * (gated by HELIX_MOCK_REMAP).
      */
     void apply_remap_overrides(const std::string& csv);
-
-    /**
-     * @brief Check if ViViD mixed mode is active
-     */
-    [[nodiscard]] bool is_vivid_mixed_mode() const;
-
-    /**
-     * @brief Check if HTLF+Toolchanger mode is active
-     */
-    [[nodiscard]] bool is_htlf_toolchanger_mode() const;
 
     /**
      * @brief Set whether endless spool is supported
@@ -732,9 +615,6 @@ class AmsBackendMock : public AmsBackend {
      */
     [[nodiscard]] std::pair<std::string, std::any> get_last_executed_action() const;
 
-    /**
-     * @brief Clear the last executed action state
-     */
     void clear_last_executed_action();
 
     /**
@@ -770,8 +650,8 @@ class AmsBackendMock : public AmsBackend {
     /**
      * @brief "Transport" for the mock: write the edge straight to the registry.
      *
-     * Every guard the mock used to carry (support, editability, both ranges,
-     * self-backup) now lives in AmsBackend::set_endless_spool_backup().
+     * Every guard (support, editability, both ranges, self-backup) lives in
+     * AmsBackend::set_endless_spool_backup().
      *
      * @note Takes `mutex_`; the base calls this with no lock held.
      */
@@ -783,27 +663,12 @@ class AmsBackendMock : public AmsBackend {
      */
     void init_mock_data();
 
-    /// The slot write apply_user_edit() and sync_external_identity() share.
+    /// The simulated firmware takes a metered weight onto the slot, as AFC's does.
+    void update_slot_weight_impl(int slot_index, float remaining_weight_g, float total_weight_g,
+                                 bool persist) override;
+
+    /// The slot write behind apply_user_edit().
     AmsError write_slot(int slot_index, const SlotInfo& info);
-
-    /**
-     * @brief set_snapmaker_print_task() for callers already holding mutex_.
-     *
-     * Derives extruders_used from the routing, because that is what it means on
-     * the printer: a head is "used" when some tool in the task prints from it,
-     * and all-false is the firmware's own "no task configured" signal.
-     */
-    void set_snapmaker_task_locked(std::vector<int> routing);
-
-    /**
-     * @brief Shared body of load_filament_batch() / unload_filament_batch()
-     *
-     * Validates exactly as the real dispatch does, rehearses the script the
-     * printer would receive, then runs the single-op simulation: the action
-     * machine models one operation at a time, which is all the sidebar stepper
-     * needs from a mock batch.
-     */
-    AmsError run_filament_batch(const std::vector<int>& slots, bool load);
 
     /**
      * @brief Emit event to registered callback
@@ -855,7 +720,7 @@ class AmsBackendMock : public AmsBackend {
      * The dryer's own multiplier composed with --sim-speed, so fast-forwarding the
      * simulated clock carries the drying cycle with it instead of leaving it at 60x.
      * The product is a composed rate, so it is bounded by
-     * helix::sim::MAX_COMPOSED_SPEED rather than by the flag's own MAX_SPEED:
+     * helix::sim::kMaxComposedSpeed rather than by the flag's own MAX_SPEED:
      * at the 60x base, --sim-speed 1000 really does dry at 60000x.
      * Caller must hold mutex_.
      */
@@ -877,22 +742,17 @@ class AmsBackendMock : public AmsBackend {
      * @brief File this backend's simulated slot population as lane observations
      *
      * The simulated population is this backend's firmware: the constructor seeds
-     * it from SAMPLE_FILAMENTS and each rig mode rebuilds it, which is the same
-     * signal a real backend gets from a parse. Presence is Sensed; colour and
-     * material are VendorCache.
+     * it from kSampleFilaments and each rig mode rebuilds it, which is the same
+     * signal a real backend gets from a parse. Presence is Sensed; identity is
+     * Firmware, every field the simulated firmware holds, the way AFC's lane
+     * object states colour, material, brand, name and spool id. Not a colour's
+     * name (firmware reports hex) and not a weight, which is the meter's and
+     * Spoolman's on this backend. A write
+     * files the population again, so an edit echoes the way it does on such a
+     * printer and its Pending record retires.
      *
-     * Nothing else is, and the bound is deliberate: a mock that files a field
-     * no hardware reports lets a case pass against a reading no backend can
-     * produce. Brand is out for the reason the constructor gives, that a real
-     * lane's brand comes only from the override store or the Spoolman identity
-     * cache. Colour NAME is out for the same reason one step further on:
-     * firmware reports hex, and a name comes from our own naming or from
-     * Spoolman. The Spoolman handles and weights on these slots are Spoolman's
-     * to file, not this backend's.
-     *
-     * Called from start(), which AmsState reaches only after registration has
-     * stamped a backend index; an earlier call files onto INVALID_LANE_ID and
-     * is dropped.
+     * Called from start() and after every slot write. Before registration has
+     * stamped a backend index a call files onto kInvalidLaneId and is dropped.
      *
      * Takes mutex_ itself, so the caller must not hold it.
      */
@@ -964,7 +824,7 @@ class AmsBackendMock : public AmsBackend {
     void schedule_recovery_sequence();
 
     /**
-     * @brief Populate environment data on units/slots based on environment_mode_
+     * @brief Populate environment data on units based on environment_mode_
      *
      * Called from get_system_info() to overlay environment sensor readings.
      * Must be called with mutex_ held.
@@ -973,7 +833,7 @@ class AmsBackendMock : public AmsBackend {
 
     /**
      * @brief Resolve the effective environment mode
-     * @return Resolved mode: "passive", "dryer", "slot", or "none"
+     * @return Resolved mode: "passive", "dryer", or the mode set_environment_mode() named
      *
      * When environment_mode_ is empty, auto-detects from dryer state.
      */
@@ -998,16 +858,19 @@ class AmsBackendMock : public AmsBackend {
     std::atomic<bool> operation_thread_running_{false}; ///< Guards against double-join
     std::atomic<bool> shutdown_requested_{false};       ///< Signal thread to exit
     std::atomic<bool> cancel_requested_{false};         ///< Signal operation cancellation
+    std::atomic<bool> operations_held_{false};          ///< See hold_operations()
     std::condition_variable shutdown_cv_;               ///< For interruptible sleep
     mutable std::mutex shutdown_mutex_;                 ///< Protects shutdown_cv_ wait
 
     // Environment sensor simulation
-    std::string environment_mode_; ///< "passive", "dryer", "slot", or "" (auto)
+    std::string environment_mode_; ///< set_environment_mode()'s mode, or "" (auto)
 
     // Dryer simulation state
-    bool dryer_enabled_ = false;        ///< Whether dryer is simulated
-    int dryer_initial_elapsed_min_ = 0; ///< One-shot head start for next start_drying()
-    DryerInfo dryer_state_;             ///< Current dryer state
+    bool dryer_enabled_ = false;                  ///< Whether dryer is simulated
+    int dryer_initial_elapsed_min_ = 0;           ///< One-shot head start for next start_drying()
+    bool dryer_humidity_target_ = false;          ///< Dryers report supports_humidity_target
+    std::optional<float> dryer_default_humidity_; ///< Reported default humidity target
+    DryerInfo dryer_state_;                       ///< Current dryer state
     /// Per-unit dryer overrides. Empty = every unit reports dryer_state_, which is the
     /// single-enclosure shape. A rig with a heated box beside a passive one fills this.
     std::vector<DryerInfo> unit_dryers_;
@@ -1024,29 +887,19 @@ class AmsBackendMock : public AmsBackend {
     float pending_drying_temp_c_ = 0.0f;
     int pending_drying_duration_min_ = 0;
     int pending_drying_elapsed_min_ = 0;
+    /// Per-gate drying state of the "emu_dryer" rig, indexed by global gate.
+    std::vector<helix::printer::ZoneDryingState> gate_drying_;
+    /// Mark @p gates' part in a new cycle: the first Active, the rest Queued, every
+    /// other gate Idle. Caller holds mutex_.
+    void begin_gate_cycle_locked(const std::vector<int>& gates);
 
-    // Tool changer mode (alternative to filament system simulation)
-    bool tool_changer_mode_ = false; ///< Simulate tool changer instead of filament system
+    int slot_at_feeder_ = -1; ///< Lane whose filament only its entry sensor sees
 
-    // AFC mode (alternative to Happy Hare simulation)
-    bool afc_mode_ = false;              ///< Simulate AFC Box Turtle instead of Happy Hare
-    bool multi_unit_mode_ = false;       ///< Simulate multi-unit AFC (2x Box Turtle)
-    bool mixed_topology_mode_ = false;   ///< Simulate mixed topology (BT + 2x OpenAMS)
-    bool vivid_mixed_mode_ = false;      ///< Simulate 2x BoxTurtle + 1x ViViD
-    bool ifs_mode_ = false;              ///< Simulate AD5X IFS (4 slots, LINEAR)
-    bool htlf_toolchanger_mode_ = false; ///< Simulate HTLF + Toolchanger mixed topology
-    bool torture_mode_ = false;          ///< Simulate 5 units / 16 lanes / 4 shared extruders
-    bool snapmaker_mode_ = false; ///< Simulate Snapmaker U1 (4 slots, PARALLEL, non-editable)
-    /// Declared remap route outside Snapmaker mode. Native by default: every
-    /// non-Snapmaker mode stands in for a table-owning backend.
+    /// Declared remap route. Native by default: every mode stands in for a
+    /// table-owning backend.
     RemapStrategy remap_strategy_ = RemapStrategy::Native;
+    bool firmware_picks_lanes_at_print_ = false;
     bool remap_ready_ = true; ///< Cleared to emulate AD5X IFS before `_IFS_VARS`
-    /// The emulated print_task_config, in the firmware's own two fields so
-    /// AmsBackendSnapmaker::task_routing() can gate on them unchanged. Both
-    /// empty = no task, which is how Snapmaker mode starts.
-    std::vector<bool> snapmaker_extruders_used_;
-    std::vector<int> snapmaker_extruder_map_;
-    std::vector<PathTopology> unit_topologies_; ///< Per-unit topology storage
 
     // Endless spool simulation state
     bool endless_spool_supported_ = true; ///< Whether endless spool is supported
@@ -1071,10 +924,14 @@ class AmsBackendMock : public AmsBackend {
     // Test override for native-tracking capability. False in production; tests
     // flip this to exercise the FilamentConsumptionTracker gating path.
     bool tracks_consumption_natively_ = false;
+    bool firmware_owns_lane_identity_ = false;
+    bool firmware_lacks_slot_material_ = false;
+    bool stores_multi_color_ = true;
+    bool bypass_is_virtual_ = false;
 
     // Test override for tool->slot identity mapping. False in production;
-    // Phase 5 routing tests set this true to simulate a tool-changer and
-    // exercise per-extruder dispatch.
+    // routing tests set this true to simulate a tool-changer and exercise
+    // per-extruder dispatch.
     bool identity_extruder_mapping_ = false;
 };
 

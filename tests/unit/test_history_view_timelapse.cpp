@@ -16,14 +16,14 @@
 #include "ui_nav_manager.h"
 #include "ui_overlay_timelapse_videos.h"
 #include "ui_panel_history_list.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/history_list_panel_test_access.h"
 #include "../ui_test_utils.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "helix-xml/src/xml/lv_xml.h"
-#include "static_panel_registry.h"
 #include "timelapse_state.h"
 
 #include <algorithm>
@@ -55,7 +55,7 @@ class HistoryTimelapseFixture : public LVGLUITestFixture {
         // Slot 0 of the navigation stack is the active main panel; an overlay
         // pushed over nothing would sit there and read as the base.
         home_widget_ = lv_obj_create(test_screen());
-        lv_obj_t* panels[UI_PANEL_COUNT] = {nullptr};
+        lv_obj_t* panels[kUiPanelCount] = {nullptr};
         panels[static_cast<int>(helix::PanelId::Home)] = home_widget_;
         NavigationManager::instance().set_panels(panels);
 
@@ -81,9 +81,7 @@ class HistoryTimelapseFixture : public LVGLUITestFixture {
     }
 
     static void settle() {
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     static bool browser_open() {

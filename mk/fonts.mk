@@ -4,9 +4,7 @@
 # HelixScreen UI Prototype - Font & Icon Generation Module
 # Handles font generation and Material Design icons
 
-# =============================================================================
 # Per-tier font file lists
-# =============================================================================
 # Each tier lists the text fonts and icon fonts its globals.xml constants reference.
 # FONT_SRCS is assembled from the union of declared FONT_TIERS.
 
@@ -60,11 +58,10 @@ FONTS_XLARGE := assets/fonts/noto_sans_24.c assets/fonts/noto_sans_32.c \
                 assets/fonts/mdi_icons_80.c
 
 # The 48/64 regular+bold and 32/40 light faces serve the high-DPI UI scale
-# factor (DisplayMetrics), which multiplies the XXLarge tier's authored sizes in
-# place rather than moving to another tier. A ~405 DPI phone asks for 1.578x, so
-# font_heading 40 needs 64, font_body 32 needs ~48, and font_small light_26 needs
-# ~40. Without them the layout would grow while the type stayed put, which looks
-# worse than not scaling at all.
+# factor (DisplayMetrics), which multiplies the authored sizes of the tier the
+# scaled layout lands on: 1920x1200 at 150% takes the XLarge faces up a rung or
+# two (font_heading 32 needs 48, icons 48 need 80). Without them the layout would
+# grow while the type stayed put, which looks worse than not scaling at all.
 #
 # These are confined to XXLARGE on purpose: no printer platform in mk/cross.mk
 # declares the xxlarge tier (the roomiest is k2 at "large xlarge"), so the
@@ -91,7 +88,7 @@ FONTS_XXLARGE := assets/fonts/noto_sans_32.c assets/fonts/noto_sans_40.c \
 #   - asset_manager.cpp register_fonts(): noto_sans_{10,11,12,14,16,18,20,24},
 #     noto_sans_light_{10,11,12}, noto_sans_bold_{14,16,18,20,24,28},
 #     source_code_pro_{10,12,14,16}, mdi_icons_{14,16,24,32,48,64}
-#   - cjk_font_manager.cpp REGULAR/BOLD/LIGHT_FONTS tables: adds noto_sans_{26,28},
+#   - cjk_font_manager.cpp REGULAR/BOLD/kLightFonts tables: adds noto_sans_{26,28},
 #     noto_sans_light_{14,16,18} (xlarge/xxlarge entries are #if-guarded)
 #   - helix_watchdog.cpp: noto_sans_14, noto_sans_bold_{16,24}, mdi_icons_64
 #   - theme_fonts.cpp helix::ui::is_icon_font(): mdi_icons_{14,16,24,32,48,64}
@@ -164,7 +161,7 @@ endif
 
 # Icon faces linked below their own tier, for the home tiles' xxl rung: a tile
 # grown past a cell and a half asks for twice its tier's xl glyph
-# (src/ui/ui_tile_rung.cpp). A build without the face draws the largest linked
+# (src/ui/home/ui_tile_rung.cpp). A build without the face draws the largest linked
 # one scaled up to at most 2x, so a face is linked only where the board has
 # room to spare for it. Measured cost, binary / gzipped package: 80 = +500KB /
 # +69KB, 96 = +708KB / +76KB, 128 = +1.26MB / +114KB. All of it is .rodata, so
@@ -174,8 +171,8 @@ endif
 #   - k2 (a medium panel, xxl 128): ~512MB RAM, 395MB free, a 27GB user
 #     partition beside the root overlay.
 #   - "all" builds (pi, pi32, x86) link every face already.
-#   - ad5m / ad5m-br scale: the root partition is 91-95% full.
-#   - cc1, k1, k1-dynamic, mips and yocto scale: MIPS or ~110MB boards.
+#   - armv7 (AD5M + CC1) and ad5m-br scale: the AD5M's root partition is 91-95% full.
+#   - k1, mips and yocto scale: MIPS or ~110MB boards.
 #   - ESP32 builds its own font set (firmware/helixscreen-esp32) and is untouched.
 EXTRA_ICON_FONTS :=
 ifeq ($(PLATFORM_TARGET),snapmaker-u1)
@@ -210,7 +207,7 @@ $(FONT_SRCS): .fonts.stamp
 generate-fonts: .fonts.stamp
 
 # Validate that all icons in ui_icon_codepoints.h are present in compiled fonts
-# This prevents the bug where icons are added to code but fonts aren't regenerated
+# Catches icons added to code whose fonts were not regenerated.
 validate-fonts:
 	$(ECHO) "$(CYAN)Validating icon font codepoints...$(RESET)"
 	$(Q)if [ -f scripts/validate_icon_fonts.sh ]; then \

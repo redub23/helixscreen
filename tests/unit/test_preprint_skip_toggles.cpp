@@ -13,21 +13,28 @@
  */
 
 #include "ui_print_preparation_manager.h"
-#include "ui_update_queue.h"
 
+#include "../test_helpers/planted_gcode.h"
 #include "../test_helpers/print_preparation_manager_test_access.h"
+#include "../test_helpers/print_start_grace.h"
 #include "../test_helpers/printer_state_test_access.h"
+#include "../test_helpers/queued_job_starter_test_access.h"
 #include "../test_helpers/scoped_env.h"
+#include "core/text_io.h"
+#include "core/update_queue.h"
 #include "gcode_ops_detector.h"
 #include "lvgl_test_fixture.h"
 #include "macro_param_cache.h"
+#include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "preprint_skip_wrappers.h"
 #include "printer_state.h"
+#include "queued_job_start.h"
 
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
@@ -35,6 +42,8 @@
 using helix::skip_wrappers::Op;
 using nlohmann::json;
 using Access = PrintPreparationManagerTestAccess;
+using helix::queue::QueuedJobOptions;
+using helix::queue::QueuedJobStarter;
 
 namespace {
 
@@ -284,7 +293,7 @@ TEST_CASE("the mock with HELIX_MOCK_SKIP_WRAPPERS has the wrappers loaded",
     MoonrakerClientMock mock(MoonrakerClientMock::PrinterType::VORON_24);
 
     SECTION("its configfile reads back as the loaded file") {
-        CHECK(helix::skip_wrappers::active(mock.skip_wrapper_sections()) ==
+        CHECK(helix::skip_wrappers::active(mock.impl().skip_wrapper_sections()) ==
               std::vector<Op>{Op::BedMesh, Op::Qgl});
     }
     SECTION("its objects list carries the wrapper macros") {
@@ -299,19 +308,79 @@ TEST_CASE("the mock with HELIX_MOCK_SKIP_WRAPPERS has the wrappers loaded",
         mock.gcode_script("_HELIX_PREP\n"
                           "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_qgl VALUE=0\n"
                           "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_bed_mesh VALUE=1");
-        CHECK(mock.skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_qgl"] == 0);
-        CHECK(mock.skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_bed_mesh"] == 1);
-        CHECK_FALSE(mock.consume_skip(Op::BedMesh));
-        CHECK(mock.consume_skip(Op::Qgl));
-        CHECK_FALSE(mock.consume_skip(Op::Qgl));
-        CHECK(mock.skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_qgl"] == 1);
+        CHECK(mock.impl().skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_qgl"] == 0);
+        CHECK(mock.impl().skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_bed_mesh"] == 1);
+        CHECK_FALSE(mock.impl().consume_skip(Op::BedMesh));
+        CHECK(mock.impl().consume_skip(Op::Qgl));
+        CHECK_FALSE(mock.impl().consume_skip(Op::Qgl));
+        CHECK(mock.impl().skip_wrapper_status()["gcode_macro _HELIX_PREP"]["run_qgl"] == 1);
     }
 }
 
 TEST_CASE("the mock without the knob has no wrappers", "[skip_wrappers][mock]") {
     helix::ScopedEnv env("HELIX_MOCK_SKIP_WRAPPERS", nullptr);
     MoonrakerClientMock mock(MoonrakerClientMock::PrinterType::VORON_24);
-    CHECK(mock.skip_wrapper_sections().empty());
-    CHECK(mock.skip_wrapper_status().empty());
-    CHECK_FALSE(mock.consume_skip(Op::Qgl));
+    CHECK(mock.impl().skip_wrapper_sections().empty());
+    CHECK(mock.impl().skip_wrapper_status().empty());
+    CHECK_FALSE(mock.impl().consume_skip(Op::Qgl));
+}
+
+// ============================================================================
+// A queued job started from the home tile
+// ============================================================================
+
+namespace {
+
+/// Start part.gcode through a QueuedJobStarter driving the fixture's manager,
+/// with @p saved answering its options. The planted file has one tool, no
+/// palette and no printer-stopping command, so every file gate passes.
+void start_queued_part(SkipToggleFixture& f, QueuedJobOptions saved) {
+    helix::test::wait_out_print_start_grace();
+    // Its footer names its one tool, so no whole-file read is needed.
+    helix::PlantedGcode file("part.gcode", "", "G28\n; filament used [g] = 1.50\n");
+    QueuedJobStarter starter(f.state, f.api.get());
+    QueuedJobStarterTestAccess::set_prep(starter, &f.manager);
+    starter.start_with_options(helix::JobQueueEntry{"0001", "part.gcode", 0.0, 0.0},
+                               std::move(saved));
+    for (int i = 0; i < 6; ++i) {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+    REQUIRE(starter.in_flight()); // the start is out, waiting on its gcode answers
+}
+
+/// Whether a line of any script sent so far is exactly @p line. The pre-start
+/// block goes out as one multi-line script.
+bool sent(const SkipToggleFixture& f, const std::string& line) {
+    for (const auto& script : f.api->sent) {
+        for (std::string_view l : helix::text_io::lines(script, '\n')) {
+            if (l == line) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(SkipToggleFixture, "a queued job's saved options reach the start",
+                 "[queued_job_start][skip_wrappers][preprint]") {
+    wrappers_loaded();
+    gates_open();
+
+    start_queued_part(*this, QueuedJobOptions{"part.gcode", {{"qgl", false}}});
+
+    CHECK(sent(*this, "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_qgl VALUE=0"));
+    CHECK(sent(*this, "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_bed_mesh VALUE=1"));
+}
+
+TEST_CASE_METHOD(SkipToggleFixture, "a job with nothing saved starts with the defaults",
+                 "[queued_job_start][skip_wrappers][preprint]") {
+    wrappers_loaded();
+    gates_open();
+
+    start_queued_part(*this, QueuedJobOptions{});
+
+    CHECK(sent(*this, "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_qgl VALUE=1"));
+    CHECK_FALSE(sent(*this, "SET_GCODE_VARIABLE MACRO=_HELIX_PREP VARIABLE=run_qgl VALUE=0"));
 }

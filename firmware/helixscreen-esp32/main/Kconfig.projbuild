@@ -91,6 +91,31 @@ config HELIX_LOG_STRIP_DEBUG
         this off to get full debug/trace formatting back for on-device
         debugging; info/warn/error/critical are unaffected either way.
 
+config HELIX_LOG_TOKENIZE
+    bool "Tokenize spdlog::info/warn/error/critical on the console"
+    default y
+    help
+        Keep info/warn/error/critical format strings out of the image: each
+        call prints a "$" + base64 record holding a token and its arguments,
+        and scripts/detokenize_log.py turns a captured console log back into
+        text with the token database the build writes next to the ELF
+        (helixscreen_esp32.logtok.json). The strings stay in the ELF's
+        non-loaded .helix_logfmt section. Turn this off for a console that
+        reads as plain text without the host tool.
+
+config HELIX_SUBJECT_DEBUG_STRIP
+    bool "Compile the subject debug registry out of the subject macros"
+    default y
+    help
+        Every UI_SUBJECT_INIT_AND_REGISTER_* and UI_MANAGED_SUBJECT_* site
+        also records its subject in SubjectDebugRegistry (name, type, file,
+        line), which costs two temporary std::strings and a call per site,
+        over a thousand sites in the app core. Nothing on the device reads
+        those records: they feed desktop debug tooling and the name of a
+        subject in an LVGL subject warning. When enabled, the macros skip the
+        registry, and an LVGL subject warning names only the pointer. Turn
+        this off to get subject names back in those warnings.
+
 config HELIX_MOCK_PRINTER
     bool "Compile the mock Moonraker client into the app core"
     default n
@@ -122,5 +147,42 @@ config HELIX_AMS_HTTP_POLL_BACKENDS
         is the only code-level difference between the two outcomes. The
         ship/no-ship decision for these two backends is made after that
         on-device measurement, not by this flag alone.
+
+endmenu
+
+menu "HelixScreen OTA Update"
+
+config HELIX_OTA_MIRROR_URL
+    string "Plain-HTTP release mirror"
+    default "http://dl.helixscreen.org"
+    help
+        Where an over-the-air update reads the channel manifests
+        (<mirror>/<channel>/manifest.json and .minisig) and the release
+        images (<mirror>/releases/<tag>/<file>). The firmware has no TLS, so
+        this is plain HTTP; the signed manifest and the image hashes it
+        carries are what make the bytes trustworthy, never the transport.
+
+config HELIX_ASSET_CHECK
+    bool "Check the asset partition against this build's asset image at boot"
+    default y
+    help
+        The storage partition has no A/B twin, so at boot the app checks that
+        it holds exactly the packed asset image the app was built beside, and
+        on a mismatch shows a recovery screen that fetches the right image
+        from the release mirror. Turn off only for development flashes that
+        write the app without its matching assets (idf.py app-flash); the
+        app then mounts whatever the partition holds.
+
+config HELIX_OTA_TEST_PUBKEY
+    string "Replace the trusted release keys (test only)"
+    default ""
+    help
+        Test-only. A minisign public key line that replaces both compiled-in
+        release keys on every channel, so a device test can install a
+        manifest signed with a throwaway key from a local mirror. A build
+        with it set also fetches its asset image from the mirror, as a
+        release build does. Supply it
+        via a git-ignored sdkconfig.local; empty in every committed config, so
+        it never ships.
 
 endmenu

@@ -3,12 +3,14 @@
 
 #pragma once
 
-#include "ui_heater_config.h"
-#include "ui_observer_guard.h"
 #include "ui_temp_graph.h"
-#include "ui_temperature_utils.h" // HEATER_STATUS_BUF_BYTES
+#include "ui_temperature_utils.h" // kHeaterStatusBufBytes
+#include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
+#include "heater_type.h"
 #include "lvgl/lvgl.h"
 #include "subject_managed_panel.h"
 #include "temp_graph_controller.h"
@@ -19,12 +21,11 @@
 #include <string>
 #include <vector>
 
-// Forward declarations
 namespace helix {
 class PrinterState;
 class TemperatureController;
-} // namespace helix
 class IMoonrakerAPI;
+} // namespace helix
 class TemperatureService;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -56,14 +57,14 @@ struct HeaterState {
     std::string klipper_name;
 
     // LVGL subjects for XML data binding
-    lv_subject_t display_subject{};
-    lv_subject_t status_subject{};       ///< duty text ("" = none; "Monitoring" read-only)
-    lv_subject_t status_state_subject{}; ///< HeaterStatusState int (glyph pick)
-    lv_subject_t heating_subject{};      ///< 0=off, 1=on (for icon visibility)
+    helix::Subject display_subject{};
+    helix::Subject status_subject{};       ///< duty text ("" = none; "Monitoring" read-only)
+    helix::Subject status_state_subject{}; ///< HeaterStatusState int (glyph pick)
+    helix::Subject heating_subject{};      ///< 0=off, 1=on (for icon visibility)
 
     // Subject string buffers
     std::array<char, 32> display_buf{};
-    std::array<char, helix::ui::temperature::HEATER_STATUS_BUF_BYTES> status_buf{};
+    std::array<char, helix::ui::temperature::kHeaterStatusBufBytes> status_buf{};
 
     int64_t last_graph_update_ms = 0;
 
@@ -103,7 +104,7 @@ struct HeaterState {
  */
 class TemperatureService {
   public:
-    TemperatureService(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    TemperatureService(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~TemperatureService();
 
     // Non-copyable, non-movable (has reference member and LVGL subject state)
@@ -154,7 +155,7 @@ class TemperatureService {
         return heaters_[static_cast<int>(helix::HeaterType::Bed)].current;
     }
 
-    void set_api(IMoonrakerAPI* api) {
+    void set_api(helix::IMoonrakerAPI* api) {
         api_ = api;
     }
 
@@ -175,6 +176,10 @@ class TemperatureService {
 
     // ── Mini combined graph (filament panel) ────────────────────────────
     void setup_mini_combined_graph(lv_obj_t* container);
+    /// Chart @p klipper_name's nozzle in the mini graph instead of the active
+    /// extruder; empty follows the active one. Leaves the active extruder,
+    /// which other screens read, alone.
+    void set_mini_graph_extruder(const std::string& klipper_name);
 
     // ── External graph registration ─────────────────────────────────────
     void register_heater_graph(ui_temp_graph_t* graph, SeriesId series_id,
@@ -185,6 +190,7 @@ class TemperatureService {
     // Chamber-heater diagnostics card (issue #1290): both delegate to the
     // globally-registered TemperatureController — never the api directly.
     static void on_chamber_fault_reset_clicked(lv_event_t* e);
+    static void on_chamber_retry_target_clicked(lv_event_t* e);
     static void on_chamber_filter_fan_clicked(lv_event_t* e);
     static void on_chamber_dryer_start_clicked(lv_event_t* e);
     static void on_chamber_dryer_stop_clicked(lv_event_t* e);
@@ -204,31 +210,38 @@ class TemperatureService {
     // single effective setpoint + control-mode word, then refresh display/status.
     void recompute_chamber_target();
     void update_display(helix::HeaterType type);
+    /// The heater's current/target text; init_subjects() and update_display()
+    /// both render through it.
+    static void format_display(const HeaterState& h, char* buf, size_t size);
     void update_status(helix::HeaterType type);
     void update_graphs(helix::HeaterType type, float temp_deg, int64_t now_ms);
 
     helix::PrinterState& printer_state_;
-    IMoonrakerAPI* api_;
+    helix::IMoonrakerAPI* api_;
     helix::TemperatureController* controller_ = nullptr;
 
     // ── Per-heater state (indexed by HeaterType) ────────────────────────
-    std::array<HeaterState, helix::HEATER_TYPE_COUNT> heaters_;
+    std::array<HeaterState, helix::kHeaterTypeCount> heaters_;
 
     // ── Multi-extruder support (nozzle-specific) ────────────────────────
     std::string active_extruder_name_ = "extruder";
+
+    /// Re-formats every heater's display string on a °C/°F switch.
+    ObserverGuard temp_unit_observer_;
 
     void select_extruder(const std::string& name);
 
     // ── Mini combined graph (filament panel) ────────────────────────────
     // Container ptr is retained so select_extruder() can recreate the
     // controller against the new active extruder. Owned by the filament
-    // panel's XML — its lifetime exceeds ours under normal teardown, but
-    // we guard with lv_obj_is_valid() before reuse just in case.
-    lv_obj_t* mini_graph_container_ = nullptr;
+    // panel's XML, and reads nullptr once that tree is gone.
+    helix::ui::WidgetRef mini_graph_container_;
+    /// The extruder the mini graph charts; empty follows active_extruder_name_.
+    std::string mini_graph_extruder_;
     std::unique_ptr<helix::TempGraphController> mini_graph_controller_;
 
     // ── Graph update throttling ─────────────────────────────────────────
-    static constexpr int64_t GRAPH_SAMPLE_INTERVAL_MS = 1000;
+    static constexpr int64_t kGraphSampleIntervalMs = 1000;
 
     // ── Subject management ──────────────────────────────────────────────
     SubjectManager subjects_;

@@ -5,13 +5,13 @@
  * @file moonraker_timelapse_api.h
  * @brief Timelapse and webcam operations via Moonraker
  *
- * Extracted from MoonrakerAPI to encapsulate all timelapse and webcam
- * functionality in a dedicated class. Uses MoonrakerClient for JSON-RPC
+ * Encapsulates all timelapse and webcam functionality. Uses MoonrakerClient for JSON-RPC
  * transport and HTTP for timelapse plugin settings.
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
 #include "moonraker_error.h"
 #include "moonraker_types.h"
@@ -23,6 +23,18 @@
 // Forward declarations
 namespace helix {
 class IMoonrakerClient;
+
+/**
+ * @brief Read a GET /machine/timelapse/settings body into @p out
+ *
+ * Moonraker wraps the plugin's settings dict in "result", like every other
+ * endpoint; a bare dict is read as is. Fields the body lacks or holds as null
+ * keep the plugin's defaults, and float values the plugin writes for integer
+ * fields (park_retract_distance: 1.0) are truncated.
+ *
+ * @return false when the body is not a JSON object; @p out is then untouched
+ */
+bool parse_timelapse_settings(const std::string& body, TimelapseSettings& out);
 } // namespace helix
 
 /**
@@ -38,12 +50,13 @@ class IMoonrakerClient;
  *       [](const auto& settings) { ... },
  *       [](const auto& err) { ... });
  */
-class MoonrakerTimelapseAPI : public ITimelapseAPI {
+class MoonrakerTimelapseAPI : public helix::ITimelapseAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
     using TimelapseSettingsCallback = std::function<void(const TimelapseSettings&)>;
     using WebcamListCallback = std::function<void(const std::vector<WebcamInfo>&)>;
+    using WebcamCallback = std::function<void(const WebcamInfo&)>;
 
     /**
      * @brief Constructor
@@ -55,9 +68,7 @@ class MoonrakerTimelapseAPI : public ITimelapseAPI {
                                    const std::string& http_base_url);
     virtual ~MoonrakerTimelapseAPI();
 
-    // ========================================================================
     // Timelapse Settings (HTTP-based — Moonraker-Timelapse plugin)
-    // ========================================================================
 
     /**
      * @brief Get current timelapse settings
@@ -97,9 +108,16 @@ class MoonrakerTimelapseAPI : public ITimelapseAPI {
     void set_timelapse_enabled(bool enabled, SuccessCallback on_success,
                                ErrorCallback on_error) override;
 
-    // ========================================================================
+    /**
+     * @brief Set the named settings without changing the others
+     *
+     * A mode changed while a print runs starts or stops the plugin's
+     * Hyperlapse timer at once.
+     */
+    void set_timelapse_values(const std::vector<std::pair<std::string, std::string>>& values,
+                              SuccessCallback on_success, ErrorCallback on_error) override;
+
     // Timelapse Render / Frame Operations (JSON-RPC)
-    // ========================================================================
 
     /**
      * @brief Trigger timelapse video rendering
@@ -122,9 +140,7 @@ class MoonrakerTimelapseAPI : public ITimelapseAPI {
     void get_last_frame_info(std::function<void(const LastFrameInfo&)> on_success,
                              ErrorCallback on_error) override;
 
-    // ========================================================================
     // Webcam Operations (JSON-RPC)
-    // ========================================================================
 
     /**
      * @brief Get list of configured webcams
@@ -136,8 +152,17 @@ class MoonrakerTimelapseAPI : public ITimelapseAPI {
      * @param on_error Error callback
      */
     void get_webcam_list(WebcamListCallback on_success, ErrorCallback on_error) override;
+    void post_webcam(const nlohmann::json& item, WebcamCallback on_success,
+                     ErrorCallback on_error) override;
+    void delete_webcam(const WebcamInfo& cam, SuccessCallback on_success,
+                       ErrorCallback on_error) override;
 
   protected:
     helix::IMoonrakerClient& client_;
     const std::string& http_base_url_;
+
+  private:
+    /// POST one `param=value` to /machine/timelapse/settings; @p op names it in errors.
+    void post_one_setting(const std::string& query, const char* op, SuccessCallback on_success,
+                          ErrorCallback on_error);
 };

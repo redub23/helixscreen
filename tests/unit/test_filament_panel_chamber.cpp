@@ -200,7 +200,7 @@ struct K2PresetCooldownHarness {
 
 /// The first preset slot whose material asks for a heated chamber.
 int first_slot_with_chamber_temp() {
-    for (int slot = 0; slot < helix::presets::PRESET_COUNT; ++slot) {
+    for (int slot = 0; slot < helix::presets::kPresetCount; ++slot) {
         auto material = filament::find_material(helix::presets::name(slot));
         if (material && material->chamber_temp_c > 0) {
             return slot;
@@ -248,7 +248,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         h.panel->set_material(slot);
 
         CHECK(TA::chamber_target(*h.panel) ==
-              helix::ui::temperature::degrees_to_deci(material->chamber_temp_c));
+              helix::temperature_rules::degrees_to_deci(material->chamber_temp_c));
     }
     SECTION("never a heater the printer is set not to use") {
         h.discover("none", {"heater_generic chamber", "extruder", "heater_bed"});
@@ -262,10 +262,8 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     }
 }
 
-// ============================================================================
 // The shared k2 preset's cooldown macro and a family member without the
 // heater it assumes
-// ============================================================================
 
 TEST_CASE_METHOD(
     LVGLUITestFixture,

@@ -203,7 +203,7 @@ TEST_CASE("compute_self_update_supported is TRUE on a read-only parent when the 
     // Escalation is deliberately false here: the shipped unit sets
     // NoNewPrivileges=true, so sudo cannot rescue this case even where sudoers
     // would allow it. If this term is dropped the user is locked out for good,
-    // because the fix can only reach them through an update.
+    // because any remedy can only reach them through an update.
     std::error_code ec;
     const std::filesystem::path base = std::filesystem::temp_directory_path(ec) /
                                        ("helix_selfupdate_inplace_" + std::to_string(::getpid()));
@@ -280,7 +280,7 @@ TEST_CASE("checking is gated more weakly than installing", "[update][external]")
     // The whole point of the split. Checking is a manifest fetch that touches no
     // files, so an install tree we cannot write must never silence it: a user on a
     // non-updatable install still needs to be told a new version exists, and that
-    // notice is the only route back out — the fix for whatever made the install
+    // notice is the only route back out: a remedy for whatever made the install
     // non-updatable can only reach them through an update they cannot apply.
     //
     // Concretely: update_checks_suppressed() must not depend on
@@ -300,12 +300,8 @@ TEST_CASE("checking is gated more weakly than installing", "[update][external]")
 }
 
 TEST_CASE("root_escalation_available is cached and true under root", "[update][external]") {
-    // The value depends on the host's sudoers, so the only universally true
-    // assertions are stability and the euid-0 shortcut. (The test build stubs the
-    // sudo probe out — see the mirror in tests/ui_test_utils.cpp — so this checks
-    // the contract, not the probe.)
+    // tests/ui_test_utils.cpp swaps the sudo probe for one that answers no, so the
+    // answer is the euid check alone: true under root, false otherwise.
     CHECK(root_escalation_available() == root_escalation_available());
-    if (::geteuid() == 0) {
-        CHECK(root_escalation_available());
-    }
+    CHECK(root_escalation_available() == (::geteuid() == 0));
 }

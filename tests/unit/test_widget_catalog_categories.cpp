@@ -14,21 +14,21 @@
 
 #include "ui_modal.h"
 #include "ui_nav_manager.h"
-#include "ui_update_queue.h"
 #include "ui_widget_catalog_overlay.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/config_test_access.h"
 #include "../test_helpers/press_wash_probe.h"
 #include "../test_helpers/process_async_timers.h"
-#include "../test_helpers/scope_exit.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "grid_layout.h"
 #include "misc/lv_timer_private.h"
 #include "panel_widget_config.h"
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
+#include "scope_exit.h"
 
 #include <algorithm>
 #include <array>
@@ -286,7 +286,7 @@ class WidgetCatalogCategoryFixture : public LVGLUITestFixture {
         uint32_t visible = 0;
         for (uint32_t i = 0; parent && i < lv_obj_get_child_count(parent); i++) {
             lv_obj_t* row = lv_obj_get_child(parent, static_cast<int32_t>(i));
-            if (row && !lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN)) {
+            if (row && !lv_obj_is_hidden(row)) {
                 visible++;
             }
         }
@@ -301,7 +301,7 @@ class WidgetCatalogCategoryFixture : public LVGLUITestFixture {
 
     Config config_;
     std::unique_ptr<PanelWidgetConfig> widget_config_;
-    std::array<lv_obj_t*, UI_PANEL_COUNT> root_panels_{};
+    std::array<lv_obj_t*, kUiPanelCount> root_panels_{};
     int close_count_ = 0;
     bool animations_were_enabled_ = true;
     std::vector<std::string> selected_ids_;
@@ -528,36 +528,41 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 }
 
 TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
-                 "Widget catalog: closing from the top level fires on_close exactly once",
+                 "Widget catalog: every way out fires on_close exactly once",
                  "[widget_catalog][1016]") {
     open_catalog();
     REQUIRE(WidgetCatalogOverlay::active_root() != nullptr);
 
-    header_back();
+    SECTION("from the top level") {
+        header_back();
+    }
+    SECTION("from a category: two levels, two backs") {
+        dive_category(get_widget_categories()[0]);
+        header_back();
+        CHECK(close_count_ == 0);
+        header_back();
+    }
+    SECTION("a close after the category page died") {
+        dive_category(get_widget_categories()[0]);
+        lv_obj_delete(WidgetCatalogOverlay::active_category_root());
+        CHECK(WidgetCatalogOverlay::active_category_root() == nullptr);
+        WidgetCatalogOverlay::close();
+    }
+    SECTION("the root dies with the close's second pop still queued") {
+        dive_category(get_widget_categories()[0]);
+        lv_obj_t* root = WidgetCatalogOverlay::active_root();
+        WidgetCatalogOverlay::close();
+        lv_obj_delete(root);
+    }
+    settle();
 
     CHECK(close_count_ == 1);
     CHECK(WidgetCatalogOverlay::active_root() == nullptr);
+    CHECK(WidgetCatalogOverlay::active_category_root() == nullptr);
 
     // Extra unwinding must not fire it again.
     header_back();
     CHECK(close_count_ == 1);
-}
-
-TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
-                 "Widget catalog: closing from a dived-in state fires on_close exactly once",
-                 "[widget_catalog][1016]") {
-    open_catalog();
-    dive_category(get_widget_categories()[0]);
-    REQUIRE(WidgetCatalogOverlay::active_category_root() != nullptr);
-
-    // Two levels, two backs: out of the category, then out of the catalog.
-    header_back();
-    CHECK(close_count_ == 0);
-
-    header_back();
-    CHECK(close_count_ == 1);
-    CHECK(WidgetCatalogOverlay::active_root() == nullptr);
-    CHECK(WidgetCatalogOverlay::active_category_root() == nullptr);
 }
 
 TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
@@ -624,9 +629,9 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
                  "Widget catalog: a gated multi-instance widget is dimmed and unselectable",
                  "[widget_catalog][1016]") {
     // power_device and thermistor are the only defs that are BOTH multi_instance
-    // and hardware-gated. The multi-instance branch used to hardcode the gate
-    // off, so on a printer with no Moonraker power device the Power row rendered
-    // bright and clickable and minted an instance that could never work.
+    // and hardware-gated. A multi-instance branch that hardcodes the gate off
+    // renders the Power row bright and clickable on a printer with no Moonraker
+    // power device, minting an instance that can never work.
     // The target must also have a live gate subject in this fixture — some gate
     // subjects (e.g. temp_sensor_count) are not registered here, and a missing
     // subject reads as available, which is not the branch under test.
@@ -676,7 +681,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     collect_labels(row, labels);
     CHECK(std::any_of(labels.begin(), labels.end(),
                       [](const std::string& l) { return l.find(" (") != std::string::npos; }));
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(row));
     CHECK(lv_obj_get_style_opa(row, LV_PART_MAIN) < LV_OPA_COVER);
 
     // Tapping it must not mint an instance.
@@ -850,8 +855,8 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(results != nullptr);
 
     // Blank box = browse view.
-    CHECK_FALSE(lv_obj_has_flag(browse, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(level, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(browse));
+    CHECK(lv_obj_is_hidden(level));
 
     // A query that matches some but not everything: the fixture defaults gate
     // several defs, so "nozzle" (two labels, one description) is a real filter.
@@ -860,15 +865,15 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(expected.size() < get_all_widget_defs().size());
 
     type_query("nozzle");
-    CHECK(lv_obj_has_flag(browse, LV_OBJ_FLAG_HIDDEN));
-    CHECK_FALSE(lv_obj_has_flag(level, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(browse));
+    CHECK_FALSE(lv_obj_is_hidden(level));
     CHECK(visible_rows(results) == expected.size());
     // Rows carry their def ids, so membership is exact, not just a count.
     for (const auto& id : expected) {
         lv_obj_t* row = lv_obj_find_by_name(results, id.c_str());
         INFO("expected hit: " << id);
         REQUIRE(row != nullptr);
-        CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+        CHECK_FALSE(lv_obj_is_hidden(row));
     }
     // The match count subject drives the empty-result message.
     lv_subject_t* count = lv_xml_get_subject(nullptr, "widget_catalog_match_count");
@@ -877,8 +882,8 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 
     // Clearing the box restores the category list.
     type_query("");
-    CHECK_FALSE(lv_obj_has_flag(browse, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(level, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(browse));
+    CHECK(lv_obj_is_hidden(level));
 
     force_close();
 }
@@ -908,19 +913,19 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 
     lv_obj_t* message = search_empty_message();
     REQUIRE(message != nullptr);
-    CHECK(lv_obj_has_flag(message, LV_OBJ_FLAG_HIDDEN)); // hidden while browsing
+    CHECK(lv_obj_is_hidden(message)); // hidden while browsing
 
     type_query("zzzqxv");
     lv_obj_t* results = search_results();
     REQUIRE(results != nullptr);
     CHECK(visible_rows(results) == 0);
     // Zero matches is what unhides it — the message itself must be visible.
-    CHECK_FALSE(lv_obj_has_flag(message, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(message));
 
     // And a query with matches hides it again.
     type_query("nozzle");
     CHECK(visible_rows(results) > 0);
-    CHECK(lv_obj_has_flag(message, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(message));
 
     force_close();
 }
@@ -977,7 +982,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     CHECK(visible_rows(results) == expected.size());
     lv_obj_t* row = lv_obj_find_by_name(results, carrier->id);
     REQUIRE(row != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(row));
 
     force_close();
 }
@@ -1003,9 +1008,9 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(results != nullptr);
     lv_obj_t* row = lv_obj_find_by_name(results, target->id);
     REQUIRE(row != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(row));
 
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+    CHECK_FALSE(lv_obj_is_clickable(row));
     CHECK(lv_obj_get_style_opa(row, LV_PART_MAIN) < LV_OPA_COVER);
     std::vector<std::string> labels;
     collect_labels(row, labels);
@@ -1026,9 +1031,9 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     lv_obj_t* root = WidgetCatalogOverlay::active_root();
     REQUIRE(root != nullptr);
 
-    lv_obj_t* reset = lv_obj_find_by_name(root, "action_button");
+    lv_obj_t* reset = lv_obj_find_by_name(root, "btn_reset");
     REQUIRE(reset != nullptr);
-    CHECK_FALSE(lv_obj_has_flag(reset, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(reset));
 
     // Tapping it opens the reset confirmation, not a silent no-op.
     REQUIRE(ModalStack::instance().empty());
@@ -1133,7 +1138,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(scroll != nullptr);
     lv_obj_t* row = lv_obj_find_by_name(scroll, target.id);
     REQUIRE(row != nullptr);
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(row));
 
     force_close();
 }
@@ -1153,25 +1158,25 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(results != nullptr);
     lv_obj_t* row = lv_obj_find_by_name(results, target.id);
     REQUIRE(row != nullptr);
-    REQUIRE_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE_FALSE(lv_obj_is_clickable(row));
 
     lv_subject_set_int(gate, 1);
     settle();
 
     row = lv_obj_find_by_name(results, target.id);
     REQUIRE(row != nullptr);
-    CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+    CHECK(lv_obj_is_clickable(row));
     CHECK(lv_obj_get_style_opa(row, LV_PART_MAIN) == LV_OPA_COVER);
 
     // Still in the search view, filtered by the query still in the box.
-    CHECK_FALSE(lv_obj_has_flag(search_level(), LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(search_level()));
     const auto expected = expected_search_hits(query);
     CHECK(visible_rows(results) == expected.size());
     for (const auto& id : expected) {
         lv_obj_t* hit = lv_obj_find_by_name(results, id.c_str());
         INFO("expected hit: " << id);
         REQUIRE(hit != nullptr);
-        CHECK_FALSE(lv_obj_has_flag(hit, LV_OBJ_FLAG_HIDDEN));
+        CHECK_FALSE(lv_obj_is_hidden(hit));
     }
 
     force_close();
@@ -1305,7 +1310,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     lv_obj_t* results = search_results();
     REQUIRE(results != nullptr);
     const uint32_t base_rows = child_count(results);
-    helix::test::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-search-tile"); });
+    helix::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-search-tile"); });
 
     // The count change alone rebuilds the rows; the search index is the half
     // that can go stale, so the assertions lean on the query, not the count.
@@ -1320,7 +1325,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     // A query naming the new def leaves exactly its row visible.
     type_query("Qz Runtime Tile");
     CHECK(visible_rows(results) == 1);
-    CHECK_FALSE(lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(row));
 
     // A query matching nothing must hide it too: entries rebuilt with the rows
     // filter the new def like any built-in.
@@ -1339,7 +1344,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
                  "Widget catalog: same-count def changes under it still rebuild",
                  "[widget_catalog][widget_registry]") {
-    helix::test::ScopeExit cleanup([] {
+    helix::ScopeExit cleanup([] {
         unregister_runtime_widget_def("rt-swap-a");
         unregister_runtime_widget_def("rt-swap-b");
     });
@@ -1376,7 +1381,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     REQUIRE(beta != nullptr);
     type_query("Swap Beta");
     CHECK(visible_rows(results) == 1);
-    CHECK_FALSE(lv_obj_has_flag(beta, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(beta));
 
     unregister_runtime_widget_def("rt-swap-b");
     deliver_defs_change();
@@ -1389,7 +1394,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     RuntimeWidgetDef d = make_runtime_def("rt-span-tile", "Span Tile");
     d.colspan = 2;
     d.rowspan = 2;
-    helix::test::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-span-tile"); });
+    helix::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-span-tile"); });
     REQUIRE(register_runtime_widget_def(d));
     open_catalog();
     build_search_rows();
@@ -1427,7 +1432,7 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     // resolves as a const reference and the label comes up blank.
     RuntimeWidgetDef d = make_runtime_def("rt-hash-tile", "#1 Hash Tile");
     d.description = "#tag description";
-    helix::test::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-hash-tile"); });
+    helix::ScopeExit cleanup([] { unregister_runtime_widget_def("rt-hash-tile"); });
     REQUIRE(register_runtime_widget_def(d));
     open_catalog();
     build_search_rows();

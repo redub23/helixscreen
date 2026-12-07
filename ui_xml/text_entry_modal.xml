@@ -1,0 +1,20 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2025-2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Text Entry Modal - one line of text through the host keyboard -->
+<!-- NOTE: Backdrop created programmatically by Modal system -->
+<component>
+  <api>
+    <prop name="title" type="string" default=""/>
+    <prop name="placeholder" type="string" default=""/>
+    <prop name="accept_text" type="string" default="OK"/>
+  </api>
+  <view name="text_entry_modal" extends="dialog_frame" title="$title" icon="pencil">
+    <dialog_frame-body style_flex_cross_place="center">
+      <text_input name="text_entry_input" width="100%" height="#input_height" placeholder_text="$placeholder"/>
+    </dialog_frame-body>
+    <dialog_frame-footer>
+      <modal_button_row primary_text="$accept_text" secondary_text="Cancel"/>
+    </dialog_frame-footer>
+  </view>
+</component>

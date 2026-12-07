@@ -3,19 +3,20 @@
 
 #include "spoolman_types.h"
 
-#include "text_io.h"
+#include "core/text_io.h"
+#include "filament_variants.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <ctime>
+#include <set>
 #include <sstream>
 #include <vector>
 
-// ============================================================================
 // Fuzzy String Matching
-// ============================================================================
 
 namespace {
 
@@ -94,9 +95,7 @@ bool fuzzy_match_any_word(const std::string& term, const std::string& searchable
 
 } // namespace
 
-// ============================================================================
 // Spool Filtering
-// ============================================================================
 
 std::string build_searchable_text(const SpoolInfo& spool) {
     // "#ID vendor material filament_name location", lowercased. filter_spools
@@ -115,7 +114,6 @@ std::vector<SpoolInfo> filter_spools(const std::vector<SpoolInfo>& spools, const
         return spools;
     }
 
-    // Split query into lowercase terms (space-separated)
     std::vector<std::string> terms;
     std::istringstream stream(query);
     std::string term;
@@ -157,11 +155,9 @@ std::vector<SpoolInfo> filter_spools(const std::vector<SpoolInfo>& spools, const
 
         bool all_match =
             std::all_of(terms.begin(), terms.end(), [&searchable](const std::string& t) {
-                // Fast path: exact substring match
                 if (searchable.find(t) != std::string::npos) {
                     return true;
                 }
-                // Slow path: fuzzy match against individual words
                 return fuzzy_match_any_word(t, searchable);
             });
 
@@ -254,7 +250,7 @@ int64_t spool_recency_key(const SpoolInfo& spool) {
         return *used;
     if (made)
         return *made;
-    return SPOOL_RECENCY_NONE;
+    return kSpoolRecencyNone;
 }
 
 void sort_spools_by_recency(std::vector<SpoolInfo>& spools) {
@@ -269,4 +265,47 @@ void sort_spools_by_recency(std::vector<SpoolInfo>& spools) {
             return ka > kb;
         return a.id > b.id; // deterministic tie-break; no churn across refreshes
     });
+}
+
+namespace {
+
+std::vector<std::string> recent_distinct(const std::vector<SpoolInfo>& spools,
+                                         std::string SpoolInfo::*field) {
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (const auto& spool : spools) {
+        const std::string& raw = spool.*field;
+        if (raw.empty()) {
+            continue;
+        }
+        if (seen.insert(helix::text_io::to_lower(raw)).second) {
+            out.push_back(raw);
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+// NAMESPACE_OK: beside sort_spools_by_recency at file scope
+std::vector<std::string> recent_material_families(const std::vector<SpoolInfo>& spools) {
+    // Families, not raw materials: "PLA-CF" and "Silk PLA" both count as PLA,
+    // one recents entry — the same reduction the editor's family chips use.
+    std::vector<std::string> out;
+    std::set<std::string> seen;
+    for (const auto& spool : spools) {
+        if (spool.material.empty()) {
+            continue;
+        }
+        const std::string family = filament::display_family(spool.material);
+        if (seen.insert(helix::text_io::to_lower(family)).second) {
+            out.push_back(family);
+        }
+    }
+    return out;
+}
+
+// NAMESPACE_OK: beside sort_spools_by_recency at file scope
+std::vector<std::string> recent_brands(const std::vector<SpoolInfo>& spools) {
+    return recent_distinct(spools, &SpoolInfo::vendor);
 }

@@ -28,12 +28,13 @@
  */
 
 #include "../../include/calibration_types.h"
+#include "../../include/core/update_queue.h"
 #include "../../include/input_shaper_calibrator.h"
 #include "../../include/moonraker_api.h"
 #include "../../include/moonraker_client_mock.h"
 #include "../../include/moonraker_error.h"
 #include "../../include/printer_state.h"
-#include "../../include/ui_update_queue.h"
+#include "../../include/resonance_console.h"
 #include "../../lvgl/lvgl.h"
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/printer_state_test_access.h"
@@ -150,7 +151,7 @@ class InputShaperCalibratorTestFixture : public LVGLTestFixture {
         // makes the continuation run synchronously.
         PrinterStateTestAccess::reset(get_printer_state());
         get_printer_state().init_subjects(false);
-        lv_subject_copy_string(get_printer_state().motion_state().get_homed_axes_subject(), "xyz");
+        lv_subject_set_string(get_printer_state().motion_state().get_homed_axes_subject(), "xyz");
 
         calibrator_ = InputShaperCalibrator(api_.get());
         // Nothing the fixture itself did should show up in the transcript the
@@ -188,10 +189,11 @@ class InputShaperCalibratorTestFixture : public LVGLTestFixture {
     struct ProgressEvent {
         int percent;
         ShaperCalibrationPhase phase;
+        float freq_hz;
     };
 
-    void on_progress(int percent, ShaperCalibrationPhase phase) {
-        progress_updates_.push_back({percent, phase});
+    void on_progress(int percent, ShaperCalibrationPhase phase, float freq_hz = 0.0f) {
+        progress_updates_.push_back({percent, phase, freq_hz});
     }
 
     void on_result(const InputShaperResult& result) {
@@ -215,7 +217,7 @@ class InputShaperCalibratorTestFixture : public LVGLTestFixture {
      * committed to until release_homing() / fail_homing() is called.
      */
     static void unhome() {
-        lv_subject_copy_string(get_printer_state().motion_state().get_homed_axes_subject(), "");
+        lv_subject_set_string(get_printer_state().motion_state().get_homed_axes_subject(), "");
     }
 
     void release_homing() {
@@ -248,7 +250,8 @@ class InputShaperCalibratorTestFixture : public LVGLTestFixture {
     /// Run one full resonance calibration on @p axis and wait for the result.
     bool calibrate(char axis) {
         calibrator_.run_calibration(
-            axis, [this](int pct, ShaperCalibrationPhase ph) { on_progress(pct, ph); },
+            axis,
+            [this](int pct, ShaperCalibrationPhase ph, float hz) { on_progress(pct, ph, hz); },
             [this](const InputShaperResult& r) { on_result(r); },
             [this](const std::string& err) { on_error(err); });
         return pump_until([this] { return result_received_.load() || error_received_.load(); });
@@ -389,6 +392,22 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
 }
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
+                 "a failed accelerometer check keeps the firmware's cause until the next check",
+                 "[calibrator][input_shaper][accel][error]") {
+    unhome();
+    calibrator_.check_accelerometer([this](float noise) { on_accel_check(noise); },
+                                    [this](const std::string& err) { on_error(err); });
+    REQUIRE(api_->g28_pending());
+    fail_homing("Move out of range: 300.000 > 250.00");
+    REQUIRE(error_received_);
+    CHECK(calibrator_.last_error_cause() == "Move out of range: 300.000 > 250.00");
+
+    unhome();
+    calibrator_.check_accelerometer(nullptr, nullptr);
+    CHECK(calibrator_.last_error_cause().empty());
+}
+
+TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
                  "check_accelerometer with null callbacks does not crash",
                  "[calibrator][input_shaper][accel][edge_case]") {
     // Runs the whole measurement chain with nowhere to report it.
@@ -443,7 +462,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
     INFO("axis: " << axis);
 
     calibrator_.run_calibration(
-        axis, [this](int pct, ShaperCalibrationPhase ph) { on_progress(pct, ph); },
+        axis, [this](int pct, ShaperCalibrationPhase ph, float) { on_progress(pct, ph); },
         [this](const InputShaperResult& r) { on_result(r); },
         [this](const std::string& err) { on_error(err); });
 
@@ -791,6 +810,11 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "state returns to IDLE on err
     // calibrator.cpp:240-245 unwinds the machine on the homing error path.
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
     CHECK_FALSE(calibrator_.is_active());
+    // The firmware's own words are kept for the outcome's failure class...
+    CHECK(calibrator_.last_error_cause() == "Move out of range: 300.000 > 250.00");
+    // ...until the next run starts.
+    calibrator_.run_calibration('X', nullptr, nullptr, nullptr);
+    CHECK(calibrator_.last_error_cause().empty());
 }
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
@@ -912,7 +936,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "get_results is always valid 
 //
 // When a calibration command (G28, MEASURE_AXES_NOISE, SHAPER_CALIBRATE)
 // trips a Klipper "Internal error on command" / shutdown — e.g. the Creality
-// record_z_pos crash on a K2 with a missing z_pos.json (bundle 5LSSSKPX) —
+// record_z_pos crash on a K2 with a missing z_pos.json —
 // the printer halts. firmware_halt_message() recognizes that and returns a
 // clear, actionable string so the wizard can say "firmware fault, restart and
 // retry" instead of dumping a raw {"code":"key60",...} JSON envelope.
@@ -931,7 +955,7 @@ TEST_CASE("firmware_halt_message detects NOT_READY (Klipper halted preflight)",
 
 TEST_CASE("firmware_halt_message detects Klipper 'Internal error on command' envelope",
           "[calibrator][input_shaper][error_handling][1021]") {
-    // The exact shape that halted the K2 in bundle 5LSSSKPX, delivered as a
+    // The exact shape that halted a K2, delivered as a
     // raw JSON-RPC envelope string (no friendly extraction upstream).
     MoonrakerError err;
     err.type = MoonrakerErrorType::JSON_RPC_ERROR;
@@ -974,4 +998,30 @@ TEST_CASE("firmware_halt_message returns empty for timeouts",
     err.message = "Request timed out after 30s";
 
     REQUIRE(InputShaperCalibrator::firmware_halt_message(err).empty());
+}
+
+TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
+                 "progress reports carry the sweep frequency through the calibrator",
+                 "[calibrator][input_shaper][sweep_preview]") {
+    std::vector<float> console_hz;
+    mock_client_.register_method_callback(
+        "notify_gcode_response", "calibrator_freq_test", [&console_hz](const nlohmann::json& msg) {
+            const auto line = msg["params"][0].get<std::string>();
+            if (const auto hz = helix::calibration::parse_testing_frequency(line)) {
+                console_hz.push_back(*hz);
+            }
+        });
+    REQUIRE(calibrate('X'));
+    mock_client_.unregister_method_callback("notify_gcode_response", "calibrator_freq_test");
+
+    std::vector<float> sweep_hz;
+    for (const auto& event : progress_updates_) {
+        if (event.phase == ShaperCalibrationPhase::Sweeping) {
+            sweep_hz.push_back(event.freq_hz);
+        } else {
+            CHECK(event.freq_hz == 0.0f);
+        }
+    }
+    REQUIRE(console_hz.size() >= 20);
+    CHECK(sweep_hz == console_hz);
 }

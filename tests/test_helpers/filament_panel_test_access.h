@@ -5,6 +5,9 @@
 
 #include "ui_panel_filament.h"
 
+#include "core/update_queue.h"
+#include "target_tool.h"
+
 #include <lvgl.h>
 
 namespace helix::ui {
@@ -31,6 +34,11 @@ struct FilamentPanelTestAccess {
         p.execute_load();
     }
 
+    /// Stands in for a macro profile that needs a home, which no stock row does.
+    static void set_home_before_load_macro(FilamentPanel& p, bool home) {
+        p.home_before_load_macro_ = home;
+    }
+
     static void execute_unload(FilamentPanel& p) {
         p.execute_unload();
     }
@@ -41,6 +49,10 @@ struct FilamentPanelTestAccess {
 
     static void handle_unload_button(FilamentPanel& p) {
         p.handle_unload_button();
+    }
+    /// The Unload handler re-entered with the user's answer to the lane question.
+    static void handle_unload_button(FilamentPanel& p, int chosen_lane) {
+        p.handle_unload_button(chosen_lane);
     }
 
     static void handle_preset_button(FilamentPanel& p, int slot) {
@@ -59,26 +71,37 @@ struct FilamentPanelTestAccess {
         p.execute_purge();
     }
 
+    /// The Extrude / Retract / Purge buttons, preheat and all.
+    static void handle_extrude_button(FilamentPanel& p) {
+        p.handle_extrude_button();
+    }
+    static void handle_retract_button(FilamentPanel& p) {
+        p.handle_retract_button();
+    }
+    static void handle_purge_button(FilamentPanel& p) {
+        p.handle_purge_button();
+    }
+
     /// The preset index the material buttons select (-1 = none), set without
     /// the heater commands a real preset press also sends.
     static void set_selected_material(FilamentPanel& p, int preset) {
         p.selected_material_ = preset;
     }
 
-    static void populate_extruder_dropdown(FilamentPanel& p) {
-        p.populate_extruder_dropdown();
+    static void handle_target_tool_action(FilamentPanel& p) {
+        p.handle_target_tool_action();
     }
-
-    static void handle_extruder_changed(FilamentPanel& p) {
-        p.handle_extruder_changed();
+    static int target_tool(const FilamentPanel& p) {
+        return p.target_tool();
     }
-
-    static void restore_heater_after_preheat(FilamentPanel& p) {
-        p.restore_heater_after_preheat();
+    /// Aim the panel at @p tool as a tap on its cell in the Operations card does: through
+    /// the shared target tool.
+    static void choose_target(int tool) {
+        helix::ui::TargetTool::instance().pick(tool);
+        helix::ui::UpdateQueue::instance().drain();
     }
-
-    static lv_obj_t* extruder_dropdown(FilamentPanel& p) {
-        return p.extruder_dropdown_;
+    static int nozzle_target(const FilamentPanel& p) {
+        return p.nozzle_target_;
     }
 
     /// Raw member pointers, for asserting an orientation flip re-finds them
@@ -117,6 +140,25 @@ struct FilamentPanelTestAccess {
         return lv_subject_get_int(&p.op_extrude_state_subject_);
     }
 
+    static void execute_retract(FilamentPanel& p) {
+        p.execute_retract();
+    }
+
+    /// The filament_manual_motion subject (helix::FilamentMotion value).
+    static int manual_motion(FilamentPanel& p) {
+        return lv_subject_get_int(&p.manual_motion_subject_);
+    }
+
+    /// The one-shot timer that ends the motion display after the move's duration.
+    static lv_timer_t* motion_timer(FilamentPanel& p) {
+        return p.motion_timer_.get();
+    }
+
+    /// Stand in for the move's G1 answering `ok`.
+    static void manual_motion_answered(FilamentPanel& p) {
+        p.manual_motion_answered();
+    }
+
     static bool backend_op_active(const FilamentPanel& p) {
         return p.backend_op_active_;
     }
@@ -133,15 +175,6 @@ struct FilamentPanelTestAccess {
 
     static void op_succeeded_extrude(FilamentPanel& p) {
         p.op_succeeded(FilamentPanel::FilamentOp::Extrude);
-    }
-
-    // --- Per-heater keypad ceiling (#1355) -------------------------------
-    // The value the three temperature keypads are handed as max_value. Reaching
-    // the real method is what proves the panel asks TemperatureController
-    // rather than reading its compiled-in member.
-
-    static float keypad_max_for(::FilamentPanel& p, helix::HeaterType type, int fallback_deg) {
-        return p.keypad_max_for(type, fallback_deg);
     }
 
     // --- Chamber heater --------------------------------------------------

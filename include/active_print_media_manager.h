@@ -3,16 +3,17 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-#include "ui_timer_guard.h"
-
 #include "async_lifetime_guard.h"
+#include "core/observer_guard.h"
+#include "core/timer_guard.h"
 #include "i_moonraker_api.h"
 #include "printer_state.h"
 #include "thumbnail_cache.h"
 
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace helix {
@@ -44,7 +45,6 @@ enum class ThumbnailOrigin { None, PreSet, Fetched };
  *
  * Thread Safety:
  * - set_api() must be called from main thread only
- * - set_thumbnail_source() must be called from main thread only
  * - Observer callbacks from PrinterState trigger on main thread (LVGL observer)
  * - All lv_subject updates are deferred to main thread via helix::ui::queue_update()
  *
@@ -84,25 +84,6 @@ class ActivePrintMediaManager {
     void set_api(IMoonrakerAPI* api);
 
     /**
-     * @brief Set the original filename for thumbnail lookup
-     *
-     * Call this when starting a print with a modified temp file to override
-     * the filename used for metadata/thumbnail lookup. This handles the case
-     * where Moonraker reports .helix_temp/modified_* but thumbnails are stored
-     * under the original filename.
-     *
-     * @param original_filename The original filename before modification
-     */
-    void set_thumbnail_source(const std::string& original_filename);
-
-    /**
-     * @brief Clear the thumbnail source override
-     *
-     * Called when print ends to reset state for next print.
-     */
-    void clear_thumbnail_source();
-
-    /**
      * @brief Set the thumbnail path directly (bypasses Moonraker API lookup)
      *
      * Call this when starting a print with a pre-extracted thumbnail
@@ -112,7 +93,7 @@ class ActivePrintMediaManager {
      * The caller must supply the identity: this runs at print-start-confirmed
      * time, which can precede the Moonraker print_stats update, so the manager
      * has no reliable filename of its own to attribute the path to. Pass the
-     * same full path handed to set_thumbnail_source() for this print.
+     * print's full path, the original name when a rewritten temp file is printed.
      *
      * @param for_file Gcode filename this thumbnail is for (e.g., "usb/model.gcode")
      * @param path Path to the thumbnail file (e.g., "/tmp/helix/thumbnails/extracted.png")
@@ -126,8 +107,9 @@ class ActivePrintMediaManager {
     void publish_thumbnail(const std::string& for_file, const std::string& path);
 
     void process_filename(const char* raw_filename);
+    /// Show a print whose file has no name yet: no display name, the placeholder.
+    void publish_unknown_identity();
     void load_thumbnail_for_file(const std::string& filename);
-    void clear_print_info();
 
     /**
      * @brief Drop the current print's identity without touching the subjects
@@ -144,7 +126,7 @@ class ActivePrintMediaManager {
     // print starts (OrcaSlicer upload-and-print), so the first metadata query
     // can fail or return no thumbnails. Each failure schedules a one-shot
     // lv_timer retry with backoff (2s, 5s, 10s, 20s, then 30s) up to
-    // MAX_THUMBNAIL_ATTEMPTS total attempts per filename. If the print ends
+    // kMaxThumbnailAttempts total attempts per filename. If the print ends
     // (empty filename) while a retry is pending, last_effective_filename_ is
     // intentionally preserved (see process_filename), so the retry may still
     // late-fill the preserved display info — intended, and bounded by the cap.
@@ -155,7 +137,7 @@ class ActivePrintMediaManager {
     /// filename is no longer current, a retry is already pending, or
     /// @p max_retries retries have already been scheduled.
     void schedule_thumbnail_retry(const std::string& filename,
-                                  int max_retries = MAX_THUMBNAIL_ATTEMPTS - 1);
+                                  int max_retries = kMaxThumbnailAttempts - 1);
     /// Cancel any pending retry timer and clear retry bookkeeping filename.
     void cancel_thumbnail_retry();
 
@@ -168,6 +150,13 @@ class ActivePrintMediaManager {
      * layers 0/0 for its entire duration.
      */
     void rearm_media_if_incomplete();
+    /// The archive plate printing (printing_archive_plate()) is not the one the
+    /// last load described the active .3mf job from.
+    [[nodiscard]] bool printing_plate_changed() const;
+    /// Load the active job's media again, for the plate now known to print.
+    void reload_for_printing_plate();
+    /// Start the active job's media load over with a fresh retry budget.
+    void restart_media_load();
     /// Body of the retry timer: re-validates filename + generation, then reloads.
     void on_retry_timer_fired();
     static void retry_timer_cb(lv_timer_t* timer);
@@ -197,6 +186,14 @@ class ActivePrintMediaManager {
     ThumbnailCache::SuccessCallback fetched_thumbnail_callback(const std::string& filename,
                                                                ThumbnailLoadContext ctx);
 
+    /// Error callback for one step of a thumbnail load: warns that @p what failed
+    /// and schedules a retry, unless a newer load has superseded @p ctx. Runs
+    /// @p before_retry, when given, between the two. Build on the main thread, hand
+    /// to any worker: the callback copies the message and marshals itself.
+    std::function<void(const std::string&)>
+    retry_after_error(const char* tag, const std::string& filename, ThumbnailLoadContext ctx,
+                      std::string what, std::function<void()> before_retry = nullptr);
+
     /// Self-serve the active print's thumbnail from the gcode header — the
     /// one route for every metadata failure shape (error response, record
     /// with no thumbnails, retry ladder exhausted). A failed extraction is
@@ -206,27 +203,47 @@ class ActivePrintMediaManager {
     void self_serve_from_gcode(const std::string& filename, const std::string& gcode_path,
                                const ThumbnailLoadContext& ctx);
 
+    /// The plate of @p archive (the active job's file) that is printing, by
+    /// print_3mf::printing_plate(); nullopt when the printer picked it.
+    [[nodiscard]] std::optional<int> printing_archive_plate(const std::string& archive) const;
+
+    /// Describe the active job from plate @p plate of @p archive instead of the
+    /// printer's metadata, which describes the plate the printer picks by
+    /// default: the plate's predicted time, materials and, unless
+    /// @p skip_thumbnail, its render. A failed read retries like a failed
+    /// metadata fetch. Main thread only.
+    void describe_archive_plate(const std::string& filename, const std::string& archive, int plate,
+                                const ThumbnailLoadContext& ctx, bool skip_thumbnail);
+
     PrinterState& printer_state_;
     IMoonrakerAPI* api_ = nullptr;
     ObserverGuard print_filename_observer_;
     ObserverGuard preparing_epoch_observer_;
+    ObserverGuard print_identity_observer_;
+    /// The last identity acted on was a printer-announced start's unknown one.
+    bool identity_unknown_ = false;
     std::string last_effective_filename_;
+    /// The filename print_stats last reported, before identity resolution: a
+    /// plate extracted from a .3mf names its plate only there.
+    std::string last_raw_filename_;
     std::string last_loaded_thumbnail_filename_;
+    /// The archive plate the last load described the job from; nullopt: the metadata.
+    std::optional<int> described_plate_;
     bool last_was_empty_ = false; ///< Prevents repeated "empty filename" log spam
 
     /// Max total metadata/thumbnail load attempts per filename (1 initial + 9 retries).
-    static constexpr int MAX_THUMBNAIL_ATTEMPTS = 10;
+    static constexpr int kMaxThumbnailAttempts = 10;
 
     /// Lower retry cap for the success-with-empty-thumbnails leg: a metadata
     /// record can briefly lack thumbnails mid-scan, but the common cause is a
     /// file sliced WITHOUT thumbnails — a permanent condition where the full
     /// ladder would just burn RPCs. Late-scan cases beyond this are covered by
     /// the notify_filelist_changed / notify_klippy_ready re-triggers.
-    static constexpr int MAX_EMPTY_THUMBNAIL_RETRIES = 2;
+    static constexpr int kMaxEmptyThumbnailRetries = 2;
     /// Retries after a fetched thumbnail failed to decode (ESP32 PSRAM shortage).
     /// On retry_delay_ms()'s ladder they land about 2, 7, 17, 37 and 67s after
     /// the first failure, by which point boot has settled and PSRAM freed up.
-    static constexpr int MAX_DECODE_RETRIES = 5;
+    static constexpr int kMaxDecodeRetries = 5;
 
     helix::ui::LvglTimerGuard retry_timer_; ///< Pending one-shot retry (empty when none)
     int thumbnail_retry_count_ = 0;         ///< Retries scheduled for the current filename
@@ -239,7 +256,7 @@ class ActivePrintMediaManager {
     ThumbnailOrigin thumbnail_origin_ = ThumbnailOrigin::None;
 
     /// Filename whose gcode-header extraction already failed PERMANENTLY
-    /// (header read, nothing embedded — see GCODE_THUMBNAIL_NONE_EMBEDDED).
+    /// (header read, nothing embedded — see kGcodeThumbnailNoneEmbedded).
     /// Transient failures never populate this: on a broken-metadata fork the
     /// extracted header is the only thumbnail source, so a WiFi blip must not
     /// park the print on the placeholder. One entry is enough — there is one

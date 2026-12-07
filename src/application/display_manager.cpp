@@ -13,38 +13,50 @@
 
 #include "display_manager.h"
 
+#include "image_cache_env.h"
+#include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::timer_cb: LVGL has no getter
 #include "print_lifecycle_state.h"
 
 // Private LVGL header for direct flush_cb capture (matches application.cpp pattern)
 #include "ui_effects.h"
 #include "ui_fatal_error.h"
-#include "ui_update_queue.h"
 
 #include "../../include/pending_startup_warnings.h"
 #include "app_constants.h"
 #include "app_globals.h"
+#include "board_identity.h"
 #include "config.h"
+#include "core/locale_code.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
 #include "display/lv_display_private.h"
 #include "display_settings_manager.h"
+#include "display_wake_request.h"
 #include "flush_stride.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "i_moonraker_client.h"
+#include "locale_formats.h"
+#include "lvgl.h"
 #include "lvgl/src/misc/cache/instance/lv_image_cache.h"        // not in the lvgl.h umbrella
 #include "lvgl/src/misc/cache/instance/lv_image_header_cache.h" // not in the lvgl.h umbrella
 #include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::period; LVGL has no period getter
-#include "lvgl/src/others/translation/lv_translation.h"
 #include "lvgl_log_handler.h"
 #include "printer_state.h"
 #include "refresh_period_hold.h"
 #include "refresh_timing_env.h"
 #include "remote_screen_fb0_sink.h"
+#include "remote_screen_service.h"
+#include "render_scale.h"
 #include "rotation_probe.h"
 #include "runtime_config.h"
 #include "screen_hide_hold.h"
+#include "screen_secrets.h"
 #include "tap_latch.h"
 #include "touch_calibration_wrapper.h"
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 
 #include "screensaver.h"
+#include "screensaver_clock.h"
 #endif
 
 #include "pending_startup_warnings.h"
@@ -59,7 +71,6 @@
 
 #ifdef HELIX_DISPLAY_SDL
 #include "app_globals.h" // For app_request_quit()
-#include "drivers/sdl/lv_sdl_window.h"
 
 #include <SDL.h>
 #endif
@@ -69,9 +80,6 @@
 #endif
 
 using namespace helix;
-
-// Static instance pointer for global access (e.g., from print_completion)
-static DisplayManager* s_instance = nullptr;
 
 #ifdef HELIX_DISPLAY_SDL
 /**
@@ -102,9 +110,11 @@ static int sdl_event_filter(void* /*userdata*/, SDL_Event* event) {
 #endif
 
 DisplayManager::DisplayManager()
-    : m_sleep(DisplaySleepHost{m_backend, m_backlight, m_display, m_shutting_down,
-                               [this] { disable_input_briefly(); },
-                               [this](lv_display_flush_cb_t cb) { restore_flush_cb(cb); }}) {}
+    : m_sleep(DisplaySleepHost{
+          m_backend, m_backlight, m_display, m_shutting_down, [] { cancel_pointer_presses(); },
+          [this](lv_display_flush_cb_t cb) { restore_flush_cb(cb); },
+          [] { return helix::RemoteScreenService::instance().viewer_active(); },
+          m_settle_for_wake_frame}) {}
 
 DisplayManager::~DisplayManager() {
     shutdown();
@@ -140,13 +150,41 @@ long env_count(const char* name, long fallback) {
 /// any cache worth giving an embedded board.
 void apply_image_cache_env() {
     const long cache_kb = env_count("HELIX_IMAGE_CACHE_KB", 0);
-    if (cache_kb > 0) {
-        lv_image_cache_resize(static_cast<uint32_t>(cache_kb) * 1024u, false);
-        spdlog::info("[DisplayManager] Image cache: {} KB", cache_kb);
+    const uint32_t bytes = helix::image_cache_bytes(cache_kb);
+    if (bytes == 0) {
+        return;
     }
+    if (cache_kb > helix::kImageCacheMaxKb) {
+        spdlog::warn("[DisplayManager] HELIX_IMAGE_CACHE_KB={} is over the {} KB cap, using {} KB",
+                     cache_kb, helix::kImageCacheMaxKb, helix::kImageCacheMaxKb);
+    }
+    lv_image_cache_resize(bytes, false);
+    spdlog::info("[DisplayManager] Image cache: {} KB", bytes / 1024u);
 }
 
 } // namespace
+
+void DisplayManager::schedule_brightness_reassert() {
+    // Schedule delayed brightness override to counteract ForgeX's delayed_gcode.
+    // On AD5M, Klipper's reset_screen fires ~3s after Klipper becomes READY.
+    // Klipper typically becomes ready 10-20s after boot, so a 20s delay ensures
+    // we fire AFTER the delayed_gcode dims the screen.
+    // Only the FlashForge firmwares dim behind our back.
+    if (helix::board::current_info().firmware_dims_backlight_after_boot) {
+        m_brightness_reassert_timer.reset(lv_timer_create(
+            [](lv_timer_t* t) {
+                auto* dm = static_cast<DisplayManager*>(lv_timer_get_user_data(t));
+                dm->m_brightness_reassert_timer.release();
+                if (dm->m_backlight && dm->m_backlight->is_available()) {
+                    const int brightness = DisplaySettingsManager::instance().user_brightness();
+                    dm->m_backlight->set_brightness(brightness);
+                    spdlog::info("[DisplayManager] Delayed brightness override: {}%", brightness);
+                }
+                lv_timer_delete(t);
+            },
+            20000, this));
+    }
+}
 
 bool DisplayManager::init(const Config& config) {
     if (m_initialized) {
@@ -154,7 +192,6 @@ bool DisplayManager::init(const Config& config) {
         return false;
     }
 
-    // Initialize LVGL library
     lv_init();
 
     // lv_init() builds both cache objects even when lv_conf.h sizes them at 0,
@@ -167,8 +204,8 @@ bool DisplayManager::init(const Config& config) {
     // must come after it but before any display backend setup).
     helix::logging::register_lvgl_log_handler();
 
-    // Initialize helix-xml engine (extracted from LVGL 9.5)
-    // Must be called after lv_init() - sets up XML component scopes, widget registry, etc.
+    // Initialize helix-xml engine. Must be called after lv_init(); sets up XML component scopes,
+    // widget registry, etc.
     lv_xml_init();
 
     // Create display backend (auto-detects: DRM → framebuffer → SDL)
@@ -177,12 +214,9 @@ bool DisplayManager::init(const Config& config) {
         spdlog::error("[DisplayManager] No display backend available");
         TelemetryManager::instance().record_error("display", "init_failed",
                                                   "no display backend available");
-        // lv_deinit() first, then lv_xml_deinit() — the teardown order shutdown()
-        // documents. Nothing is registered yet on this path, so either order works
-        // today; keeping one order everywhere is what stops the shutdown ordering
-        // bug from being reintroduced by copying this block.
-        lv_deinit();
-        lv_xml_deinit();
+        // The one teardown order (teardown_lvgl()). Nothing is registered yet on
+        // this path; sharing the function is what keeps the order from drifting.
+        helix::ui::teardown_lvgl();
         return false;
     }
 
@@ -231,14 +265,19 @@ bool DisplayManager::init(const Config& config) {
     // Propagate the "user explicitly asked for -s WxH" flag into the backend so
     // it can log warnings / enqueue toasts on fallback. Virtual dispatch: only
     // fbdev/DRM act on it; SDL ignores it.
+    // Persistent choice in /display/render_scale (0 = automatic, else a percent);
+    // HELIX_RENDER_SCALE overrides it for development.
+    m_render_scale = helix::resolve_linux_render_scale(
+        std::getenv("HELIX_RENDER_SCALE"),
+        helix::Config::get_instance()->get<int>("/display/render_scale", 0));
     auto propagate_size_explicit = [&](DisplayBackend* backend) {
         if (backend) {
             backend->set_size_was_explicit(config.size_was_explicit);
+            backend->set_render_scale(m_render_scale);
         }
     };
     propagate_size_explicit(m_backend.get());
 
-    // Create LVGL display
     m_display = m_backend->create_display(m_width, m_height);
 
     // If the primary backend failed to create a display, try falling back
@@ -269,9 +308,7 @@ bool DisplayManager::init(const Config& config) {
         TelemetryManager::instance().record_error("display", "init_failed",
                                                   "all display backends exhausted");
         m_backend.reset();
-        // Same teardown order as above and as shutdown().
-        lv_deinit();
-        lv_xml_deinit();
+        helix::ui::teardown_lvgl();
         return false;
     }
 
@@ -307,66 +344,7 @@ bool DisplayManager::init(const Config& config) {
     // rather than `/display/rotate` precisely because the block below draws
     // on three inputs the key does not see. Move input creation above this
     // block and both gates go blind again.
-    {
-        // CLI/config rotation (passed via Config struct)
-        int rotation_degrees = config.rotation;
-
-        // Environment variable override (highest priority)
-        const char* env_rotate = std::getenv("HELIX_DISPLAY_ROTATION");
-        if (env_rotate) {
-            rotation_degrees = std::atoi(env_rotate);
-            spdlog::info("[DisplayManager] HELIX_DISPLAY_ROTATION={} override", rotation_degrees);
-        }
-
-        // Fall back to config file if not set via Config struct or env
-        if (rotation_degrees == 0) {
-            rotation_degrees = helix::Config::get_instance()->get<int>("/display/rotate", 0);
-        }
-
-        // A first-boot kernel panel_orientation arrives as config.rotation
-        // (Application::init_display()). The interactive probe runs later, from
-        // Application::run_rotation_probe_and_layout().
-
-        // Apply rotation from config, env, or CLI
-        if (rotation_degrees != 0) {
-#ifdef HELIX_DISPLAY_SDL
-            // LVGL's SDL driver only supports software rotation in PARTIAL render mode,
-            // but we use DIRECT mode for performance. Skip rotation on SDL — it's only
-            // for desktop dev. On embedded (fbdev/DRM) rotation works correctly.
-            spdlog::warn("[DisplayManager] Rotation {}° requested but SDL backend does not "
-                         "support software rotation (DIRECT render mode). Ignoring on desktop.",
-                         rotation_degrees);
-#else
-            int phys_w = m_width;
-            int phys_h = m_height;
-
-            lv_display_rotation_t lv_rot = degrees_to_lv_rotation(rotation_degrees);
-
-            // If DRM backend can't do hardware rotation, fall back to fbdev
-            // which handles software rotation flicker-free via LVGL's native path.
-            if (!try_drm_to_fbdev_fallback(lv_rot, config.splash_active)) {
-                // Fallback failed (a DSI display on a non-EGL build, with no fbdev).
-                // Continue without rotation rather than aborting — a
-                // working unrotated display is better than no display.
-                // lv_display_set_rotation() is deliberately NOT called, which
-                // is what makes the display the honest source: `/display/rotate`
-                // still says 90/180/270 here while nothing is rotated, and a
-                // gate believing the key would throw away a perfectly good
-                // stored touch range on every boot of such a unit.
-                spdlog::warn("[DisplayManager] Continuing without rotation. "
-                             "On a non-EGL build, use panel_orientation in "
-                             "/boot/firmware/cmdline.txt instead.");
-                rotation_degrees = 0;
-            } else {
-                // After the fallback, which may have swapped m_backend.
-                settle_display_rotation(lv_rot, phys_w, phys_h);
-            }
-
-            spdlog::info("[DisplayManager] Display rotated {}° — effective resolution: {}x{}",
-                         rotation_degrees, width(), height());
-#endif
-        }
-    }
+    apply_startup_rotation(config);
 
     // Initialize UI update queue for thread-safe async updates
     // Creates the queue's drain timer, which needs lv_init() but not a display
@@ -388,7 +366,8 @@ bool DisplayManager::init(const Config& config) {
     m_pointer = m_backend->create_input_pointer();
     if (!m_pointer) {
 #if defined(HELIX_DISPLAY_DRM) || defined(HELIX_DISPLAY_FBDEV)
-        if (config.require_pointer) {
+        // A backend that can reopen its pointer waits for one in finish_input_setup().
+        if (config.require_pointer && !m_backend->can_reopen_input_pointer()) {
             // On embedded platforms, no input device is fatal
             spdlog::error("[DisplayManager] No input device found - cannot operate touchscreen UI");
 
@@ -406,13 +385,9 @@ bool DisplayManager::init(const Config& config) {
                                 suggestions, 30000);
 
             m_backend.reset();
-            // Order matters here, unlike the two paths above: ui_show_fatal_error()
-            // has just built and shown a widget tree. Freeing the component scopes
-            // first would free styles those widgets still point at, and lv_deinit()
-            // runs layout passes while tearing them down — the use-after-free
-            // shutdown() hit. Destroy the widgets first, then the scopes.
-            lv_deinit();
-            lv_xml_deinit();
+            // ui_show_fatal_error() has just built and shown a widget tree, which is
+            // what teardown_lvgl()'s order exists for.
+            helix::ui::teardown_lvgl();
             return false;
         }
 #else
@@ -431,7 +406,7 @@ bool DisplayManager::init(const Config& config) {
                  m_refresh_timing.screensaver_refr_period_ms, m_refresh_timing.loop_min_sleep_ms,
                  m_refresh_timing.screensaver_loop_min_sleep_ms);
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     // The gate halves the screensaver budget during prints and keys stored levels by display path.
     ScreensaverManager::instance().set_host(screensaver_host(m_backend.get()));
 #endif
@@ -473,6 +448,7 @@ bool DisplayManager::init(const Config& config) {
     {
         int power_off_override =
             helix::Config::get_instance()->get<int>("/display/panel_power_off", -1);
+        m_power_off_explicit = power_off_override >= 0;
         if (power_off_override >= 0) {
             use_power_off = (power_off_override != 0) && backend_can_power_off;
             spdlog::info("[DisplayManager] Display power-off: {} (config override)", use_power_off);
@@ -493,46 +469,13 @@ bool DisplayManager::init(const Config& config) {
         m_backlight->set_brightness(100);
         spdlog::debug("[DisplayManager] Backlight forced ON at 100% for startup");
 
-        // Schedule delayed brightness override to counteract ForgeX's delayed_gcode.
-        // On AD5M, Klipper's reset_screen fires ~3s after Klipper becomes READY.
-        // Klipper typically becomes ready 10-20s after boot, so a 20s delay ensures
-        // we fire AFTER the delayed_gcode dims the screen.
-        // Only needed on Allwinner (AD5M) - other platforms don't have this issue.
-        if (std::string_view(m_backlight->name()) == "Allwinner") {
-            lv_timer_create(
-                [](lv_timer_t* t) {
-                    auto* dm = static_cast<DisplayManager*>(lv_timer_get_user_data(t));
-                    if (dm && dm->m_backlight && dm->m_backlight->is_available()) {
-                        const int brightness = DisplaySettingsManager::instance().user_brightness();
-                        dm->m_backlight->set_brightness(brightness);
-                        spdlog::info("[DisplayManager] Delayed brightness override: {}%",
-                                     brightness);
-                    }
-                    lv_timer_delete(t);
-                },
-                20000, this);
-        }
+        schedule_brightness_reassert();
     }
 
     // Dim and sleep behavior
-    helix::Config* cfg = helix::Config::get_instance();
-    DisplaySleepConfig sleep_config;
+    DisplaySleepConfig sleep_config = read_idle_config(*helix::Config::get_instance());
     sleep_config.use_hardware_blank = use_hardware_blank;
     sleep_config.use_power_off = use_power_off;
-    sleep_config.dim_timeout_sec = cfg->get<int>("/display/dim_sec", 600);
-    sleep_config.dim_brightness_percent =
-        std::clamp(cfg->get<int>("/display/dim_brightness", 30), 1, 100);
-    spdlog::debug("[DisplayManager] Display dim: {}s timeout, {}% brightness",
-                  sleep_config.dim_timeout_sec, sleep_config.dim_brightness_percent);
-
-    // Whether to power off the backlight during display sleep.
-    // Default true (most platforms). Set to false on platforms where backlight
-    // power-off prevents wake-on-touch (e.g. AD5X). When false, the software
-    // overlay makes the screen appear off while the backlight stays powered.
-    sleep_config.sleep_backlight_off = cfg->get<bool>("/display/sleep_backlight_off", true);
-    if (!sleep_config.sleep_backlight_off) {
-        spdlog::info("[DisplayManager] Backlight will stay on during sleep (config override)");
-    }
     m_sleep.configure(sleep_config);
 
     // Debug touch visualization: draw ripple at each touch point.
@@ -574,15 +517,10 @@ bool DisplayManager::init(const Config& config) {
     return true;
 }
 
-DisplayManager* DisplayManager::instance() {
-    return s_instance;
-}
-
-void DisplayManager::set_active_instance(DisplayManager* dm) {
-    s_instance = dm;
-}
-
 void DisplayManager::shutdown() {
+    // Ahead of the initialized check: a handler can be installed on a manager that
+    // never ran init(), and its event callback holds this manager either way.
+    remove_resize_handler();
     if (!m_initialized) {
         return;
     }
@@ -611,12 +549,13 @@ void DisplayManager::shutdown() {
     m_display = nullptr;
 
     m_sleep.abandon_lvgl_state();
+    m_brightness_reassert_timer.reset();
+    m_pointer_reopen_timer.reset();
 
     // Release backends
     m_backlight.reset();
     m_backend.reset();
 
-    // Shutdown UI update queue before LVGL
     helix::ui::update_queue_shutdown();
 
     // Quit SDL before LVGL deinit - must be called outside the SDL event handler.
@@ -626,34 +565,29 @@ void DisplayManager::shutdown() {
     lv_sdl_quit();
 #endif
 
-    // Deinitialize LVGL FIRST, then the helix-xml engine.
-    //
-    // A component scope owns the styles its instances use: component_scope_free()
-    // clears scope->style_ll, freeing every lv_style_t in it. Widgets keep raw
-    // pointers to those styles, so freeing the scopes while the widget tree is
-    // still standing leaves live objects pointing at reclaimed style memory —
-    // and lv_deinit()'s own teardown runs layouts as it goes, so a flex pass
-    // reads a freed style before the object is deleted (heap-use-after-free in
-    // get_prop_core, via lv_obj_get_style_flex_grow).
-    //
-    // The reverse order is safe: lv_deinit() only needs the widget tree and its
-    // own allocator, neither of which the XML engine owns, and lv_free() here is
-    // plain free() (LV_USE_STDLIB_MALLOC = clib), so releasing scopes afterwards
-    // needs nothing from LVGL. The <subject_expr> observers detached below are
-    // attached to app-owned subjects, not objects, so lv_deinit() leaves them
-    // alone for lv_xml_deinit() to remove — which is why theme_manager_deinit()
-    // must run after all of this (see Application::shutdown()).
-    if (lv_is_initialized()) {
-        lv_deinit();
-    }
-
-    // Frees component scopes, their styles, fonts and <subject_expr> observers.
-    lv_xml_deinit();
+    helix::ui::teardown_lvgl();
 
     m_width = 0;
     m_height = 0;
     m_initialized = false;
 }
+
+namespace helix::ui {
+void teardown_lvgl() {
+    // Every helix::Subject node belongs to the LVGL generation that ends here.
+    helix::subjects_note_lvgl_deinit();
+
+    // LVGL, then the XML engine. A component scope owns the styles its instances use
+    // (component_scope_free() frees every lv_style_t in it), and lv_deinit() runs layout
+    // passes while it deletes the widget tree, so freeing the scopes first would leave
+    // live widgets reading freed styles. lv_deinit() frees every subject node with its
+    // observers, so lv_xml_deinit() after it frees only the engine's own memory.
+    if (lv_is_initialized()) {
+        lv_deinit();
+    }
+    lv_xml_deinit();
+}
+} // namespace helix::ui
 
 void DisplayManager::configure_scroll(int scroll_throw, int scroll_limit) {
     if (!m_pointer) {
@@ -669,11 +603,11 @@ void DisplayManager::configure_pointer(int scroll_throw, int scroll_limit) {
     watch_pointer();
     configure_scroll(scroll_throw, scroll_limit);
     // Long-press threshold — user-configurable global setting (#1245), default
-    // AppConstants::Input::LONG_PRESS_MS. InputSettingsManager::set_long_press_time
+    // app_constants::input::kLongPressMs. InputSettingsManager::set_long_press_time
     // live-applies changes.
     auto* cfg = helix::Config::get_instance();
     const int long_press_ms = cfg->get<int>("/input/long_press_time",
-                                            static_cast<int>(AppConstants::Input::LONG_PRESS_MS));
+                                            static_cast<int>(app_constants::input::kLongPressMs));
     lv_indev_set_long_press_time(m_pointer, long_press_ms);
 
     // Config rather than InputSettingsManager: this runs before its subjects exist.
@@ -681,7 +615,7 @@ void DisplayManager::configure_pointer(int scroll_throw, int scroll_limit) {
     m_scroll_guard = helix::ScrollClickGuard::from_settings(
         cfg->get<bool>("/input/scroll_guard", false),
         cfg->get<int>("/input/scroll_guard_cooldown_ms",
-                      static_cast<int>(helix::ScrollClickGuard::DEFAULT_COOLDOWN_MS)),
+                      static_cast<int>(helix::ScrollClickGuard::kDefaultCooldownMs)),
         std::getenv("HELIX_SCROLL_GUARD"), std::getenv("HELIX_SCROLL_GUARD_COOLDOWN_MS"),
         scroll_limit);
 
@@ -703,15 +637,68 @@ void DisplayManager::configure_pointer(int scroll_throw, int scroll_limit) {
 }
 
 void DisplayManager::watch_pointer() {
-    m_indev_delete_watch.watch(m_pointer, &m_pointer);
+    m_indev_delete_watch.watch(m_pointer, &m_pointer, &DisplayManager::on_pointer_deleted, this);
+}
+
+void DisplayManager::on_pointer_deleted(void* ctx, const lv_indev_t* /*indev*/) {
+    auto* dm = static_cast<DisplayManager*>(ctx);
+    if (dm->m_shutting_down || !dm->m_backend) {
+        return;
+    }
+    // Before the retry: a panel that powers its touch controller has to be lit for the
+    // device to come back at all.
+    dm->m_sleep.note_pointer_lost(dm->m_power_off_explicit);
+    if (dm->m_pointer_reopen_timer.get()) {
+        return;
+    }
+    if (!dm->m_backend->can_reopen_input_pointer()) {
+        spdlog::warn("[DisplayManager] Pointer device removed; the {} backend cannot reopen it",
+                     dm->m_backend->name());
+        return;
+    }
+    // A USB touch controller that resets drops off the bus and re-enumerates a
+    // few seconds later; lv_evdev has already deleted the device it read.
+    spdlog::warn("[DisplayManager] Pointer device removed; retrying every {} ms until it returns",
+                 kPointerReopenPeriodMs);
+    dm->arm_pointer_reopen();
+}
+
+void DisplayManager::arm_pointer_reopen() {
+    if (m_pointer_reopen_timer.get() || !m_backend || !m_backend->can_reopen_input_pointer()) {
+        return;
+    }
+    m_pointer_reopen_timer.reset(
+        lv_timer_create(&DisplayManager::pointer_reopen_tick, kPointerReopenPeriodMs, this));
+}
+
+void DisplayManager::pointer_reopen_tick(lv_timer_t* t) {
+    auto* dm = static_cast<DisplayManager*>(lv_timer_get_user_data(t));
+    if (!dm->m_backend || dm->m_pointer) {
+        dm->m_pointer_reopen_timer.reset();
+        return;
+    }
+    lv_indev_t* pointer = dm->m_backend->reopen_input_pointer();
+    if (!pointer) {
+        return;
+    }
+    dm->m_pointer_reopen_timer.reset();
+    dm->m_pointer = pointer;
+    dm->configure_pointer(dm->m_scroll_throw, dm->m_scroll_limit);
+    // A new device starts at LVGL's default read period.
+    helix::apply_refresh_timing(dm->m_refresh_timing);
+    spdlog::info("[DisplayManager] Pointer device reopened");
 }
 
 void DisplayManager::watch_keyboard() {
     m_indev_delete_watch.watch(m_keyboard, &m_keyboard);
 }
 
-void DisplayManager::debug_touch_tick(lv_timer_t* /*t*/) {
-    if (!RuntimeConfig::debug_touches())
+void DisplayManager::debug_touch_tick(lv_timer_t* t) {
+    const bool enabled = RuntimeConfig::debug_touches();
+    if (t) {
+        lv_timer_set_period(t, helix::debug_touch_period_ms(enabled));
+    }
+    if (!enabled)
         return;
 
     auto* dm = DisplayManager::instance();
@@ -740,14 +727,13 @@ void DisplayManager::debug_touch_tick(lv_timer_t* /*t*/) {
     lv_point_t point;
     lv_indev_get_point(indev, &point);
 
-    static lv_coord_t last_x = -100, last_y = -100;
-    lv_coord_t dx = point.x - last_x;
-    lv_coord_t dy = point.y - last_y;
+    lv_point_t& last = dm->m_debug_touch_last;
+    int32_t dx = point.x - last.x;
+    int32_t dy = point.y - last.y;
     if (dx * dx + dy * dy < 25) // <5px movement
         return;
 
-    last_x = point.x;
-    last_y = point.y;
+    last = point;
     helix::ui::create_ripple(lv_layer_top(), point.x, point.y, 10, 40, 300);
 }
 
@@ -756,21 +742,48 @@ lv_timer_t* DisplayManager::install_debug_touch_timer() {
         return nullptr;
     }
     // Timer runs unconditionally; flag is checked inside so the Settings
-    // toggle takes effect without a restart.
-    return lv_timer_create(&DisplayManager::debug_touch_tick, 30, nullptr);
+    // toggle takes effect without a restart. Each tick sets the period from the
+    // flag: frame rate while drawing ripples, a slow poll while off.
+    return lv_timer_create(&DisplayManager::debug_touch_tick,
+                           helix::debug_touch_period_ms(RuntimeConfig::debug_touches()), nullptr);
 }
 
 void DisplayManager::finish_input_setup(int scroll_throw, int scroll_limit) {
+    m_scroll_throw = scroll_throw;
+    m_scroll_limit = scroll_limit;
     if (m_pointer) {
         configure_pointer(scroll_throw, scroll_limit);
+    } else if (m_backend && m_backend->can_reopen_input_pointer()) {
+        // A USB touch panel can enumerate after the app starts: a slow boot, or a
+        // cable plugged in later. The same retry that brings back a dropped panel
+        // adopts it when it arrives.
+        spdlog::warn("[DisplayManager] No touch device yet; checking every {} ms until one "
+                     "appears. If one is plugged in: is this user in the 'input' group, and "
+                     "does /input/touch_device (or HELIX_TOUCH_DEVICE) name the right node?",
+                     kPointerReopenPeriodMs);
+        arm_pointer_reopen();
     }
 
-    // Create keyboard input device (optional)
     create_keyboard_input();
 
     // Refresh pacing overrides, now that the refresh, animation, input and update-queue
     // timers they set all exist.
     helix::apply_refresh_timing(m_refresh_timing);
+
+    // Asleep, input is read when its fd turns readable rather than every 33 ms. Waking
+    // resumes the timers before anything else reads input.
+    register_sleep_callback([this](bool sleeping) {
+        for (lv_timer_t* t = lv_timer_get_next(nullptr); t; t = lv_timer_get_next(t)) {
+            if (t->timer_cb == &DisplayManager::debug_touch_tick) {
+                sleeping ? lv_timer_pause(t) : lv_timer_resume(t);
+            }
+        }
+        if (sleeping && m_backend) {
+            m_input_wait.begin(m_backend->input_wake_sources());
+        } else if (!sleeping) {
+            m_input_wait.end();
+        }
+    });
 }
 
 void DisplayManager::create_keyboard_input() {
@@ -795,18 +808,14 @@ void DisplayManager::setup_keyboard_group() {
     spdlog::trace("[DisplayManager] Created default input group for keyboard");
 }
 
-// ============================================================================
 // Static Timing Functions
-// ============================================================================
 
-uint32_t DisplayManager::get_ticks() {
-#ifdef HELIX_DISPLAY_SDL
-    return SDL_GetTicks();
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint32_t>(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
-#endif
+void DisplayManager::wait_for_work(uint32_t ms) {
+    if (m_input_wait.active()) {
+        m_input_wait.wait(ms);
+        return;
+    }
+    delay(ms);
 }
 
 void DisplayManager::delay(uint32_t ms) {
@@ -819,45 +828,39 @@ void DisplayManager::delay(uint32_t ms) {
 #endif
 }
 
-void DisplayManager::restore_flush_cb(lv_display_flush_cb_t flush_cb) {
-    if (!m_display || !flush_cb) {
-        return;
-    }
-    lv_display_set_flush_cb(m_display, flush_cb);
-    if (m_backend) {
-        m_backend->request_full_upload();
-    }
-}
-
-// ============================================================================
-// Display sleep forwarders
-// ============================================================================
-
-void DisplayManager::check_display_sleep() {
-    m_sleep.tick();
-}
-
-void DisplayManager::wake_display() {
-    m_sleep.wake();
-}
-
-void DisplayManager::ensure_display_on() {
-    m_sleep.ensure_on();
-}
-
-void DisplayManager::set_dim_timeout(int seconds) {
-    m_sleep.set_dim_timeout(seconds);
-}
-
-void DisplayManager::restore_display_on_shutdown() {
-    m_sleep.restore_on_shutdown();
-}
-
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 helix::ui::SaverHost DisplayManager::screensaver_host(const DisplayBackend* backend) {
     helix::ui::SaverHost host;
     host.is_printing = [] {
         return job_holds_machine(get_printer_state().print_state().get_print_lifecycle());
+    };
+    // The remaining time the print status panel shows, smoothed by PrintEtaEstimator.
+    host.print_status = [] {
+        helix::PrinterPrintState& print = get_printer_state().print_state();
+        helix::ui::ClockPrint status;
+        status.phase = helix::ui::clock_print_phase(
+            print.get_print_lifecycle(), static_cast<helix::PrintOutcome>(lv_subject_get_int(
+                                             print.get_print_outcome_subject())));
+        status.remaining_s = lv_subject_get_int(print.get_print_time_left_subject());
+        status.progress_pct = lv_subject_get_int(print.get_print_progress_display_subject());
+        return status;
+    };
+    // A reconnect bumps the generation; a printer switch changes the active id and rebuilds the
+    // client, whose generation starts over.
+    host.printer_epoch = [] {
+        const uint64_t id_hash =
+            std::hash<std::string>{}(helix::Config::get_instance()->get_active_printer_id());
+        const helix::IMoonrakerClient* client = get_moonraker_client();
+        const uint64_t generation = client ? client->connection_generation() : 0;
+        return id_hash ^ (generation * 0x9E3779B97F4A7C15ULL);
+    };
+    host.inactive_ms = [] { return lv_display_get_inactive_time(nullptr); };
+    host.show_print_progress = [] {
+        return helix::DisplaySettingsManager::instance().get_screensaver_print_progress();
+    };
+    // The state words are English stroke glyphs; any other language shows symbols.
+    host.spell_states = [] {
+        return helix::locale_base_language(helix::locale::locale_current_language()) == "en";
     };
     host.display_backend =
         backend ? helix::ui::display_backend_key(backend->type(), backend->is_gpu_accelerated())
@@ -870,29 +873,12 @@ void DisplayManager::preview_screensaver(int type) {
 }
 #endif
 
-void DisplayManager::set_backlight_brightness(int percent) {
-    percent = std::clamp(percent, 0, 100);
-    if (m_backlight) {
-        m_backlight->set_brightness(percent);
-    }
-}
-
-bool DisplayManager::has_backlight_control() const {
-    return m_backlight && m_backlight->is_available();
-}
-
-bool DisplayManager::has_dimming_control() const {
-    return m_backlight && m_backlight->supports_dimming();
-}
-
 bool DisplayManager::is_software_rotated() const {
     return m_display && m_backend && m_backend->type() == DisplayBackendType::FBDEV &&
            m_backend->applied_rotation_degrees(m_display) != 0;
 }
 
-// ============================================================================
 // Touch Calibration
-// ============================================================================
 
 bool DisplayManager::apply_touch_calibration(const helix::TouchCalibration& cal) {
     if (!cal.valid) {
@@ -956,109 +942,10 @@ void DisplayManager::enable_affine_calibration() {
     }
 }
 
-// ============================================================================
-// Input Gating (Wake-Only First Touch)
-// ============================================================================
-
-void DisplayManager::disable_input_briefly() {
-    // Disable all pointer input devices, and cancel whatever press is already
-    // in flight on each.
-    //
-    // lv_indev_enable(false) is a pure flag write: pr_timestamp, long_pr_sent
-    // and pointer.act_obj all survive the blackout, so a finger still on the
-    // glass when input comes back keeps counting toward LV_EVENT_LONG_PRESSED
-    // from the ORIGINAL touch-down. On the wake touch that means a long-press
-    // gesture the user never made — home-grid edit mode opening behind the lock
-    // screen (#1245). lv_indev_reset() is what actually discards that state, and
-    // it lands even while the device is disabled: lv_indev_read() runs the reset
-    // query handler before it checks the enabled flag.
-    lv_indev_t* indev = lv_indev_get_next(nullptr);
-    while (indev) {
-        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-            lv_indev_enable(indev, false);
-            lv_indev_reset(indev, nullptr);
-        }
-        indev = lv_indev_get_next(indev);
-    }
-
-    // Schedule re-enable after 200ms via LVGL timer
-    lv_timer_create(reenable_input_cb, 200, nullptr);
-
-    // info-level so the wake-gate window is captured in debug bundles by
-    // default — diagnoses "tapped Resume but nothing happened" reports
-    // (#22) by letting us correlate user-reported tap times with the
-    // 200ms blackout window.
-    spdlog::info("[DisplayManager] Wake-gate engaged: input disabled for 200ms");
-}
-
-void DisplayManager::reenable_input_cb(lv_timer_t* timer) {
-    // Re-enable all pointer input devices
-    lv_indev_t* indev = lv_indev_get_next(nullptr);
-    while (indev) {
-        if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-            lv_indev_enable(indev, true);
-        }
-        indev = lv_indev_get_next(indev);
-    }
-
-    // Delete the one-shot timer
-    lv_timer_delete(timer);
-
-    spdlog::info("[DisplayManager] Wake-gate released: input re-enabled");
-}
-
-// ============================================================================
-// Sleep-Aware Input Wrapper
-// ============================================================================
-
-void DisplayManager::sleep_aware_read_cb(lv_indev_t* indev, lv_indev_data_t* data) {
-    auto* dm = DisplayManager::instance();
-    if (!dm) {
-        return;
-    }
-
-    // Call original callback first (may be evdev, libinput, or calibrated wrapper)
-    if (dm->m_original_pointer_read_cb) {
-        dm->m_original_pointer_read_cb(indev, data);
-    }
-
-    // A press while asleep is absorbed so LVGL sees no press; while dimmed it passes
-    // through but still requests the wake. Decided on the raw press, because LVGL only
-    // updates its activity time on PRESSED and evdev can drain press+release in one read.
-    if (data->state == LV_INDEV_STATE_PRESSED &&
-        dm->m_sleep.note_press(data->point.x, data->point.y)) {
-        data->state = LV_INDEV_STATE_RELEASED;
-    }
-
-    // After the wake handling, so a suppressed press can never cost a wake request.
-    dm->m_scroll_guard.filter(data->state, data->point, lv_tick_get());
-}
-
-void DisplayManager::install_sleep_aware_input_wrapper() {
-    if (!m_pointer) {
-        return;
-    }
-
-    // Save original read callback
-    m_original_pointer_read_cb = lv_indev_get_read_cb(m_pointer);
-    if (!m_original_pointer_read_cb) {
-        spdlog::warn("[DisplayManager] No read callback on pointer device, sleep-aware wrapper not "
-                     "installed");
-        return;
-    }
-
-    // Install our wrapper
-    lv_indev_set_read_cb(m_pointer, sleep_aware_read_cb);
-    spdlog::info("[DisplayManager] Sleep-aware input wrapper installed");
-}
-
-// ============================================================================
 // DRM→fbdev Fallback
-// ============================================================================
 
 bool DisplayManager::try_drm_to_fbdev_fallback(lv_display_rotation_t rot, bool splash_active) {
-    if (m_backend->type() != DisplayBackendType::DRM ||
-        m_backend->supports_hardware_rotation(rot)) {
+    if (!m_backend->needs_fbdev_for_rotation(rot)) {
         return true; // No fallback needed
     }
 
@@ -1084,6 +971,7 @@ bool DisplayManager::try_drm_to_fbdev_fallback(lv_display_rotation_t rot, bool s
             m_backend->set_splash_active(true);
         }
         m_backend->set_size_was_explicit(m_size_was_explicit);
+        m_backend->set_render_scale(m_render_scale);
         m_display = m_backend->create_display(m_width, m_height);
     }
     if (!m_display) {
@@ -1100,15 +988,17 @@ bool DisplayManager::try_drm_to_fbdev_fallback(lv_display_rotation_t rot, bool s
 }
 
 void DisplayManager::warn_fbdev_high_dpi() {
-    static constexpr int HIGH_DPI_THRESHOLD = 1920;
-    if (m_width <= HIGH_DPI_THRESHOLD && m_height <= HIGH_DPI_THRESHOLD) {
+    static constexpr int kHighDpiThreshold = 1920;
+    // A render scale already brings the layout down, and the warning is about layout.
+    if ((m_width <= kHighDpiThreshold && m_height <= kHighDpiThreshold) || m_render_scale > 1.0f) {
         return;
     }
     spdlog::warn("[DisplayManager] Fbdev resolution {}x{} exceeds {}px on one axis. "
-                 "Cannot auto-downscale in fbdev mode. Configure a lower resolution "
-                 "via kernel parameters (e.g., framebuffer_width/framebuffer_height "
+                 "Set /display/render_scale (e.g. 150) to lay out at a smaller size, "
+                 "or configure a lower resolution via kernel parameters (e.g., "
+                 "framebuffer_width/framebuffer_height "
                  "in /boot/firmware/config.txt on Raspberry Pi) and reboot.",
-                 m_width, m_height, HIGH_DPI_THRESHOLD);
+                 m_width, m_height, kHighDpiThreshold);
     char toast_msg[256];
     snprintf(toast_msg, sizeof(toast_msg),
              lv_tr("Display resolution is very high (%dx%d). Text may appear small. "
@@ -1119,9 +1009,7 @@ void DisplayManager::warn_fbdev_high_dpi() {
         helix::PendingStartupWarnings::Severity::WARNING, toast_msg);
 }
 
-// ============================================================================
 // Rotation Probe (first-boot auto-detect)
-// ============================================================================
 
 void DisplayManager::run_rotation_probe() {
     if (!m_display || !m_pointer) {
@@ -1168,8 +1056,98 @@ void DisplayManager::run_rotation_probe() {
         [this, phys_w, phys_h](lv_display_rotation_t rot) {
             settle_display_rotation(rot, phys_w, phys_h);
         },
-        [this](bool suspended) { set_resize_fanout_suspended(suspended); }};
+        [this](bool suspended) { set_resize_fanout_suspended(suspended); },
+        // init() lit the panel, but the probe outlasts the window before a stock firmware
+        // dims it (schedule_brightness_reassert()), so every prompt relights it.
+        [this] {
+            if (m_backlight && m_backlight->is_available()) {
+                m_backlight->set_brightness(DisplaySettingsManager::instance().user_brightness());
+            }
+        }};
+    // Relighting every second is a sysfs write on the boards whose firmware dims the panel;
+    // elsewhere nothing dims it, and one backend relights by running a shell command.
+    if (helix::board::current_info().firmware_dims_backlight_after_boot) {
+        host.backlight_reassert_ms = 1000;
+    }
     helix::RotationProbe(std::move(host)).run();
+}
+
+void DisplayManager::apply_startup_rotation(const Config& config) {
+    // CLI/config rotation (passed via Config struct)
+    int rotation_degrees = config.rotation;
+
+    // Environment variable override (highest priority)
+    const char* env_rotate = std::getenv("HELIX_DISPLAY_ROTATION");
+    if (env_rotate) {
+        rotation_degrees = std::atoi(env_rotate);
+        spdlog::info("[DisplayManager] HELIX_DISPLAY_ROTATION={} override", rotation_degrees);
+    }
+
+    // Fall back to config file if not set via Config struct or env
+    if (rotation_degrees == 0) {
+        rotation_degrees = helix::Config::get_instance()->get<int>("/display/rotate", 0);
+    }
+
+    // A first-boot kernel panel_orientation arrives as config.rotation
+    // (Application::init_display()). The board's mount is decided here, where
+    // the framebuffer geometry that confirms it is known. The interactive
+    // probe runs later, from Application::run_rotation_probe_and_layout().
+    bool from_board_mount = false;
+    if (rotation_degrees == 0 && config.first_boot_probe) {
+        const int mount =
+            helix::first_boot_board_mount(config.kernel_orientation, m_width, m_height);
+        if (mount > 0) {
+            spdlog::info("[DisplayManager] First boot: board panel mount {}° for {}x{}", mount,
+                         m_width, m_height);
+            rotation_degrees = mount;
+            from_board_mount = true;
+        }
+    }
+
+    // Apply rotation from config, env, or CLI
+    if (rotation_degrees != 0) {
+#ifdef HELIX_DISPLAY_SDL
+        // LVGL's SDL driver only supports software rotation in PARTIAL render mode,
+        // but we use DIRECT mode for performance. Skip rotation on SDL — it's only
+        // for desktop dev. On embedded (fbdev/DRM) rotation works correctly.
+        spdlog::warn("[DisplayManager] Rotation {}° requested but SDL backend does not "
+                     "support software rotation (DIRECT render mode). Ignoring on desktop.",
+                     rotation_degrees);
+#else
+        int phys_w = m_width;
+        int phys_h = m_height;
+
+        lv_display_rotation_t lv_rot = degrees_to_lv_rotation(rotation_degrees);
+
+        // If DRM backend can't do hardware rotation, fall back to fbdev
+        // which handles software rotation flicker-free via LVGL's native path.
+        if (!try_drm_to_fbdev_fallback(lv_rot, config.splash_active)) {
+            // Fallback failed (a DSI display on a non-EGL build, with no fbdev).
+            // Continue without rotation rather than aborting — a
+            // working unrotated display is better than no display.
+            // lv_display_set_rotation() is deliberately NOT called, which
+            // is what makes the display the honest source: `/display/rotate`
+            // still says 90/180/270 here while nothing is rotated, and a
+            // gate believing the key would throw away a perfectly good
+            // stored touch range on every boot of such a unit.
+            spdlog::warn("[DisplayManager] Continuing without rotation. "
+                         "On a non-EGL build, use panel_orientation in "
+                         "/boot/firmware/cmdline.txt instead.");
+            rotation_degrees = 0;
+        } else {
+            // After the fallback, which may have swapped m_backend.
+            settle_display_rotation(lv_rot, phys_w, phys_h);
+        }
+
+        spdlog::info("[DisplayManager] Display rotated {}° — effective resolution: {}x{}",
+                     rotation_degrees, width(), height());
+#endif
+    }
+    if (config.first_boot_probe) {
+        m_first_boot_orientation = config.kernel_orientation >= 0 ? config.kernel_orientation
+                                   : from_board_mount && rotation_degrees > 0 ? rotation_degrees
+                                                                              : -1;
+    }
 }
 
 void DisplayManager::settle_display_rotation(lv_display_rotation_t rot, int phys_w, int phys_h) {
@@ -1178,73 +1156,72 @@ void DisplayManager::settle_display_rotation(lv_display_rotation_t rot, int phys
     m_backend->set_display_rotation(m_display, rot, phys_w, phys_h);
 }
 
-// ============================================================================
 // Window Resize Handler (Desktop/SDL)
-// ============================================================================
 
-void DisplayManager::resize_timer_cb(lv_timer_t* timer) {
-    auto* self = static_cast<DisplayManager*>(lv_timer_get_user_data(timer));
-    if (!self || self->m_shutting_down) {
+void DisplayManager::fan_out_resize() {
+    if (m_shutting_down) {
         return;
     }
 
     // A timer armed before the suspension began must not fan out either - the
     // rotation probe polls for taps through lv_timer_handler(), and this is the
     // callback that can sit in a multi-second theme refresh while it does.
-    if (self->m_resize_fanout_suspended) {
+    if (m_resize_fanout_suspended) {
         spdlog::debug("[DisplayManager] Resize fanout suspended - dropping pending debounce");
-        lv_timer_delete(timer);
-        self->m_resize_debounce_timer = nullptr;
         return;
     }
 
     spdlog::debug(
         "[DisplayManager] Resize debounce complete: {}x{}, calling {} registered callbacks",
-        self->width(), self->height(), self->m_resize_callbacks.size());
+        width(), height(), m_resize_callbacks.size());
 
-    // Call all registered callbacks
-    for (auto callback : self->m_resize_callbacks) {
-        if (callback) {
+    // The debounce is disarmed before this runs, so a SIZE_CHANGED raised by a
+    // callback arms a fresh one. A callback may register another (panels do so
+    // lazily), which can reallocate the vector: index it, and stop at the count
+    // this resize started with so a newcomer runs from the next resize on.
+    const size_t count = m_resize_callbacks.size();
+    for (size_t i = 0; i < count; i++) {
+        if (ResizeCallback callback = m_resize_callbacks[i]) {
             callback();
         }
     }
+}
 
-    // Delete one-shot timer
-    lv_timer_delete(timer);
-    self->m_resize_debounce_timer = nullptr;
+void DisplayManager::on_screen_size_changed(lv_obj_t* screen) {
+    if (m_shutting_down) {
+        return;
+    }
+
+    int32_t width = lv_obj_get_width(screen);
+    int32_t height = lv_obj_get_height(screen);
+
+    if (m_resize_fanout_suspended) {
+        spdlog::debug("[DisplayManager] Screen size changed to {}x{} while resize fanout "
+                      "suspended - no debounce armed",
+                      width, height);
+        return;
+    }
+
+    spdlog::debug("[DisplayManager] Screen size changed to {}x{}, resetting debounce timer", width,
+                  height);
+    m_resize_debounce.schedule([this]() { fan_out_resize(); });
 }
 
 void DisplayManager::resize_event_cb(lv_event_t* e) {
-    lv_event_code_t code = lv_event_get_code(e);
-
-    if (code == LV_EVENT_SIZE_CHANGED) {
-        auto* self = static_cast<DisplayManager*>(lv_event_get_user_data(e));
-        if (!self || self->m_shutting_down) {
-            return;
-        }
-
-        lv_obj_t* screen = static_cast<lv_obj_t*>(lv_event_get_target(e));
-        lv_coord_t width = lv_obj_get_width(screen);
-        lv_coord_t height = lv_obj_get_height(screen);
-
-        if (self->m_resize_fanout_suspended) {
-            spdlog::debug("[DisplayManager] Screen size changed to {}x{} while resize fanout "
-                          "suspended - no debounce armed",
-                          width, height);
-            return;
-        }
-
-        spdlog::debug("[DisplayManager] Screen size changed to {}x{}, resetting debounce timer",
-                      width, height);
-
-        // Reset or create debounce timer
-        if (self->m_resize_debounce_timer) {
-            lv_timer_reset(self->m_resize_debounce_timer);
-        } else {
-            self->m_resize_debounce_timer =
-                lv_timer_create(resize_timer_cb, RESIZE_DEBOUNCE_MS, self);
-            lv_timer_set_repeat_count(self->m_resize_debounce_timer, 1); // One-shot
-        }
+    auto* self = static_cast<DisplayManager*>(lv_event_get_user_data(e));
+    if (!self) {
+        return;
+    }
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_SIZE_CHANGED:
+        self->on_screen_size_changed(static_cast<lv_obj_t*>(lv_event_get_target(e)));
+        break;
+    case LV_EVENT_DELETE:
+        // LVGL drops the screen's callbacks with it, so there is nothing left to detach.
+        self->m_resize_screen = nullptr;
+        break;
+    default:
+        break;
     }
 }
 
@@ -1254,10 +1231,21 @@ void DisplayManager::init_resize_handler(lv_obj_t* screen) {
         return;
     }
 
-    // Add SIZE_CHANGED event listener to screen
+    remove_resize_handler();
     lv_obj_add_event_cb(screen, resize_event_cb, LV_EVENT_SIZE_CHANGED, this);
+    lv_obj_add_event_cb(screen, resize_event_cb, LV_EVENT_DELETE, this);
+    m_resize_screen = screen;
 
     spdlog::trace("[DisplayManager] Resize handler initialized on screen");
+}
+
+void DisplayManager::remove_resize_handler() {
+    m_resize_debounce.cancel();
+    // m_resize_screen is cleared when the screen is deleted, so a non-null one is live.
+    if (m_resize_screen && lv_is_initialized()) {
+        lv_obj_remove_event_cb_with_user_data(m_resize_screen, resize_event_cb, this);
+    }
+    m_resize_screen = nullptr;
 }
 
 void DisplayManager::set_resize_fanout_suspended(bool suspended) {
@@ -1286,9 +1274,7 @@ void DisplayManager::register_resize_callback(ResizeCallback callback) {
                   m_resize_callbacks.size());
 }
 
-// ============================================================================
 // Color Transform (gamma + warmth)
-// ============================================================================
 
 void DisplayManager::install_color_transform_hook() {
     if (!m_display) {
@@ -1364,6 +1350,8 @@ void DisplayManager::install_color_transform_hook() {
                     f.src_format = helix::RemoteScreenPixelFormat::Unknown;
                     break;
                 }
+                f.last_in_refresh = lv_display_flush_is_last(d);
+                f.secret = helix::ui::screen_secret_state();
                 self->m_remote_screen.on_frame(f);
             }
         }

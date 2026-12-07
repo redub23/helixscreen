@@ -51,7 +51,22 @@ Modes:
   --write-stamp record the current state; run by mk/patches.mk after applying
   --clear-stamp forget the recorded state; run by `make reset-patches`, which
                 puts the submodule back to pristine and so invalidates it
+  --stamped-files DIR
+                the files the stamp of the submodule checked out at DIR says
+                the applied patches touch, one per line; nothing when it has no
+                stamp. `make reset-patches` restores these as well as the files
+                the current patches/ touch, because the patches applied are
+                the ones of whatever commit last built here: after the
+                superproject moves to a commit with another patch set, only the
+                stamp still names what has to be undone.
   --list        one bare finding per line, no remedy text
+  --pending-since REV [--pending-head REV]
+                what .githooks/pre-push runs. A patch-unapplied, patch-edited
+                or patch-removed finding whose patch the commits REV..HEAD
+                changed, and whose patches/ file on disk is HEAD's, is the tree
+                not having built those commits yet, not a fault in them: it is
+                reported as a note and does not fail.
+                Every other finding fails exactly as in the default mode.
 """
 
 from __future__ import annotations
@@ -68,6 +83,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 STAMP_NAME = "helix-patches-applied.json"
+OWN_GIT_DIR = Path(__file__).resolve().parent / "own_git_dir.sh"
 STAMP_VERSION = 1
 
 # Every patch-to-submodule binding in mk/patches.mk has one of two shapes:
@@ -187,10 +203,16 @@ class Submodule:
         which for a worktree's private lvgl/libhv checkout is that worktree's own
         .git/worktrees/<name>/modules/<name>. Asking the checkout is what keeps
         the stamp with the files it describes, since each tree patches its own.
+        A plain directory (a source tarball) has none, even inside another
+        repository: scripts/own_git_dir.sh is the one answer to that question.
         """
+        if not OWN_GIT_DIR.is_file():
+            # Without it every submodule would read as "not a git checkout"
+            # and the whole gate would pass by skipping.
+            sys.exit(f"check_patch_drift: {OWN_GIT_DIR} is missing")
         try:
             out = subprocess.run(
-                ["git", "-C", str(self.path), "rev-parse", "--absolute-git-dir"],
+                ["bash", str(OWN_GIT_DIR), str(self.path)],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -331,6 +353,93 @@ def patch_in_any_ref(root: Path, name: str) -> bool | None:
     return bool(proc.stdout.strip())
 
 
+# The findings a commit range can explain by changing patches/: the tree has
+# simply not applied what the commits ship. A changed submodule file, a missing
+# or unreadable stamp, or a stamp entry no ref holds are never explained by one.
+PENDING_KINDS = ("patch-unapplied", "patch-edited", "patch-removed")
+
+
+def patches_changed(root: Path, since: str, head: str) -> set[str] | None:
+    """Names of patches/ files that differ between SINCE and HEAD.
+
+    Only files directly in patches/, which is where every wired patch lives.
+    --no-renames, because a rename reported under its new name alone would
+    leave the old name's patch-removed unexplained.
+
+    None when git cannot answer (an unknown rev, not a repository): the caller
+    then treats nothing as pending, so every finding keeps failing.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "diff", "--name-only", "--no-renames",
+             since, head, "--", "patches/"],
+            capture_output=True,
+            text=True,
+            env=git_env(),
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    return {
+        Path(line).name
+        for line in proc.stdout.splitlines()
+        if line and Path(line).parent == Path("patches")
+    }
+
+
+def matches_head(root: Path, head: str, name: str) -> bool:
+    """Is patches/NAME on disk exactly what HEAD holds, absence included?
+
+    The range explains the committed revision only. A working-tree edit to the
+    same patch is this tree's own change, and stays drift.
+    """
+    disk = root / "patches" / name
+    proc = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "blob", f"{head}:patches/{name}"],
+        capture_output=True,
+        env=git_env(),
+    )
+    if proc.returncode != 0:
+        return not disk.exists()
+    return disk.is_file() and disk.read_bytes() == proc.stdout
+
+
+def split_pending(
+    findings: list["Finding"], changed: set[str], root: Path, head: str
+) -> tuple[list["Finding"], list["Finding"]]:
+    """(blocking, pending): pending findings are the ones CHANGED explains,
+    for a patch whose file on disk is HEAD's."""
+    blocking: list[Finding] = []
+    pending: list[Finding] = []
+    for f in findings:
+        if (
+            f.kind in PENDING_KINDS
+            and f.item in changed
+            and matches_head(root, head, f.item)
+        ):
+            pending.append(f)
+        else:
+            blocking.append(f)
+    return blocking, pending
+
+
+def pending_note(pending: list["Finding"], since: str) -> str:
+    lines = [
+        f"ℹ️  patch drift the pushed commits explain (patches/ changed since "
+        f"{since[:9]}); this tree has not built them yet:"
+    ]
+    lines.extend(f"   [{f.kind}] {f.sub} {f.item}" for f in pending)
+    if any(f.kind == "patch-unapplied" for f in pending):
+        lines.append("   The next `make` here applies the new patches.")
+    if any(f.kind != "patch-unapplied" for f in pending):
+        lines.append(
+            "   An edited or removed patch needs `make reapply-patches` in this "
+            "tree;\n   a plain `make` keeps the old revision's hunks."
+        )
+    return "\n".join(lines)
+
+
 def check_submodule(
     sub: Submodule, patch_dir: Path, pre_apply: bool
 ) -> tuple[list[Finding], str | None]:
@@ -467,6 +576,31 @@ def write_stamps(subs: list[Submodule], patch_dir: Path) -> int:
     return written
 
 
+def stamped_files(sub_dir: Path) -> list[str]:
+    """Submodule-relative paths recorded in the stamp of the checkout at SUB_DIR.
+
+    Read straight from the checkout's git dir rather than through parse_layout,
+    which describes the patches/ of the commit checked out NOW. A path that is
+    absolute or climbs out with `..` is dropped: the caller deletes untracked
+    files by these names.
+    """
+    gd = Submodule("", ".", sub_dir).git_dir()
+    if gd is None:
+        return []
+    try:
+        stamp = json.loads((gd / STAMP_NAME).read_text())
+    except (OSError, ValueError):
+        return []
+    files = stamp.get("files", {}) if isinstance(stamp, dict) else {}
+    out: list[str] = []
+    for rel in sorted(files):
+        p = Path(rel)
+        if not rel or p.is_absolute() or ".." in p.parts:
+            continue
+        out.append(rel)
+    return out
+
+
 def clear_stamps(subs: list[Submodule]) -> int:
     cleared = 0
     for sub in subs:
@@ -528,12 +662,33 @@ def main(argv: list[str]) -> int:
         help="forget the recorded state (run by `make reset-patches`)",
     )
     ap.add_argument(
+        "--stamped-files",
+        metavar="DIR",
+        help="print the files the stamp of the submodule at DIR records (run by `make reset-patches`)",
+    )
+    ap.add_argument(
         "--pre-apply",
         action="store_true",
         help="mk/patches.mk mode: a patch new since the last stamp is not drift",
     )
     ap.add_argument("--list", action="store_true", help="one bare finding per line")
+    ap.add_argument(
+        "--pending-since",
+        metavar="REV",
+        help="pre-push mode: drift in a patch REV..HEAD changed is a note, not a failure",
+    )
+    ap.add_argument(
+        "--pending-head",
+        metavar="REV",
+        default="HEAD",
+        help="the end of the --pending-since range (default HEAD)",
+    )
     args = ap.parse_args(argv[1:])
+
+    if args.stamped_files:
+        for rel in stamped_files(Path(args.stamped_files)):
+            print(rel)
+        return 0
 
     root = Path(args.repo_root).resolve()
     subs, exempt, patch_dir = parse_layout(root)
@@ -558,6 +713,19 @@ def main(argv: list[str]) -> int:
         if note:
             notes.append(note)
 
+    pending: list[Finding] = []
+    if args.pending_since and findings:
+        changed = patches_changed(root, args.pending_since, args.pending_head)
+        if changed is None:
+            print(
+                f"⚠️  could not diff patches/ over {args.pending_since}.."
+                f"{args.pending_head}; every finding is treated as drift"
+            )
+        else:
+            findings, pending = split_pending(
+                findings, changed, root, args.pending_head
+            )
+
     if args.list:
         for f in findings:
             print(f.line())
@@ -570,7 +738,14 @@ def main(argv: list[str]) -> int:
             print(f"      {f.detail}")
         print()
         print(remedy(subs, findings, root))
+        if pending:
+            print()
+            print(pending_note(pending, args.pending_since))
         return 1
+
+    if pending:
+        print(pending_note(pending, args.pending_since))
+        return 0
 
     total_patches = sum(len(s.patches) for s in subs)
     print(

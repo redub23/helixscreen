@@ -3,10 +3,15 @@
 
 #pragma once
 
+#include "belt_tension_types.h"
+#include "maintenance_meters.h"
+#include "plr_profile.h"
 #include "pre_print_option.h"
 
 #include <map>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Forward declarations for auto_detect_and_save()
@@ -15,6 +20,9 @@ class Config;
 }
 namespace helix {
 class PrinterDiscovery;
+}
+namespace helix::printer_images {
+struct HardwareFacts;
 }
 
 /**
@@ -54,7 +62,7 @@ struct PrinterDetectionResult {
 
     /// The printers a person has to choose between. The winner comes first.
     /// When ambiguous(), every other candidate picturing a different machine
-    /// that the winner does not lead by PrinterDetector::DETECT_MIN_MARGIN
+    /// that the winner does not lead by PrinterDetector::kDetectMinMargin
     /// follows, one name per machine. Only the winner when the detection
     /// separated; empty when nothing was identified.
     std::vector<std::string> contenders;
@@ -101,13 +109,63 @@ struct BuildVolume {
     float z_max = 0.0f;          ///< Maximum Z height (if available)
     float declared_bed_x = 0.0f; ///< Bed X the firmware config declares (0 if none)
     float declared_bed_y = 0.0f; ///< Bed Y the firmware config declares (0 if none)
+    /// The size the printer database states for a firmware that declares no bed
+    /// (0 if none); see PrinterDetector::apply_nominal_build_volume().
+    float nominal_x = 0.0f;
+    float nominal_y = 0.0f;
+    float nominal_z = 0.0f;
     /// Rectangular plate from [bed_mesh] mesh_min/mesh_max, machine space.
     /// All zero when the config declares none (no bed_mesh, or a round bed).
     float plate_x_min = 0.0f;
     float plate_x_max = 0.0f;
     float plate_y_min = 0.0f;
     float plate_y_max = 0.0f;
+
+    /// Printable size along X and Y, for display and reporting: the declared bed
+    /// where the firmware states one, else the database's nominal size, else
+    /// printable_axis_span() of the travel. Detection heuristics read the raw
+    /// travel and ignore both.
+    float printable_x() const;
+    float printable_y() const;
+    /// Printable height: the database's nominal height, else the Z travel.
+    float printable_z() const;
 };
+
+namespace helix {
+/// Printable span of one travel range. A negative minimum that is small next to
+/// the maximum is endstop overtravel (a Y endstop 14mm behind the bed homes to -14),
+/// not room to print in, so the span starts at 0. A centre-origin range (a delta's
+/// -100..100) keeps its full extent.
+float printable_axis_span(float min, float max);
+
+/// The [stepper_*] travel limits a configfile read found; an unset field was absent.
+struct StepperTravel {
+    std::optional<float> x_min;
+    std::optional<float> x_max;
+    std::optional<float> y_min;
+    std::optional<float> y_max;
+    std::optional<float> z_max;
+
+    [[nodiscard]] bool any() const {
+        return x_min || x_max || y_min || y_max || z_max;
+    }
+
+    /// Overwrites the extents of @p volume this travel found and keeps the rest.
+    void apply_to(BuildVolume& volume) const {
+        volume.x_min = x_min.value_or(volume.x_min);
+        volume.x_max = x_max.value_or(volume.x_max);
+        volume.y_min = y_min.value_or(volume.y_min);
+        volume.y_max = y_max.value_or(volume.y_max);
+        volume.z_max = z_max.value_or(volume.z_max);
+    }
+};
+
+/// Klipper's probe x_offset/y_offset: the probe's position relative to the nozzle.
+struct ProbeXYOffset {
+    double x = 0.0;
+    double y = 0.0;
+};
+} // namespace helix
 
 /**
  * @brief Printer hardware discovery data
@@ -198,6 +256,17 @@ class PrinterDetector {
     static std::string get_image_for_printer(const std::string& printer_name);
 
     /**
+     * @brief Image filename for a printer type, given the hardware detected on it
+     *
+     * The entry's first `image_variants` entry whose conditions @p facts meet,
+     * else its plain `image` (printer_image_variants.h).
+     *
+     * @return Image filename if found, empty string if not found
+     */
+    static std::string get_image_for_printer(const std::string& printer_name,
+                                             const helix::printer_images::HardwareFacts& facts);
+
+    /**
      * @brief Get console filter pattern preset for a printer
      *
      * Looks up the `console_filter_patterns` array from the database entry for
@@ -239,6 +308,10 @@ class PrinterDetector {
      * @return Matching preset name, empty string if no entry matches
      */
     static std::string get_preset_for_name(const std::string& printer_name);
+
+    /// True when @p candidate is @p base or a firmware variant of it that
+    /// apply_preset_with_variants() can pick (`<base>_zmod`, `<base>_opencreator`).
+    static bool is_preset_or_variant(const std::string& candidate, const std::string& base);
 
     /**
      * @brief Apply a preset to the active printer with firmware-variant detection
@@ -373,8 +446,7 @@ class PrinterDetector {
      *
      * Looks up the `pre_print_options` field from the printer database JSON for
      * the specified printer and returns the parsed `PrePrintOptionSet`. This is
-     * the printer-agnostic abstraction used by the print-detail panel (Phase 2
-     * of the pre-print-options-framework refactor).
+     * the printer-agnostic abstraction used by the print-detail panel.
      *
      * @param printer_name Printer name (e.g., "FlashForge Adventurer 5M Pro")
      * @return Option set, or empty set if not found
@@ -407,6 +479,21 @@ class PrinterDetector {
      */
     static bool hide_manual_z_calibration(const std::string& printer_name);
 
+    /// The database's `z_offset_persists` field for @p printer_name: false when the
+    /// firmware keeps a SET_GCODE_OFFSET adjustment only for the running print.
+    /// True when absent or unknown. Read only for the firmware_managed strategy.
+    static bool z_offset_persists(const std::string& printer_name);
+
+    /// The database's `"tool_change_resets_z_offset": true` flag for @p printer_name:
+    /// activating a tool re-applies that head's stored gcode offset absolutely,
+    /// replacing any adjustment. False when absent or unknown.
+    static bool tool_change_resets_z_offset(const std::string& printer_name);
+
+    /// The database's `z_offset_save` field for @p printer_name: where a Save writes
+    /// the machine-wide offset on a firmware_managed printer whose firmware keeps
+    /// none ("probe" or "endstop"). Empty when absent or unknown.
+    static std::string z_offset_save(const std::string& printer_name);
+
     /// Look up probe type override from the printer database.
     /// @return Probe type string (e.g., "prtouch_v2"), or empty if not specified
     static std::string get_probe_type(const std::string& printer_name);
@@ -438,6 +525,30 @@ class PrinterDetector {
      * @return false when the entry, its calibration object or the flag is absent.
      */
     static bool get_bed_mesh_self_prepares(const std::string& printer_name);
+
+    /**
+     * @brief Printer-specific screws-tilt sequence
+     *
+     * `calibration.screws_tilt_gcode`, for firmware that wraps SCREWS_TILT_CALCULATE
+     * in a macro answering a different question. `{screws_tilt_builtin}` names
+     * Klipper's calculation under the wrapper's rename_existing; on a printer with
+     * no wrapper the sequence yields to the stock command (resolve_macro_script()).
+     *
+     * @return Template, possibly with placeholders, or empty string if the
+     *         printer ships no sequence for this operation.
+     */
+    static std::string get_screws_tilt_gcode(const std::string& printer_name);
+
+    /// `calibration.screws_tilt_self_prepares`: the shipped screws-tilt sequence
+    /// does its own probe preparation. See get_bed_mesh_self_prepares().
+    static bool get_screws_tilt_self_prepares(const std::string& printer_name);
+
+    /// `calibration.steps`: the printer's tier per calibration step id, as written
+    /// (`{"cutter": "required"}`). Empty when the entry or the object is absent;
+    /// a non-string value is skipped. helix::calibration::tier_overrides_from()
+    /// reads the tiers.
+    static std::vector<std::pair<std::string, std::string>>
+    get_calibration_step_tiers(const std::string& printer_name);
 
     /**
      * @brief Get print start profile name for a printer
@@ -481,7 +592,7 @@ class PrinterDetector {
      * print should assume, e.g. `{"heater_bed": 6.0, "extruder": 0.4}`.
      * ThermalRateManager uses these in place of its build-volume guess; a rate
      * learned from this printer's own prints still wins. Only heaters in
-     * ThermalRateManager::PERSISTED_HEATERS are returned.
+     * ThermalRateManager::kPersistedHeaters are returned.
      *
      * @param printer_name Printer name (e.g., "Elegoo Centauri Carbon")
      * @return heater name -> s/°C; empty when the entry declares none
@@ -521,6 +632,14 @@ class PrinterDetector {
      * @return LoadStatus with details about loaded files and errors
      */
     static LoadStatus get_load_status();
+
+    /**
+     * @brief Whether the resident database carries detection heuristics
+     *
+     * Diagnostic: it drops them on load, and detect() parses its own copy.
+     * Decodes every entry, so it is for checks, not for a frame loop.
+     */
+    static bool resident_holds_heuristics();
 
     /**
      * @brief Auto-detect printer type from discovery data
@@ -569,15 +688,6 @@ class PrinterDetector {
                                          const helix::PrinterDiscovery& discovery);
 
     /**
-     * @brief Strip heuristics data from the database to reclaim memory
-     *
-     * Call after detection is complete. Removes heuristic arrays from all printer
-     * entries while preserving kinematics info needed for filtered list building.
-     * Safe to call multiple times (no-op after first). Use reload() to restore.
-     */
-    static void compact_database();
-
-    /**
      * @brief Get the native toolhead style for a printer from the database
      * @param printer_name Printer name (case-insensitive match)
      * @return Toolhead style string (e.g., "creality_k1") or empty if none
@@ -587,6 +697,37 @@ class PrinterDetector {
     /// The database's `"enclosed": true` flag for @p printer_name
     /// (prestonbrown/helixscreen#1730); false when absent or unknown.
     static bool is_enclosed(const std::string& printer_name);
+
+    /// The model's maintenance meter overrides (`maintenance` in the database row); all
+    /// empty for a model without the field or an unknown printer.
+    [[nodiscard]] static helix::maintenance::ModelDefaults
+    get_maintenance_defaults(const std::string& printer_name);
+
+    /// How @p printer_name tensions its belts, from the database's `"belt_tensioner"` string
+    /// (`"screw"` or `"spring"`). UNKNOWN when the field is absent, empty, not a string, or
+    /// any other value, and for an unknown printer.
+    static helix::calibration::BeltTensionerKind
+    get_belt_tensioner(const std::string& printer_name);
+
+    /// The database's `"klipper_hides_dot_dirs": true` flag for @p printer_name:
+    /// its Klipper skips dot-directories when it resolves a file to print, so a
+    /// copy staged under one fails to open. False when absent or unknown.
+    static bool klipper_hides_dot_dirs(const std::string& printer_name);
+
+    /// Fills @p volume's nominal size from @p printer_name's `"build_volume": {"x", "y",
+    /// "z"}` database block, for firmware that declares no bed so that stepper travel
+    /// (bed plus overtravel) is all the app can measure. Leaves it untouched when the
+    /// printer has no block or it holds a non-positive size.
+    static void apply_nominal_build_volume(const std::string& printer_name, BuildVolume& volume);
+
+    /// The database's `"firmware_owns_error_heaters": true` flag for @p printer_name:
+    /// its firmware turns the heaters off itself when a print errors, so the app
+    /// sends no heater command of its own for an error. False when absent or unknown.
+    static bool firmware_owns_error_heaters(const std::string& printer_name);
+
+    /// The database's power-loss recovery `plr` block for @p printer_name;
+    /// nullopt when the printer is unknown or unlisted for it (tier 0).
+    static std::optional<helix::PlrDbBlock> get_plr_block(const std::string& printer_name);
 
     /**
      * @brief Check if connected printer is a Creality K1 series
@@ -611,38 +752,15 @@ class PrinterDetector {
     static bool is_creality_hi();
 
     /**
-     * @brief Declared physical tightening direction for bed screws
-     *
-     * Printer database entries may set `"screws_tilt_direction": "cw"` or
-     * `"ccw"` to declare which rotation, from the user's physical viewpoint,
-     * tightens a bed screw on that printer. This is an explicit override —
-     * independent of whatever Klipper's `screw_thread` is set to — that
-     * describes the printer's own geometry.
-     *
-     * Klipper's own output direction (CW/CCW) is computed using its
-     * configured `screw_thread`. When the DB override disagrees with
-     * Klipper's default CW-M* semantics (value "ccw"), HelixScreen flips
-     * CW↔CCW in the displayed direction so the UI matches the printer's
-     * physical reality.
-     *
-     * Used to override vendors whose shipped `screw_thread` config disagrees
-     * with the physical screw response (e.g. FlashForge Adventurer 5M family:
-     * ships CW-M4 but the physical response requires CCW-M4 semantics).
-     *
-     * @return "cw", "ccw", or empty string if not declared (treat as "cw")
-     */
-    static std::string screws_tilt_direction_override();
-
-    /**
      * @brief Resolve a stored printer type name to the name the database uses now.
      *
      * The saved type is a display name, not a stable id, so renaming an entry
      * orphans every config written under the old name: detection returns the
      * new name, the stored one never matches again, and the user is told their
-     * correctly-identified printer is set up wrong. Four entries have been
-     * renamed in place so far (voron_0_1, flashforge_ad5m_pro, and both
-     * zerog_nebula_*), and the database is user-updatable, so this is not a
-     * closed set that a one-off migration could cover.
+     * correctly-identified printer is set up wrong. Entries get renamed in
+     * place (voron_0_1, flashforge_ad5m_pro and both zerog_nebula_* among
+     * them), and the database is user-updatable, so the renames are an open
+     * set that no one-off conversion of stored configs could cover.
      *
      * Entries list their former names in "aliases". A name that is a current
      * entry name is returned untouched; a name that matches some entry's alias
@@ -656,14 +774,14 @@ class PrinterDetector {
 
     /// Minimum winning confidence before detection may persist a printer type.
     /// Mirrors HELIX_DETECT_MIN_CONFIDENCE in scripts/lib/installer/printer_seed.sh.
-    static constexpr int AUTOSAVE_MIN_CONFIDENCE = 85;
+    static constexpr int kAutosaveMinConfidence = 85;
 
     /// Minimum detection confidence before the saved-vs-detected type warning
     /// may be offered. Telling a user the type they chose is wrong is a
     /// stronger claim than filling in a blank, so it is derived from the
     /// autosave bar rather than set alongside it: the two cannot drift into an
     /// order where contradicting an explicit setting is the cheaper of the two.
-    static constexpr int MISMATCH_MIN_CONFIDENCE = AUTOSAVE_MIN_CONFIDENCE;
+    static constexpr int kMismatchMinConfidence = kAutosaveMinConfidence;
 
     /// Minimum lead over the best candidate offering a different outcome before
     /// a detection counts as an identification rather than a guess between
@@ -681,7 +799,16 @@ class PrinterDetector {
     /// Independent of the installer's HELIX_DETECT_MIN_MARGIN in
     /// scripts/lib/installer/printer_seed.sh, which chooses between two seeding depths rather than
     /// between saving and declining.
-    static constexpr int DETECT_MIN_MARGIN = 1;
+    static constexpr int kDetectMinMargin = 1;
+
+    /// The saved-vs-detected pair the user last answered the mismatch warning
+    /// for. An answer covers exactly that pair: a later detection of a
+    /// different type, such as a database entry added by an update, or a
+    /// different saved type, is a new question (prestonbrown/helixscreen#2075).
+    struct MismatchAnswer {
+        std::string saved;
+        std::string detected;
+    };
 
     /**
      * @brief Why the saved-vs-detected type warning was or was not offered.
@@ -693,11 +820,11 @@ class PrinterDetector {
     enum class MismatchDecision {
         Warn,                 ///< Offer the prompt.
         NoDetection,          ///< Detection produced no type name.
-        ConfidenceTooLow,     ///< Below MISMATCH_MIN_CONFIDENCE.
-        Ambiguous,            ///< Scored well, but a rival outcome scored within DETECT_MIN_MARGIN.
+        ConfidenceTooLow,     ///< Below kMismatchMinConfidence.
+        Ambiguous,            ///< Scored well, but a rival outcome scored within kDetectMinMargin.
         MatchesSavedType,     ///< Detected type equals the saved one.
         SavedTypeNotSpecific, ///< Saved type is empty, Custom/Other, or Unknown.
-        AlreadyDismissed      ///< The user already answered for this saved type.
+        AlreadyDismissed      ///< The user already answered for this saved and detected pair.
     };
 
     /// Human-readable tag for a MismatchDecision, for logs.
@@ -706,24 +833,24 @@ class PrinterDetector {
     /**
      * @brief Classify the saved-vs-detected type comparison.
      *
-     * Warn iff detection is high-confidence (>= MISMATCH_MIN_CONFIDENCE), leads
-     * its nearest rival outcome by DETECT_MIN_MARGIN, contradicts a meaningful
-     * saved type (not Custom/Other, Unknown, or empty), and the per-printer
-     * flag does not already equal the current saved type (changing the type
-     * re-arms the warning once).
+     * Warn iff detection is high-confidence (>= kMismatchMinConfidence), leads
+     * its nearest rival outcome by kDetectMinMargin, contradicts a meaningful
+     * saved type (not Custom/Other, Unknown, or empty), and @p answered is not
+     * this same saved and detected pair (changing either re-arms the warning
+     * once).
      *
      * @param detected_margin PrinterDetectionResult::margin() for the detection
      *        being classified. Every caller states it: a margin left implicit
      *        is a tie that reaches the decision as a separation, and the whole
      *        Ambiguous branch goes dark without a compile error. A caller that
      *        holds no candidate field - a bare confidence from a stored
-     *        verdict - passes DETECT_MIN_MARGIN, asserting nothing about rivals
+     *        verdict - passes kDetectMinMargin, asserting nothing about rivals
      *        rather than inventing an ambiguity.
      */
     static MismatchDecision classify_type_mismatch(const std::string& saved_type,
                                                    const std::string& detected_type,
                                                    int detected_confidence,
-                                                   const std::string& flag_value,
+                                                   const MismatchAnswer& answered,
                                                    int detected_margin);
 
     /**
@@ -733,12 +860,77 @@ class PrinterDetector {
      * fields the decision depends on - the margin included - off the result,
      * so a caller cannot silently drop one and still compile.
      *
+     * An ambiguous result is weighed through mismatch_subject(): when one of
+     * the tied machines is the saved one, the saved type has answered the
+     * question detection could not, and the comparison is against that
+     * machine's contender.
+     *
      * @param detected A result from detect()/auto_detect(). A result that
      *        identified nothing classifies as NoDetection.
      */
     static MismatchDecision classify_type_mismatch(const std::string& saved_type,
                                                    const PrinterDetectionResult& detected,
-                                                   const std::string& flag_value);
+                                                   const MismatchAnswer& answered);
+
+    /**
+     * @brief The detected type a saved-vs-detected comparison is about.
+     *
+     * The winner, unless the result is ambiguous and one of its contenders
+     * pictures the same machine as @p saved_type. Detection then failed to
+     * choose between machines, but the user has already chosen one, and that
+     * contender is the detected entry for it: a firmware variant of the saved
+     * model, or the saved type itself. Same machine means the same variant
+     * family (relate_types), never a shared image: one picture can stand for
+     * several sizes of one model line.
+     */
+    static std::string mismatch_subject(const std::string& saved_type,
+                                        const PrinterDetectionResult& detected);
+
+    /// The contender mismatch_subject() settles an ambiguous @p detected on,
+    /// or empty when the result separated or no tied candidate is the saved
+    /// machine. For a caller that must tell a settled tie from an open one.
+    static std::string saved_type_contender(const std::string& saved_type,
+                                            const PrinterDetectionResult& detected);
+
+    /// The variant fields of one database entry. An entry with "variant_of"
+    /// is the same machine as the entry with that id, differing only by a
+    /// firmware mod or an add-on that "variant_label" names.
+    struct VariantEntry {
+        std::string id;
+        std::string name;
+        std::string variant_of; ///< Base entry's id, empty on a base entry
+        std::string variant_label;
+    };
+
+    /// How a saved type and a contradicting detected type relate.
+    enum class TypeRelation {
+        DifferentModel,  ///< Two machines, or a variant link that does not resolve.
+        DetectedVariant, ///< Detected is a variant of the saved base entry.
+        SavedVariant,    ///< Saved is a variant; the hardware looks like its base.
+        SiblingVariants  ///< Both are different variants of one base.
+    };
+
+    struct TypeRelationResult {
+        TypeRelation relation = TypeRelation::DifferentModel;
+        std::string base;           ///< Base entry's name; empty for DifferentModel
+        std::string saved_label;    ///< Saved entry's variant label, if it is a variant
+        std::string detected_label; ///< Detected entry's variant label, if it is a variant
+    };
+
+    /**
+     * @brief Relate a saved and a detected type through the entries' variant links.
+     *
+     * Pure: decides from @p entries alone. A variant whose "variant_of" names no
+     * entry, or that carries no label, counts as a model of its own, so the
+     * caller falls back to the plain different-model wording.
+     */
+    static TypeRelationResult relate_types(const std::vector<VariantEntry>& entries,
+                                           const std::string& saved_type,
+                                           const std::string& detected_type);
+
+    /// relate_types() against the loaded printer database.
+    static TypeRelationResult relate_types(const std::string& saved_type,
+                                           const std::string& detected_type);
 
     /**
      * @brief Decide whether a detection result is solid enough to persist.
@@ -747,11 +939,11 @@ class PrinterDetector {
      * forever, so whatever is written here is what the printer stays. Two
      * things have to hold before that is a fair thing to do:
      *
-     *  - the winner scored at least AUTOSAVE_MIN_CONFIDENCE. Below that bar a
+     *  - the winner scored at least kAutosaveMinConfidence. Below that bar a
      *    custom rig whose only FlashForge-ish signal was an LED named
      *    'chamber_light' scores 55 and ships as a FlashForge Adventurer 5M Pro.
      *  - the winner leads the best candidate offering a DIFFERENT outcome by
-     *    DETECT_MIN_MARGIN. Without it, a field of look-alikes that all score
+     *    kDetectMinMargin. Without it, a field of look-alikes that all score
      *    the same is resolved by heuristic count and database order, and an
      *    arbitrary pick becomes permanent.
      *
@@ -764,5 +956,5 @@ class PrinterDetector {
 };
 
 inline bool PrinterDetectionResult::ambiguous() const {
-    return detected() && margin() < PrinterDetector::DETECT_MIN_MARGIN;
+    return detected() && margin() < PrinterDetector::kDetectMinMargin;
 }

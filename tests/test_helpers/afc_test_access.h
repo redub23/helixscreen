@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "afc_config_manager.h"
 #include "ams_backend_afc.h"
 
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -50,12 +52,43 @@ class AfcTestAccess {
     template <class B> static auto& lane_sensors(B& b) {
         return b.lane_sensors_;
     }
+    template <class B> static lv_timer_t* prep_staging_timer(B& b) {
+        return b.prep_staging_timer_.get();
+    }
+    template <class B> static constexpr auto prep_staging_window(const B&) {
+        return B::kPrepStagingWindow;
+    }
     template <class B> static auto& hub_names(B& b) {
         return b.hub_names_;
     }
     template <class B> static auto& afc_config(B& b) {
         return b.afc_config_;
     }
+    /// AFC.cfg's form_tip on, whatever else the loaded configs carry.
+    template <class B> static void set_forms_tip(B& b) {
+        auto tip = b.tip_config_.value_or(typename B::TipConfig{});
+        tip.form_tip = true;
+        b.tip_config_ = tip;
+    }
+    template <class B> static void watch_print_lifecycle(B& b) {
+        b.watch_print_lifecycle();
+    }
+    template <class B> static auto& hub_strand_since(B& b) {
+        return b.hub_strand_since_;
+    }
+    template <class B> static void update_tip_method_from_config(B& b) {
+        b.update_tip_method_from_config();
+    }
+    /// AFC.cfg with `cfg` as its text, read the way load_afc_configs() reads it.
+    template <class B> static void load_afc_cfg(B& b, const std::string& cfg) {
+        b.afc_config_ = std::make_unique<AfcConfigManager>(nullptr);
+        b.afc_config_->load_from_string(cfg, "AFC/AFC.cfg");
+        b.update_tip_method_from_config();
+    }
+    /// The [AFC] flags stock AFC.cfg ships with that shape a toolchange's steps: the toolhead
+    /// cutter, the purge, the brush and the kick.
+    static constexpr const char* kStockAfcCfg =
+        "[AFC]\ntool_cut: True\npoop: True\nwipe: True\nkick: True\n";
     template <class B> static auto& afc_version(B& b) {
         return b.afc_version_;
     }
@@ -78,7 +111,7 @@ class AfcTestAccess {
     /// built. Lets a test assert the PRIVATE namespace without reaching for the
     /// store itself, which stays private.
     template <class B> static std::string store_namespace(const B& b) {
-        return b.override_store_ ? b.override_store_->namespace_for_test() : std::string();
+        return b.override_store_ ? b.override_store_->namespace_name() : std::string();
     }
     template <class B> static auto& extruders(B& b) {
         return b.extruders_;
@@ -107,9 +140,6 @@ class AfcTestAccess {
     template <class B> static auto& configfile_answered(B& b) {
         return b.configfile_answered_;
     }
-    template <class B> static auto& configfile_has_toolchanger(B& b) {
-        return b.configfile_has_toolchanger_;
-    }
     template <class B> static auto& configs_loaded(B& b) {
         return b.configs_loaded_;
     }
@@ -122,14 +152,19 @@ class AfcTestAccess {
     template <class B> static auto& toolhead_lane(B& b) {
         return b.toolhead_lane_;
     }
+    /// The toolhead sensors of a single-extruder machine's one head.
     template <class B> static auto& tool_start_sensor(B& b) {
-        return b.tool_start_sensor_;
+        return b.extruder_sensors_["extruder"].tool_start;
     }
     template <class B> static auto& tool_end_sensor(B& b) {
-        return b.tool_end_sensor_;
+        return b.extruder_sensors_["extruder"].tool_end;
     }
     template <class B> static auto& unit_oams_names(B& b) {
         return b.unit_oams_names_;
+    }
+    /// A read of the lane records, as the poll and every write start one.
+    template <class B> static void refresh_lane_records(B& b) {
+        b.refresh_lane_records();
     }
     template <class B> static void apply_unit_environment(B& b) {
         b.apply_unit_environment();
@@ -148,6 +183,9 @@ class AfcTestAccess {
     }
     template <class B> static auto& action_start_time(B& b) {
         return b.action_start_time_;
+    }
+    template <class B> static auto& toolchange_hold_since(B& b) {
+        return b.toolchange_hold_since_;
     }
     template <class B> static auto& timed_out_state(B& b) {
         return b.timed_out_state_;
@@ -191,7 +229,7 @@ class AfcTestAccess {
 
     /// Static constant, so no object to take.
     static constexpr auto message_drain_max_clears() {
-        return AmsBackendAfc::MESSAGE_DRAIN_MAX_CLEARS;
+        return AmsBackendAfc::kMessageDrainMaxClears;
     }
 
     // --- private methods ----------------------------------------------------
@@ -216,11 +254,11 @@ class AfcTestAccess {
     template <class B, class... A> static decltype(auto) on_started(B& b, A&&... a) {
         return b.on_started(std::forward<A>(a)...);
     }
-    template <class B, class... A> static decltype(auto) parse_afc_state(B& b, A&&... a) {
-        return b.parse_afc_state(std::forward<A>(a)...);
+    template <class B, class... A> static decltype(auto) apply_afc_state(B& b, A&&... a) {
+        return b.apply_afc_state(std::forward<A>(a)...);
     }
-    template <class B, class... A> static decltype(auto) parse_lane_data(B& b, A&&... a) {
-        return b.parse_lane_data(std::forward<A>(a)...);
+    template <class B, class... A> static decltype(auto) apply_lane_data(B& b, A&&... a) {
+        return b.apply_lane_data(std::forward<A>(a)...);
     }
     template <class B, class... A> static decltype(auto) apply_lane_data_response(B& b, A&&... a) {
         return b.apply_lane_data_response(std::forward<A>(a)...);
@@ -228,6 +266,9 @@ class AfcTestAccess {
     template <class B, class... A>
     static decltype(auto) apply_afc_version_response(B& b, A&&... a) {
         return b.apply_afc_version_response(std::forward<A>(a)...);
+    }
+    template <class B, class... A> static decltype(auto) apply_gcode_help_response(B& b, A&&... a) {
+        return b.apply_gcode_help_response(std::forward<A>(a)...);
     }
     template <class B, class... A> static decltype(auto) detect_afc_version(B& b, A&&... a) {
         return b.detect_afc_version(std::forward<A>(a)...);
@@ -256,18 +297,8 @@ class AfcTestAccess {
     static decltype(auto) tool_index_for_extruder_unlocked(B& b, A&&... a) {
         return b.tool_index_for_extruder_unlocked(std::forward<A>(a)...);
     }
-    template <class B, class... A> static decltype(auto) record_own_spool_write(B& b, A&&... a) {
-        return b.record_own_spool_write(std::forward<A>(a)...);
-    }
     template <class B, class... A> static decltype(auto) ensure_homed_then(B& b, A&&... a) {
         return b.ensure_homed_then(std::forward<A>(a)...);
-    }
-    /// Static private method, so it takes no backend object.
-    template <class... A> static decltype(auto) database_item_value(A&&... a) {
-        return AmsBackendAfc::database_item_value(std::forward<A>(a)...);
-    }
-    template <class B, class... A> static decltype(auto) has_toolchanger(B& b, A&&... a) {
-        return b.has_toolchanger(std::forward<A>(a)...);
     }
     template <class B, class... A> static decltype(auto) clear_values(B& b, A&&... a) {
         return b.clear_values(std::forward<A>(a)...);

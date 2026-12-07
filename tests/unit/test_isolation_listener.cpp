@@ -5,36 +5,42 @@
 //
 // Many flaky failures in the single-process test binary come from a test that
 // mutates PROCESS-GLOBAL state and never restores it: the working directory
-// (chdir) or the HELIX_DATA_DIR / HELIX_CONFIG_DIR env vars that drive
-// find_readable()/get_data_dir(). A later test in the same process then can't
+// (chdir) or an environment variable (HELIX_DATA_DIR and HELIX_CONFIG_DIR drive
+// find_readable()/get_data_dir()). A later test in the same process then can't
 // locate assets/config/* and fails with confusing "file not found" symptoms
 // (e.g. MacroManager returns 0 macros, default_layout.json falls back to
 // hardcoded anchors). These are invisible in isolation and shard-dependent in
 // CI.
 //
-// This listener captures CWD + the data/config env vars before each TEST_CASE
-// and reports any test that leaves them changed — pinpointing the leaking test
-// by name, deterministically, in a single run. It does not fail the run (so it
-// can also serve as a passive regression tripwire); grep stderr for
+// This listener captures CWD and every environment variable before each
+// TEST_CASE and reports any test that leaves them changed, pinpointing the
+// leaking test by name, deterministically, in a single run. It does not fail
+// the run: scripts/check_env_leaks.py reads the reports after a sweep's shards
+// and in the nightly, and any report fails it. grep stderr for
 // "[ISOLATION-LEAK]".
 
-#include "ui_observer_guard.h"
-#include "ui_update_queue.h"
-
 #include "../helix_test_fixture.h"
+#include "../test_helpers/env_snapshot.h"
 #include "../test_helpers/live_thread_count.h"
+#include "../test_helpers/log_capture.h"
 #include "../test_helpers/thumbnail_processor_test_access.h"
 #include "../test_helpers/update_queue_test_access.h"
-#include "http_executor.h"
+#include "../ui_test_utils.h"
+#include "core/http_executor.h"
+#include "core/observer_guard.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "moonraker_client_mock.h"
+#include "system/lvgl_thread_check.h"
 #include "thumbnail_processor.h"
 
-#include <spdlog/sinks/null_sink.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <future>
 #include <string>
@@ -54,11 +60,6 @@ std::string current_cwd() {
     std::array<char, 4096> buf{};
     const char* r = getcwd(buf.data(), buf.size());
     return r ? std::string(r) : std::string("<getcwd-failed>");
-}
-
-std::string env_or(const char* name) {
-    const char* v = std::getenv(name);
-    return v ? std::string(v) : std::string("<unset>");
 }
 
 // Live thread count for this process. A test that spawns a background thread
@@ -148,6 +149,31 @@ std::string arrivals_since(const std::vector<ThreadIdentity>& before,
     return join(counts);
 }
 
+// Where the process is in the run, one line overwritten at each step, in the
+// file HELIX_TEST_PROGRESS_FILE names (the unit sweep sets one per shard and
+// scripts/triage_shard.sh reads it). A killed shard's console log cannot say
+// this: stdout is block-buffered into a pipe, and Catch2 reports a fatal
+// signal only while a case body runs, so a kill anywhere else prints nothing.
+//   running <case>   inside the case: its fixture, body or sections
+//   after <case>     the case returned; in the post-case checks or between cases
+//   run-ended        every case finished; exit-time teardown
+void record_progress(const char* state, const std::string& name = {}) {
+    static const int fd = [] {
+        const char* path = std::getenv("HELIX_TEST_PROGRESS_FILE");
+        return path && *path ? ::open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 0644) : -1;
+    }();
+    if (fd < 0)
+        return;
+    std::string line = state;
+    if (!name.empty())
+        line += " " + name;
+    line += "\n";
+    // Written over the old line before the old tail is cut, so a kill between
+    // the two leaves a complete first line.
+    if (::pwrite(fd, line.data(), line.size(), 0) == static_cast<ssize_t>(line.size()))
+        (void)::ftruncate(fd, static_cast<off_t>(line.size()));
+}
+
 std::string basename(const char* path) {
     std::string p(path);
     size_t slash = p.find_last_of('/');
@@ -159,23 +185,28 @@ class IsolationListener : public Catch::EventListenerBase {
     using Catch::EventListenerBase::EventListenerBase;
 
     void testRunStarting(Catch::TestRunInfo const& /*info*/) override {
-        // Route the default spdlog logger to a null sink BEFORE any worker
-        // thread starts. spdlog's default-logger API (spdlog::debug/info/...)
-        // reads the registry pointer WITHOUT a lock, so set_default_logger()
-        // may never race a logging thread — including the process-lifetime
-        // HttpExecutor/ThumbnailProcessor workers started just below
-        // (nightly TSAN: data race on registry::s_instance from the
-        // ActivePrintMediaManager fixtures, which used to swap the default
-        // logger per test). Installed exactly once here, single-threaded.
-        // Capture-style tests still swap in their own logger and restore this
-        // one — those swaps stay, but this baseline removes the per-test one.
-        auto null_sink = std::make_shared<spdlog::sinks::null_sink_mt>();
-        auto null_logger = std::make_shared<spdlog::logger>("null", null_sink);
+        // Install the process default logger BEFORE any worker thread starts.
+        // It is the one replacement the test process makes in its own thread:
+        // spdlog's default-logger API (spdlog::debug/info/...) reads the
+        // registry pointer WITHOUT a lock, so set_default_logger() may never
+        // race a logging thread, and none exists yet. Every later replacement
+        // (logging::init(), init_early()) runs in a forked child
+        // (helix::run_in_forked_child), which has no other thread.
+        //
+        // Its one sink is the capture hub, which drops records until a capture
+        // joins it. A capture that pushed onto this logger's sinks() instead
+        // would race every worker thread iterating that unguarded vector.
+        auto null_logger = std::make_shared<spdlog::logger>("null", helix::log_capture_hub());
         spdlog::set_default_logger(std::move(null_logger));
+
+        // The first LVGL call made off the LVGL thread aborts the run;
+        // HELIX_LVGL_THREAD_CHECK=report logs each call site and carries on.
+        helix::lvgl_thread_check::set_mode(
+            helix::lvgl_thread_check::mode_from_env(helix::lvgl_thread_check::Mode::Abort));
 
         // Pre-warm process-wide worker pools ONCE before any per-test thread
         // baseline is captured. ThumbnailProcessor is a Meyer's singleton whose
-        // constructor eagerly starts an HThreadPool worker (MIN_WORKER_THREADS=1)
+        // constructor eagerly starts an HThreadPool worker (kMinWorkerThreads=1)
         // that lives for the whole process. The first test to reach a thumbnail
         // fetch (get_thumbnail_cache() -> ThumbnailProcessor::instance()) would
         // otherwise be flagged as "leaking" that thread — a false positive, since
@@ -218,15 +249,22 @@ class IsolationListener : public Catch::EventListenerBase {
         // into the baseline.
         helix::http::HttpExecutor::start_all();
 
+        // Every MoonrakerClientMock::connect() would otherwise block the test
+        // that calls it for the mock's simulated handshake, and no test waits
+        // on that pause.
+        MoonrakerClientMock::set_connect_delay_ms(0);
+
         // Record who those pre-warmed threads are, so the first genuine leak is
         // reported as the one name that is not among them.
         known_threads_ = live_thread_identities();
     }
 
     void testRunEnded(Catch::TestRunStats const& /*stats*/) override {
+        record_progress("run-ended");
+
         // Production teardown calls ObserverGuard::invalidate_all() before LVGL is
         // torn down so surviving singletons release their observers instead of
-        // calling lv_observer_remove() on freed state. The test binary has no such
+        // calling lv_observer_delete() on freed state. The test binary has no such
         // hook, so global panel singletons (e.g. PrintStatusPanel) held in
         // function-local statics destruct during __run_exit_handlers and crash in
         // lv_ll_remove (SIGSEGV at exit, after every test passed). Bumping the
@@ -236,6 +274,8 @@ class IsolationListener : public Catch::EventListenerBase {
     }
 
     void testCaseStarting(Catch::TestCaseInfo const& info) override {
+        record_progress("running", info.name);
+
         // The Config singleton outlives every test, so whatever the previous
         // test left in it — a path pointing at a deleted temp dir, an LED
         // selection, a stale active_printer_id_ — is what this test starts
@@ -246,8 +286,15 @@ class IsolationListener : public Catch::EventListenerBase {
 
         name_ = info.name;
         cwd_ = current_cwd();
-        data_dir_ = env_or("HELIX_DATA_DIR");
-        config_dir_ = env_or("HELIX_CONFIG_DIR");
+        env_ = helix::test::env_snapshot();
+
+        // lv_init() starts LVGL's software render thread, which lives until
+        // lv_deinit(). Every case gets LVGL from CacheSandboxListener, and Catch2
+        // gives no order between listeners, so bring it up before the baseline:
+        // otherwise the first case in a process (and the first after a test that
+        // deinitialises LVGL) is reported as leaking that thread.
+        lv_init_safe();
+
         const int raw_threads = helix::test::live_thread_count();
         threads_ = live_thread_count_beyond_thumbnail_pool();
 
@@ -263,18 +310,28 @@ class IsolationListener : public Catch::EventListenerBase {
         }
     }
 
-    void testCaseEnded(Catch::TestCaseStats const& /*stats*/) override {
-        // Report AND auto-heal: a leaked CWD / data-dir env breaks find_readable()
-        // for every later test in the process (cascading "file not found"
-        // failures). Restoring here makes that failure class structurally
-        // impossible even if a future test forgets to clean up, while the warning
-        // ensures the offending test still gets fixed at the source.
+    void testCaseEnded(Catch::TestCaseStats const& stats) override {
+        record_progress("after", stats.testInfo->name);
+
+        // Report AND auto-heal: a leaked CWD breaks find_readable() for every
+        // later test in the process (cascading "file not found" failures), and
+        // so does an environment variable left changed: every later case reads
+        // the leaky case's value, and which case runs later is the shard's
+        // choice. Restoring here makes both failure classes impossible even if a
+        // future test forgets to clean up, while the report ensures the
+        // offending test still gets fixed at the source.
         if (cwd_ != current_cwd()) {
             warn("cwd", cwd_, current_cwd());
             (void)chdir(cwd_.c_str());
         }
-        heal_env("HELIX_DATA_DIR", data_dir_);
-        heal_env("HELIX_CONFIG_DIR", config_dir_);
+        const std::vector<std::string> env_now = helix::test::env_snapshot();
+        if (const std::vector<std::string> changed = helix::test::env_changed(env_, env_now);
+            !changed.empty()) {
+            std::fprintf(stderr,
+                         "\n[ISOLATION-LEAK] test \"%s\" did not restore: %s (auto-healed)\n",
+                         name_.c_str(), join_names(changed).c_str());
+            helix::test::env_restore(env_, env_now);
+        }
 
         // A test that returns with callbacks still queued hands them to the NEXT
         // test: HelixTestFixture's ctor drains the queue before the new test
@@ -298,7 +355,7 @@ class IsolationListener : public Catch::EventListenerBase {
         // one closing over a per-test object is a real UAF awaiting the next drain.
         if (std::vector<helix::ui::UpdateQueueTestAccess::DroppedCallback> dropped =
                 helix::ui::UpdateQueueTestAccess::discard_pending(
-                    helix::ui::UpdateQueue::instance());
+                    helix::ui::UpdateQueue::instance(), helix::kSubjectReleaseTag);
             !dropped.empty()) {
             // Collapse repeats — a loop-driven test queues the same tag N times —
             // but match tags EXACTLY. A substring test would hide any producer
@@ -384,23 +441,19 @@ class IsolationListener : public Catch::EventListenerBase {
                      name_.c_str(), what, before.c_str(), after.c_str());
     }
 
-    void heal_env(const char* var, const std::string& before) {
-        std::string after = env_or(var);
-        if (before == after) {
-            return;
+    static std::string join_names(const std::vector<std::string>& names) {
+        std::string joined;
+        for (const auto& n : names) {
+            joined += joined.empty() ? "" : ", ";
+            joined += n;
         }
-        warn(var, before, after);
-        if (before == "<unset>") {
-            unsetenv(var);
-        } else {
-            setenv(var, before.c_str(), 1);
-        }
+        return joined;
     }
 
     std::string name_;
     std::string cwd_;
-    std::string data_dir_;
-    std::string config_dir_;
+    /// Every variable as it was before the case, as env_snapshot() writes it.
+    std::vector<std::string> env_;
     int threads_ = -1;
     /// Every thread the listener has already accounted for. Empty where the
     /// platform has no /proc, which turns the report back into count-only.

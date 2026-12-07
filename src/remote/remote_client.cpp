@@ -20,6 +20,9 @@
 
 #include "remote_client.h"
 
+#include "json_utils.h"
+#include "screensaver_registry.h"
+
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -44,7 +47,7 @@
 // Line editing for REPL
 #include "linenoise.h"
 
-static const char* PROGRAM_NAME = "helix-screen ctl";
+static const char* kProgramName = "helix-screen ctl";
 
 // ---------------------------------------------------------------------------
 // Help text
@@ -88,10 +91,16 @@ static const HelpEntry HELP[] = {
      "runtime dir. --target crops to a widget's bounds; --stable polls\n"
      "until pixels stop changing (see `freeze`)"},
     {nullptr, "status", "Show panel, connection state, printer status", nullptr},
+    {nullptr, "perf", "UI cost since start: frames, render time, peak RSS, overlay open times",
+     nullptr},
     {nullptr, "wake", "Reset idle timer / dismiss the screensaver", nullptr},
+    {nullptr, "screensaver <name|off>", "Preview a screensaver by name, as Test Screensaver does",
+     "toasters, starfield, pipes, bounce, fireworks, logo, maze,\n"
+     "hyperspace, flipclock, fireflies, aqua, highfly, nixie; a saver\n"
+     "too heavy for the board runs its fallback. `off` is wake"},
     {nullptr, "demo <name>", "Show a sample-data overlay unreachable in mock mode",
      "preflight-check, runout-modal, lock-screen, print-status,\n"
-     "print-tune, ams, camera"},
+     "print-live, print-tune, ams, camera"},
 
     {"Subjects", "get <subject>", "Read current value of named subject", nullptr},
     {nullptr, "set <subject> <value>", "Set subject value", nullptr},
@@ -157,6 +166,8 @@ static const HelpEntry HELP[] = {
      "skips the update-queue and display-refresh timers so the channel\n"
      "stays alive"},
     {nullptr, "unfreeze", "Reverse freeze: resume paused timers, re-enable animations", nullptr},
+    {nullptr, "resize <w> <h>", "Resize the display, as a window resize does",
+     "the views follow once the 250ms resize debounce settles"},
     {nullptr, "log [-n N]", "Tail the app's in-memory log ring", "default 50 lines"},
     {nullptr, "shutdown, quit", "Ask the running app to exit", nullptr},
     {nullptr, "reset", "Return to home with no overlays/modals",
@@ -168,7 +179,7 @@ static const HelpEntry HELP[] = {
     {"Interactive", "repl", "Interactive REPL with line editing and history", nullptr},
 };
 
-static constexpr int HELP_USAGE_WIDTH = 26;
+static constexpr int kHelpUsageWidth = 26;
 
 /// Render the shared table. `verbose` adds each entry's `detail` lines, which
 /// the REPL omits so its in-session listing stays scannable.
@@ -177,18 +188,18 @@ static void print_help_table(bool verbose) {
         if (e.section) {
             printf("\n%s:\n", e.section);
         }
-        int pad = HELP_USAGE_WIDTH - 2 - static_cast<int>(strlen(e.usage));
+        int pad = kHelpUsageWidth - 2 - static_cast<int>(strlen(e.usage));
         if (pad > 0) {
             printf("  %s%*s%s\n", e.usage, pad, "", e.summary);
         } else {
             // Usage too long to share a line — summary goes underneath.
-            printf("  %s\n%*s%s\n", e.usage, HELP_USAGE_WIDTH, "", e.summary);
+            printf("  %s\n%*s%s\n", e.usage, kHelpUsageWidth, "", e.summary);
         }
         if (verbose && e.detail) {
             for (const char* p = e.detail; p;) {
                 const char* nl = strchr(p, '\n');
                 int len = nl ? static_cast<int>(nl - p) : static_cast<int>(strlen(p));
-                printf("%*s%.*s\n", HELP_USAGE_WIDTH, "", len, p);
+                printf("%*s%.*s\n", kHelpUsageWidth, "", len, p);
                 p = nl ? nl + 1 : nullptr;
             }
         }
@@ -196,7 +207,7 @@ static void print_help_table(bool verbose) {
 }
 
 static void print_usage() {
-    printf("Usage: %s [options] <command> [args...]\n", PROGRAM_NAME);
+    printf("Usage: %s [options] <command> [args...]\n", kProgramName);
     print_help_table(/*verbose=*/true);
     printf("\nOptions:\n");
     printf("  -s, --socket <path>     Socket path (default: auto-detect)\n");
@@ -298,6 +309,19 @@ static bool send_request(int fd, const nlohmann::json& request) {
     return true;
 }
 
+/// The --timeout a request carries in its params, in whole seconds; 0 when it has none.
+static int requested_timeout(const nlohmann::json& request) {
+    auto* params = helix::json_util::find_object(request, "params");
+    if (params == nullptr) {
+        return 0;
+    }
+    const auto t = helix::json_util::read_field<double>(*params, "timeout");
+    if (!t) {
+        return 0;
+    }
+    return static_cast<int>(*t);
+}
+
 static std::string read_response(int fd, int timeout_sec = 30) {
     std::string buffer;
     char chunk[4096];
@@ -372,8 +396,8 @@ static int handle_response(const std::string& raw_response, nlohmann::json* out_
     try {
         auto response = nlohmann::json::parse(raw_response);
 
-        if (response.contains("error")) {
-            const auto& error = response["error"];
+        if (const nlohmann::json* error_field = helix::json_util::find_member(response, "error")) {
+            const auto& error = *error_field;
             if (g_json_output) {
                 // dump() is safe for any JSON type, including the non-object
                 // errors the human path guards against below.
@@ -386,12 +410,10 @@ static int handle_response(const std::string& raw_response, nlohmann::json* out_
                 std::string message = "Unknown error";
                 int code = -1;
                 if (error.is_object()) {
-                    const auto it = error.find("message");
-                    if (it != error.end() && it->is_string())
-                        message = it->get<std::string>();
-                    const auto ic = error.find("code");
-                    if (ic != error.end() && ic->is_number_integer())
-                        code = ic->get<int>();
+                    if (auto text = helix::json_util::read_field<std::string>(error, "message"))
+                        message = std::move(*text);
+                    if (const auto error_code = helix::json_util::read_integer_field(error, "code"))
+                        code = *error_code;
                 } else if (error.is_string()) {
                     message = error.get<std::string>();
                 }
@@ -400,21 +422,22 @@ static int handle_response(const std::string& raw_response, nlohmann::json* out_
             return 1;
         }
 
-        if (response.contains("result")) {
+        if (const nlohmann::json* result_field =
+                helix::json_util::find_member(response, "result")) {
             if (out_result) {
-                *out_result = response["result"];
+                *out_result = *result_field;
             } else if (g_json_output) {
                 // Raw, single-line. Callers pipe this to jq or json.loads.
-                printf("%s\n", response["result"].dump().c_str());
+                printf("%s\n", result_field->dump().c_str());
             } else {
-                auto& result = response["result"];
+                const auto& result = *result_field;
                 if (result.is_string()) {
                     printf("%s\n", result.get<std::string>().c_str());
-                } else if (result.is_object() && result.contains("lines") &&
-                           result["lines"].is_array()) {
+                } else if (const nlohmann::json* lines =
+                               helix::json_util::find_array(result, "lines")) {
                     // Log tail: print the lines as lines. JSON-escaped log output
                     // is unreadable and defeats piping it to grep.
-                    for (const auto& line : result["lines"]) {
+                    for (const auto& line : *lines) {
                         if (line.is_string()) {
                             printf("%s\n", line.get<std::string>().c_str());
                         }
@@ -538,6 +561,8 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         return build_request("list_components");
     } else if (cmd == "list_callbacks") {
         return build_request("list_callbacks");
+    } else if (cmd == "perf") {
+        return build_request("perf");
     } else if (cmd == "current" || cmd == "pwd") {
         return build_request("get_current");
     } else if (cmd == "screenshot") {
@@ -628,6 +653,13 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         return build_request("freeze");
     } else if (cmd == "unfreeze") {
         return build_request("unfreeze");
+    } else if (cmd == "resize") {
+        if (tokens.size() < 3 || !is_int(tokens[1]) || !is_int(tokens[2])) {
+            fprintf(stderr, "Error: resize requires a width and a height\n");
+            return {};
+        }
+        return build_request("resize", {{"width", std::atoi(tokens[1].c_str())},
+                                        {"height", std::atoi(tokens[2].c_str())}});
     } else if (cmd == "tap" ||
                (cmd == "click" && tokens.size() >= 3 && is_int(tokens[1]) && is_int(tokens[2]))) {
         if (tokens.size() < 3) {
@@ -733,6 +765,10 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         return build_request("scenario", {{"name", tokens[1]}});
     } else if (cmd == "list_scenarios") {
         return build_request("list_scenarios");
+    } else if (cmd == "screensaver" && tokens.size() >= 2 &&
+               !helix::ui::equals_ignoring_case(tokens[1], helix::ui::kScreensaverOffName)) {
+        // `screensaver <name>` previews a saver by its stable name.
+        return build_request("preview_screensaver", {{"name", tokens[1]}});
     } else if (cmd == "wake" || cmd == "screensaver") {
         // `wake` or `screensaver off` — reset the idle timer / dismiss the saver.
         return build_request("wake");
@@ -823,7 +859,7 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
 // ---------------------------------------------------------------------------
 
 // All known commands for tab completion
-static const char* REPL_COMMANDS[] = {"ping",
+static const char* kReplCommands[] = {"ping",
                                       "navigate",
                                       "cd",
                                       "go_back",
@@ -836,7 +872,9 @@ static const char* REPL_COMMANDS[] = {"ping",
                                       "resolve",
                                       "screenshot",
                                       "status",
+                                      "perf",
                                       "wake",
+                                      "screensaver",
                                       "demo",
                                       "get",
                                       "set",
@@ -845,6 +883,7 @@ static const char* REPL_COMMANDS[] = {"ping",
                                       "wait_idle",
                                       "freeze",
                                       "unfreeze",
+                                      "resize",
                                       "ls",
                                       "describe_screen",
                                       "click",
@@ -903,11 +942,12 @@ static std::vector<std::string> widget_names_here() {
     if (!query_result(g_repl_socket, build_request("describe_screen", params), r)) {
         return names;
     }
-    if (!r.contains("widgets") || !r["widgets"].is_array()) {
+    const nlohmann::json* widgets = helix::json_util::find_array(r, "widgets");
+    if (!widgets) {
         return names;
     }
     std::set<std::string> seen;
-    for (const auto& w : r["widgets"]) {
+    for (const auto& w : *widgets) {
         const std::string name = w.value("name", std::string());
         if (!name.empty() && seen.insert(name).second) {
             names.push_back(name);
@@ -924,9 +964,9 @@ static void repl_completion(const char* buf, linenoiseCompletions* lc) {
 
     if (space_pos == std::string::npos) {
         // Completing a command name
-        for (int i = 0; REPL_COMMANDS[i]; i++) {
-            if (strncmp(buf, REPL_COMMANDS[i], input.length()) == 0) {
-                linenoiseAddCompletion(lc, REPL_COMMANDS[i]);
+        for (int i = 0; kReplCommands[i]; i++) {
+            if (strncmp(buf, kReplCommands[i], input.length()) == 0) {
+                linenoiseAddCompletion(lc, kReplCommands[i]);
             }
         }
     } else {
@@ -1056,8 +1096,8 @@ static void repl_populate_caches(int fd) {
     if (repl_rpc(fd, "list_subjects", {}, result) && result.is_array()) {
         g_cached_subjects.clear();
         for (const auto& entry : result) {
-            if (entry.contains("name")) {
-                g_cached_subjects.push_back(entry["name"].get<std::string>());
+            if (const nlohmann::json* name = helix::json_util::find_member(entry, "name")) {
+                g_cached_subjects.push_back(name->get<std::string>());
             }
         }
     }
@@ -1066,8 +1106,8 @@ static void repl_populate_caches(int fd) {
     if (repl_rpc(fd, "list_scenarios", {}, result) && result.is_array()) {
         g_cached_scenarios.clear();
         for (const auto& entry : result) {
-            if (entry.contains("name")) {
-                g_cached_scenarios.push_back(entry["name"].get<std::string>());
+            if (const nlohmann::json* name = helix::json_util::find_member(entry, "name")) {
+                g_cached_scenarios.push_back(name->get<std::string>());
             } else if (entry.is_string()) {
                 g_cached_scenarios.push_back(entry.get<std::string>());
             }
@@ -1161,8 +1201,8 @@ static std::string build_prompt(const std::string& socket_path) {
     }
 
     std::string crumb = r.value("panel", std::string("?"));
-    if (r.contains("overlays") && r["overlays"].is_array()) {
-        for (auto& o : r["overlays"]) {
+    if (const nlohmann::json* overlays = helix::json_util::find_array(r, "overlays")) {
+        for (const auto& o : *overlays) {
             if (o.is_string()) {
                 crumb += " / " + o.get<std::string>();
             }
@@ -1223,11 +1263,12 @@ static void repl_cd(const std::string& socket_path, const std::vector<std::strin
 // widget. Duplicate-named widgets get their @path appended so they stay
 // addressable.
 static void print_describe_grouped(const nlohmann::json& result) {
-    if (!result.contains("widgets") || !result["widgets"].is_array()) {
+    const nlohmann::json* widgets_arr = helix::json_util::find_array(result, "widgets");
+    if (!widgets_arr) {
         printf("%s\n", result.dump(2).c_str());
         return;
     }
-    const auto& widgets = result["widgets"];
+    const auto& widgets = *widgets_arr;
     std::map<std::string, int> name_count;
     for (const auto& w : widgets) {
         name_count[w.value("name", std::string())]++;
@@ -1241,8 +1282,8 @@ static void print_describe_grouped(const nlohmann::json& result) {
             // abort, not a throw. The dump comes from the server, which may be a
             // different build than this client.
             bool has = false;
-            const auto actions_it = w.find("actions");
-            if (actions_it != w.end() && actions_it->is_array()) {
+            auto* actions_it = helix::json_util::find_array(w, "actions");
+            if (actions_it != nullptr) {
                 for (const auto& a : *actions_it) {
                     if (a == verb) {
                         has = true;
@@ -1258,9 +1299,8 @@ static void print_describe_grouped(const nlohmann::json& result) {
             if (name_count[name] > 1) {
                 label += " @" + w.value("path", std::string());
             }
-            if (w.contains("value")) {
-                label += "=" + (w["value"].is_string() ? w["value"].get<std::string>()
-                                                       : w["value"].dump());
+            if (const nlohmann::json* value = helix::json_util::find_member(w, "value")) {
+                label += "=" + (value->is_string() ? value->get<std::string>() : value->dump());
             }
             items.push_back(label);
         }
@@ -1282,9 +1322,8 @@ static void print_describe_grouped(const nlohmann::json& result) {
     std::vector<std::string> inert;
     std::map<std::string, int> inert_count;
     for (const auto& w : widgets) {
-        const auto actions_it = w.find("actions");
-        const bool has_any =
-            actions_it != w.end() && actions_it->is_array() && !actions_it->empty();
+        const auto* actions = helix::json_util::find_array(w, "actions");
+        const bool has_any = actions != nullptr && !actions->empty();
         if (!has_any) {
             const std::string name = w.value("name", std::string("?"));
             if (inert_count[name]++ == 0) {
@@ -1305,9 +1344,8 @@ static void print_describe_grouped(const nlohmann::json& result) {
         printf("\n");
     }
 
-    if (result.contains("scope") && result["scope"].is_string()) {
-        printf("  (%zu widgets under %s)\n", widgets.size(),
-               result["scope"].get<std::string>().c_str());
+    if (auto scope = helix::json_util::read_field<std::string>(result, "scope")) {
+        printf("  (%zu widgets under %s)\n", widgets.size(), scope->c_str());
     } else {
         printf("  (%zu widgets — `ls` shows all; @path targets any one)\n", widgets.size());
     }
@@ -1395,8 +1433,9 @@ static int run_repl(const std::string& socket_path) {
             if (query_result(socket_path, build_request("get_current"), r)) {
                 printf("  panel:   %s\n", r.value("panel", std::string("?")).c_str());
                 std::string overlays;
-                if (r.contains("overlays") && r["overlays"].is_array()) {
-                    for (const auto& o : r["overlays"]) {
+                if (const nlohmann::json* overlay_list =
+                        helix::json_util::find_array(r, "overlays")) {
+                    for (const auto& o : *overlay_list) {
                         if (o.is_string()) {
                             overlays += (overlays.empty() ? "" : ", ") + o.get<std::string>();
                         }
@@ -1443,10 +1482,8 @@ static int run_repl(const std::string& socket_path) {
             continue;
         }
 
-        // Use longer timeout for the blocking commands — the caller's own
-        // --timeout can exceed the default socket read window otherwise.
-        int timeout = (tokens[0] == "wait_for" || tokens[0] == "wait_idle") ? 120 : 30;
-        auto raw = read_response(fd, timeout);
+        auto raw =
+            read_response(fd, helix::reply_window_secs(tokens[0], requested_timeout(request)));
         close(fd);
 
         last_result = handle_response(raw);
@@ -1557,10 +1594,8 @@ int helix::remote_client_main(int argc, char** argv) {
         return 1;
     }
 
-    // Use longer timeout for the blocking commands — the caller's own
-    // --timeout can exceed the default socket read window otherwise.
-    int timeout = (command == "wait_for" || command == "wait_idle") ? 120 : 30;
-    std::string response = read_response(fd, timeout);
+    std::string response =
+        read_response(fd, helix::reply_window_secs(command, requested_timeout(request)));
     close(fd);
 
     return handle_response(response);

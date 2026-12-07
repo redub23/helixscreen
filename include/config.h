@@ -24,6 +24,8 @@
 #include <type_traits>
 #include <vector>
 
+#include "hv/json.hpp" // JSON_HPP_OK: Config holds its document by value and its getters are templates
+
 namespace helix {
 
 namespace config_detail {
@@ -138,20 +140,22 @@ bool is_default_cooldown_gcode(const std::string& gcode);
  * ```
  */
 /// Current config schema version — bump when adding new migrations
-static constexpr int CURRENT_CONFIG_VERSION = 27;
+static constexpr int kCurrentConfigVersion = 37;
 /// Oldest config_version still migrated. Config::init() sets a document stamped
-/// 1 .. MIN_MIGRATABLE_CONFIG_VERSION-1 aside and starts from defaults; version 0
+/// 1 .. kMinMigratableConfigVersion-1 aside and starts from defaults; version 0
 /// is a shipped preset and is still migrated.
-static constexpr int MIN_MIGRATABLE_CONFIG_VERSION = 9;
+static constexpr int kMinMigratableConfigVersion = 9;
 
 class Config {
   private:
     static Config* instance;
     std::string path;
     std::string active_printer_id_; ///< Currently active printer slug ID
-    /// Told each printer remove_printer() takes out of the list; see set_printer_removed_hook().
-    std::function<void(const std::string&)> printer_removed_hook_;
-    bool read_only_mode_ = false;            ///< Config directory is on a read-only filesystem
+    bool read_only_mode_ = false;   ///< Config directory is on a read-only filesystem
+    /// Set by a kReadOnly load: save() then writes only a document that was
+    /// already at kCurrentConfigVersion when init() loaded it.
+    bool reader_load_ = false;
+    bool loaded_document_is_current_ = false;
     std::unique_ptr<ConfigStorage> storage_; ///< Document-level persistence backend
     /// True when storage_ was auto-created from `path` rather than injected by
     /// set_storage(). Only an auto-created backend may be rebuilt when `path`
@@ -180,7 +184,7 @@ class Config {
     /// backwards-stepping clock.
     int64_t next_archive_stamp() const;
 
-    /// Drop the oldest /removed_printers entries beyond MAX_ARCHIVED_PRINTERS
+    /// Drop the oldest /removed_printers entries beyond kMaxArchivedPrinters
     void prune_archived_printers();
 
     /// Warn that the value at @p json_ptr could not be read as the requested
@@ -217,15 +221,28 @@ class Config {
     Config(Config& o) = delete;
     void operator=(const Config&) = delete;
 
+    /// How init() treats the document it loads. kMigrate runs the versioned
+    /// migrations and saves the result. kReadOnly runs no versioned migration
+    /// and saves nothing: the watchdog's crash dialog only reads the config, so
+    /// a migration step compiled out of the watchdog is never stamped as done.
+    /// The backup restores and the directory creation at the start of init()
+    /// still run. After a kReadOnly load, save() writes only a document that
+    /// was already at kCurrentConfigVersion.
+    enum class LoadPolicy { kMigrate, kReadOnly };
+
     /**
      * @brief Initialize configuration from file
      *
      * Loads JSON configuration file and sets up default printer path.
-     * Creates config file with defaults if it doesn't exist.
+     * Creates config file with defaults if it doesn't exist (a kReadOnly load
+     * does not).
      *
-     * @param config_path Absolute path to JSON configuration file
+     * @param config_path Path to the JSON configuration file (the shipped
+     *                    callers pass the relative "config/settings.json")
+     * @param policy      What to do with an outdated document: the app and the
+     *                    firmware migrate; the watchdog passes kReadOnly
      */
-    void init(const std::string& config_path);
+    void init(const std::string& config_path, LoadPolicy policy = LoadPolicy::kMigrate);
 
     /**
      * @brief The settings path init() will actually use for @p config_path
@@ -237,7 +254,7 @@ class Config {
      * effective path (the --test banner) resolve it the same way init() does
      * instead of printing the unresolved compile-time constant.
      *
-     * @param config_path Default path, e.g. RuntimeConfig::TEST_CONFIG_PATH
+     * @param config_path Default path, e.g. RuntimeConfig::kTestConfigPath
      * @return @p config_path when HELIX_CONFIG_DIR is unset or empty
      */
     static std::string resolve_path(const std::string& config_path);
@@ -396,8 +413,6 @@ class Config {
      *
      * Non-vivifying. Returns an empty vector when the path is absent, is not
      * an array, or holds no string elements; non-string elements are skipped.
-     * Collapses the "probe-then-iterate string array" block that was
-     * hand-rolled at ~10 call sites.
      *
      * @param json_path JSON pointer path
      * @return String elements of the array at path (empty if absent/not an array)
@@ -421,8 +436,8 @@ class Config {
     /**
      * @brief Save current configuration to file
      *
-     * Writes in-memory config to disk with pretty formatting.
-     * Includes error handling and validation.
+     * Writes the in-memory config through the storage backend and refreshes
+     * the rolling backup. Nothing is validated here.
      *
      * @return true if save succeeded, false on error
      */
@@ -434,7 +449,8 @@ class Config {
      * Returns JSON pointer prefix for the printer configuration.
      * Useful for constructing full paths to printer settings.
      *
-     * @return JSON pointer prefix ("/printer/")
+     * @return JSON pointer prefix ("/printers/<id>/", or "/printers/default/"
+     *         with no active printer)
      */
     std::string df() const;
 
@@ -472,24 +488,34 @@ class Config {
     /// (set_preset("") is a no-op and cannot clear it)
     void clear_preset();
 
+    /// Whether presets/<preset_name>.json resolves in the writable dir or the
+    /// shipped seed bundle
+    static bool preset_file_exists(const std::string& preset_name);
+
     /**
      * @brief Load a preset file and merge hardware config into active printer
      *
-     * Loads assets/config/presets/{preset_name}.json relative to the data root.
-     * Merges the preset's "printer" section (fans, heaters, temp_sensors, leds,
-     * hardware, filament_sensors, default_macros) into the active printer config.
-     * Only applies when wizard_completed is false for the active printer.
+     * Loads presets/<preset_name>.json, from the writable directory or the
+     * shipped seed bundle. Merges the preset's "printer" section (fans, heaters,
+     * temp_sensors, leds, hardware, filament_sensors, default_macros) into the
+     * active printer config. The full merge runs only for a printer that is not
+     * provisioned (its wizard has not completed and this preset was never merged
+     * into it); a provisioned printer still gets the filament_sensors,
+     * default_macros and role entries it lacks.
      *
      * @param preset_name Name of the preset (without .json extension)
      * @return true if preset was loaded and merged, false if skipped or error
      */
     bool apply_preset_file(const std::string& preset_name);
 
+    /// True when @p preset_name is the preset recorded as merged into the active printer.
+    bool preset_already_applied(const std::string& preset_name) const;
+
     /**
      * @brief Check if first-run wizard is required
      *
-     * Wizard is required if printer configuration is incomplete
-     * (missing IP, port, or API key).
+     * True while wizard_completed is false or absent: the active printer's
+     * own flag first, then the root-level one.
      *
      * @return true if wizard should run, false otherwise
      */
@@ -534,9 +560,9 @@ class Config {
      * @brief Check if beta features are enabled
      *
      * Beta features are gated behind this flag to allow testing
-     * before public release. Returns true if:
-     * - "beta_features" config key is true, OR
-     * - Running in --test mode (RuntimeConfig)
+     * before public release. Reads the "beta_features" config key: true when it
+     * is true, false when it is false, and when it is absent true in --test mode
+     * (RuntimeConfig) and false otherwise.
      *
      * @return true if beta features should be available
      */
@@ -611,18 +637,12 @@ class Config {
     /**
      * @brief Remove a printer configuration
      *
-     * If the removed printer is the active one, active_printer_id is cleared.
+     * The last printer cannot be removed. When the removed printer is the active
+     * one, the first printer object left becomes active.
      *
      * @param printer_id Slug ID of the printer to remove
      */
     void remove_printer(const std::string& printer_id);
-
-    /// Called with the id of each printer remove_printer() (or archive_printer()) takes out
-    /// of the list, so state kept per printer outside settings.json goes with it: ids are
-    /// reused (next_printer_id()), and a new printer must not inherit a removed one's.
-    void set_printer_removed_hook(std::function<void(const std::string&)> hook) {
-        printer_removed_hook_ = std::move(hook);
-    }
 
     /**
      * @brief Move a printer configuration out of the active list, preserving it
@@ -635,8 +655,8 @@ class Config {
      * Prefer this over remove_printer() anywhere the removal is not an explicit
      * user action.
      *
-     * Each snapshot is stamped with ARCHIVED_AT_KEY and the archive is trimmed
-     * to the MAX_ARCHIVED_PRINTERS most recent entries.
+     * Each snapshot is stamped with kArchivedAtKey and the archive is trimmed
+     * to the kMaxArchivedPrinters most recent entries.
      *
      * @param printer_id Slug ID of the printer to archive
      */
@@ -645,11 +665,11 @@ class Config {
     /// How many archived printers /removed_printers keeps. Nothing reads the
     /// archive back yet, so it is pure insurance — an unbounded one would grow
     /// settings.json (and every rolling backup of it) without limit.
-    static constexpr size_t MAX_ARCHIVED_PRINTERS = 5;
+    static constexpr size_t kMaxArchivedPrinters = 5;
 
     /// Epoch-seconds field stamped into each /removed_printers entry, used to
     /// decide which entries are the oldest when pruning.
-    static constexpr const char* ARCHIVED_AT_KEY = "archived_at";
+    static constexpr const char* kArchivedAtKey = "archived_at";
 
     /**
      * @brief Get singleton instance

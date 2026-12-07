@@ -5,21 +5,33 @@
 
 #include "ui_next_tick.h"
 #include "ui_overlay_temp_graph.h"
+#include "ui_swatch.h"
+#include "ui_temperature_utils.h"
 
 #include "app_globals.h"
+#include "core/observer_factory.h"
+#include "core/subject.h"
 #include "display_numbering.h"
+#include "hardware_object_table.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "helix/xml/indexed_subject_pool.h"
+#include "helix_psram_attr.h"
+#include "humidity_sensor_types.h"
 #include "json_utils.h"
 #include "klipper_extruder_naming.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "observe_language.h"
-#include "observer_factory.h"
 #include "panel_widget_registry.h"
 #include "panel_widget_size.h"
 #include "printer_state.h"
+#include "settings_manager.h"
+#include "sort_small.h"
 #include "temperature_sensor_manager.h"
 #include "theme_manager.h"
+#include "tool_state.h"
+#include "widget_subjects.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -34,15 +46,21 @@ void register_temp_graph_widget() {
 
     lv_xml_register_event_cb(nullptr, "on_temp_graph_widget_clicked",
                              TempGraphWidget::on_temp_graph_widget_clicked);
+    lv_xml_register_event_cb(nullptr, "temp_graph_series_swatch_cb",
+                             TempGraphWidget::config_swatch_cb);
+    lv_xml_register_event_cb(nullptr, "temp_graph_series_switch_cb",
+                             TempGraphWidget::config_series_switch_cb);
+    lv_xml_register_event_cb(nullptr, "temp_graph_follow_switch_cb",
+                             TempGraphWidget::config_follow_switch_cb);
+    lv_xml_register_event_cb(nullptr, "temp_graph_follow_tool_switch_cb",
+                             TempGraphWidget::config_follow_tool_switch_cb);
 }
 
 } // namespace helix
 
 using namespace helix;
 
-// ============================================================================
 // Construction / Destruction
-// ============================================================================
 
 TempGraphWidget::TempGraphWidget(const std::string& instance_id) : instance_id_(instance_id) {
     spdlog::debug("[TempGraphWidget] Created instance '{}'", instance_id_);
@@ -57,25 +75,53 @@ TempGraphWidget::~TempGraphWidget() {
     }
 }
 
-// ============================================================================
 // PanelWidget interface
-// ============================================================================
 
 std::string TempGraphWidget::get_component_name() const {
     return "panel_widget_temp_graph";
 }
 
+namespace {
+
+/// The config key and value that make a graph follow the active tool: the Print
+/// Status widget's nozzle choice.
+constexpr const char* kNozzleToolKey = "nozzle_tool_override";
+constexpr const char* kFollowActiveTool = "auto";
+
+bool config_follows_active_tool(const nlohmann::json& config) {
+    return config.is_object() &&
+           helix::json_util::read_field<std::string>(config, kNozzleToolKey) == kFollowActiveTool;
+}
+
+} // namespace
+
 void TempGraphWidget::set_config(const nlohmann::json& config) {
     config_ = config;
     follow_overlay_ =
         config.is_object() && helix::json_util::safe_bool(config, "follow_overlay", false);
+    follow_active_tool_ = config_follows_active_tool(config);
+    // A config from outside (saved, or the dialog's) keeps its own choices.
+    default_config_built_ = false;
+}
+
+bool TempGraphWidget::follows_active_tool() const {
+    return follow_active_tool_ && get_printer_state().temperature_state().extruder_count() > 1;
+}
+
+bool TempGraphWidget::adopt_follow_default() {
+    if (!default_config_built_ || config_.contains(kNozzleToolKey) ||
+        get_printer_state().temperature_state().extruder_count() <= 1) {
+        return false;
+    }
+    config_[kNozzleToolKey] = kFollowActiveTool;
+    follow_active_tool_ = true;
+    return true;
 }
 
 void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     widget_obj_ = widget_obj;
     parent_screen_ = parent_screen;
 
-    // Build default config if not yet configured
     if (config_.empty() || !config_.contains("sensors")) {
         build_default_config();
     }
@@ -86,7 +132,8 @@ void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     // nozzle even after a multi-tool printer is discovered. New entries are
     // enabled=true so users actually see their nozzles; existing rows are
     // never modified so an explicit disable choice is preserved.
-    if (merge_discovered_extruders(config_, true)) {
+    const bool merged = merge_discovered_extruders(config_, true);
+    if (adopt_follow_default() || merged) {
         save_widget_config(config_);
         spdlog::info("[TempGraphWidget] '{}' auto-upgraded config with discovered extruders",
                      instance_id_);
@@ -99,16 +146,17 @@ void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     // exact mask never reaches the screen: PanelWidgetManager
     // calls on_size_changed() with this instance's real pixel extents
     // immediately after attach() returns, in the same synchronous loop
-    // iteration and before any paint (panel_widget_manager.cpp:862-868), so
+    // iteration and before any paint (panel_widget_manager.cpp#announce_tile_size), so
     // this seed only lives for the width of that one function call.
-    constexpr int SEED_WIDTH_PX = 233;
-    constexpr int SEED_HEIGHT_PX = 230;
+    constexpr int kSeedWidthPx = 233;
+    constexpr int kSeedHeightPx = 230;
 
     TempGraphControllerConfig ctrl_config;
-    ctrl_config.point_count = 300; // 5-minute window at 1Hz (matches mini graph)
+    ctrl_config.point_count = 300; // 15-minute window (one point per 3 s), matching the mini graph
     ctrl_config.axis_size = "xs";
-    ctrl_config.initial_features = features_for_size(SEED_WIDTH_PX, SEED_HEIGHT_PX);
+    ctrl_config.initial_features = features_for_size(kSeedWidthPx, kSeedHeightPx);
     // Uses default TempGraphScaleParams (same as mini graph and overlay)
+    followed_extruder_ = followed_extruder();
     ctrl_config.series = build_series_from_config();
     applied_visibility_signature_ = current_visibility_signature();
 
@@ -144,23 +192,47 @@ void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     // Bed and chamber are named here, not by the printer layer.
     language_observer_ = helix::ui::observe_language_change(
         this, [](TempGraphWidget* self) { self->refresh_series_names(); });
+    // Extruder series are named "Nozzle 2" or "Nozzle T1" by the tool number style.
+    auto& settings = helix::SettingsManager::instance();
+    tool_number_style_observer_ = helix::ui::observe_int_change(
+        settings.subject_tool_number_style(), settings.get_subjects_lifetime(), this,
+        [](TempGraphWidget* self) { self->refresh_series_names(); });
+    // A lane rig's nozzles are named by their heads, which a tool list rebuild
+    // moves. A follow-active-tool graph draws the mounted tool's nozzle.
+    if (ToolState::instance().subjects_initialized()) {
+        tools_version_observer_ = helix::ui::observe<int>(
+            ToolState::instance().get_tools_version_subject(), this,
+            [](TempGraphWidget* self, int) {
+                self->refresh_series_names();
+                // A rebuilt tool list can map the active tool to another extruder.
+                self->apply_followed_tool();
+            },
+            ToolState::instance().get_subjects_lifetime());
+        active_tool_observer_ = helix::ui::observe<int>(
+            ToolState::instance().get_active_tool_subject(), this,
+            [](TempGraphWidget* self, int) { self->apply_followed_tool(); },
+            ToolState::instance().get_subjects_lifetime());
+    }
 
     // The graph is `merges_into_card = false` — it reads as its own panel, not
     // as one tile in a fused run — so it supplies its own surface. Use the
-    // shared Card style rather than painting card_bg directly: the raw fill
-    // this used to set had no radius, so it drew square corners wherever it sat
-    // against the rounded cards around it.
+    // shared Card style rather than painting card_bg directly: a raw card_bg
+    // fill has no radius, so it draws square corners wherever it sits against
+    // the rounded cards around it.
     lv_obj_add_style(widget_obj_, ThemeManager::instance().get_style(StyleRole::Card),
                      LV_PART_MAIN);
 
-    spdlog::debug("[TempGraphWidget] Attached '{}' (seed {}x{}px)", instance_id_, SEED_WIDTH_PX,
-                  SEED_HEIGHT_PX);
+    spdlog::debug("[TempGraphWidget] Attached '{}' (seed {}x{}px)", instance_id_, kSeedWidthPx,
+                  kSeedHeightPx);
 }
 
 void TempGraphWidget::detach() {
     cancel_discovery_rebuild();
     extruder_version_observer_.reset();
     language_observer_.reset();
+    tool_number_style_observer_.reset();
+    tools_version_observer_.reset();
+    active_tool_observer_.reset();
     controller_.reset();
 
     widget_obj_ = nullptr;
@@ -203,25 +275,24 @@ void TempGraphWidget::on_deactivate() {
 }
 
 void TempGraphWidget::refresh_series_names() {
-    if (!controller_ || !config_.contains("sensors") || !config_["sensors"].is_array()) {
+    const nlohmann::json* sensors = helix::json_util::find_array(config_, "sensors");
+    if (!controller_ || !sensors) {
         return;
     }
-    for (const auto& entry : config_["sensors"]) {
-        if (entry.contains("name") && entry["name"].is_string()) {
-            const std::string name = entry["name"].get<std::string>();
-            controller_->set_series_name(name, TempGraphConfigModal::sensor_display_name(name));
+    for (const auto& entry : *sensors) {
+        if (auto name = helix::json_util::read_field<std::string>(entry, "name")) {
+            controller_->set_series_name(*name, TempGraphConfigModal::sensor_display_name(*name));
         }
     }
 }
 
 void TempGraphWidget::rebuild_in_place() {
-    // Snapshot the *current* widget pointers before detach() nulls them. They
-    // can also have been freed underneath us (a panel rebuild between
-    // modal-open and save — bundle RP293UCW), hence the validity check.
-    auto* current_widget = widget_obj_;
-    auto* current_parent = parent_screen_;
+    // detach() nulls the members, and a panel rebuild between modal-open and
+    // save can free the container too (bundle RP293UCW): handles read nullptr then.
+    const helix::ui::WeakWidget current_widget(widget_obj_);
+    const helix::ui::WeakWidget current_parent(parent_screen_);
     detach();
-    if (!current_widget || !lv_obj_is_valid(current_widget)) {
+    if (!current_widget) {
         spdlog::warn("[TempGraphWidget] '{}' rebuild: widget container gone, skipping reattach",
                      instance_id_);
         return;
@@ -230,7 +301,7 @@ void TempGraphWidget::rebuild_in_place() {
 }
 
 void TempGraphWidget::apply_config_save(const nlohmann::json& new_config) {
-    config_ = new_config;
+    set_config(new_config);
     save_widget_config(config_);
     rebuild_in_place();
 }
@@ -263,6 +334,7 @@ void TempGraphWidget::run_discovery_rebuild() {
     if (!merge_discovered_extruders(config_, true)) {
         return;
     }
+    adopt_follow_default();
 
     save_widget_config(config_);
     spdlog::info("[TempGraphWidget] '{}' rebuilding: discovery added extruders", instance_id_);
@@ -276,9 +348,7 @@ bool TempGraphWidget::on_edit_configure() {
     return true;
 }
 
-// ============================================================================
 // Feature mapping
-// ============================================================================
 
 uint32_t TempGraphWidget::features_for_size(int width_px, int height_px) {
     return features_for_size(width_px, height_px, widget_size::current_breakpoint());
@@ -296,7 +366,7 @@ uint32_t TempGraphWidget::features_for_size(int width_px, int height_px, UiBreak
     if (height_px >= widget_size::h_tall(bp)) {
         // Tall: legend chips, Y-axis labels, and X-axis time labels — all
         // need vertical room (legend above/below curves, Y to the side,
-        // X below). The 5-min window only renders 1–3 time labels so
+        // X below). The 15-min window takes a time label every 5 min, so
         // width isn't the X-axis constraint.
         features |= TEMP_GRAPH_FEATURE_LEGEND;
         features |= TEMP_GRAPH_FEATURE_Y_AXIS;
@@ -311,13 +381,12 @@ uint32_t TempGraphWidget::features_for_size(int width_px, int height_px, UiBreak
     return features;
 }
 
-// ============================================================================
 // Series config builder
-// ============================================================================
 
 std::vector<TempGraphSeriesSpec> TempGraphWidget::build_series_from_config() const {
     std::vector<TempGraphSeriesSpec> specs;
-    if (!config_.contains("sensors"))
+    const nlohmann::json* sensors = helix::json_util::find_member(config_, "sensors");
+    if (!sensors)
         return specs;
 
     // Follow mode overrides per-sensor `enabled` with the overlay's last
@@ -326,13 +395,19 @@ std::vector<TempGraphSeriesSpec> TempGraphWidget::build_series_from_config() con
     const bool use_snapshot = follow_overlay_ && snapshot.has_value();
 
     int color_idx = 0;
-    for (const auto& entry : config_["sensors"]) {
-        if (!entry.contains("name") || !entry["name"].is_string())
+    for (const auto& entry : *sensors) {
+        auto name = helix::json_util::read_field<std::string>(entry, "name");
+        if (!name)
             continue;
 
-        const std::string klipper_name = entry["name"].get<std::string>();
+        const std::string klipper_name = std::move(*name);
+        // Following the active tool, every nozzle records its own history and
+        // only the followed one draws.
+        const bool followed_nozzle = follows_active_tool() && is_extruder_name(klipper_name);
         bool enabled;
-        if (use_snapshot) {
+        if (followed_nozzle) {
+            enabled = true;
+        } else if (use_snapshot) {
             enabled =
                 std::find(snapshot->begin(), snapshot->end(), klipper_name) != snapshot->end();
         } else {
@@ -344,10 +419,14 @@ std::vector<TempGraphSeriesSpec> TempGraphWidget::build_series_from_config() con
         TempGraphSeriesSpec spec;
         spec.klipper_name = klipper_name;
         spec.display_name = TempGraphConfigModal::sensor_display_name(klipper_name);
-        if (entry.contains("color") && entry["color"].is_number_integer()) {
-            spec.color = lv_color_hex(entry["color"].get<uint32_t>());
+        spec.visible = !followed_nozzle || klipper_name == followed_extruder_;
+        if (auto hex = helix::json_util::read_integer_field(entry, "color")) {
+            // A palette color saved under either theme draws as its slot does
+            // under this one; any other color as saved.
+            spec.color =
+                temp_graph_series_color_for_theme(lv_color_hex(static_cast<uint32_t>(*hex)));
         } else {
-            spec.color = TEMP_GRAPH_SERIES_COLORS[color_idx % TEMP_GRAPH_PALETTE_SIZE];
+            spec.color = temp_graph_series_color(color_idx);
         }
         color_idx++;
 
@@ -382,9 +461,47 @@ std::string TempGraphWidget::current_visibility_signature() const {
     return sig;
 }
 
-// ============================================================================
+// Follow active tool
+
+std::string TempGraphWidget::followed_extruder() const {
+    auto& tools = ToolState::instance();
+    if (tools.subjects_initialized()) {
+        const int tool = lv_subject_get_int(tools.get_active_tool_subject());
+        if (tool >= 0) {
+            if (std::string name = tools.extruder_name_for_tool(tool); !name.empty()) {
+                return name;
+            }
+        } else if (!followed_extruder_.empty()) {
+            // An empty carriage keeps the line of the tool that left it.
+            return followed_extruder_;
+        }
+    }
+    return get_printer_state().temperature_state().active_extruder_name();
+}
+
+void TempGraphWidget::apply_followed_tool() {
+    if (!follows_active_tool() || !controller_) {
+        return;
+    }
+    const std::string followed = followed_extruder();
+    if (followed == followed_extruder_) {
+        return;
+    }
+    followed_extruder_ = followed;
+    const nlohmann::json* sensors = helix::json_util::find_array(config_, "sensors");
+    if (!sensors) {
+        return;
+    }
+    for (const auto& entry : *sensors) {
+        const auto name = helix::json_util::read_field<std::string>(entry, "name");
+        if (name && is_extruder_name(*name)) {
+            controller_->set_series_visible(*name, *name == followed);
+        }
+    }
+    spdlog::debug("[TempGraphWidget] '{}' follows {}", instance_id_, followed);
+}
+
 // Default config
-// ============================================================================
 
 void TempGraphWidget::build_default_config() {
     nlohmann::json sensors = nlohmann::json::array();
@@ -393,9 +510,8 @@ void TempGraphWidget::build_default_config() {
     // toolchangers) get all nozzles enabled by default rather than just the
     // legacy single "extruder" entry.
     // One running index across nozzles, bed, chamber and aux sensors, so no two
-    // series can land on the same palette slot. Bed and chamber used to carry
-    // literal copies of slots 1 and 2, which collided with the second nozzle's
-    // color on a multi-extruder machine.
+    // series can land on the same palette slot: the bed and chamber on fixed
+    // slots would take a later nozzle's slot on a multi-extruder machine.
     int color_idx = 0;
 
     const auto& exts = get_printer_state().temperature_state().extruders();
@@ -418,7 +534,6 @@ void TempGraphWidget::build_default_config() {
     sensors.push_back(
         {{"name", "heater_bed"}, {"enabled", true}, {"color", temp_graph_series_hex(color_idx++)}});
 
-    // Check for chamber
     lv_subject_t* chamber_gate = lv_xml_get_subject(nullptr, "printer_has_chamber");
     if (chamber_gate && lv_subject_get_int(chamber_gate) != 0) {
         sensors.push_back({{"name", "chamber"},
@@ -426,7 +541,6 @@ void TempGraphWidget::build_default_config() {
                            {"color", temp_graph_series_hex(color_idx++)}});
     }
 
-    // Add discovered auxiliary sensors (disabled by default)
     auto& sensor_mgr = sensors::TemperatureSensorManager::instance();
     auto discovered = sensor_mgr.get_sensors_sorted();
     for (const auto& sensor : discovered) {
@@ -441,19 +555,24 @@ void TempGraphWidget::build_default_config() {
     }
 
     config_["sensors"] = sensors;
+    // A fresh graph follows the active tool once the printer has several
+    // nozzles, now or when discovery finds them. A config saved without the
+    // key keeps its own nozzle choices.
+    default_config_built_ = true;
+    adopt_follow_default();
     spdlog::debug("[TempGraphWidget] Built default config with {} sensors for '{}'", sensors.size(),
                   instance_id_);
 }
 
 bool TempGraphWidget::merge_discovered_extruders(nlohmann::json& config, bool enabled) {
-    if (!config.contains("sensors") || !config["sensors"].is_array())
+    if (!helix::json_util::find_array(config, "sensors"))
         config["sensors"] = nlohmann::json::array();
 
     auto& arr = config["sensors"];
     std::set<std::string> existing;
     for (const auto& entry : arr) {
-        if (entry.contains("name") && entry["name"].is_string())
-            existing.insert(entry["name"].get<std::string>());
+        if (auto name = helix::json_util::read_field<std::string>(entry, "name"))
+            existing.insert(std::move(*name));
     }
 
     bool added = false;
@@ -462,9 +581,7 @@ bool TempGraphWidget::merge_discovered_extruders(nlohmann::json& config, bool en
     for (const auto& [name, _] : exts) {
         if (existing.count(name))
             continue;
-        lv_color_t c = TEMP_GRAPH_SERIES_COLORS[color_idx % TEMP_GRAPH_PALETTE_SIZE];
-        uint32_t color_hex = (static_cast<uint32_t>(c.red) << 16) |
-                             (static_cast<uint32_t>(c.green) << 8) | static_cast<uint32_t>(c.blue);
+        const uint32_t color_hex = temp_graph_series_hex(color_idx);
         nlohmann::json row;
         row["name"] = name;
         row["enabled"] = enabled;
@@ -476,48 +593,97 @@ bool TempGraphWidget::merge_discovered_extruders(nlohmann::json& config, bool en
     return added;
 }
 
-// ============================================================================
 // TempGraphConfigModal
-// ============================================================================
+
+namespace {
+
+using helix::xml::IndexedSubjectPool;
+
+// The settings dialog's rows, one slot per series: name, palette colour and
+// on/off flag, bound by temp_graph_series_row.
+IndexedSubjectPool s_cfg_name{"temp_graph_cfg", IndexedSubjectPool::Type::String, 96, "_name"};
+IndexedSubjectPool s_cfg_color{"temp_graph_cfg", IndexedSubjectPool::Type::Color, 0, "_color"};
+IndexedSubjectPool s_cfg_on{"temp_graph_cfg", IndexedSubjectPool::Type::Int, 0, "_on"};
+HELIX_PSRAM_BSS helix::Subject s_cfg_count_subject{};
+HELIX_PSRAM_BSS helix::Subject s_cfg_follow_subject{};
+// Follow the active tool (1/0), and whether the printer has nozzles to choose
+// between (1 shows that row).
+HELIX_PSRAM_BSS helix::Subject s_cfg_follow_tool_subject{};
+HELIX_PSRAM_BSS helix::Subject s_cfg_multi_tool_subject{};
+// Per row, 1 for a nozzle: following the active tool overrides its switch.
+IndexedSubjectPool s_cfg_nozzle{"temp_graph_cfg", IndexedSubjectPool::Type::Int, 0, "_nozzle"};
+helix::WidgetSubjects s_cfg_subjects{"TempGraphConfigSubjects"};
+
+void temp_graph_config_init_subjects() {
+    s_cfg_subjects.ensure_init(
+        [] {
+            s_cfg_count_subject.init_int(0);
+            s_cfg_subjects.publish("temp_graph_cfg_rows", &s_cfg_count_subject);
+            s_cfg_follow_subject.init_int(0);
+            s_cfg_subjects.publish("temp_graph_cfg_follow", &s_cfg_follow_subject);
+            s_cfg_follow_tool_subject.init_int(0);
+            s_cfg_subjects.publish("temp_graph_cfg_follow_tool", &s_cfg_follow_tool_subject);
+            s_cfg_multi_tool_subject.init_int(0);
+            s_cfg_subjects.publish("temp_graph_cfg_multi_tool", &s_cfg_multi_tool_subject);
+        },
+        [] {
+            s_cfg_name.reclaim();
+            s_cfg_color.reclaim();
+            s_cfg_on.reclaim();
+            s_cfg_nozzle.reclaim();
+        });
+}
+
+uint32_t series_rgb(int color_idx) {
+    return temp_graph_series_hex(color_idx);
+}
+
+} // namespace
 
 TempGraphWidget::TempGraphConfigModal::TempGraphConfigModal(const nlohmann::json& config,
                                                             SaveCallback on_save)
-    : config_(config), on_save_(std::move(on_save)) {}
+    : config_(config), on_save_(std::move(on_save)) {
+    temp_graph_config_init_subjects();
+    // The rows are published before the dialog is built, so the XML <repeat>
+    // expands with them in place.
+    populate_sensor_list();
+    lv_subject_set_int(
+        &s_cfg_follow_subject,
+        config_.is_object() && helix::json_util::safe_bool(config_, "follow_overlay", false) ? 1
+                                                                                             : 0);
+    const bool multi_tool = get_printer_state().temperature_state().extruder_count() > 1;
+    lv_subject_set_int(&s_cfg_follow_tool_subject,
+                       multi_tool && config_follows_active_tool(config_) ? 1 : 0);
+    lv_subject_set_int(&s_cfg_multi_tool_subject, multi_tool ? 1 : 0);
+}
 
 void TempGraphWidget::TempGraphConfigModal::on_show() {
     wire_ok_button("btn_primary");
     wire_cancel_button("btn_secondary");
 
-    populate_follow_toggle();
-    populate_sensor_list();
-
     spdlog::debug("[TempGraphConfigModal] Opened with {} sensor rows", rows_.size());
 }
 
 void TempGraphWidget::TempGraphConfigModal::on_ok() {
-    // Collect current toggle/color states back into config
     nlohmann::json sensors = nlohmann::json::array();
-    for (auto& row : rows_) {
-        // Read current switch state
-        if (row.sw) {
-            row.enabled = lv_obj_has_state(row.sw, LV_STATE_CHECKED);
-        }
-
-        lv_color_t c = TEMP_GRAPH_SERIES_COLORS[row.color_idx % TEMP_GRAPH_PALETTE_SIZE];
-        uint32_t color_hex = (static_cast<uint32_t>(c.red) << 16) |
-                             (static_cast<uint32_t>(c.green) << 8) | static_cast<uint32_t>(c.blue);
-
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        const auto& row = rows_[i];
         sensors.push_back({
             {"name", row.name},
-            {"enabled", row.enabled},
-            {"color", color_hex},
+            {"enabled", lv_subject_get_int(s_cfg_on.at(i)) != 0},
+            {"color", series_rgb(row.color_idx)},
         });
     }
 
     nlohmann::json new_config = config_;
     new_config["sensors"] = sensors;
-    new_config["follow_overlay"] =
-        follow_switch_ && lv_obj_has_state(follow_switch_, LV_STATE_CHECKED);
+    new_config["follow_overlay"] = lv_subject_get_int(&s_cfg_follow_subject) != 0;
+    // Off, the nozzles' own switches decide which draw.
+    if (lv_subject_get_int(&s_cfg_follow_tool_subject) != 0) {
+        new_config[kNozzleToolKey] = kFollowActiveTool;
+    } else {
+        new_config.erase(kNozzleToolKey);
+    }
 
     if (on_save_) {
         on_save_(new_config);
@@ -534,10 +700,10 @@ TempGraphWidget::TempGraphConfigModal::sensor_display_name(const std::string& kl
     // "Nozzle" (single) / "Nozzle 1", "Nozzle 2", ... (multi). Keeps the
     // chip row, graph legend, and config modal aligned on one source of truth.
     if (const auto tool_number = tool_number_for_extruder(klipper_name)) {
-        const auto& exts = get_printer_state().temperature_state().extruders();
-        auto it = exts.find(klipper_name);
-        if (it != exts.end() && !it->second.display_name.empty()) {
-            return it->second.display_name;
+        std::string name = helix::ui::temperature::nozzle_display_name(
+            get_printer_state().temperature_state(), klipper_name);
+        if (!name.empty()) {
+            return name;
         }
         // Fallback when extruders haven't been discovered yet: a bare "extruder"
         // carries no signal about whether the printer has one nozzle or several,
@@ -545,87 +711,35 @@ TempGraphWidget::TempGraphConfigModal::sensor_display_name(const std::string& kl
         // guessing multi. "extruderN" (N >= 1) implies multi and gets a number.
         if (*tool_number == 0)
             return lv_tr("Nozzle");
-        return std::string(lv_tr("Nozzle")) + " " + helix::ui::lane_number_text(*tool_number);
+        return std::string(lv_tr("Nozzle")) + " " +
+               helix::ui::tool_number_text(helix::ui::active_tool_number_style(),
+                                           helix::ui::tool_label(*tool_number), *tool_number);
     }
     if (klipper_name == "heater_bed")
         return lv_tr("Bed");
     if (klipper_name == "chamber")
         return lv_tr("Chamber");
 
-    // Strip common prefixes for auxiliary sensors
-    std::string display = klipper_name;
-    const char* prefixes[] = {"temperature_sensor ", "temperature_fan ", "heater_generic "};
-    for (const char* prefix : prefixes) {
-        if (display.find(prefix) == 0) {
-            display = display.substr(strlen(prefix));
-            break;
-        }
-    }
+    // The object table strips the type prefix ("temperature_sensor ", "bme280 ", ...).
+    const auto cls = helix::hw::classify_object(klipper_name);
+    std::string display = cls.instance.empty() ? klipper_name : cls.instance;
 
-    // Capitalize first letter
     if (!display.empty()) {
         display[0] = static_cast<char>(toupper(static_cast<unsigned char>(display[0])));
     }
 
-    // Replace underscores with spaces
     for (auto& ch : display) {
         if (ch == '_')
             ch = ' ';
     }
 
-    return display;
-}
-
-void TempGraphWidget::TempGraphConfigModal::populate_follow_toggle() {
-    lv_obj_t* list = find_widget("sensor_list");
-    if (!list)
-        return;
-
-    // Row: [title + hint stacked] [switch]
-    lv_obj_t* row = lv_obj_create(list);
-    lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_ver(row, theme_manager_get_spacing("space_xs"), 0);
-    lv_obj_set_style_pad_gap(row, theme_manager_get_spacing("space_md"), 0);
-
-    lv_obj_t* col = lv_obj_create(row);
-    lv_obj_set_size(col, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_grow(col, 1);
-    lv_obj_set_style_pad_all(col, 0, 0);
-    lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(col, 0, 0);
-    lv_obj_remove_flag(col, LV_OBJ_FLAG_SCROLLABLE);
-
-    lv_obj_t* title = lv_label_create(col);
-    lv_label_set_text(title, lv_tr("Follow graph screen"));
-    lv_obj_set_style_text_color(title, lv_color_white(), 0);
-
-    lv_obj_t* hint = lv_label_create(col);
-    lv_label_set_text(hint, lv_tr("Show whatever curves you last had visible on the full graph."));
-    lv_obj_set_style_text_color(hint, theme_manager_get_color("text_muted"), 0);
-    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
-    lv_obj_set_width(hint, LV_PCT(100));
-
-    // Toggle switch
-    lv_obj_t* sw = lv_switch_create(row);
-    lv_obj_set_size(sw, 44, 24);
-    if (config_.is_object() && helix::json_util::safe_bool(config_, "follow_overlay", false))
-        lv_obj_add_state(sw, LV_STATE_CHECKED);
-    follow_switch_ = sw;
+    return helix::sensors::with_humidity_chip_suffix(std::move(display), klipper_name);
 }
 
 void TempGraphWidget::TempGraphConfigModal::populate_sensor_list() {
-    lv_obj_t* list = find_widget("sensor_list");
-    if (!list) {
-        spdlog::warn("[TempGraphConfigModal] sensor_list container not found");
-        return;
-    }
-
     rows_.clear();
 
-    if (!config_.contains("sensors") || !config_["sensors"].is_array())
+    if (!helix::json_util::find_array(config_, "sensors"))
         config_["sensors"] = nlohmann::json::array();
 
     // Modal-time safety net: TempGraphWidget::attach already auto-upgrades on
@@ -642,104 +756,107 @@ void TempGraphWidget::TempGraphConfigModal::populate_sensor_list() {
     {
         auto& arr = config_["sensors"];
         auto entry_is_extruder = [](const nlohmann::json& entry) {
-            return entry.contains("name") && entry["name"].is_string() &&
-                   is_extruder_name(entry["name"].get<std::string>());
+            auto name = helix::json_util::read_field<std::string>(entry, "name");
+            return name && is_extruder_name(*name);
         };
         auto split = std::stable_partition(arr.begin(), arr.end(), entry_is_extruder);
-        std::sort(arr.begin(), split, [](const nlohmann::json& a, const nlohmann::json& b) {
+        helix::sort_small(arr.begin(), split, [](const nlohmann::json& a, const nlohmann::json& b) {
             return a["name"].get<std::string>() < b["name"].get<std::string>();
         });
     }
 
+    std::vector<bool> enabled;
     const auto& sensors = config_["sensors"];
     for (size_t i = 0; i < sensors.size(); ++i) {
         const auto& entry = sensors[i];
-        if (!entry.contains("name") || !entry["name"].is_string())
+        auto name = helix::json_util::read_field<std::string>(entry, "name");
+        if (!name)
             continue;
 
         SensorRow row;
-        row.name = entry["name"].get<std::string>();
+        row.name = std::move(*name);
         row.display = sensor_display_name(row.name);
-        row.enabled = helix::json_util::safe_bool(entry, "enabled", true);
 
-        // Find the matching color index from the palette
-        if (entry.contains("color") && entry["color"].is_number_integer()) {
-            uint32_t cfg_hex = entry["color"].get<uint32_t>();
+        if (auto color = helix::json_util::read_integer_field(entry, "color")) {
+            uint32_t cfg_hex = static_cast<uint32_t>(*color);
             lv_color_t cfg_color = lv_color_hex(cfg_hex);
-            row.color_idx = static_cast<int>(i) % TEMP_GRAPH_PALETTE_SIZE; // default
-            for (int ci = 0; ci < TEMP_GRAPH_PALETTE_SIZE; ++ci) {
-                if (TEMP_GRAPH_SERIES_COLORS[ci].red == cfg_color.red &&
-                    TEMP_GRAPH_SERIES_COLORS[ci].green == cfg_color.green &&
-                    TEMP_GRAPH_SERIES_COLORS[ci].blue == cfg_color.blue) {
-                    row.color_idx = ci;
-                    break;
-                }
-            }
+            const int slot = temp_graph_series_index(cfg_color);
+            row.color_idx = slot >= 0 ? slot : static_cast<int>(i) % kTempGraphPaletteSize;
         } else {
-            row.color_idx = static_cast<int>(i) % TEMP_GRAPH_PALETTE_SIZE;
+            row.color_idx = static_cast<int>(i) % kTempGraphPaletteSize;
         }
 
-        // Build the row container: [color swatch] [name label] [spacer] [switch]
-        lv_obj_t* row_obj = lv_obj_create(list);
-        lv_obj_set_size(row_obj, LV_PCT(100), LV_SIZE_CONTENT);
-        lv_obj_set_flex_flow(row_obj, LV_FLEX_FLOW_ROW);
-        lv_obj_set_flex_align(row_obj, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-                              LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_ver(row_obj, theme_manager_get_spacing("space_xs"), 0);
-        lv_obj_set_style_pad_gap(row_obj, theme_manager_get_spacing("space_md"), 0);
-
-        // Color swatch — small colored square, clickable to cycle
-        lv_obj_t* swatch = lv_obj_create(row_obj);
-        lv_obj_set_size(swatch, 24, 24);
-        lv_obj_set_style_radius(swatch, 4, 0);
-        lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(
-            swatch, TEMP_GRAPH_SERIES_COLORS[row.color_idx % TEMP_GRAPH_PALETTE_SIZE], 0);
-        lv_obj_set_style_border_width(swatch, 0, 0);
-        lv_obj_add_flag(swatch, LV_OBJ_FLAG_CLICKABLE);
-        row.swatch = swatch;
-
-        // Store row index in user data for the click callback
-        lv_obj_set_user_data(swatch, reinterpret_cast<void*>(static_cast<uintptr_t>(rows_.size())));
-        lv_obj_add_event_cb(swatch, color_swatch_clicked, LV_EVENT_CLICKED, this);
-
-        // Sensor name label
-        lv_obj_t* label = lv_label_create(row_obj);
-        lv_label_set_text(label, row.display.c_str());
-        lv_obj_set_flex_grow(label, 1);
-        lv_obj_set_style_text_color(label, lv_color_white(), 0);
-
-        // Toggle switch
-        lv_obj_t* sw = lv_switch_create(row_obj);
-        lv_obj_set_size(sw, 44, 24);
-        if (row.enabled) {
-            lv_obj_add_state(sw, LV_STATE_CHECKED);
-        }
-        row.sw = sw;
-
+        enabled.push_back(helix::json_util::safe_bool(entry, "enabled", true));
         rows_.push_back(std::move(row));
     }
+
+    s_cfg_name.ensure_size(rows_.size());
+    s_cfg_color.ensure_size(rows_.size());
+    s_cfg_on.ensure_size(rows_.size());
+    s_cfg_nozzle.ensure_size(rows_.size());
+    for (size_t i = 0; i < rows_.size(); ++i) {
+        s_cfg_nozzle.set_int(i, is_extruder_name(rows_[i].name) ? 1 : 0);
+        s_cfg_name.set_string(i, rows_[i].display);
+        s_cfg_color.set_color(i, series_rgb(rows_[i].color_idx));
+        s_cfg_on.set_int(i, enabled[i] ? 1 : 0);
+    }
+    // The count goes last: it drives the XML <repeat>, whose rows read the
+    // other subjects as they are created.
+    lv_subject_set_int(&s_cfg_count_subject, static_cast<int>(rows_.size()));
 }
 
-void TempGraphWidget::TempGraphConfigModal::color_swatch_clicked(lv_event_t* e) {
-    auto* modal = static_cast<TempGraphConfigModal*>(lv_event_get_user_data(e));
-    auto* swatch = static_cast<lv_obj_t*>(lv_event_get_target(e));
-    auto idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(lv_obj_get_user_data(swatch)));
-
-    if (!modal || idx >= modal->rows_.size())
+void TempGraphWidget::TempGraphConfigModal::cycle_color(size_t idx) {
+    if (idx >= rows_.size())
         return;
-
-    auto& row = modal->rows_[idx];
-    row.color_idx = (row.color_idx + 1) % TEMP_GRAPH_PALETTE_SIZE;
-    lv_obj_set_style_bg_color(swatch,
-                              TEMP_GRAPH_SERIES_COLORS[row.color_idx % TEMP_GRAPH_PALETTE_SIZE], 0);
+    auto& row = rows_[idx];
+    row.color_idx = (row.color_idx + 1) % kTempGraphPaletteSize;
+    s_cfg_color.set_color(idx, series_rgb(row.color_idx));
 
     spdlog::debug("[TempGraphConfigModal] Cycled '{}' to color index {}", row.name, row.color_idx);
 }
 
-// ============================================================================
+void TempGraphWidget::TempGraphConfigModal::set_series_on(size_t idx, bool on) {
+    if (idx < rows_.size())
+        s_cfg_on.set_int(idx, on ? 1 : 0);
+}
+
+void TempGraphWidget::TempGraphConfigModal::set_follow(bool on) {
+    lv_subject_set_int(&s_cfg_follow_subject, on ? 1 : 0);
+}
+
+void TempGraphWidget::TempGraphConfigModal::set_follow_tool(bool on) {
+    lv_subject_set_int(&s_cfg_follow_tool_subject, on ? 1 : 0);
+}
+
+void TempGraphWidget::config_swatch_cb(lv_event_t* e) {
+    // XML event user_data is the row's index as a string.
+    const char* index = static_cast<const char*>(lv_event_get_user_data(e));
+    if (auto* modal = Modal::from_event<TempGraphConfigModal>(e); modal && index)
+        modal->cycle_color(static_cast<size_t>(std::atoi(index)));
+}
+
+void TempGraphWidget::config_series_switch_cb(lv_event_t* e) {
+    const char* index = static_cast<const char*>(lv_event_get_user_data(e));
+    auto* sw = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+    if (auto* modal = Modal::from_event<TempGraphConfigModal>(e); modal && index && sw) {
+        modal->set_series_on(static_cast<size_t>(std::atoi(index)),
+                             lv_obj_has_state(sw, LV_STATE_CHECKED));
+    }
+}
+
+void TempGraphWidget::config_follow_switch_cb(lv_event_t* e) {
+    auto* sw = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+    if (auto* modal = Modal::from_event<TempGraphConfigModal>(e); modal && sw)
+        modal->set_follow(lv_obj_has_state(sw, LV_STATE_CHECKED));
+}
+
+void TempGraphWidget::config_follow_tool_switch_cb(lv_event_t* e) {
+    auto* sw = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
+    if (auto* modal = Modal::from_event<TempGraphConfigModal>(e); modal && sw)
+        modal->set_follow_tool(lv_obj_has_state(sw, LV_STATE_CHECKED));
+}
+
 // Click callback
-// ============================================================================
 
 void TempGraphWidget::on_temp_graph_widget_clicked(lv_event_t* e) {
     auto* self = panel_widget_from_event<TempGraphWidget>(e);

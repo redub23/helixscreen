@@ -3,12 +3,14 @@
 
 #pragma once
 
-#include "ams_types.h"
 #include "color_utils.h"
+#include "filament_color_mode.h"
 #include "filament_display_name.h"
+#include "filament_variants.h" // FilamentFinish, filament_finish_of
 #include "lane_observation.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <optional>
 #include <string>
@@ -25,6 +27,37 @@
 // ============================================================================
 // Spoolman Data Types
 // ============================================================================
+
+/// Spoolman filament extra field that carries a pressure advance K. One per
+/// filament: K belongs to the material and the extruder, not to one spool.
+namespace helix {
+inline constexpr const char* kSpoolmanPaExtraKey = "pressure_advance";
+
+/// Spoolman filament extra field that names the OrcaSlicer preset the filament
+/// is (its `filament_id`, e.g. "OFDSrzZ8"). The convention spoolman-lane-sync
+/// and AFC read, and the one the Lane Status Surface draft names (§6).
+inline constexpr const char* kSpoolmanOrcaIdExtraKey = "orca_filament_id";
+
+/// True when @p id can go out as a lane's OrcaSlicer `filament_id`: one token of
+/// ASCII letters, digits, `_` and `-` with at least one letter. All digits is a
+/// Spoolman record id typed into the field, a space means a preset's display
+/// name, and a `GF` id is a Bambu catalog code that only Orca's Bambu agent
+/// translates: on the Moonraker path none of them matches a preset.
+inline bool is_usable_orca_filament_id(const std::string& id) {
+    bool has_letter = false;
+    for (const char c : id) {
+        const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+        if (!letter && !(c >= '0' && c <= '9') && c != '_' && c != '-') {
+            return false;
+        }
+        has_letter = has_letter || letter;
+    }
+    return has_letter && id.rfind("GF", 0) != 0;
+}
+
+// apply_spool_to_slot() writes a slot, out of line: its callers include ams_types.h.
+struct SlotInfo;
+} // namespace helix
 
 /**
  * @brief Vendor information from Spoolman
@@ -57,16 +90,17 @@ struct FilamentInfo {
     /// Spoolman has no colour-name field, only `color_hex`. Anything needing a
     /// human colour label derives it from the hex (`helix::describe_color`).
     std::string filament_name;
-    std::string color_hex;         ///< Hex color code (e.g., "#1A1A2E")
-    std::string multi_color_hexes; ///< Comma-separated colours of a multi-colour filament
-    float density = 0;             ///< Material density (g/cm³)
-    float diameter = 1.75f;        ///< Filament diameter in mm
-    float weight = 0;              ///< Net weight per spool (g)
-    float spool_weight = 0;        ///< Empty spool weight (g)
-    int nozzle_temp_min = 0;       ///< Minimum nozzle temperature
-    int nozzle_temp_max = 0;       ///< Maximum nozzle temperature
-    int bed_temp_min = 0;          ///< Minimum bed temperature
-    int bed_temp_max = 0;          ///< Maximum bed temperature
+    std::string color_hex;             ///< Hex color code (e.g., "#1A1A2E")
+    std::string multi_color_hexes;     ///< Comma-separated colours of a multi-colour filament
+    std::string multi_color_direction; ///< "longitudinal" or "coaxial", empty for one color
+    float density = 0;                 ///< Material density (g/cm³)
+    float diameter = 1.75f;            ///< Filament diameter in mm
+    float weight = 0;                  ///< Net weight per spool (g)
+    float spool_weight = 0;            ///< Empty spool weight (g)
+    int nozzle_temp_min = 0;           ///< Minimum nozzle temperature
+    int nozzle_temp_max = 0;           ///< Maximum nozzle temperature
+    int bed_temp_min = 0;              ///< Minimum bed temperature
+    int bed_temp_max = 0;              ///< Maximum bed temperature
 
     /**
      * @brief Get display name combining vendor, filament name, and material
@@ -100,11 +134,15 @@ struct SpoolInfo {
     std::string color_hex;         ///< Hex color code (e.g., "#1A1A2E")
     std::string multi_color_hexes; ///< Comma-separated hex codes for multi-color filaments
                                    ///< (e.g., "#D4AF37,#C0C0C0,#B87333" for gold/silver/copper)
+    /// Spoolman's multi_color_direction: "longitudinal" or "coaxial", empty for one color.
+    std::string multi_color_direction;
     double remaining_weight_g = 0; ///< Remaining filament weight in grams
     double remaining_length_m = 0; ///< Remaining filament length in meters
     double spool_weight_g = 0;     ///< Empty spool weight in grams
     double initial_weight_g = 0;   ///< Initial filament weight when new
     double price = 0;              ///< Spool price (user currency)
+    double filament_price = 0;     ///< The filament's price, which Spoolman uses when the
+                                   ///< spool has none of its own
     std::string lot_nr;            ///< Lot/batch number
     std::string location;          ///< Physical storage location (max 64 chars)
     std::string comment;           ///< User notes/comment
@@ -118,6 +156,15 @@ struct SpoolInfo {
     int bed_temp_min = 0;
     int bed_temp_max = 0;
     int bed_temp_recommended = 0;
+
+    /// Pressure advance K saved on the filament (extra field
+    /// kSpoolmanPaExtraKey), nullopt when none is saved.
+    std::optional<float> pressure_advance;
+
+    /// OrcaSlicer preset id saved on the filament (extra field
+    /// kSpoolmanOrcaIdExtraKey), empty when none is saved or the saved one is
+    /// not usable (is_usable_orca_filament_id).
+    std::string orca_filament_id;
 
     /**
      * @brief Get remaining percentage
@@ -146,6 +193,15 @@ struct SpoolInfo {
         return !multi_color_hexes.empty();
     }
 
+    /// A clear or see-through filament: its color_hex, or any of its
+    /// multi_color_hexes, carries an alpha below FF.
+    [[nodiscard]] bool is_translucent() const;
+
+    /// What this spool cost: its own price, else its filament's, else 0.
+    [[nodiscard]] double effective_price() const {
+        return price > 0 ? price : filament_price;
+    }
+
     /**
      * @brief Get display name combining vendor, filament name, and material
      *
@@ -157,6 +213,12 @@ struct SpoolInfo {
     [[nodiscard]] std::string display_name() const {
         std::string name = helix::compose_filament_label(vendor, filament_name, material);
         return name.empty() ? "Unknown Spool" : name;
+    }
+
+    /// The surface finish the material or filament name announces (silk, ...).
+    [[nodiscard]] helix::FilamentFinish finish() const {
+        const helix::FilamentFinish f = helix::filament_finish_of(material);
+        return f != helix::FilamentFinish::None ? f : helix::filament_finish_of(filament_name);
     }
 };
 
@@ -214,7 +276,7 @@ std::vector<SpoolInfo> filter_spools(const std::vector<SpoolInfo>& spools, const
 
 /// Sentinel recency key for a spool carrying no parseable timestamp at all.
 /// Sorts below every dated spool.
-constexpr int64_t SPOOL_RECENCY_NONE = INT64_MIN;
+constexpr int64_t kSpoolRecencyNone = INT64_MIN;
 
 /**
  * @brief Parse a Spoolman ISO 8601 timestamp to epoch seconds
@@ -241,7 +303,7 @@ std::optional<int64_t> parse_spool_timestamp(const std::string& ts);
  * never-used spool competes on its registration date and can outrank a spool
  * that was used a while ago. Never-used spools are NOT banished below used ones.
  *
- * @return Epoch seconds of the later timestamp, or SPOOL_RECENCY_NONE if the
+ * @return Epoch seconds of the later timestamp, or kSpoolRecencyNone if the
  *         spool has neither a parseable last_used nor a parseable registered.
  */
 int64_t spool_recency_key(const SpoolInfo& spool);
@@ -256,9 +318,71 @@ int64_t spool_recency_key(const SpoolInfo& spool);
  */
 void sort_spools_by_recency(std::vector<SpoolInfo>& spools);
 
+/**
+ * @brief The material families of @p spools, in the list's own order
+ *
+ * The recents source for the spool editor's Material row. The input is the
+ * recency-sorted spool list the Spoolman API returns (sort_spools_by_recency()
+ * applied in the API layer), so first appearance IS most-recent-first; families
+ * dedupe case-insensitively keeping the first spelling. Empty materials are
+ * skipped. Pure: no fetch, no clock.
+ */
+// NAMESPACE_OK: sits beside sort_spools_by_recency at file scope
+std::vector<std::string> recent_material_families(const std::vector<SpoolInfo>& spools);
+
+/**
+ * @brief The brands of @p spools, in the list's own order — see
+ * recent_material_families().
+ */
+// NAMESPACE_OK: sits beside sort_spools_by_recency at file scope
+std::vector<std::string> recent_brands(const std::vector<SpoolInfo>& spools);
+
+namespace helix {
+/// A spool price as its edit field shows it: two decimals, blank for none
+/// (zero or the negative "unknown" sentinel).
+inline std::string format_spool_price(double price) {
+    if (price <= 0) {
+        return {};
+    }
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%.2f", price);
+    return buf;
+}
+
+/**
+ * @brief A price for display, in Spoolman's configured currency
+ *
+ * @p currency is an ISO 4217 code ("EUR", "USD"). Codes with a symbol the
+ * screen's fonts carry get the symbol in front ("$24.99", "€24.99"); any other
+ * code follows the amount ("24.99 CHF"). Yen and won take no decimals. Empty
+ * for no price (zero or negative) unless @p zero_is_amount, which shows zero
+ * as an amount (a cost so far at the start of a print), and the bare amount
+ * when no currency is known.
+ */
+std::string format_price_with_currency(double price, const std::string& currency,
+                                       bool zero_is_amount = false);
+} // namespace helix
+
 // ============================================================================
 // SpoolInfo → SlotInfo Conversion
 // ============================================================================
+
+// Spoolman keeps an 8-digit RRGGBBAA color as written.
+inline bool SpoolInfo::is_translucent() const {
+    if (helix::hex_color_is_translucent(color_hex)) {
+        return true;
+    }
+    size_t start = 0;
+    while (start < multi_color_hexes.size()) {
+        const size_t comma = multi_color_hexes.find(',', start);
+        const size_t end = comma == std::string::npos ? multi_color_hexes.size() : comma;
+        if (helix::hex_color_is_translucent(multi_color_hexes.substr(start, end - start))) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
 
 namespace helix::ams {
 
@@ -273,7 +397,9 @@ namespace helix::ams {
  * A field the record leaves empty or zero is not observed. A spool with no
  * vendor says nothing about a lane's brand, which is a different statement
  * from the brand being blank, so a weaker source's brand is left to stand. The
- * colour is observed only when the hex parses.
+ * colour is observed only when the hex parses. The Orca preset id is the
+ * exception: a linked record states it always, empty meaning "none", so an id
+ * the user removes in Spoolman leaves the lane instead of outliving the link.
  *
  * Identity only: an unknown weight needs a different answer on a slot, which
  * has no "not observed", than on a lane, which does.
@@ -288,6 +414,9 @@ inline helix::ams::Observation spool_identity_observation(const SpoolInfo& spool
     }
     if (spool.vendor_id > 0) {
         stated.spoolman_vendor_id = spool.vendor_id;
+    }
+    if (spool.id > 0) {
+        stated.spoolman_orca_filament_id = spool.orca_filament_id;
     }
     if (!spool.vendor.empty()) {
         stated.brand = spool.vendor;
@@ -312,6 +441,25 @@ inline helix::ams::Observation spool_identity_observation(const SpoolInfo& spool
             stated.color_rgb = rgb;
         }
     }
+    // A linked spool states its colors always: a list for a multi-color
+    // filament (whose first color is its color when Spoolman keeps no
+    // color_hex for it), empty for one color, so a list the user removes in
+    // Spoolman leaves the lane.
+    if (spool.id > 0) {
+        stated.translucent = spool.is_translucent();
+        stated.multi_color_hexes = spool.multi_color_hexes;
+        stated.color_mode = spool.multi_color_hexes.empty()
+                                ? std::string{}
+                                : helix::color_mode::normalize(spool.multi_color_direction);
+        if (!stated.color_rgb && !spool.multi_color_hexes.empty()) {
+            const std::string first =
+                spool.multi_color_hexes.substr(0, spool.multi_color_hexes.find(','));
+            uint32_t rgb = 0;
+            if (helix::parse_hex_color(first.c_str(), rgb)) {
+                stated.color_rgb = rgb;
+            }
+        }
+    }
     return stated;
 }
 
@@ -332,41 +480,7 @@ inline helix::ams::Observation spool_identity_observation(const SpoolInfo& spool
  * @param info Target SlotInfo to populate
  * @param spool Source SpoolInfo from Spoolman
  */
-inline void apply_spool_to_slot(helix::SlotInfo& info, const SpoolInfo& spool) {
-    // A link replaces the slot's identity whole, so a field the spool does not
-    // state lands blank rather than leaving the previous spool's value behind.
-    const helix::ams::Observation stated = helix::ams::spool_identity_observation(spool);
-    info.spoolman_id = stated.spoolman_id.value_or(0);
-    info.spoolman_filament_id = spool.filament_id;
-    info.spoolman_vendor_id = stated.spoolman_vendor_id.value_or(0);
-    info.material = stated.material.value_or(std::string{});
-    info.brand = stated.brand.value_or(std::string{});
-    info.spool_name = stated.spool_name.value_or(std::string{});
-    info.multi_color_hexes = spool.multi_color_hexes;
-    info.remaining_weight_g = static_cast<float>(spool.remaining_weight_g);
-    info.total_weight_g = static_cast<float>(spool.initial_weight_g);
-    info.nozzle_temp_min = spool.nozzle_temp_min;
-    info.nozzle_temp_max = spool.nozzle_temp_max;
-    info.bed_temp = spool.bed_temp_recommended;
-
-    // A Spoolman spool record has no colour-name field, so there is nothing
-    // truthful to put in SlotInfo::color_name — the field docs/specs/filament_slots.md
-    // defines as "human-readable COLOUR label, distinct from the `color` hex" and
-    // publishes to the lane_data namespace that OrcaSlicer and Happy Hare read.
-    // Deriving one from the hex would freeze a value that is recomputable for
-    // free from the `color` we already publish, and that goes stale the moment
-    // an override changes the hex; the display path already calls
-    // helix::get_color_name_from_hex() as its own fallback.
-    //
-    // Blank is therefore the answer, but only when Spoolman actually replaces
-    // the colour: an existing user-entered colour label describes the colour it
-    // was entered against, so it survives a link that carries no colour and is
-    // dropped by one that does.
-    if (stated.color_rgb.has_value()) {
-        info.color_rgb = *stated.color_rgb;
-        info.color_name.clear();
-    }
-}
+void apply_spool_to_slot(helix::SlotInfo& info, const SpoolInfo& spool);
 
 // ============================================================================
 // Spoolman Callback Types

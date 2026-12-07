@@ -3,6 +3,7 @@
 
 #include "keypad_input.h"
 
+#include <cmath>
 #include <cstring>
 #include <string>
 
@@ -315,4 +316,179 @@ TEST_CASE("KeypadInput can refuse the decimal point entirely", "[keypad]") {
         permissive.append_digit(2);
         CHECK(permissive.append_dot());
     }
+}
+
+TEST_CASE("KeypadInput caps the digits after the decimal point", "[keypad]") {
+    KeypadInput in;
+    in.max_int_digits = 3;
+    in.max_total_digits = 4;
+    in.max_frac_digits = 1;
+    CHECK(in.append_digit(2));
+    CHECK(in.append_dot());
+    CHECK(in.append_digit(5));
+    CHECK_FALSE(in.append_digit(5));
+    CHECK(std::string(in.buf) == "2.5");
+    // Integer digits before the point are not counted against the fraction cap.
+    in.clear();
+    for (int d : {1, 2, 3})
+        CHECK(in.append_digit(d));
+    CHECK(in.append_dot());
+    CHECK(in.append_digit(4));
+    CHECK(std::string(in.buf) == "123.4");
+}
+
+TEST_CASE("KeypadInput sign toggle", "[keypad]") {
+    KeypadInput kp;
+    kp.allow_sign = true;
+
+    SECTION("refused on a field that takes no sign") {
+        KeypadInput plain;
+        CHECK_FALSE(plain.toggle_sign());
+        plain.append_digit(5);
+        CHECK_FALSE(plain.toggle_sign());
+        CHECK(std::string(plain.buf) == "5");
+    }
+
+    SECTION("an empty draft takes the sign first, then digits") {
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "-");
+        CHECK(kp.value() == 0.0f);
+        CHECK_FALSE(std::signbit(kp.value()));
+        REQUIRE(kp.append_digit(5));
+        CHECK(std::string(kp.buf) == "-5");
+        CHECK(kp.value() == Catch::Approx(-5.0f));
+    }
+
+    SECTION("a typed value flips and flips back without doubling the sign") {
+        kp.append_digit(1);
+        kp.append_digit(2);
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "-12");
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "12");
+        REQUIRE(kp.toggle_sign());
+        REQUIRE(kp.toggle_sign());
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "-12");
+        CHECK(kp.value() == Catch::Approx(-12.0f));
+    }
+
+    SECTION("decimals keep their caps under a sign") {
+        kp.max_frac_digits = 2;
+        kp.append_digit(1);
+        kp.append_dot();
+        kp.append_digit(2);
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "-1.2");
+        REQUIRE(kp.append_digit(5));
+        CHECK_FALSE(kp.append_digit(9));
+        CHECK(std::string(kp.buf) == "-1.25");
+        CHECK(kp.value() == Catch::Approx(-1.25f));
+    }
+
+    SECTION("the sign is not a digit: a full integer part still flips") {
+        for (int d : {1, 2, 3})
+            kp.append_digit(d);
+        REQUIRE(kp.toggle_sign());
+        CHECK(std::string(kp.buf) == "-123");
+        CHECK_FALSE(kp.append_digit(4));
+        CHECK(std::string(kp.buf) == "-123");
+    }
+
+    SECTION("a sign that would not fit the buffer is refused") {
+        kp.max_int_digits = static_cast<int>(KeypadInput::BUF_SIZE) - 1;
+        for (size_t i = 0; i < KeypadInput::BUF_SIZE - 1; ++i)
+            REQUIRE(kp.append_digit(9));
+        CHECK_FALSE(kp.toggle_sign());
+        CHECK(kp.buf[0] == '9');
+    }
+
+    SECTION("backspace removes a lone sign") {
+        kp.toggle_sign();
+        REQUIRE(kp.backspace());
+        CHECK(std::string(kp.buf) == "");
+    }
+
+    SECTION("negative zero reads as zero") {
+        kp.toggle_sign();
+        kp.append_digit(0);
+        kp.append_dot();
+        CHECK(kp.value() == 0.0f);
+        CHECK_FALSE(std::signbit(kp.value()));
+    }
+}
+
+namespace {
+/// Types @p keys into @p kp ('.' for the dot key); false at the first key refused.
+bool type_keys(KeypadInput& kp, const char* keys) {
+    for (const char* k = keys; *k; ++k) {
+        const bool ok = *k == '.' ? kp.append_dot() : kp.append_digit(*k - '0');
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+TEST_CASE("KeypadInput Ipv4 mode types a dotted quad", "[keypad][ipv4]") {
+    KeypadInput kp;
+    kp.mode = KeypadInput::Mode::Ipv4;
+
+    REQUIRE(type_keys(kp, "192.168.1.50"));
+    CHECK(std::string(kp.text()) == "192.168.1.50");
+    CHECK_FALSE(kp.append_dot()); // a fourth dot
+    kp.allow_sign = true;
+    CHECK_FALSE(kp.toggle_sign());
+
+    SECTION("an octet stops at three digits") {
+        kp.clear();
+        REQUIRE(type_keys(kp, "001"));
+        CHECK_FALSE(kp.append_digit(1));
+    }
+    SECTION("a dot needs an octet before it") {
+        kp.clear();
+        CHECK_FALSE(kp.append_dot());
+        REQUIRE(type_keys(kp, "10."));
+        CHECK_FALSE(kp.append_dot());
+        CHECK(std::string(kp.text()) == "10.");
+    }
+    SECTION("an octet stops at 255") {
+        kp.clear();
+        REQUIRE(type_keys(kp, "25"));
+        CHECK_FALSE(kp.append_digit(6));
+        CHECK(kp.append_digit(5));
+        REQUIRE(type_keys(kp, ".26"));
+        CHECK_FALSE(kp.append_digit(0));
+        CHECK(std::string(kp.text()) == "255.26");
+    }
+    SECTION("backspace across a dot resumes the octet before it") {
+        kp.clear();
+        REQUIRE(type_keys(kp, "10.0."));
+        CHECK((kp.backspace() && kp.backspace() && std::string(kp.text()) == "10."));
+        CHECK(kp.backspace());
+        CHECK(kp.append_digit(0));
+        CHECK(std::string(kp.text()) == "100");
+        CHECK_FALSE(kp.append_digit(0)); // "1000" is no octet
+    }
+}
+
+TEST_CASE("KeypadInput Number mode ignores the Ipv4 rules", "[keypad][ipv4]") {
+    KeypadInput kp;
+    kp.max_int_digits = 5;
+    REQUIRE(type_keys(kp, "9999"));     // no 255 cap, no three-digit octet
+    CHECK_FALSE(type_keys(kp, ".5.5")); // one dot only
+    CHECK(std::string(kp.text()) == "9999.5");
+}
+
+TEST_CASE("KeypadInput types a whole value key by key", "[keypad]") {
+    KeypadInput kp;
+    REQUIRE(type_keys(kp, "7"));
+    CHECK(kp.type("12.5"));
+    CHECK(std::string(kp.text()) == "12.5");
+    kp.max_int_digits = 2;
+    CHECK_FALSE(kp.type("500")); // a refused key leaves the draft empty
+    CHECK(std::string(kp.text()).empty());
+    kp.allow_sign = true;
+    CHECK(kp.type("-3"));
+    CHECK(kp.value() == -3.0f);
 }

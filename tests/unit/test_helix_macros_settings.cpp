@@ -15,17 +15,17 @@
 
 #include "ui_modal.h"
 #include "ui_panel_advanced.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/advanced_panel_test_access.h"
 #include "../test_helpers/printer_state_test_access.h"
 #include "app_globals.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
-#include "static_panel_registry.h"
 
 #include <algorithm>
 #include <string>
@@ -37,7 +37,7 @@ using helix::ui::UpdateQueue;
 
 namespace {
 
-const char* PRINTER_CFG = "[stepper_x]\nstep_pin: PF0\n";
+const char* kPrinterCfg = "[stepper_x]\nstep_pin: PF0\n";
 
 /// Discovery snapshots that parse a real objects list (so the status is an
 /// observation, not UNKNOWN).
@@ -63,7 +63,7 @@ struct MacrosSettingsFixture : LVGLUITestFixture {
         // reads another test's leftovers.
         helix::PrinterStateTestAccess::reset(state());
         state().init_subjects(true);
-        api_.set_config_files({{"printer.cfg", PRINTER_CFG}});
+        api_.set_config_files({{"printer.cfg", kPrinterCfg}});
         AdvancedPanelTestAccess::wire_macro_observer(panel);
     }
 
@@ -88,9 +88,7 @@ struct MacrosSettingsFixture : LVGLUITestFixture {
 
     /// A drained step can queue the next one; pump until quiet.
     void settle() {
-        for (int i = 0; i < 12; ++i) {
-            UpdateQueue::instance().drain();
-        }
+        UpdateQueue::instance().drain_until_empty(12);
     }
 
     void tap_install_row() {
@@ -138,10 +136,12 @@ TEST_CASE_METHOD(MacrosSettingsFixture, "helix_macros_status maps every discover
     state().set_hardware(discovery_with({"gcode_macro START_PRINT", "bed_mesh"}));
     REQUIRE(macros_status() == static_cast<int>(S::NotInstalled));
 
-    state().set_hardware(discovery_with(
-        {"gcode_macro HELIX_READY", "gcode_macro HELIX_ENDED", "gcode_macro HELIX_RESET",
-         "gcode_macro HELIX_START_PRINT", "gcode_macro HELIX_CLEAN_NOZZLE",
-         "gcode_macro HELIX_BED_MESH_IF_NEEDED", "gcode_macro HELIX_UNLOAD_FILAMENT"}));
+    state().set_hardware(
+        discovery_with({"gcode_macro HELIX_READY", "gcode_macro HELIX_ENDED",
+                        "gcode_macro HELIX_RESET", "gcode_macro HELIX_START_PRINT",
+                        "gcode_macro HELIX_CLEAN_NOZZLE", "gcode_macro HELIX_BED_MESH_IF_NEEDED",
+                        "gcode_macro HELIX_UNLOAD_FILAMENT", "gcode_macro _HELIX_PLAN",
+                        "gcode_macro HELIX_MATERIAL_OFFSET", "gcode_macro _HELIX_MATERIAL_PA"}));
     REQUIRE(macros_status() == static_cast<int>(S::Installed));
 
     state().set_hardware(
@@ -185,7 +185,8 @@ TEST_CASE_METHOD(MacrosSettingsFixture,
     state().set_hardware(
         discovery_with({"gcode_macro HELIX_READY", "gcode_macro HELIX_START_PRINT",
                         "gcode_macro HELIX_CLEAN_NOZZLE", "gcode_macro HELIX_BED_MESH_IF_NEEDED",
-                        "gcode_macro HELIX_UNLOAD_FILAMENT"}));
+                        "gcode_macro HELIX_UNLOAD_FILAMENT", "gcode_macro _HELIX_PLAN",
+                        "gcode_macro HELIX_MATERIAL_OFFSET", "gcode_macro _HELIX_MATERIAL_PA"}));
     REQUIRE(macros_status() == static_cast<int>(S::Installed));
 
     // Pending set while the macros are active never masks the truth.
@@ -411,7 +412,7 @@ TEST_CASE_METHOD(MacrosSettingsFixture, "helper macro rows follow helix_macros_s
     REQUIRE(installed_row != nullptr);
     REQUIRE(pending_row != nullptr);
 
-    auto hidden = [](lv_obj_t* o) { return lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN); };
+    auto hidden = [](lv_obj_t* o) { return lv_obj_is_hidden(o); };
     lv_subject_t* status = state().plugin_status_state().get_helix_macros_status_subject();
 
     // UNKNOWN: everything hidden - no install button on a vacuum.

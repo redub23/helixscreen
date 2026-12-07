@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "detection_manager.h"
 
+#include "core/static_subject_registry.h"
 #include "helix/xml/scoped_subject_registry.h"
 #include "i_moonraker_client.h"
+#include "json_utils.h"
+#include "non_filament_pause.h"
+#include "notice.h"
 #include "settings_manager.h"
-#include "u1_stock_detection_source.h"
 
+#include <spdlog/fmt/fmt.h>
 #include <spdlog/spdlog.h>
 
 #include "hv/json.hpp"
@@ -21,21 +25,151 @@ void DetectionManager::ensure_availability_subject() {
     if (availability_subject_ready_) {
         return;
     }
-    lv_subject_init_int(&detection_available_subject_, any_available() ? 1 : 0);
-    helix::xml::register_subject_in_current_scope("detection_available",
-                                                  &detection_available_subject_);
-    lv_subject_init_int(&detection_pause_applicable_subject_, any_pause_applicable() ? 1 : 0);
-    helix::xml::register_subject_in_current_scope("detection_pause_applicable",
-                                                  &detection_pause_applicable_subject_);
+    UI_MANAGED_SUBJECT_INT(detection_available_subject_, any_available() ? 1 : 0,
+                           "detection_available", subjects_);
+    UI_MANAGED_SUBJECT_INT(detection_pause_applicable_subject_, any_pause_applicable() ? 1 : 0,
+                           "detection_pause_applicable", subjects_);
+    UI_MANAGED_SUBJECT_INT(bed_check_available_subject_, bed_check_source() ? 1 : 0,
+                           "detection_bed_check_available", subjects_);
+    // The firmware's default until the printer answers.
+    UI_MANAGED_SUBJECT_INT(bed_check_enabled_subject_, 1, "detection_bed_check_enabled", subjects_);
+    UI_MANAGED_SUBJECT_INT(bed_check_switchable_subject_, 1, "detection_bed_check_switchable",
+                           subjects_);
     availability_subject_ready_ = true;
+    // Bound only by XML and written only here, so a printer switch leaves them up.
+    StaticSubjectRegistry::instance().register_deinit(
+        "DetectionManager",
+        [this] {
+            subjects_.deinit_all();
+            availability_subject_ready_ = false;
+        },
+        StaticSubjectRegistry::Lifetime::Process);
 }
 
 void DetectionManager::update_availability() {
     if (availability_subject_ready_) {
         lv_subject_set_int(&detection_available_subject_, any_available() ? 1 : 0);
         lv_subject_set_int(&detection_pause_applicable_subject_, any_pause_applicable() ? 1 : 0);
+        lv_subject_set_int(&bed_check_available_subject_, bed_check_source() ? 1 : 0);
     }
     maybe_seed_settings();
+}
+
+DetectionSource* DetectionManager::bed_check_source() const {
+    for (const auto& src : sources_) {
+        if (src && src->available() && src->has_bed_check()) {
+            return src.get();
+        }
+    }
+    return nullptr;
+}
+
+void DetectionManager::refresh_bed_check() {
+    DetectionSource* src = bed_check_source();
+    if (!src) {
+        return;
+    }
+    src->read_bed_check(lifetime_.bg_cb(
+        "DetectionManager::on_bed_check_read",
+        [this](std::optional<DetectionSource::BedCheckState> state) {
+            if (!state || !availability_subject_ready_) {
+                return;
+            }
+            // With the module off, the check is off and its own switch does nothing.
+            lv_subject_set_int(&bed_check_enabled_subject_,
+                               state->enabled && state->module_enabled ? 1 : 0);
+            lv_subject_set_int(&bed_check_switchable_subject_, state->module_enabled ? 1 : 0);
+        }));
+}
+
+bool DetectionManager::set_bed_check_enabled(bool enabled, std::function<void()> on_accepted) {
+    DetectionSource* src = bed_check_source();
+    if (!src) {
+        spdlog::warn("DetectionManager: no bed check to switch");
+        return false;
+    }
+    const int before = lv_subject_get_int(&bed_check_enabled_subject_);
+    lv_subject_set_int(&bed_check_enabled_subject_, enabled ? 1 : 0);
+    spdlog::info("DetectionManager: bed check -> {}", enabled ? "on" : "off");
+    src->set_bed_check(
+        enabled,
+        lifetime_.bg_cb("DetectionManager::on_bed_check_set",
+                        [this, before, on_accepted](bool accepted, const std::string& refusal) {
+                            if (accepted) {
+                                if (on_accepted) {
+                                    on_accepted();
+                                }
+                                return;
+                            }
+                            lv_subject_set_int(&bed_check_enabled_subject_, before);
+                            show_bed_check_refusal(refusal);
+                        }));
+    return true;
+}
+
+void DetectionManager::set_detection_enabled(bool enabled) {
+    SettingsManager::instance().set_detection_enabled(enabled);
+    // The user has now chosen, so a later connect never adopts the printer's value.
+    SettingsManager::instance().mark_detection_switch_adopted();
+    spdlog::info("DetectionManager: detection -> {}", enabled ? "on" : "off");
+    for (const auto& src : sources_) {
+        if (src && src->available()) {
+            src->apply_detection_enabled(enabled);
+        }
+    }
+}
+
+void DetectionManager::reconcile_detection_enabled() {
+    for (const auto& src : sources_) {
+        if (!src || !src->available()) {
+            continue;
+        }
+        // sources_ only shrinks in reset_for_test(), which invalidates
+        // lifetime_ first, so the pointer is live whenever the body runs.
+        DetectionSource* raw = src.get();
+        raw->read_detection_enabled(lifetime_.bg_cb(
+            "DetectionManager::on_detection_enabled_read", [raw](std::optional<bool> printer_on) {
+                if (!printer_on || !raw->available()) {
+                    return;
+                }
+                SettingsManager& sm = SettingsManager::instance();
+                // The first read takes the printer's word: a switch turned off
+                // on the printer before HelixScreen followed it stays off.
+                if (!sm.is_detection_switch_adopted()) {
+                    sm.set_detection_enabled(*printer_on);
+                    sm.mark_detection_switch_adopted();
+                    spdlog::info("DetectionManager: adopted '{}' detection {} from the printer",
+                                 raw->id(), *printer_on ? "on" : "off");
+                    return;
+                }
+                // Read now, not when asked: a toggle made while the query was
+                // out has already been sent and must not be undone.
+                const bool wanted = sm.get_detection_enabled();
+                if (*printer_on == wanted) {
+                    return;
+                }
+                spdlog::info("DetectionManager: '{}' detection is {} on the printer; setting {}",
+                             raw->id(), *printer_on ? "on" : "off", wanted ? "on" : "off");
+                raw->apply_detection_enabled(wanted);
+            }));
+    }
+}
+
+void DetectionManager::show_bed_check_refusal(const std::string& refusal) {
+    const std::string text =
+        refusal.empty()
+            ? std::string(lv_tr("The printer did not change its bed check"))
+            : fmt::format(lv_tr("The printer did not change its bed check: {}"), refusal);
+    publish_notice({NoticeSeverity::ERROR, text, 6000});
+}
+
+bool DetectionManager::pause_explained_by_detection() const {
+    for (const auto& src : sources_) {
+        if (src && src->available() && src->explains_current_pause()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void DetectionManager::maybe_seed_settings() {
@@ -94,6 +228,7 @@ void DetectionManager::register_source(std::unique_ptr<DetectionSource> src) {
         policies_[id] = DetectionPolicy::DeferToSource;
     }
     sources_.push_back(std::move(src));
+    helix::non_filament_pause::set_explainer([this]() { return pause_explained_by_detection(); });
     ensure_availability_subject();
     update_availability();
     spdlog::debug("DetectionManager: registered source '{}'", id);
@@ -159,8 +294,15 @@ void DetectionManager::tune_source(const std::string& source_id) {
 }
 
 void DetectionManager::on_event(const DetectionEvent& e) {
+    if (e.already_paused) {
+        // The pause is this detection's, whatever the policy shows of it: a
+        // runout surface that answered it first stands down.
+        helix::non_filament_pause::announce();
+    }
     DetectionPolicy p = policy(e.source_id);
-    if (p == DetectionPolicy::Off) {
+    // A dirty bed stops a print the printer cannot resume: the user owes it a
+    // decision whatever the policy says about defects found mid-print.
+    if (p == DetectionPolicy::Off && e.kind != DetectionKind::DirtyBed) {
         spdlog::debug("DetectionManager: event from '{}' suppressed (policy Off)", e.source_id);
         return;
     }
@@ -171,31 +313,32 @@ void DetectionManager::on_event(const DetectionEvent& e) {
     }
 }
 
-// Scan a printer.objects.list "objects" array for the U1 "defect_detection" module.
-static bool objects_have_defect_detection(const json& objects) {
+// The object names out of a printer.objects.list "objects" array; anything
+// that is not an array of strings contributes nothing.
+static std::vector<std::string> object_names(const json& objects) {
+    std::vector<std::string> names;
     if (!objects.is_array()) {
-        return false;
+        return names;
     }
+    names.reserve(objects.size());
     for (const auto& obj : objects) {
-        if (obj.is_string() && obj.get<std::string>() == "defect_detection") {
-            return true;
+        if (obj.is_string()) {
+            names.push_back(obj.get<std::string>());
         }
     }
-    return false;
+    return names;
 }
 
-void DetectionManager::apply_capability(bool has_defect_detection) {
-    spdlog::info("DetectionManager: defect_detection capability = {}", has_defect_detection);
+void DetectionManager::apply_objects_list(const json& objects) {
+    const std::vector<std::string> names = object_names(objects);
     for (const auto& src : sources_) {
-        // id() is the source's unique registration key — one id names exactly
-        // one concrete DetectionSource — so the match already establishes the
-        // type and static_cast is equivalent to the dynamic_cast this replaces.
-        // Needed because the firmware builds -fno-rtti.
-        if (src && src->id() == U1StockSource::SOURCE_ID) {
-            static_cast<U1StockSource*>(src.get())->set_capable(has_defect_detection);
+        if (src) {
+            src->on_objects_listed(names);
         }
     }
     update_availability();
+    // After the seed, so a first connect compares against the seeded value.
+    reconcile_detection_enabled();
 }
 
 void DetectionManager::refresh_capabilities() {
@@ -217,15 +360,16 @@ void DetectionManager::refresh_capabilities() {
         "printer.objects.list", json::object(),
         lifetime_.bg_cb("DetectionManager::on_objects_list",
                         [this](const json& resp) {
-                            bool has = false;
-                            auto result_it = resp.find("result");
-                            if (result_it != resp.end() && result_it->is_object()) {
+                            json objects = json::array();
+                            auto* result_it = helix::json_util::find_object(resp, "result");
+                            if (result_it != nullptr) {
                                 auto objects_it = result_it->find("objects");
                                 if (objects_it != result_it->end()) {
-                                    has = objects_have_defect_detection(*objects_it);
+                                    objects = *objects_it;
                                 }
                             }
-                            apply_capability(has);
+                            apply_objects_list(objects);
+                            refresh_bed_check();
                         }),
         [](const MoonrakerError& err) {
             spdlog::warn("DetectionManager: capability probe failed: {}", err.message);
@@ -233,12 +377,12 @@ void DetectionManager::refresh_capabilities() {
 }
 
 bool DetectionManager::apply_objects_list_for_test(const nlohmann::json& objects) {
-    bool has = objects_have_defect_detection(objects);
-    apply_capability(has);
-    return has;
+    apply_objects_list(objects);
+    return any_available();
 }
 
 void DetectionManager::reset_for_test() {
+    helix::non_filament_pause::set_explainer(nullptr);
     sources_.clear();
     policies_.clear();
     presenter_ = nullptr;
@@ -251,7 +395,18 @@ void DetectionManager::reset_for_test() {
     if (availability_subject_ready_) {
         lv_subject_set_int(&detection_available_subject_, 0);
         lv_subject_set_int(&detection_pause_applicable_subject_, 0);
+        lv_subject_set_int(&bed_check_available_subject_, 0);
+        lv_subject_set_int(&bed_check_enabled_subject_, 1);
+        lv_subject_set_int(&bed_check_switchable_subject_, 1);
     }
+}
+
+void apply_detection_switch(bool enabled) {
+    DetectionManager::instance().set_detection_enabled(enabled);
+}
+
+void apply_bed_check_switch(bool enabled) {
+    DetectionManager::instance().set_bed_check_enabled(enabled);
 }
 
 } // namespace helix::detection

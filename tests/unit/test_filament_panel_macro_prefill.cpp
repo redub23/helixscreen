@@ -18,7 +18,6 @@
 
 #include "ui_ams_sidebar.h"
 #include "ui_panel_filament.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/filament_panel_macro_harness.h"
@@ -26,18 +25,20 @@
 #include "../test_helpers/lane_material_backend.h"
 #include "../test_helpers/load_filament_expression_default.h"
 #include "../test_helpers/macro_param_modal_test_access.h"
+#include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "core/data_root_resolver.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "filament_database.h"
 #include "filament_op_router.h"
 #include "filament_op_slot_resolver.h"
-#include "layout_manager.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "i_moonraker_api.h"
+#include "lvgl.h"
 #include "macro_param_cache.h"
 #include "macro_param_modal.h"
 #include "moonraker_api.h"
-#include "moonraker_client_mock.h"
 #include "post_op_cooldown_manager.h"
 #include "preset_materials.h"
 #include "printer_discovery.h"
@@ -63,33 +64,40 @@ using PrefillPanelHarness = helix::test::FilamentPanelMacroHarness;
 
 namespace {
 
+/// No purge macro on the printer: Purge takes the built-in fallback.
+void init_without_purge_macro() {
+    helix::PrinterDiscovery hardware;
+    hardware.parse_objects(nlohmann::json{"extruder"});
+    StandardMacros::instance().reset();
+    StandardMacros::instance().init(hardware);
+    REQUIRE(StandardMacros::instance().get(StandardMacroSlot::Purge).is_empty());
+}
+
 /// A macro that takes a nozzle temperature and one parameter the panel cannot know.
-constexpr const char* LOAD_WITH_LENGTH = "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
-                                         "{% set l = params.LENGTH|default(100)|float %}\n"
-                                         "M109 S{t}\nG1 E{l} F300";
+constexpr const char* kLoadWithLength = "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
+                                        "{% set l = params.LENGTH|default(100)|float %}\n"
+                                        "M109 S{t}\nG1 E{l} F300";
 
 /// A load macro that also reads the temperature it purges at.
-constexpr const char* LOAD_WITH_PURGE_TEMP = "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
-                                             "{% set p = params.PURGE_TEMP|default(250)|int %}\n"
-                                             "M109 S{t}\nG1 E50 F300\nM109 S{p}\nG1 E30 F300";
+constexpr const char* kLoadWithPurgeTemp = "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
+                                           "{% set p = params.PURGE_TEMP|default(250)|int %}\n"
+                                           "M109 S{t}\nG1 E50 F300\nM109 S{p}\nG1 E30 F300";
 
 /// Three parameters, the nozzle temperature in the middle.
-constexpr const char* TEMP_BETWEEN_TWO = "{% set l = params.LENGTH|default(100)|float %}\n"
-                                         "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
-                                         "{% set s = params.SPEED|default(5)|float %}\n"
-                                         "M109 S{t}\nG1 E{l} F{s * 60}";
+constexpr const char* kTempBetweenTwo = "{% set l = params.LENGTH|default(100)|float %}\n"
+                                        "{% set t = params.EXTRUDER_TEMP|default(220)|int %}\n"
+                                        "{% set s = params.SPEED|default(5)|float %}\n"
+                                        "M109 S{t}\nG1 E{l} F{s * 60}";
 
 } // namespace
 
-// =============================================================================
 // Load
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load runs a temperature-only macro with the live extruder target, no dialog",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(260.0);
 
     TA::execute_load(*h.panel);
@@ -103,7 +111,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load with the heater off sends the selected preset's temperature",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(0.0);
     TA::set_selected_material(*h.panel, 0);
 
@@ -123,7 +131,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load with no temperature known opens the dialog with nothing filled in",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(0.0);
     TA::set_selected_material(*h.panel, -1);
 
@@ -139,7 +147,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load of a macro with a parameter nothing fills opens the dialog, temperature in",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", LOAD_WITH_LENGTH}});
+    h.cache_macros({{"LOAD_FILAMENT", kLoadWithLength}});
     h.set_extruder_target(260.0);
 
     TA::execute_load(*h.panel);
@@ -149,9 +157,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(h.sent_for("LOAD_FILAMENT").empty());
 }
 
-// =============================================================================
 // Unload and Purge take the same rule
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "Unload hands a temperature-only macro the live extruder target",
@@ -180,6 +186,29 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Purge sends PURGE_TEMP as a value, with no 
     CHECK(h.sent_for("PURGE") == Scripts{"PURGE PURGE_TEMP=255"});
 }
 
+TEST_CASE_METHOD(LVGLUITestFixture, "Purge sends its macro only once the bin preamble is answered",
+                 "[filament][prefill][purge_preamble]") {
+    struct BinBackend : helix::AmsBackendMock {
+        BinBackend() : helix::AmsBackendMock(2) {}
+        std::string purge_preamble_gcode(bool) const override {
+            return "TEST_BIN_PREAMBLE";
+        }
+    };
+    PrefillPanelHarness h(std::make_unique<BinBackend>());
+    h.cache_macros({{"PURGE", "{% set t = params.PURGE_TEMP|default(240)|int %}\nM109 S{t}"}});
+    h.set_extruder_target(255.0);
+
+    h.client.defer_next("printer.gcode.script");
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(h.client.last_send_script().find("TEST_BIN_PREAMBLE") != std::string::npos);
+    CHECK(h.sent_for("PURGE").empty());
+
+    h.client.fire_deferred("printer.gcode.script");
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(h.sent_for("PURGE") == Scripts{"PURGE PURGE_TEMP=255"});
+}
+
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "Purge with a parameter nothing fills asks through the shared prompt",
                  "[filament][prefill]") {
@@ -197,14 +226,12 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(h.sent_for("PURGE").empty());
 }
 
-// =============================================================================
 // Which temperature: the hotter known one, never below the extrusion minimum
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture, "Load never sends a live target below the extrusion minimum",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_safety_limits(180.0);
     // A paused printer holds its nozzle at a standby temperature below the minimum.
     h.set_extruder_target(140.0);
@@ -221,7 +248,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load below the extrusion minimum sends the external spool's temperature instead",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_safety_limits(180.0);
     h.set_extruder_target(140.0);
     TA::set_selected_material(*h.panel, -1);
@@ -237,7 +264,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load of a material hotter than the hotend allows opens the dialog",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_safety_limits(180.0, 280.0);
     h.set_extruder_target(0.0);
     TA::set_selected_material(*h.panel, -1);
@@ -254,7 +281,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load holds a fractional extrusion minimum to the next whole degree",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     // Klipper refuses 180 against a 180.5 minimum, so the whole-degree minimum is
     // 181, and a target at the minimum is not offered.
     h.set_safety_limits(180.5);
@@ -272,7 +299,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load sends the live target when it is hotter than the material",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(260.0);
     TA::set_selected_material(*h.panel, -1);
     h.set_external_spool(240);
@@ -287,7 +314,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load sends the material temperature when it is hotter than the live target",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(200.0);
     TA::set_selected_material(*h.panel, -1);
     h.set_external_spool(240);
@@ -302,7 +329,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load acting on an AMS lane sends that lane's material temperature",
                  "[filament][prefill]") {
     PrefillPanelHarness h(std::make_unique<helix::test::LaneMaterialBackend>(/*lane=*/2, 235));
-    h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+    h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
     h.set_extruder_target(0.0);
     TA::set_selected_material(*h.panel, -1);
 
@@ -316,7 +343,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Load of a macro that also reads PURGE_TEMP leaves that one to the dialog",
                  "[filament][prefill]") {
     PrefillPanelHarness h;
-    h.cache_macros({{"LOAD_FILAMENT", LOAD_WITH_PURGE_TEMP}});
+    h.cache_macros({{"LOAD_FILAMENT", kLoadWithPurgeTemp}});
     h.set_extruder_target(260.0);
 
     TA::execute_load(*h.panel);
@@ -360,12 +387,10 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(h.sent_for("PURGE") == Scripts{"PURGE PURGE_TEMP=235"});
 }
 
-// =============================================================================
 // Multi-extruder: the limits and target are the op's own extruder's
-// =============================================================================
 
 namespace {
-constexpr const char* PURGE_TEMP_ONLY =
+constexpr const char* kPurgeTempOnly =
     "{% set t = params.PURGE_TEMP|default(240)|int %}\nM109 S{t}\nG1 E30 F300";
 } // namespace
 
@@ -377,7 +402,7 @@ struct TwoExtruderPurge {
         : h(std::make_unique<helix::test::LaneMaterialBackend>(/*lane=*/1, nozzle_c,
                                                                /*selected_slot=*/-1, lane_tool)) {
         h.use_two_extruders();
-        h.cache_macros({{"PURGE", PURGE_TEMP_ONLY}});
+        h.cache_macros({{"PURGE", kPurgeTempOnly}});
         h.panel->set_limits(PrefillPanelHarness::two_extruder_limits());
         TA::set_selected_material(*h.panel, -1);
     }
@@ -441,7 +466,7 @@ struct TwoExtruderSidebarLoad {
                                                                /*selected_slot=*/-1,
                                                                /*lane_tool=*/1)) {
         h.use_two_extruders();
-        h.cache_macros({{"LOAD_FILAMENT", helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT}});
+        h.cache_macros({{"LOAD_FILAMENT", helix::test::kLoadFilamentExpressionDefault}});
         h.api.set_safety_limits(PrefillPanelHarness::two_extruder_limits());
     }
     /// The sidebar runs its macro through its lifetime token, so it outlives the drain.
@@ -486,9 +511,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Purge offers its temperature only as PURGE_
     CHECK(h.sent_for("PURGE").empty());
 }
 
-// =============================================================================
 // MacroParamModal: a prefill is the field's text
-// =============================================================================
 
 namespace {
 
@@ -501,13 +524,15 @@ class ParamModalFixture : public LVGLUITestFixture {
     }
 
     ~ParamModalFixture() override {
-        // A failed assertion can leave the modal up with its static instance
-        // pointer aimed at this soon-dead object.
-        if (modal.dialog()) {
-            helix::MacroParamModal::cancel_cb(nullptr);
-        }
+        modal.hide();
         process_lvgl(20);
         helix::DisplaySettingsManager::instance().set_animations_enabled(prev_animations_);
+    }
+
+    void press_primary(const char* row_name) {
+        lv_obj_t* row = lv_obj_find_by_name(modal.dialog(), row_name);
+        REQUIRE(row != nullptr);
+        lv_obj_send_event(lv_obj_find_by_name(row, "btn_primary"), LV_EVENT_CLICKED, nullptr);
     }
 
     /// Show the modal for @p params with @p prefill typed in.
@@ -524,7 +549,7 @@ class ParamModalFixture : public LVGLUITestFixture {
 
     /// Show the modal for the expression-default LOAD_FILAMENT and return its one field.
     lv_obj_t* show_load_filament(const ParamValues& prefill) {
-        auto params = helix::parse_macro_params(helix::test::LOAD_FILAMENT_EXPRESSION_DEFAULT);
+        auto params = helix::parse_macro_params(helix::test::kLoadFilamentExpressionDefault);
         REQUIRE(params.size() == 1);
         show(params, prefill);
         lv_obj_t* field = lv_obj_find_by_name(modal.dialog(), "field_input");
@@ -556,18 +581,23 @@ class ParamModalFixture : public LVGLUITestFixture {
 };
 
 /// Removes the form_field component for its lifetime, so no parameter field can be
-/// built, and registers it again from its file on the way out.
+/// built, and registers it again from its file on the way out. A process that has not
+/// registered it yet (this case running first in its shard) already has no such field,
+/// and is left that way.
 struct FormFieldUnregistered {
-    FormFieldUnregistered() {
-        REQUIRE(lv_xml_component_unregister("form_field") == LV_RESULT_OK);
-    }
+    FormFieldUnregistered()
+        : was_registered_(lv_xml_component_unregister("form_field") == LV_RESULT_OK) {}
     ~FormFieldUnregistered() {
-        const std::string path =
-            "A:" + helix::LayoutManager::instance().resolve_xml_path("form_field.xml");
+        if (!was_registered_)
+            return;
+        const std::string path = "A:" + helix::asset_path("ui_xml/form_field.xml");
         lv_xml_register_component_from_file(path.c_str());
     }
     FormFieldUnregistered(const FormFieldUnregistered&) = delete;
     FormFieldUnregistered& operator=(const FormFieldUnregistered&) = delete;
+
+  private:
+    bool was_registered_;
 };
 
 } // namespace
@@ -580,7 +610,7 @@ TEST_CASE_METHOD(ParamModalFixture, "A prefilled parameter is typed into its fie
     // What a cleared field says: where the value comes from, not template source.
     CHECK(std::string(lv_textarea_get_placeholder_text(field)) == lv_tr("Printer default"));
 
-    helix::MacroParamModal::run_cb(nullptr);
+    press_primary("run_button_row");
     process_lvgl(20);
 
     CHECK(runs == 1);
@@ -592,7 +622,7 @@ TEST_CASE_METHOD(ParamModalFixture, "A cleared prefill leaves the parameter to t
     lv_obj_t* field = show_load_filament({{"EXTRUDER_TEMP", "260"}});
     lv_textarea_set_text(field, "");
 
-    helix::MacroParamModal::run_cb(nullptr);
+    press_primary("run_button_row");
     process_lvgl(20);
 
     CHECK(runs == 1);
@@ -602,7 +632,7 @@ TEST_CASE_METHOD(ParamModalFixture, "A cleared prefill leaves the parameter to t
 TEST_CASE_METHOD(ParamModalFixture,
                  "A prefill lands in its own parameter's field and leaves the others empty",
                  "[filament][prefill][macro_params]") {
-    const auto params = helix::parse_macro_params(TEMP_BETWEEN_TWO);
+    const auto params = helix::parse_macro_params(kTempBetweenTwo);
     REQUIRE(params.size() == 3);
     REQUIRE(params[1].name == "EXTRUDER_TEMP");
 
@@ -610,7 +640,7 @@ TEST_CASE_METHOD(ParamModalFixture,
 
     CHECK(field_texts() == std::vector<std::string>{"", "260", ""});
 
-    helix::MacroParamModal::run_cb(nullptr);
+    press_primary("run_button_row");
     process_lvgl(20);
 
     CHECK(runs == 1);
@@ -620,7 +650,7 @@ TEST_CASE_METHOD(ParamModalFixture,
 TEST_CASE_METHOD(ParamModalFixture,
                  "A field that cannot be built still holds its parameter's place",
                  "[filament][prefill][macro_params]") {
-    const auto params = helix::parse_macro_params(TEMP_BETWEEN_TWO);
+    const auto params = helix::parse_macro_params(kTempBetweenTwo);
     REQUIRE(params.size() == 3);
 
     {
@@ -631,4 +661,201 @@ TEST_CASE_METHOD(ParamModalFixture,
     // Values are paired with parameters by position, so a missing field must not
     // shift the ones after it onto the wrong name.
     CHECK(helix::MacroParamModalTestAccess::field_slot_count(modal) == params.size());
+}
+
+// Purge preamble and the operation guard
+
+// A purge preamble (home, then travel to the purge bin) runs under the homing
+// budget, which is longer than the panel's operation timeout. The operation
+// guard has to outlast the preamble, or the panel times the purge out while the
+// toolhead is still on its way to the bin and then purges anyway.
+
+using helix::test::FilamentPanelMacroHarness;
+
+namespace {
+
+struct BinBackend : helix::AmsBackendMock {
+    BinBackend() : helix::AmsBackendMock(2) {}
+    std::string purge_preamble_gcode(bool) const override {
+        return "TEST_BIN_PREAMBLE";
+    }
+};
+
+/// Runs LVGL's clock forward by @p ms in one step, firing whatever came due.
+void advance_clock(uint32_t ms) {
+    lv_tick_inc(ms);
+    lv_timer_handler();
+    helix::ui::UpdateQueue::instance().drain();
+}
+
+/// Waits out the panel's own operation budget while the preamble is unanswered.
+void outlast_operation_budget() {
+    advance_clock(FilamentPanel::kOperationTimeoutMs + 1000);
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture, "A purge macro's guard outlasts a slow bin preamble",
+                 "[filament][purge_preamble][op_timeout_expire]") {
+    FilamentPanelMacroHarness h(std::make_unique<BinBackend>());
+    h.cache_macros({{"PURGE", "{% set t = params.PURGE_TEMP|default(240)|int %}\nM109 S{t}"}});
+    h.set_extruder_target(255.0);
+
+    h.client.defer_next("printer.gcode.script");
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("TEST_BIN_PREAMBLE") != std::string::npos);
+    REQUIRE(TA::operation_active(*h.panel));
+
+    outlast_operation_budget();
+    CHECK(TA::operation_active(*h.panel));
+
+    // The macro that follows still answers to the panel's own budget.
+    h.client.defer_next("printer.gcode.script");
+    h.client.fire_deferred("printer.gcode.script");
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("PURGE PURGE_TEMP=255") == 0);
+    REQUIRE(TA::operation_active(*h.panel));
+    outlast_operation_budget();
+    CHECK_FALSE(TA::operation_active(*h.panel));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "The purge fallback's guard outlasts a slow bin preamble",
+                 "[filament][purge_preamble][op_timeout_expire]") {
+    FilamentPanelMacroHarness h(std::make_unique<BinBackend>());
+    init_without_purge_macro();
+    h.set_extruder_target(255.0);
+
+    h.client.defer_next("printer.gcode.script");
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("TEST_BIN_PREAMBLE") != std::string::npos);
+    REQUIRE(TA::operation_active(*h.panel));
+
+    outlast_operation_budget();
+    CHECK(TA::operation_active(*h.panel));
+
+    // The extrusion that follows still answers to the panel's own budget.
+    h.client.defer_next("printer.gcode.script");
+    h.client.fire_deferred("printer.gcode.script");
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("G1 E") != std::string::npos);
+    REQUIRE(TA::operation_active(*h.panel));
+    outlast_operation_budget();
+    CHECK_FALSE(TA::operation_active(*h.panel));
+}
+
+namespace {
+
+bool history_contains(const FilamentPanelMacroHarness& h, const char* needle) {
+    for (const auto& s : h.client.gcode_script_history()) {
+        if (s.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "A purge macro that failed during its bin preamble does not run late",
+                 "[filament][purge_preamble][unknown_command]") {
+    FilamentPanelMacroHarness h(std::make_unique<BinBackend>());
+    h.cache_macros({{"PURGE", "{% set t = params.PURGE_TEMP|default(240)|int %}\nM109 S{t}"}});
+    h.set_extruder_target(255.0);
+
+    h.client.defer_next("printer.gcode.script");
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("TEST_BIN_PREAMBLE") != std::string::npos);
+
+    h.panel->fail_op_on_unknown_command("STATUS_PURGING");
+    REQUIRE_FALSE(TA::operation_active(*h.panel));
+
+    h.client.fire_deferred("printer.gcode.script");
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK_FALSE(history_contains(h, "PURGE PURGE_TEMP"));
+    CHECK_FALSE(TA::operation_active(*h.panel));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "A purge fallback that failed during its bin preamble does not run late",
+                 "[filament][purge_preamble][unknown_command]") {
+    FilamentPanelMacroHarness h(std::make_unique<BinBackend>());
+    init_without_purge_macro();
+    h.set_extruder_target(255.0);
+
+    h.client.defer_next("printer.gcode.script");
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(h.client.last_send_script().find("TEST_BIN_PREAMBLE") != std::string::npos);
+
+    h.panel->fail_op_on_unknown_command("STATUS_PURGING");
+    REQUIRE_FALSE(TA::operation_active(*h.panel));
+
+    h.client.fire_deferred("printer.gcode.script");
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK_FALSE(history_contains(h, "G1 E"));
+    CHECK_FALSE(TA::operation_active(*h.panel));
+}
+
+// The built-in purge over a backend's waste chute
+
+namespace {
+
+constexpr const char* kChutePurge = "TEST_CHUTE_PURGE";
+
+struct ChuteBackend : helix::AmsBackendMock {
+    ChuteBackend() : helix::AmsBackendMock(2) {}
+    std::string manual_purge_gcode(int length_mm, int feedrate_mm_min) const override {
+        return std::string(kChutePurge) + " E" + std::to_string(length_mm) + " F" +
+               std::to_string(feedrate_mm_min);
+    }
+};
+
+bool sent_any(const PrefillPanelHarness& h, const std::string& needle) {
+    for (const auto& script : h.client.gcode_script_history()) {
+        if (script.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLUITestFixture, "The purge fallback sends the backend's chute purge",
+                 "[filament][purge_chute]") {
+    PrefillPanelHarness h(std::make_unique<ChuteBackend>());
+    init_without_purge_macro();
+    h.set_extruder_target(255.0);
+
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(h.client.last_send_script() == "TEST_CHUTE_PURGE E50 F600");
+    CHECK_FALSE(sent_any(h, "M83"));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "The purge fallback extrudes in place with no chute",
+                 "[filament][purge_chute]") {
+    PrefillPanelHarness h(std::make_unique<helix::AmsBackendMock>(2));
+    init_without_purge_macro();
+    h.set_extruder_target(255.0);
+
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(h.client.last_send_script() == "M83\nG1 E50 F600");
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "A purge macro wins over the backend's chute purge",
+                 "[filament][purge_chute]") {
+    PrefillPanelHarness h(std::make_unique<ChuteBackend>());
+    h.cache_macros({{"PURGE", "{% set t = params.PURGE_TEMP|default(240)|int %}\nM109 S{t}"}});
+    h.set_extruder_target(255.0);
+
+    TA::execute_purge(*h.panel);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(h.sent_for("PURGE") == Scripts{"PURGE PURGE_TEMP=255"});
+    CHECK_FALSE(sent_any(h, kChutePurge));
 }

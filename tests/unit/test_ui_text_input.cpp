@@ -4,8 +4,10 @@
 #include "ui_text_input.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "core/subject.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
+#include "theme_manager.h"
 
 #include <cstring>
 #include <string>
@@ -15,10 +17,9 @@
 /**
  * @brief Unit tests for ui_text_input.cpp - Custom text input widget
  *
- * These drive the shipped widget: src/ui/ui_text_input.cpp is linked into the test
- * binary and registers <text_input> through its own ui_text_input_init(). It used to
- * be excluded from the link while ui_test_utils.cpp registered a hand-written copy,
- * so every assertion here described the copy rather than the widget that ships.
+ * These drive the shipped widget: src/ui/components/ui_text_input.cpp is linked into the test
+ * binary and registers <text_input> through its own ui_text_input_init(), so
+ * every assertion here describes the widget that ships, not a hand-written copy.
  *
  * Tests cover:
  * - placeholder attribute (shorthand for placeholder_text)
@@ -36,9 +37,7 @@ static lv_obj_t* create_text_input(lv_obj_t* parent, const char** attrs) {
     return static_cast<lv_obj_t*>(lv_xml_create(parent, "text_input", attrs));
 }
 
-// ============================================================================
 // Placeholder Attribute Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture, "text_input placeholder attribute sets placeholder text",
                  "[text_input][xml][placeholder]") {
@@ -74,9 +73,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input placeholder attribute sets place
     }
 }
 
-// ============================================================================
 // placeholder_tag Translation Tests
-// ============================================================================
 
 #if LV_USE_TRANSLATION
 TEST_CASE_METHOD(LVGLUITestFixture, "text_input placeholder_tag translates the placeholder",
@@ -113,7 +110,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input placeholder_tag translates the p
 
     SECTION("placeholder_tag overrides placeholder_text when both are present") {
         lv_translation_set_language("de");
-        // placeholder_text first, placeholder_tag second — the order the XML uses
+        // placeholder_text first, placeholder_tag second: the order the XML uses
         const char* attrs[] = {"placeholder_text", "literal fallback", "placeholder_tag",
                                "ti_test_placeholder", nullptr};
         lv_obj_t* text_input = create_text_input(test_screen(), attrs);
@@ -126,9 +123,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input placeholder_tag translates the p
 }
 #endif // LV_USE_TRANSLATION
 
-// ============================================================================
 // Max Length Attribute Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture, "text_input max_length attribute limits input",
                  "[text_input][xml][max_length]") {
@@ -142,7 +137,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input max_length attribute limits inpu
     }
 
     SECTION("max_length of 9 for hex colors") {
-        // Real use case from color_picker.xml: #RRGGBBAA = 9 chars
+        // A hex color with alpha: #RRGGBBAA = 9 chars
         const char* attrs[] = {"max_length", "9", nullptr};
         lv_obj_t* text_input = create_text_input(test_screen(), attrs);
         REQUIRE(text_input != nullptr);
@@ -180,9 +175,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input max_length attribute limits inpu
     }
 }
 
-// ============================================================================
 // Combined Attribute Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture, "text_input combined attributes work together",
                  "[text_input][xml]") {
@@ -214,16 +207,12 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input combined attributes work togethe
     }
 }
 
-// ============================================================================
 // Two-way bind_text, multiline ordering, clear button, keyboard hint
 //
-// None of the below could run until src/ui/ui_text_input.cpp was linked into the
-// test binary. While ui_test_utils.cpp registered a hand-written <text_input>,
-// every case in this file exercised that copy, and the copy implemented none of
-// these four features — so they shipped across 113 bind_text files, 11
-// keyboard_hint files, 3 multiline files and both search boxes with no coverage
-// at all.
-// ============================================================================
+// These four features are used across 113 bind_text files, 11 keyboard_hint
+// files, 3 multiline files and both search boxes, so they run against the real
+// src/ui/components/ui_text_input.cpp linked into the test binary, not a
+// hand-written <text_input> stand-in.
 
 namespace {
 
@@ -239,12 +228,12 @@ class TextInputBindingFixture : public LVGLUITestFixture {
   public:
     TextInputBindingFixture() {
         std::memset(text_buf_, 0, sizeof(text_buf_));
-        lv_subject_init_string(&text_subject_, text_buf_, nullptr, sizeof(text_buf_), "initial");
+        text_subject_.init_string(text_buf_, nullptr, sizeof(text_buf_), "initial");
         lv_xml_register_subject(nullptr, "ti_text_subject", &text_subject_);
 
         // A deliberately wrong type: bind_text must refuse it rather than
         // reinterpret an int subject's value as a char*.
-        lv_subject_init_int(&int_subject_, 7);
+        int_subject_.init_int(7);
         lv_xml_register_subject(nullptr, "ti_int_subject", &int_subject_);
 
         g_clear_cb_calls = 0;
@@ -252,8 +241,8 @@ class TextInputBindingFixture : public LVGLUITestFixture {
     }
 
     ~TextInputBindingFixture() override {
-        lv_subject_deinit(&text_subject_);
-        lv_subject_deinit(&int_subject_);
+        text_subject_.reset();
+        int_subject_.reset();
     }
 
     lv_subject_t* text_subject() {
@@ -262,8 +251,8 @@ class TextInputBindingFixture : public LVGLUITestFixture {
 
   private:
     char text_buf_[64]{};
-    lv_subject_t text_subject_{};
-    lv_subject_t int_subject_{};
+    helix::Subject text_subject_{};
+    helix::Subject int_subject_{};
 };
 
 TEST_CASE_METHOD(TextInputBindingFixture,
@@ -276,7 +265,7 @@ TEST_CASE_METHOD(TextInputBindingFixture,
     // The observer fires on attach, so the subject's current value lands immediately.
     REQUIRE(std::string(lv_textarea_get_text(ta)) == "initial");
 
-    lv_subject_copy_string(text_subject(), "from subject");
+    lv_subject_set_string(text_subject(), "from subject");
     CHECK(std::string(lv_textarea_get_text(ta)) == "from subject");
 }
 
@@ -287,7 +276,7 @@ TEST_CASE_METHOD(TextInputBindingFixture,
     lv_obj_t* ta = create_text_input(test_screen(), attrs);
     REQUIRE(ta != nullptr);
 
-    lv_subject_copy_string(text_subject(), "7.5");
+    lv_subject_set_string(text_subject(), "7.5");
     CHECK(std::string(lv_textarea_get_text(ta)) == "7.5");
     CHECK(std::string(lv_subject_get_string(text_subject())) == "7.5");
 }
@@ -310,12 +299,34 @@ TEST_CASE_METHOD(TextInputBindingFixture, "text_input bind_text writes edits bac
     CHECK(std::string(lv_textarea_get_text(ta)) == "typed by user");
 }
 
+TEST_CASE_METHOD(TextInputBindingFixture,
+                 "text_input bind_text keeps the cursor where a mid-string insert left it",
+                 "[text_input][xml][bind_text]") {
+    const char* attrs[] = {"bind_text", "ti_text_subject", nullptr};
+    lv_obj_t* ta = create_text_input(test_screen(), attrs);
+    REQUIRE(ta != nullptr);
+    REQUIRE(std::string(lv_textarea_get_text(ta)) == "initial");
+
+    // A keystroke with the cursor placed by hand: add_char fires VALUE_CHANGED,
+    // which writes the new text back to the subject.
+    lv_textarea_set_cursor_pos(ta, 2);
+    lv_textarea_add_char(ta, 'X');
+
+    REQUIRE(std::string(lv_subject_get_string(text_subject())) == "inXitial");
+    CHECK(std::string(lv_textarea_get_text(ta)) == "inXitial");
+    CHECK(lv_textarea_get_cursor_pos(ta) == 3);
+
+    // An external subject change still replaces the text.
+    lv_subject_set_string(text_subject(), "from subject");
+    CHECK(std::string(lv_textarea_get_text(ta)) == "from subject");
+}
+
 TEST_CASE_METHOD(TextInputBindingFixture, "text_input bind_text refuses a bad subject",
                  "[text_input][xml][bind_text]") {
     SECTION("an unknown subject name leaves the widget usable but unbound") {
         const char* attrs[] = {"bind_text", "no_such_subject", nullptr};
         lv_obj_t* ta = create_text_input(test_screen(), attrs);
-        REQUIRE(ta != nullptr); // warns and continues — must not abort the parse
+        REQUIRE(ta != nullptr); // warns and continues, must not abort the parse
 
         lv_textarea_set_text(ta, "still editable");
         lv_obj_send_event(ta, LV_EVENT_VALUE_CHANGED, nullptr);
@@ -363,6 +374,63 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input multiline is applied before sizi
     }
 }
 
+TEST_CASE_METHOD(LVGLUITestFixture, "text_input fits one line of text inside a fixed height",
+                 "[text_input][xml][padding]") {
+    const int32_t space_md = theme_manager_get_spacing("space_md");
+    REQUIRE(space_md > 2);
+
+    SECTION("a fixed height shorter than a padded line shrinks the padding") {
+        lv_obj_t* probe = create_text_input(test_screen(), nullptr);
+        REQUIRE(probe != nullptr);
+        const int32_t line_h =
+            lv_font_get_line_height(lv_obj_get_style_text_font(probe, LV_PART_MAIN));
+        const int32_t border = lv_obj_get_style_border_width(probe, LV_PART_MAIN);
+        lv_obj_delete(probe);
+
+        const std::string height = std::to_string(line_h + 2 * border + 4);
+        const char* attrs[] = {"height", height.c_str(), nullptr};
+        lv_obj_t* ta = create_text_input(test_screen(), attrs);
+        REQUIRE(ta != nullptr);
+        lv_obj_update_layout(ta);
+        lv_textarea_set_text(ta, "ZMorph EVO");
+
+        CHECK(lv_obj_get_style_pad_top(ta, LV_PART_MAIN) == 2);
+        CHECK(lv_obj_get_style_pad_bottom(ta, LV_PART_MAIN) == 2);
+        CHECK(lv_obj_get_content_height(ta) >= line_h);
+        // Without room for a line, the cursor-follow scroll never settles.
+        for (int i = 0; i < 6; ++i) {
+            process_lvgl(150);
+            CHECK(lv_obj_get_scroll_y(ta) == 0);
+        }
+    }
+
+    SECTION("a content-sized input keeps the full padding") {
+        lv_obj_t* ta = create_text_input(test_screen(), nullptr);
+        REQUIRE(ta != nullptr);
+        lv_textarea_set_text(ta, "ZMorph EVO");
+        lv_obj_update_layout(ta);
+        CHECK(lv_obj_get_style_pad_top(ta, LV_PART_MAIN) == space_md);
+        CHECK(lv_obj_get_style_pad_bottom(ta, LV_PART_MAIN) == space_md);
+    }
+
+    SECTION("a short multiline input keeps the full padding") {
+        const char* attrs[] = {"multiline", "true", "height", "20", nullptr};
+        lv_obj_t* ta = create_text_input(test_screen(), attrs);
+        REQUIRE(ta != nullptr);
+        lv_obj_update_layout(ta);
+        REQUIRE(lv_obj_get_height(ta) == 20);
+        CHECK(lv_obj_get_style_pad_top(ta, LV_PART_MAIN) == space_md);
+    }
+
+    SECTION("a tall fixed height keeps the full padding") {
+        const char* attrs[] = {"height", "400", nullptr};
+        lv_obj_t* ta = create_text_input(test_screen(), attrs);
+        REQUIRE(ta != nullptr);
+        lv_obj_update_layout(ta);
+        CHECK(lv_obj_get_style_pad_top(ta, LV_PART_MAIN) == space_md);
+    }
+}
+
 TEST_CASE_METHOD(TextInputBindingFixture, "text_input clear button tracks content",
                  "[text_input][xml][clear_button]") {
     SECTION("no button unless asked for") {
@@ -379,11 +447,11 @@ TEST_CASE_METHOD(TextInputBindingFixture, "text_input clear button tracks conten
 
         lv_obj_t* btn = lv_obj_find_by_name(ta, "text_input_clear_btn");
         REQUIRE(btn != nullptr);
-        CHECK(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_hidden(btn));
 
         lv_textarea_set_text(ta, "query");
         lv_obj_send_event(ta, LV_EVENT_VALUE_CHANGED, nullptr);
-        CHECK_FALSE(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+        CHECK_FALSE(lv_obj_is_hidden(btn));
     }
 
     SECTION("clicking it empties the field and hides itself") {
@@ -394,11 +462,11 @@ TEST_CASE_METHOD(TextInputBindingFixture, "text_input clear button tracks conten
 
         lv_textarea_set_text(ta, "query");
         lv_obj_send_event(ta, LV_EVENT_VALUE_CHANGED, nullptr);
-        REQUIRE_FALSE(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+        REQUIRE_FALSE(lv_obj_is_hidden(btn));
 
         lv_obj_send_event(btn, LV_EVENT_CLICKED, nullptr);
         CHECK(std::string(lv_textarea_get_text(ta)).empty());
-        CHECK(lv_obj_has_flag(btn, LV_OBJ_FLAG_HIDDEN));
+        CHECK(lv_obj_is_hidden(btn));
     }
 }
 
@@ -463,7 +531,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input keyboard_hint round-trips throug
 TEST_CASE_METHOD(LVGLUITestFixture, "text_input keyboard_hint guards foreign user_data",
                  "[text_input][xml][keyboard_hint]") {
     // The hint is packed into user_data behind a magic value because user_data is
-    // shared territory — ui_button stores a UiButtonData* there. Without the magic
+    // shared territory: ui_button stores a UiButtonData* there. Without the magic
     // check, any textarea carrying an unrelated pointer would answer with whatever
     // its low nibble happened to be.
     SECTION("a null object is safe") {
@@ -484,9 +552,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "text_input keyboard_hint guards foreign use
     }
 }
 
-// ============================================================================
 // Suffix
-// ============================================================================
 
 namespace {
 
@@ -552,7 +618,7 @@ TEST_CASE_METHOD(TextInputBindingFixture, "text_input bind_suffix resizes the re
     lv_obj_update_layout(plain);
     const int32_t base_pad = lv_obj_get_style_pad_right(plain, LV_PART_MAIN);
 
-    lv_subject_copy_string(text_subject(), "C");
+    lv_subject_set_string(text_subject(), "C");
     const char* attrs[] = {"width", "300", "bind_suffix", "ti_text_subject", nullptr};
     lv_obj_t* ta = create_text_input(test_screen(), attrs);
     REQUIRE(ta != nullptr);
@@ -560,11 +626,40 @@ TEST_CASE_METHOD(TextInputBindingFixture, "text_input bind_suffix resizes the re
     const int32_t narrow_pad = lv_obj_get_style_pad_right(ta, LV_PART_MAIN);
     CHECK(narrow_pad > base_pad);
 
-    lv_subject_copy_string(text_subject(), "mm/s mm/s");
+    lv_subject_set_string(text_subject(), "mm/s mm/s");
     lv_obj_update_layout(ta);
     CHECK(lv_obj_get_style_pad_right(ta, LV_PART_MAIN) > narrow_pad);
 
-    lv_subject_copy_string(text_subject(), "");
+    lv_subject_set_string(text_subject(), "");
     lv_obj_update_layout(ta);
     CHECK(lv_obj_get_style_pad_right(ta, LV_PART_MAIN) == base_pad);
+}
+
+TEST_CASE_METHOD(TextInputBindingFixture,
+                 "text_input bind_text clips textarea when typing past subject buffer capacity",
+                 "[text_input][xml][string_dedup]") {
+    char small_buf[8]{};
+    helix::Subject small_subject;
+    small_subject.init_string(small_buf, nullptr, sizeof(small_buf), "");
+    lv_xml_register_subject(nullptr, "ti_small_cap_subject", &small_subject);
+
+    const char* attrs[] = {"width", "300", "bind_text", "ti_small_cap_subject", nullptr};
+    lv_obj_t* ta = create_text_input(test_screen(), attrs);
+    REQUIRE(ta != nullptr);
+
+    // Fill the subject right up to its 7-char capacity.
+    lv_textarea_set_text(ta, "abcdefg");
+    lv_obj_send_event(ta, LV_EVENT_VALUE_CHANGED, nullptr);
+    REQUIRE(std::string(lv_subject_get_string(&small_subject)) == "abcdefg");
+    REQUIRE(std::string(lv_textarea_get_text(ta)) == "abcdefg");
+
+    // Typing past capacity truncates at the subject; the truncating set_string
+    // must still notify so textarea_text_observer_cb writes the clipped text back.
+    lv_textarea_set_text(ta, "abcdefghij");
+    lv_obj_send_event(ta, LV_EVENT_VALUE_CHANGED, nullptr);
+    CHECK(std::string(lv_subject_get_string(&small_subject)) == "abcdefg");
+    CHECK(std::string(lv_textarea_get_text(ta)) == "abcdefg");
+
+    lv_obj_delete(ta);
+    small_subject.reset();
 }

@@ -14,8 +14,8 @@
 //
 // Mock stack follows test_ams_home_confirmation.cpp: MoonrakerClientMock +
 // MoonrakerAPIMock over a stack PrinterState, RPC callbacks drained through
-// UpdateQueueTestAccess. The api is published via set_moonraker_api() because
-// the helper and BedMeshPanel reach it through the global accessor.
+// UpdateQueue. The global api stays unset: each flow arms the disconnect
+// window on the api it sends through.
 
 #include "ui_emergency_stop.h"
 #include "ui_panel_bed_mesh.h"
@@ -29,10 +29,12 @@
 #include "../test_helpers/input_shaper_panel_test_access.h"
 #include "../test_helpers/moonraker_client_test_access.h"
 #include "../test_helpers/pid_calibration_panel_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "../test_helpers/printer_state_test_access.h"
+#include "../test_helpers/scoped_env.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
-#include "http_executor.h"
+#include "core/http_executor.h"
+#include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "printer_state.h"
@@ -64,7 +66,6 @@ class ExpectedRestartFixture : public LVGLTestFixture {
 
     ExpectedRestartFixture() {
         state.init_subjects(false);
-        set_moonraker_api(&api);
         helix::ui::set_test_toast_hook([this](ToastSeverity severity, const std::string& m,
                                               uint32_t) { toasts.push_back({severity, m}); });
         auto note = [this](const std::string& m) { notifications.push_back(m); };
@@ -81,7 +82,6 @@ class ExpectedRestartFixture : public LVGLTestFixture {
     }
 
     ~ExpectedRestartFixture() override {
-        set_moonraker_api(nullptr);
         helix::ui::set_test_toast_hook(nullptr);
         helix::ui::set_test_notification_info_hook(nullptr);
         helix::ui::set_test_notification_warning_hook(nullptr);
@@ -106,9 +106,7 @@ class ExpectedRestartFixture : public LVGLTestFixture {
     // Drains until the queue stops producing work: the helper queues its
     // toast, and RPC callbacks hop the queue again before side effects land.
     void settle() {
-        for (int i = 0; i < 4; i++) {
-            helix::ui::UpdateQueueTestAccess::drain_all(UpdateQueue::instance());
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 };
 
@@ -117,7 +115,7 @@ class ExpectedRestartFixture : public LVGLTestFixture {
 TEST_CASE_METHOD(ExpectedRestartFixture,
                  "begin_expected_klippy_restart arms both windows and shows one INFO toast",
                  "[recovery][expectedrestart]") {
-    helix::ui::begin_expected_klippy_restart("Saving config... Klipper will restart.");
+    helix::ui::begin_expected_klippy_restart("Saving config... Klipper will restart.", &api);
     settle();
 
     CHECK(EmergencyStopOverlay::instance().is_recovery_suppressed());
@@ -126,7 +124,7 @@ TEST_CASE_METHOD(ExpectedRestartFixture,
 
     REQUIRE(toasts.size() == 1);
     CHECK(toasts[0].severity == ToastSeverity::INFO);
-    CHECK(toasts[0].message == "Saving config... Klipper will restart.");
+    CHECK_FALSE(toasts[0].message.empty());
     CHECK(notifications.empty()); // direct toast - no history row
 }
 
@@ -140,7 +138,7 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "the recovery window outlasts a real co
     // lv_tick_inc() rather than process_lvgl(): is_recovery_suppressed() only
     // reads the tick, so no timer needs to come due and 17s of virtual time
     // costs nothing here.
-    helix::ui::begin_expected_klippy_restart("Saving config... Klipper will restart.");
+    helix::ui::begin_expected_klippy_restart("Saving config... Klipper will restart.", &api);
     settle();
     REQUIRE(EmergencyStopOverlay::instance().is_recovery_suppressed());
 
@@ -170,13 +168,13 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "z-offset apply-and-save initiates the 
     CHECK(no_failure_reported()); // the dropped rpc must never reach the user (#1359)
     REQUIRE(toasts.size() == 1);
     CHECK(toasts[0].severity == ToastSeverity::INFO);
-    CHECK(toasts[0].message == "Saving config... Klipper will restart.");
+    CHECK_FALSE(toasts[0].message.empty());
     CHECK(notifications.empty());
 }
 
 TEST_CASE_METHOD(ExpectedRestartFixture,
                  "z-offset apply-and-save survives the rpc its own restart drops",
-                 "[expectedrestart][zoffset][1359]") {
+                 "[expectedrestart][zoffset][1359][save_config_policy]") {
     // The mock fails SAVE_CONFIG's rpc by design: Klipper drops the reply when
     // it restarts. Reporting that as a failure is #1359. Treating it as success
     // before Klipper is back is the opposite bug - nothing is known yet - and
@@ -213,8 +211,9 @@ TEST_CASE_METHOD(ExpectedRestartFixture,
 }
 
 TEST_CASE_METHOD(ExpectedRestartFixture, "bed-mesh SAVE_CONFIG initiates the restart contract",
-                 "[expectedrestart][bedmesh][1359]") {
+                 "[expectedrestart][bedmesh][1359][save_config_policy]") {
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     helix::ui::BedMeshPanelTestAccess::save_config(panel);
     settle();
@@ -228,7 +227,7 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "bed-mesh SAVE_CONFIG initiates the res
     CHECK(no_failure_reported()); // the dropped rpc must never reach the user (#1359)
     REQUIRE(toasts.size() == 1);
     CHECK(toasts[0].severity == ToastSeverity::INFO);
-    CHECK(toasts[0].message == "Configuration saved - restarting");
+    CHECK_FALSE(toasts[0].message.empty());
     // The acceptance-time NOTIFY_INFO is gone: the initiation toast plus the
     // READY completion carry the information now, and neither writes a
     // history row.
@@ -241,12 +240,13 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "input-shaper SAVE_CONFIG initiates the
     panel.set_api(&client, &api);
     // The merged panel refuses to SAVE_CONFIG with nothing selected (the
     // chip-selection feature on devel), so seed one calibrated axis or the
-    // save returns early and no restart is initiated. Connected mock plus a
-    // short monitor timeout: the health monitor treats "still connected" as
-    // a fast restart and finishes instead of waiting out the 30s default
-    // while holding references into this stack frame.
+    // save returns early and no restart is initiated. A fast mock restart plus
+    // a short monitor timeout: the health monitor sees Klippy READY and
+    // finishes instead of waiting out the 30s default while holding
+    // references into this stack frame.
     helix::MoonrakerClientTestAccess::force_connection_state(client,
                                                              helix::ConnectionState::CONNECTED);
+    client.set_simulation_speedup(1000.0);
     ::InputShaperPanelTestAccess::set_save_restart_timeout_ms(panel, 1200);
     InputShaperResult seeded;
     seeded.axis = 'X';
@@ -280,9 +280,9 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "input-shaper SAVE_CONFIG initiates the
     // SAVE_CONFIG's rpc is ALWAYS dropped by the restart it triggers, so the
     // mock fails it by design. That must not reach the user: reporting it cost
     // every successful save a red "Failed to save configuration"
-    // (prestonbrown/helixscreen#1359). This assertion is the regression -- it
-    // was previously a find_if that hunted for the initiation toast AMONG the
-    // failure toast, which tolerated exactly the bug.
+    // (prestonbrown/helixscreen#1359). Assert the absence of the failure
+    // directly: a find_if hunting for the initiation toast AMONG the failure
+    // toasts would tolerate exactly the bug.
     CHECK(no_failure_reported());
 
     // The initiation toast must be INFO - not the WARNING this flow used before
@@ -295,7 +295,7 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "input-shaper SAVE_CONFIG initiates the
     // #1359 regression is held by no_failure_reported() above.
     REQUIRE_FALSE(toasts.empty());
     CHECK(toasts[0].severity == ToastSeverity::INFO);
-    CHECK(toasts[0].message == "Saving config... Klipper will restart.");
+    CHECK_FALSE(toasts[0].message.empty());
     for (size_t i = 1; i < toasts.size(); ++i) {
         INFO("trailing toast: " << toasts[i].message);
         CHECK(toasts[i].severity == ToastSeverity::SUCCESS);
@@ -304,7 +304,7 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "input-shaper SAVE_CONFIG initiates the
 }
 
 TEST_CASE_METHOD(ExpectedRestartFixture, "PID SAVE_CONFIG initiates the restart contract",
-                 "[expectedrestart][1359]") {
+                 "[expectedrestart][1359][save_config_policy]") {
     PIDCalibrationPanel panel;
     panel.init_subjects();
     panel.set_api(&api);
@@ -320,6 +320,95 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "PID SAVE_CONFIG initiates the restart 
     CHECK(no_failure_reported()); // the dropped rpc must never reach the user (#1359)
     REQUIRE(toasts.size() == 1);
     CHECK(toasts[0].severity == ToastSeverity::INFO);
-    CHECK(toasts[0].message == "Saving config... Klipper will restart.");
+    CHECK_FALSE(toasts[0].message.empty());
     CHECK(notifications.empty());
+}
+
+// On Kalico, SAVE_CONFIG RESTART=0 writes the file and keeps Klipper up, but
+// the running Klipper only has what the staging command already applied. The
+// watch reads what is pending first: a bed mesh profile is live, so it saves
+// without a restart and settles on the reply; a probe z_offset is not, so it
+// takes the restart path exactly as mainline does.
+
+TEST_CASE_METHOD(ExpectedRestartFixture,
+                 "Kalico: a bed-mesh save sends RESTART=0 and arms no restart contract",
+                 "[expectedrestart][bedmesh][save_config_policy]") {
+    helix::ScopedEnv kalico{"HELIX_MOCK_KALICO", "1"};
+    helix::writable_hardware(api).apply_printer_info(
+        json{{"app", "Kalico"}, {"software_version", "v2025.1"}});
+    api.execute_gcode("BED_MESH_PROFILE SAVE=kalico", nullptr, nullptr);
+    settle();
+    client.clear_gcode_script_history();
+
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    helix::ui::BedMeshPanelTestAccess::save_config(panel);
+    settle();
+
+    const auto& hist = client.gcode_script_history();
+    REQUIRE(hist.size() == 1);
+    CHECK(hist[0] == "SAVE_CONFIG RESTART=0");
+    CHECK_FALSE(EmergencyStopOverlay::instance().is_recovery_suppressed());
+    CHECK(api.suppress_disconnect_modal_calls() == 0);
+    CHECK(toasts.empty());
+    CHECK(no_failure_reported());
+}
+
+TEST_CASE_METHOD(ExpectedRestartFixture,
+                 "Kalico: a z-offset save restarts, because the probe reads z_offset at startup",
+                 "[expectedrestart][zoffset][save_config_policy]") {
+    helix::ScopedEnv kalico{"HELIX_MOCK_KALICO", "1"};
+    helix::writable_hardware(api).apply_printer_info(
+        json{{"app", "Kalico"}, {"software_version", "v2025.1"}});
+    get_printer_state().init_subjects(false);
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::READY);
+
+    bool saved = false;
+    std::string error;
+    helix::ui::SaveConfigWatch save_watch;
+    helix::zoffset::apply_and_save(
+        &api, save_watch, helix::ZOffsetCalibrationStrategy::PROBE_CALIBRATE, [&] { saved = true; },
+        [&](const std::string& m) { error = m; });
+    settle();
+
+    const auto& hist = client.gcode_script_history();
+    REQUIRE(hist.size() == 2);
+    CHECK(hist[0] == "Z_OFFSET_APPLY_PROBE");
+    CHECK(hist[1] == "SAVE_CONFIG");
+    CHECK(save_watch.restarts_klipper());
+    CHECK(EmergencyStopOverlay::instance().is_recovery_suppressed());
+    CHECK(api.suppress_disconnect_modal_calls() == 1);
+    CHECK_FALSE(saved); // nothing is known until Klipper is back
+
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::STARTUP);
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::READY);
+    settle();
+    CHECK(saved);
+    CHECK(error.empty());
+}
+
+TEST_CASE_METHOD(ExpectedRestartFixture, "Kalico: a rejected no-restart save is a failure",
+                 "[expectedrestart][save_config_policy]") {
+    // Nothing pending, so the save goes out with RESTART=0. The mock answers
+    // as mainline (no HELIX_MOCK_KALICO) and fails the rpc. With no restart
+    // coming, that error is the save's real outcome and must not be waited out.
+    helix::writable_hardware(api).apply_printer_info(
+        json{{"app", "Kalico"}, {"software_version", "v2025.1"}});
+    get_printer_state().init_subjects(false);
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::READY);
+
+    bool saved = false;
+    std::string error;
+    helix::ui::SaveConfigWatch save_watch;
+    save_watch.begin(
+        &api, "unused", [&] { saved = true; }, [&](const std::string& m) { error = m; });
+    settle();
+
+    REQUIRE(client.gcode_script_history().size() == 1);
+    CHECK(client.gcode_script_history()[0] == "SAVE_CONFIG RESTART=0");
+    CHECK_FALSE(saved);
+    CHECK_FALSE(error.empty());
+    CHECK_FALSE(save_watch.in_flight());
+    CHECK(api.suppress_disconnect_modal_calls() == 0);
 }

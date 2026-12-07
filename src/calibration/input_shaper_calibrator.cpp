@@ -35,10 +35,6 @@ InputShaperCalibrator::InputShaperCalibrator(IMoonrakerAPI* api) : api_(api) {
     spdlog::debug("[InputShaperCalibrator] Created with API");
 }
 
-// ============================================================================
-// firmware_halt_message()
-// ============================================================================
-
 std::string InputShaperCalibrator::firmware_halt_message(const MoonrakerError& err) {
     // A NOT_READY error is the execute_gcode() preflight guard refusing to
     // send while Klipper is already halted ("Klipper is halted — restart
@@ -73,10 +69,6 @@ std::string InputShaperCalibrator::firmware_halt_message(const MoonrakerError& e
            "recovery prompt), then try calibration again.";
 }
 
-// ============================================================================
-// homing_error_message()
-// ============================================================================
-
 std::string InputShaperCalibrator::homing_error_message(const MoonrakerError& err) {
     if (err.type == MoonrakerErrorType::TIMEOUT) {
         spdlog::warn("[InputShaperCalibrator] G28 response timed out (may still be running)");
@@ -93,13 +85,9 @@ std::string InputShaperCalibrator::homing_error_message(const MoonrakerError& er
     return "Homing failed: " + MoonrakerError::extract_friendly_message(err.message);
 }
 
-// ============================================================================
-// check_accelerometer()
-// ============================================================================
-
 void InputShaperCalibrator::check_accelerometer(AccelCheckCallback on_complete,
                                                 ErrorCallback on_error) {
-    // Check if API is available
+    last_error_cause_.clear();
     if (!api_) {
         spdlog::warn("[InputShaperCalibrator] check_accelerometer called without API");
         if (on_error) {
@@ -108,7 +96,6 @@ void InputShaperCalibrator::check_accelerometer(AccelCheckCallback on_complete,
         return;
     }
 
-    // Transition to CHECKING_ADXL state
     state_ = State::CHECKING_ADXL;
     spdlog::info("[InputShaperCalibrator] Starting accelerometer check");
 
@@ -131,6 +118,7 @@ void InputShaperCalibrator::check_accelerometer(AccelCheckCallback on_complete,
                 },
                 [this, on_error](const MoonrakerError& err) {
                     state_ = State::IDLE;
+                    last_error_cause_ = err.message;
 
                     spdlog::error("[InputShaperCalibrator] Accelerometer check failed: {}",
                                   err.message);
@@ -146,22 +134,18 @@ void InputShaperCalibrator::check_accelerometer(AccelCheckCallback on_complete,
         [this, on_error](const MoonrakerError& err) {
             std::string msg = homing_error_message(err);
             state_ = State::IDLE;
+            last_error_cause_ = err.message;
             if (on_error) {
                 on_error(msg);
             }
         });
 }
 
-// ============================================================================
-// run_calibration()
-// ============================================================================
-
 void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progress,
                                             ResultCallback on_complete, ErrorCallback on_error) {
-    // Normalize axis to uppercase
+    last_error_cause_.clear();
     char normalized_axis = static_cast<char>(std::toupper(static_cast<unsigned char>(axis)));
 
-    // Validate axis
     if (normalized_axis != 'X' && normalized_axis != 'Y') {
         spdlog::warn("[InputShaperCalibrator] Invalid axis: {}", axis);
         if (on_error) {
@@ -171,7 +155,6 @@ void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progr
         return;
     }
 
-    // Check if API is available
     if (!api_) {
         spdlog::warn("[InputShaperCalibrator] run_calibration called without API");
         if (on_error) {
@@ -190,7 +173,6 @@ void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progr
         return;
     }
 
-    // Transition to appropriate testing state
     state_ = (normalized_axis == 'X') ? State::TESTING_X : State::TESTING_Y;
     spdlog::info("[InputShaperCalibrator] Starting calibration for axis {}", normalized_axis);
 
@@ -198,9 +180,10 @@ void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progr
     ensure_homed_then(
         api_, *lifetime_,
         [this, normalized_axis, on_progress, on_complete, on_error]() {
-            auto api_progress = [on_progress](int percent, ShaperCalibrationPhase phase) {
+            auto api_progress = [on_progress](int percent, ShaperCalibrationPhase phase,
+                                              float freq_hz) {
                 if (on_progress) {
-                    on_progress(percent, phase);
+                    on_progress(percent, phase, freq_hz);
                 }
             };
 
@@ -229,6 +212,7 @@ void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progr
                 },
                 [this, on_error](const MoonrakerError& err) {
                     state_ = State::IDLE;
+                    last_error_cause_ = err.message;
                     spdlog::error("[InputShaperCalibrator] Calibration failed: {}", err.message);
                     if (on_error) {
                         std::string halt = firmware_halt_message(err);
@@ -241,24 +225,49 @@ void InputShaperCalibrator::run_calibration(char axis, ProgressCallback on_progr
         [this, on_error](const MoonrakerError& err) {
             std::string msg = homing_error_message(err);
             state_ = State::IDLE;
+            last_error_cause_ = err.message;
             if (on_error) {
                 on_error(msg);
             }
         });
 }
 
-// ============================================================================
-// emergency_abort()
-// ============================================================================
+void InputShaperCalibrator::run_both_axes(AxisProgressCallback on_progress,
+                                          BothAxesCallback on_complete, ErrorCallback on_error) {
+    results_ = {};
+    auto progress_for = [on_progress](char axis) {
+        return [on_progress, axis](int percent, ShaperCalibrationPhase phase, float freq_hz) {
+            if (on_progress) {
+                on_progress(axis, percent, phase, freq_hz);
+            }
+        };
+    };
+    // Each next axis starts on the main thread, and not at all once this
+    // calibrator is gone.
+    auto run_y = lifetime_->bg_cb("InputShaperCalibrator::run_y",
+                                  [this, progress_for, on_complete, on_error]() {
+                                      run_calibration(
+                                          'Y', progress_for('Y'),
+                                          [this, on_complete](const InputShaperResult&) {
+                                              if (on_complete) {
+                                                  on_complete(results_);
+                                              }
+                                          },
+                                          on_error);
+                                  });
+    auto run_x = lifetime_->bg_cb(
+        "InputShaperCalibrator::run_x", [this, progress_for, run_y, on_error]() mutable {
+            run_calibration(
+                'X', progress_for('X'), [run_y](const InputShaperResult&) mutable { run_y(); },
+                on_error);
+        });
+    check_accelerometer([run_x](float) mutable { run_x(); }, on_error);
+}
 
 void InputShaperCalibrator::emergency_abort() {
     state_ = State::IDLE;
     helix::emergency_stop_and_restart(api_, "InputShaperCalibrator");
 }
-
-// ============================================================================
-// apply_settings()
-// ============================================================================
 
 void InputShaperCalibrator::apply_settings(const ApplyConfig& config, SuccessCallback on_success,
                                            ErrorCallback on_error) {
@@ -281,7 +290,6 @@ void InputShaperCalibrator::apply_settings(const ApplyConfig& config, SuccessCal
         return;
     }
 
-    // Check if API is available
     if (!api_) {
         spdlog::warn("[InputShaperCalibrator] apply_settings called without API");
         if (on_error) {

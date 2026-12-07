@@ -1,14 +1,21 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_heater_config.h"
 #include "ui_heater_icon_binder.h"
 #include "ui_temperature_utils.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
+#include "../test_helpers/log_capture.h"
+#include "app_globals.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "heater_type.h"
 #include "printer_state.h"
 
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
+
+#include <memory>
 #include <string>
 
 #include "../catch_amalgamated.hpp"
@@ -63,16 +70,37 @@ TEST_CASE("HeaterIconBinder: bind_subjects refuses to bind when both subjects ar
 
 // One real subject is enough to be useful (e.g. a sensor-only display with no
 // controllable target) — only the BOTH-null case is refused.
+TEST_CASE("HeaterIconBinder: a missing required glyph is logged as an error", "[heater_binder]") {
+    LVGLTestFixture fixture;
+    lv_obj_t* root = lv_obj_create(lv_screen_active());
+    auto& state = get_printer_state();
+
+    auto sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(8);
+    sink->set_level(spdlog::level::err);
+    auto attached = std::make_unique<helix::ScopedLogSink>(sink);
+    HeaterIconBinder binder;
+    CHECK_FALSE(binder.bind(root, state, HeaterType::Bed));
+    const bool optional_silent = sink->last_formatted().empty();
+    CHECK_FALSE(binder.bind_required(root, state, HeaterType::Bed));
+    const auto logged = sink->last_formatted();
+    attached.reset();
+
+    CHECK(optional_silent);
+    REQUIRE(logged.size() == 1);
+    CHECK(logged[0].find("bed_icon_glyph") != std::string::npos);
+}
+
 TEST_CASE("HeaterIconBinder: bind_subjects still binds when only one subject is non-null",
           "[heater_binder]") {
-    LVGLTestFixture fixture;
+    // The theme is up, as in the app: the heating animator binds its change subject.
+    XMLTestFixture fixture;
 
     lv_obj_t* root = lv_obj_create(lv_screen_active());
     lv_obj_t* icon = lv_label_create(root);
     lv_obj_set_name(icon, "bed_icon_glyph");
 
-    lv_subject_t current;
-    lv_subject_init_int(&current, 250);
+    helix::Subject current;
+    current.init_int(250);
 
     HeaterIconBinder binder;
     REQUIRE(binder.bind_subjects(root, "bed_icon_glyph", &current, nullptr));
@@ -110,15 +138,15 @@ lv_color_t icon_text_color(lv_obj_t* icon) {
     return lv_obj_get_style_text_color(icon, LV_PART_MAIN);
 }
 
-// The animator's own tolerance (TEMP_TOLERANCE in ui_heating_animator.cpp) is
+// The animator's own tolerance (kTempTolerance in ui_heating_animator.cpp) is
 // 20 decidegrees = 2 degrees. Hardcoded here (matching the convention already
 // used in test_heating_animator_state.cpp) so the expected color is derived
 // independently rather than importing the private constant.
-constexpr int TOLERANCE_DECI = 20;
+constexpr int kToleranceDeci = 20;
 
 lv_color_t expected_color(int current_deci, int target_deci) {
     return helix::ui::temperature::get_heating_state_color(current_deci, target_deci,
-                                                           TOLERANCE_DECI);
+                                                           kToleranceDeci);
 }
 
 } // namespace
@@ -198,6 +226,20 @@ TEST_CASE_METHOD(XMLTestFixture, "HeaterIconBinder: is_bound() toggles around a 
 
     binder.unbind();
     REQUIRE_FALSE(binder.is_bound());
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "HeaterIconBinder: an explicit icon name binds that glyph only",
+                 "[heater_binder]") {
+    // A root carrying only a second, differently named chamber glyph: the
+    // conventional name finds nothing there, the explicit one binds.
+    lv_obj_t* root = create_icon_root(test_screen(), "chamber_hero_icon_glyph");
+
+    HeaterIconBinder conventional;
+    REQUIRE_FALSE(conventional.bind(root, state(), HeaterType::Chamber));
+
+    HeaterIconBinder named;
+    REQUIRE(named.bind(root, state(), HeaterType::Chamber, "chamber_hero_icon_glyph"));
+    REQUIRE(named.is_bound());
 }
 
 TEST_CASE_METHOD(
@@ -310,10 +352,10 @@ TEST_CASE_METHOD(XMLTestFixture,
     // bind() on Bed/Chamber must pass its SubjectLifetime token into
     // observe<int>() (CLAUDE.md invariant #4, issue #705): if it doesn't,
     // the ObserverGuard has no way to know the subject died, and reset()
-    // below would call lv_observer_remove() on memory that
+    // below would call lv_observer_delete() on memory that
     // PrinterTemperatureState::deinit_subjects() already freed via
-    // lv_subject_deinit(). This is the same bool-token path covered for a
-    // synthetic subject in test_observer_cleanup_ordering.cpp's #816 tests —
+    // helix::subject_reset(). This is the same bool-token path covered for a
+    // synthetic subject in test_observer_factory.cpp's #816 tests —
     // here it runs against the real PrinterState accessors bind() uses.
     //
     // ObserverGuard::invalidate_all() is NOT involved: that is a separate,
@@ -334,7 +376,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     REQUIRE(chamber_binder.is_bound());
 
     // Simulate a printer-state reinit cycle: signals subject death (each
-    // lifetime bool -> false) then frees the subjects via lv_subject_deinit().
+    // lifetime bool -> false) then resets the subjects via helix::subject_reset().
     state().deinit_subjects();
 
     // Must not crash.
@@ -419,10 +461,10 @@ TEST_CASE("HeaterIconBinder: observers survive widget deletion without unbind",
           "[heater_binder][rebuild]") {
     LVGLTestFixture fixture;
 
-    lv_subject_t current;
-    lv_subject_t target;
-    lv_subject_init_int(&current, 250);
-    lv_subject_init_int(&target, 2000);
+    helix::Subject current;
+    helix::Subject target;
+    current.init_int(250);
+    target.init_int(2000);
 
     lv_obj_t* root = lv_obj_create(lv_screen_active());
     lv_obj_t* icon = lv_label_create(root);
@@ -462,10 +504,10 @@ TEST_CASE_METHOD(XMLTestFixture,
 
     lv_color_t label_before = lv_obj_get_style_text_color(label, LV_PART_MAIN);
 
-    lv_subject_t current;
-    lv_subject_t target;
-    lv_subject_init_int(&current, 250);
-    lv_subject_init_int(&target, 0);
+    helix::Subject current;
+    helix::Subject target;
+    current.init_int(250);
+    target.init_int(0);
 
     HeaterIconBinder binder;
     REQUIRE(binder.bind_subjects(row, "bed_icon_glyph", &current, &target));

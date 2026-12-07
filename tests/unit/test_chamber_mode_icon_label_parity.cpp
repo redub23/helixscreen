@@ -10,7 +10,7 @@
  * chamber icon with the plain (mode-unaware) classify_heat_state(), so a
  * chamber in Maintaining mode — where the "target" is a cooling CEILING, not
  * a heat goal — pulsed heating-red while the label beside it (which already
- * had Maintaining-aware logic) showed a neutral color. The fix routes both
+ * had Maintaining-aware logic) showed a neutral color. Both go
  * through the shared classify_heat_state_with_mode().
  *
  * Drives BOTH consumers off the SAME underlying PrinterState chamber subjects
@@ -23,9 +23,9 @@
 #include "ui_heater_icon_binder.h"
 #include "ui_temp_display.h"
 #include "ui_temperature_utils.h"
-#include "ui_update_queue.h"
 
 #include "../test_fixtures.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "printer_state.h"
 #include "printer_temperature_state.h"
@@ -129,6 +129,11 @@ TEST_CASE_METHOD(XMLTestFixture,
         {"Maintaining: at ceiling", 2000, 2000, ChamberMode::Maintaining},
         {"Maintaining: tolerance boundary, still neutral", 2020, 2000, ChamberMode::Maintaining},
         {"Maintaining: above ceiling", 2100, 2000, ChamberMode::Maintaining},
+        // Resting classifies exactly like Maintaining (cooling ceiling), so the
+        // label/icon pair must also agree there; only the status glyph differs.
+        {"Resting: far below standing target", 0, 2000, ChamberMode::Resting},
+        {"Resting: at standing target", 2000, 2000, ChamberMode::Resting},
+        {"Resting: above standing target", 2100, 2000, ChamberMode::Resting},
     };
 
     for (const auto& c : cases) {
@@ -146,7 +151,7 @@ TEST_CASE_METHOD(XMLTestFixture,
     binder.unbind();
 }
 
-// The pulse-suppression side of the fix (Maintaining must never pulse, even
+// Pulse suppression (Maintaining must never pulse, even
 // when cold) is covered directly against helix::ui::HeatingIconAnimator in
 // test_heating_animator_state.cpp — lv_anim_get() keys off the animator
 // instance as its `var`, which is a private member here (animator_), so that

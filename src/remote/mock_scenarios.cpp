@@ -10,7 +10,10 @@
 
 #include "ams_backend_mock.h"
 #include "ams_state.h"
-#include "http_executor.h"
+#include "app_globals.h"
+#include "core/http_executor.h"
+#include "moonraker_client_mock.h"
+#include "print_start_phase.h"
 #include "thumbnail_processor.h"
 
 #include <spdlog/spdlog.h>
@@ -20,6 +23,7 @@
 #include <functional>
 #include <lvgl.h>
 #include <thread>
+#include <tuple>
 
 // LVGL XML subject lookup
 #include "helix-xml/src/xml/lv_xml.h"
@@ -40,7 +44,7 @@ static void set_int(const char* name, int value) {
 static void set_string(const char* name, const char* value) {
     lv_subject_t* s = lv_xml_get_subject(nullptr, name);
     if (s) {
-        lv_subject_copy_string(s, value);
+        lv_subject_set_string(s, value);
     } else {
         spdlog::warn("[Scenario] Subject not found: {}", name);
     }
@@ -56,7 +60,7 @@ static void apply_clog_state(const std::function<void(AmsBackendMock&)>& mutate)
     auto* backend = AmsState::instance().get_backend();
     auto* mock = backend ? backend->as_mock() : nullptr;
     if (!mock) {
-        spdlog::warn("[Scenario] No mock AMS backend — clog scenario skipped");
+        spdlog::warn("[Scenario] No mock AMS backend — scenario skipped");
         return;
     }
     mutate(*mock);
@@ -104,13 +108,22 @@ static void clear_clog_sources(AmsBackendMock& mock) {
 /// A filament pressure sensor on unit 0 reading `pressure` against
 /// `set_point` (-1: none published), and nothing else measuring. Read as such
 /// by every simulated type but Happy Hare, whose buffer is system-level.
-static void set_fps(AmsBackendMock& mock, float pressure, float set_point = 0.5f) {
+static void set_fps(AmsBackendMock& mock, float pressure, float set_point = 0.5f,
+                    bool compression_only = false, bool filament_loaded = false) {
     clear_clog_sources(mock);
     BufferHealth h;
     h.fps_value = h.smoothed_fps = pressure;
     h.fps_set_point = set_point;
     h.fps_reported = true;
+    h.compression_only = compression_only;
+    h.filament_loaded = filament_loaded;
     mock.set_unit_buffer_health(0, h);
+}
+
+/// A compression-only pressure sensor (0 none .. 1 full), drawn as a one-sided gauge.
+static void set_pressure(AmsBackendMock& mock, float pressure, float set_point = 0.5f,
+                         bool filament_loaded = true) {
+    set_fps(mock, pressure, set_point, /*compression_only=*/true, filament_loaded);
 }
 
 static std::vector<MockScenario> clog_scenarios() {
@@ -221,6 +234,7 @@ static std::vector<MockScenario> clog_scenarios() {
                          h.fault_detection_enabled = true;
                          h.error_sensitivity = 7.0f;
                          h.state = "Trailing";
+                         h.motion = BufferMotion::Compressed;
                          h.distance_to_fault = 1.5f; // close to the threshold
                          m.set_unit_buffer_health(0, h);
                      });
@@ -241,6 +255,33 @@ static std::vector<MockScenario> clog_scenarios() {
     s.push_back({"buffer_fps_no_target", "Filament pressure sensor with no set point",
                  []() { apply_clog_state([](AmsBackendMock& m) { set_fps(m, 0.32f, -1.0f); }); }});
 
+    s.push_back({"buffer_pressure_on_target", "Compression-only pressure sensor on its set point",
+                 []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.52f); }); }});
+
+    s.push_back({"buffer_pressure_below", "Compression-only pressure sensor below its set point",
+                 []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.32f); }); }});
+
+    s.push_back({"buffer_pressure_above", "Compression-only pressure sensor above its set point",
+                 []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.71f); }); }});
+
+    s.push_back({"buffer_pressure_full", "Compression-only pressure sensor near full: danger",
+                 []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.97f); }); }});
+
+    s.push_back({"buffer_pressure_empty_loaded",
+                 "Compression-only pressure sensor near empty with filament loaded: warning",
+                 []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.03f); }); }});
+
+    s.push_back({"buffer_pressure_empty_unloaded",
+                 "Compression-only pressure sensor near empty with no filament: neutral", []() {
+                     apply_clog_state([](AmsBackendMock& m) {
+                         set_pressure(m, 0.03f, 0.5f, /*filament_loaded=*/false);
+                     });
+                 }});
+
+    s.push_back(
+        {"buffer_pressure_no_target", "Compression-only pressure sensor with no set point",
+         []() { apply_clog_state([](AmsBackendMock& m) { set_pressure(m, 0.53f, -1.0f); }); }});
+
     s.push_back({"buffer_fps_with_clog",
                  "Filament pressure sensor and AFC fault detection both reporting", []() {
                      apply_clog_state([](AmsBackendMock& m) {
@@ -252,6 +293,7 @@ static std::vector<MockScenario> clog_scenarios() {
                          h.fault_detection_enabled = true;
                          h.error_sensitivity = 7.0f;
                          h.state = "Trailing";
+                         h.motion = BufferMotion::Compressed;
                          h.distance_to_fault = 1.5f;
                          m.set_unit_buffer_health(0, h);
                      });
@@ -286,7 +328,7 @@ static std::vector<MockScenario> build_scenarios() {
                              set_int("bed_temp", 230); // 23.0°C (ambient)
                              set_int("bed_target", 0);
                              set_int("fan_speed", 0);
-                             set_int("print_start_phase", 0); // IDLE
+                             set_int("print_start_phase", static_cast<int>(PrintStartPhase::IDLE));
                          }});
 
     // --- printing ---
@@ -309,7 +351,8 @@ static std::vector<MockScenario> build_scenarios() {
                              set_int("bed_temp", 600); // 60.0°C
                              set_int("bed_target", 600);
                              set_int("fan_speed", 255);
-                             set_int("print_start_phase", 10); // COMPLETE (past start)
+                             set_int("print_start_phase",
+                                     static_cast<int>(PrintStartPhase::COMPLETE));
                              set_int("print_show_progress", 1);
                          }});
 
@@ -330,8 +373,46 @@ static std::vector<MockScenario> build_scenarios() {
                              set_int("bed_temp", 600);
                              set_int("bed_target", 600);
                              set_int("fan_speed", 0);
-                             set_int("print_start_phase", 10);
+                             set_int("print_start_phase",
+                                     static_cast<int>(PrintStartPhase::COMPLETE));
                          }});
+
+    // --- monitor_pause ---
+    // What Print Handy sends to pause a print it judged failed: the M117
+    // announcement, then Moonraker's /printer/print/pause, which runs PAUSE.
+    // Through the mock's G-code path, so the screen sees the real frames.
+    // Needs a running print (HELIX_MOCK_AUTO_PRINT=1).
+    scenarios.push_back(
+        {"monitor_pause", "An outside monitor (Print Handy) pauses the running print", []() {
+             auto* mock = get_moonraker_client_mock();
+             if (!mock) {
+                 spdlog::warn("[Scenario] No mock Moonraker client: monitor_pause skipped");
+                 return;
+             }
+             mock->gcode_script("M117 Paused by Print Handy: possible spaghetti");
+             mock->gcode_script("PAUSE");
+         }});
+
+    // What an AFC unit's lane drive does on its own, as a V0's ACE recorded it (HELIX_MOCK_AMS=
+    // afc_ace or afc): a spool pushed into lane 4 fed to the hub inlet, lane 4 ejected, and an
+    // ACE firmware's rewind of lane 4's slot (empty it first: HELIX_MOCK_AMS_FILL=,,,empty).
+    for (const auto& [name, label, gcode] :
+         {std::tuple{"lane_stage", "The unit feeds a spool pushed into lane 4 to the hub",
+                     "_MOCK_LANE_STAGE LANE=lane4"},
+          std::tuple{"lane_eject", "AFC ejects lane 4; the unit winds it back",
+                     "LANE_UNLOAD LANE=lane4"},
+          std::tuple{"ace_rollback", "The ACE firmware rewinds lane 4's slot",
+                     "_MOCK_ACE_ROLLBACK LANE=lane4"}}) {
+        const std::string command = gcode;
+        scenarios.push_back({name, label, [command]() {
+                                 auto* mock = get_moonraker_client_mock();
+                                 if (!mock) {
+                                     spdlog::warn("[Scenario] No mock Moonraker client");
+                                     return;
+                                 }
+                                 mock->gcode_script(command);
+                             }});
+    }
 
     // --- error ---
     scenarios.push_back({"error", "Klippy error state", []() {
@@ -366,7 +447,8 @@ static std::vector<MockScenario> build_scenarios() {
                              set_int("print_active", 1);
                              set_int("print_progress", 0);
                              set_int("print_show_progress", 0);
-                             set_int("print_start_phase", 4); // HEATING_NOZZLE
+                             set_int("print_start_phase",
+                                     static_cast<int>(PrintStartPhase::HEATING_NOZZLE));
                              set_int("print_start_progress", 65);
                              set_string("print_start_message", "Heating Nozzle...");
                              set_string("print_start_time_left", "~2 min left");
@@ -387,6 +469,7 @@ static std::vector<MockScenario> build_scenarios() {
                              set_string("ams_system_name", "Happy Hare");
                              set_string("ams_action_detail", "Idle");
                              set_string("ams_current_material_text", "PLA");
+                             set_int("ams_current_has_material", 1);
                              set_string("ams_current_slot_text", "Gate 0");
                              set_int("ams_supports_bypass", 1);
                              set_int("ams_bypass_active", 0);
@@ -401,6 +484,7 @@ static std::vector<MockScenario> build_scenarios() {
                              set_string("ams_system_name", "AFC");
                              set_string("ams_action_detail", "Idle");
                              set_string("ams_current_material_text", "PETG");
+                             set_int("ams_current_has_material", 1);
                              set_string("ams_current_slot_text", "Lane 2");
                              set_int("ams_supports_bypass", 0);
                          }});
@@ -413,6 +497,7 @@ static std::vector<MockScenario> build_scenarios() {
                              set_string("ams_system_name", "AFC");
                              set_string("ams_action_detail", "Loading Lane 3...");
                              set_string("ams_current_material_text", "ABS");
+                             set_int("ams_current_has_material", 1);
                              set_string("ams_current_slot_text", "Lane 3");
                          }});
 
@@ -434,7 +519,7 @@ static std::vector<MockScenario> build_scenarios() {
     // drains the entire batch each time, so there's no way to widen that window
     // from the subject side. HttpExecutor::inflight() instead stays incremented for
     // the full wall-clock duration of the submitted job body (see
-    // http_executor.h's `submit()` — incremented there, decremented only on
+    // core/http_executor.h's `submit()` — incremented there, decremented only on
     // completion), so a deliberately slow job gives wait_idle(timeout=0.0) a
     // multi-hundred-millisecond window to land in instead of a sub-tick race.
     // 2s comfortably exceeds subprocess-spawn latency even under heavy load
@@ -473,6 +558,18 @@ static std::vector<MockScenario> build_scenarios() {
     for (const auto& c : clog_scenarios()) {
         scenarios.push_back(c);
     }
+
+    // A spool fed into the second lane, and that lane running out, as its
+    // sensor reports them to an open spool editor.
+    scenarios.push_back({"lane2_filled", "The second lane's sensor reads a spool", []() {
+                             apply_clog_state([](AmsBackendMock& m) {
+                                 m.force_slot_status(1, SlotStatus::AVAILABLE);
+                             });
+                         }});
+    scenarios.push_back(
+        {"lane2_empty", "The second lane's sensor reads empty", []() {
+             apply_clog_state([](AmsBackendMock& m) { m.force_slot_status(1, SlotStatus::EMPTY); });
+         }});
 
     return scenarios;
 }

@@ -20,8 +20,28 @@ enum class ClogMeterMode : int {
     None = 0,
     Encoder = 1,   ///< 0..100 clog percentage, gradient safe -> clogged
     Flowguard = 2, ///< -100..+100, tangle at one end and clog at the other
-    Buffer = 3,    ///< 0..100 AFC buffer fault proximity
+    Buffer = 3,    ///< 0..100 buffer fault proximity
+    /// A Klipper filament_motion_sensor: a state, not a gauge. `value` is one
+    /// of the kMotion*Value constants below (#1823).
+    Motion = 4,
 };
+
+/// The three readings a filament motion sensor can give. Moving is an empty
+/// fill, jammed a full one (always with the warning flag set), and disarmed
+/// sits below the scale, so a linear renderer clamps it to empty too.
+constexpr int kMotionMovingValue = 0;
+constexpr int kMotionJammedValue = 100;
+constexpr int kMotionDisarmedValue = -1;
+
+/// The kMotion*Value a filament motion sensor's reading lands on. Klipper reports
+/// `filament_detected` false whenever the encoder has not seen movement, but that
+/// is a jam only while a print runs: outside one there is nothing to move, and a
+/// sensor some backends run as a presence switch reads empty with an empty head.
+int motion_sensor_value(bool armed, bool filament_moving, bool print_running);
+
+/// Whether a mode reports a state rather than a measurement, so it has no
+/// danger band and no peak to draw.
+bool clog_meter_is_state(int mode);
 
 /// Whether a mode's reading runs out from a centre rather than up from nothing,
 /// so its two ends mean opposite faults.
@@ -48,14 +68,10 @@ struct ClogMeterTint {
 /// the scale, so tinting the middle of a symmetrical range says nothing.
 ClogMeterTint clog_meter_tint(int mode, int value, int warning);
 
-/// clog_meter_tint() with its tokens resolved against the live theme, for the
-/// two widgets that actually paint. Kept beside the rule so the arc and the bar
-/// cannot drift into resolving it differently.
-lv_color_t resolve_clog_tint(int mode, int value, int warning);
-
 /// Severity of the current reading, as `clog_meter_status` carries it to the
 /// status glyph. Ordered, so a renderer can compare rather than switch.
 enum class ClogMeterStatus : int {
+    Off = -1,    ///< The detector is present but not armed: it would not catch a fault
     Ok = 0,      ///< Below the danger threshold, or nothing to report
     Warning = 1, ///< At or past the threshold, but the backend has not tripped
     Fault = 2,   ///< The backend is reporting a warning: clogged, tangled, faulted
@@ -67,7 +83,8 @@ enum class ClogMeterStatus : int {
 /// pauses a print — so it always reads as a fault. Below that, a reading that
 /// has reached the danger threshold is a warning even though nothing has
 /// tripped yet, which is the whole point of showing a threshold at all.
-/// `value` is compared by magnitude so Flowguard's tangle side counts.
+/// `value` is compared by magnitude so Flowguard's tangle side counts. A
+/// disarmed motion sensor is Off.
 ClogMeterStatus clog_meter_status(int mode, int value, int warning, int danger_pct);
 
 /// Severity of an AFC buffer's fault countdown, the decision the clog meter
@@ -87,20 +104,38 @@ enum class ClogNote : int {
 /// a trip with no reason falls through, since there is nothing to show for it.
 ClogNote clog_meter_note(bool tripped, bool has_reason, bool tangle_active, bool tangle_boosted);
 
-/// Bands a filament buffer reading (`|bias| * 100`) is judged against: from
-/// kPressureWarningPct it has drifted off its target, from kPressureFaultPct
-/// the buffer is close to an end stop.
-constexpr int kPressureWarningPct = 30;
-constexpr int kPressureFaultPct = 70;
+/// How far a buffer may sit from a rail and still be worked normally. A buffer away from
+/// its center is normal operation, so where a reading sits only ever warns, and only once it
+/// is at or near an end stop: a bias of kBufferEndStopPct either way (`|bias| * 100`), or a
+/// compression-only pressure at kBufferEndStopPct or more, or at 100 - kBufferEndStopPct or
+/// less with filament loaded. Danger comes from a fault the backend reports, never from where
+/// the reading sits.
+constexpr int kBufferEndStopPct = 90;
 
-/// Severity of a buffer reading, `bias * 100` (-100..+100), by magnitude.
+/// The buffer slider's dashed window around center, `|bias| * 100` either way: where the
+/// thumb sits while the buffer is near its target. Drawn only; it judges nothing.
+constexpr int kBufferTargetWindowPct = 30;
+
+/// How far a compression-only reading may sit from its set point, in points
+/// either way, and still read as on target.
+constexpr int kPressureTargetDeadbandPct = 5;
+
+/// Severity of a compression-only reading (0..100) by kBufferEndStopPct. @p loaded is
+/// whether the lane has filament, which is what makes an empty gauge a problem.
+ClogMeterStatus fill_pressure_status(int pct, bool loaded);
+
+/// Where a compression-only reading sits against its set point.
+enum class PressureTargetSide : int { At, Above, Below };
+PressureTargetSide pressure_target_side(int pct, int target_pct);
+
+/// Severity of a buffer reading, `bias * 100` (-100..+100), by kBufferEndStopPct.
 ClogMeterStatus pressure_status(int pct);
 
 /// pressure_status() of a buffer bias (-1..+1, clamped; NaN reads as 0).
 ClogMeterStatus pressure_status_of_bias(float bias);
 
-/// The design token a buffer reading of this severity is drawn in: neutral on
-/// target, warning off it, danger near an end stop.
+/// The design token a buffer reading of this severity is drawn in: neutral in normal
+/// operation, warning at an end stop, danger on a reported fault.
 const char* buffer_status_token(ClogMeterStatus s);
 
 /// Which way a buffer bias (-1..+1) leans. Negative is tension (the extruder
@@ -114,7 +149,8 @@ BufferLean buffer_lean(float bias);
 /// distance at or beyond the fault threshold collapses to zero as well
 /// (`BufferHealth::danger_value()`). Neither is a measurement, so both
 /// renderers stand a check icon in place of the reading instead of drawing an
-/// empty scale — which is what the bar did before it shared this predicate.
+/// empty scale. A motion sensor seeing filament move has nothing to report
+/// either.
 ///
 /// This is not the same as `ClogMeterMode::None`: mode 0 means there is no
 /// detection hardware at all and the whole widget hides itself from XML.

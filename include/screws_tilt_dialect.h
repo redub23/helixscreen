@@ -4,12 +4,12 @@
 #pragma once
 
 #include "calibration_types.h"
+#include "helix_shared_callback.h"
 #include "i_moonraker_api.h"
+#include "json_fwd.h"
 
 #include <functional>
 #include <vector>
-
-#include "hv/json.hpp"
 
 /**
  * @file screws_tilt_dialect.h
@@ -43,10 +43,15 @@ void request_exit(IMoonrakerClient& client, const PrinterDiscovery& hw);
 /// caller runs the standard path.
 bool start_dialect_sequence(IMoonrakerClient& client, IMoonrakerAPI& api,
                             const PrinterDiscovery& hw, ScrewTiltCallback on_success,
-                            std::function<void(const MoonrakerError&)> on_error);
+                            helix::SharedCallback<void(const MoonrakerError&)> on_error);
 
 /// configfile.settings sections that can carry screw_thread, upstream first.
 [[nodiscard]] const std::vector<const char*>& config_section_names();
+
+/// How many bed screws a configfile.settings section lists: its `screwN`
+/// keys (`screw1`, `screw2`, ...), not their `screwN_name` labels. 0 for a
+/// section that is not an object or lists none.
+[[nodiscard]] int config_screw_count(const nlohmann::json& section);
 
 } // namespace screws_tilt
 } // namespace helix

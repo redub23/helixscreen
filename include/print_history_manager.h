@@ -3,21 +3,22 @@
 
 #pragma once
 
-#include "ui_coalesced_timer.h"
-#include "ui_observer_guard.h"
-
 #include "async_lifetime_guard.h"
+#include "core/coalesced_timer.h"
+#include "core/observer_guard.h"
+#include "helix_callback.h"
 #include "print_history_data.h"
 
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-class IMoonrakerAPI;
 namespace helix {
+class IMoonrakerAPI;
 class IMoonrakerClient;
 class PrintHistoryManagerTestAccess;
 } // namespace helix
@@ -41,7 +42,7 @@ struct PrintHistoryStats {
 
 namespace helix {
 /// Observer callback when history data changes
-using HistoryChangedCallback = std::function<void()>;
+using HistoryChangedCallback = helix::Callback<void()>;
 } // namespace helix
 
 namespace helix {
@@ -124,11 +125,10 @@ class PrintHistoryManager {
      * @param api IMoonrakerAPI for fetching history
      * @param client helix::IMoonrakerClient for notification subscription
      */
-    PrintHistoryManager(IMoonrakerAPI* api, helix::IMoonrakerClient* client);
+    PrintHistoryManager(helix::IMoonrakerAPI* api, helix::IMoonrakerClient* client);
 
     ~PrintHistoryManager();
 
-    // Non-copyable
     PrintHistoryManager(const PrintHistoryManager&) = delete;
     PrintHistoryManager& operator=(const PrintHistoryManager&) = delete;
 
@@ -243,7 +243,7 @@ class PrintHistoryManager {
 
     /// Jobs a COMPLETE load asks for. A job with metadata runs ~1.6 KB on the
     /// wire, so the ESP32 asks for fewer: its WebSocket client drops any message
-    /// over 256 KB (MAX_MESSAGE_BYTES in esp_moonraker_client.h), and a dropped
+    /// over 256 KB (kMaxMessageBytes in esp_moonraker_client.h), and a dropped
     /// response is never answered. A load that comes back full holds the newest
     /// jobs only (see covers_since()).
 #if defined(HELIX_PLATFORM_ESP32)
@@ -321,7 +321,7 @@ class PrintHistoryManager {
      */
     void ensure_loaded(helix::HistoryScope scope);
 
-    /// From now on, each connection fetches history only after on_discovery_complete():
+    /// After this call, each connection fetches history only after on_discovery_complete():
     /// a history reply then never competes with discovery, and a reconnect does not ask
     /// for it before anything else. A fetch asked for earlier waits and runs then.
     void hold_until_discovery();
@@ -367,6 +367,16 @@ class PrintHistoryManager {
      */
     void forget_printer();
 
+    /**
+     * @brief Drop one job the user deleted, and tell observers
+     *
+     * Moonraker sends no history notification for a deleted job, so without
+     * this the cache keeps serving it until the next full load.
+     *
+     * @param job_id Moonraker job id of the deleted record
+     */
+    void forget_job(const std::string& job_id);
+
     // ========================================================================
     // Observer Pattern
     // ========================================================================
@@ -389,7 +399,7 @@ class PrintHistoryManager {
      * @brief Remove observer callback by pointer
      *
      * Removes the callback registered with add_observer(). Uses pointer
-     * comparison, so this actually works (unlike std::function comparison).
+     * comparison, since the callbacks themselves cannot be compared.
      *
      * @param cb Pointer to callback to remove
      */
@@ -470,6 +480,13 @@ class PrintHistoryManager {
      */
     void notify_observers();
 
+    /// Whether the archive @p filename is still listed, for a printer that
+    /// keeps no metadata for archives; answers through on_original_answered().
+    void look_for_archive(const std::string& filename, uint64_t generation);
+    /// Answers every archive waiting on @p dir's listing from @p listed (name
+    /// to modified time), or as missing when the listing failed (null).
+    void answer_archive_listing(const std::string& dir, uint64_t generation,
+                                const std::unordered_map<std::string, double>* listed);
     /// A job printed from a copy this app rewrote names the rewrite, whose file
     /// (and thumbnails) are deleted when the print ends. When the name places
     /// the original (gcode::trusted_original_path()), present the job as the
@@ -535,7 +552,7 @@ class PrintHistoryManager {
     void watch_connection_state();
 
     // Dependencies
-    IMoonrakerAPI* api_;
+    helix::IMoonrakerAPI* api_;
     helix::IMoonrakerClient* client_;
 
     // Cached data
@@ -544,6 +561,9 @@ class PrintHistoryManager {
     std::unordered_map<std::string, OriginalFile> originals_;
     /// Bumped by invalidate(), so an answer asked for before it is dropped.
     uint64_t originals_generation_ = 0;
+    /// Archives waiting on a directory listing under way, by generation and
+    /// directory: one listing answers every archive in it.
+    std::map<std::pair<uint64_t, std::string>, std::vector<std::string>> archive_listings_;
 
     // Observers (stored as pointers for reliable removal)
     std::vector<helix::HistoryChangedCallback*> observers_;

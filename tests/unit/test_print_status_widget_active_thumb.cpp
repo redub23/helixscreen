@@ -9,21 +9,21 @@
  * `print_thumbnail_path` is published from the main thread inside an
  * `UpdateQueue::process_pending()` batch, and `lv_image_set_src` cascades
  * `update_align` -> `lv_obj_update_layout` up to the page grid. The idle sibling
- * (`reset_print_card_to_idle`) already carries both defences after three field
- * crashes; these cases pin the same two properties on the active path:
+ * (`reset_print_card_to_idle`) carries both defenses; these cases pin the same two properties on
+ * the active path:
  *
- *   1. nothing is written during the batch — the write lands on the next LVGL
+ *   1. nothing is written during the batch: the write lands on the next LVGL
  *      tick, via lv_async_call;
- *   2. once the card's subtree has been reparented onto lv_layer_top() — the
- *      shape populate_page's safe_clean_children() leaves behind — the write is
+ *   2. once the card's subtree has been reparented onto lv_layer_top() (the
+ *      shape populate_page's safe_clean_children() leaves behind), the write is
  *      skipped rather than relayouting a condemned tree (#1001).
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/print_state_test_drivers.h"
+#include "../test_helpers/print_status_widget_test_access.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
 #include "printer_state.h"
@@ -155,4 +155,67 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     PrintStatusWidget::destroy_formatter_for_test();
 
     CHECK(after_tick == kThumbB);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "print_status active thumbnail: publishes coalesce, detach cancels the apply",
+                 "[print_status][panel_widget][thumbnail]") {
+    std::string after_detach;
+    {
+        PrintStatusWidget widget;
+        widget.set_config({{"layout_style", "library"}});
+
+        lv_obj_t* comp = make_print_status(test_screen());
+        REQUIRE(comp != nullptr);
+        widget.attach(comp, test_screen());
+        helix::test::set_wire_state(get_printer_state(), PrintJobState::PRINTING);
+        process_lvgl(10);
+        process_lvgl(30);
+
+        CHECK_FALSE(PrintStatusWidgetTestAccess::active_apply_pending(widget));
+        get_printer_state().print_state().set_print_thumbnail("a.gcode", kThumbA);
+        get_printer_state().print_state().set_print_thumbnail("b.gcode", kThumbB);
+        helix::ui::UpdateQueue::instance().drain();
+        CHECK(PrintStatusWidgetTestAccess::active_apply_pending(widget));
+
+        widget.detach();
+        CHECK_FALSE(PrintStatusWidgetTestAccess::active_apply_pending(widget));
+        process_lvgl(30);
+        after_detach = active_thumb_src(comp);
+    }
+    PrintStatusWidget::destroy_formatter_for_test();
+
+    CHECK(after_detach != kThumbA);
+    CHECK(after_detach != kThumbB);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "print_status shows no picture for a print without a thumbnail (#2057)",
+                 "[print_status][panel_widget][thumbnail]") {
+    PrintStatusWidget widget;
+    widget.set_config({{"layout_style", "library"}});
+    lv_obj_t* comp = make_print_status(test_screen());
+    REQUIRE(comp != nullptr);
+    widget.attach(comp, test_screen());
+    helix::test::set_wire_state(get_printer_state(), PrintJobState::PRINTING);
+    process_lvgl(10);
+
+    const auto hidden = [comp](const char* name) {
+        lv_obj_t* img = lv_obj_find_by_name(comp, name);
+        REQUIRE(img != nullptr);
+        return lv_obj_is_hidden(img);
+    };
+    auto& ps = get_printer_state().print_state();
+    ps.set_print_thumbnail("plain.gcode", PrinterPrintState::no_thumbnail_placeholder());
+    process_lvgl(30);
+    CHECK(hidden("print_card_active_thumb"));
+    CHECK(hidden("detailed_thumb"));
+
+    ps.set_print_thumbnail("a.gcode", kThumbA);
+    process_lvgl(30);
+    CHECK_FALSE(hidden("print_card_active_thumb"));
+    CHECK_FALSE(hidden("detailed_thumb"));
+
+    widget.detach();
+    PrintStatusWidget::destroy_formatter_for_test();
 }

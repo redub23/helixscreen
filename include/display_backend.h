@@ -13,15 +13,21 @@
 
 #pragma once
 
-#include "data_root_resolver.h"
-#include "text_io.h"
+#include "board_identity.h"
+#include "core/data_root_resolver.h"
+#include "core/file_io.h"
+#include "core/text_io.h"
+#include "display_metrics.h"
+#include "input_wake_source_list.h"
 #include "touch_calibration.h"
 
+#include <cstdlib>
 #include <lvgl.h>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /**
  * @brief Display backend types supported by HelixScreen
@@ -32,6 +38,50 @@ enum class DisplayBackendType {
     DRM,   ///< Linux DRM/KMS - modern display API, better for Pi
     AUTO   ///< Auto-detect best available backend
 };
+
+namespace helix {
+
+/**
+ * @brief The display path HELIX_DISPLAY_BACKEND names
+ *
+ * `egl` is the DRM backend presenting through EGL/OpenGL ES rather than dumb
+ * buffers. `fb` is accepted for fbdev. An unset variable is None; anything
+ * else, the empty string included, is Unknown.
+ */
+enum class ForcedDisplayBackend { None, Drm, DrmEgl, Fbdev, Sdl, Unknown };
+
+inline ForcedDisplayBackend parse_forced_display_backend(const char* value) {
+    if (value == nullptr) {
+        return ForcedDisplayBackend::None;
+    }
+    const std::string_view v(value);
+    if (v == "drm") {
+        return ForcedDisplayBackend::Drm;
+    }
+    if (v == "egl") {
+        return ForcedDisplayBackend::DrmEgl;
+    }
+    if (v == "fbdev" || v == "fb") {
+        return ForcedDisplayBackend::Fbdev;
+    }
+    if (v == "sdl") {
+        return ForcedDisplayBackend::Sdl;
+    }
+    return ForcedDisplayBackend::Unknown;
+}
+
+/// Whether the app will own the panel through DRM (dumb buffers or EGL), given
+/// what HELIX_DISPLAY_BACKEND forces and whether DisplayBackendDRM is available.
+/// A forced drm or egl rung still falls back to fbdev in-process when DRM or its
+/// libraries are missing, and an unset or unknown value auto-detects DRM first.
+inline bool drm_will_own_panel(ForcedDisplayBackend forced, bool drm_available) {
+    if (forced == ForcedDisplayBackend::Fbdev || forced == ForcedDisplayBackend::Sdl) {
+        return false;
+    }
+    return drm_available;
+}
+
+} // namespace helix
 
 /**
  * @brief Result of display resolution auto-detection
@@ -239,26 +289,61 @@ inline int read_config_rotation(int default_value = 0) {
 
 namespace helix {
 
+/// HELIX_FORCE_ROTATION_PROBE: run the interactive probe even where the
+/// orientation is configured or known from the board.
+inline bool rotation_probe_forced() {
+    return std::getenv("HELIX_FORCE_ROTATION_PROBE") != nullptr;
+}
+
+/**
+ * @brief The board's panel mount as a first boot applies it, or -1
+ *
+ * Only where the kernel reports no panel_orientation and the probe is not
+ * forced, and only on the framebuffer geometry the mount was measured on.
+ *
+ * @param kernel_orientation The kernel's panel_orientation, -1 if absent
+ * @param native_w, native_h Framebuffer size before rotation
+ */
+inline int first_boot_board_mount(int kernel_orientation, int native_w, int native_h) {
+    if (rotation_probe_forced() || kernel_orientation >= 0) {
+        return -1;
+    }
+    return DisplayMetrics::board_mount_rotation(board::current(), native_w, native_h);
+}
+
 /**
  * @brief Rotation for the splash and the watchdog's crash dialog
  *
- * The CLI value, else the configured one, else the kernel's panel_orientation
- * (informational only: the kernel does not rotate the framebuffer itself).
+ * The CLI value, else the configured one (a saved 0 included, as the app honors
+ * it), else the orientation the app's first boot applies without asking: the
+ * kernel's panel_orientation (informational only: the kernel does not rotate the
+ * framebuffer itself), else the board's known mount (first_boot_board_mount).
+ *
+ * @param native_w, native_h Framebuffer size before rotation
  */
-inline int standalone_rotation(int cli_rotation) {
-    const int rotation = cli_rotation != 0 ? cli_rotation : read_config_rotation(0);
-    if (rotation != 0) {
-        return rotation;
+inline int standalone_rotation(int cli_rotation, int native_w, int native_h) {
+    if (cli_rotation != 0) {
+        return cli_rotation;
+    }
+    const int saved = read_config_rotation(-1);
+    if (saved >= 0) {
+        return saved;
     }
     const int kernel = detect_panel_orientation_from_cmdline();
-    return kernel > 0 ? kernel : 0;
+    if (kernel > 0) {
+        return kernel;
+    }
+    const int mount = first_boot_board_mount(kernel, native_w, native_h);
+    return mount > 0 ? mount : 0;
 }
 
 /**
  * @brief Rotation DisplayManager::init() applies at startup
  *
  * The requested rotation, else the kernel's panel_orientation when the
- * first-boot rotation probe owns this boot. It must be applied in init(),
+ * first-boot rotation probe owns this boot. The board's mount needs the
+ * framebuffer geometry, so DisplayManager::init() adds it after detecting the
+ * resolution (DisplayManager::Config::first_boot_probe). It must be applied in init(),
  * before the input devices exist: the backends gate the stored touch range and
  * calibration on the display's rotation from create_input_pointer()
  * (prestonbrown/helixscreen#1428).
@@ -376,6 +461,46 @@ class DisplayBackend {
     virtual lv_indev_t* create_input_pointer() = 0;
 
     /**
+     * @brief Open the touch panel again after LVGL deleted the pointer device
+     *
+     * lv_evdev deletes its own device when a read fails, as it does when a
+     * USB touch controller drops off the bus and re-enumerates
+     * (prestonbrown/helixscreen#2069). DisplayManager calls this on a timer
+     * until a device comes back. Only a real touch panel counts: no blind
+     * fallback onto whatever event node exists.
+     *
+     * @return the reopened pointer, or nullptr while none is back (always,
+     *         on a backend whose pointer cannot disappear)
+     */
+    virtual lv_indev_t* reopen_input_pointer() {
+        return nullptr;
+    }
+
+    /**
+     * @brief Input devices whose events arrive on a file descriptor
+     *
+     * While the display sleeps, the main loop waits on these instead of polling them
+     * (helix::SleepInputWait). A device left out keeps its read timer.
+     */
+    virtual std::vector<helix::InputWakeSource> input_wake_sources() const {
+        return {};
+    }
+
+    /// Adds @p indev, read from @p fd, to input_wake_sources() until LVGL deletes it:
+    /// an input device opened outside the backend (the volume keys). A backend
+    /// without wake sources ignores it.
+    virtual void add_input_wake_source(lv_indev_t* indev, int fd) {
+        (void)indev;
+        (void)fd;
+    }
+
+    /// Whether reopen_input_pointer() can ever bring a pointer back. DisplayManager
+    /// arms its retry only on a backend that says yes.
+    virtual bool can_reopen_input_pointer() const {
+        return false;
+    }
+
+    /**
      * @brief Create keyboard input device (optional)
      *
      * Not all backends support keyboard input. Returns nullptr
@@ -414,9 +539,9 @@ class DisplayBackend {
     /**
      * @brief Check if this backend is available on the current system
      *
-     * For SDL: checks if display can be opened
-     * For FBDEV: checks if /dev/fb0 exists and is accessible
-     * For DRM: checks if /dev/dri/card0 exists and is accessible
+     * For SDL: always true
+     * For FBDEV: checks that the framebuffer can be opened read/write
+     * For DRM: checks that the configured or auto-detected card is accessible
      *
      * @return true if backend can be used
      */
@@ -548,6 +673,25 @@ class DisplayBackend {
     }
 
     /**
+     * @brief Ask for a render scale: LVGL lays out at the native size divided by
+     *        @p scale and the backend upscales every flush (render_scale.h).
+     *
+     * Must be called before create_display(). The fbdev and DRM dumb-buffer
+     * backends honor it. DRM on the EGL path logs that it ignores it; SDL (Android
+     * included, which has its own rule in the SDL driver) ignores it silently.
+     */
+    void set_render_scale(float scale) {
+        render_scale_ = scale;
+    }
+    float requested_render_scale() const {
+        return render_scale_;
+    }
+    /// The render scale the display runs at: 1 unless create_display() applied one.
+    float applied_render_scale() const {
+        return applied_render_scale_;
+    }
+
+    /**
      * @brief Whether GPU-accelerated rendering (EGL/OpenGL ES) is active.
      *
      * Only the DRM backend can drive an EGL/GLES path; all other backends
@@ -613,11 +757,22 @@ class DisplayBackend {
     }
 
     /**
-     * @brief Detect panel orientation from DRM connector properties
+     * @brief Whether this rotation has to move to the fbdev backend
      *
-     * Queries the kernel's DRM connector "panel orientation" property to
-     * determine if the physical panel is mounted rotated. Works even on
-     * fbdev backends since DRM is still present in the kernel.
+     * DRM without a GPU or plane path for the angle cannot rotate at all, while
+     * fbdev rotates in software.
+     */
+    bool needs_fbdev_for_rotation(lv_display_rotation_t rot) const {
+        return type() == DisplayBackendType::DRM && !supports_hardware_rotation(rot);
+    }
+
+    /**
+     * @brief Detect how the panel is mounted
+     *
+     * Reads the kernel command line first (video=<device>:panel_orientation=<x>)
+     * and the DRM connector's "panel orientation" property second, in builds
+     * with HELIX_DISPLAY_DRM. The connector query works on an fbdev backend
+     * too, since DRM is still present in the kernel.
      *
      * @return Rotation in degrees (0, 90, 180, 270), or -1 if not detected
      */
@@ -789,8 +944,16 @@ class DisplayBackend {
         s_active = this;
     }
 
+    /// Records the scale create_display() applied, for applied_render_scale().
+    void set_applied_render_scale(float scale) {
+        applied_render_scale_ = scale;
+    }
+
   private:
-    inline static DisplayBackend* s_active = nullptr;
+    float render_scale_ = 1.0f;
+    float applied_render_scale_ = 1.0f;
+    inline static DisplayBackend* s_active =
+        nullptr; // ACTIVE_INSTANCE_OK: display callback context
 };
 
 /**
@@ -833,6 +996,19 @@ inline int display_rotation_degrees(lv_display_t* disp = nullptr) {
 }
 
 /**
+ * @brief Render scale the display runs at, 1 when no backend applied one
+ *
+ * Asks the live backend, like display_rotation_degrees(): the setting is the
+ * request, and a backend that cannot scale leaves the display at 1.
+ */
+inline float display_render_scale() {
+    if (const DisplayBackend* backend = DisplayBackend::active()) {
+        return backend->applied_render_scale();
+    }
+    return 1.0f;
+}
+
+/**
  * @brief Is the display actually rotated right now?
  *
  * @see display_rotation_degrees() for why this asks the backend, not the
@@ -862,3 +1038,42 @@ inline bool display_is_rotated(lv_display_t* disp = nullptr) {
 #ifdef HELIX_DISPLAY_DRM
 #include "display_backend_drm.h"
 #endif
+
+namespace helix {
+
+/**
+ * @brief Rotate a display that runs without DisplayManager, as DisplayManager would
+ *
+ * Moves to fbdev when the backend cannot turn this angle, then lets the backend
+ * apply it, because a scanout plane or the GPU may own the rotation instead of
+ * LVGL. An fbdev that is not there leaves the display as it was, unrotated. Call
+ * it before creating input devices, which read the rotation when they open.
+ *
+ * @param backend Replaced when rotation moves to fbdev
+ * @param display Replaced with it; null only if fbdev opened and then failed
+ * @param make_fbdev Returns a new fbdev backend, or null
+ * @return true if the display was rotated
+ */
+template <typename MakeFbdev>
+inline bool settle_standalone_rotation(std::unique_ptr<DisplayBackend>& backend,
+                                       lv_display_t*& display, int degrees, int width, int height,
+                                       MakeFbdev make_fbdev) {
+    const lv_display_rotation_t rot = degrees_to_lv_rotation(degrees);
+    if (backend->needs_fbdev_for_rotation(rot)) {
+        std::unique_ptr<DisplayBackend> fbdev = make_fbdev();
+        if (!fbdev || !fbdev->is_available()) {
+            return false;
+        }
+        lv_display_delete(display);
+        display = nullptr;
+        backend = std::move(fbdev);
+        display = backend->create_display(width, height);
+        if (!display) {
+            return false;
+        }
+    }
+    backend->set_display_rotation(display, rot, width, height);
+    return true;
+}
+
+} // namespace helix

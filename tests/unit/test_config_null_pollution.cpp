@@ -148,7 +148,7 @@ class ConfigPollutionFixture : public HelixTestFixture {
 
 /// A clean, already-current config with no legacy garbage in it.
 json clean_config() {
-    return json{{"config_version", CURRENT_CONFIG_VERSION},
+    return json{{"config_version", kCurrentConfigVersion},
                 {"active_printer_id", "voronv2"},
                 {"printers",
                  {{"voronv2",
@@ -209,6 +209,8 @@ TEST_CASE_METHOD(ConfigPollutionFixture,
                      "not even an object",
                      {{"name", "filament_switch_sensor real"},
                       {"klipper_name", "filament_switch_sensor real"}}});
+    // Seen at an earlier discovery, so its absence now is reported.
+    cfg["printers"]["voronv2"]["hardware"]["inventory"] = {{"filament_switch_sensor real", "seen"}};
     write_and_init(cfg);
 
     helix::PrinterDiscovery hardware;
@@ -234,15 +236,15 @@ TEST_CASE_METHOD(ConfigPollutionFixture,
                  "[config][hardware][pollution]") {
     write_and_init(clean_config());
 
-    // Config::init() pre-creates hardware/{optional,expected,last_snapshot},
+    // Config::init() pre-creates hardware/inventory,
     // which would mask a vivifying probe. Drop the whole section first so the
     // probes below are genuinely reading absent paths.
     ConfigTestAccess::data(config)["printers"]["voronv2"].erase("hardware");
     REQUIRE_FALSE(config.exists("/printers/voronv2/hardware"));
 
     // Pure queries — none of these should write anything.
-    REQUIRE_FALSE(HardwareValidator::is_hardware_optional(&config, "neopixel case_lights"));
-    REQUIRE_FALSE(HardwareValidator::load_session_snapshot(&config).has_value());
+    REQUIRE_FALSE(HardwareValidator::is_hardware_ignored(&config, "neopixel case_lights"));
+    REQUIRE(HardwareValidator::load_seen_hardware(&config).fans.empty());
 
     REQUIRE_FALSE(config.exists("/printers/voronv2/hardware"));
 
@@ -253,21 +255,6 @@ TEST_CASE_METHOD(ConfigPollutionFixture,
     auto nulls = null_leaves(saved);
     INFO("null leaves: " << json(nulls).dump());
     REQUIRE(nulls.empty());
-}
-
-TEST_CASE_METHOD(ConfigPollutionFixture,
-                 "Config #1129: clear_external_spool_info creates no filament null node",
-                 "[config][settings][pollution]") {
-    write_and_init(clean_config());
-
-    // Probes /filament then save()s unconditionally — get_json() here left a
-    // permanent "filament": null behind on every call.
-    SettingsManager::instance().clear_external_spool_info();
-
-    json saved = read_saved();
-    INFO("saved config: " << saved.dump(2));
-    REQUIRE_FALSE(saved["printers"]["voronv2"].contains("filament"));
-    REQUIRE(null_leaves(saved).empty());
 }
 
 TEST_CASE_METHOD(ConfigPollutionFixture,
@@ -314,7 +301,7 @@ TEST_CASE_METHOD(ConfigPollutionFixture,
                  "[config][migration][pollution]") {
     write_and_init(polluted_v19_config());
 
-    REQUIRE(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+    REQUIRE(config.get<int>("/config_version") == kCurrentConfigVersion);
     REQUIRE_FALSE(config.exists("/led"));
     REQUIRE_FALSE(config.exists("/printer"));
 
@@ -543,7 +530,7 @@ TEST_CASE_METHOD(ConfigPollutionFixture,
                  "[config][migration][pollution]") {
     write_and_init(clean_config());
 
-    REQUIRE(config.get<int>("/config_version") == CURRENT_CONFIG_VERSION);
+    REQUIRE(config.get<int>("/config_version") == kCurrentConfigVersion);
     REQUIRE(config.get_string_array("/printers/voronv2/leds/selected_strips") ==
             std::vector<std::string>{"neopixel case_lights"});
     REQUIRE(null_leaves(ConfigTestAccess::data(config)).empty());

@@ -12,7 +12,6 @@
 #include <mutex>
 #include <string>
 
-// Forward declarations
 class HThreadPool;
 
 /**
@@ -26,8 +25,6 @@ class HThreadPool;
  *
  * Solution: Pre-scale thumbnails once at download time, store as raw LVGL binary,
  * display at 1:1 with zero runtime scaling.
- *
- * @see docs/THUMBNAIL_OPTIMIZATION_PLAN.md for full architecture
  */
 
 /// Test-only accessor for the private constructor (tests/unit/). Forward
@@ -42,6 +39,12 @@ namespace helix {
 enum class ThumbnailSize {
     Card,  ///< Small card in file list (120–220px depending on display)
     Detail ///< Larger detail/status view (200–400px depending on display)
+};
+
+/// How a source of another shape meets the target box.
+enum class ThumbnailFit {
+    Contain, ///< the whole image, scaled to fit inside the box: one side may fall short
+    Cover,   ///< exactly the box: scaled to cover it, centered, the overflow cropped
 };
 
 /**
@@ -61,10 +64,27 @@ struct ThumbnailTarget {
      */
     uint8_t color_format = 0x10; // LV_COLOR_FORMAT_ARGB8888
 
+    ThumbnailFit fit = ThumbnailFit::Contain;
+
     bool operator==(const ThumbnailTarget& other) const {
-        return width == other.width && height == other.height && color_format == other.color_format;
+        return width == other.width && height == other.height &&
+               color_format == other.color_format && fit == other.fit;
     }
 };
+
+/// The part of a source image that is scaled, and the size it is scaled to.
+struct ThumbnailScalePlan {
+    int crop_x = 0; ///< source rectangle, in source pixels
+    int crop_y = 0;
+    int crop_w = 0;
+    int crop_h = 0;
+    int out_w = 0; ///< output size
+    int out_h = 0;
+};
+
+/// How a @p src_w x @p src_h image (both positive) is scaled into @p target.
+[[nodiscard]] ThumbnailScalePlan plan_thumbnail_scale(int src_w, int src_h,
+                                                      const ThumbnailTarget& target);
 
 /**
  * @brief Result of thumbnail processing operation
@@ -125,7 +145,7 @@ class ThumbnailProcessor {
      * @brief Process PNG data asynchronously
      *
      * Decodes the PNG, resizes to target dimensions, converts to LVGL format,
-     * and writes to cache. Callbacks are invoked on worker thread.
+     * and writes to cache. Callbacks are invoked on the main thread.
      *
      * @param png_data Raw PNG file contents
      * @param source_path Original thumbnail path (used for cache key generation)
@@ -218,10 +238,10 @@ class ThumbnailProcessor {
      * @brief Get the card thumbnail target that fits a card of the given size
      *
      * The resolution ladder in get_target_for_resolution() infers a card size from
-     * the display, and those guesses drifted from what the grid actually lays out —
-     * a 480x272 screen builds 138x115 cards, not the ~107px the ladder assumed, so a
-     * 120x120 .bin overhung the card and LVGL cropped the top off every model.
-     * This derives the target from the real card box instead.
+     * the display, and those guesses do not match what the grid lays out — a
+     * 480x272 screen builds 138x115 cards, not the ~107px the ladder assumes, so a
+     * 120x120 .bin would overhang the card and LVGL would crop the top off every
+     * model. This derives the target from the real card box instead.
      *
      * The card art is centred and then lifted by `preview_offset_y` (-12% of its own
      * height) to clear the metadata overlay, so a square of side N needs

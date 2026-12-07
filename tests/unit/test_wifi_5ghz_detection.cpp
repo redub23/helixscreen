@@ -11,9 +11,7 @@
 
 #include "../catch_amalgamated.hpp"
 
-// =============================================================================
 // wifi_parse_freq_list_has_5ghz Tests
-// =============================================================================
 
 TEST_CASE("wifi_parse_freq_list_has_5ghz: 2.4GHz-only frequency list returns false",
           "[wifi][5ghz]") {
@@ -79,40 +77,38 @@ TEST_CASE("wifi_parse_freq_list_has_5ghz: all frequencies below 5000 returns fal
                 "2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462") == false);
 }
 
-// =============================================================================
 // wifi_parse_iw_phy_has_5ghz Tests
-// =============================================================================
 
-static const char* IW_OUTPUT_DUAL_BAND = "Band 1:\n"
-                                         "    Frequencies:\n"
-                                         "        * 2412 MHz [1] (20.0 dBm)\n"
-                                         "        * 2437 MHz [6] (20.0 dBm)\n"
-                                         "        * 2462 MHz [11] (20.0 dBm)\n"
-                                         "Band 2:\n"
-                                         "    Frequencies:\n"
-                                         "        * 5180 MHz [36] (20.0 dBm)\n"
-                                         "        * 5240 MHz [48] (20.0 dBm)\n";
-
-static const char* IW_OUTPUT_24_ONLY = "Band 1:\n"
+static const char* kIwOutputDualBand = "Band 1:\n"
                                        "    Frequencies:\n"
                                        "        * 2412 MHz [1] (20.0 dBm)\n"
-                                       "        * 2417 MHz [2] (20.0 dBm)\n"
-                                       "        * 2422 MHz [3] (20.0 dBm)\n"
-                                       "        * 2427 MHz [4] (20.0 dBm)\n"
-                                       "        * 2432 MHz [5] (20.0 dBm)\n"
                                        "        * 2437 MHz [6] (20.0 dBm)\n"
-                                       "        * 2442 MHz [7] (20.0 dBm)\n"
-                                       "        * 2447 MHz [8] (20.0 dBm)\n"
-                                       "        * 2452 MHz [9] (20.0 dBm)\n"
-                                       "        * 2457 MHz [10] (20.0 dBm)\n"
-                                       "        * 2462 MHz [11] (20.0 dBm)\n";
+                                       "        * 2462 MHz [11] (20.0 dBm)\n"
+                                       "Band 2:\n"
+                                       "    Frequencies:\n"
+                                       "        * 5180 MHz [36] (20.0 dBm)\n"
+                                       "        * 5240 MHz [48] (20.0 dBm)\n";
+
+static const char* kIwOutput24Only = "Band 1:\n"
+                                     "    Frequencies:\n"
+                                     "        * 2412 MHz [1] (20.0 dBm)\n"
+                                     "        * 2417 MHz [2] (20.0 dBm)\n"
+                                     "        * 2422 MHz [3] (20.0 dBm)\n"
+                                     "        * 2427 MHz [4] (20.0 dBm)\n"
+                                     "        * 2432 MHz [5] (20.0 dBm)\n"
+                                     "        * 2437 MHz [6] (20.0 dBm)\n"
+                                     "        * 2442 MHz [7] (20.0 dBm)\n"
+                                     "        * 2447 MHz [8] (20.0 dBm)\n"
+                                     "        * 2452 MHz [9] (20.0 dBm)\n"
+                                     "        * 2457 MHz [10] (20.0 dBm)\n"
+                                     "        * 2462 MHz [11] (20.0 dBm)\n";
 
 TEST_CASE("wifi_parse_iw_phy_has_5ghz: dual-band iw output returns true", "[wifi][5ghz]") {
-    REQUIRE(wifi_parse_iw_phy_has_5ghz(IW_OUTPUT_DUAL_BAND) == true);
+    REQUIRE(wifi_parse_iw_phy_has_5ghz(kIwOutputDualBand) == true);
 }
 
 TEST_CASE("wifi_parse_iw_phy_has_5ghz: 2.4GHz-only iw output returns false", "[wifi][5ghz]") {
-    REQUIRE(wifi_parse_iw_phy_has_5ghz(IW_OUTPUT_24_ONLY) == false);
+    REQUIRE(wifi_parse_iw_phy_has_5ghz(kIwOutput24Only) == false);
 }
 
 TEST_CASE("wifi_parse_iw_phy_has_5ghz: empty string returns false", "[wifi][5ghz]") {
@@ -128,9 +124,7 @@ TEST_CASE("wifi_parse_iw_phy_has_5ghz: malformed output without MHz markers retu
     REQUIRE(wifi_parse_iw_phy_has_5ghz("some random text\nwithout frequency data\n") == false);
 }
 
-// =============================================================================
 // wifi_parse_nm_wifi_properties_has_5ghz Tests
-// =============================================================================
 
 TEST_CASE("wifi_parse_nm_wifi_properties_has_5ghz: terse 5GHZ yes returns true", "[wifi][5ghz]") {
     REQUIRE(wifi_parse_nm_wifi_properties_has_5ghz("WIFI-PROPERTIES.FREQ:5GHZ:yes") == true);
@@ -163,9 +157,7 @@ TEST_CASE("wifi_parse_nm_wifi_properties_has_5ghz: only 2GHZ yes returns false",
     REQUIRE(wifi_parse_nm_wifi_properties_has_5ghz(props) == false);
 }
 
-// =============================================================================
 // WiFiNetwork and ConnectionStatus frequency field defaults
-// =============================================================================
 
 TEST_CASE("WiFiNetwork default frequency_mhz is 0", "[wifi][5ghz]") {
     WiFiNetwork net;

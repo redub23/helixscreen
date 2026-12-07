@@ -4,9 +4,7 @@
 # HelixScreen UI Prototype - Test Module
 # Handles all test compilation and execution targets
 
-# ============================================================================
 # Parallel Test Execution Infrastructure
-# ============================================================================
 # Uses Catch2 sharding (--shard-count N --shard-index M) to split tests across
 # multiple processes. Each shard runs in its own process with its own LVGL
 # instance, avoiding thread-safety issues entirely.
@@ -23,6 +21,9 @@ TIMEOUT_CMD := $(shell command -v timeout 2>/dev/null || command -v gtimeout 2>/
 
 # Per-shard timeout in seconds — safety net for infinite hangs only.
 # Must be generous: some shards with threading tests take 60-90s under load.
+# A sweep stretches it by the load other work puts on the host when the sweep
+# starts, at most to twice (scripts/shard_budget.sh): a shard a busy host
+# starves is slow, not hung, and the budget is for hangs.
 SHARD_TIMEOUT := 300
 
 # Timeout for a single-process run of the binary on a tag or filter (`make t`),
@@ -39,20 +40,48 @@ SUITE_TIMEOUT ?= 3600
 TIMEOUT_KILL_AFTER ?= 30
 timeout_run = $(if $(TIMEOUT_CMD),$(TIMEOUT_CMD) -k $(TIMEOUT_KILL_AFTER) $(1))
 
+# helix-tests warns at startup when the sources changed since its link
+# (tests/test_helpers/stale_binary_check.h). A run make starts follows the build
+# that just brought the binary up to date, so the check would only cost a git
+# scan per shard; a run typed at the shell keeps it.
+export HELIX_TESTS_NO_STALE_CHECK ?= 1
+
+# Where the helix-tests stale-binary stamp and the list of files it covers live.
+TEST_STAMP_DIR = $(OBJ_DIR)
+TEST_STAMP_BASE = $(TEST_STAMP_DIR)/$(notdir $(TEST_BIN))
+
 # Where per-shard logs land. Kept (not deleted) whenever a shard fails, crashes,
 # or times out, so there is something to read afterwards — see diagnose_shards.
 # Override to collect artifacts elsewhere, e.g. SHARD_ARTIFACT_ROOT=$(PWD)/build
 # in CI so the logs are inside the workspace and get uploaded.
 SHARD_ARTIFACT_ROOT ?= /tmp
 
-# How many times diagnose_shards re-runs a suspect shard sequentially.
+# How many times diagnose_shards re-runs a suspect shard in each triage stage
+# (scripts/triage_shard.sh; TRIAGE_BUDGET caps the total time).
 #
 # Must be >1: a single re-run cannot tell a real fault from an intermittent one
-# in either direction. A ~10% crash passes one retry ~90% of the time and used
-# to be reported as a confirmed FLAKE; conversely one reproduction was reported
-# as "a real fault, not a flake" on a single sample. Repeating turns the verdict
-# into an observed rate. Raise it when chasing something rare.
+# in either direction. A ~10% crash passes one retry ~90% of the time, and one
+# reproduction is a single sample. Repeating turns the verdict into an observed
+# rate. Raise it when chasing something rare.
 SHARD_RETRIES ?= 3
+
+# Seconds diagnose_shards spends triaging every failed shard of one sweep
+# together. A broken header fails most shards at once, and triaging each in
+# turn would take an hour; past this the remaining shards are still named and
+# listed, but not re-run.
+TRIAGE_TOTAL_BUDGET ?= 900
+
+# 1 fails a shard that exits on a signal after all its assertions passed (a
+# crash in teardown or at exit). CI fails it, since its step checks only the
+# exit status, so land-gate sets this; the dev-loop sweep warns and triages it.
+SHARD_CRASH_FAILS ?= 0
+
+# 0 skips the check that no case left an environment variable or the working
+# directory changed for later cases. The isolation listener puts each one back
+# and reports it; scripts/check_env_leaks.py fails the sweep on any report. A
+# tree without that script, a scratch tree a tooling test runs the recipe in,
+# says so and goes on: a checker that did not run has found nothing.
+ENV_LEAK_GATE ?= 1
 
 # Shard count for the [slow] tier in test-all and test-slow. Deliberately far
 # below NPROCS: most [slow] cases wait on wall-clock deadlines, and a busy box
@@ -75,20 +104,34 @@ SLOW_ORDER ?= --order rand --rng-seed 1
 # and shares the tokens with compiles. Asked once, when a sweep starts.
 SHARD_CONCURRENCY ?= $(eval SHARD_CONCURRENCY := $(shell echo $$(($(JOBS_CLAIMED) * 3))))$(SHARD_CONCURRENCY)
 
-# Run tests in parallel using Catch2 sharding
+# Run tests in parallel using Catch2 sharding. Leaves ran_cases, the cases the
+# shards' summaries report, in the recipe's shell.
 # Args: $(1) = test filter (e.g., "~[.] ~[slow]"), $(2) = shard count (default NPROCS),
 #       $(3) = Catch2 order flags (default: declaration order)
 # Collects PIDs and waits for all, failing if any shard fails
-# Each shard is wrapped in a timeout to prevent infinite hangs
+# Each shard is wrapped in a timeout to prevent infinite hangs, stretched by
+# the host's load (scripts/shard_budget.sh); the first line says both numbers
 # Each shard log starts with a host/nproc/git/ts header so flakes (e.g. #1121)
 # are attributable to a shard/host instead of re-litigated each run.
+# Each shard also records the case it is in to <shard>.progress, which
+# triage_shard.sh reads to say where a killed shard was.
 # Output is prefixed with [shard N] for clarity
 define run_tests_parallel
-	echo "$(CYAN)Running $(or $(2),$(NPROCS)) test shards, at most $(SHARD_CONCURRENCY) at once (timeout=$(SHARD_TIMEOUT)s)...$(RESET)"; \
+	$(call run_snapshot,$(TEST_BIN)) budget_line=$$(scripts/shard_budget.sh $(SHARD_TIMEOUT)) || budget_line="$(SHARD_TIMEOUT) 100 0 1 0"; \
+	read -r budget factor budget_load budget_cores capped <<< "$$budget_line"; \
+	export SHARD_BUDGET=$$budget; \
+	stretch=""; \
+	if [ "$$factor" -gt 100 ]; then \
+		load_text=$$(awk -v l="$$budget_load" 'BEGIN { printf "%.2f", l / 100 }'); \
+		stretch=": host load $$load_text on $$budget_cores cores stretches it to $${budget}s"; \
+		if [ "$$capped" = 1 ]; then stretch="$$stretch, capped at twice"; fi; \
+	fi; \
+	echo "$(CYAN)Running $(or $(2),$(NPROCS)) test shards, at most $(SHARD_CONCURRENCY) at once (timeout=$(SHARD_TIMEOUT)s$$stretch)...$(RESET)"; \
+	mkdir -p "$(SHARD_ARTIFACT_ROOT)"; \
 	shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/helix-shards-XXXXXX"); \
 	export shard_dir; \
 	run_shard() { \
-		(echo "=== shard $$1/$(or $(2),$(NPROCS)) host=$$(hostname) nproc=$$(nproc 2>/dev/null || echo '?') git=$$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ts=$$(date -Iseconds) order=$(or $(3),decl seed=0)"; $(call timeout_run,$(SHARD_TIMEOUT)) $(TEST_BIN) $(1) $(3) --shard-count $(or $(2),$(NPROCS)) --shard-index $$1 2>&1; echo $$? > "$$shard_dir/$$1.exit") | \
+		(echo "=== shard $$1/$(or $(2),$(NPROCS)) host=$$(hostname) nproc=$$(nproc 2>/dev/null || echo '?') git=$$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ts=$$(date -Iseconds) budget=$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}s order=$(or $(3),decl seed=0)"; HELIX_TEST_PROGRESS_FILE="$$shard_dir/$$1.progress" $(call timeout_run,$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}) "$${helix_run_bin:-$(TEST_BIN)}" $(1) $(3) --shard-count $(or $(2),$(NPROCS)) --shard-index $$1 2>&1; echo $$? > "$$shard_dir/$$1.exit") | \
 			tee "$$shard_dir/$$1.log" | sed "s/^/[shard $$1] /"; \
 	}; \
 	run_batch() { for s in "$$@"; do run_shard "$$s" & done; wait; }; \
@@ -119,7 +162,7 @@ define run_tests_parallel
 	suspect=""; \
 	for i in $$(seq 0 $$(($(or $(2),$(NPROCS))-1))); do \
 		if [ ! -f "$$shard_dir/$$i.exit" ]; then \
-			echo "$(RED)$(BOLD)✗ Shard $$i timed out after $(SHARD_TIMEOUT)s!$(RESET)"; \
+			echo "$(RED)$(BOLD)✗ Shard $$i timed out after $${SHARD_BUDGET:-$(SHARD_TIMEOUT)}s!$(RESET)"; \
 			failed=1; suspect="$$suspect $$i"; \
 		else \
 			ec=$$(cat "$$shard_dir/$$i.exit" 2>/dev/null | tr -d '[:space:]'); \
@@ -127,9 +170,14 @@ define run_tests_parallel
 				if grep -q "test cases.*|.*failed" "$$shard_dir/$$i.log" 2>/dev/null; then \
 					echo "$(RED)$(BOLD)✗ Shard $$i had test failures (exit $$ec)$(RESET)"; \
 					failed=1; suspect="$$suspect $$i"; \
-				elif [ "$$ec" -gt 128 ] 2>/dev/null; then \
+				elif [ "$$ec" -gt 128 ] 2>/dev/null && [ "$$ec" -le 192 ]; then \
 					sig=$$((ec - 128)); \
-					echo "$(YELLOW)⚠ Shard $$i crashed after its assertions passed (signal $$sig)$(RESET)"; \
+					if [ "$(SHARD_CRASH_FAILS)" = 1 ]; then \
+						echo "$(RED)$(BOLD)✗ Shard $$i crashed after its assertions passed (signal $$sig)$(RESET)"; \
+						failed=1; \
+					else \
+						echo "$(YELLOW)⚠ Shard $$i crashed after its assertions passed (signal $$sig)$(RESET)"; \
+					fi; \
 					suspect="$$suspect $$i"; \
 				else \
 					echo "$(RED)$(BOLD)✗ Shard $$i failed (exit $$ec)$(RESET)"; \
@@ -138,6 +186,19 @@ define run_tests_parallel
 			fi; \
 		fi; \
 	done; \
+	if [ "$(ENV_LEAK_GATE)" != "0" ]; then \
+		if [ -f scripts/check_env_leaks.py ]; then \
+			python3 scripts/check_env_leaks.py "$$shard_dir"/*.log; gate_rc=$$?; \
+			if [ "$$gate_rc" = "1" ]; then \
+				echo "$(RED)$(BOLD)✗ A test case left the process changed for later cases$(RESET)"; \
+				failed=1; \
+			fi; \
+		else \
+			echo "$(YELLOW)⚠ Environment leak gate not run: scripts/check_env_leaks.py is not in this tree$(RESET)"; \
+		fi; \
+	fi; \
+	ran_cases=$$(cat "$$shard_dir"/*.log 2>/dev/null | grep -oE "in [0-9]+ test cases?\)|test cases: +[0-9]+" | \
+		grep -oE "[0-9]+" | awk '{ s += $$1 } END { print s + 0 }'); \
 	if [ -n "$$suspect" ]; then \
 		$(call diagnose_shards,$$shard_dir,$$suspect,$(1),$(or $(2),$(NPROCS)),$(3)); \
 	else \
@@ -149,18 +210,67 @@ define run_tests_parallel
 	fi
 endef
 
+# One process for [slow][serial] cases ($(1): the filter), bounded like a
+# `make t` run by TEST_TIMEOUT, so a hang fails the tier and says so instead of
+# outliving whatever runs it. Leaves the run's exit status in $$?.
+define run_serial_slow
+	serial_rc=0; $(call timeout_run,$(TEST_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" $(1) --durations yes || serial_rc=$$?; \
+	if [ $$serial_rc -eq 124 ] || [ $$serial_rc -eq 137 ]; then \
+		echo "$(RED)$(BOLD)✗ the [slow][serial] run was killed after $(TEST_TIMEOUT)s: a hung test (TEST_TIMEOUT)$(RESET)"; \
+	fi; \
+	(exit $$serial_rc)
+endef
+
+# Test selection for a gate. TEST_SELECT_CHANGED is the change as a
+# comma-separated list of paths (land-gate passes it); scripts/gate_select.py
+# reads the test build's dependency files and writes the Catch2 input file of
+# the cases matching $(1) that the change reaches. Sets, in the recipe's
+# shell: sel_verdict (FULL, SELECT or NONE), sel_file (the input file),
+# sel_count (its cases) and sel_shards (at most NPROCS, at most one shard per
+# case). sel_file and sel_shards are exported: under a live jobpool each batch
+# of shards runs in a fresh bash that sees nothing else. Without
+# TEST_SELECT_CHANGED the verdict is FULL, the whole filter. check_selected_ran
+# fails a run whose shards ran fewer cases than were selected.
+# The rule and its safety valves: scripts/gate_select.py's header.
+TEST_SELECT_CHANGED ?=
+TEST_SELECT_DIR = $(BUILD_DIR)/test-select
+
+# Args: $(1) = Catch2 test spec, $(2) = name of the input file under TEST_SELECT_DIR.
+define select_cases
+	$(call run_snapshot,$(TEST_BIN)) sel_verdict=FULL; sel_file=; sel_count=0; sel_shards=$(NPROCS); \
+	if [ -n "$(TEST_SELECT_CHANGED)" ]; then \
+		sel_file="$(TEST_SELECT_DIR)/$(2).txt"; \
+		sel_out=$$(python3 scripts/gate_select.py cxx --changed "$(TEST_SELECT_CHANGED)" \
+			--obj-dir "$(OBJ_DIR)" --bin "$${helix_run_bin:-$(TEST_BIN)}" --filter "$(1)" --out "$$sel_file") || exit 1; \
+		printf '%s\n' "$$sel_out" | sed 's/^/[test-select $(2)] /'; \
+		sel_verdict=$${sel_out%% *}; \
+		if [ "$$sel_verdict" = SELECT ]; then \
+			sel_count=$$(wc -l <"$$sel_file"); sel_shards=$$(( sel_count < $(NPROCS) ? sel_count : $(NPROCS) )); \
+		fi; \
+	fi; \
+	export sel_file sel_shards
+endef
+
+define check_selected_ran
+	if [ "$$ran_cases" != "$$sel_count" ]; then \
+		echo "$(RED)$(BOLD)✗ selected $$sel_count case(s), but the shards ran $$ran_cases$(RESET)"; \
+		exit 1; \
+	fi; \
+	echo "ran $$ran_cases of $$sel_count selected case(s)"
+endef
+
 # Post-mortem for shards that failed, crashed, or timed out.
 #
-# Exists because the harness used to delete its scratch dir unconditionally: a
-# shard could abort *after* every assertion passed and leave nothing to read,
-# so "is this my diff or a flake?" cost a manual re-run cycle every time. Now
-# the evidence survives and the question is answered inline.
-#
-# For each suspect shard: keep its log, name the tests it ran, and re-run it
-# alone. A shard that is green in isolation but red under a full parallel run
-# is a load/timing flake, not a fault in the diff under review — and adding or
-# removing ANY test reshuffles Catch2's shard composition, so the shard number
-# moving between runs is not evidence either.
+# The scratch dir survives any failure, so the evidence is there to read. For
+# each suspect shard scripts/triage_shard.sh names the failing case(s) and
+# re-runs them alone, alone on one pinned CPU, as the same shard again, and as
+# the same shard pinned, then prints one verdict: fails alone, fails only
+# pinned (timing), fails only in shard composition (order dependence or leaked
+# state, with the exact repro command), or did not reproduce. An idle re-run
+# with free cores is the one condition a timing flake never fails under, which
+# is what the pinned runs are for. Adding or removing ANY test reshuffles
+# Catch2's shard composition, so the shard number moving between runs is not
+# evidence either way.
 #
 # Args: $(1) = shard dir, $(2) = space-separated shard indices, $(3) = filter,
 #       $(4) = the shard count the run used, $(5) = its Catch2 order flags
@@ -168,49 +278,14 @@ define diagnose_shards
 	echo ""; \
 	echo "$(CYAN)$(BOLD)── shard diagnostics ──$(RESET)"; \
 	echo "$(CYAN)logs preserved: $(1)$(RESET)"; \
+	triage_budget=$$(( $(TRIAGE_TOTAL_BUDGET) * $${SHARD_BUDGET:-$(SHARD_TIMEOUT)} / $(SHARD_TIMEOUT) )); \
+	echo "$(CYAN)triage: up to $${SHARD_BUDGET:-$(SHARD_TIMEOUT)}s per re-run, $${triage_budget}s for every failed shard together$(RESET)"; \
+	triage_deadline=$$(( $$(date +%s) + triage_budget )); \
 	for s in $(2); do \
 		echo ""; \
 		echo "$(BOLD)shard $$s$(RESET)"; \
-		$(TEST_BIN) $(3) $(5) --shard-count $(4) --shard-index $$s --list-tests --reporter xml 2>/dev/null \
-			| python3 scripts/catch2_shard_tests.py > "$(1)/$$s.tests" 2>/dev/null || true; \
-		n=$$(wc -l < "$(1)/$$s.tests" 2>/dev/null | tr -d ' '); \
-		echo "  ran $${n:-?} test case(s) → $(1)/$$s.tests ($(TEST_BIN) --input-file replays it)"; \
-		fails=$$(grep -oE '^[A-Za-z0-9_/.-]+\.cpp:[0-9]+: FAILED' "$(1)/$$s.log" 2>/dev/null \
-			| sed 's/: FAILED$$//' | sort -u | tr '\n' ' '); \
-		if [ -n "$$fails" ]; then \
-			echo "  failing assertion(s): $$fails"; \
-		else \
-			echo "  no FAILED marker — died after its assertions passed (teardown/static dtor)"; \
-		fi; \
-		printf '  reproduce: %s %s %s--shard-count %s --shard-index %s\n' \
-			"$(TEST_BIN)" '$(3)' "$(if $(5),$(5) )" "$(4)" "$$s"; \
-		echo "  $(CYAN)re-running this shard sequentially x$(SHARD_RETRIES)…$(RESET)"; \
-		hits=0; last_rc=0; \
-		for attempt in $$(seq 1 $(SHARD_RETRIES)); do \
-			if $(call timeout_run,$(SHARD_TIMEOUT)) $(TEST_BIN) $(3) $(5) \
-					--shard-count $(4) --shard-index $$s > "$(1)/$$s.retry.log" 2>&1; then \
-				: ; \
-			else \
-				last_rc=$$?; hits=$$((hits+1)); \
-				cp -f "$(1)/$$s.retry.log" "$(1)/$$s.repro.log" 2>/dev/null || true; \
-			fi; \
-		done; \
-		if [ $$hits -eq 0 ]; then \
-			echo "  $(YELLOW)→ did not reproduce in $(SHARD_RETRIES) sequential re-runs$(RESET)"; \
-			echo "     Consistent with a load/timing flake under parallel shards, but an"; \
-			echo "     intermittent fault can also pass $(SHARD_RETRIES) times — this does not"; \
-			echo "     prove the diff is clean. Raise SHARD_RETRIES to sample harder."; \
-			echo "     (shard composition shifts whenever tests are added or removed)"; \
-		else \
-			echo "  $(RED)$(BOLD)→ reproduced $$hits/$(SHARD_RETRIES) sequential re-runs (last exit $$last_rc)$(RESET)"; \
-			echo "     Sequential means no sibling shards ran concurrently. The shard still"; \
-			echo "     ran ALL $${n:-?} of its test cases in one process, so this does NOT"; \
-			echo "     isolate the named test — a leak from an earlier test in the same"; \
-			echo "     shard lands on whichever test runs next. Confirm by running the"; \
-			echo "     named test on its own before blaming it."; \
-			echo "     repro log: $(1)/$$s.repro.log"; \
-			tail -25 "$(1)/$$s.repro.log" | sed 's/^/     | /'; \
-		fi; \
+		TRIAGE_RETRIES=$(SHARD_RETRIES) TRIAGE_TIMEOUT=$${SHARD_BUDGET:-$(SHARD_TIMEOUT)} TRIAGE_DEADLINE=$$triage_deadline \
+			scripts/triage_shard.sh "$${helix_run_bin:-$(TEST_BIN)}" "$(1)" "$$s" "$(4)" $(3) $(5); \
 	done; \
 	echo ""
 endef
@@ -259,9 +334,7 @@ define summarize_unity_cases
 	fi
 endef
 
-# ============================================================================
 # Test Dependency System - AUTOMATIC DISCOVERY
-# ============================================================================
 # Instead of manually listing every .o file (error-prone, causes CI failures),
 # we use automatic discovery: include ALL app objects except a small exclude list.
 #
@@ -294,88 +367,47 @@ TEST_TOOL_OBJS := $(OBJ_DIR)/tools/xml_attribute_validator.o
 # libhv dns_resolv C source needed by test_dns_resolver (not in libhv.a)
 DNS_RESOLV_OBJ := $(OBJ_DIR)/tests/dns_resolv.o
 
-# ============================================================================
+# lv_evdev.c compiled with the driver enabled, for the evdev read tests. The LVGL
+# library itself builds it empty on desktop; only this object defines its symbols.
+# Linux only: the driver needs linux/input.h.
+# This object sees lv_global_t with the evdev_discovery field the rest of the
+# build compiles out, so every lv_global_t field after it sits at a different
+# offset here: the tests must not exercise discovery, and the driver must reach
+# no lv_global_t field beyond it.
+ifeq ($(UNAME_S),Linux)
+TEST_EVDEV_OBJ := $(OBJ_DIR)/tests/lv_evdev_under_test.o
+else
+TEST_EVDEV_OBJ :=
+endif
+
 # AUTOMATIC APP OBJECT DISCOVERY
-# ============================================================================
 # Include ALL application objects except those that conflict with tests.
-# This replaces ~150 lines of manual object listings that needed constant updates.
+# A test double for a filtered object may be inert, or the object may be
+# linked; it may not be a copy of the logic (tests/CLAUDE.md).
 #
 # Exclusions (add files here ONLY if they cause linker conflicts):
 #
-# Group 1: App entry point and globals
+# Group 1: App entry point
 # - main.o: Has main() function, tests have their own entry point
-# - app_globals.o: Contains global subjects/state, ui_test_utils.o provides stubs
 #
-# Group 2: Files where ui_test_utils.o provides stub implementations
-# - ui_notification.o: Needs get_notification_subject() from app_globals.o
-# - ui_toast.o, ui_toast_manager.o: ui_test_utils.o provides stub toast functions
-# - ui_notification_manager.o: ui_test_utils.o stubs notification functions
-# ui_text_input.o WAS here too, stubbed by a hand-written copy in ui_test_utils.cpp
-# that registered its own <text_input> widget. Same drift as ui_emergency_stop.o:
-# the copy never grew bind_text two-way binding, the multiline pre-scan,
-# show_clear_button/clear_callback or KeyboardManager::register_textarea(), so every
-# <text_input> in the 31 ui_xml files that use one was exercised as the fake. The real
-# object is linked now and registers itself through the shipped ui_text_input_init().
-#
-# ui_emergency_stop.o WAS here, stubbed by a hand-written copy in
-# ui_test_utils.cpp. That copy silently drifted from production — it kept
-# mutating recovery state inline after show_recovery_for() was changed to
-# marshal to the main thread — so the "unified recovery dialog" tests were
-# asserting against the duplicate rather than the shipped code. The real object
-# is linked now and the copy is gone.
-#
-# Group 3: Test-specific conflicts
+# Group 2: Test-specific conflicts
 # - ui_switch.o: test_ui_switch.cpp includes the .cpp directly for unit testing
 # - ui_button.o: test_ui_button_defer_reuse.cpp includes the .cpp directly to
 #   reach anonymous-namespace internals (defer_button_contrast_update, #924)
 #
-# Group 4: remote_client.o — undocumented, and no conflict was found
+# Group 3: remote_client.o — undocumented, and no conflict was found
 #   `nm -g --defined-only` over remote_client.o intersected against every object
 #   under $(OBJ_DIR)/tests/ yields the empty set, and nothing in the test link
 #   references it, so it is inert either way. Left excluded only because nothing
 #   needs it; it is NOT load-bearing. Drop it from this list the moment a test
 #   wants helix::RemoteClient.
 #
-# NOT excluded any more — application.o and its four link-time dependencies.
-#   These were listed here with no rationale, which left Application (app
-#   lifecycle, shutdown, teardown, printer-state init — four of the five
-#   "Critical Paths" in CLAUDE.md) structurally untestable: nothing in the test
-#   binary could even name it. The stated rule for this list is "ONLY if they
-#   cause linker conflicts", so the claim was checked symbol by symbol:
-#
-#     object                    strong symbols also defined by a test object
-#     ------------------------  -------------------------------------------
-#     application.o             helix_notify_app_backgrounded/_foregrounded
-#     moonraker_manager.o       MoonrakerManager::connect, ::macro_analysis
-#     subject_initializer.o     (none)
-#     panel_factory.o           (none)
-#     remote_control_server.o   (none)
-#
-#   Four real duplicates, all of them test-side stubs standing in for the
-#   production code that is now linked, so all four stubs were deleted
-#   (tests/test_fixtures.cpp, tests/ui_test_utils.cpp). The other three objects
-#   had no conflict at all — they are here because application.o references
-#   SubjectInitializer, PanelFactory and RemoteControlServer and the link needs
-#   their definitions.
-#
-#   Un-excluding them leaves 8 symbols that application.o pulls in from objects
-#   still on this list (app_globals.o, ui_notification.o); ui_test_utils.cpp now
-#   stubs those alongside its existing app_globals stubs.
-#
-#   lvgl_initializer.o was also removed: no such source or object has ever
-#   existed in the tree, so the entry filtered nothing.
-#
 # Everything else is automatically included - new files just work!
 
 TEST_APP_OBJS := $(filter-out \
     $(OBJ_DIR)/main.o \
-    $(OBJ_DIR)/app_globals.o \
-    $(OBJ_DIR)/ui/ui_notification.o \
-    $(OBJ_DIR)/ui/ui_toast.o \
-    $(OBJ_DIR)/ui/ui_toast_manager.o \
-    $(OBJ_DIR)/ui/ui_notification_manager.o \
-    $(OBJ_DIR)/ui/ui_switch.o \
-    $(OBJ_DIR)/ui/ui_button.o \
+    $(OBJ_DIR)/ui/components/ui_switch.o \
+    $(OBJ_DIR)/ui/components/ui_button.o \
     $(OBJ_DIR)/remote/remote_client.o \
     ,$(APP_OBJS) $(APP_C_OBJS))
 
@@ -384,16 +416,21 @@ TEST_APP_OBJS := $(filter-out \
 # the host. The gate decides what SHIPS, not what is testable, so add the object
 # back for the test link. $(sort) keeps this idempotent on the platforms where
 # APP_OBJS already contains it.
-TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/system/pwm_sound_backend.o)
+TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/pwm_sound_backend.o)
 # The jz_pwm backend is platform-gated out of APP_SRCS (ad5x ships it), but
 # tests/unit/test_jz_pwm_sound_backend.cpp exercises its pure renderer on
 # the host. The gate decides what SHIPS, not what is testable - same
 # treatment as the sysfs PWM backend above.
-TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/system/jz_pwm_sound_backend.o)
+TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/jz_pwm_sound_backend.o)
+# The PCM pipe backend ships in the MIPS builds only, but
+# tests/unit/test_pcm_pipe_sound_backend.cpp drives it against a fake player
+# on the host - same treatment again.
+TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/pcm_pipe_sound_backend.o)
+# The timelapse player's YUV converter ships in the Android app only (it needs
+# libyuv); tests/unit/test_timelapse_yuv.cpp converts real images with it.
+TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/print/timelapse_yuv.o)
 
-# ============================================================================
 # Test Targets
-# ============================================================================
 
 # Clean test artifacts (test objects, all test binary variants).
 #
@@ -401,25 +438,37 @@ TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/system/jz_pwm_sound_backend.
 # prior sanitizer runs, reordered test sources, or removed test files
 # don't linger and pollute the link.
 #
-# Sanitizer cross-contamination is no longer a concern here: test-asan
-# and test-tsan build into $(ASAN_OBJ_DIR)/$(TSAN_OBJ_DIR), so they
-# cannot leave instrumented objects in this build's paths. Use `make clean-sanitizers` to drop those
-# trees. (Historically they shared $(OBJ_DIR) and a plain `make test`
-# would then fail to link with "undefined reference to __asan_init".)
+# test-asan and test-tsan build into $(ASAN_OBJ_DIR)/$(TSAN_OBJ_DIR), so they
+# cannot leave instrumented objects in this build's paths (a plain `make test`
+# would fail to link with "undefined reference to __asan_init"). Use
+# `make clean-sanitizers` to drop those trees.
+#
+# It runs under the object directory's build lock (mk/build-lock.mk), so it
+# waits for a build there and a build waits for it, and it keeps the binary
+# snapshots of runs still going (scripts/bin-snapshot.sh).
+ifndef _OBJ_LOCKED
+clean-tests:
+	@$(call build_lock_exec,$(OBJ_DIR),make clean-tests) $(MAKE) --no-print-directory _OBJ_LOCKED=1 $@
+else
 clean-tests:
 	$(ECHO) "$(YELLOW)Cleaning test artifacts...$(RESET)"
 	$(Q)rm -rf $(OBJ_DIR)/tests
-	$(Q)rm -f $(TEST_BIN) $(TEST_ASAN_BIN) $(TEST_TSAN_BIN)
+	$(Q)rm -f $(TEST_BIN) $(TEST_ASAN_BIN) $(TEST_TSAN_BIN) $(BIN_DIR)/.helix-tests*.link.* $(BIN_DIR)/.helix-screen.link.*
+	$(Q)scripts/bin-snapshot.sh sweep $(BIN_DIR)
 	$(ECHO) "$(GREEN)✓ Test artifacts cleaned$(RESET)"
+endif
 
 # Build tests — delegates to $(TEST_BIN) which handles -j detection via Phase 1
-test-build: prune-orphan-test-objs $(TEST_BIN)
+test-build: $(TEST_BIN)
 ifndef SKIP_COMPILE_COMMANDS
 	@$(MERGE_COMPILE_COMMANDS)
 endif
 
 # Delete object files whose test source no longer exists, and drop the binary so
-# it relinks without them.
+# it relinks without them. The binary goes, rather than being dated back, so a
+# link that then fails leaves nothing that still runs the deleted tests. It is
+# an order-only prerequisite of the link (Phase 1 below), so it runs before make
+# decides whether to relink and never deletes a binary this make just linked.
 #
 # Deleting a test .cpp does NOT make $(TEST_BIN) out of date — the removed file
 # is simply absent from the prerequisite list, nothing the binary depends on got
@@ -444,9 +493,7 @@ prune-orphan-test-objs:
 		rm -f $(TEST_BIN); \
 	fi
 
-# ============================================================================
 # Main Test Targets
-# ============================================================================
 # IMPORTANT: The ~[.] filter excludes tests with tags starting with '.'
 # including: [.ui_integration], [.disabled], [.benchmark], [.slow], etc.
 # This is Catch2's hidden test convention.
@@ -456,9 +503,7 @@ prune-orphan-test-objs:
 test: test-build
 	$(ECHO) "$(CYAN)Run one filter with: make t F='[tag]'$(RESET)"
 
-# ----------------------------------------------------------------------------
 # t: the inner loop
-# ----------------------------------------------------------------------------
 # Build, then run exactly one Catch2 filter. F takes a tag, an exact case name,
 # or any Catch2 expression, so one variable covers every way of naming a case:
 #
@@ -479,7 +524,7 @@ test: test-build
 # the reflex this target exists to replace, so a typo must not reach it. The
 # guard is a parse-time conditional so a bare `make t` fails without first
 # building a binary it has no filter to run.
-.PHONY: t unit-sweep full-test-run test-run
+.PHONY: t unit-sweep full-test-run land-gate test-run
 ifeq ($(strip $(F)),)
 t:
 	@echo "$(YELLOW)make t needs a filter.$(RESET)"; \
@@ -489,7 +534,7 @@ t:
 	exit 2
 else
 t: test-build
-	$(Q)rc=0; $(call timeout_run,$(TEST_TIMEOUT)) $(TEST_BIN) "$(F)" || rc=$$?; \
+	$(Q)$(call run_snapshot,$(TEST_BIN)) rc=0; $(call timeout_run,$(TEST_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" "$(F)" || rc=$$?; \
 	if [ $$rc -eq 124 ] || [ $$rc -eq 137 ]; then \
 		echo "$(RED)$(BOLD)✗ $(TEST_BIN) '$(F)' was killed after $(TEST_TIMEOUT)s: a hung test, or a deadlocked crash handler. TEST_TIMEOUT=<seconds> changes the limit.$(RESET)"; \
 	fi; \
@@ -503,11 +548,60 @@ endif
 # Use 'make test-all' to run everything including slow tests
 unit-sweep: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running unit tests in parallel (excluding slow)...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(call run_tests_parallel,"~[.] ~[slow]"); \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	$(call select_cases,~[.] ~[slow],fast); \
+	case $$sel_verdict in \
+		NONE) exit 0 ;; \
+		SELECT) $(call run_tests_parallel,-f $$sel_file,$$sel_shards); $(call check_selected_ran) ;; \
+		*) $(call run_tests_parallel,"~[.] ~[slow]") ;; \
+	esac; \
 	END_TIME=$$(date +%s); \
 	DURATION=$$((END_TIME - START_TIME)); \
 	echo "$(GREEN)$(BOLD)✓ Unit tests passed in $${DURATION}s$(RESET)"
+
+# gate-unit: land-gate's C++ lane on the test host, as one job. It builds the
+# test binary once, then runs the CI-layout sweep (unit-sweep, GATE_CI_NPROCS
+# shards) and the [slow] tier (test-slow) side by side, each a make of its own
+# over that binary. -o keeps either one from relinking or pruning it under the
+# other, and SKIP_COMPILE_COMMANDS keeps them from merging compile_commands.json
+# at once. Each gets the selection land-gate planned for it (GATE_CI_SELECT,
+# GATE_SLOW_SELECT: TEST_SELECT_CHANGED's comma list, empty for every case).
+#
+# The slow tier runs under GATE_SLOW_TIMEOUT, so a hang there ends as a slow
+# row of its own. The sweep's output is this target's own and its exit status
+# is the target's.
+# The slow tier's output follows it, after a line holding GATE_UNIT_SLOW_MARK,
+# and its last line is "<mark> exit <status> in <seconds>s", from which
+# land-gate writes the slow row.
+GATE_UNIT_DIR = $(BUILD_DIR)/gate-unit
+GATE_UNIT_SLOW_MARK := === land-gate slow tier ===
+GATE_CI_NPROCS ?= 8
+GATE_CI_SHARD_TIMEOUT ?= 600
+GATE_CI_SELECT ?=
+GATE_SLOW_SELECT ?=
+# The slow tier's bound inside the job, under land-gate's step timeout (3600 s)
+# so a hang ends as a slow row of its own, never as a ci-shards TIMEOUT.
+GATE_SLOW_TIMEOUT ?= 2400
+.PHONY: gate-unit
+gate-unit: test-build
+	@mkdir -p "$(GATE_UNIT_DIR)"; \
+	rm -f "$(GATE_UNIT_DIR)/slow.log" "$(GATE_UNIT_DIR)/slow.status"; \
+	sub="$(MAKE) --no-print-directory -o $(TEST_BIN) SKIP_COMPILE_COMMANDS=1 SHARD_CRASH_FAILS=1"; \
+	( t0=$$(date +%s); rc=0; \
+	  $(call timeout_run,$(GATE_SLOW_TIMEOUT)) $$sub test-slow TEST_SELECT_CHANGED="$(GATE_SLOW_SELECT)" \
+		>"$(GATE_UNIT_DIR)/slow.log" 2>&1 || rc=$$?; \
+	  case $$rc in 124 | 137) echo "killed after $(GATE_SLOW_TIMEOUT)s (GATE_SLOW_TIMEOUT)" >>"$(GATE_UNIT_DIR)/slow.log" ;; esac; \
+	  echo "$$rc $$(( $$(date +%s) - t0 ))" >"$(GATE_UNIT_DIR)/slow.status" ) & \
+	slow_pid=$$!; \
+	rc=0; \
+	$$sub unit-sweep NPROCS=$(GATE_CI_NPROCS) SHARD_TIMEOUT=$(GATE_CI_SHARD_TIMEOUT) \
+		TEST_SELECT_CHANGED="$(GATE_CI_SELECT)" || rc=$$?; \
+	wait $$slow_pid; \
+	echo "$(GATE_UNIT_SLOW_MARK)"; \
+	cat "$(GATE_UNIT_DIR)/slow.log"; \
+	read -r slow_rc slow_secs <"$(GATE_UNIT_DIR)/slow.status" || { slow_rc=1; slow_secs=0; }; \
+	echo "$(GATE_UNIT_SLOW_MARK) exit $$slow_rc in $${slow_secs}s"; \
+	exit $$rc
 
 # full-test-run: the completion gate - the C++ unit sweep and the bats shell
 # suite. TEST_HOST=1 sends the sweep to the configured test host while bats
@@ -519,9 +613,21 @@ unit-sweep: test-build
 full-test-run:
 	$(Q)TEST_HOST="$(TEST_HOST)" MAKE="$(MAKE)" scripts/full-test-run.sh
 
-# ----------------------------------------------------------------------------
+# land-gate: the pre-landing gate - what CI will judge the branch on, run before
+# it reaches main. The C++ suite once, in CI's shard layout only (CI_SHARDS,
+# build.yml's 8 shards across its two test legs: which tests share a process
+# decides what a use-after-free corrupts), bats, CI's tests/ui slice
+# and the moonraker plugin tests, and the generated-artefact freshness checks.
+# The C++ lane goes to the test host as full-test-run's does (TEST_HOST); the
+# rest run here in parallel. Prints a PASS/FAIL table; scripts/land-gate.sh.
+# STAGES=ui,bats reruns only those steps on the commit the last run judged and
+# merges their verdicts into its table.
+CI_SHARDS ?= 8
+
+land-gate:
+	$(Q)TEST_HOST="$(TEST_HOST)" CI_SHARDS="$(CI_SHARDS)" MAKE="$(MAKE)" scripts/land-gate.sh $(if $(STAGES),--rerun "$(STAGES)")
+
 # test-run: a signpost that refuses
-# ----------------------------------------------------------------------------
 # The shortest name that runs anything becomes the reflex, and a 96-shard run is
 # the wrong answer to almost every question that prompts it. So this one refuses
 # and routes the question to the target that fits it.
@@ -548,13 +654,14 @@ test-run:
 	echo "         25s idle, minutes on a loaded box, and only worth asking once"; \
 	echo "         the feature is finished."; \
 	echo ""; \
+	echo "  $(CYAN)May this land on main - will CI go green?$(RESET)"; \
+	echo "      make land-gate         C++ in CI's shard layout + bats + tests/ui + freshness, ~10m"; \
+	echo ""; \
 	echo "A full run cannot tell you your feature works, only that something else broke."; \
 	echo "Cadence table: tests/CLAUDE.md, 'What to run when'."; \
 	exit 2
 
-# ----------------------------------------------------------------------------
 # dev-timing: what the dev loop actually costs
-# ----------------------------------------------------------------------------
 # Rebuilds a wall-clock ledger of every build, suite and test run from session
 # transcripts, so "is this worth running" is answered from measured medians
 # rather than from a guess. Output is derived and gitignored; regenerating is
@@ -567,8 +674,8 @@ dev-timing:
 # Slower but useful when you need to see exact test ordering or debug failures
 test-serial: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running unit tests sequentially (excluding slow)...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(call timeout_run,$(SUITE_TIMEOUT)) $(TEST_BIN) "~[.] ~[slow]"; \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	$(call timeout_run,$(SUITE_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" "~[.] ~[slow]"; \
 	$(call report_test_result,Unit tests)
 
 # Run ALL tests including slow ones (for thorough validation)
@@ -576,7 +683,7 @@ test-serial: test-build
 # SLOW_SHARDS, then [serial] alone in one process.
 test-all: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running fast tests in parallel...$(RESET)"
-	@START_TIME=$$(date +%s); \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
 	$(call run_tests_parallel,"~[.] ~[slow]"); \
 	$(call run_slow_tiers); \
 	$(call report_test_result,All tests)
@@ -605,32 +712,28 @@ test-all: test-build
 # attribution when something goes red.
 #
 # Still NOT part of full-test-run — these cannot share that run's sharded, parallel,
-# arbitrary-cwd execution. scripts/quality-checks.sh does gate on this target
-# now that the set is green, but only when the test binary is already current
-# (it never builds one) — see the "Hidden test set" block there and
-# docs/devel/HIDDEN_TESTS_TRACKER.md for the inventory.
+# arbitrary-cwd execution. nightly.yml's test-all job runs the set serially from
+# the checkout root; docs/devel/HIDDEN_TESTS_TRACKER.md has the inventory.
 #
 # Override the filter to run one slice: make test-hidden HIDDEN_FILTER='[.ui_integration]'
 HIDDEN_FILTER ?= [.]
 
 test-hidden: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running HIDDEN tests ($(HIDDEN_FILTER)) sequentially from $(CURDIR)...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	cd $(CURDIR) && $(call timeout_run,$(TEST_TIMEOUT)) $(TEST_BIN) "$(HIDDEN_FILTER)"; \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	cd $(CURDIR) && $(call timeout_run,$(TEST_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" "$(HIDDEN_FILTER)"; \
 	$(call report_test_result,Hidden tests)
 
 # List the hidden set without running it — the inventory behind the tracker doc.
 test-hidden-list: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Hidden test cases ($(HIDDEN_FILTER)):$(RESET)"
-	$(Q)cd $(CURDIR) && $(TEST_BIN) "$(HIDDEN_FILTER)" --list-tests
+	$(Q)$(call run_snapshot,$(TEST_BIN)) cd $(CURDIR) && "$${helix_run_bin:-$(TEST_BIN)}" "$(HIDDEN_FILTER)" --list-tests
 
 # `tests` is the same vague ask as `test-run` and earns the same answer: the
 # signpost, which names the target that fits the question.
 tests: test-run
 
-# ============================================================================
 # KIAUH Extension Tests
-# ============================================================================
 # Tests that our KIAUH extension is discoverable by KIAUH's discover_extensions().
 # Catches the class of bug where KIAUH crashes with IndexError because extension
 # code doesn't match KIAUH's discovery conventions.
@@ -641,9 +744,7 @@ test-kiauh:
 	python3 -m unittest scripts.kiauh.tests.test_kiauh_extension -v; \
 	$(call report_test_result,KIAUH extension tests)
 
-# ============================================================================
 # Shell/Bats Tests
-# ============================================================================
 
 # Run shell/bats tests for platform hooks and installer scripts. The parallel
 # run holds its -j as jobpool tokens (`helix-claim hold`), so it shares the
@@ -656,23 +757,50 @@ test-kiauh:
 # scripts/parallel-jobs-file.sh as its parallel, which hands GNU parallel the
 # file instead; parallel re-reads it as the suite runs. With no file, one
 # slot runs serially and more run at the fixed count.
+# Without GNU parallel bats can only run the files one after another, which
+# takes the better part of an hour, so a missing parallel is an error naming
+# the install. BATS_ALLOW_SERIAL=1 runs the serial suite anyway, except under
+# BATS_REQUIRED=1.
+# BATS_REQUIRED=1 turns a missing bats into a failure instead of a skip, for a
+# gate that must not report a suite it never ran; BATS_BIN names the bats to run.
+# Which files run is scripts/bats_select.py's answer: every product file, and
+# each build-tooling file (tests/shell/tooling-triggers.tsv) whose paths differ
+# from BATS_BASE, by default the fork point. BATS_ALL=1 runs every file.
+# BATS_APP=needs or BATS_APP=without keeps only the selected files that drive
+# the built app, or only the rest (bats_select.py --app), so a gate can start the
+# second half before its app build ends. A half with no file in it passes.
+BATS_BIN ?= bats
+BATS_REQUIRED ?=
+BATS_ALLOW_SERIAL ?=
+BATS_BASE ?=
+BATS_ALL ?=
+BATS_APP ?=
+BATS_GATE ?=
+
 test-shell:
 	$(ECHO) "$(CYAN)$(BOLD)Running shell tests (bats)...$(RESET)"
-	@if command -v bats >/dev/null 2>&1; then \
+	@if command -v "$(BATS_BIN)" >/dev/null 2>&1; then \
 		START_TIME=$$(date +%s); \
+		BATS_FILES=$$(python3 scripts/bats_select.py $(if $(BATS_APP),--app "$(BATS_APP)") $(if $(filter 1,$(BATS_ALL)),--all) $(if $(filter 1,$(BATS_GATE)),--gate) $(if $(BATS_BASE),--base "$(BATS_BASE)")) || exit 1; \
+		if [ -z "$$BATS_FILES" ]; then echo "✓ no shell test file selected$(if $(BATS_APP), (BATS_APP=$(BATS_APP)))"; exit 0; fi; \
 		if command -v parallel >/dev/null 2>&1; then \
 			jobs_dir=$$(mktemp -d); \
-			HELIX_JOBS_FILE=$$jobs_dir/slots scripts/helix-claim hold --grow "$$jobs_dir/slots" -- \
+			BATS_BIN="$(BATS_BIN)" HELIX_JOBS_FILE=$$jobs_dir/slots scripts/helix-claim hold --grow "$$jobs_dir/slots" -- \
 				sh -c 'if [ -f "$$HELIX_JOBS_FILE" ]; then \
-					exec bats --jobs 2 --parallel-binary-name "$$PWD/scripts/parallel-jobs-file.sh" \
+					exec "$$BATS_BIN" --jobs 2 --parallel-binary-name "$$PWD/scripts/parallel-jobs-file.sh" \
 						--no-parallelize-within-files "$$@"; fi; \
-				[ "$$JOBPOOL_SLOTS" -gt 1 ] || exec bats "$$@"; \
-				exec bats --jobs "$$JOBPOOL_SLOTS" --no-parallelize-within-files "$$@"' bats tests/shell/; \
+				[ "$$JOBPOOL_SLOTS" -gt 1 ] || exec "$$BATS_BIN" "$$@"; \
+				exec "$$BATS_BIN" --jobs "$$JOBPOOL_SLOTS" --no-parallelize-within-files "$$@"' bats $$BATS_FILES; \
 			STATUS=$$?; \
 			rm -f "$$jobs_dir"/*; rmdir "$$jobs_dir"; \
-		else \
-			bats tests/shell/; \
+		elif [ "$(BATS_ALLOW_SERIAL)" = 1 ] && [ "$(BATS_REQUIRED)" != 1 ]; then \
+			"$(BATS_BIN)" $$BATS_FILES; \
 			STATUS=$$?; \
+		else \
+			echo "$(RED)$(BOLD)✗ GNU parallel not found: bats would run the shell suite serially, for most of an hour$(RESET)"; \
+			echo "  Install with: brew install parallel (macOS) or apt install parallel (Linux)"; \
+			[ "$(BATS_REQUIRED)" = 1 ] || echo "  BATS_ALLOW_SERIAL=1 runs it serially anyway"; \
+			exit 1; \
 		fi; \
 		END_TIME=$$(date +%s); \
 		DURATION=$$((END_TIME - START_TIME)); \
@@ -681,14 +809,16 @@ test-shell:
 			exit $$STATUS; \
 		fi; \
 		echo "$(GREEN)$(BOLD)✓ Shell tests passed in $${DURATION}s$(RESET)"; \
+	elif [ "$(BATS_REQUIRED)" = 1 ]; then \
+		echo "$(RED)$(BOLD)✗ $(BATS_BIN) not found, and BATS_REQUIRED=1: a gate cannot pass a suite it never ran$(RESET)"; \
+		echo "  Install with: brew install bats-core (macOS) or apt install bats (Linux)"; \
+		exit 1; \
 	else \
 		echo "$(YELLOW)⚠ bats not found - skipping shell tests$(RESET)"; \
 		echo "  Install with: brew install bats-core (macOS) or apt install bats (Linux)"; \
 	fi
 
-# ============================================================================
 # helix-xml Submodule Test Suite (standalone CMake + Unity + ctest)
-# ============================================================================
 # lib/helix-xml is our own submodule (github.com/prestonbrown/helix-xml) and
 # carries its own test suite, which the HelixScreen test binary does NOT run:
 # helix-tests exercises the engine only through the app. These tests cover the
@@ -747,9 +877,7 @@ test-xml:
 	$(call report_test_result,helix-xml submodule tests); \
 	$(call summarize_unity_cases,$(HELIX_XML_TEST_BUILD_DIR))
 
-# ============================================================================
 # Out-of-Process UI Tests (pytest, tests/ui/)
-# ============================================================================
 # Named test-ui-pytest, not test-ui: that name is already taken by the
 # in-process Catch2 convenience target above ([navigation],[theme],[wizard]).
 # Renaming the existing one to make room was out of scope for wiring this
@@ -774,9 +902,33 @@ test-ui-pytest:
 	$(VENV_PYTHON) -m pytest tests/ui/ -v; \
 	$(call report_test_result,Out-of-process UI tests)
 
-# ============================================================================
+# CI's slice of the same suite, exactly as .github/workflows/build.yml's
+# "Run out-of-process UI tests" step runs it: no goldens (machine-sensitive
+# pixels) and no [slow] screen sweeps (nightly). tests/shell/test_land_gate.bats
+# fails when the two invocations drift apart. Headless, so no window or sound
+# reaches the desktop; one pool slot, since the cases boot one app at a time.
+UI_CI_PYTEST_ARGS := tests/ui/ -v --ignore=tests/ui/test_screens.py -m "not slow"
+# UI_TESTS narrows the slice to some files (land-gate passes the ones a change
+# reaches, scripts/gate_select.py); the rest of CI's arguments still apply.
+UI_TESTS ?=
+UI_CI_PYTEST_RUN = $(if $(strip $(UI_TESTS)),$(UI_TESTS) $(filter-out tests/ui/,$(UI_CI_PYTEST_ARGS)),$(UI_CI_PYTEST_ARGS))
+
+test-ui-ci:
+	$(ECHO) "$(CYAN)$(BOLD)Running out-of-process UI tests, CI's slice (pytest $(UI_CI_PYTEST_RUN))...$(RESET)"
+	@if [ ! -x "$(VENV_PYTHON)" ]; then \
+		echo "$(RED)$(BOLD)✗ Python venv not found — run 'make venv-setup' first$(RESET)"; \
+		exit 1; \
+	fi
+	@if [ ! -x "$(BIN_DIR)/helix-screen" ]; then \
+		echo "$(RED)$(BOLD)✗ $(BIN_DIR)/helix-screen not built — run 'make' first$(RESET)"; \
+		exit 1; \
+	fi
+	@START_TIME=$$(date +%s); \
+	HELIX_HEADLESS=1 SDL_VIDEODRIVER=dummy scripts/helix-claim hold -n 1 -- \
+		$(VENV_PYTHON) -m pytest $(UI_CI_PYTEST_RUN); \
+	$(call report_test_result,Out-of-process UI tests (CI slice))
+
 # Moonraker Plugin Tests (pytest, moonraker-plugin/tests/)
-# ============================================================================
 # The plugin runs inside Moonraker on the printer, so nothing in the C++ suite
 # reaches it -- these are its only coverage. They need no binary and no printer;
 # the Moonraker component surface is mocked in the test file.
@@ -791,20 +943,51 @@ test-plugin:
 	$(VENV_PYTHON) -m pytest moonraker-plugin/tests/ -v; \
 	$(call report_test_result,Moonraker plugin tests)
 
-# ============================================================================
+# The script-side tooling's pytest suite, as quality.yml's "Run Python script
+# tests" step runs it. PYTHON_TESTS narrows it to some files (land-gate does,
+# for a change to C++ source alone).
+PYTHON_TESTS ?= tests/python/
+# The suite runs across pytest-xdist workers. PYTEST_JOBS sets their number;
+# empty takes it from the machine's job pool: helix-claim hold, which inside a
+# recipe never blocks, counts this recipe's own slot as the first and adds what
+# is free, up to PYTEST_JOBS_MAX. With no pool (no jobpool, or JOBPOOL=0) it is
+# 4. A count of 1 runs the suite in one process, as one xdist worker is slower
+# than none; so do PYTEST_JOBS=1 and a venv without xdist (with a hint).
+PYTEST_JOBS ?=
+PYTEST_JOBS_MAX ?= 8
+test-python:
+	$(ECHO) "$(CYAN)$(BOLD)Running Python script tests (pytest, tests/python/)...$(RESET)"
+	@if [ ! -x "$(VENV_PYTHON)" ]; then \
+		echo "$(RED)$(BOLD)✗ Python venv not found — run 'make venv-setup' first$(RESET)"; \
+		exit 1; \
+	fi
+	@START_TIME=$$(date +%s); \
+	if [ "$(PYTEST_JOBS)" = 1 ]; then \
+		$(VENV_PYTHON) -m pytest $(PYTHON_TESTS) -v --tb=short; \
+	elif ! $(VENV_PYTHON) -c 'import xdist' 2>/dev/null; then \
+		echo "$(YELLOW)⚠ pytest-xdist is not in the venv, so the suite runs serially: make venv-setup installs it$(RESET)"; \
+		$(VENV_PYTHON) -m pytest $(PYTHON_TESTS) -v --tb=short; \
+	elif [ -n "$(PYTEST_JOBS)" ]; then \
+		$(VENV_PYTHON) -m pytest -n $(PYTEST_JOBS) $(PYTHON_TESTS) -v --tb=short; \
+	else \
+		scripts/helix-claim hold -n $(PYTEST_JOBS_MAX) --fallback 4 -- \
+			sh -c 'if [ "$$JOBPOOL_SLOTS" -gt 1 ]; then exec "$$0" -m pytest -n "$$JOBPOOL_SLOTS" "$$@"; fi; exec "$$0" -m pytest "$$@"' \
+			$(VENV_PYTHON) $(PYTHON_TESTS) -v --tb=short; \
+	fi; \
+	$(call report_test_result,Python script tests)
+
 # Convenience Test Targets - Run tests by component
-# ============================================================================
 
 # Run tests with per-test timing (shows slow tests)
 test-verbose: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running tests with timing...$(RESET)"
-	$(Q)$(call timeout_run,$(SUITE_TIMEOUT)) $(TEST_BIN) --durations yes --use-colour yes
+	$(Q)$(call run_snapshot,$(TEST_BIN)) $(call timeout_run,$(SUITE_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" --durations yes --use-colour yes
 
 # Run UI-related tests
 test-ui: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running UI tests...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(call timeout_run,$(TEST_TIMEOUT)) $(TEST_BIN) "[navigation],[theme],[wizard]"; \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	$(call timeout_run,$(TEST_TIMEOUT)) "$${helix_run_bin:-$(TEST_BIN)}" "[navigation],[theme],[wizard]"; \
 	$(call report_test_result,UI tests)
 
 # List all available test tags
@@ -816,9 +999,7 @@ test-list-tags: test-build
 test-list: test-build
 	$(Q)$(TEST_BIN) --list-tests
 
-# ============================================================================
 # Test Timing and Performance Targets
-# ============================================================================
 # Use these targets to identify slow tests and optimize test runtime.
 # Tests tagged [slow] are excluded from test-fast for quick iteration.
 
@@ -826,7 +1007,7 @@ test-list: test-build
 # Target: <15s total runtime for rapid development feedback with parallelism
 test-fast: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running fast tests in parallel (skipping [slow] and hidden)...$(RESET)"
-	@START_TIME=$$(date +%s); \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
 	$(call run_tests_parallel,"~[.] ~[slow]"); \
 	END_TIME=$$(date +%s); \
 	DURATION=$$((END_TIME - START_TIME)); \
@@ -838,35 +1019,49 @@ define run_slow_tiers
 	echo "$(CYAN)$(BOLD)Running [slow] tests in $(SLOW_SHARDS) shards...$(RESET)"; \
 	$(call run_tests_parallel,"[slow] ~[serial]",$(SLOW_SHARDS),$(SLOW_ORDER)); \
 	echo "$(CYAN)$(BOLD)Running [slow][serial] tests sequentially...$(RESET)"; \
-	$(TEST_BIN) "[slow][serial]" --allow-running-no-tests --durations yes
+	$(call run_serial_slow,"[slow][serial]" --allow-running-no-tests)
 endef
 
-# Run only slow tests - for thorough validation before commit
+# Run only slow tests - for thorough validation before commit. Under
+# TEST_SELECT_CHANGED, only the [slow] cases the change reaches.
 test-slow: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running slow tests only...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(call run_slow_tiers); \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	$(call select_cases,[slow] ~[serial],slow); \
+	case $$sel_verdict in \
+		FULL) $(call run_slow_tiers) ;; \
+		*) slow_file=$$sel_file; slow_verdict=$$sel_verdict; \
+		   $(call select_cases,[slow][serial],slow-serial); \
+		   if [ "$$slow_verdict" = SELECT ]; then \
+		       sel_file=$$slow_file; sel_count=$$(wc -l <"$$sel_file"); \
+		       sel_shards=$$(( sel_count < $(SLOW_SHARDS) ? sel_count : $(SLOW_SHARDS) )); \
+		       export sel_file sel_shards; \
+		       $(call run_tests_parallel,-f $$sel_file,$$sel_shards,$(SLOW_ORDER)); \
+		       $(call check_selected_ran); \
+		   fi; \
+		   if [ "$$sel_verdict" = SELECT ]; then \
+		       $(call run_serial_slow,-f "$$sel_file"); \
+		   else true; fi ;; \
+	esac; \
 	$(call report_test_result,Slow tests)
 
 # Run only eventloop tests - hv::EventLoop network tests (very slow, 5-10 min)
 # These are the slowest tests due to WebSocket connection/disconnection cycles
 test-eventloop: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running eventloop tests only (this will take 5-10 minutes)...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(TEST_BIN) "[eventloop]" "~[.]"; \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	"$${helix_run_bin:-$(TEST_BIN)}" "[eventloop]" "~[.]"; \
 	$(call report_test_result,EventLoop tests)
 
 # Smoke test - minimal critical tests for quick validation (<30s)
 # Use during rapid iteration to catch obvious regressions
 test-smoke: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running smoke tests (minimal critical subset)...$(RESET)"
-	@START_TIME=$$(date +%s); \
-	$(TEST_BIN) "[config],[navigation],[ui_theme],[parser]" "~[slow]" "~[.]"; \
+	@$(call run_snapshot,$(TEST_BIN)) START_TIME=$$(date +%s); \
+	"$${helix_run_bin:-$(TEST_BIN)}" "[config],[navigation],[ui_theme],[parser]" "~[slow]" "~[.]"; \
 	$(call report_test_result,Smoke tests)
 
-# ============================================================================
 # Slow Test Candidates (>500ms) - Tag with [slow] incrementally
-# ============================================================================
 # Based on timing analysis, these tests are candidates for [slow] tagging:
 #
 # Connection retry tests (~5s each):
@@ -880,7 +1075,6 @@ test-smoke: test-build
 # To tag a test as slow, add [slow] to its tags:
 #   TEST_CASE("My slow test", "[feature][slow]") { ... }
 #
-# ============================================================================
 
 # Unified test binary - uses automatic app object discovery
 # No more manual dependency lists! New source files are automatically included.
@@ -890,11 +1084,9 @@ test-smoke: test-build
 # Phase 2: Normal deps and linking (when _PARALLEL_GUARD is set)
 #
 # Same three-way handling as the main build (mk/rules.mk `all:`), and for the
-# same reason. Phase 1 used to ALWAYS force -j$(NPROC), which silently discarded
-# an explicit bound: `make test -j6` still ran -j32 here. That is invisible until
-# several sessions share one checkout, at which point it multiplies — four
-# concurrent `make test` runs produced 103 cc1plus and drove a 123G box into
-# swap.
+# same reason. Forcing -j$(NPROC) unconditionally would discard an explicit bound
+# (`make test -j6` would still run -j32), which multiplies when several sessions
+# share one checkout.
 #
 # A bounded -jN puts a --jobserver-auth entry in MAKEFLAGS. `exec` replaces the
 # process image but KEEPS open file descriptors, so the jobserver FDs survive and
@@ -904,12 +1096,12 @@ test-smoke: test-build
 # exec'ing with neither would leave Phase 2 at -j1, building hundreds of files
 # serially.
 ifndef _PARALLEL_GUARD
-$(TEST_BIN): FORCE
+$(TEST_BIN): FORCE | prune-orphan-test-objs
 	@# Phase 1 has no object prerequisites, so this is the last point at which
 	@# a toolchain swap can still be caught before test objects compile.
 	$(check-toolchain-change)
 	@if echo "$(MAKEFLAGS)" | grep -q 'jobserver'; then \
-		exec $(MAKE) _PARALLEL_GUARD=1 --no-print-directory $@; \
+		exec $(BUILD_LOCK_EXEC) $(MAKE) _PARALLEL_GUARD=1 --no-print-directory $@; \
 	else \
 		j=$(JOBS_SH); \
 		if echo "$(MAKEFLAGS)" | grep -q 'j'; then \
@@ -917,7 +1109,7 @@ $(TEST_BIN): FORCE
 			printf '\033[1;33m⚠️  make -j (unlimited) detected - auto-fixing to -j%s\033[0m\n' "$$j"; \
 			echo ""; \
 		fi; \
-		exec $(MAKE) _PARALLEL_GUARD=1 --no-print-directory -j"$$j" $@; \
+		exec $(BUILD_LOCK_EXEC) $(MAKE) _PARALLEL_GUARD=1 --no-print-directory -j"$$j" $@; \
 	fi
 else
 # $(LIBHV_LIB) and $(LIBHV_JSON_HEADER) are prerequisites for the same reason
@@ -926,32 +1118,53 @@ else
 # whose archive predates the current libhv patches links it silently. Both are
 # filtered out of the command line — the archive is already in LDFLAGS, and
 # repeating it changes link order.
-$(TEST_BIN): $(TEST_CORE_DEPS) \
-             $(TEST_LVGL_DEPS) \
-             $(TEST_APP_OBJS) \
-             $(TEST_TOOL_OBJS) \
-             $(DNS_RESOLV_OBJ) \
-             $(MOCK_OBJS) \
-             $(LV_MARKDOWN_OBJS) \
-             $(QUIRC_OBJS) \
-             $(LUA_OBJS) \
-             $(FONT_OBJS) \
-             $(TRANS_OBJS) \
-             $(OBJCPP_OBJS) \
-             $(LIBHV_LIB) \
-             $(LIBHV_JSON_HEADER) \
-             $(TEST_PLATFORM_DEPS)
+TEST_LINK_INPUTS = $(TEST_CORE_DEPS) $(TEST_LVGL_DEPS) $(TEST_APP_OBJS) $(TEST_TOOL_OBJS) \
+                   $(DNS_RESOLV_OBJ) $(TEST_EVDEV_OBJ) $(MOCK_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) \
+                   $(LIBYUV_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(OBJCPP_OBJS) \
+                   $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(TEST_PLATFORM_DEPS)
+
+# The source tree this build compiles, measured once as this make starts and
+# before anything compiles, so an edit saved mid-build is not recorded as
+# built. Only the files the link is built from count (the objects' .d files,
+# scripts/test_link_sources.py): an app-only source such as src/main.cpp is
+# not in the binary, and a stamp covering it would warn that `make test`
+# cannot fix. The link compiles it in (tests/test_helpers/stale_binary_check.h).
+ifneq ($(filter $(TEST_BIN),$(MAKECMDGOALS)),)
+TEST_STAMP_MKDIR := $(shell mkdir -p $(TEST_STAMP_DIR))
+$(file >$(TEST_STAMP_BASE).stamp-objs,$(filter %.o,$(TEST_LINK_INPUTS)))
+TEST_TREE_STAMP_AT_START := $(shell python3 scripts/test_link_sources.py $(OBJ_DIR) \
+    < $(TEST_STAMP_BASE).stamp-objs > $(TEST_STAMP_BASE).stamp-paths.next 2>/dev/null && \
+    scripts/tree_stamp.sh --paths $(TEST_STAMP_BASE).stamp-paths.next 2>/dev/null)
+endif
+
+$(TEST_BIN): $(TEST_LINK_INPUTS)
 	$(call check_abi_unchanged)
 	$(Q)mkdir -p $(BIN_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) helix-tests"
 	@# The object list goes through a response file: inline, the recipe line
 	@# exceeds Linux's 128 KB per-argument limit once object paths grow (the
 	@# ASAN build's do), and bash refuses it with "Argument list too long".
-	$(file >$(OBJ_DIR)/$(notdir $@).objs,$(filter-out %.a %.h %.hh %.hpp %.hxx,$(sort $^)))
-	$(Q)$(CXX) $(CXXFLAGS) @$(OBJ_DIR)/$(notdir $@).objs -o $@ $(LDFLAGS) || { \
+	$(file >$(OBJ_DIR)/$(notdir $@).objs,$(filter-out %.a %.h %.hh %.hpp %.hxx,$(sort $^)) $(TEST_STAMP_BASE).tree-stamp.o)
+	@# Compile in the stamp taken as this make started, and the list of files it
+	@# covers, which the binary re-measures at startup. A list that is not a
+	@# prerequisite never forces a relink by itself.
+	$(Q)stamp='$(TEST_TREE_STAMP_AT_START)'; \
+	cp -f $(TEST_STAMP_BASE).stamp-paths.next $(TEST_STAMP_BASE).stamp-paths 2>/dev/null || stamp=unknown; \
+	printf 'const char helix_build_tree_stamp[] = "%s";\nconst char helix_build_tree_stamp_paths[] = "%s";\n' \
+		"$${stamp:-unknown}" "$(TEST_STAMP_BASE).stamp-paths" > $(TEST_STAMP_BASE).tree-stamp.c && \
+	$(CC) $(CFLAGS) -c $(TEST_STAMP_BASE).tree-stamp.c -o $(TEST_STAMP_BASE).tree-stamp.o
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) @$(OBJ_DIR)/$(notdir $@).objs,$(LDFLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Test linking failed!$(RESET)"; \
 		exit 1; \
 	}
+	@# A source saved while this make compiled may or may not be in the binary.
+	@# Its stamp names the tree as the build started, so the binary warns; dating
+	@# the binary back makes the next `make test` relink and re-stamp it.
+	$(Q)now=$$(scripts/tree_stamp.sh --paths $(TEST_STAMP_BASE).stamp-paths 2>/dev/null); \
+	if [ -n '$(TEST_TREE_STAMP_AT_START)' ] && [ "$$now" != '$(TEST_TREE_STAMP_AT_START)' ]; then \
+		touch -t 200001010000 $@; \
+		echo "$(YELLOW)⚠ sources changed during the build: the next make test relinks helix-tests$(RESET)"; \
+	fi
 	$(ECHO) "$(GREEN)✓ Unit test binary ready$(RESET)"
 endif
 
@@ -961,19 +1174,40 @@ endif
 .PHONY: FORCE
 FORCE:
 
+# The compiler and flags of each tests/ object rule, without -c and -o; $(1)
+# takes what the recipe adds and its .ccj leaves out. mk/rules.mk explains the
+# shape, and print-compile-command (Makefile) prints these for a tests/ source.
+# Debug info for the test binary's own objects (tests/, its mocks and
+# fixtures, Catch2): -g1, which keeps function names and line tables (clang
+# reads it as -gline-tables-only), so a failing assertion and a crash still
+# resolve to file and line, at a fraction of -g2's DWARF. Those objects are
+# about 70% of the test link's bytes. The app objects the test binary links
+# are the app's own, and keep DBGLEVEL. A DBGLEVEL given on the command line
+# or in the environment (CI's DBGLEVEL=0, `make test-build DBGLEVEL=2`) sets
+# every object's level, and these flags then add nothing.
+ifeq ($(origin DBGLEVEL),file)
+TEST_DBGLEVEL ?= 1
+endif
+TEST_DBG_FLAGS = $(if $(TEST_DBGLEVEL),-g$(TEST_DBGLEVEL))
+TEST_COMPILE = $(CXX) $(CXXFLAGS) $(TEST_DBG_FLAGS) $(1) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF)
+TEST_APP_COMPILE = $(CXX) $(CXXFLAGS) $(TEST_DBG_FLAGS) $(1) $(FORCED_INCLUDE) -I$(TEST_DIR) -I$(TEST_UNIT_DIR)/application $(INCLUDES) $(LV_CONF)
+TEST_MOCK_COMPILE = $(CXX) $(CXXFLAGS) $(TEST_DBG_FLAGS) $(1) $(FORCED_INCLUDE) -I$(TEST_MOCK_DIR) $(INCLUDES) $(LV_CONF)
+TEST_MAIN_COMPILE = $(CXX) $(CXXFLAGS) $(TEST_DBG_FLAGS) $(1) -I$(TEST_DIR)
+CATCH2_COMPILE = $(CXX) $(CXXFLAGS) $(TEST_DBG_FLAGS) $(1)
+
 # Compile test main (Catch2 runner)
 # Note: No DEPFLAGS for Catch2 infrastructure - rarely changes
-$(TEST_MAIN_OBJ): $(TEST_DIR)/test_main.cpp $(ABI_STAMP)
+$(TEST_MAIN_OBJ): $(TEST_DIR)/test_main.cpp $(TEST_DIR)/test_helpers/stale_binary_check.h $(TEST_DIR)/test_helpers/test_sandbox.h $(ABI_STAMP) $(FLAGS_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(BLUE)[TEST-MAIN]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) -I$(TEST_DIR) -c $< -o $@
+	$(Q)$(call TEST_MAIN_COMPILE) -c $< -o $@
 
 # Compile Catch2 amalgamated source
 # Note: No DEPFLAGS - this is third-party code that never changes
-$(CATCH2_OBJ): $(TEST_DIR)/catch_amalgamated.cpp
+$(CATCH2_OBJ): $(TEST_DIR)/catch_amalgamated.cpp $(FLAGS_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(BLUE)[CATCH2]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(Q)$(call CATCH2_COMPILE) -c $< -o $@
 
 # Test compile rules depend on libhv-generated headers ($(LIBHV_JSON_HEADER))
 # and the LVGL patch stamp so a fresh `make test-asan` / `make test-tsan` (without a prior
@@ -981,44 +1215,44 @@ $(CATCH2_OBJ): $(TEST_DIR)/catch_amalgamated.cpp
 #
 # Compile UI test utilities
 # Uses DEPFLAGS to track header dependencies
-$(UI_TEST_UTILS_OBJ): $(TEST_DIR)/ui_test_utils.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) | $(PATCH_MARKER_STAMP)
+$(UI_TEST_UTILS_OBJ): $(TEST_DIR)/ui_test_utils.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(CYAN)[UI-TEST]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Compile LVGL test fixture (shared base class for UI tests)
 # Uses DEPFLAGS to track header dependencies
-$(LVGL_TEST_FIXTURE_OBJ): $(TEST_DIR)/lvgl_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) | $(PATCH_MARKER_STAMP)
+$(LVGL_TEST_FIXTURE_OBJ): $(TEST_DIR)/lvgl_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(CYAN)[LVGL-FIXTURE]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Compile HelixScreen test fixture (base class that resets process singletons)
 # Uses DEPFLAGS to track header dependencies
-$(HELIX_TEST_FIXTURE_OBJ): $(TEST_DIR)/helix_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) | $(PATCH_MARKER_STAMP)
+$(HELIX_TEST_FIXTURE_OBJ): $(TEST_DIR)/helix_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(CYAN)[HELIX-FIXTURE]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Compile test fixtures (reusable fixtures with mock initialization helpers)
 # Uses DEPFLAGS to track header dependencies
-$(TEST_FIXTURES_OBJ): $(TEST_DIR)/test_fixtures.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) | $(PATCH_MARKER_STAMP)
+$(TEST_FIXTURES_OBJ): $(TEST_DIR)/test_fixtures.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(CYAN)[TEST-FIXTURE]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Compile LVGL UI test fixture (full UI integration test fixture)
 # Uses DEPFLAGS to track header dependencies
 # Emits .ccj fragment for incremental compile_commands.json generation
-$(LVGL_UI_TEST_FIXTURE_OBJ): $(TEST_DIR)/lvgl_ui_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) | $(PATCH_MARKER_STAMP)
+$(LVGL_UI_TEST_FIXTURE_OBJ): $(TEST_DIR)/lvgl_ui_test_fixture.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(CYAN)[UI-FIXTURE]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Warnings promoted to errors for TEST code only.
 #
@@ -1037,19 +1271,19 @@ TEST_WARN_FLAGS := -Werror=type-limits
 # Compile test sources
 # Uses DEPFLAGS to track header dependencies for incremental rebuilds
 # Emits .ccj fragment for incremental compile_commands.json generation
-$(OBJ_DIR)/tests/%.o: $(TEST_UNIT_DIR)/%.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
+$(OBJ_DIR)/tests/%.o: $(TEST_UNIT_DIR)/%.cpp lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(BLUE)[TEST]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_COMPILE),$<,$@)
 
 # Compile application subdirectory test sources
 # Emits .ccj fragment for incremental compile_commands.json generation
-$(OBJ_DIR)/tests/application/%.o: $(TEST_UNIT_DIR)/application/%.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
+$(OBJ_DIR)/tests/application/%.o: $(TEST_UNIT_DIR)/application/%.cpp lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(BLUE)[TEST-APP]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(TEST_WARN_FLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) -I$(TEST_UNIT_DIR)/application $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_DIR) -I$(TEST_UNIT_DIR)/application $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_APP_COMPILE,$(TEST_WARN_FLAGS) $(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_APP_COMPILE),$<,$@)
 
 # Compile libhv dns_resolv.c for test_dns_resolver
 # rules.mk makes dns_resolv.c depend on PATCHES_STAMP, which creates it.
@@ -1061,18 +1295,21 @@ $(DNS_RESOLV_OBJ): $(LIBHV_DIR)/base/dns_resolv.c $(LIBHV_LIB)
 	$(ECHO) "$(BLUE)[TEST-C]$(RESET) $<"
 	$(Q)$(CC) $(CFLAGS) -I$(LIBHV_DIR)/base $(LIBHV_INC) -c $< -o $@
 
+$(OBJ_DIR)/tests/lv_evdev_under_test.o: $(LVGL_DIR)/src/drivers/evdev/lv_evdev.c lv_conf.h $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
+	$(Q)mkdir -p $(dir $@)
+	$(ECHO) "$(BLUE)[TEST-C]$(RESET) $<"
+	$(Q)$(call LVGL_C_COMPILE) -DHELIX_TEST_EVDEV -c $< -o $@
+
 # Compile mock sources
 # Uses DEPFLAGS to track header dependencies
 # Emits .ccj fragment for incremental compile_commands.json generation
-$(OBJ_DIR)/tests/mocks/%.o: $(TEST_MOCK_DIR)/%.cpp $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
+$(OBJ_DIR)/tests/mocks/%.o: $(TEST_MOCK_DIR)/%.cpp lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) | $(PATCH_MARKER_STAMP)
 	$(Q)mkdir -p $(dir $@)
 	$(ECHO) "$(YELLOW)[MOCK]$(RESET) $<"
-	$(Q)$(CXX) $(CXXFLAGS) $(DEPFLAGS) $(FORCED_INCLUDE) -I$(TEST_MOCK_DIR) $(INCLUDES) $(LV_CONF) -c $< -o $@
-	$(call emit-compile-command,$(CXX),$(CXXFLAGS) $(FORCED_INCLUDE) -I$(TEST_MOCK_DIR) $(INCLUDES) $(LV_CONF),$<,$@)
+	$(Q)$(call TEST_MOCK_COMPILE,$(DEPFLAGS)) -c $< -o $@
+	$(call emit-compile-command,$(call TEST_MOCK_COMPILE),$<,$@)
 
-# ============================================================================
 # Sanitizer Targets (Memory Safety Testing)
-# ============================================================================
 # These targets rebuild the test binary with sanitizers enabled for detecting:
 # - ASAN: Memory leaks, use-after-free, buffer overflows
 # - TSAN: Data races, deadlocks, thread safety issues
@@ -1086,16 +1323,11 @@ TSAN_FLAGS := -fsanitize=thread -fno-omit-frame-pointer -g
 
 # Sanitizer builds get their own object tree.
 #
-# They used to compile into $(OBJ_DIR) alongside the normal build, which made
-# `make test-asan` a trap: instrumented .o files landed on top of the ordinary
-# ones, so the next plain `make test` died at link with "undefined reference to
-# __asan_init" — from files the user never touched. The documented recovery was
-# a full `make clean`, i.e. a from-scratch rebuild, and the failure gave no hint
-# that a sanitizer run was the cause. Recovering by hand cost an evening once.
-#
-# Separate trees make the collision impossible instead of recoverable, and the
-# two builds no longer invalidate each other, so switching between them is
-# incremental rather than a full rebuild each way.
+# Instrumented .o files must never land on top of the ordinary ones: the next
+# plain `make test` would die at link with "undefined reference to __asan_init"
+# from files the user never touched. Separate trees make the collision
+# impossible, and the builds do not invalidate each other, so switching between
+# them is incremental.
 ASAN_OBJ_DIR := $(BUILD_DIR)/obj-asan
 TSAN_OBJ_DIR := $(BUILD_DIR)/obj-tsan
 
@@ -1103,16 +1335,28 @@ TSAN_OBJ_DIR := $(BUILD_DIR)/obj-tsan
 # so they beat the `:=` assignments in the top-level Makefile. BIN_DIR is left
 # shared deliberately — the binaries already have distinct names, and keeping it
 # stable means $(TEST_ASAN_BIN) resolves to the same path in both makes.
+# ASan instruments the submodules too: a freed widget is nearly always read inside
+# LVGL's own C, which an uninstrumented build never reports.
+# LIBHV_SANITIZE_FLAGS builds the flavour's own instrumented libhv (Makefile,
+# LIBHV_FLAVOUR). The link takes libhv from LDFLAGS, not from its prerequisites,
+# and a command-line LDFLAGS replaces the sub-make's own, so sanitizer_ldflags
+# swaps the plain archive in this make's LDFLAGS for the flavour's.
+# $(call sanitizer_ldflags,<sanitizer flags>)
+sanitizer_ldflags = $(if $(LIBHV_LIB),$(patsubst $(LIBHV_LIB),$(call libhv_archive,$(1)),$(LDFLAGS)),$(LDFLAGS)) $(1)
 ASAN_MAKE_OVERRIDES := OBJ_DIR=$(ASAN_OBJ_DIR) \
-	CXXFLAGS='$(CXXFLAGS) $(ASAN_FLAGS)' LDFLAGS='$(LDFLAGS) $(ASAN_FLAGS)'
+	CXXFLAGS='$(CXXFLAGS) $(ASAN_FLAGS)' LDFLAGS='$(call sanitizer_ldflags,$(ASAN_FLAGS))' \
+	SUBMODULE_CFLAGS='$(SUBMODULE_CFLAGS) $(ASAN_FLAGS)' \
+	SUBMODULE_CXXFLAGS='$(SUBMODULE_CXXFLAGS) $(ASAN_FLAGS)' \
+	LIBHV_SANITIZE_FLAGS='$(ASAN_FLAGS)'
 # TSan also instruments the submodules. LVGL's draw-task handshake is C atomics in
 # lv_draw.c and lv_draw_sw.c; left uninstrumented, TSan sees none of that ordering
 # but still sees the memcpy and free interceptors either side of it, and reports
 # the render thread's read of a task against the main thread freeing it.
 TSAN_MAKE_OVERRIDES := OBJ_DIR=$(TSAN_OBJ_DIR) \
-	CXXFLAGS='$(CXXFLAGS) $(TSAN_FLAGS)' LDFLAGS='$(LDFLAGS) $(TSAN_FLAGS)' \
+	CXXFLAGS='$(CXXFLAGS) $(TSAN_FLAGS)' LDFLAGS='$(call sanitizer_ldflags,$(TSAN_FLAGS))' \
 	SUBMODULE_CFLAGS='$(SUBMODULE_CFLAGS) $(TSAN_FLAGS)' \
-	SUBMODULE_CXXFLAGS='$(SUBMODULE_CXXFLAGS) $(TSAN_FLAGS)'
+	SUBMODULE_CXXFLAGS='$(SUBMODULE_CXXFLAGS) $(TSAN_FLAGS)' \
+	LIBHV_SANITIZE_FLAGS='$(TSAN_FLAGS)'
 
 # Patterns that mean "the sanitizer reported something". Kept as variables so
 # the four sanitizer recipes share one definition. No commas — these are passed
@@ -1125,6 +1369,13 @@ TSAN_MAKE_OVERRIDES := OBJ_DIR=$(TSAN_OBJ_DIR) \
 # Working that baseline down is tracked in prestonbrown/helixscreen#1279.
 ASAN_REPORT_RE := ERROR: AddressSanitizer
 TSAN_REPORT_RE := (WARNING|ERROR): ThreadSanitizer
+# Where a sanitizer run tees its output and reads its verdict back from. The test
+# host gives each of its jobs a file of its own on the make command line: two
+# jobs at once in one container, one per tree, would else write over each
+# other's report and read each other's verdict. CI runs one sanitizer job per
+# runner and takes the defaults, which the nightly workflow then uploads.
+TSAN_REPORT_FILE ?= /tmp/tsan_output.txt
+ASAN_REPORT_FILE ?= /tmp/asan_output.txt
 
 # Report the result of the immediately-preceding sanitizer run, FAILING the
 # recipe if the sanitizer said anything. Captures $$? as its first action, so it
@@ -1210,7 +1461,10 @@ TEST_TSAN_BIN := $(BIN_DIR)/helix-tests-tsan
 # attaches to those targets too. `override` is what makes it survive there: the
 # same invocation passes CXXFLAGS on the command line, and a command-line
 # variable discards every makefile assignment to it without the keyword.
-$(TEST_BIN): override CXXFLAGS += -DHELIX_HAS_ACE=1 -DHELIX_HAS_QIDI=1 -DHELIX_HAS_SNAPMAKER=1
+# print-compile-command (Makefile) adds TEST_BIN_CXXFLAGS to every tests/ source
+# itself: it runs outside this target, where the inheritance does not reach.
+TEST_BIN_CXXFLAGS := -DHELIX_HAS_ACE=1 -DHELIX_HAS_QIDI=1 -DHELIX_HAS_SNAPMAKER=1
+$(TEST_BIN): override CXXFLAGS += $(TEST_BIN_CXXFLAGS)
 
 # Run a sanitizer binary in Catch2 shards, $(3) at a time, each into
 # $$shard_dir/<i>.log with its exit status in <i>.exit. The caller creates
@@ -1248,8 +1502,8 @@ ASAN_FILTER ?= ~[.]
 
 test-asan: test-asan-build
 	$(ECHO) "$(CYAN)$(BOLD)Running tests with AddressSanitizer ($(ASAN_SHARDS) shards, $(ASAN_SHARD_JOBS) at a time, filter: $(ASAN_FILTER))...$(RESET)"
-	@shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/asan-shards-XXXXXX"); \
-	$(call launch_sanitizer_shards,ASAN_OPTIONS=$(ASAN_RUN_OPTIONS) LSAN_OPTIONS=$(LSAN_RUN_OPTIONS) $(TEST_ASAN_BIN),$(ASAN_FILTER),$(ASAN_SHARDS),$(ASAN_SHARD_JOBS)); \
+	@$(call run_snapshot,$(TEST_ASAN_BIN)) shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/asan-shards-XXXXXX"); \
+	$(call launch_sanitizer_shards,ASAN_OPTIONS=$(ASAN_RUN_OPTIONS) LSAN_OPTIONS=$(LSAN_RUN_OPTIONS) "$${helix_run_bin:-$(TEST_ASAN_BIN)}",$(ASAN_FILTER),$(ASAN_SHARDS),$(ASAN_SHARD_JOBS)); \
 	rc=0; \
 	for i in $$(seq 0 $$(($(ASAN_SHARDS)-1))); do \
 		ec=$$(cat "$$shard_dir/$$i.exit" 2>/dev/null | tr -d '[:space:]'); \
@@ -1260,12 +1514,12 @@ test-asan: test-asan-build
 			rc=1; \
 		fi; \
 	done; \
-	cat "$$shard_dir"/*.log > /tmp/asan_output.txt 2>/dev/null; \
+	cat "$$shard_dir"/*.log > $(ASAN_REPORT_FILE) 2>/dev/null; \
 	rm -rf "$$shard_dir"; \
 	( exit $$rc ); \
-	$(call report_sanitizer_result,ASAN,/tmp/asan_output.txt,$(ASAN_REPORT_RE))
+	$(call report_sanitizer_result,ASAN,$(ASAN_REPORT_FILE),$(ASAN_REPORT_RE))
 	@python3 scripts/check_asan_leaks.py \
-	  --baseline scripts/asan_leak_baseline.txt /tmp/asan_output.txt
+	  --baseline scripts/asan_leak_baseline.txt $(ASAN_REPORT_FILE)
 
 # Build and run tests with ThreadSanitizer
 # Override TSAN_FILTER to change which tests run (default: all non-hidden)
@@ -1288,13 +1542,17 @@ TSAN_SHARD_JOBS ?= $(shell n=$$(nproc 2>/dev/null || echo 4); if [ $$n -gt 16 ];
 # A shard that dies on the upstream reporter abort is re-run, but ONLY when its
 # log carries the CHECK and no sanitizer report at all. A shard that found a
 # genuine race is never retried, so this cannot turn a real finding green.
+# The abort is tied to which tests share a process, so an identical re-run
+# repeats it: scripts/tsan_resplit_shard.sh re-runs the shard's tests split in
+# two, then four, then eight pieces (one round per retry), and only the pieces
+# that abort again go unchecked.
 TSAN_SHARD_RETRIES ?= 3
 
 test-tsan: test-tsan-build
 	$(ECHO) "$(CYAN)$(BOLD)Running tests with ThreadSanitizer ($(TSAN_SHARDS) shards, $(TSAN_SHARD_JOBS) at a time, filter: $(TSAN_FILTER))...$(RESET)"
-	@shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/tsan-shards-XXXXXX"); \
+	@$(call run_snapshot,$(TEST_TSAN_BIN)) shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/tsan-shards-XXXXXX"); \
 	inconclusive=""; \
-	$(call launch_sanitizer_shards,TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" $(TEST_TSAN_BIN),$(TSAN_FILTER),$(TSAN_SHARDS),$(TSAN_SHARD_JOBS)); \
+	$(call launch_sanitizer_shards,TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" "$${helix_run_bin:-$(TEST_TSAN_BIN)}",$(TSAN_FILTER),$(TSAN_SHARDS),$(TSAN_SHARD_JOBS)); \
 	rc=0; \
 	for i in $$(seq 0 $$(($(TSAN_SHARDS)-1))); do \
 		ec=$$(cat "$$shard_dir/$$i.exit" 2>/dev/null | tr -d '[:space:]'); \
@@ -1304,42 +1562,39 @@ test-tsan: test-tsan-build
 		if [ "$$ec" = "0" ]; then continue; fi; \
 		if grep -q 'CHECK failed' "$$shard_dir/$$i.log" 2>/dev/null && \
 		   ! grep -qE '$(TSAN_REPORT_RE)' "$$shard_dir/$$i.log" 2>/dev/null; then \
-			recovered=0; \
-			for attempt in $$(seq 1 $(TSAN_SHARD_RETRIES)); do \
-				echo "$(YELLOW)⚠ TSAN shard $$i hit the upstream reporter abort (no findings); retry $$attempt/$(TSAN_SHARD_RETRIES)$(RESET)"; \
-				if TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" $(TEST_TSAN_BIN) "$(TSAN_FILTER)" \
-					--shard-count $(TSAN_SHARDS) --shard-index $$i > "$$shard_dir/$$i.log" 2>&1; then \
-					recovered=1; break; \
-				fi; \
-				if grep -qE '$(TSAN_REPORT_RE)' "$$shard_dir/$$i.log" 2>/dev/null; then break; fi; \
-			done; \
-			if [ $$recovered -eq 1 ]; then continue; fi; \
-			inconclusive="$$inconclusive $$i"; \
-			echo "$(YELLOW)$(BOLD)⚠ TSAN shard $$i still aborting after $(TSAN_SHARD_RETRIES) retries; its tests went UNCHECKED$(RESET)"; \
-			continue; \
+			echo "$(YELLOW)⚠ TSAN shard $$i hit the upstream reporter abort (no findings); re-running it in smaller pieces$(RESET)"; \
+			TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" scripts/tsan_resplit_shard.sh "$${helix_run_bin:-$(TEST_TSAN_BIN)}" "$(TSAN_FILTER)" \
+				$(TSAN_SHARDS) $$i "$$shard_dir/$$i.log" $(TSAN_SHARD_RETRIES); \
+			case $$? in \
+				0) continue ;; \
+				4) inconclusive="$$inconclusive $$i"; \
+				   echo "$(YELLOW)$(BOLD)⚠ TSAN shard $$i: pieces still aborting after $(TSAN_SHARD_RETRIES) rounds; their tests went UNCHECKED (named in the log)$(RESET)"; \
+				   continue ;; \
+			esac; \
+			echo "$(RED)$(BOLD)✗ TSAN shard $$i failed when re-run in pieces$(RESET)"; rc=1; continue; \
 		fi; \
 		echo "$(RED)$(BOLD)✗ TSAN shard $$i exited $$ec$(RESET)"; rc=$$ec; \
 	done; \
-	cat "$$shard_dir"/*.log > /tmp/tsan_output.txt 2>/dev/null; \
+	cat "$$shard_dir"/*.log > $(TSAN_REPORT_FILE) 2>/dev/null; \
 	rm -rf "$$shard_dir"; \
 	if [ -n "$$inconclusive" ]; then \
 		echo "$(YELLOW)$(BOLD)⚠ TSAN: shard(s)$$inconclusive were INCONCLUSIVE (upstream reporter abort, see #1293).$(RESET)"; \
-		echo "$(YELLOW)  Those shards reported no race before dying, so nothing is being hidden -$(RESET)"; \
-		echo "$(YELLOW)  but their tests were not checked. Set TSAN_STRICT=1 to fail on this.$(RESET)"; \
+		echo "$(YELLOW)  The aborting pieces reported no race before dying, so nothing is being hidden -$(RESET)"; \
+		echo "$(YELLOW)  but the tests the log names as UNCHECKED were not checked. Set TSAN_STRICT=1 to fail on this.$(RESET)"; \
 		if [ -n "$(TSAN_STRICT)" ]; then rc=1; fi; \
 	fi; \
 	( exit $$rc ); \
-	$(call report_sanitizer_result,TSAN,/tmp/tsan_output.txt,$(TSAN_REPORT_RE))
+	$(call report_sanitizer_result,TSAN,$(TSAN_REPORT_FILE),$(TSAN_REPORT_RE))
 
 # Run specific test with ASAN (usage: make test-asan-one TEST="[streaming]")
 # SEED=<n> runs it in Catch2's random order with that seed, so a crash that only
 # a --order rand run reaches can be reproduced under ASAN.
 test-asan-one: test-asan-build
 	$(ECHO) "$(CYAN)$(BOLD)Running test '$(TEST)' with AddressSanitizer...$(RESET)"
-	@set -o pipefail; \
+	@$(call run_snapshot,$(TEST_ASAN_BIN)) set -o pipefail; \
 	ASAN_OPTIONS=$(ASAN_RUN_OPTIONS) LSAN_OPTIONS=$(LSAN_RUN_OPTIONS) \
-	  $(TEST_ASAN_BIN) "$(TEST)" $(if $(SEED),--order rand --rng-seed $(SEED)) 2>&1 | tee /tmp/asan_output.txt; \
-	$(call report_sanitizer_result,ASAN,/tmp/asan_output.txt,$(ASAN_REPORT_RE))
+	  "$${helix_run_bin:-$(TEST_ASAN_BIN)}" "$(TEST)" $(if $(SEED),--order rand --rng-seed $(SEED)) 2>&1 | tee $(ASAN_REPORT_FILE); \
+	$(call report_sanitizer_result,ASAN,$(ASAN_REPORT_FILE),$(ASAN_REPORT_RE))
 # NOTE: no leak ratchet here. The baseline is pinned to the full-suite invocation
 # above; a filtered run leaks a different population, so checking it would fail on
 # a subset and pass on nothing useful.
@@ -1347,9 +1602,9 @@ test-asan-one: test-asan-build
 # Run specific test with TSAN (usage: make test-tsan-one TEST="[streaming]")
 test-tsan-one: test-tsan-build
 	$(ECHO) "$(CYAN)$(BOLD)Running test '$(TEST)' with ThreadSanitizer...$(RESET)"
-	@set -o pipefail; \
-	TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" $(TEST_TSAN_BIN) "$(TEST)" 2>&1 | tee /tmp/tsan_output.txt; \
-	$(call report_sanitizer_result,TSAN,/tmp/tsan_output.txt,$(TSAN_REPORT_RE))
+	@$(call run_snapshot,$(TEST_TSAN_BIN)) set -o pipefail; \
+	TSAN_OPTIONS="$(TSAN_RUN_OPTIONS)" "$${helix_run_bin:-$(TEST_TSAN_BIN)}" "$(TEST)" 2>&1 | tee $(TSAN_REPORT_FILE); \
+	$(call report_sanitizer_result,TSAN,$(TSAN_REPORT_FILE),$(TSAN_REPORT_RE))
 
 # Clean sanitizer binaries
 clean-sanitizers:
@@ -1358,11 +1613,11 @@ clean-sanitizers:
 	$(Q)rm -rf $(ASAN_OBJ_DIR) $(TSAN_OBJ_DIR)
 	$(Q)rm -rf $(APP_ASAN_BIN_DIR) $(APP_TSAN_BIN_DIR)
 	$(Q)rm -rf $(APP_ASAN_OBJ_DIR) $(APP_TSAN_OBJ_DIR)
+	$(Q)rm -f $(call libhv_archive,$(ASAN_FLAGS)) $(call libhv_archive,$(TSAN_FLAGS))
+	$(Q)rm -rf $(BUILD_DIR)/libhv-objs$(call libhv_flavour,$(ASAN_FLAGS)) $(BUILD_DIR)/libhv-objs$(call libhv_flavour,$(TSAN_FLAGS))
 	$(ECHO) "$(GREEN)✓ Sanitizer artifacts cleaned (normal build untouched)$(RESET)"
 
-# ============================================================================
 # App-level sanitizer runs: drive the real binary headlessly
-# ============================================================================
 # The targets above exercise helix-tests; these drive the actual app under
 # a sanitizer, via scripts/screenshot.sh (--test mock data, private socket,
 # recipe-driven navigation, no capture). The verdict reuses
@@ -1402,8 +1657,9 @@ APP_TSAN_BIN_DIR := $(BUILD_DIR)/bin-tsan
 APP_ASAN_BIN := $(APP_ASAN_BIN_DIR)/helix-screen
 APP_TSAN_BIN := $(APP_TSAN_BIN_DIR)/helix-screen
 
-# Runtime options for the APP, not the suite; mirrors mk/cross.mk's
-# PI_ASAN_OPTIONS (reliable stacks, first error fatal, no leak gate). Leak
+# Runtime options for the APP, not the suite: complete allocation stacks
+# (the slow unwinder, affordable on a desktop, unlike mk/cross.mk's Pi
+# default), first error fatal, no leak gate. Leak
 # detection stays off because the app's panels/widgets/subjects are
 # process-scoped by design and the real WiFi backend leaves an unjoined
 # probe thread at exit. TSan takes the same shape plus the shared
@@ -1451,7 +1707,7 @@ endef
 .PHONY: asan-app tsan-app
 asan-app:
 	$(ECHO) "$(CYAN)$(BOLD)Building the app with AddressSanitizer ($(APP_ASAN_BIN_DIR))...$(RESET)"
-	@$(MAKE) SANITIZE=address BIN_DIR=$(APP_ASAN_BIN_DIR) OBJ_DIR=$(APP_ASAN_OBJ_DIR) $(APP_ASAN_BIN)
+	@$(call build_lock_exec,$(APP_ASAN_OBJ_DIR),make asan-app) $(MAKE) SANITIZE=address BIN_DIR=$(APP_ASAN_BIN_DIR) OBJ_DIR=$(APP_ASAN_OBJ_DIR) $(APP_ASAN_BIN)
 	@$(call app_instrumentation_check,asan-app,$(APP_ASAN_BIN),__asan)
 	$(ECHO) "$(CYAN)$(BOLD)Driving the app under AddressSanitizer (recipe '$(RECIPE)', $(REPEAT) passes)...$(RESET)"
 	@set -o pipefail; \
@@ -1464,7 +1720,7 @@ asan-app:
 
 tsan-app:
 	$(ECHO) "$(CYAN)$(BOLD)Building the app with ThreadSanitizer ($(APP_TSAN_BIN_DIR))...$(RESET)"
-	@$(MAKE) SANITIZE=thread BIN_DIR=$(APP_TSAN_BIN_DIR) OBJ_DIR=$(APP_TSAN_OBJ_DIR) $(APP_TSAN_BIN)
+	@$(call build_lock_exec,$(APP_TSAN_OBJ_DIR),make tsan-app) $(MAKE) SANITIZE=thread BIN_DIR=$(APP_TSAN_BIN_DIR) OBJ_DIR=$(APP_TSAN_OBJ_DIR) $(APP_TSAN_BIN)
 	@$(call app_instrumentation_check,tsan-app,$(APP_TSAN_BIN),__tsan)
 	$(ECHO) "$(CYAN)$(BOLD)Driving the app under ThreadSanitizer (recipe '$(RECIPE)', $(REPEAT) passes)...$(RESET)"
 	@set -o pipefail; \
@@ -1475,11 +1731,9 @@ tsan-app:
 	$(call report_sanitizer_result,TSAN app,/tmp/tsan-app-app.log,$(TSAN_REPORT_RE)); \
 	$(call app_pass_count_check,tsan-app,/tmp/tsan-app-run.log,$(REPEAT))
 
-# ============================================================================
 # Test Help
-# ============================================================================
 
-.PHONY: help-test test-kiauh test-shell test-xml test-ui-pytest test-plugin test-serial test-hidden test-hidden-list test-asan test-asan-build test-tsan test-tsan-build test-asan-one test-tsan-one clean-sanitizers
+.PHONY: help-test test-kiauh test-shell test-xml test-ui-pytest test-ui-ci test-plugin test-python test-serial test-hidden test-hidden-list test-asan test-asan-build test-tsan test-tsan-build test-asan-one test-tsan-one clean-sanitizers
 help-test:
 	@if [ -t 1 ] && [ -n "$(TERM)" ] && [ "$(TERM)" != "dumb" ]; then \
 		B='$(BOLD)'; G='$(GREEN)'; Y='$(YELLOW)'; C='$(CYAN)'; X='$(RESET)'; \
@@ -1493,6 +1747,7 @@ help-test:
 	echo "  $${G}test$${X}                 - Build tests (does not run)"; \
 	echo "  $${G}unit-sweep$${X}           - C++ unit tests, sharded in PARALLEL"; \
 	echo "  $${G}full-test-run$${X}        - unit-sweep + bats shell suite (the completion gate)"; \
+	echo "  $${G}land-gate$${X}            - C++ in CI's 8-shard layout + bats + tests/ui + freshness (before landing)"; \
 	echo "  $${G}test-run$${X}             - Signpost only: refuses, names the target that fits"; \
 	echo "  $${G}test-serial$${X}          - Run tests sequentially (for debugging)"; \
 	echo "  $${G}test-smoke$${X}           - Quick smoke test (~30s) for rapid iteration"; \
@@ -1509,6 +1764,8 @@ help-test:
 	echo "  $${G}test-shell$${X}           - Shell/installer tests (bats)"; \
 	echo "  $${G}dev-timing$${X}           - Measured cost of every build and suite"; \
 	echo "  $${G}test-plugin$${X}          - Moonraker plugin tests (pytest)"; \
+	echo "  $${G}test-ui-ci$${X}           - Out-of-process UI tests, CI's slice (pytest)"; \
+	echo "  $${G}test-python$${X}          - Python script tests (pytest, tests/python/)"; \
 	echo ""; \
 	echo "$${C}Geometry Tests:$${X}"; \
 	echo ""; \
@@ -1526,7 +1783,6 @@ help-test:
 	echo "  $${G}clean-tests$${X}          - Remove test build artifacts"; \
 	echo "  $${G}clean-sanitizers$${X}     - Remove sanitizer test binaries"
 
-# ============================================================================
 # Test quality gates
 #
 # The suite being green says nothing about whether it would go red if the code
@@ -1541,22 +1797,16 @@ help-test:
 #
 # Only the last one is an oracle. The first three are cheap screens that find
 # the degenerate cases before you spend a build per hunk on the real question.
-# ============================================================================
 
 # One full --success report, shared by every gate that reads a run. Generating
 # it costs a whole suite pass, so test-vacuous and test-order-dependence both
 # consume this file rather than each producing their own.
 SUITE_REPORT ?= $(BUILD_DIR)/suite-report.xml
-# ~[subprocess] and ~[socket_discovery] are not about speed: those cases fork,
-# and the child shares the parent's report file description. Their writes
-# interleave with Catch2's XML mid-element, so the report comes out structurally
-# corrupt ("not well-formed (invalid token)") even though the run passes and
-# even though --out keeps test stdout away from it. Verified per-tag: a report
-# of [subprocess] alone is malformed, [socket_discovery] alone is malformed,
-# [splash] (which also forks) is clean. Every gate that reads a report is
-# blocked by this, so the report excludes them and they are judged by the suite
-# itself. See prestonbrown/helixscreen#1375.
-VACUOUS_FILTER ?= ~[.]~[slow]~[subprocess]~[socket_discovery]
+# The report is one file description shared with every child a test forks, and
+# Catch2's XML writer flushes after each element. A Catch2 assertion evaluated in
+# a forked child therefore writes into the parent's report mid-element, so tests
+# keep every assertion on the parent side of the fork (tests/CLAUDE.md).
+VACUOUS_FILTER ?= ~[.]~[slow]
 # Ratchet. May fall, never rise. Crash canaries and compile-time-only cases are
 # exempted by name in scripts/vacuous_test_baseline.txt, not counted here.
 # The nightly reads this through print-vacuous-max rather than repeating the
@@ -1581,7 +1831,7 @@ print-vacuous-filter:
 .PHONY: suite-report
 suite-report: test-build
 	$(ECHO) "$(CYAN)$(BOLD)Running suite with per-assertion reporting...$(RESET)"
-	$(Q)scripts/run_suite_report.sh $(TEST_BIN) "$(VACUOUS_FILTER)" $(SUITE_REPORT)
+	$(Q)$(call run_snapshot,$(TEST_BIN)) scripts/run_suite_report.sh "$${helix_run_bin:-$(TEST_BIN)}" "$(VACUOUS_FILTER)" $(SUITE_REPORT)
 
 .PHONY: test-vacuous
 test-vacuous: suite-report
@@ -1597,8 +1847,24 @@ ORDER_DEP_JOBS ?= 8
 
 .PHONY: test-order-dependence
 test-order-dependence: suite-report
-	$(Q)python3 scripts/check_test_order_dependence.py $(SUITE_REPORT) \
+	$(Q)$(call run_snapshot,$(TEST_BIN)) python3 scripts/check_test_order_dependence.py $(SUITE_REPORT) --binary "$${helix_run_bin:-$(TEST_BIN)}" \
 		--jobs $(ORDER_DEP_JOBS) --max-allowed $(ORDER_DEP_MAX)
+
+# The suite in random order several times, in as many shards as the sweep cuts.
+# A case that fails in some rounds and not others is named with the command that
+# runs its shard again. Goes to the test host when one is configured, as
+# mutate-diff does. FLAKE_ARGS passes anything else to scripts/flake_hunt.py.
+FLAKE_RUNS ?= 6
+FLAKE_SEED ?=
+FLAKE_SHARDS ?= 216
+FLAKE_AT_ONCE ?= 36
+FLAKE_FILTER ?= ~[.] ~[slow]
+
+.PHONY: flake-hunt
+flake-hunt:
+	$(Q)scripts/flake-hunt.sh --runs $(FLAKE_RUNS) --shards $(FLAKE_SHARDS) \
+		--at-once $(FLAKE_AT_ONCE) --filter '$(FLAKE_FILTER)' \
+		$(if $(FLAKE_SEED),--seed $(FLAKE_SEED)) $(FLAKE_ARGS)
 
 .PHONY: check-tautology
 check-tautology:
@@ -1608,14 +1874,14 @@ check-tautology:
 TAUTOLOGY_MAX ?= 0
 # One ratchet per signal, so fixing one kind cannot buy slack for another. Each
 # may fall, never rise; an unnamed signal (shadow-include, mirror-comment)
-# allows 0. stub-logic is tests/ui_test_utils.cpp standing in for app_globals.o,
-# ui_notification.o and ui_toast_manager.o.
+# allows 0. stub-logic is a branching stand-in for an object this file filters
+# out of the test link.
 MIRROR_MAX_REDEFINED_SYMBOL ?= 0
-MIRROR_MAX_STUB_LOGIC ?= 27
+MIRROR_MAX_STUB_LOGIC ?= 0
 MIRROR_MAX_ARGS = --max redefined-symbol=$(MIRROR_MAX_REDEFINED_SYMBOL) \
 	--max stub-logic=$(MIRROR_MAX_STUB_LOGIC)
 
-# ---- diff coverage ---------------------------------------------------------
+# diff coverage
 # Its own object tree, so this never disturbs the normal build.
 COV_FILTER ?= ~[.]~[slow]
 
@@ -1634,19 +1900,26 @@ cov-build:
 cov-run:
 	$(ECHO) "$(CYAN)$(BOLD)Running suite to produce .gcda...$(RESET)"
 	$(Q)find $(BUILD_DIR)/obj-cov -name '*.gcda' -delete 2>/dev/null || true
-	$(Q)$(TEST_COV_BIN) "$(COV_FILTER)" >/dev/null 2>&1 || true
+	$(Q)$(call run_snapshot,$(TEST_COV_BIN)) "$${helix_run_bin:-$(TEST_COV_BIN)}" "$(COV_FILTER)" >/dev/null 2>&1 || true
 	$(ECHO) "  $$(find $(BUILD_DIR)/obj-cov -name '*.gcda' | wc -l) .gcda file(s)"
 
 .PHONY: cov-diff
 cov-diff: cov-build cov-run
 	$(Q)python3 scripts/cov_diff.py $(COV_DIFF_ARGS)
 
-# ---- mutation --------------------------------------------------------------
+# mutation
 # Reverts each changed hunk in turn and looks for red. A src/ or include/ hunk
 # costs a compile plus a link; a ui_xml/, assets/config/ or scripts/ hunk costs
-# only its suite, since nothing has to be rebuilt to see it. Scope a heavy range
-# with --limit N or --tests. It answers CLEAN only when it examined the whole
-# change: a path it cannot mutate is reported NOT COVERED and the run exits 3.
+# only its suite, since nothing has to be rebuilt to see it. Each changed file
+# runs against its own tests (--tests-for, else the test files naming it, else
+# --tests). It answers CLEAN only when it examined the whole change: a path it
+# cannot mutate is reported NOT COVERED and the run exits 3. Capped at 30
+# minutes (--release lifts it), and by default it mutates only what changed
+# since the last commit a run proved (--whole-branch for all of it).
+# scripts/mutate-diff.sh hands the run to the test host where this host cannot
+# make the reflink copies parallel workers need (MUTATE_LOCAL=1 stays here).
 .PHONY: mutate-diff
+# `+` hands the jobserver's descriptors down, so the builds the gate runs join
+# this make's job budget instead of falling back to -j1.
 mutate-diff:
-	$(Q)python3 scripts/mutate_diff.py $(MUTATE_ARGS)
+	+$(Q)scripts/mutate-diff.sh $(MUTATE_ARGS)

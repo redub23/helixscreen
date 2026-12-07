@@ -7,10 +7,16 @@
 #include "lua_bindings.h"
 #include "lua_runtime.h"
 #include "plugin_backend.h"
+#include "plugin_consts.h"
+#include "plugin_host_api.h"
 #include "plugin_manifest.h"
+#include "plugin_menu.h"
 #include "plugin_overlay_host.h"
 #include "plugin_permissions.h"
+#include "plugin_presenter.h"
+#include "plugin_surfaces.h"
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -40,6 +46,21 @@ enum class PluginStatus {
 
 const char* plugin_status_name(PluginStatus s);
 
+/// What turning a plugin on takes, decided by its status. Settings > Plugins and Web
+/// Setup both act on it.
+struct EnablePlan {
+    enum class Kind {
+        Consent,   ///< ask the user (consent_message(manifest, grown)), then enable()
+        Direct,    ///< enable() at once: a re-enable the granted set already covers
+        AlreadyOn, ///< loaded
+        Refused    ///< the manifest itself is the problem, or the plugin is unknown
+    };
+    Kind kind = Kind::Refused;
+    /// On an update that grew the permission set, only the growth; empty for a first
+    /// enable, which asks for the whole set.
+    std::vector<Permission> grown;
+};
+
 struct PluginInfo {
     std::string dir_name;
     std::optional<Manifest> manifest; ///< unset when the manifest failed to parse
@@ -49,7 +70,7 @@ struct PluginInfo {
 
 /// Owns every plugin: discovery, enable state, memory budget, load, unload and faults.
 /// Main thread only.
-class PluginHost {
+class PluginHost : public PluginHostApi {
   public:
     struct Deps {
         PluginBackend backend;
@@ -58,10 +79,14 @@ class PluginHost {
         std::string settings_path;                    ///< for storage file paths
         std::string helix_version;
         size_t memory_budget = 0;
+        /// CPU and wall time each plugin entry may spend. Memory comes from each
+        /// plugin's manifest.
+        std::chrono::milliseconds entry_time_budget = LuaRuntime::Limits{}.time_budget;
+        std::chrono::milliseconds entry_wall_ceiling = LuaRuntime::Limits{}.wall_ceiling;
     };
 
     explicit PluginHost(Deps deps);
-    ~PluginHost();
+    ~PluginHost() override;
     PluginHost(const PluginHost&) = delete;
     PluginHost& operator=(const PluginHost&) = delete;
 
@@ -73,7 +98,7 @@ class PluginHost {
     /// on disk is unloaded (when loaded), re-read and reconsidered; each id
     /// whose manifest is gone is unloaded and dropped. Ids not named keep
     /// their runtime and generation.
-    void rescan(const std::vector<std::string>& ids);
+    void rescan(const std::vector<std::string>& ids) override;
 
     /// The host the app runs, or nullptr.
     static PluginHost* live();
@@ -82,6 +107,8 @@ class PluginHost {
         return plugins_;
     }
 
+    /// What enabling `id` takes now.
+    EnablePlan enable_plan(const std::string& id) const;
     /// Grants the manifest's current permissions and loads the plugin.
     bool enable(const std::string& id);
     void disable(const std::string& id);
@@ -95,6 +122,15 @@ class PluginHost {
         return overlays_;
     }
 
+    /// Re-resolves every loaded plugin's breakpoint constants for @p display.
+    /// Runs on its own after every theme layout refresh.
+    void refresh_layout_constants(lv_display_t* display);
+
+    /// The queue every plugin dialog, overlay and confirm passes through.
+    PluginPresenter& presenter() {
+        return presenter_;
+    }
+
     /// Opens the plugin's settings: its settings_overlay component when the manifest
     /// names one, else the generated screen. False when the plugin is not loaded, or
     /// has neither settings nor an overlay.
@@ -102,10 +138,20 @@ class PluginHost {
     /// set_plugin_setting for the loaded plugin `id`: the same rule the Lua side
     /// writes through. False when it is not loaded or the value does not fit.
     bool set_setting(const std::string& id, const std::string& key, const json& value);
+    /// The loaded plugin's stored settings object, or null when it is not loaded.
+    const json* loaded_settings(const std::string& id) const;
     /// The generated settings screen currently showing `id`, or null.
     PluginSettingsOverlay* settings_screen(const std::string& id);
     /// True when an open settings screen owns the row binding at `ud`.
     bool owns_row_binding(const void* ud);
+
+    /// plugin_menu::any_declared over the loaded, unfaulted plugins.
+    bool menu_declared(MenuKind kind, std::string_view plugin_id = {}) const override;
+    /// plugin_menu::resolve: runs each item's check, applies plugin_menu::row_cap.
+    std::vector<plugin_menu::Entry> resolve_menu(MenuKind kind, const json& context,
+                                                 std::string_view only_plugin = {}) override;
+    /// plugin_menu::activate: runs the item's handler when `e.gen` is still loaded.
+    void activate_menu(const plugin_menu::Entry& e, const json& context) override;
 
     /// The body of the global `plugin_event` XML callback.
     void dispatch_event(std::string_view user_data);
@@ -115,6 +161,10 @@ class PluginHost {
 
   private:
     struct Loaded {
+        /// The manifest this instance loaded, which ctx->manifest refers to. Owned here
+        /// because plugins_ shifts and reallocates when a rescan adds or removes a plugin,
+        /// while a loaded_ node stays put until unload.
+        Manifest manifest;
         json settings;
         std::unique_ptr<PluginContext> ctx;
         std::unique_ptr<LuaRuntime> rt; ///< destroyed before ctx
@@ -124,8 +174,12 @@ class PluginHost {
         /// Each component this plugin registered, with the scope it created: an app that later
         /// registers the same name replaces the scope, and unload must then leave it alone.
         std::vector<std::pair<std::string, const void*>> components;
+        /// Its <consts>, kept to re-resolve the breakpoint ladder on a resize.
+        PluginConsts consts;
         /// The widget definitions this plugin registered, to unregister at unload.
         std::vector<std::string> widget_ids;
+        /// The image icons this plugin registered, to withdraw at unload.
+        std::vector<std::string> icons;
         size_t memory_bytes = 0;
         /// Bumped per load: a screen built against an older generation of the same
         /// plugin id must not route its rows to this instance.
@@ -155,7 +209,11 @@ class PluginHost {
     /// Widget definitions changed since the last notify_widget_defs_changed(). Survives a
     /// bulk unload_all so load_from's single end-of-scan notify covers plugins that went.
     bool widget_defs_dirty_ = false;
+    int layout_hook_ = 0;
     PluginOverlayHost overlays_;
+    PluginPresenter presenter_;
+    /// Destroyed first: it closes dialogs that still point back at it.
+    PluginSurfaces surfaces_{overlays_, presenter_};
     /// Generated settings screens currently open. More than one only while an
     /// earlier one is still sliding out.
     std::vector<std::unique_ptr<PluginSettingsOverlay>> settings_screens_;

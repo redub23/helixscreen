@@ -84,10 +84,26 @@ export interface CrashReport {
   event_target?: string;
   event_original_target?: string;
   event_code?: number;
+  /** "<major>.<minor>" of the LVGL the binary was built on; absent from 9.5 builds. */
+  lvgl_version?: string;
   exception?: string;
+  /** Kernel name of the thread an uncaught exception escaped on. */
+  thread?: string;
   bt_source?: string;
   text_start?: string;
   text_end?: string;
+
+  // The watchdog's account of a SIGKILL (src/diagnostics/crash_record.cpp).
+  /** "oom_kill_on_system", "oom_kill_in_cgroup" or "unknown". */
+  kill_cause?: string;
+  /** The task whose allocation invoked the OOM killer ("kworker/0:1"). */
+  kill_oom_invoker?: string;
+  /** A kworker's work function, else the first call-trace frame past the allocator. */
+  kill_oom_function?: string;
+  kill_oom_order?: number;
+  kill_peak_rss_kb?: number;
+  kill_mem_total_kb?: number;
+  kill_mem_available_kb?: number;
 
   // Share code of a debug bundle uploaded alongside this crash report.
   debug_bundle_share_code?: string;
@@ -323,6 +339,18 @@ export function scanStackForReturnAddresses(
 }
 
 /**
+ * The symbol map name (`symbols/v<ver>/<name>.sym.zst`) for the binary that
+ * crashed. Platforms that ship a DRM and an fbdev binary publish one map each,
+ * and the fbdev build reports display_backend "fbdev"; resolving its addresses
+ * against the DRM map produces plausible but wrong frames.
+ */
+export function symbolMapName(report: CrashReport): string | undefined {
+  const platform = report.platform || report.app_platform;
+  if (!platform) return undefined;
+  return report.display_backend === "fbdev" ? `${platform}-fbdev` : platform;
+}
+
+/**
  * Resolve a crash backtrace using symbol files from R2.
  * Never throws — returns gracefully degraded results on any error.
  */
@@ -338,14 +366,14 @@ export async function resolveBacktrace(bucket: R2Bucket, report: CrashReport): P
   try {
     // Determine version and platform
     const version = report.app_version;
-    const platform = report.platform || report.app_platform;
-    if (!version || !platform) return result;
+    const mapName = symbolMapName(report);
+    if (!version || !mapName) return result;
 
     // Fetch symbol file from R2. Maps are published zstd-compressed (.sym.zst —
     // nm output compresses ~25:1). Workers have no zstd in DecompressionStream,
     // so decode it in-process with a pure-JS decompressor. Fall back to an
     // uncompressed .sym if one happens to exist (older/backfilled uploads).
-    const symBase = `symbols/v${version}/${platform}`;
+    const symBase = `symbols/v${version}/${mapName}`;
     let symText: string | null = null;
 
     const zstObj = await bucket.get(`${symBase}.sym.zst`);

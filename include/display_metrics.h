@@ -6,16 +6,17 @@
  * @brief Physical display metrics and the UI scale factor derived from them.
  *
  * Every size constant in the UI is authored in pixels against a 160 DPI
- * reference, and the breakpoint ladder is selected from raw pixel dimensions.
+ * reference, and the breakpoint ladder is selected from pixel dimensions.
  * That makes resolution a proxy for physical screen size, and the proxy breaks
  * on high-DPI panels: proportions stay correct while everything shrinks
  * physically in lockstep. A 1080x2400 phone at ~405 DPI draws a 192px grid cell
  * that measures 12mm, against the ~30mm the ladder intends.
  *
  * The fix is a multiplicative UI scale factor applied on top of the existing
- * ladder. Breakpoint selection stays on raw pixels, so no existing device can
- * change tier — regression is structurally impossible rather than merely
- * unlikely.
+ * ladder. The tier is chosen from the display size divided by the scale
+ * (layout_px), and every px token and font of that tier is multiplied by it, so
+ * a scaled UI fills its panel exactly as the unscaled tier fills a smaller one.
+ * At scale 1.0 (every printer panel in the fleet) both steps are identities.
  *
  * @note This scale is deliberately NOT fed to lv_display_set_dpi(). LVGL
  *       derives padding from its DPI via LV_DPX_CALC, so raising it would
@@ -26,21 +27,26 @@
 
 #pragma once
 
+#include "board_identity.h"
+
 #include <cstdint>
 #include <optional>
 #include <string>
 
 namespace helix {
 
-/// Physical description of a panel that is permanently attached to a platform.
+/// Physical description of a panel that is permanently attached to a board.
 ///
-/// Only platforms whose display is integrated get an entry. A Raspberry Pi, a
+/// Only boards whose display is integrated get an entry. A Raspberry Pi, a
 /// CB1, or an x86 desktop drives a user-chosen panel, so panel size is not a
-/// property of those platform keys and they are deliberately absent.
+/// property of those (Board::Generic) and they are deliberately absent.
 struct PanelSpec {
     int32_t width_px;
     int32_t height_px;
     double diagonal_mm;
+    /// Rotation in degrees that shows the UI upright in the printer's own mount,
+    /// or -1 where that is left to the first-boot rotation probe.
+    int upright_rotation = -1;
 };
 
 /// Where a resolved DPI value came from. Ordered by descending trust.
@@ -54,6 +60,15 @@ enum class DpiSource {
 struct ResolvedDpi {
     double dpi;
     DpiSource source;
+};
+
+/// Everything the UI's size follows from, decided in one place for startup and
+/// for every later change of the drawing surface.
+struct ScaleDecision {
+    ResolvedDpi resolved; ///< Per logical pixel
+    double auto_scale;    ///< From the DPI alone
+    double ui_scale;      ///< After the stored setting
+    int32_t lvgl_dpi;     ///< kReferenceDpi scaled by ui_scale, for lv_display_set_dpi
 };
 
 /// Human-readable source name, for the one startup log line that records how
@@ -95,19 +110,26 @@ class DisplayMetrics {
     /// AD5M 221) sits at or below this, so none of them move.
     static constexpr double kScaleDeadbandDpi = 225.0;
 
-    /// Growth per DPI above the deadband. Calibrated so 405 DPI yields 1.5781,
-    /// which turns the XXLarge 192px grid cell into 303px and the 40px body
-    /// font into ~63px — the intended physical size for a phone-class panel.
-    static constexpr double kScaleSlopePerDpi = 0.0032118;
-
     /// Ceiling, so an absurd measurement that still passes the plausibility
     /// band cannot produce a UI that cannot lay out.
     static constexpr double kMaxScale = 2.0;
 
-    /// The scale curve: flat across the verified-good band, then a gentle
-    /// linear ramp. Never returns less than 1.0, so a low-DPI panel can only
-    /// keep today's sizing, never shrink below it.
+    /// The scale curve: 1.0 through the deadband, then dpi / kScaleDeadbandDpi,
+    /// so a denser panel draws an authored length at the physical size a
+    /// 225 DPI printer panel draws it (a 405 DPI phone gets 1.8). Continuous at
+    /// the deadband's edge, capped at kMaxScale, and never below 1.0, so a
+    /// low-DPI panel can only keep today's sizing.
     static double ui_scale_for_dpi(double dpi);
+
+    /// DPI of the pixels the UI draws in, when the platform presents a logical
+    /// surface smaller than the panel and upscales it (Android renders at an
+    /// integer fraction of the native resolution). @p physical_dpi is per native
+    /// pixel; the result is per logical pixel, which is what the scale curve
+    /// must see, or a surface already enlarged by the upscale is enlarged again.
+    /// Sizes are compared by diagonal so the panel's orientation does not matter.
+    /// Unknown or degenerate sizes return @p physical_dpi unchanged.
+    static double logical_dpi(double physical_dpi, int native_w, int native_h, int logical_w,
+                              int logical_h);
 
     /// Whether a measurement is inside the plausibility band.
     static bool dpi_is_plausible(double dpi);
@@ -118,9 +140,16 @@ class DisplayMetrics {
     /// Whether a measurement should be believed at all.
     static bool dpi_is_trustworthy(double dpi);
 
-    /// The integrated panel for a platform key, or nullopt when the platform
-    /// drives an arbitrary user-chosen display.
-    static std::optional<PanelSpec> known_panel(const std::string& platform_key);
+    /// The integrated panel for a board, or nullopt when the board drives an
+    /// arbitrary user-chosen display or its panel is unmeasured. A diagonal_mm of
+    /// 0 means the geometry and mount are known but the physical size is not.
+    static std::optional<PanelSpec> known_panel(board::Board board);
+
+    /// The board's known panel mount (upright_rotation), or -1 when the board has
+    /// none or the live framebuffer (@p native_w x @p native_h, before rotation)
+    /// is not the panel the mount was measured on. Board::K1 is also the mips
+    /// fall-through for unrecognised boxes, so the geometry is what confirms it.
+    static int board_mount_rotation(board::Board board, int native_w, int native_h);
 
     /// DPI implied by a panel's pixel dimensions and physical diagonal.
     static double dpi_of(const PanelSpec& panel);
@@ -130,15 +159,34 @@ class DisplayMetrics {
     /// unset); @p platform_measured is a measurement from a platform we trust
     /// (Android's SDL_GetDisplayDPI), which is still plausibility-checked.
     static ResolvedDpi resolve_dpi(int user_override_dpi, std::optional<double> platform_measured,
-                                   const std::string& platform_key);
+                                   board::Board board);
+
+    /// The whole chain from measurements to scale: @p platform_native_dpi is
+    /// converted to the logical surface (logical_dpi), resolved against
+    /// @p user_override_dpi and the board (resolve_dpi), turned into the auto
+    /// scale, and then the stored @p scale_setting has its say. A surface that
+    /// changes size at runtime (a foldable folding) reruns this with its new
+    /// native and logical sizes.
+    static ScaleDecision decide_scale(int user_override_dpi,
+                                      std::optional<double> platform_native_dpi, int native_w,
+                                      int native_h, int logical_w, int logical_h,
+                                      board::Board board, int scale_setting);
 
     /// Scale an authored pixel constant. The single choke point every future
-    /// physical-units caller goes through, so widening the refactor past
-    /// Android does not mean rewriting call sites again.
+    /// physical-units caller goes through, so a new platform needs no
+    /// call-site changes.
     static int32_t scaled_px(int32_t authored_px, double scale);
 
+    /// The layout size of @p device_px display pixels at @p scale: the inverse of
+    /// scaled_px(). Breakpoint tiers are chosen from it, so a 1920x1200 panel at
+    /// 1.5 lays out as the 1280x800 tier, and that tier's tokens times 1.5 fill
+    /// the panel exactly as they fill 1280x800. Choosing the tier from the device
+    /// pixels instead would multiply a ladder already authored to fill the panel.
+    /// A scale at or below 1.0 (or not finite) returns @p device_px unchanged.
+    static int32_t layout_px(int32_t device_px, double scale);
+
     /// Remap a font asset name to the face nearest the scaled size, e.g.
-    /// "noto_sans_32" at 1.578 becomes "noto_sans_48". Snaps to the NEAREST
+    /// "noto_sans_32" at 1.5 becomes "noto_sans_48". Snaps to the NEAREST
     /// available size rather than rounding down: a scaled 40 wants 63, and 64
     /// is off by 1 where the next rung down is off by 15.
     ///
@@ -147,6 +195,12 @@ class DisplayMetrics {
     /// the XXLarge tier are not linked on printer builds, but those never ask:
     /// their scale is pinned to 1.0 by the deadband.
     static std::string scaled_font_name(const std::string& font_name, double scale);
+
+    /// Whether @p value names a text or icon face ("noto_sans_bold_24",
+    /// "mdi_icons_64", "montserrat_14"), whatever the token holding it is
+    /// called. A font token is recognised by what it holds, so a component's
+    /// own "cal_font_title" scales like the global "font_body".
+    static bool is_font_face_name(const std::string& value);
 
     /// Stored UI-scale setting meaning "follow the panel's DPI".
     static constexpr int kScaleSettingAutomatic = 0;
@@ -173,10 +227,10 @@ class DisplayMetrics {
     static void set_auto_scale(double scale);
     static double auto_scale();
 
-    /// The process-wide scale, resolved once during display init. Screens do
-    /// not resize or change DPI at runtime, so this is set exactly once and
-    /// read everywhere; it defaults to 1.0 so any code path that runs before
-    /// display init (or in a unit test) behaves exactly as it does today.
+    /// The process-wide scale, resolved during display init and again when
+    /// the drawing surface changes size (decide_scale). It defaults to 1.0 so
+    /// any code path that runs before display init (or in a unit test)
+    /// behaves exactly as it does today.
     static void set_active_scale(double scale);
     static double active_scale();
 };

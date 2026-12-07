@@ -7,15 +7,15 @@
 
 #include "ui_panel_macros.h"
 #include "ui_toast_manager.h"
-#include "ui_update_queue.h"
+#include "ui_utils.h"
 
 #include "../test_fixtures.h"
 #include "../test_helpers/macros_panel_test_access.h"
 #include "../test_helpers/scoped_pointer_indev.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "device_display_name.h"
 #include "macro_param_cache.h"
 #include "moonraker_api_mock.h"
@@ -65,7 +65,7 @@ class MacrosRowsFixture : public XMLTestFixture {
         REQUIRE(register_component("macro_card"));
         REQUIRE(register_component("macro_panel"));
         panel.deinit_subjects();
-        panel.init_subjects();
+        panel.ensure_subjects();
         panel.register_callbacks();
     }
 
@@ -103,7 +103,7 @@ class MacrosRowsFixture : public XMLTestFixture {
         MacrosPanelTestAccess::seed(panel, macros);
         root = panel.create(parent ? parent : test_screen());
         REQUIRE(root != nullptr);
-        lv_obj_remove_flag(root, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(root, false);
         lv_obj_set_size(root, lv_pct(100), lv_pct(100));
         panel.on_activate();
         settle();
@@ -111,7 +111,7 @@ class MacrosRowsFixture : public XMLTestFixture {
 
     void settle() {
         for (int i = 0; i < 4; i++) {
-            helix::ui::UpdateQueueTestAccess::drain_all(UpdateQueue::instance());
+            UpdateQueue::instance().drain_until_empty();
             lv_obj_update_layout(test_screen());
         }
     }
@@ -138,7 +138,7 @@ class MacrosRowsFixture : public XMLTestFixture {
         settle();
         std::vector<Row> out;
         for (lv_obj_t* c : cards()) {
-            if (lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN))
+            if (lv_obj_is_hidden(c))
                 continue;
             Row r{c, lv_label_get_text(lv_obj_find_by_name(c, "macro_label")), {}};
             lv_obj_get_coords(c, &r.area);
@@ -161,8 +161,14 @@ class MacrosRowsFixture : public XMLTestFixture {
     }
 
     void tap(lv_obj_t* card) {
-        lv_obj_send_event(card, LV_EVENT_CLICKED, nullptr);
+        helix::ui::send_tap(card);
         settle();
+    }
+
+    static lv_point_t centre_of(lv_obj_t* card) {
+        lv_area_t a;
+        lv_obj_get_coords(card, &a);
+        return {(a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2};
     }
 
     void long_press(lv_obj_t* card) {
@@ -180,7 +186,7 @@ class MacrosRowsFixture : public XMLTestFixture {
     }
 
     bool checked(lv_obj_t* card) {
-        return !lv_obj_has_flag(lv_obj_find_by_name(card, "chk_mark"), LV_OBJ_FLAG_HIDDEN);
+        return !lv_obj_is_hidden(lv_obj_find_by_name(card, "chk_mark"));
     }
 };
 
@@ -193,7 +199,7 @@ TEST_CASE_METHOD(MacrosRowsFixture, "Macros rows list the visible macros in orde
     // The first-run hidden set holds the _-prefixed macros.
     CHECK(labels() == std::vector<std::string>{shown("CLEAN_NOZZLE"), shown("LOAD_FILAMENT"),
                                                shown("PRINT_START")});
-    CHECK(lv_obj_has_flag(lv_obj_find_by_name(root, "empty_state"), LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(lv_obj_find_by_name(root, "empty_state")));
 }
 
 TEST_CASE_METHOD(MacrosRowsFixture, "Macros with nothing to show reach the empty state",
@@ -201,8 +207,28 @@ TEST_CASE_METHOD(MacrosRowsFixture, "Macros with nothing to show reach the empty
     open({"_ONLY_SYSTEM"});
 
     CHECK(labels().empty());
-    CHECK_FALSE(lv_obj_has_flag(lv_obj_find_by_name(root, "empty_state"), LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(list(), LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(lv_obj_find_by_name(root, "empty_state")));
+    CHECK(lv_obj_is_hidden(list()));
+}
+
+// On a first connect nav is enabled at the printer.info seed, before the discovery pass
+// completes, so a list built then is empty until the completed pass arrives.
+TEST_CASE_METHOD(MacrosRowsFixture,
+                 "A discovery that completes after nav is enabled fills the Macros list",
+                 "[macros][macros_rows][discovery_owner]") {
+    helix::PrinterState& ps = get_printer_state();
+    lv_subject_set_int(ps.network_state().get_nav_buttons_enabled_subject(), 1);
+    MoonrakerAPIMock live_api{mock_client, ps};
+    set_moonraker_api(&live_api);
+    open({});
+    REQUIRE(labels().empty());
+
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json{"gcode_macro CLEAN_NOZZLE", "gcode_macro PRINT_START"});
+    ps.set_hardware(hw);
+
+    CHECK(labels() == std::vector<std::string>{shown("CLEAN_NOZZLE"), shown("PRINT_START")});
+    set_moonraker_api(nullptr);
 }
 
 TEST_CASE_METHOD(MacrosRowsFixture, "Tapping a Macros row runs the macro it names",
@@ -231,12 +257,32 @@ TEST_CASE_METHOD(MacrosRowsFixture, "Macros edit mode toggles a row and Save hid
     CHECK_FALSE(checked(row_named("LOAD_FILAMENT")));
     CHECK(checked(row_named("PRINT_START")));
 
-    lv_obj_t* save = lv_obj_find_by_name(root, "action_button");
+    lv_obj_t* save = lv_obj_find_by_name(root, "btn_save");
     REQUIRE(save != nullptr);
     lv_obj_send_event(save, LV_EVENT_CLICKED, nullptr);
     settle();
 
     CHECK(labels() == std::vector<std::string>{shown("CLEAN_NOZZLE"), shown("PRINT_START")});
+}
+
+TEST_CASE_METHOD(MacrosRowsFixture, "A screensaver wake keeps an unsaved Macros edit",
+                 "[macros][macros_rows][suspend]") {
+    open({"CLEAN_NOZZLE", "LOAD_FILAMENT", "_HOME_Z"});
+    long_press(row_named("CLEAN_NOZZLE"));
+    tap(row_named("LOAD_FILAMENT"));
+    REQUIRE_FALSE(checked(row_named("LOAD_FILAMENT")));
+
+    panel.on_deactivate(DeactivateReason::Suspended);
+    panel.on_activate();
+    settle();
+    REQUIRE(labels().size() == 3); // still in edit mode, which lists _HOME_Z
+    CHECK_FALSE(checked(row_named("LOAD_FILAMENT")));
+
+    // Leaving the panel discards the edit.
+    panel.on_deactivate(DeactivateReason::NavigateAway);
+    panel.on_activate();
+    settle();
+    CHECK(labels() == std::vector<std::string>{shown("CLEAN_NOZZLE"), shown("LOAD_FILAMENT")});
 }
 
 namespace {
@@ -349,6 +395,57 @@ TEST_CASE_METHOD(MacrosRowsFixture,
     indev.release(x, y);
     settle();
     CHECK(toasts.empty());
+}
+
+TEST_CASE_METHOD(MacrosRowsFixture,
+                 "A Macros row hold that acts ends the press; one that declines keeps the tap",
+                 "[macros][macros_rows][tap_hold]") {
+    open({"CLEAN_NOZZLE", "LOAD_FILAMENT", "PRINT_START"});
+    helix_test::ScopedPointerIndev finger;
+    const auto hold_row = [&](const char* macro) {
+        const lv_point_t p = centre_of(row_named(macro));
+        finger.press(p.x, p.y);
+        finger.hold(finger.long_press_hold_ms());
+        finger.release(p.x, p.y);
+        settle();
+    };
+
+    SECTION("a hold enters edit mode, and its lift is not also a tap on the row") {
+        hold_row("LOAD_FILAMENT");
+        REQUIRE(MacrosPanelTestAccess::edit_mode(panel));
+        // A tap in edit mode toggles the row, so the lift would uncheck it.
+        CHECK(checked(row_named("LOAD_FILAMENT")));
+    }
+
+    SECTION("a hold kept down three times the long-press time is still one hold") {
+        lv_obj_t* card = row_named("LOAD_FILAMENT");
+        int holds = 0;
+        lv_obj_add_event_cb(
+            card, [](lv_event_t* e) { ++*static_cast<int*>(lv_event_get_user_data(e)); },
+            LV_EVENT_LONG_PRESSED, &holds);
+        const lv_point_t p = centre_of(card);
+        finger.press(p.x, p.y);
+        finger.hold(3 * finger.long_press_hold_ms());
+        finger.release(p.x, p.y);
+        settle();
+        REQUIRE(MacrosPanelTestAccess::edit_mode(panel));
+        CHECK(holds == 1);
+    }
+
+    SECTION("in edit mode the hold declines, so its release is still the row's tap") {
+        long_press(row_named("CLEAN_NOZZLE"));
+        REQUIRE(MacrosPanelTestAccess::edit_mode(panel));
+        REQUIRE(checked(row_named("LOAD_FILAMENT")));
+
+        hold_row("LOAD_FILAMENT");
+        CHECK_FALSE(checked(row_named("LOAD_FILAMENT")));
+
+        const lv_point_t p = centre_of(row_named("LOAD_FILAMENT"));
+        finger.press(p.x, p.y);
+        finger.release(p.x, p.y);
+        settle();
+        CHECK(checked(row_named("LOAD_FILAMENT")));
+    }
 }
 
 TEST_CASE_METHOD(MacrosRowsFixture, "A taller Macros viewport fills with rows",

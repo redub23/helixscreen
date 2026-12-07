@@ -7,7 +7,7 @@
 // exercise the real journalctl path — that's validated on-device.
 
 #include "system/log_collector.h"
-#include "test_helpers/ad5x_layout_fixture.h"
+#include "test_helpers/flashforge_layout_fixture.h"
 #include "test_helpers/unique_temp_dir.h"
 
 #include <algorithm>
@@ -23,7 +23,7 @@
 
 namespace fs = std::filesystem;
 
-using helix::test::make_ad5x_layout;
+using helix::test::make_flashforge_layout;
 
 namespace {
 
@@ -107,9 +107,13 @@ TEST_CASE("helix::logs::tail_file picks newest mtime, not list order", "[log_col
     fs::last_write_time(fresh, now);
 
     // `stale` is FIRST in the list but must lose to the fresher file.
-    auto result = helix::logs::tail_file({stale.string(), fresh.string()}, 10);
+    helix::logs::TailSource source;
+    auto result = helix::logs::tail_file({stale.string(), fresh.string()}, 10, &source);
     REQUIRE(result.find("fresh 5") != std::string::npos);
     REQUIRE(result.find("stale") == std::string::npos);
+    // The caller is told which file it got, to label a fallback log.
+    CHECK(source.path == fresh.string());
+    CHECK(source.modified > 0);
 }
 
 TEST_CASE("helix::logs::tail_file falls through unreadable newest to next freshest",
@@ -270,7 +274,7 @@ TEST_CASE("helix::logs::default_file_paths always includes /var/log and /tmp", "
 
 // ============================================================================
 // default_file_paths() mod_data gating — AD5X mod-tree recognition (ZMOD or
-// Forge-X) is helix::ad5x_mod_layout_present(); its own tests live
+// Forge-X) is helix::flashforge_mod_tree(); its own tests live
 // in test_platform_info.cpp, pinned to the launcher's heap-diag gate
 // (tests/shell/test_helix_launcher_env.bats, "heap diag:" cases). Here we pin
 // the consumer side: which log paths the cascade gains on each layout.
@@ -297,14 +301,15 @@ TEST_CASE("helix::logs::default_file_paths gates the AD5X mod_data logs on the l
     };
 
     TempDirGuard tmp;
-    REQUIRE(
-        has_all(helix::logs::default_file_paths(make_ad5x_layout(tmp.path, "zmod-prog").string())));
     REQUIRE(has_all(
-        helix::logs::default_file_paths(make_ad5x_layout(tmp.path, "zmod-marker").string())));
-    REQUIRE(
-        has_all(helix::logs::default_file_paths(make_ad5x_layout(tmp.path, "forgex").string())));
+        helix::logs::default_file_paths(make_flashforge_layout(tmp.path, "zmod-prog").string())));
+    REQUIRE(has_all(
+        helix::logs::default_file_paths(make_flashforge_layout(tmp.path, "zmod-marker").string())));
+    REQUIRE(has_all(
+        helix::logs::default_file_paths(make_flashforge_layout(tmp.path, "forgex").string())));
 
-    auto plain = helix::logs::default_file_paths(make_ad5x_layout(tmp.path, "plain").string());
+    auto plain =
+        helix::logs::default_file_paths(make_flashforge_layout(tmp.path, "plain").string());
     for (const char* absent : mod_data_paths) {
         REQUIRE(std::find(plain.begin(), plain.end(), absent) == plain.end());
     }
@@ -326,4 +331,30 @@ TEST_CASE("helix::logs::default_file_paths honors XDG_DATA_HOME when set", "[log
         }
     }
     REQUIRE(found);
+}
+
+TEST_CASE("helix::logs::tail_syslog_from can leave out the running process",
+          "[log_collector][oom_kill]") {
+    // After the OOM killer took the app, the restarted one's bundle carries the
+    // dead run's lines: its own are already in the ring-buffer log tail.
+    TempDirGuard tmp;
+    auto path = tmp.path / "messages";
+    {
+        std::ofstream ofs(path);
+        ofs << "Dec  4 15:00:01 host helix-screen[30015]: [PrintHealth] rss=33MB\n"
+            << "Dec  4 15:33:01 host helix-watchdog[30014]: Child killed by signal 9\n"
+            << "Dec  4 15:33:31 host helix-screen[5570]: [Application] init\n"
+            << "Dec  4 15:33:32 host helix-screen[55700]: other run\n"
+            << "Dec  4 15:33:33 host systemd[1]: Started helix-screen.service\n"
+            << "Dec  4 15:33:34 host sudo: user : COMMAND=/usr/bin/helix-screen-tool\n";
+    }
+
+    const auto result = helix::logs::tail_syslog_from({path.string()}, 100, 5570);
+    CHECK(result.find("helix-screen[30015]") != std::string::npos);
+    CHECK(result.find("helix-watchdog[30014]") != std::string::npos);
+    CHECK(result.find("helix-screen[55700]") != std::string::npos);
+    CHECK(result.find("helix-screen[5570]:") == std::string::npos);
+    // Only our processes' own lines, not other daemons' lines about them.
+    CHECK(result.find("systemd[1]") == std::string::npos);
+    CHECK(result.find("sudo") == std::string::npos);
 }

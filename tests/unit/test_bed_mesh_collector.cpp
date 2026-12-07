@@ -314,8 +314,8 @@ TEST_CASE("BedMeshCollector handles edge case probe counts", "[bed_mesh_collecto
  * samples into mesh points. Returns the (mesh_point, total) pair the collector
  * would report for every line, in order.
  *
- * This used to reimplement `ceil(count / samples)` locally, which is why it
- * stayed green while production had the #1224 bug — assert against real code.
+ * A local reimplementation of `ceil(count / samples)` stays green while
+ * production is wrong (#1224), so assert against real code.
  */
 static std::vector<std::pair<int, int>> simulate_fallback_probing(int grid_points,
                                                                   int probe_samples) {
@@ -433,6 +433,18 @@ TEST_CASE("parse_adapted_probe_count extracts N*M from Klipper line",
         REQUIRE(*n == 16);
     }
 
+    SECTION("Stock Klipper bed_mesh.py form, parenthesized") {
+        auto n = helix::parse_adapted_probe_count("// Adapted probe count: (7,7)");
+        REQUIRE(n.has_value());
+        REQUIRE(*n == 49);
+    }
+
+    SECTION("KAMP verbose macro form, trailing period") {
+        auto n = helix::parse_adapted_probe_count("// Adapted probe count: 5,4.");
+        REQUIRE(n.has_value());
+        REQUIRE(*n == 20);
+    }
+
     SECTION("With gcode_response // prefix") {
         auto n = helix::parse_adapted_probe_count("// Adapted probe count: 5,3");
         REQUIRE(n.has_value());
@@ -465,9 +477,9 @@ TEST_CASE("parse_adapted_probe_count rejects unrelated lines", "[bed_mesh_collec
 // Sample dedupe — drives the REAL helix::ProbePointCounter
 // ============================================================================
 //
-// These previously ran against a local reimplementation of the dedupe rule,
-// which is why they stayed green while the production collector did no dedupe
-// at all and divided by a config-derived sample count instead (#1224). Feed the
+// A local reimplementation of the dedupe rule stays green while the production
+// collector does no dedupe at all and divides by a config-derived sample count
+// instead (#1224). Feed the
 // real counter real Klipper lines, or the tests prove nothing about shipping
 // code.
 
@@ -807,8 +819,8 @@ TEST_CASE("CC1 COSMOS mesh replay counts the 81 mesh points, not the standalone 
     for (const auto& line : lines) {
         if (auto p = helix::parse_probe_position(line)) {
             const bool seen = std::any_of(distinct.begin(), distinct.end(), [&](const auto& q) {
-                return std::fabs(p->x - q.x) <= helix::PROBE_POSITION_TOLERANCE_MM &&
-                       std::fabs(p->y - q.y) <= helix::PROBE_POSITION_TOLERANCE_MM;
+                return std::fabs(p->x - q.x) <= helix::kProbePositionToleranceMm &&
+                       std::fabs(p->y - q.y) <= helix::kProbePositionToleranceMm;
             });
             if (!seen) {
                 distinct.push_back(*p);

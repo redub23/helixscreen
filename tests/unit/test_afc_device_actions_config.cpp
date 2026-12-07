@@ -29,7 +29,7 @@ using namespace helix;
 using namespace helix::printer;
 
 // Sample AFC.cfg content for tests — includes [AFC] poop/wipe and [AFC_poop] purge_length
-static const char* SAMPLE_AFC_CFG = R"(
+static const char* kSampleAfcCfg = R"(
 [AFC]
 tool_start: direct
 poop: True
@@ -46,7 +46,7 @@ assisted_retract: False
 )";
 
 // Sample AFC_Macro_Vars.cfg content for tests
-static const char* SAMPLE_MACRO_VARS_CFG = R"(
+static const char* kSampleMacroVarsCfg = R"(
 [gcode_macro AFC_MacroVars]
 variable_ramming_volume: 20
 variable_unloading_speed_start: 80
@@ -80,14 +80,18 @@ class AmsBackendAfcConfigHelper {
 
     static void load_test_configs(AmsBackendAfc& backend) {
         create_configs(backend);
-        AfcTestAccess::afc_config(backend)->load_from_string(SAMPLE_AFC_CFG, "AFC/AFC.cfg");
-        AfcTestAccess::macro_vars_config(backend)->load_from_string(SAMPLE_MACRO_VARS_CFG,
+        AfcTestAccess::afc_config(backend)->load_from_string(kSampleAfcCfg, "AFC/AFC.cfg");
+        AfcTestAccess::macro_vars_config(backend)->load_from_string(kSampleMacroVarsCfg,
                                                                     "AFC/AFC_Macro_Vars.cfg");
         AfcTestAccess::configs_loaded(backend) = true;
     }
 
     static void set_tip_method(AmsBackendAfc& backend, TipMethod method) {
         AfcTestAccess::system_info(backend).tip_method = method;
+    }
+
+    static void set_forms_tip(AmsBackendAfc& backend) {
+        AfcTestAccess::set_forms_tip(backend);
     }
 };
 } // namespace helix
@@ -112,11 +116,11 @@ static const DeviceSection* find_section(const std::vector<DeviceSection>& secti
 // Device Sections Tests
 // =============================================================================
 
-TEST_CASE("Device sections with default tip method (CUT) hide tip_forming",
+TEST_CASE("Device sections with no tip method known hide tip_forming",
           "[ams][afc][device_actions][config]") {
     AmsBackendAfc backend(nullptr, nullptr);
 
-    // Default tip_method is CUT, so tip_forming should be filtered out
+    // No tip method is known before AFC.cfg loads, so tip_forming is filtered out
     auto sections = backend.get_device_sections();
 
     SECTION("toolhead section present") {
@@ -133,7 +137,7 @@ TEST_CASE("Device sections with default tip method (CUT) hide tip_forming",
         CHECK(hub->display_order == 4);
     }
 
-    SECTION("tip_forming section hidden when tip_method is CUT") {
+    SECTION("tip_forming section hidden while no tip method is known") {
         auto* tip = find_section(sections, "tip_forming");
         CHECK(tip == nullptr);
     }
@@ -156,10 +160,10 @@ TEST_CASE("Device sections with default tip method (CUT) hide tip_forming",
     }
 }
 
-TEST_CASE("Device sections show tip_forming when tip_method is TIP_FORM",
+TEST_CASE("Device sections show tip_forming when AFC forms tips",
           "[ams][afc][device_actions][config]") {
     AmsBackendAfc backend(nullptr, nullptr);
-    AmsBackendAfcConfigHelper::set_tip_method(backend, TipMethod::TIP_FORM);
+    AmsBackendAfcConfigHelper::set_forms_tip(backend);
 
     auto sections = backend.get_device_sections();
 
@@ -265,6 +269,19 @@ TEST_CASE("Hub actions disabled when config not loaded", "[ams][afc][device_acti
     }
 }
 
+TEST_CASE("Device sections show tip_forming when AFC both cuts and forms tips",
+          "[ams][afc][device_actions][config][tip_method]") {
+    AmsBackendAfc backend(nullptr, nullptr);
+    AmsBackendAfcConfigHelper::create_configs(backend);
+    AfcTestAccess::afc_config(backend)->load_from_string("[AFC]\ntool_cut: True\nform_tip: True\n",
+                                                         "AFC/AFC.cfg");
+    AfcTestAccess::update_tip_method_from_config(backend);
+
+    // do_tool_cut_tip_form() forms the tip after the cut, so its settings apply.
+    CHECK(find_section(backend.get_device_sections(), "tip_forming") != nullptr);
+    CHECK(find_action(backend.get_device_actions(), "ramming_volume") != nullptr);
+}
+
 // =============================================================================
 // Tip Forming Actions Tests
 // =============================================================================
@@ -274,7 +291,7 @@ TEST_CASE("Tip forming actions read macro vars", "[ams][afc][device_actions][con
     AmsBackendAfcConfigHelper::load_test_configs(backend);
     // Tip forming actions are exposed only while tip forming is the active
     // method — the same condition that shows the tip_forming section.
-    AmsBackendAfcConfigHelper::set_tip_method(backend, TipMethod::TIP_FORM);
+    AmsBackendAfcConfigHelper::set_forms_tip(backend);
 
     auto actions = backend.get_device_actions();
 
@@ -394,6 +411,8 @@ TEST_CASE("Execute hub toggle modifies config", "[ams][afc][device_actions][conf
 TEST_CASE("Execute macro var slider modifies config", "[ams][afc][device_actions][config]") {
     AmsBackendAfc backend(nullptr, nullptr);
     AmsBackendAfcConfigHelper::load_test_configs(backend);
+    // The tip-forming sliders are offered, and so run, only while tip forming is the method.
+    AmsBackendAfcConfigHelper::set_forms_tip(backend);
 
     SECTION("change ramming_volume") {
         auto result = backend.execute_device_action("ramming_volume", std::any(45.0f));
@@ -437,7 +456,7 @@ TEST_CASE("Config sections show correct values from parser", "[ams][afc][device_
     AmsBackendAfcConfigHelper::create_configs(backend);
     // The macro-var SECTION below reads tip forming actions, exposed only
     // while tip forming is the active method.
-    AmsBackendAfcConfigHelper::set_tip_method(backend, TipMethod::TIP_FORM);
+    AmsBackendAfcConfigHelper::set_forms_tip(backend);
 
     // Load custom config with different values
     const char* custom_afc = R"(
@@ -540,16 +559,10 @@ TEST_CASE("Config actions fail gracefully when config not loaded",
         CHECK_FALSE(result.success());
     }
 
-    SECTION("purge_enabled sends G-code so succeeds even without config") {
-        // purge_enabled now uses AFC_TOGGLE_MACRO, not config edits
-        auto result = backend.execute_device_action("purge_enabled", std::any(true));
-        CHECK(result.success());
-    }
-
-    SECTION("brush_enabled sends G-code so succeeds even without config") {
-        // brush_enabled now uses AFC_TOGGLE_MACRO, not config edits
-        auto result = backend.execute_device_action("brush_enabled", std::any(false));
-        CHECK(result.success());
+    SECTION("purge and brush toggles wait for the config that holds their state") {
+        // They are offered disabled until it loads, so the gate refuses them.
+        CHECK_FALSE(backend.execute_device_action("purge_enabled", std::any(true)).success());
+        CHECK_FALSE(backend.execute_device_action("brush_enabled", std::any(false)).success());
     }
 
     SECTION("purge_length fails without config") {
@@ -583,4 +596,37 @@ TEST_CASE("Hub slider action modifies config", "[ams][afc][device_actions][confi
               Catch::Approx(800.0f));
         CHECK(cfg->has_unsaved_changes());
     }
+}
+
+TEST_CASE("AFC tip method follows AFC.cfg, and is none when it does not load",
+          "[ams][afc][device_actions][config][tip_method]") {
+    AmsBackendAfc backend(nullptr, nullptr);
+    CHECK(backend.get_system_info().tip_method == TipMethod::NONE); // before AFC.cfg
+
+    struct Case {
+        const char* name;
+        const char* cfg;
+        TipMethod want;
+    };
+    const Case cases[] = {
+        {"tool_cut", "[AFC]\ntool_cut: True\nform_tip: False\n", TipMethod::CUT},
+        {"hub cut", "[AFC]\ntool_cut: False\n[AFC_hub Turtle_1]\ncut: True\n", TipMethod::CUT},
+        {"form_tip", "[AFC]\ntool_cut: False\nform_tip: True\n", TipMethod::TIP_FORM},
+        {"cut wins over form_tip", "[AFC]\ntool_cut: True\nform_tip: True\n", TipMethod::CUT},
+        {"both off", "[AFC]\ntool_cut: False\nform_tip: False\n", TipMethod::NONE},
+    };
+    for (const Case& c : cases) {
+        AmsBackendAfcConfigHelper::set_tip_method(backend, TipMethod::CUT);
+        AmsBackendAfcConfigHelper::create_configs(backend);
+        AfcTestAccess::afc_config(backend)->load_from_string(c.cfg, "AFC/AFC.cfg");
+        AfcTestAccess::update_tip_method_from_config(backend);
+        CAPTURE(c.name);
+        CHECK(backend.get_system_info().tip_method == c.want);
+    }
+
+    // A failed load: the method is unknown again.
+    AmsBackendAfcConfigHelper::set_tip_method(backend, TipMethod::CUT);
+    AmsBackendAfcConfigHelper::create_configs(backend);
+    AfcTestAccess::update_tip_method_from_config(backend);
+    CHECK(backend.get_system_info().tip_method == TipMethod::NONE);
 }

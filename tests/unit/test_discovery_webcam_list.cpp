@@ -14,16 +14,20 @@
  * server.webcams.list, the same technique as test_discovery_machine_name.cpp.
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
 #include "app_globals.h"
+#include "core/http_executor.h"
+#include "core/update_queue.h"
+#include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_client_mock.h"
 #include "printer_state.h"
+#include "webcam_selection.h"
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <string>
+#include <thread>
 
 #include "../catch_amalgamated.hpp"
 
@@ -40,7 +44,7 @@ class WebcamListClient : public MoonrakerClientMock {
     }
 
     helix::RequestId send_jsonrpc(const std::string& method, const json& params,
-                                  std::function<void(const json&)> cb) override {
+                                  helix::SharedCallback<void(const json&)> cb) override {
         if (auto scripted = scripted_reply(method)) {
             if (cb) {
                 cb(*scripted);
@@ -51,8 +55,9 @@ class WebcamListClient : public MoonrakerClientMock {
     }
 
     helix::RequestId send_jsonrpc(
-        const std::string& method, const json& params, std::function<void(const json&)> success_cb,
-        std::function<void(const MoonrakerError&)> error_cb, uint32_t timeout_ms = 0,
+        const std::string& method, const json& params,
+        helix::SharedCallback<void(const json&)> success_cb,
+        helix::SharedCallback<void(const MoonrakerError&)> error_cb, uint32_t timeout_ms = 0,
         bool silent = false,
         std::optional<helix::rpc_error_policy::CallerIntent> intent = std::nullopt) override {
         if (auto scripted = scripted_reply(method)) {
@@ -87,6 +92,15 @@ struct DiscoveryRun {
     explicit DiscoveryRun(json webcams) : client(std::move(webcams)) {
         client.set_klippy_state(MoonrakerClientMock::KlippyState::READY);
         client.discover_printer_real();
+        // The reachability probes run on an HTTP worker, which hands the list to
+        // the update queue; publishing it there defers once more. Wait for the
+        // worker, then drain both hops.
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (helix::http::HttpExecutor::fast().inflight() != 0 &&
+               std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        helix::ui::UpdateQueue::instance().drain();
         helix::ui::UpdateQueue::instance().drain();
     }
     ~DiscoveryRun() {
@@ -127,8 +141,33 @@ TEST_CASE("Discovery keeps every enabled webcam and derives the auto-pick from t
     CHECK(ps.capabilities_state().get_webcam_snapshot_url() == "/webcam/?action=snapshot");
 }
 
+TEST_CASE("webcam discovery skips HelixScreen's own screen entry",
+          "[discovery][webcam][remote_screen]") {
+    LVGLTestFixture fixture;
+    SECTION("with a real camera beside it, the real camera is picked") {
+        DiscoveryRun run(json::array({
+            cam(helix::kRemoteScreenWebcamName, "mjpegstreamer-adaptive",
+                "/helixscreen/screen/snapshot.jpg", "/helixscreen/screen/snapshot.jpg"),
+            cam("Nozzle", "mjpegstreamer", "/webcam/?action=stream", "/webcam/?action=snapshot"),
+        }));
+        auto& caps = get_printer_state().capabilities_state();
+        REQUIRE(caps.get_webcams().size() == 1);
+        CHECK(caps.get_webcams()[0].name == "Nozzle");
+        CHECK(caps.get_webcam_snapshot_url() == "/webcam/?action=snapshot");
+    }
+    SECTION("alone, no camera is offered") {
+        DiscoveryRun run(json::array({
+            cam(helix::kRemoteScreenWebcamName, "mjpegstreamer-adaptive",
+                "/helixscreen/screen/snapshot.jpg", "/helixscreen/screen/snapshot.jpg"),
+        }));
+        auto& caps = get_printer_state().capabilities_state();
+        CHECK(caps.get_webcams().empty());
+        CHECK(caps.get_webcam_snapshot_url() != "/helixscreen/screen/snapshot.jpg");
+    }
+}
+
 TEST_CASE("Mock webcam spec parses into a Moonraker-shaped list", "[mock][webcam][camera]") {
-    auto cams = MoonrakerClientMock::parse_mock_webcams("Nozzle,Bed,Chamber:webrtc-go2rtc");
+    auto cams = MoonrakerClientMock::Impl::parse_mock_webcams("Nozzle,Bed,Chamber:webrtc-go2rtc");
     REQUIRE(cams.size() == 3);
     CHECK(cams[0].name == "Nozzle");
     CHECK(cams[0].service == "mjpegstreamer");
@@ -137,8 +176,8 @@ TEST_CASE("Mock webcam spec parses into a Moonraker-shaped list", "[mock][webcam
     CHECK(cams[2].name == "Chamber");
     CHECK(cams[2].service == "webrtc-go2rtc");
     CHECK(cams[2].snapshot_url == "/webcam3/?action=snapshot");
-    CHECK(MoonrakerClientMock::parse_mock_webcams(nullptr).empty());
-    CHECK(MoonrakerClientMock::parse_mock_webcams("").empty());
+    CHECK(MoonrakerClientMock::Impl::parse_mock_webcams(nullptr).empty());
+    CHECK(MoonrakerClientMock::Impl::parse_mock_webcams("").empty());
 }
 
 TEST_CASE("Discovery marks an unreachable absolute snapshot URL and moves on",

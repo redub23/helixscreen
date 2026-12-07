@@ -3,6 +3,7 @@
 
 #include "async_lifetime_guard.h"
 #include "capability_overrides.h"
+#include "core/subject.h"
 #include "moonraker_types.h"
 #include "printer_discovery.h"
 #include "subject_managed_panel.h"
@@ -31,6 +32,7 @@ enum class Capability : uint8_t {
     HasSpeaker,             ///< M300 beeper or a local sound backend
     HasTimelapse,           ///< moonraker-timelapse
     HasJobQueue,            ///< Moonraker job_queue component
+    HasUpdateManager,       ///< Moonraker update_manager component
     HasPurgeLine,           ///< purge/priming capability
     HasFirmwareRetraction,  ///< firmware retraction (G10/G11)
     HasIndividualXyzHoming, ///< 0 on deltas: every axis homes together
@@ -42,31 +44,45 @@ enum class Capability : uint8_t {
     HasChamberHeater,       ///< active chamber heater
     HasChamberHeaterDiagnostics, ///< chamber heater exposes backend diagnostics
     HasChamberFilterFan,         ///< chamber filter fan (output_pin)
+    HasChamberTargetRoute,       ///< chamber target settable around the gcode queue
     HasChamberElementTemp,       ///< backend reports the heating element's temperature
     HasChamberDryer,             ///< backend runs a filament-drying cycle
+    HasChamberAirRecirculate,    ///< firmware offers the recirculate chamber air mode
+    HasChamberAirExhaust,        ///< firmware offers the exhaust chamber air mode
+    HasChamberAirOff,            ///< firmware offers the chamber air off mode
     HasChamber,                  ///< chamber sensor OR heater
     HasScrewsTilt,               ///< screws_tilt_adjust
     HasExcludeObject,            ///< [exclude_object]
+    HasLayerPause,               ///< macros that pause a running print at a layer
     HasToolOffsetCal,            ///< automatic tool offset calibration
     HideManualZCalibration,      ///< tool offset calibration also sets the reference tool's Z
     HasPaCal,                    ///< firmware measures pressure advance
+    HasStepperResonanceCal,      ///< firmware calibrates stepper resonance (vertical artifacts)
+    SupportsRippleCheck,         ///< accelerometer + kinematics for the motor ripple speed sweep
     HasWebcam,                   ///< an enabled webcam is configured
     WebcamCount,                 ///< named webcams (what a picker can offer)
     HasExtraFans,                ///< controllable fans beyond part cooling
     PowerDeviceCount,            ///< power devices (0 = none)
     SensorCount,                 ///< Moonraker sensors (0 = none)
+    HasShakeTune,                ///< Klippain Shake&Tune macros
+    HasHeatSoak,                 ///< heat soak macro, after the user override
+    HasFanFeedback,              ///< fan tachometer feedback (fan_feedback)
+    HasLedEffects,               ///< [led_effect] sections
+    HasLedObject,                ///< Klipper reports a light object, whatever the override
+    EnclosureTopFitted,          ///< 1 = firmware reports a removable enclosure top fitted;
+                                 ///< 0 = removed, not reported yet, or no such report
+    HardwareGeneration,          ///< bumped whenever discovery or kinematics changes
     Count
 };
 
-inline constexpr size_t CAPABILITY_COUNT = static_cast<size_t>(Capability::Count);
+inline constexpr size_t kCapabilityCount = static_cast<size_t>(Capability::Count);
 
 /**
  * @brief Manages printer capability subjects for UI feature visibility
  *
  * Tracks hardware capabilities (probe, heater bed, LED, accelerometer, etc.)
- * and feature availability (spoolman, timelapse, firmware retraction, etc.)
- * Provides 18+ subjects for reactive UI updates based on printer capabilities.
- * Extracted from PrinterState as part of god class decomposition.
+ * and feature availability (spoolman, timelapse, firmware retraction, etc.),
+ * one subject per Capability, for reactive UI updates.
  *
  * @note Capability values are set from hardware discovery on connect, with
  *       user overrides applied from CapabilityOverrides. Some capabilities
@@ -77,7 +93,6 @@ class PrinterCapabilitiesState {
     PrinterCapabilitiesState() = default;
     ~PrinterCapabilitiesState() = default;
 
-    // Non-copyable
     PrinterCapabilitiesState(const PrinterCapabilitiesState&) = delete;
     PrinterCapabilitiesState& operator=(const PrinterCapabilitiesState&) = delete;
 
@@ -91,6 +106,11 @@ class PrinterCapabilitiesState {
      * @brief Deinitialize subjects (called by SubjectManager automatically)
      */
     void deinit_subjects();
+
+    /// Forget the printer this state described: the plain members that
+    /// deinit_subjects() leaves alone, and with the subjects up, the answer
+    /// each of them gave. PrinterState::clear_printer_data() runs it.
+    void clear_data();
 
     // ========================================================================
     // Hardware update methods
@@ -106,6 +126,13 @@ class PrinterCapabilitiesState {
      * @param overrides Capability override layer with effective values
      */
     void set_hardware(const PrinterDiscovery& hardware, const CapabilityOverrides& overrides);
+
+    /**
+     * @brief Publish printer_has_led (after the led override) and printer_has_led_object
+     *
+     * Part of set_hardware(); also called alone when the led override changes.
+     */
+    void set_led(const PrinterDiscovery& hardware, const CapabilityOverrides& overrides);
 
     /**
      * @brief Set spoolman availability (async update from Moonraker query)
@@ -188,6 +215,13 @@ class PrinterCapabilitiesState {
     void set_job_queue_available(bool available);
 
     /**
+     * @brief Set update_manager availability (Moonraker's server.info components list)
+     *
+     * Thread-safe: defers to the main thread.
+     */
+    void set_update_manager_available(bool available);
+
+    /**
      * @brief Set has individual XYZ homing (from kinematics detection)
      *
      * @param has_individual_xyz_homing True if XYZ axes can be homed individually,
@@ -211,17 +245,35 @@ class PrinterCapabilitiesState {
     /// (prestonbrown/helixscreen#1730). Resolved by PrinterState.
     void set_bed_drying(bool enclosed, bool can_bed_dry);
 
+    /// Whether the firmware reports a removable enclosure top fitted, from a
+    /// status frame (include/enclosure_top.h). set_hardware() clears it.
+    /// Main thread only.
+    void set_enclosure_top_fitted(bool fitted);
+
+    /// The last enclosure-top report; false before any.
+    [[nodiscard]] bool enclosure_top_fitted() const {
+        return capability_value(Capability::EnclosureTopFitted) != 0;
+    }
+
     /** @brief Override chamber sensor capability after manual assignment resolution */
     void set_has_chamber_sensor(bool available);
 
     /** @brief Override chamber heater capability after manual assignment resolution */
     void set_has_chamber_heater(bool available);
 
+    /// Whether the printer has a chamber heater, detected or manually assigned.
+    [[nodiscard]] bool has_chamber_heater() const {
+        return capability_value(Capability::HasChamberHeater) != 0;
+    }
+
     /** @brief Set chamber-heater diagnostics capability (backend diagnostics object resolved) */
     void set_has_chamber_heater_diagnostics(bool available);
 
     /** @brief Set chamber filter-fan capability (backend filter pin resolved) */
     void set_has_chamber_filter_fan(bool available);
+
+    /** @brief Set chamber target-route capability (backend names a set-target method) */
+    void set_has_chamber_target_route(bool available);
 
     /** @brief Set chamber element-temperature capability (backend reports one) */
     void set_has_chamber_element_temp(bool available);
@@ -273,10 +325,28 @@ class PrinterCapabilitiesState {
     // Subject accessors
     // ========================================================================
 
+    /// Announce that discovered hardware changed (a new discovery, new kinematics).
+    void bump_hardware_generation();
+
+    /// Death signal for every capability subject; pass it to observe<V>().
+    [[nodiscard]] SubjectLifetime get_subjects_lifetime() const {
+        return subjects_.get_subjects_lifetime();
+    }
+
     /// The subject for one capability. Valid once init_subjects() has run.
     lv_subject_t* subject(Capability cap) const {
         return const_cast<lv_subject_t*>(&capability_subjects_[static_cast<size_t>(cap)]);
     }
+
+    /// What the Tool Offsets entry does on this printer, translated
+    /// (`printer_tool_offset_cal_description`). Valid once init_subjects() has run.
+    lv_subject_t* tool_offset_cal_description_subject() {
+        return &tool_offset_cal_description_;
+    }
+
+    /// Re-render the translated strings this state holds in the new language.
+    /// Main thread.
+    void on_language_changed();
 
     /**
      * @brief Set speaker availability from local sound backend detection.
@@ -292,12 +362,12 @@ class PrinterCapabilitiesState {
         return webcams_;
     }
 
-    /// MJPEG stream URL of first enabled webcam (empty if none)
+    /// MJPEG stream URL of the auto-picked webcam (empty if none)
     const std::string& get_webcam_stream_url() const {
         return webcam_stream_url_;
     }
 
-    /// Snapshot URL of first enabled webcam (empty if none)
+    /// Snapshot URL of the auto-picked webcam (empty if none)
     const std::string& get_webcam_snapshot_url() const {
         return webcam_snapshot_url_;
     }
@@ -328,8 +398,6 @@ class PrinterCapabilitiesState {
     }
 
   private:
-    friend class PrinterCapabilitiesStateTestAccess;
-
     /// Update combined printer_has_chamber_ from sensor and heater flags
     void update_has_chamber();
 
@@ -340,14 +408,14 @@ class PrinterCapabilitiesState {
     ///
     /// Discovery runs on the WebSocket thread and its answers reach here through
     /// AsyncLifetimeGuard::defer(), so on a fast printer they can land before
-    /// init_subjects() has run. Writing an uninitialised lv_subject_t is already
+    /// init_subjects() has run. Writing a subject before its first init is already
     /// wrong, and INIT_SUBJECT_INT would then reset it to the hardcoded default
     /// anyway - the answer is simply lost, and nothing re-runs discovery in a
-    /// stable session. That is how a connected Spoolman stayed dark for five days
-    /// on a K2 Plus (2026-08-24): SpoolmanManager's observer watches this flag's
-    /// falling edge and drops the identity cache behind every slot's vendor and
+    /// stable session. A lost HasSpoolman keeps a connected Spoolman dark for
+    /// the whole session: SpoolmanManager's observer watches that flag's falling
+    /// edge and drops the identity cache behind every slot's vendor and
     /// material. Latch instead, and seed init_subjects() from what we already know.
-    std::array<std::optional<int>, CAPABILITY_COUNT> pending_capability_values_{};
+    std::array<std::optional<int>, kCapabilityCount> pending_capability_values_{};
 
     /// Write a capability subject, or latch the value when subjects do not exist.
     void set_capability(Capability cap, int value);
@@ -369,7 +437,15 @@ class PrinterCapabilitiesState {
     /// stepper_z position_endstop from configfile.settings (microns)
     int stepper_z_endstop_microns_ = 0;
 
-    std::array<lv_subject_t, CAPABILITY_COUNT> capability_subjects_{};
+    std::array<helix::Subject, kCapabilityCount> capability_subjects_{};
+    helix::Subject tool_offset_cal_description_{};
+    char tool_offset_cal_description_buf_[160] = {};
+    /// The untranslated description set_hardware() chose; rendered through
+    /// lv_tr() at init, on set_hardware() and on a language change.
+    const char* tool_offset_cal_description_key_ = "";
+
+    /// Write the description in the current language, once the subject exists.
+    void render_tool_offset_cal_description();
     std::vector<WebcamInfo> webcams_; // every enabled webcam, Moonraker order
     std::string webcam_stream_url_;   // auto-pick: MJPEG stream URL
     std::string webcam_snapshot_url_; // snapshot URL

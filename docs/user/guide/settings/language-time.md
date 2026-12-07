@@ -10,19 +10,38 @@ On the Settings screen, the **Language & Time** row shows your choices, for exam
 
 ## Language
 
-The language for everything on screen: English, German, Spanish, French, Italian, Japanese, Portuguese, Russian or Chinese. The screen switches as soon as you pick one. No restart needed.
+The language for everything on screen. The list shows each language in its own name: English, English (UK), Deutsch, Français, Español, Русский, Português, Italiano, Polski, 中文 and 日本語. English (UK) is British English: British spellings, with day-month-year dates and a 24-hour clock until you pick otherwise. The screen switches as soon as you pick one. No restart needed.
+
+![The Language & Time page](../../../images/user/language-time-rows.png)
+
+1. Language.
+2. Timezone.
+3. Time Format.
+4. Date Format.
+
+The BTT K-Touch has no Chinese or Japanese, because its firmware has no room for those fonts.
+
+Print filenames written in Chinese or Japanese characters show correctly whatever language you pick. HelixScreen loads the extra characters only when it first has to show such a filename.
 
 ---
 
 ## Timezone
 
-Your local timezone, so print finish times, time remaining and the clock widget show the right time. Most printers start out on UTC. Pick from a list of common timezones. Each one shows its offset from UTC, for example "Eastern (-5:00)". Daylight saving time is handled for you.
+Your local timezone, so print finish times, time remaining and the clock widget show the right time. **System**, the first entry, uses the timezone of the computer HelixScreen runs on, and is the default. If that is not your local time, pick from the list of common timezones. Each one shows its offset from UTC, for example "Eastern (-5:00)". Daylight saving time is handled for you. On Android, **System** follows the tablet's own time zone.
+
+The BTT K-Touch has no System entry, because it has no timezone of its own. The Wi-Fi setup page sets it from your phone's timezone; otherwise it shows UTC until you pick one.
 
 ---
 
 ## Time Format
 
-**12 Hour** (such as 3:45 PM, the default) or **24 Hour** (such as 15:45). Applies to every time shown in HelixScreen.
+**12 Hour** (such as 3:45 PM) or **24 Hour** (such as 15:45). Applies to every time shown in HelixScreen. Until you pick one, the format follows your language: English reads 12-hour, and English (UK) and the other languages read 24-hour.
+
+---
+
+## Date Format
+
+The order of day, month and year: **Day Month Year**, **Month Day Year** or **Year Month Day**. Applies to every date HelixScreen writes out. Until you pick one, the order follows your language and timezone: English reads month first in a United States timezone and day first in another known timezone, English (UK) reads day first outside a United States timezone, Chinese and Japanese read year first, and the other languages read day first.
 
 ---
 

@@ -6,25 +6,22 @@
 #include "ui_event_safety.h"
 #include "ui_icon.h"
 #include "ui_tile_rung.h"
-#include "ui_toast_manager.h"
 #include "ui_utils.h"
 
 #include "app_globals.h"
 #include "config.h"
+#include "core/observer_factory.h"
+#include "core/subject.h"
 #include "display_settings_manager.h"
 #include "grid_layout.h"
-#include "helix/xml/indexed_subject_pool.h"
 #include "i_moonraker_api.h"
 #include "json_utils.h"
 #include "led/led_controller.h"
 #include "led/ui_led_control_overlay.h"
 #include "light_button_config.h"
-#include "observer_factory.h"
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
 #include "printer_state.h"
-#include "static_subject_registry.h"
-#include "text_io.h"
 #include "theme_manager.h"
 
 #include <spdlog/spdlog.h>
@@ -43,7 +40,7 @@ void register_led_widget() {
     // Register XML event callbacks at startup (before any XML is parsed)
     lv_xml_register_event_cb(nullptr, "light_toggle_cb", LedWidget::light_toggle_cb);
     lv_xml_register_event_cb(nullptr, "light_more_cb", LedWidget::light_more_cb);
-    lv_xml_register_event_cb(nullptr, "led_picker_row_cb", LedWidget::led_picker_row_cb);
+    register_light_target_picker();
 }
 
 bool light_tile_is_wide(int colspan) {
@@ -79,40 +76,6 @@ LightIconLook light_icon_look(const std::vector<led::DeviceState>& states) {
     }
     return look;
 }
-
-namespace {
-
-/// The picker's rows. One picker is open at a time, so these are process-wide.
-struct PickerSubjects {
-    xml::IndexedSubjectPool names{"led_picker_name", xml::IndexedSubjectPool::Type::String};
-    lv_subject_t count{};
-    lv_subject_t selected{};
-    bool ready = false;
-};
-
-PickerSubjects& picker_subjects() {
-    static PickerSubjects s;
-    if (!s.ready) {
-        lv_subject_init_int(&s.count, 0);
-        lv_xml_register_subject(nullptr, "led_picker_count", &s.count);
-        lv_subject_init_int(&s.selected, -1);
-        lv_xml_register_subject(nullptr, "led_picker_selected", &s.selected);
-        s.ready = true;
-        StaticSubjectRegistry::instance().register_deinit("LedPicker", []() {
-            if (s.ready) {
-                lv_xml_unregister_subject(nullptr, "led_picker_count");
-                lv_xml_unregister_subject(nullptr, "led_picker_selected");
-                lv_subject_deinit(&s.count);
-                lv_subject_deinit(&s.selected);
-                s.names.reclaim();
-                s.ready = false;
-            }
-        });
-    }
-    return s;
-}
-
-} // namespace
 
 // Device state and commands all go through LedController, so the printer state
 // and API are accepted and not kept.
@@ -163,12 +126,17 @@ std::vector<std::string> LedWidget::targets() const {
     return led::LedController::instance().light_targets(led_key_);
 }
 
-std::string LedWidget::overlay_device() const {
-    if (led_key_ == led::LIGHT_BUTTON_ALL) {
-        return led::LedController::instance().chamber_light();
+std::string light_overlay_device(const std::string& key) {
+    auto& ctrl = led::LedController::instance();
+    if (key == led::kLightButtonAll) {
+        return ctrl.chamber_light();
     }
-    const auto t = targets();
+    const auto t = ctrl.light_targets(key);
     return t.empty() ? std::string() : t.front();
+}
+
+std::string LedWidget::overlay_device() const {
+    return light_overlay_device(led_key_);
 }
 
 void LedWidget::on_size_changed(int colspan, int rowspan, int width_px, int height_px) {
@@ -247,7 +215,7 @@ void LedWidget::bind_led() {
 
     auto& led_ctrl = led::LedController::instance();
     std::string name;
-    if (led_key_ == led::LIGHT_BUTTON_ALL) {
+    if (led_key_ == led::kLightButtonAll) {
         name = lv_tr("All lights");
     } else {
         const auto t = targets();
@@ -260,7 +228,7 @@ void LedWidget::bind_led() {
             }
         }
     }
-    lv_subject_copy_string(&name_subject_, name.c_str());
+    lv_subject_set_string(&name_subject_, name.c_str());
     sizing_.set_content({"", "", name.empty() ? std::string("Light") : name, false});
     relayout_for_granted_size();
 
@@ -275,30 +243,8 @@ void LedWidget::select_light(const std::string& key) {
 }
 
 void LedWidget::handle_light_toggle() {
-    auto& led_ctrl = led::LedController::instance();
-    if (led_ctrl.light_command_in_flight()) {
-        spdlog::debug("[LedWidget] Ignoring toggle — LED command already in flight");
-        ToastManager::instance().show(
-            ToastSeverity::INFO, lv_tr("Light will switch when the current operation finishes"));
-        return;
-    }
-    const auto ids = targets();
-    if (ids.empty()) {
-        spdlog::warn("[LedWidget] Light toggle called but no light resolves");
-        return;
-    }
-
-    const bool on = led_ctrl.toggle_power(ids);
-    spdlog::info("[LedWidget] {} toggled {} device(s) {}", instance_id_, ids.size(),
-                 on ? "ON" : "OFF");
-
-    // Nothing will report back for devices with no readable state, so the
-    // flash is the only acknowledgement the tap gets.
-    const bool all_unknown = std::all_of(ids.begin(), ids.end(), [&](const std::string& id) {
-        return led_ctrl.device_state(id).power == led::PowerState::Unknown;
-    });
-    if (all_unknown) {
-        flash_light_icon();
+    if (toggle_lights(targets(), instance_id_.c_str()).unconfirmed) {
+        flash_light_icon(light_icon_);
     }
 }
 
@@ -309,7 +255,7 @@ LightIconLook LedWidget::icon_look() const {
         states.push_back(led_ctrl.device_state(id));
     }
     LightIconLook look = light_icon_look(states);
-    if (led_key_ == led::LIGHT_BUTTON_ALL) {
+    if (led_key_ == led::kLightButtonAll) {
         look.has_rgb = false;
     }
     return look;
@@ -345,36 +291,61 @@ void LedWidget::update_light_icon() {
                   look.unknown ? " (unknown)" : "");
 }
 
-void LedWidget::flash_light_icon() {
-    if (!light_icon_)
+namespace {
+
+void flash_opa_cb(void* obj, int32_t value) {
+    lv_obj_set_style_opa(static_cast<lv_obj_t*>(obj), static_cast<lv_opa_t>(value), 0);
+}
+
+/// The icon's text color before a flash, packed for lv_anim user data: bit 24
+/// set means a local color to put back, clear means the icon's styles own it.
+constexpr uintptr_t kFlashHadLocalColor = uintptr_t{1} << 24;
+
+} // namespace
+
+void flash_light_icon(lv_obj_t* icon) {
+    if (!icon)
         return;
 
-    // Flash gold briefly then fade back to muted
-    helix::ui::icon::set_color(light_icon_, theme_manager_get_color("light_icon_on"), LV_OPA_COVER);
-
-    if (!DisplaySettingsManager::instance().get_animations_enabled()) {
-        // No animations -- the next status update will restore the icon naturally
-        return;
+    // A flash already running keeps the color it will restore; reading the icon
+    // now would capture the flash's own lamp color.
+    uintptr_t resting = 0;
+    if (lv_anim_t* running = lv_anim_get(icon, flash_opa_cb)) {
+        resting = reinterpret_cast<uintptr_t>(lv_anim_get_user_data(running));
+        lv_anim_delete(icon, flash_opa_cb);
+    } else {
+        lv_style_value_t v;
+        if (lv_obj_get_local_style_prop(icon, LV_STYLE_TEXT_COLOR, &v, LV_PART_MAIN) ==
+            LV_STYLE_RES_FOUND) {
+            resting = kFlashHadLocalColor | (lv_color_to_u32(v.color) & 0xFFFFFF);
+        }
     }
 
-    // Animate opacity 255 -> 0 then restore to muted on completion
+    helix::ui::icon::set_color(icon, theme_manager_get_color("light_icon_on"), LV_OPA_COVER);
+
+    // With animations off the lamp color holds for the same time, unfaded.
+    const bool fade = DisplaySettingsManager::instance().get_animations_enabled();
     lv_anim_t anim;
     lv_anim_init(&anim);
-    lv_anim_set_var(&anim, light_icon_);
-    lv_anim_set_values(&anim, LV_OPA_COVER, LV_OPA_TRANSP);
+    lv_anim_set_var(&anim, icon);
+    lv_anim_set_values(&anim, LV_OPA_COVER, fade ? LV_OPA_TRANSP : LV_OPA_COVER);
     lv_anim_set_duration(&anim, 300);
     lv_anim_set_path_cb(&anim, lv_anim_path_ease_out);
-    lv_anim_set_exec_cb(&anim, [](void* obj, int32_t value) {
-        lv_obj_set_style_opa(static_cast<lv_obj_t*>(obj), static_cast<lv_opa_t>(value), 0);
-    });
+    lv_anim_set_exec_cb(&anim, flash_opa_cb);
+    lv_anim_set_user_data(&anim, reinterpret_cast<void*>(resting));
     lv_anim_set_completed_cb(&anim, [](lv_anim_t* a) {
-        auto* icon = static_cast<lv_obj_t*>(a->var);
-        lv_obj_set_style_opa(icon, LV_OPA_COVER, 0);
-        helix::ui::icon::set_color(icon, theme_manager_get_color("light_icon_off"), LV_OPA_COVER);
+        auto* obj = static_cast<lv_obj_t*>(a->var);
+        const auto packed = reinterpret_cast<uintptr_t>(lv_anim_get_user_data(a));
+        lv_obj_set_style_opa(obj, LV_OPA_COVER, 0);
+        if (packed & kFlashHadLocalColor) {
+            lv_obj_set_style_text_color(obj, lv_color_hex(packed & 0xFFFFFF), LV_PART_MAIN);
+        } else {
+            lv_obj_remove_local_style_prop(obj, LV_STYLE_TEXT_COLOR, LV_PART_MAIN);
+        }
     });
     lv_anim_start(&anim);
 
-    spdlog::debug("[LedWidget] Flash light icon (state unknown)");
+    spdlog::debug("[LightButtons] Flash light icon (state unknown)");
 }
 
 bool LedWidget::on_edit_configure() {
@@ -383,36 +354,8 @@ bool LedWidget::on_edit_configure() {
 }
 
 void LedWidget::show_led_picker() {
-    if (picker_.is_visible() || !parent_screen_ || !widget_obj_) {
-        return;
-    }
-
-    auto& subs = picker_subjects();
-    const auto devices = light_picker_devices();
-    subs.names.ensure_size(devices.size());
-    int selected = -1;
-    const auto t = targets();
-    picker_.row_ids.clear();
-    for (size_t i = 0; i < devices.size(); ++i) {
-        picker_.row_ids.push_back(devices[i].id);
-        subs.names.set_string(i, led::device_display_name(devices[i]));
-        if (led_key_ != led::LIGHT_BUTTON_ALL && !t.empty() && devices[i].id == t.front()) {
-            selected = static_cast<int>(i);
-        }
-    }
-    lv_subject_set_int(&subs.selected, selected);
-    lv_subject_set_int(&subs.count, static_cast<int>(devices.size()));
-
-    picker_.show_below_widget(parent_screen_, widget_obj_,
-                              helix::ui::ContextMenu::AnchorAlign::Center);
-}
-
-void LedWidget::LedPicker::on_created(lv_obj_t* menu_obj) {
-    // DECLARATIVE_OK: measured cap. A share of the screen, so a printer with a
-    // dozen lights scrolls the list instead of growing the card past the panel.
-    if (lv_obj_t* list = lv_obj_find_by_name(menu_obj, "led_picker_list")) {
-        lv_obj_set_style_max_height(list, screen_height_pct(66), 0);
-    }
+    picker_.show_for(parent_screen_, widget_obj_, led_key_, lv_tr("This button controls"),
+                     [this](const std::string& key) { select_light(key); });
 }
 
 void LedWidget::light_toggle_cb(lv_event_t* e) {
@@ -430,24 +373,6 @@ void LedWidget::light_more_cb(lv_event_t* e) {
         self->record_interaction();
         open_led_control_overlay(self->parent_screen_, self->overlay_device());
     }
-    LVGL_SAFE_EVENT_CB_END();
-}
-
-void LedWidget::led_picker_row_cb(lv_event_t* e) {
-    LVGL_SAFE_EVENT_CB_BEGIN("[LedWidget] led_picker_row_cb");
-    auto* picker = helix::ui::ContextMenu::active_as<LedPicker>();
-    const char* ud = static_cast<const char*>(lv_event_get_user_data(e));
-    if (picker == nullptr || ud == nullptr) {
-        return;
-    }
-    const int index = helix::text_io::parse_leading<int>(ud).value_or(-1);
-    std::string key = led::LIGHT_BUTTON_ALL;
-    if (index >= 0 && static_cast<size_t>(index) < picker->row_ids.size()) {
-        key = picker->row_ids[static_cast<size_t>(index)];
-    }
-    LedWidget& owner = picker->owner();
-    picker->hide();
-    owner.select_light(key);
     LVGL_SAFE_EVENT_CB_END();
 }
 

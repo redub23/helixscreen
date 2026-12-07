@@ -19,9 +19,7 @@
 namespace helix {
 namespace gcode {
 
-// =============================================================================
 // BackgroundGhostBuilder Implementation
-// =============================================================================
 
 BackgroundGhostBuilder::~BackgroundGhostBuilder() {
     cancel();
@@ -29,7 +27,6 @@ BackgroundGhostBuilder::~BackgroundGhostBuilder() {
 
 void BackgroundGhostBuilder::start(GCodeStreamingController* controller,
                                    RenderCallback render_callback) {
-    // Cancel any existing build
     cancel();
 
     if (!controller || !controller->is_open()) {
@@ -49,11 +46,10 @@ void BackgroundGhostBuilder::start(GCodeStreamingController* controller,
     spdlog::info("[GhostBuilder] Starting background ghost build for {} layers",
                  total_layers_.load());
 
-    worker_ = helix::make_thread(&BackgroundGhostBuilder::worker_thread, this);
+    worker_ = helix::make_background_thread(&BackgroundGhostBuilder::worker_thread, this);
 }
 
 void BackgroundGhostBuilder::cancel() {
-    // Signal cancellation
     cancelled_.store(true);
 
     // Always join if joinable - even if not running (thread may have completed)
@@ -106,7 +102,7 @@ void BackgroundGhostBuilder::worker_thread() {
         auto last_ns = last_user_request_ns_.load();
         auto last_request =
             std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(last_ns));
-        while ((now - last_request) < YIELD_DURATION && !cancelled_.load()) {
+        while ((now - last_request) < kYieldDuration && !cancelled_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             now = std::chrono::steady_clock::now();
             last_ns = last_user_request_ns_.load();
@@ -143,37 +139,33 @@ void BackgroundGhostBuilder::worker_thread() {
     }
 }
 
-// Static member initialization
 const LayerIndexStats GCodeStreamingController::empty_stats_{};
 
-// =============================================================================
 // Construction / Destruction
-// =============================================================================
 
 GCodeStreamingController::GCodeStreamingController()
-    : cache_(GCodeLayerCache::DEFAULT_BUDGET_NORMAL) {
-    // Select cache budget tier based on total system RAM
+    : cache_(GCodeLayerCache::kDefaultBudgetNormal) {
     auto mem = get_system_memory_info();
     const GCodeLayerCache::BudgetTier tier =
         GCodeLayerCache::budget_tier_for_total_ram_kb(mem.total_kb);
 
     cache_.set_memory_budget(tier.budget_bytes);
 
-    // Enable adaptive mode on constrained/normal devices (not desktop)
-    if (!mem.is_good_device()) {
-        cache_.set_adaptive_mode(true, 15, MIN_CACHE_BUDGET, tier.budget_bytes);
+    const bool adaptive = GCodeLayerCache::adaptive_for_total_ram_kb(mem.total_kb);
+    if (adaptive) {
+        cache_.set_adaptive_mode(true, 15, kMinCacheBudget, tier.budget_bytes);
     }
 
     spdlog::info("[StreamingController] {} device (total: {}MB, available: {}MB), "
                  "using {}MB cache budget{}",
                  tier.name, mem.total_mb(), mem.available_mb(), tier.budget_bytes / (1024 * 1024),
-                 mem.is_good_device() ? "" : " with adaptive mode");
+                 adaptive ? " with adaptive mode" : "");
 
     register_memory_responder();
 }
 
 GCodeStreamingController::GCodeStreamingController(size_t cache_budget_bytes)
-    : cache_(std::max(cache_budget_bytes, MIN_CACHE_BUDGET)) {
+    : cache_(std::max(cache_budget_bytes, kMinCacheBudget)) {
     spdlog::debug("[StreamingController] Created with {:.1f}MB cache budget",
                   static_cast<double>(cache_budget_bytes) / (1024 * 1024));
     register_memory_responder();
@@ -213,7 +205,6 @@ GCodeStreamingController::~GCodeStreamingController() {
     // a strong reference via the same control block.
     auto sentinel_local = std::move(prevent_uaf_sentinel_);
 
-    // Remove from MemoryMonitor to prevent future invocations
     if (memory_responder_id_ != 0) {
         helix::MemoryMonitor::instance().remove_pressure_responder(memory_responder_id_);
         memory_responder_id_ = 0;
@@ -237,7 +228,6 @@ GCodeStreamingController::~GCodeStreamingController() {
         index_complete_callback_ = nullptr;
     }
 
-    // Wait for any async indexing to complete
     if (index_future_.valid()) {
         indexing_.store(false);
         index_cancel_requested_.store(true, std::memory_order_relaxed);
@@ -249,9 +239,7 @@ GCodeStreamingController::~GCodeStreamingController() {
     }
 }
 
-// =============================================================================
 // File Operations
-// =============================================================================
 
 bool GCodeStreamingController::open_file(const std::string& filepath) {
     close();
@@ -259,7 +247,6 @@ bool GCodeStreamingController::open_file(const std::string& filepath) {
 
     spdlog::info("[StreamingController] Opening file: {}", filepath);
 
-    // Create file data source
     auto source = std::make_unique<FileDataSource>(filepath);
     if (!source->is_valid()) {
         spdlog::error("[StreamingController] Failed to open file: {}", filepath);
@@ -291,7 +278,6 @@ void GCodeStreamingController::open_file_async(const std::string& filepath,
 
     spdlog::info("[StreamingController] Opening file async: {}", filepath);
 
-    // Create file data source
     auto source = std::make_unique<FileDataSource>(filepath);
     if (!source->is_valid()) {
         spdlog::error("[StreamingController] Failed to open file: {}", filepath);
@@ -317,6 +303,7 @@ void GCodeStreamingController::open_file_async(const std::string& filepath,
     // gcode file can fail — surface that as a failed load, not a crash.
     index_future_ = std::async(std::launch::async, [this, filepath]() { // THREAD_OK: below
         helix::install_thread_altstack();
+        helix::lower_current_thread_priority();
         bool success = false;
         try {
             if (index_worker_gate) {
@@ -396,7 +383,6 @@ void GCodeStreamingController::close() {
     // holds `this` and reaches into cache_, index_ and data_source_.
     stop_prefetch_worker();
 
-    // Wait for async operations
     if (index_future_.valid()) {
         indexing_.store(false);
         index_cancel_requested_.store(true, std::memory_order_relaxed);
@@ -448,9 +434,7 @@ std::string GCodeStreamingController::get_source_name() const {
     return "";
 }
 
-// =============================================================================
 // Layer Access
-// =============================================================================
 
 std::shared_ptr<const std::vector<ToolpathSegment>>
 GCodeStreamingController::get_layer_segments(size_t layer_index) {
@@ -458,7 +442,6 @@ GCodeStreamingController::get_layer_segments(size_t layer_index) {
         return nullptr;
     }
 
-    // Get from cache (loads if needed)
     auto result = cache_.get_or_load(layer_index, make_loader());
 
     if (result.load_failed) {
@@ -466,8 +449,9 @@ GCodeStreamingController::get_layer_segments(size_t layer_index) {
         return nullptr;
     }
 
-    // Warm the neighbours on the worker. Doing this inline meant a main-thread
-    // caller paid for up to 2*radius+1 extra seek-and-parses before returning.
+    // Warm the neighbours on the worker. Doing this inline would make a
+    // main-thread caller pay for up to 2*radius+1 extra seek-and-parses before
+    // returning.
     schedule_prefetch(layer_index);
 
     // Return shared_ptr - data stays valid as long as caller holds the pointer
@@ -530,7 +514,8 @@ void GCodeStreamingController::start_prefetch_worker() {
     if (prefetch_thread_.joinable() || stop_prefetch_) {
         return;
     }
-    prefetch_thread_ = helix::make_thread(&GCodeStreamingController::prefetch_worker, this);
+    prefetch_thread_ =
+        helix::make_background_thread(&GCodeStreamingController::prefetch_worker, this);
 }
 
 void GCodeStreamingController::stop_prefetch_worker(bool permanent) {
@@ -631,7 +616,7 @@ void GCodeStreamingController::prefetch_around(size_t center_layer, size_t radiu
     }
 
     if (index_.get_layer_count() == 0) {
-        return; // Nothing to prefetch
+        return;
     }
 
     // Delegates to the worker rather than loading inline. The radius argument is
@@ -642,9 +627,7 @@ void GCodeStreamingController::prefetch_around(size_t center_layer, size_t radiu
     schedule_prefetch(center_layer);
 }
 
-// =============================================================================
 // Layer Information
-// =============================================================================
 
 size_t GCodeStreamingController::get_layer_count() const {
     return is_open_.load() ? index_.get_layer_count() : 0;
@@ -652,6 +635,17 @@ size_t GCodeStreamingController::get_layer_count() const {
 
 float GCodeStreamingController::get_layer_z(size_t layer_index) const {
     return index_.get_layer_z(layer_index);
+}
+
+uint32_t GCodeStreamingController::get_layer_line_count(size_t layer_index) const {
+    if (!index_.is_valid() || layer_index >= index_.get_layer_count()) {
+        return 0;
+    }
+    return index_.get_entry(layer_index).line_count;
+}
+
+bool GCodeStreamingController::evict_layer(size_t layer_index) {
+    return cache_.evict(layer_index);
 }
 
 int GCodeStreamingController::find_layer_at_z(float z) const {
@@ -669,9 +663,7 @@ size_t GCodeStreamingController::get_file_size() const {
     return data_source_ ? data_source_->file_size() : 0;
 }
 
-// =============================================================================
 // Cache Management
-// =============================================================================
 
 float GCodeStreamingController::get_cache_hit_rate() const {
     return cache_.hit_rate();
@@ -686,13 +678,13 @@ size_t GCodeStreamingController::get_cache_budget() const {
 }
 
 void GCodeStreamingController::set_cache_budget(size_t budget_bytes) {
-    cache_.set_memory_budget(std::max(budget_bytes, MIN_CACHE_BUDGET));
+    cache_.set_memory_budget(std::max(budget_bytes, kMinCacheBudget));
 }
 
 void GCodeStreamingController::set_adaptive_cache(bool enable) {
     if (enable) {
         // Use current budget as max (respects device tier set at construction)
-        cache_.set_adaptive_mode(true, 15, MIN_CACHE_BUDGET, cache_.memory_budget_bytes());
+        cache_.set_adaptive_mode(true, 15, kMinCacheBudget, cache_.memory_budget_bytes());
     } else {
         cache_.set_adaptive_mode(false);
     }
@@ -713,9 +705,7 @@ void GCodeStreamingController::respond_to_memory_pressure() {
     }
 }
 
-// =============================================================================
 // Private Implementation
-// =============================================================================
 
 std::vector<ToolpathSegment> GCodeStreamingController::load_layer(size_t layer_index) {
     std::vector<ToolpathSegment> segments;
@@ -731,7 +721,6 @@ std::vector<ToolpathSegment> GCodeStreamingController::load_layer(size_t layer_i
         return segments;
     }
 
-    // Read layer bytes from source
     auto bytes = data_source_->read_range(entry.file_offset, entry.byte_length);
     if (bytes.empty()) {
         spdlog::warn("[StreamingController] Failed to read bytes for layer {} "
@@ -740,17 +729,16 @@ std::vector<ToolpathSegment> GCodeStreamingController::load_layer(size_t layer_i
         return segments;
     }
 
-    // Parse the bytes line by line
-    GCodeParser parser;
+    // A streamed file is only ever drawn by the 2D preview.
+    GCodeParser parser(kArcChordTolerance2DMm);
     // Seed with the tool active at THIS layer's byte offset. Layer chunks don't
     // include the file prologue — nor the `Tn` that ends the previous chunk — so
     // a fresh parser would default to T0 and tag every segment with the wrong
-    // tool index. Seeding every layer with the file's FIRST tool fixed the
-    // single-tool case (a T3-only print rendering in T0's color) but still
-    // flattened a real tool changer to one color for the whole model.
-    // start_tool is -1 for layers that precede the file's first tool change, and
-    // on any entry built before the field existed; initial_tool_index is the
-    // fallback there, which reproduces the old behaviour exactly.
+    // tool index. Seeding every layer with the file's FIRST tool would flatten a
+    // real tool changer to one color for the whole model.
+    // start_tool is -1 for layers that precede the file's first tool change;
+    // initial_tool_index is the fallback there, so a T3-only print still renders
+    // in T3's color.
     const int seed_tool = entry.start_tool >= 0 ? static_cast<int>(entry.start_tool)
                                                 : index_.get_stats().initial_tool_index;
     parser.set_active_tool_index(seed_tool);
@@ -771,30 +759,25 @@ std::vector<ToolpathSegment> GCodeStreamingController::load_layer(size_t layer_i
     parser.set_initial_extrusion_mode(entry.is_absolute_extrusion(), entry.start_e);
     // Seed layer-marker mode. `;LAYER_CHANGE` lives at the end of the *previous*
     // layer's byte range, so a chunk parse never sees one and would fall back to
-    // legacy "every Z change starts a layer" splitting — one Layer object per
-    // move for vase-mode G-code.
+    // "every Z change starts a layer" splitting: one Layer object per move for
+    // vase-mode G-code.
     parser.set_use_layer_markers(index_.uses_layer_markers());
 
-    // Walk lines directly out of the byte buffer into a reused scratch string. Feeding an
-    // istringstream instead would hold three copies of the layer bytes simultaneously
-    // (vector + temporary std::string + the stream's internal buffer).
+    // Hand the parser views straight into the byte buffer: no copy per line.
     // Line splitting matches std::getline: '\n' terminated and excluded, any trailing '\r'
     // left on the line for the parser to trim, final line without a newline still parsed.
     const char* data = reinterpret_cast<const char*>(bytes.data());
     const size_t byte_count = bytes.size();
-    std::string line;
     size_t pos = 0;
 
     while (pos < byte_count) {
         const void* nl = std::memchr(data + pos, '\n', byte_count - pos);
         size_t line_end =
             nl ? static_cast<size_t>(static_cast<const char*>(nl) - data) : byte_count;
-        line.assign(data + pos, line_end - pos);
-        parser.parse_line(line);
+        parser.parse_line(std::string_view(data + pos, line_end - pos));
         pos = nl ? line_end + 1 : byte_count;
     }
 
-    // Get parsed result
     auto result = parser.finalize();
 
     // Collect all segments from all parsed layers
@@ -808,7 +791,6 @@ std::vector<ToolpathSegment> GCodeStreamingController::load_layer(size_t layer_i
         }
     }
 
-    // Remap local object name indices to the merged string table
     if (!result.object_name_table.empty()) {
         remap_object_name_indices(segments, result.object_name_table);
     }
@@ -828,17 +810,56 @@ bool GCodeStreamingController::build_index() {
     // FileDataSource returns its original filepath; sources that stage data on
     // disk return the staged path once ensure_indexable() has materialized it
     std::string file_path = data_source_->indexable_file_path();
+    index_mb_per_cpu_s_.store(0.0, std::memory_order_relaxed);
+    index_abandoned_for_cost_.store(false, std::memory_order_relaxed);
+
+    if (!layer_index_sidecar_.empty() && !file_path.empty()) {
+        const std::string sidecar = std::move(layer_index_sidecar_);
+        layer_index_sidecar_.clear();
+        if (index_.build_from_sidecar(sidecar, data_source_->file_size(),
+                                      layer_index_file_hash(file_path), file_path)) {
+            index_progress_.store(1.0f);
+            return true;
+        }
+        spdlog::info("[StreamingController] The plugin's layer index does not match this file; "
+                     "indexing it");
+    }
 
     if (!file_path.empty()) {
-        // Publish real indexing progress. Before this the atomic went 0.0 to
-        // 1.0 with nothing in between, so get_index_progress() could only ever
-        // drive an indeterminate spinner — on a 133MB print that is 69 seconds
-        // of a UI that looks hung. Storing an atomic from the scan thread is
+        const int64_t cpu_start = helix::thread_cpu_ns();
+        // Publish real indexing progress so get_index_progress() can drive a
+        // determinate bar: indexing a 133MB print takes about 69 seconds, which
+        // looks hung behind a spinner. Storing an atomic from the scan thread is
         // the whole cost; the UI polls it on its own clock.
-        return index_.build_from_file(file_path, [this](float fraction) {
-            index_progress_.store(fraction);
-            return !index_cancel_requested_.load(std::memory_order_relaxed);
-        });
+        float scanned_fraction = 0.0f;
+        const bool built =
+            index_.build_from_file(file_path, [this, cpu_start, &scanned_fraction](float fraction) {
+                scanned_fraction = fraction;
+                index_progress_.store(fraction);
+                if (index_cost_guard_) {
+                    const double cpu_s =
+                        static_cast<double>(helix::thread_cpu_ns() - cpu_start) / 1e9;
+                    if (!index_cost_guard_(fraction, cpu_s)) {
+                        index_abandoned_for_cost_.store(true, std::memory_order_relaxed);
+                        return false;
+                    }
+                }
+                return !index_cancel_requested_.load(std::memory_order_relaxed);
+            });
+        // A scan the cost guard stopped still measured the board over the part
+        // it read, which is what lets the next decision be made before download.
+        const bool abandoned = index_abandoned_for_cost_.load(std::memory_order_relaxed);
+        if (built || abandoned) {
+            const double cpu_s = static_cast<double>(helix::thread_cpu_ns() - cpu_start) / 1e9;
+            const double size = static_cast<double>(data_source_->file_size());
+            const double scanned = built ? size : size * scanned_fraction;
+            if (cpu_s > 0.0 && (scanned >= static_cast<double>(kMinRateSampleBytes) ||
+                                cpu_s >= kMinRateSampleCpuS)) {
+                index_mb_per_cpu_s_.store(scanned / (1024.0 * 1024.0) / cpu_s,
+                                          std::memory_order_relaxed);
+            }
+        }
+        return built;
     }
 
     // Sources without file path (e.g., MemoryDataSource) cannot be indexed
@@ -872,7 +893,6 @@ std::vector<std::string> GCodeStreamingController::object_name_table_snapshot() 
 
 void GCodeStreamingController::remap_object_name_indices(
     std::vector<ToolpathSegment>& segments, const std::vector<std::string>& local_table) {
-    // Build mapping from local indices to merged indices
     std::lock_guard<std::mutex> lock(name_table_mutex_);
 
     std::vector<int16_t> local_to_merged(local_table.size());
@@ -889,7 +909,6 @@ void GCodeStreamingController::remap_object_name_indices(
         }
     }
 
-    // Remap all segment indices
     for (auto& seg : segments) {
         if (seg.object_name_index >= 0 &&
             static_cast<size_t>(seg.object_name_index) < local_to_merged.size()) {

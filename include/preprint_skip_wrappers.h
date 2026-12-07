@@ -16,18 +16,17 @@
 //
 // No I/O and no LVGL: callers fetch configfile.settings and do the uploads.
 
+#include "json_fwd.h"
 #include "pre_print_option.h"
 
 #include <array>
 #include <string>
 #include <vector>
 
-#include "hv/json.hpp"
-
 namespace helix::skip_wrappers {
 
 inline constexpr const char* FILENAME = "helix_skips.cfg";
-inline constexpr const char* PREP_MACRO = "_HELIX_PREP";
+inline constexpr const char* kPrepMacro = "_HELIX_PREP";
 
 enum class Op { BedMesh, Qgl, ZTilt };
 

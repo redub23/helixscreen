@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "ams_error.h"
 #include "ams_types.h"
 
 namespace helix::ui {
@@ -27,9 +28,10 @@ enum class FilamentRefusal {
     None,
     SelectSlot,     ///< Load: the backend wants a slot and none resolved
     NothingLoaded,  ///< Unload: the selected slot has no filament to pull
-    AlreadyMounted, ///< The requested tool is already on the carriage
     BypassLoaded,   ///< Load: a lane was asked for, but the bypass spool still
                     ///< crosses the toolhead and only a hand can clear it
+    BackendRefused, ///< Load: the backend would refuse this lane now;
+                    ///< FilamentOpPlan::backend_refusal says why
 };
 
 /// Which backend entry point tier 1 should call. Load is NOT always
@@ -47,6 +49,8 @@ struct FilamentOpPlan {
     FilamentRefusal refusal = FilamentRefusal::None;
     AmsCall ams_call = AmsCall::None;
     int ams_arg = -1; ///< Slot index, or tool number when ams_call == ChangeTool
+    /// The backend's own error, set only for FilamentRefusal::BackendRefused.
+    helix::AmsError backend_refusal{};
 };
 
 /**
@@ -64,7 +68,6 @@ struct BackendCaps {
     /// SAME slot the plan targets. It is a per-lane question: on a MIXED unit a
     /// direct-fed lane and a hub-routed one get different answers.
     bool needs_unload_before_load = false;
-    bool is_tool_changer = false; ///< get_type() == AmsType::TOOL_CHANGER
     /// AmsBackend::is_bypass_active(). Distinct from
     /// !requires_slot_selection_for_load(): that answer is also false for a
     /// backend that simply does not need a slot, and the two want opposite
@@ -76,6 +79,15 @@ struct BackendCaps {
     /// claims, which is what makes the active-head sentinel a resolvable
     /// unload target.
     bool toolhead_unaccounted = false;
+    /// AmsBackend::load_feeds_filament(): Load is a firmware feed into the
+    /// named head, so no other lane needs swapping out first.
+    bool load_feeds_filament = false;
+    /// AmsBackend::load_swaps_seated_lane(): Load clears the seated lane itself,
+    /// so a swap is still a Load and never a change_tool().
+    bool load_swaps_seated_lane = false;
+    /// AmsBackend::can_load_lane(target_slot), read only for a lane target.
+    /// Success unless the backend would refuse that load right now.
+    helix::AmsError lane_load_refusal{};
 };
 
 /**
@@ -85,12 +97,6 @@ struct BackendCaps {
  * merely existing: its default is `!is_bypass_active()`, so bypass deliberately
  * falls through to the user's LOAD_FILAMENT macro. Preserve that — it is how a
  * bypass spool loads at all.
- *
- * The already-mounted refusal is the fix for debug bundle 9KRXZ62P: SELECT_TOOL
- * on the tool already on the carriage is a firmware no-op, and dispatching it
- * left the Load button spinning for 120 s. AmsOperationSidebar has carried this
- * guard privately since it was written; FilamentPanel and the runout handler
- * never had it.
  *
  * @param sys           Backend system info (current_slot, per-slot mapped_tool).
  * @param caps          Backend capability answers.
@@ -121,18 +127,26 @@ struct BackendCaps {
         return {FilamentTier::Macro, FilamentRefusal::None, AmsCall::None, target_slot};
     }
 
+    // A refusal the backend can answer in advance is decided before any tier,
+    // so no surface heats or homes for a load that will not be sent. It
+    // outranks BypassLoaded: the backend names the state the user must change.
+    if (caps.present && target_slot >= 0 && !caps.lane_load_refusal.success()) {
+        return {FilamentTier::Refused, FilamentRefusal::BackendRefused, AmsCall::None, target_slot,
+                caps.lane_load_refusal};
+    }
+
     // Bypass turns requires_slot_selection_for_load() off, which is right when
     // the op targets the bypass spool and wrong when the user named a lane.
-    // Falling through sent the EXTERNAL holder's macro with no argument at all:
-    // on a K2 Plus that is LOAD_MATERIAL, whose heat step is gated on the
-    // toolhead sensor, so with nothing threaded it moved the head to the
-    // extrude position and stopped, reporting success having loaded nothing.
+    // Falling through would send the EXTERNAL holder's macro with no argument at
+    // all: on a K2 Plus that is LOAD_MATERIAL, whose heat step is gated on the
+    // toolhead sensor, so with nothing threaded it moves the head to the
+    // extrude position and stops, reporting success having loaded nothing.
     //
     // A lane tap is an explicit target, so honour it and let the backend stand
     // the box back up. The one case that cannot be honoured is a bypass spool
     // still crossing the toolhead: its switch sits above the cutter and reads
     // the upstream piece, which no gcode can retract — only the user's hand
-    // clears it (36205eb27). Feeding a lane into that is what we refuse.
+    // clears it. Feeding a lane into that is what we refuse.
     if (caps.present && caps.bypass_active && target_slot >= 0) {
         if (sys.filament_loaded) {
             return {FilamentTier::Refused, FilamentRefusal::BypassLoaded, AmsCall::None,
@@ -145,22 +159,25 @@ struct BackendCaps {
         if (target_slot < 0) {
             return {FilamentTier::Refused, FilamentRefusal::SelectSlot, AmsCall::None, -1};
         }
-        if (caps.is_tool_changer && sys.current_slot >= 0 && sys.current_slot == target_slot) {
-            return {FilamentTier::Refused, FilamentRefusal::AlreadyMounted, AmsCall::None, -1};
+        if (caps.load_feeds_filament) {
+            return {FilamentTier::AmsBackend, FilamentRefusal::None, AmsCall::Load, target_slot};
         }
         // Load-vs-swap: a machine that already has filament seated cannot simply
         // feed another lane. Centralized in needs_unload_before_load() so the UI
         // and backend agree (#968).
         //
+        // Exempt: a backend whose load_filament() clears the seated lane itself
+        // (AFC's `CHANGE_TOOL LANE={n}`) gets the Load. Its change_tool() may only
+        // mount a head and move no filament.
+        //
         // An unmapped target slot has no tool number to change to, so it falls
         // through to the plain load below rather than synthesising an unload.
-        // There used to be an AmsCall::UnloadActive arm here; it called
-        // unload_active_filament() and stopped, so the user got a swap stepper, a
-        // pulsing target slot, filament on the floor, and no load. Nothing chained
-        // the second half. Falling through is correct on every backend the arm
-        // could actually reach:
-        //   - ACE: change_tool() is `return load_filament(...)`, so the two arms
-        //     were the same command.
+        // An unload arm here (unload_active_filament() with nothing chaining the
+        // load after it) would leave the user a swap stepper, a pulsing target
+        // slot, filament on the floor, and no load. Falling through is correct on
+        // every backend that can reach this point:
+        //   - ACE: change_tool() is `return load_filament(...)`, so the two are
+        //     the same command.
         //   - QIDI: load_filament() scans for a LOADED slot and prepends its
         //     unload gcode itself (ams_backend_qidi.cpp).
         //   - AFC: load_filament() emits `CHANGE_TOOL LANE={n}`, which IS AFC's
@@ -171,9 +188,9 @@ struct BackendCaps {
         // `MMU_LOAD GATE={n}`, and it is also the one the UI is forbidden to help:
         // allows_implicit_chaining() is false there precisely so the screen sends
         // one command per user action and lets the firmware refuse (#1229). An
-        // unasked-for eject is the harm that rule exists to prevent, and it is
-        // exactly what the old arm did.
-        if (caps.needs_unload_before_load && sys.current_slot != target_slot) {
+        // unasked-for eject is the harm that rule exists to prevent.
+        if (caps.needs_unload_before_load && !caps.load_swaps_seated_lane &&
+            sys.current_slot != target_slot) {
             const SlotInfo* slot_info = sys.get_slot_global(target_slot);
             if (slot_info && slot_info->mapped_tool >= 0) {
                 return {FilamentTier::AmsBackend, FilamentRefusal::None, AmsCall::ChangeTool,
@@ -194,7 +211,7 @@ struct BackendCaps {
 /// bypass_state, Happy Hare from its selector, CFS from
 /// derive_stock_bypass_locked), so it is the one negative slot that names a real
 /// physical target rather than "nothing resolved".
-inline constexpr int EXTERNAL_SPOOL_SLOT = -2;
+inline constexpr int kExternalSpoolSlot = -2;
 
 /// Slot sentinel meaning "the active head: whatever the firmware has at the
 /// nozzle", reached when no lane resolved (current_slot is -1). The sidebar's
@@ -202,7 +219,7 @@ inline constexpr int EXTERNAL_SPOOL_SLOT = -2;
 /// both target it, and every backend's unload_filament(-1) resolves the real
 /// channel from firmware. It names a real target only while the backend
 /// reports the toolhead unaccounted (see BackendCaps::toolhead_unaccounted).
-inline constexpr int ACTIVE_HEAD_SLOT = -1;
+inline constexpr int kActiveHeadSlot = -1;
 
 /**
  * @brief Is there anything at `slot` worth unloading?
@@ -227,7 +244,7 @@ inline constexpr int ACTIVE_HEAD_SLOT = -1;
  * to answer true via their `slot == current_slot && filament_loaded` default.
  * One rule for the sentinel, so the three cannot drift.
  *
- * @param target_slot         Lane index, or EXTERNAL_SPOOL_SLOT for bypass.
+ * @param target_slot         Lane index, or kExternalSpoolSlot for bypass.
  * @param any_filament_loaded AmsSystemInfo::filament_loaded — the toolhead-wide
  *                            answer, consulted for the bypass target only.
  * @param toolhead_unaccounted AmsBackend::toolhead_filament_unaccounted(),
@@ -239,7 +256,7 @@ inline constexpr int ACTIVE_HEAD_SLOT = -1;
                                                   bool slot_filament_at_toolhead,
                                                   bool is_current_slot, bool any_filament_loaded,
                                                   bool toolhead_unaccounted = false) {
-    if (target_slot == EXTERNAL_SPOOL_SLOT) {
+    if (target_slot == kExternalSpoolSlot) {
         return any_filament_loaded;
     }
     if (target_slot < 0) {
@@ -247,7 +264,10 @@ inline constexpr int ACTIVE_HEAD_SLOT = -1;
         // that can name a real target: filament is at the toolhead and no lane
         // claims it, so the per-lane arms below have nothing to consult and the
         // backend's unaccounted answer decides on its own.
-        return target_slot == ACTIVE_HEAD_SLOT && toolhead_unaccounted;
+        // kClearToolheadSlot names the same filament: the user's "Not sure"
+        // answer for it.
+        return (target_slot == kActiveHeadSlot || target_slot == kClearToolheadSlot) &&
+               toolhead_unaccounted;
     }
     return slot_actively_loaded || slot_filament_at_toolhead || is_current_slot;
 }
@@ -263,7 +283,7 @@ inline constexpr int ACTIVE_HEAD_SLOT = -1;
  * through the tube.
  */
 [[nodiscard]] inline bool unload_needs_manual_pull(bool backend_present, int target_slot) {
-    return !backend_present || target_slot == EXTERNAL_SPOOL_SLOT;
+    return !backend_present || target_slot == kExternalSpoolSlot;
 }
 
 /**
@@ -279,28 +299,29 @@ inline constexpr int ACTIVE_HEAD_SLOT = -1;
 [[nodiscard]] inline FilamentOpPlan plan_unload(const BackendCaps& caps, int target_slot,
                                                 bool target_is_loaded, bool macro_available,
                                                 bool macro_user_configured) {
-    // Same first rule as plan_load(), and the reason this parameter exists: the
-    // two planners used to disagree here. plan_load() let bypass fall through to
-    // the macro tier while plan_unload() gated tier 1 on the backend merely
-    // existing, so a user could assign an Unload macro in Settings and have it
-    // silently discarded on every AMS printer — a live control whose effect was
-    // thrown away. See plan_load() for why DETECTED macros still lose.
+    // Same first rule as plan_load(), and the reason this parameter exists: an
+    // Unload macro the user assigned in Settings must run on an AMS printer too,
+    // not be silently discarded because a backend exists. See plan_load() for
+    // why DETECTED macros still lose.
     if (macro_user_configured) {
         return {FilamentTier::Macro, FilamentRefusal::None, AmsCall::None, target_slot};
     }
 
     if (caps.present) {
-        // EXTERNAL_SPOOL_SLOT is a target, not an absence: the backends all
+        // kExternalSpoolSlot is a target, not an absence: the backends all
         // handle it (CFS ignores the slot and runs its unload script, AFC
         // resolves the lane name to "" and sends a bare TOOL_UNLOAD, Happy Hare
-        // sends MMU_UNLOAD). ACTIVE_HEAD_SLOT joins it only while the backend
+        // sends MMU_UNLOAD). kActiveHeadSlot joins it only while the backend
         // reports the toolhead unaccounted: filament at the nozzle that no
         // lane claims, so only the backend can resolve the real channel, which
-        // every backend's unload_filament(-1) does. Any other negative slot
-        // still means "nothing resolved" and must not dispatch against whatever
-        // the firmware last touched.
-        const bool resolvable = target_slot >= 0 || target_slot == EXTERNAL_SPOOL_SLOT ||
-                                (target_slot == ACTIVE_HEAD_SLOT && caps.toolhead_unaccounted);
+        // every backend's unload_filament(-1) does. kClearToolheadSlot rides
+        // the same condition: it clears that filament without naming a lane.
+        // Any other negative slot still means "nothing resolved" and must not
+        // dispatch against whatever the firmware last touched.
+        const bool resolvable =
+            target_slot >= 0 || target_slot == kExternalSpoolSlot ||
+            ((target_slot == kActiveHeadSlot || target_slot == kClearToolheadSlot) &&
+             caps.toolhead_unaccounted);
         if (!resolvable || !target_is_loaded) {
             return {FilamentTier::Refused, FilamentRefusal::NothingLoaded, AmsCall::None, -1};
         }

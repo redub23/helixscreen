@@ -18,9 +18,12 @@
 
 #include "../lvgl_test_fixture.h"
 #include "../test_fixtures.h"
+#include "../test_helpers/scoped_subject_registry_isolation.h"
 #include "accel_sensor_manager.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
 #include "filament_sensor_manager.h"
 #include "humidity_sensor_manager.h"
 #include "panel_widget_manager.h"
@@ -28,7 +31,6 @@
 #include "printer_state.h"
 #include "probe_sensor_manager.h"
 #include "settings_manager.h"
-#include "static_subject_registry.h"
 #include "subject_managed_panel.h"
 #include "temperature_sensor_manager.h"
 #include "timelapse_state.h"
@@ -46,20 +48,10 @@ using namespace helix;
 
 TEST_CASE("StaticSubjectRegistry basic operations", "[shutdown][registry]") {
     LVGLTestFixture fixture;
-
-    SECTION("starts empty") {
-        // After fixture setup, registry may have entries from other tests.
-        // We just verify it's accessible.
-        auto& registry = StaticSubjectRegistry::instance();
-        REQUIRE_FALSE(StaticSubjectRegistry::is_destroyed());
-        (void)registry.count(); // Should not crash
-    }
+    ScopedSubjectRegistryIsolation isolated;
 
     SECTION("register and deinit round-trip") {
         auto& registry = StaticSubjectRegistry::instance();
-        // Clear stale entries without running callbacks (avoids SIGSEGV from
-        // other tests' fixture-local captures that are no longer on the stack)
-        registry.clear();
 
         bool callback_called = false;
         registry.register_deinit("TestEntry", [&callback_called]() { callback_called = true; });
@@ -73,7 +65,6 @@ TEST_CASE("StaticSubjectRegistry basic operations", "[shutdown][registry]") {
 
     SECTION("deinit runs in reverse registration order") {
         auto& registry = StaticSubjectRegistry::instance();
-        registry.clear();
 
         std::vector<int> order;
 
@@ -92,79 +83,75 @@ TEST_CASE("StaticSubjectRegistry basic operations", "[shutdown][registry]") {
 
 TEST_CASE("PrinterState self-registers cleanup on init_subjects", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     // Deinit the singleton directly to reset its subjects_initialized_ flag,
     // then clear the registry (avoids running stale callbacks from other tests)
     get_printer_state().deinit_subjects();
-    registry.clear();
 
     get_printer_state().init_subjects();
 
     REQUIRE(registry.count() > 0);
 
     get_printer_state().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("AmsState self-registers cleanup on init_subjects", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     AmsState::instance().deinit_subjects();
-    registry.clear();
 
     AmsState::instance().init_subjects(true);
 
     REQUIRE(registry.count() > 0);
 
     AmsState::instance().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("ToolState self-registers cleanup on init_subjects", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     helix::ToolState::instance().deinit_subjects();
-    registry.clear();
 
     helix::ToolState::instance().init_subjects();
 
     REQUIRE(registry.count() > 0);
 
     helix::ToolState::instance().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("TimelapseState self-registers cleanup on init_subjects", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     helix::TimelapseState::instance().deinit_subjects();
-    registry.clear();
 
     helix::TimelapseState::instance().init_subjects();
 
     REQUIRE(registry.count() > 0);
 
     helix::TimelapseState::instance().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("FilamentSensorManager self-registers cleanup on init_subjects",
           "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     helix::FilamentSensorManager::instance().deinit_subjects();
-    registry.clear();
 
     helix::FilamentSensorManager::instance().init_subjects();
 
     REQUIRE(registry.count() > 0);
 
     helix::FilamentSensorManager::instance().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("Sensor managers self-register cleanup on init_subjects", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
     // Deinit each sensor manager directly
     helix::sensors::HumiditySensorManager::instance().deinit_subjects();
@@ -172,7 +159,6 @@ TEST_CASE("Sensor managers self-register cleanup on init_subjects", "[shutdown][
     helix::sensors::ProbeSensorManager::instance().deinit_subjects();
     helix::sensors::AccelSensorManager::instance().deinit_subjects();
     helix::sensors::TemperatureSensorManager::instance().deinit_subjects();
-    registry.clear();
 
     helix::sensors::HumiditySensorManager::instance().init_subjects();
     helix::sensors::WidthSensorManager::instance().init_subjects();
@@ -188,7 +174,6 @@ TEST_CASE("Sensor managers self-register cleanup on init_subjects", "[shutdown][
     helix::sensors::ProbeSensorManager::instance().deinit_subjects();
     helix::sensors::AccelSensorManager::instance().deinit_subjects();
     helix::sensors::TemperatureSensorManager::instance().deinit_subjects();
-    registry.clear();
 }
 
 TEST_CASE("AppGlobals self-registers cleanup on init_subjects", "[shutdown][self-register]") {
@@ -213,20 +198,22 @@ TEST_CASE("AppGlobals self-registers cleanup on init_subjects", "[shutdown][self
 
 TEST_CASE("NavigationManager self-registers cleanup on init", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
-    registry.deinit_all();
+    NavigationManager::instance().deinit_subjects();
 
     NavigationManager::instance().init();
 
     REQUIRE(registry.count() > 0);
 
-    registry.deinit_all();
+    NavigationManager::instance().deinit_subjects();
 }
 
 TEST_CASE("Double init_subjects does not double-register", "[shutdown][self-register]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     auto& registry = StaticSubjectRegistry::instance();
-    registry.deinit_all();
+    helix::ToolState::instance().deinit_subjects();
 
     helix::ToolState::instance().init_subjects();
     size_t count_after_first = registry.count();
@@ -237,17 +224,22 @@ TEST_CASE("Double init_subjects does not double-register", "[shutdown][self-regi
 
     REQUIRE(count_after_first == count_after_second);
 
-    registry.deinit_all();
+    helix::ToolState::instance().deinit_subjects();
 }
 
 TEST_CASE("XMLTestFixture leaves no PrinterState entry behind in the registry",
           "[shutdown][self-register]") {
+    // The global PrinterState holds an entry of its own for the whole run.
+    const auto printer_state_entries = [] {
+        auto names = StaticSubjectRegistry::instance().names();
+        return std::count(names.begin(), names.end(), "PrinterState");
+    };
+    const auto before = printer_state_entries();
     {
         XMLTestFixture fixture;
         REQUIRE(fixture.state().are_subjects_initialized());
     }
-    auto names = StaticSubjectRegistry::instance().names();
-    REQUIRE(std::find(names.begin(), names.end(), "PrinterState") == names.end());
+    REQUIRE(printer_state_entries() == before);
 }
 
 // ============================================================================
@@ -256,9 +248,9 @@ TEST_CASE("XMLTestFixture leaves no PrinterState entry behind in the registry",
 
 TEST_CASE("SubjectManager::publish withdraws the name on deinit_all", "[shutdown][xml_name]") {
     LVGLTestFixture fixture;
-    lv_subject_t subject{};
+    helix::Subject subject{};
     SubjectManager subjects;
-    lv_subject_init_int(&subject, 0);
+    subject.init_int(0);
     subjects.publish("test_publish_withdraw", &subject);
     REQUIRE(lv_xml_get_subject(nullptr, "test_publish_withdraw") == &subject);
 
@@ -269,12 +261,12 @@ TEST_CASE("SubjectManager::publish withdraws the name on deinit_all", "[shutdown
 TEST_CASE("SubjectManager::deinit_all leaves a name a successor re-published",
           "[shutdown][xml_name]") {
     LVGLTestFixture fixture;
-    lv_subject_t old_subject{};
-    lv_subject_t new_subject{};
+    helix::Subject old_subject{};
+    helix::Subject new_subject{};
     SubjectManager old_owner;
     SubjectManager new_owner;
-    lv_subject_init_int(&old_subject, 0);
-    lv_subject_init_int(&new_subject, 0);
+    old_subject.init_int(0);
+    new_subject.init_int(0);
     old_owner.publish("test_publish_successor", &old_subject);
     new_owner.publish("test_publish_successor", &new_subject);
 
@@ -325,6 +317,7 @@ TEST_CASE("A destroyed wizard step withdraws its XML names", "[shutdown][xml_nam
 
 TEST_CASE("AmsState deinit withdraws the ams_-prefixed XML names", "[shutdown][xml_name]") {
     LVGLTestFixture fixture;
+    ScopedSubjectRegistryIsolation isolated;
     AmsState::instance().deinit_subjects();
     AmsState::instance().init_subjects(true);
 
@@ -344,5 +337,4 @@ TEST_CASE("AmsState deinit withdraws the ams_-prefixed XML names", "[shutdown][x
         INFO(name);
         REQUIRE(lv_xml_get_subject(nullptr, name) == nullptr);
     }
-    StaticSubjectRegistry::instance().clear();
 }

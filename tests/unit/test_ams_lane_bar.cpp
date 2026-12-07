@@ -9,6 +9,7 @@
 #include "ams_backend_mock.h"
 #include "ams_lane_state.h"
 #include "ams_state.h"
+#include "core/static_subject_registry.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "theme_manager.h"
 
@@ -25,13 +26,11 @@ lv_obj_t* make_bar(lv_obj_t* parent, int slot_index) {
 bool visible(lv_obj_t* root, const char* name) {
     lv_obj_t* o = lv_obj_find_by_name(root, name);
     REQUIRE(o != nullptr);
-    return !lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN);
+    return !lv_obj_is_hidden(o);
 }
 } // namespace
 
-TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: an Empty lane draws nothing", "[ams][lane_bar]") {
-    // The whole point of the bar rendering's Empty case: no fill, no outline.
-    // The layout gap remains so lanes stay countable, but nothing is painted.
+TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: an Empty lane has no outline", "[ams][lane_bar]") {
     ui_ams_lane_bar_register();
     AmsState::instance().init_subjects(true);
     lv_subject_set_int(AmsState::instance().get_slot_lane_state_subject(0),
@@ -42,14 +41,15 @@ TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: an Empty lane draws nothing", "[
     process_lvgl(20);
 
     CHECK_FALSE(visible(bar, "bar_fill"));
-    CHECK_FALSE(visible(bar, "bar_bg"));
+    CHECK(visible(bar, "bar_bg"));
+    CHECK(lv_obj_get_style_border_width(lv_obj_find_by_name(bar, "bar_bg"), LV_PART_MAIN) == 0);
     lv_obj_delete(bar);
 }
 
 TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: a Ghosted lane keeps its fill, dimmed",
                  "[ams][lane_bar]") {
-    // The #1071 reversal. BOTH halves are asserted: the fill comes back AND the
-    // cell is dimmed. Without the second, this is the bug a106413f6 fixed.
+    // #1071: BOTH halves are asserted: the fill comes back AND the cell is
+    // dimmed. A full-strength fill on an empty lane reads as a loaded spool.
     ui_ams_lane_bar_register();
     AmsState::instance().init_subjects(true);
     lv_subject_set_int(AmsState::instance().get_slot_lane_state_subject(0),
@@ -227,9 +227,54 @@ TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: create_range binds each bar to i
 TEST_CASE("lane_bars_stale: a shifted unit start rebuilds even at the same count",
           "[ams][lane_bar]") {
     using helix::ui::lane_bars_stale;
-    const helix::ui::LaneBarsGeometry built{4, 4, 20};
-    CHECK_FALSE(lane_bars_stale(built, {4, 4, 20}));
-    CHECK(lane_bars_stale(built, {6, 4, 20}));
-    CHECK(lane_bars_stale(built, {4, 6, 20}));
-    CHECK(lane_bars_stale(built, {4, 4, 24}));
+    const helix::ui::LaneBarsGeometry built{4, 4, 20, 0};
+    CHECK_FALSE(lane_bars_stale(built, {4, 4, 20, 0}));
+    CHECK(lane_bars_stale(built, {6, 4, 20, 0}));
+    CHECK(lane_bars_stale(built, {4, 6, 20, 0}));
+    CHECK(lane_bars_stale(built, {4, 4, 24, 0}));
+    // A lane whose spool moved upstream (a fed head) stops drawing a box, so
+    // the mask is a geometry input like any other.
+    CHECK(lane_bars_stale(built, {4, 4, 20, 0b0010}));
+    CHECK_FALSE(lane_bars_stale({4, 4, 20, 0b0010}, {4, 4, 20, 0b0010}));
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "ams_lane_bar: create_range skips masked lanes",
+                 "[ams][lane_bar]") {
+    ui_ams_lane_bar_register();
+    AmsState::instance().init_subjects(true);
+
+    // Lanes 1 and 2 draw no box: their spools live upstream.
+    lv_obj_t* row = lv_obj_create(test_screen());
+    helix::ui::ams_lane_bar_create_range(row, 0, 4, 12, 40, 0b0110);
+    process_lvgl(20);
+
+    REQUIRE(lv_obj_get_child_count(row) == 2);
+    CHECK(helix::ui::ams_lane_bar_slot_index(lv_obj_get_child(row, 0)) == 0);
+    CHECK(helix::ui::ams_lane_bar_slot_index(lv_obj_get_child(row, 1)) == 3);
+    lv_obj_delete(row);
+}
+
+TEST_CASE_METHOD(XMLTestFixture,
+                 "ams_lane_bar: a printer switch's cleanup leaves no observer on a live subject",
+                 "[ams][lane_bar]") {
+    ui_ams_lane_bar_register();
+    AmsState::instance().init_subjects(true);
+    lv_subject_t* lane_state = AmsState::instance().get_slot_lane_state_subject(0);
+    lv_subject_t* fill = AmsState::instance().get_slot_fill_subject(0);
+    const uint32_t lane_before = lv_ll_get_len(&lane_state->subs_ll);
+    const uint32_t fill_before = lv_ll_get_len(&fill->subs_ll);
+
+    lv_obj_t* bar = make_bar(test_screen(), 0);
+    REQUIRE(bar != nullptr);
+    process_lvgl(20);
+    REQUIRE(lv_ll_get_len(&lane_state->subs_ll) > lane_before);
+    REQUIRE(lv_ll_get_len(&fill->subs_ll) > fill_before);
+
+    // AmsState's subjects outlive this cleanup here, as they do when the switch
+    // runs it ahead of AmsState's own teardown.
+    REQUIRE(StaticSubjectRegistry::instance().deinit_one(
+        "AmsLaneBarWidgets", StaticSubjectRegistry::Scope::PrinterSwitch));
+    CHECK(lv_ll_get_len(&lane_state->subs_ll) == lane_before);
+    CHECK(lv_ll_get_len(&fill->subs_ll) == fill_before);
+    lv_obj_delete(bar);
 }

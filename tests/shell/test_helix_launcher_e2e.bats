@@ -105,13 +105,21 @@ ENVEOF
     chmod +x "$BATS_TEST_TMPDIR/env_setup.sh"
 
     install_recording_binary helix-screen
+
+    # No DRM card unless a test adds one, so the launcher probes only when asked.
+    export HELIX_DRI_DIR="$BATS_TEST_TMPDIR/dri"
+    mkdir -p "$HELIX_DRI_DIR"
 }
 
 # Install a mock display binary that records its args and the display backend
-# it was started with, for test inspection
+# it was started with, for test inspection. Its --probe-egl answers with
+# MOCK_PROBE_RC (default 1, a binary without the EGL path) and records nothing.
 install_recording_binary() {
     cat > "$MOCK_INSTALL/bin/$1" << 'MOCKEOF'
 #!/bin/sh
+if [ "$1" = "--probe-egl" ]; then
+    exit "${MOCK_PROBE_RC:-1}"
+fi
 for arg in "$@"; do
     echo "$arg"
 done > "$MOCK_INSTALL/helix_screen_args.txt"
@@ -152,35 +160,263 @@ run_env_setup() {
 # End-to-end: the display backend the chosen binary is started with
 # =============================================================================
 
-@test "e2e: a forced EGL rung starts helix-screen-egl with drm" {
-    install_recording_binary helix-screen-egl
+# A /dev/dri stand-in with a card node, so the launcher probes for rungs.
+with_dri_card() {
+    : > "$HELIX_DRI_DIR/card0"
+}
+
+# helix-screen that appends "<binary> <backend>" per run and crashes (SIGSEGV
+# exit) on the backends named in $1.
+install_crashing_binary() {
+    cat > "$MOCK_INSTALL/bin/helix-screen" << MOCKEOF
+#!/bin/sh
+[ "\$1" = "--probe-egl" ] && exit 0
+echo "\$(basename "\$0") \${HELIX_DISPLAY_BACKEND-<unset>}" >> "$MOCK_INSTALL/runs.txt"
+case " $1 " in *" \${HELIX_DISPLAY_BACKEND:-} "*) exit 139 ;; esac
+exit 0
+MOCKEOF
+    chmod +x "$MOCK_INSTALL/bin/helix-screen"
+}
+
+run_launcher_once() {
+    cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
+    MOCK_INSTALL="$MOCK_INSTALL" sh "$MOCK_INSTALL/bin/helix-launcher.sh" >/dev/null 2>&1 || true
+}
+
+@test "e2e: a forced EGL rung starts helix-screen with egl" {
     export HELIX_DISPLAY_BACKEND=egl
 
     run launcher_backend
-    [ "$output" = "helix-screen-egl drm" ]
+    [ "$output" = "helix-screen egl" ]
 }
 
-@test "e2e: a primary whose libraries do not resolve starts helix-screen-fbdev with fbdev" {
-    install_recording_binary helix-screen-fbdev
-    mock_command_script "ldd" 'echo "	libdrm.so.2 => not found"'
-    unset HELIX_DISPLAY_BACKEND
+@test "e2e: a board whose probe succeeds starts helix-screen with egl" {
+    with_dri_card
+    export MOCK_PROBE_RC=0
 
     run launcher_backend
-    [ "$output" = "helix-screen-fbdev fbdev" ]
+    [ "$output" = "helix-screen egl" ]
 }
 
-@test "e2e: a dual-binary install starts the primary with drm" {
-    install_recording_binary helix-screen-fbdev
-    mock_command_script "ldd" 'exit 0'
-    unset HELIX_DISPLAY_BACKEND
+@test "e2e: a board whose probe declines starts helix-screen with drm" {
+    with_dri_card
+    export MOCK_PROBE_RC=1
 
     run launcher_backend
     [ "$output" = "helix-screen drm" ]
 }
 
+# PATH as the test has it, minus `timeout`, the way BusyBox builds without the
+# applet leave it.
+path_without_timeout() {
+    local d="$BATS_TEST_TMPDIR/no-timeout"
+    mkdir -p "$d"
+    # First match wins, as on PATH; the duplicates ln refuses are later dirs.
+    ln -s /usr/local/bin/* /usr/bin/* /bin/* "$d"/ 2>/dev/null || true
+    rm -f "$d/timeout"
+    echo "$BATS_TEST_TMPDIR/bin:$d"
+}
+
+# Runs the real launcher under PATH $1 with shell $2 (default /bin/sh), at most
+# 30 s, and prints the milliseconds it took.
+run_launcher_timed() {
+    local t0 t1
+    cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
+    rm -f "$MOCK_INSTALL/helix_screen_backend.txt"
+    t0=$(date +%s%3N)
+    MOCK_INSTALL="$MOCK_INSTALL" PATH="$1" /usr/bin/timeout 30 ${2:-/bin/sh} "$MOCK_INSTALL/bin/helix-launcher.sh" >"$BATS_TEST_TMPDIR/launcher.log" 2>&1 || true
+    t1=$(date +%s%3N)
+    echo $((t1 - t0))
+}
+
+# The probe answers with MOCK_PROBE_RC, or hangs when MOCK_PROBE_HANG=1.
+install_probe_binary() {
+    cat > "$MOCK_INSTALL/bin/helix-screen" << MOCKEOF
+#!/bin/sh
+if [ "\$1" = "--probe-egl" ]; then
+    [ "\${MOCK_PROBE_HANG:-0}" = 1 ] && exec sleep 300
+    exit "\${MOCK_PROBE_RC:-1}"
+fi
+echo "\$(basename "\$0") \${HELIX_DISPLAY_BACKEND-<unset>}" > "$MOCK_INSTALL/helix_screen_backend.txt"
+exit 0
+MOCKEOF
+    chmod +x "$MOCK_INSTALL/bin/helix-screen"
+}
+
+@test "e2e: without timeout, a probe that never answers is stopped at its deadline" {
+    with_dri_card
+    install_probe_binary
+    export MOCK_PROBE_HANG=1 HELIX_EGL_PROBE_SECS=2
+    local p ms
+    p=$(path_without_timeout)
+    [ ! -e "${p##*:}/timeout" ]
+
+    ms=$(run_launcher_timed "$p")
+    run cat "$MOCK_INSTALL/helix_screen_backend.txt"
+    [ "$output" = "helix-screen drm" ]
+    [ "$ms" -lt 6000 ]
+}
+
+@test "e2e: without timeout, a probe that answers at once is not held to the deadline" {
+    with_dri_card
+    install_probe_binary
+    export MOCK_PROBE_RC=0 HELIX_EGL_PROBE_SECS=20
+    local p ms
+    p=$(path_without_timeout)
+
+    ms=$(run_launcher_timed "$p")
+    run cat "$MOCK_INSTALL/helix_screen_backend.txt"
+    [ "$output" = "helix-screen egl" ]
+    # The deadline never fired, and the launcher did not wait it out.
+    if grep -q "EGL probe did not answer" "$BATS_TEST_TMPDIR/launcher.log" || [ "$ms" -ge 15000 ]; then
+        echo "launcher took ${ms}ms; its log:"
+        cat "$BATS_TEST_TMPDIR/launcher.log"
+        return 1
+    fi
+}
+
+@test "e2e: without timeout, a deadline that is not a positive integer does not stop the launcher" {
+    with_dri_card
+    install_probe_binary
+    export MOCK_PROBE_RC=0 HELIX_EGL_PROBE_SECS=1x
+    local p
+    p=$(path_without_timeout)
+
+    run_launcher_timed "$p" >/dev/null
+    run cat "$MOCK_INSTALL/helix_screen_backend.txt"
+    [ "$output" = "helix-screen egl" ]
+}
+
+# Runs the launcher's own probe_egl_with_deadline under shell $1 against the
+# probe binary, and prints "<rc> <milliseconds>". BusyBox builds with a
+# `timeout` applet would take the timeout branch in the whole launcher, so the
+# deadline function is driven directly.
+run_deadline_fn() {
+    sed -n '/^probe_egl_with_deadline() {/,/^}/p' "$LAUNCHER" > "$BATS_TEST_TMPDIR/deadline_fn.sh"
+    cat > "$BATS_TEST_TMPDIR/deadline_run.sh" << RUNEOF
+log() { :; }
+. "$BATS_TEST_TMPDIR/deadline_fn.sh"
+probe_egl_with_deadline "$MOCK_INSTALL/bin/helix-screen"
+echo "\$_pe_rc"
+RUNEOF
+    local t0 t1 rc
+    t0=$(date +%s%3N)
+    rc=$(/usr/bin/timeout 30 $1 "$BATS_TEST_TMPDIR/deadline_run.sh")
+    t1=$(date +%s%3N)
+    echo "$rc $((t1 - t0))"
+}
+
+# A sleep that ignores TERM makes a killer that is stopped by signalling its
+# sleep wait out the whole deadline; dash runs sleep as a program, so the shim
+# is found on PATH there (BusyBox's sleep is a builtin).
+@test "e2e: under dash a quick probe returns at once even when the killer's sleep ignores TERM" {
+    command -v dash >/dev/null || skip "no dash on this host"
+    # The probe answers after a moment, so the killer's sleep is already
+    # running when the probe's answer stops the killer.
+    printf '#!/bin/sh\n/bin/sleep 0.3\nexit 0\n' > "$MOCK_INSTALL/bin/helix-screen"
+    chmod +x "$MOCK_INSTALL/bin/helix-screen"
+    local shim="$BATS_TEST_TMPDIR/term-proof-sleep" rc ms
+    mkdir -p "$shim"
+    printf '#!/bin/sh\ntrap "" TERM\nexec /bin/sleep "$@"\n' > "$shim/sleep"
+    chmod +x "$shim/sleep"
+    export HELIX_EGL_PROBE_SECS=3
+    local saved_path=$PATH
+    export PATH="$shim:$PATH"
+    read -r rc ms < <(run_deadline_fn dash)
+    export PATH=$saved_path
+    [ "$rc" = 0 ]
+    [ "$ms" -lt 2000 ]
+}
+
+@test "e2e: under BusyBox ash the probe deadline returns at once for a quick probe and at the deadline for a hung one" {
+    command -v busybox >/dev/null || skip "no busybox on this host"
+    install_probe_binary
+    local rc ms
+
+    # Bounds leave room for a loaded runner: the quick probe stays well under
+    # its 20 s deadline, the hung one reaches its 2 s deadline and stops.
+    export MOCK_PROBE_RC=0 HELIX_EGL_PROBE_SECS=20
+    read -r rc ms < <(run_deadline_fn "busybox sh")
+    [ "$rc" = 0 ]
+    [ "$ms" -lt 10000 ]
+
+    export MOCK_PROBE_HANG=1 HELIX_EGL_PROBE_SECS=2
+    read -r rc ms < <(run_deadline_fn "busybox sh")
+    [ "$rc" = 137 ]
+    [ "$ms" -ge 2000 ]
+    [ "$ms" -lt 10000 ]
+}
+
+@test "e2e: with timeout on PATH, the probe runs under timeout" {
+    with_dri_card
+    export MOCK_PROBE_RC=0
+    mock_command_script "timeout" "echo \"\$*\" >> \"$MOCK_INSTALL/timeout_calls.txt\"; shift; exec \"\$@\""
+
+    run launcher_backend
+    [ "$output" = "helix-screen egl" ]
+    run cat "$MOCK_INSTALL/timeout_calls.txt"
+    [ "$output" = "10 $MOCK_INSTALL/bin/helix-screen --probe-egl" ]
+}
+
+@test "e2e: a DRM card without libdrm starts helix-screen with fbdev" {
+    with_dri_card
+    export MOCK_PROBE_RC=3
+
+    run launcher_backend
+    [ "$output" = "helix-screen fbdev" ]
+}
+
+@test "e2e: a binary without rungs, or a board without a DRM card, auto-detects" {
+    with_dri_card
+    export MOCK_PROBE_RC=2
+    run launcher_backend
+    [ "$output" = "helix-screen <unset>" ]
+
+    rm "$HELIX_DRI_DIR/card0"
+    export MOCK_PROBE_RC=0
+    run launcher_backend
+    [ "$output" = "helix-screen <unset>" ]
+}
+
+@test "e2e: helix-screen-egl or helix-screen-fbdev left by an older release is never run" {
+    # Every update path replaces bin/ wholesale, but a stale copy must not
+    # matter if one survives: it would run an old build.
+    install_recording_binary helix-screen-fbdev
+    install_recording_binary helix-screen-egl
+    with_dri_card
+    export MOCK_PROBE_RC=0
+
+    run launcher_backend
+    [ "$output" = "helix-screen egl" ]
+
+    export HELIX_DISPLAY_BACKEND=egl
+    run launcher_backend
+    [ "$output" = "helix-screen egl" ]
+
+    export HELIX_DISPLAY_BACKEND=fbdev
+    run launcher_backend
+    [ "$output" = "helix-screen fbdev" ]
+}
+
+@test "e2e: a crash on the EGL rung retries helix-screen with drm, not fbdev" {
+    install_crashing_binary "egl"
+    with_dri_card
+    run_launcher_once
+
+    run cat "$MOCK_INSTALL/runs.txt"
+    [ "$output" = "$(printf 'helix-screen egl\nhelix-screen drm')" ]
+}
+
+@test "e2e: a crash on the DRM rung retries helix-screen with fbdev" {
+    install_crashing_binary "drm"
+    export HELIX_DISPLAY_BACKEND=drm
+    run_launcher_once
+
+    run cat "$MOCK_INSTALL/runs.txt"
+    [ "$output" = "$(printf 'helix-screen drm\nhelix-screen fbdev')" ]
+}
+
 @test "e2e: a backend the user set reaches the app unchanged" {
-    # No fbdev binary to select, so the launcher runs the primary; the user's
-    # value is still the one the app gets
     export HELIX_DISPLAY_BACKEND=fbdev
 
     run launcher_backend

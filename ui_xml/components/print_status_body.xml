@@ -1,0 +1,77 @@
+<?xml version="1.0"?>
+<!-- Copyright (C) 2026 356C LLC -->
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Print status panel content, shared by the landscape and portrait panels:
+     the job tile and the printer tile, then the strip across the bottom.
+     PrintStatusLayoutFitter measures overlay_content and publishes
+     ps_arrangement (0 side by side, 1 job tile above printer tile, split
+     236:196 as decide_print_status_tile_layout() splits it).
+     The job tile is the preview card while printing; during pre-print the
+     start-sequence checklist covers it. Stacked tiles with a lane tray
+     (ps_lane_tray 2) give it the height the fitter decides (ps_lane_tray_h)
+     under the strip, and the inline Tune section (ps_tune_h) below it: the
+     printer tile then stands at ps_printer_tile_h and the job tile takes the
+     rest. -->
+<component>
+  <styles>
+    <style name="tiles_side" layout="flex" flex_flow="row"/>
+    <style name="tiles_stacked" layout="flex" flex_flow="column"/>
+    <style name="job_side" flex_grow="1"/>
+    <style name="job_stacked" flex_grow="236"/>
+    <style name="printer_side" flex_grow="1"/>
+    <style name="printer_stacked" flex_grow="196"/>
+  </styles>
+  <view extends="lv_obj"
+        width="100%" height="100%" style_pad_all="0" style_bg_opa="0" style_border_width="0" flex_flow="column"
+        style_pad_gap="#space_md" scrollable="false">
+    <lv_obj name="ps_tiles"
+            width="100%" flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0"
+            style_pad_gap="#space_md" scrollable="false">
+      <bind_style_if_eq name="tiles_side" subject="ps_arrangement" ref_value="0"/>
+      <bind_style_if_eq name="tiles_stacked" subject="ps_arrangement" ref_value="1"/>
+      <lv_obj name="ps_job_tile"
+              width="100%" height="100%" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false">
+        <bind_style_if_eq name="job_side" subject="ps_arrangement" ref_value="0"/>
+        <bind_style_if_eq name="job_stacked" subject="ps_arrangement" ref_value="1"/>
+        <print_status_preview_card width="100%" height="100%"/>
+        <print_status_job_checklist name="ps_job_checklist" ignore_layout="true">
+          <bind_flag_if_eq subject="preparing_visible" flag="hidden" ref_value="0"/>
+        </print_status_job_checklist>
+      </lv_obj>
+      <print_status_printer_tile name="ps_printer_tile" width="100%">
+        <bind_style_prop prop="height" subject="ps_printer_tile_h"/>
+        <bind_style_if_eq name="printer_side" subject="ps_arrangement" ref_value="0"/>
+        <bind_style_if name="printer_stacked" cond="ps_arrangement eq 1 and ps_lane_tray ne 2 and ps_tune_h eq 0"/>
+      </print_status_printer_tile>
+    </lv_obj>
+    <!-- The printer tile's chips in one row under both tiles (ps_callout_mode 6,
+         RowBelow), offered in portrait at micro and tiny: PrintStatusTiles moves
+         the chips in, places them and sets its height to the tallest chip the
+         row budgets for. -->
+    <lv_obj name="ps_chip_row"
+            width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false"
+            hidden="true">
+      <bind_flag_if_not_eq subject="ps_callout_mode" flag="hidden" ref_value="6"/>
+    </lv_obj>
+    <print_status_strip name="ps_strip"/>
+    <print_status_lane_tray name="ps_lane_tray" width="100%" hidden="true">
+      <bind_style_prop prop="height" subject="ps_lane_tray_h"/>
+      <bind_flag_if_not_eq subject="ps_lane_tray" flag="hidden" ref_value="2"/>
+    </print_status_lane_tray>
+    <!-- A tall stacked screen shows the Tune section under the strip, at its
+         content height, when the fitter finds the tiles room above it
+         (ps_tune_h; 0 hides it). The section is built only on stacked tiles
+         during a print (ps_tune_build), and measured hidden before it shows;
+         side by side never builds it. Its own container: a rebuilt <if> body
+         lands last. -->
+    <lv_obj name="ps_tune_slot"
+            width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false"
+            hidden="true">
+      <bind_flag_if cond="ps_tune_h eq 0 or ps_tune_build eq 0" flag="hidden"/>
+      <if cond="ps_tune_build eq 1">
+        <print_status_tune name="ps_tune"
+                           width="100%" height="content" indicator_hidden="true" help_hidden_cond="ui_is_portrait ge 0"/>
+      </if>
+    </lv_obj>
+  </view>
+</component>

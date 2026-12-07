@@ -1,11 +1,12 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_format_utils.h"
 #include "ui_utils.h"
 
 #include "../lvgl_test_fixture.h"
 #include "../ui_test_utils.h"
+#include "display_format.h"
+#include "system_settings_manager.h"
 #include "theme_manager.h"
 
 #include <cstring>
@@ -13,15 +14,14 @@
 #include "../catch_amalgamated.hpp"
 
 using Catch::Approx;
-using helix::ui::format_filament_weight;
-using helix::ui::format_file_size;
-using helix::ui::format_modified_date;
-using helix::ui::format_print_time;
-using helix::ui::format_relative_time;
+using helix::display_format::format_filament_weight;
+using helix::display_format::format_file_size;
+using helix::display_format::format_modified_date;
+using helix::display_format::format_print_time;
+using helix::display_format::format_relative_time;
+using helix::display_format::format_uptime;
 
-// ============================================================================
 // format_print_time() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: format_print_time - minutes only", "[ui_utils][format]") {
     REQUIRE(format_print_time(0) == "0 min");
@@ -64,9 +64,7 @@ TEST_CASE("UI Utils: format_print_time - edge cases", "[ui_utils][format][edge]"
     }
 }
 
-// ============================================================================
 // format_filament_weight() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: format_filament_weight - less than 1 gram", "[ui_utils][format]") {
     REQUIRE(format_filament_weight(0.0f) == "0.0 g");
@@ -103,9 +101,7 @@ TEST_CASE("UI Utils: format_filament_weight - edge cases", "[ui_utils][format][e
     }
 }
 
-// ============================================================================
 // format_file_size() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: format_file_size - bytes", "[ui_utils][format]") {
     REQUIRE(format_file_size(0) == "0 B");
@@ -150,9 +146,7 @@ TEST_CASE("UI Utils: format_file_size - edge cases", "[ui_utils][format][edge]")
     }
 }
 
-// ============================================================================
 // format_modified_date() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: format_modified_date - valid timestamps", "[ui_utils][format]") {
     // January 15, 2025 14:30:00
@@ -179,9 +173,7 @@ TEST_CASE("UI Utils: format_modified_date - edge cases", "[ui_utils][format][edg
     }
 }
 
-// ============================================================================
 // format_relative_time() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: format_relative_time", "[ui_utils][format][i18n]") {
     SECTION("Just now - under 1 minute") {
@@ -210,34 +202,54 @@ TEST_CASE("UI Utils: format_relative_time", "[ui_utils][format][i18n]") {
     }
 }
 
-// ============================================================================
+// format_uptime() Tests
+
+TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: format_uptime", "[ui_utils][format][i18n][1939]") {
+    struct RestoreEnglish {
+        ~RestoreEnglish() {
+            helix::SystemSettingsManager::instance().set_language("en");
+        }
+    } restore_english;
+    helix::SystemSettingsManager::instance().set_language("en");
+
+    SECTION("English") {
+        CHECK(format_uptime(-1) == "Up: --");
+        CHECK(format_uptime(42 * 60) == "Up: 42m");
+        CHECK(format_uptime(3 * 3600 + 12 * 60) == "Up: 3h 12m");
+        CHECK(format_uptime(3 * 86400 + 14 * 3600 + 5 * 60) == "Up: 3d 14h");
+    }
+
+    SECTION("Translated") {
+        helix::SystemSettingsManager::instance().set_language("de");
+        CHECK(format_uptime(3 * 3600 + 12 * 60) == "Betriebszeit: 3 Std 12 Min");
+        CHECK(format_uptime(3 * 86400 + 14 * 3600) == "Betriebszeit: 3 Tg. 14 Std");
+    }
+}
+
 // ui_get_header_content_padding() Tests
-// ============================================================================
 
 // NOTE: ui_get_header_content_padding() returns theme_manager_get_spacing("space_lg"),
 // a responsive value the theme system scales per display breakpoint at theme init.
-// Responsiveness comes from the theme breakpoint, not a caller-supplied height — the
+// Responsiveness comes from the theme breakpoint, not a caller-supplied height: the
 // function takes no arguments.
 
 TEST_CASE("UI Utils: ui_get_header_content_padding - returns space_lg value",
           "[ui_utils][responsive]") {
     SECTION("Returns positive value") {
-        lv_coord_t padding = ui_get_header_content_padding();
+        int32_t padding = ui_get_header_content_padding();
         REQUIRE(padding > 0);
     }
 
     SECTION("Returns a valid space_lg value") {
         // space_lg at breakpoints: tiny=8, small=12, medium=16, large=20,
         // xlarge=24, xxlarge=32; fallback is 16 when the theme is uninitialized.
-        lv_coord_t padding = ui_get_header_content_padding();
+        int32_t padding = ui_get_header_content_padding();
         REQUIRE((padding == 8 || padding == 12 || padding == 16 || padding == 20 || padding == 24 ||
                  padding == 32));
     }
 }
 
-// ============================================================================
 // ui_get_responsive_header_height() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: ui_get_responsive_header_height - screen sizes", "[ui_utils][responsive]") {
     SECTION("Tiny screen (320px)") {
@@ -284,9 +296,7 @@ TEST_CASE("UI Utils: ui_get_responsive_header_height - boundary values",
     }
 }
 
-// ============================================================================
 // ui_brightness_to_lightbulb_icon() Tests
-// ============================================================================
 
 TEST_CASE("UI Utils: ui_brightness_to_lightbulb_icon - off state", "[ui_utils][led]") {
     REQUIRE(strcmp(ui_brightness_to_lightbulb_icon(0), "lightbulb_outline") == 0);
@@ -323,9 +333,7 @@ TEST_CASE("UI Utils: ui_brightness_to_lightbulb_icon - full brightness", "[ui_ut
     REQUIRE(strcmp(ui_brightness_to_lightbulb_icon(255), "lightbulb_on") == 0);
 }
 
-// ============================================================================
 // disable_widget_clicks_recursive() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "UI Utils: disable_widget_clicks_recursive - removes CLICKABLE from children",
@@ -335,13 +343,13 @@ TEST_CASE_METHOD(LVGLTestFixture,
     lv_obj_t* child2 = lv_obj_create(parent);
 
     // LVGL objects are clickable by default
-    REQUIRE(lv_obj_has_flag(child1, LV_OBJ_FLAG_CLICKABLE));
-    REQUIRE(lv_obj_has_flag(child2, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE(lv_obj_is_clickable(child1));
+    REQUIRE(lv_obj_is_clickable(child2));
 
     helix::ui::disable_widget_clicks_recursive(parent);
 
-    REQUIRE_FALSE(lv_obj_has_flag(child1, LV_OBJ_FLAG_CLICKABLE));
-    REQUIRE_FALSE(lv_obj_has_flag(child2, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE_FALSE(lv_obj_is_clickable(child1));
+    REQUIRE_FALSE(lv_obj_is_clickable(child2));
 }
 
 TEST_CASE_METHOD(LVGLTestFixture,
@@ -351,12 +359,12 @@ TEST_CASE_METHOD(LVGLTestFixture,
     lv_obj_t* child = lv_obj_create(root);
     lv_obj_t* grandchild = lv_obj_create(child);
 
-    REQUIRE(lv_obj_has_flag(grandchild, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE(lv_obj_is_clickable(grandchild));
 
     helix::ui::disable_widget_clicks_recursive(root);
 
-    REQUIRE_FALSE(lv_obj_has_flag(child, LV_OBJ_FLAG_CLICKABLE));
-    REQUIRE_FALSE(lv_obj_has_flag(grandchild, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE_FALSE(lv_obj_is_clickable(child));
+    REQUIRE_FALSE(lv_obj_is_clickable(grandchild));
 }
 
 TEST_CASE_METHOD(LVGLTestFixture,
@@ -365,12 +373,12 @@ TEST_CASE_METHOD(LVGLTestFixture,
     lv_obj_t* parent = lv_obj_create(test_screen());
     lv_obj_create(parent); // child
 
-    REQUIRE(lv_obj_has_flag(parent, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE(lv_obj_is_clickable(parent));
 
     helix::ui::disable_widget_clicks_recursive(parent);
 
-    // Parent itself should NOT have CLICKABLE removed — only descendants
-    REQUIRE(lv_obj_has_flag(parent, LV_OBJ_FLAG_CLICKABLE));
+    // Parent itself should NOT have CLICKABLE removed, only descendants
+    REQUIRE(lv_obj_is_clickable(parent));
 }
 
 TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: disable_widget_clicks_recursive - null is safe",
@@ -383,12 +391,10 @@ TEST_CASE_METHOD(LVGLTestFixture,
                  "[ui_utils][widget_flags][edge]") {
     lv_obj_t* parent = lv_obj_create(test_screen());
     helix::ui::disable_widget_clicks_recursive(parent); // Should not crash
-    REQUIRE(lv_obj_has_flag(parent, LV_OBJ_FLAG_CLICKABLE));
+    REQUIRE(lv_obj_is_clickable(parent));
 }
 
-// ============================================================================
 // clear_pressed_state_recursive() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "UI Utils: clear_pressed_state_recursive - clears PRESSED from tree",
@@ -431,14 +437,12 @@ TEST_CASE_METHOD(LVGLTestFixture,
                  "UI Utils: clear_pressed_state_recursive - no PRESSED state is no-op",
                  "[ui_utils][widget_flags][edge]") {
     lv_obj_t* obj = lv_obj_create(test_screen());
-    // Not pressed — should be a no-op
+    // Not pressed: should be a no-op
     helix::ui::clear_pressed_state_recursive(obj);
     REQUIRE_FALSE(lv_obj_has_state(obj, LV_STATE_PRESSED));
 }
 
-// ============================================================================
 // has_sane_parent_chain() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: has_sane_parent_chain - null is sane",
                  "[ui_utils][parent_chain]") {
@@ -473,33 +477,26 @@ TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: has_sane_parent_chain - deep-but-bo
 
 TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: has_sane_parent_chain - cycle returns false",
                  "[ui_utils][parent_chain][edge]") {
-    // Simulate the v0.99.35 bug: construct an obj whose parent pointer forms a
-    // cycle. We can't reach this state through normal LVGL APIs (lv_obj_set_parent
-    // rejects self-as-parent), so we poke obj->parent directly. This mirrors the
-    // real-world UAF / memory-reuse case that produced the SonicPad hang.
+    // An obj whose parent pointer forms a cycle, as a use-after-free or memory
+    // reuse produces. LVGL's public API cannot reach this state (lv_obj_set_parent
+    // rejects self-as-parent), so the test writes obj->parent directly: lv_obj_t is
+    // a private struct, so a reinterpret_cast to a mirror of its leading fields is
+    // the only route. That is UB, but acceptable for this test.
     lv_obj_t* a = lv_obj_create(test_screen());
     lv_obj_t* b = lv_obj_create(a);
-    // Force b->parent = a and a->parent = b (cycle of length 2)
-    // lv_obj_t is a private struct; use lv_obj_private.h-style access via the
-    // shim of reparenting through the API isn't possible, so we write directly.
-    // Offset of `parent` in lv_obj_t is 4 on 32-bit / 8 on 64-bit — use the
-    // field name via a reinterpret cast is UB but acceptable for this test.
-    // Simpler: lv_obj_set_parent cannot create cycles, so manually corrupt.
     struct LvObjPublic {
         void* class_p;
         lv_obj_t* parent;
     };
     reinterpret_cast<LvObjPublic*>(a)->parent = b;
-    // Now a->parent = b, b->parent = a → cycle.
+    // Now a->parent = b and b->parent = a: a cycle of length 2.
     REQUIRE_FALSE(helix::ui::has_sane_parent_chain(a));
     REQUIRE_FALSE(helix::ui::has_sane_parent_chain(b));
     // Restore before teardown so LVGL cleanup doesn't spin.
     reinterpret_cast<LvObjPublic*>(a)->parent = test_screen();
 }
 
-// ============================================================================
 // is_on_active_screen() Tests (#1001 trigger guard)
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: is_on_active_screen - null is false",
                  "[ui_utils][active_screen]") {
@@ -518,7 +515,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: is_on_active_screen - widget on act
 TEST_CASE_METHOD(LVGLTestFixture,
                  "UI Utils: is_on_active_screen - condemned widget on layer_top is false",
                  "[ui_utils][active_screen][edge]") {
-    // Reproduces the #1001 teardown state: safe_clean_children() reparents a
+    // The #1001 teardown state: safe_clean_children() reparents a
     // condemned subtree onto lv_layer_top() before async deletion. A widget rooted
     // at a layer (not the active screen) must read as "not on the active screen" so
     // PrintStatusWidget::reset_print_card_to_idle() skips the relayout that crashed.
@@ -566,4 +563,61 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(lv_obj_get_child_count(container) == 0);
 
     lv_display_remove_event_cb_with_user_data(disp, count_layout_pass, nullptr);
+}
+
+// store_until_deleted()
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "UI Utils: store_until_deleted clears the slot when the object dies",
+                 "[ui_utils][store_until_deleted]") {
+    lv_obj_t* slot = nullptr;
+    lv_obj_t* obj = lv_obj_create(test_screen());
+    helix::ui::store_until_deleted(&slot, obj);
+    CHECK(slot == obj);
+
+    lv_obj_delete(obj);
+    CHECK(slot == nullptr);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "UI Utils: store_until_deleted ignores the death of an object the slot has left",
+                 "[ui_utils][store_until_deleted]") {
+    lv_obj_t* slot = nullptr;
+    lv_obj_t* a = lv_obj_create(test_screen());
+    lv_obj_t* b = lv_obj_create(test_screen());
+    helix::ui::store_until_deleted(&slot, a);
+    helix::ui::store_until_deleted(&slot, b);
+
+    lv_obj_delete(a);
+    CHECK(slot == b);
+
+    lv_obj_delete(b);
+    CHECK(slot == nullptr);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: store_until_deleted registers one handler per object",
+                 "[ui_utils][store_until_deleted]") {
+    lv_obj_t* slot = nullptr;
+    lv_obj_t* obj = lv_obj_create(test_screen());
+    const uint32_t base = lv_obj_get_event_count(obj);
+
+    helix::ui::store_until_deleted(&slot, obj);
+    CHECK(lv_obj_get_event_count(obj) == base + 1);
+    helix::ui::store_until_deleted(&slot, obj);
+    CHECK(lv_obj_get_event_count(obj) == base + 1);
+
+    lv_obj_delete(obj);
+    CHECK(slot == nullptr);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "UI Utils: store_until_deleted with nullptr stores nullptr",
+                 "[ui_utils][store_until_deleted]") {
+    lv_obj_t* slot = nullptr;
+    lv_obj_t* obj = lv_obj_create(test_screen());
+    helix::ui::store_until_deleted(&slot, obj);
+    helix::ui::store_until_deleted(&slot, nullptr);
+    CHECK(slot == nullptr);
+
+    lv_obj_delete(obj);
+    CHECK(slot == nullptr);
 }

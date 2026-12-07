@@ -2,12 +2,16 @@
 
 #include "led/led_controller.h"
 
-#include "ui_update_queue.h"
-
 #include "app_globals.h"
 #include "color_utils.h"
 #include "config.h"
+#include "core/observer_factory.h"
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
+#include "core/text_io.h"
+#include "core/update_queue.h"
 #include "device_display_name.h"
+#include "hardware_object_table.h"
 #include "helix/xml/scoped_subject_registry.h"
 #include "i_moonraker_api.h"
 #include "i_moonraker_client.h"
@@ -17,12 +21,10 @@
 #include "led/led_device_page.h"
 #include "led_wled_json.h"
 #include "moonraker_error.h"
-#include "observer_factory.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
-#include "static_subject_registry.h"
+#include "rest_response.h"
 #include "status_dispatch.h"
-#include "text_io.h"
 
 #include <spdlog/spdlog.h>
 
@@ -51,7 +53,7 @@ uint32_t parse_json_color(const nlohmann::json& j, uint32_t default_val) {
 helix::led::LedStripInfo macro_device_info(const helix::led::LedMacroInfo& macro) {
     helix::led::LedStripInfo info;
     info.name = macro.display_name;
-    info.id = helix::led::MACRO_STRIP_PREFIX + macro.display_name;
+    info.id = helix::led::kMacroStripPrefix + macro.display_name;
     info.backend = helix::led::LedBackendType::MACRO;
     info.supports_color = false;
     info.supports_white = false;
@@ -62,9 +64,7 @@ helix::led::LedStripInfo macro_device_info(const helix::led::LedMacroInfo& macro
 
 namespace helix::led {
 
-// ============================================================================
 // LedController
-// ============================================================================
 
 LedController& LedController::instance() {
     static LedController s_instance;
@@ -85,11 +85,11 @@ void LedController::init(IMoonrakerAPI* api, IMoonrakerClient* client) {
     // Initialize subjects for UI binding (idempotent).
     // led_controllable is registered globally so XML can bind it by name.
     if (!version_subject_initialized_) {
-        lv_subject_init_int(&led_config_version_, 0);
-        lv_subject_init_int(&led_controllable_, 0);
-        lv_subject_init_int(&led_has_devices_, 0);
-        lv_subject_init_int(&led_command_in_flight_, 0);
-        lv_subject_init_int(&led_state_version_, 0);
+        led_config_version_.init_int(0);
+        led_controllable_.init_int(0);
+        led_has_devices_.init_int(0);
+        led_command_in_flight_.init_int(0);
+        led_state_version_.init_int(0);
         helix::xml::register_subject_in_current_scope("led_controllable", &led_controllable_);
         helix::xml::register_subject_in_current_scope("led_has_devices", &led_has_devices_);
         helix::xml::register_subject_in_current_scope("led_command_in_flight",
@@ -194,6 +194,7 @@ void LedController::deinit() {
     // and shutdown — a rediscovery re-runs init() alone and must NOT re-arm it.
     startup_preference_applied_ = false;
     wled_discovery_pending_ = false;
+    lights_disabled_ = false;
 
     spdlog::info("[LedController] Deinitialized");
 }
@@ -234,9 +235,10 @@ void LedController::discover_from_hardware(const helix::PrinterDiscovery& hardwa
     // Populate native backend from discovered LEDs
     for (const auto& led_id : hardware.leds()) {
         // Check if this is an output_pin (not a native LED strip)
-        if (led_id.rfind("output_pin ", 0) == 0) {
+        const auto led_class = helix::hw::classify_object(led_id);
+        if (led_class.kind == helix::hw::ObjectKind::OutputPinLed) {
             LedStripInfo pin;
-            const std::string display = helix::prettify_name(led_id.substr(11));
+            const std::string display = helix::prettify_name(led_class.instance);
             pin.name = display;
             pin.id = led_id;
             pin.backend = LedBackendType::OUTPUT_PIN;
@@ -259,16 +261,18 @@ void LedController::discover_from_hardware(const helix::PrinterDiscovery& hardwa
 
         // The display name is the object name without its type prefix
         std::string raw_name;
-        if (led_id.rfind("neopixel ", 0) == 0) {
-            raw_name = led_id.substr(9);
+        const bool named =
+            led_class.kind == helix::hw::ObjectKind::Led && !led_class.instance.empty();
+        if (named && led_class.chip == helix::hw::kLedChipNeopixel) {
+            raw_name = led_class.instance;
             strip.supports_color = true; // Addressable: RGB(W); no rgb pins in configfile
             strip.supports_white = true; // Until its color_order is read
-        } else if (led_id.rfind("dotstar ", 0) == 0) {
-            raw_name = led_id.substr(8);
+        } else if (named && led_class.chip == helix::hw::kLedChipDotstar) {
+            raw_name = led_class.instance;
             strip.supports_color = true; // Addressable RGB; no rgb pins in configfile
             strip.supports_white = false;
-        } else if (led_id.rfind("led ", 0) == 0) {
-            raw_name = led_id.substr(4);
+        } else if (named) {
+            raw_name = led_class.instance;
             // Generic [led]: white-only until the configfile parse proves RGB pins
             // exist (update_pin_config sets both flags from the pins present).
             strip.supports_white = true;
@@ -346,7 +350,7 @@ void LedController::migrate_legacy_selection() {
     if (legacy_selection_.empty()) {
         return;
     }
-    const nlohmann::json* existing = cfg->try_get_json(cfg->df() + AUTO_STATE_STRIPS_PATH);
+    const nlohmann::json* existing = cfg->try_get_json(cfg->df() + kAutoStateStripsPath);
     if (existing != nullptr && existing->is_array()) {
         return;
     }
@@ -381,7 +385,7 @@ void LedController::discover_wled_strips() {
                 [self = data->self, gen = data->gen]() { self->settle_wled_discovery(gen); });
             delete data;
         },
-        WLED_DISCOVERY_TIMEOUT_MS,
+        kWledDiscoveryTimeoutMs,
         new Timeout{lifetime_.token(), this, gen}); // TIMER_DTOR_OK: LifetimeToken-guarded one-shot
     lv_timer_set_repeat_count(timer, 1);
 
@@ -410,8 +414,9 @@ void LedController::discover_wled_strips() {
 
                     // Use strip name from response data, or fall back to key
                     std::string raw_name;
-                    if (it.value().is_object() && it.value().contains("strip")) {
-                        raw_name = helix::json_util::as_string(it.value()["strip"], it.key());
+                    if (const json* strip_name =
+                            helix::json_util::find_member(it.value(), "strip")) {
+                        raw_name = helix::json_util::as_string(*strip_name, it.key());
                     } else {
                         raw_name = it.key();
                     }
@@ -471,12 +476,9 @@ void LedController::apply_configfile(const nlohmann::json& configfile_config) {
     if (configfile_config.is_object()) {
         for (auto it = configfile_config.begin(); it != configfile_config.end(); ++it) {
             const std::string& key = it.key();
-            for (const char* prefix :
-                 {"led ", "led_effect ", "neopixel", "dotstar", "output_pin "}) {
-                if (key.rfind(prefix, 0) == 0) {
-                    configfile_config_[key] = it.value();
-                    break;
-                }
+            const auto kind = helix::hw::classify_section(key, it.value()).kind;
+            if (helix::hw::is_led(kind) || kind == helix::hw::ObjectKind::LedEffect) {
+                configfile_config_[key] = it.value();
             }
         }
     }
@@ -507,11 +509,12 @@ void LedController::update_effect_targets(const nlohmann::json& configfile_confi
             continue;
         }
 
-        if (!it.value().is_object() || !it.value().contains("leds")) {
+        const nlohmann::json* leds_field = helix::json_util::find_member(it.value(), "leds");
+        if (!leds_field) {
             continue;
         }
 
-        const auto& leds_val = it.value()["leds"];
+        const auto& leds_val = *leds_field;
         std::string leds_str;
         if (leds_val.is_string()) {
             leds_str = leds_val.get<std::string>();
@@ -559,15 +562,16 @@ void LedController::update_output_pin_config(const nlohmann::json& configfile_co
     }
 
     for (const auto& pin : output_pin_.pins()) {
-        if (!configfile_config.contains(pin.id)) {
+        const nlohmann::json* pin_cfg =
+            helix::json_util::find_member(configfile_config, pin.id.c_str());
+        if (!pin_cfg) {
             continue;
         }
         // Klipper's output_pin reads `pwm` as getboolean('pwm', False): a section
         // with no pwm line is a digital pin.
-        const auto& pin_cfg = configfile_config[pin.id];
         bool is_pwm = false;
-        if (pin_cfg.is_object() && pin_cfg.contains("pwm")) {
-            const auto& pwm_val = pin_cfg["pwm"];
+        if (const nlohmann::json* pwm = helix::json_util::find_member(*pin_cfg, "pwm")) {
+            const auto& pwm_val = *pwm;
             if (pwm_val.is_boolean()) {
                 is_pwm = pwm_val.get<bool>();
             } else if (pwm_val.is_string()) {
@@ -589,9 +593,7 @@ void LedController::update_led_pin_config(const nlohmann::json& configfile_confi
     native_.update_pin_config(configfile_config);
 }
 
-// ============================================================================
 // NativeBackend
-// ============================================================================
 
 namespace {
 
@@ -610,7 +612,7 @@ bool require_api(const IMoonrakerAPI* api, const char* call, const std::string& 
 }
 
 /// The MoonrakerError adapter every backend hands the API.
-std::function<void(const MoonrakerError&)>
+helix::SharedCallback<void(const MoonrakerError&)>
 forward_error(const NativeBackend::ErrorCallback& on_error) {
     return [on_error](const MoonrakerError& err) {
         if (on_error) {
@@ -659,8 +661,12 @@ void NativeBackend::update_pin_config(const nlohmann::json& config_section) {
         // Addressable strips name no channel pins: a neopixel has W where its
         // color_order says so (Klipper's default is GRB, and a chain may list one
         // order per LED), and a dotstar never has W.
-        const bool neopixel = strip.id.rfind("neopixel ", 0) == 0;
-        if (neopixel || strip.id.rfind("dotstar ", 0) == 0) {
+        const auto strip_class = helix::hw::classify_object(strip.id);
+        const bool addressable = strip_class.kind == helix::hw::ObjectKind::Led &&
+                                 strip_class.chip != helix::hw::kLedChipGeneric &&
+                                 !strip_class.instance.empty();
+        const bool neopixel = addressable && strip_class.chip == helix::hw::kLedChipNeopixel;
+        if (addressable) {
             strip.supports_color = true;
             strip.supports_white = neopixel && color_order_has_white(led_cfg);
             strip.pin_config_known = true;
@@ -669,10 +675,14 @@ void NativeBackend::update_pin_config(const nlohmann::json& config_section) {
             continue;
         }
 
-        bool has_red = led_cfg.contains("red_pin") && !led_cfg["red_pin"].is_null();
-        bool has_green = led_cfg.contains("green_pin") && !led_cfg["green_pin"].is_null();
-        bool has_blue = led_cfg.contains("blue_pin") && !led_cfg["blue_pin"].is_null();
-        bool has_white = led_cfg.contains("white_pin") && !led_cfg["white_pin"].is_null();
+        const auto has_pin = [&led_cfg](const char* key) {
+            const nlohmann::json* pin = helix::json_util::find_member(led_cfg, key);
+            return pin && !pin->is_null();
+        };
+        bool has_red = has_pin("red_pin");
+        bool has_green = has_pin("green_pin");
+        bool has_blue = has_pin("blue_pin");
+        bool has_white = has_pin("white_pin");
 
         if (has_red || has_green || has_blue || has_white) {
             strip.has_red_pin = has_red;
@@ -775,7 +785,7 @@ void NativeBackend::StripColor::decompose(uint32_t& base_color, int& brightness_
 bool NativeBackend::update_from_status(const nlohmann::json& status) {
     bool carried = false;
     // Non-const iteration: the RGBW capability fix-up below patches the very
-    // strip the loop is holding (it used to re-scan strips_ to find it again).
+    // strip the loop is holding.
     for (auto& strip : strips_) {
         if (!status.contains(strip.id))
             continue;
@@ -820,9 +830,7 @@ bool NativeBackend::has_strip_color(const std::string& strip_id) const {
     return strip_colors_.count(strip_id) > 0;
 }
 
-// ============================================================================
 // LedEffectBackend
-// ============================================================================
 
 void LedEffectBackend::add_effect(const LedEffectInfo& effect) {
     effects_.push_back(effect);
@@ -848,14 +856,16 @@ void LedEffectBackend::set_effect_targets(const std::string& effect_name,
 bool LedEffectBackend::update_from_status(const nlohmann::json& status) {
     bool carried = false;
     for (auto& effect : effects_) {
-        if (!status.contains(effect.name))
+        const nlohmann::json* effect_data =
+            helix::json_util::find_member(status, effect.name.c_str());
+        if (!effect_data)
             continue;
 
-        const auto& effect_data = status[effect.name];
-        if (!effect_data.is_object() || !effect_data.contains("enabled"))
+        const nlohmann::json* enabled = helix::json_util::find_member(*effect_data, "enabled");
+        if (!enabled)
             continue;
 
-        const bool new_enabled = helix::json_util::as_bool(effect_data["enabled"], effect.enabled);
+        const bool new_enabled = helix::json_util::as_bool(*enabled, effect.enabled);
         carried = true;
         if (new_enabled != effect.enabled) {
             spdlog::debug("[LedEffectBackend] Effect '{}' enabled: {} -> {}", effect.name,
@@ -1026,9 +1036,7 @@ std::string LedEffectBackend::display_name_for_effect(const std::string& config_
     return helix::prettify_name(raw);
 }
 
-// ============================================================================
 // WledBackend
-// ============================================================================
 
 void WledBackend::add_strip(const LedStripInfo& strip) {
     strips_.push_back(strip);
@@ -1104,7 +1112,7 @@ bool WledBackend::has_strip_state(const std::string& strip_id) const {
     return strip_states_.count(strip_id) > 0;
 }
 
-void WledBackend::poll_status(std::function<void()> on_complete) {
+void WledBackend::poll_status(helix::SharedCallback<void()> on_complete) {
     if (!api_) {
         spdlog::debug("[WledBackend] poll_status: no API available");
         if (on_complete)
@@ -1124,10 +1132,11 @@ void WledBackend::poll_status(std::function<void()> on_complete) {
                         auto& val = it.value();
                         if (val.is_object()) {
                             // Parse status field: "on"/"off" or boolean "state"
-                            if (val.contains("status")) {
-                                state.is_on = helix::json_util::as_string(val["status"]) == "on";
-                            } else if (val.contains("state")) {
-                                state.is_on = helix::json_util::as_bool(val["state"]);
+                            if (const json* status = helix::json_util::find_member(val, "status")) {
+                                state.is_on = helix::json_util::as_string(*status) == "on";
+                            } else if (const json* on_state =
+                                           helix::json_util::find_member(val, "state")) {
+                                state.is_on = helix::json_util::as_bool(*on_state);
                             }
                             state.brightness = helix::json_util::safe_int(val, "brightness", 255);
                             state.active_preset = helix::json_util::safe_int(val, "preset", -1);
@@ -1146,9 +1155,7 @@ void WledBackend::poll_status(std::function<void()> on_complete) {
         }));
 }
 
-// ============================================================================
 // MacroBackend
-// ============================================================================
 
 void MacroBackend::add_macro(const LedMacroInfo& macro) {
     if (macro.display_name.empty()) {
@@ -1235,9 +1242,7 @@ bool MacroBackend::has_known_state(const std::string& macro_name) const {
     return false;
 }
 
-// ============================================================================
 // OutputPinBackend
-// ============================================================================
 
 void OutputPinBackend::add_pin(const LedStripInfo& pin) {
     pins_.push_back(pin);
@@ -1309,11 +1314,11 @@ void OutputPinBackend::set_brightness(const std::string& pin_id, int brightness_
 bool OutputPinBackend::update_from_status(const nlohmann::json& status) {
     bool carried = false;
     for (const auto& pin : pins_) {
-        if (!status.contains(pin.id))
+        const nlohmann::json* pin_status = helix::json_util::find_member(status, pin.id.c_str());
+        if (!pin_status)
             continue;
-        const auto& pin_status = status[pin.id];
-        if (pin_status.contains("value") && pin_status["value"].is_number()) {
-            pin_values_[pin.id] = pin_status["value"].get<double>();
+        if (auto value = helix::json_util::read_field<double>(*pin_status, "value")) {
+            pin_values_[pin.id] = *value;
             carried = true;
         }
     }
@@ -1344,9 +1349,7 @@ void OutputPinBackend::set_pin_pwm(const std::string& pin_id, bool is_pwm) {
     }
 }
 
-// ============================================================================
 // LedController config persistence
-// ============================================================================
 
 void LedController::load_config() {
     auto* cfg = Config::get_instance();
@@ -1436,8 +1439,8 @@ void LedController::load_config() {
             }
 
             // Parse presets (new format: macro-only) or legacy (name+macro pairs / custom_actions)
-            if (m.contains("presets") && m["presets"].is_array()) {
-                for (const auto& p : m["presets"]) {
+            if (const nlohmann::json* presets = helix::json_util::find_array(m, "presets")) {
+                for (const auto& p : *presets) {
                     if (p.is_object()) {
                         // Handle both old {name, macro} and new {macro} formats
                         auto macro_val = helix::json_util::safe_string(p, "macro");
@@ -1452,9 +1455,10 @@ void LedController::load_config() {
                 if (!info.presets.empty() && type_str.empty()) {
                     info.type = MacroLedType::PRESET;
                 }
-            } else if (m.contains("custom_actions") && m["custom_actions"].is_array()) {
+            } else if (const nlohmann::json* custom_actions =
+                           helix::json_util::find_array(m, "custom_actions")) {
                 // Legacy format: custom_actions -> presets
-                for (const auto& a : m["custom_actions"]) {
+                for (const auto& a : *custom_actions) {
                     if (a.is_object()) {
                         auto macro_val = helix::json_util::safe_string(a, "macro");
                         if (!macro_val.empty()) {
@@ -1485,7 +1489,7 @@ void LedController::load_config() {
     // match them: an unprefixed macro name gains "macro:", a deleted macro drops.
     for (auto& s : legacy_selection_) {
         if (!is_macro_strip_id(s) && find_macro(configured_macros_, s) != nullptr) {
-            s = MACRO_STRIP_PREFIX + s;
+            s = kMacroStripPrefix + s;
         }
     }
     legacy_selection_.erase(std::remove_if(legacy_selection_.begin(), legacy_selection_.end(),
@@ -1835,7 +1839,7 @@ void LedController::update_from_status(const nlohmann::json& status) {
     }
 }
 
-void LedController::refresh_wled_state(std::function<void()> on_done) {
+void LedController::refresh_wled_state(helix::SharedCallback<void()> on_done) {
     auto tok = lifetime_.token();
     wled_.poll_status([this, tok, on_done]() {
         tok.defer("LedController::wled_state", [this, on_done]() {
@@ -1866,7 +1870,8 @@ std::vector<std::string> LedController::switchable_ids() const {
 }
 
 std::string LedController::chamber_light() const {
-    return resolve_chamber_light(all_selectable_strips(), first_available_strip());
+    return resolve_chamber_light(all_selectable_strips(), first_available_strip(),
+                                 LedAutoState::instance().strips());
 }
 
 bool chamber_light_on() {
@@ -1950,7 +1955,7 @@ std::string LedController::first_available_strip() const {
     // "macro:" ID that backend_for_strip resolves to nothing)
     for (const auto& macro : configured_macros_) {
         if (macro.type != MacroLedType::PRESET && !macro.display_name.empty()) {
-            return MACRO_STRIP_PREFIX + macro.display_name;
+            return kMacroStripPrefix + macro.display_name;
         }
     }
 
@@ -1982,11 +1987,12 @@ void LedController::query_led_state() {
 }
 
 void LedController::apply_query_response(const nlohmann::json& response) {
-    if (!response.contains("result") || !response["result"].contains("status")) {
+    const nlohmann::json* status_field = helix::json_util::find_path(response, "result", "status");
+    if (!status_field) {
         spdlog::warn("[LedController] query_led_state: no result/status in response");
         return;
     }
-    const auto& status = response["result"]["status"];
+    const auto& status = *status_field;
     spdlog::debug("[LedController] query_led_state: got {}",
                   helix::json_util::safe_dump(status).substr(0, 200));
     helix::ui::queue_update("LedController::query_led_state",
@@ -2052,8 +2058,8 @@ void LedController::apply_startup_preference(const std::vector<std::string>& tar
     // The startup opportunity for this printer session is now spent, whether or not
     // the preference is enabled. This runs from the discovery-complete handler, and
     // notify_klippy_ready re-triggers discovery unconditionally, so every
-    // FIRMWARE_RESTART / M112 / klippy crash used to switch the lights back on over
-    // the user's manual OFF. "At start" means at start.
+    // FIRMWARE_RESTART / M112 / klippy crash would otherwise switch the lights back on
+    // over the user's manual OFF. "At start" means at start.
     startup_preference_applied_ = true;
 
     if (!led_on_at_start_) {
@@ -2070,16 +2076,21 @@ void LedController::apply_startup_preference(const std::vector<std::string>& tar
     set_power(targets, true, /*silent=*/true);
 }
 
+void LedController::set_lights_disabled(bool disabled) {
+    lights_disabled_ = disabled;
+    publish_controllable_state();
+}
+
 void LedController::publish_controllable_state() {
     if (!version_subject_initialized_) {
         return;
     }
-    int desired = chamber_light().empty() ? 0 : 1;
+    int desired = (lights_disabled_ || chamber_light().empty()) ? 0 : 1;
     if (lv_subject_get_int(&led_controllable_) != desired) {
         lv_subject_set_int(&led_controllable_, desired);
         spdlog::debug("[LedController] led_controllable={}", desired);
     }
-    const int any = all_devices().empty() ? 0 : 1;
+    const int any = (lights_disabled_ || all_devices().empty()) ? 0 : 1;
     if (lv_subject_get_int(&led_has_devices_) != any) {
         lv_subject_set_int(&led_has_devices_, any);
         spdlog::debug("[LedController] led_has_devices={}", any);
@@ -2185,16 +2196,16 @@ void LedController::seed_auto_paired_macros() {
         used_names.insert(m.display_name);
     }
 
-    static constexpr const char* ON_SUFFIX = "_ON";
-    static constexpr size_t ON_SUFFIX_LEN = 3;
+    static constexpr const char* kOnSuffix = "_ON";
+    static constexpr size_t kOnSuffixLen = 3;
 
     bool added = false;
     for (const auto& on_macro : discovered_led_macros_) {
-        if (on_macro.size() <= ON_SUFFIX_LEN ||
-            on_macro.compare(on_macro.size() - ON_SUFFIX_LEN, ON_SUFFIX_LEN, ON_SUFFIX) != 0) {
+        if (on_macro.size() <= kOnSuffixLen ||
+            on_macro.compare(on_macro.size() - kOnSuffixLen, kOnSuffixLen, kOnSuffix) != 0) {
             continue;
         }
-        const std::string base = on_macro.substr(0, on_macro.size() - ON_SUFFIX_LEN);
+        const std::string base = on_macro.substr(0, on_macro.size() - kOnSuffixLen);
         const std::string off_macro = base + "_OFF";
         if (available.count(off_macro) == 0 || seeded.count(base) != 0 ||
             claimed.count(on_macro) != 0 || claimed.count(off_macro) != 0) {

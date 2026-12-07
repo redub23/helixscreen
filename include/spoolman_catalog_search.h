@@ -64,14 +64,61 @@ class SpoolmanCatalogSearch {
 namespace spoolman {
 
 /// @p hex uppercased without '#' when it is 6 or 8 hex digits (Spoolman's
-/// colour form, alpha last), else empty.
+/// color form, alpha last), else empty. An FF alpha is dropped: it says
+/// nothing a 6-digit color does not, and Spoolman's own UI writes neither.
 std::string normalize_color_hex(const std::string& hex);
 
-/// The first of @p filaments with @p material and the same colour, or nullptr.
-/// The one rule for "Spoolman already has this filament".
+/// @p csv (each entry RRGGBB or RRGGBBAA, '#' optional) with every entry's
+/// alpha set to helix::filament_alpha(@p translucent), in
+/// normalize_color_hex() form. Unparseable entries are dropped.
+std::string color_list_with_alpha(const std::string& csv, bool translucent);
+
+/// A filament's color in Spoolman's spelling, no '#': "FF0000", or with
+/// helix::kTranslucentFilamentAlpha appended ("FF000080") for a translucent one.
+std::string color_hex_for(uint32_t rgb, bool translucent);
+
+/// @p name trimmed, case-folded and with each whitespace run collapsed to
+/// one space: the form two filament names are compared in.
+std::string normalized_name(const std::string& name);
+
+/// The record in @p filaments that is exactly the one a save would file: the
+/// same stored material string, the same colour and the same name after
+/// normalized_name(). The one rule for reusing a Spoolman filament without
+/// asking; anything less exact is for the user to choose.
+///
+/// A multi-color filament (@p multi_color_hexes non-empty) matches on its
+/// color list and @p direction instead of one color: Spoolman keeps no
+/// color_hex for one.
 const FilamentInfo* find_matching_filament(const std::vector<FilamentInfo>& filaments,
-                                           const std::string& material,
-                                           const std::string& color_hex);
+                                           const std::string& material, const std::string& name,
+                                           const std::string& color_hex,
+                                           const std::string& multi_color_hexes = {},
+                                           const std::string& direction = {});
+
+/// @p csv's colors in Spoolman's spelling, "D4AF37,C0C0C0": each entry
+/// normalize_color_hex()'d (a translucent one keeps its alpha), unparseable ones
+/// dropped. Empty for fewer than two.
+std::string normalize_color_list(const std::string& csv);
+
+/// The name a new Spoolman filament is filed under: @p product (a catalog
+/// product name or the precise type, "ABS+" or "Silk PLA") then the colour,
+/// trimmed and joined by one space. Empty only when both are blank.
+std::string new_filament_name(const std::string& product, const std::string& color_name);
+
+/// What to call @p filament to the user: its name, or for a record with none
+/// its material and @p color_name ("ABS Gray").
+std::string filament_display_name(const FilamentInfo& filament, const std::string& color_name);
+
+/// Of @p filaments not already an exact match, the one that is most likely the
+/// same product: a material that records as @p material (filament::slicer_material()
+/// of both sides, so a record filed as "ABS+" still counts as ABS) and the
+/// nearest colour within FilamentMapper's colour tolerance. nullptr when none
+/// is near enough. Offered to the user, never taken silently. The record
+/// @p exclude_id, the one the spool already points at, is never offered:
+/// taking it would leave the spool where it is and drop the edit.
+const FilamentInfo* find_similar_filament(const std::vector<FilamentInfo>& filaments,
+                                          const std::string& material, const std::string& color_hex,
+                                          int exclude_id = 0);
 
 /// The filament in @p filaments that is this catalog product: vendor
 /// @p vendor_id, and the same name and material (case-insensitive, trimmed)

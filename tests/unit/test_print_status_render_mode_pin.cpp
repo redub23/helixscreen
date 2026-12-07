@@ -11,13 +11,12 @@
 #include "ui_gcode_viewer.h"
 #include "ui_nav_manager.h"
 #include "ui_panel_print_status.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/navigation_manager_test_access.h"
 #include "../test_helpers/print_status_panel_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "display_settings_manager.h"
 #include "runtime_config.h"
 
@@ -43,7 +42,7 @@ class RenderModePinFixture : public LVGLUITestFixture {
         unsetenv("HELIX_GCODE_MODE");
 
         home_widget_ = lv_obj_create(test_screen());
-        lv_obj_t* panels[UI_PANEL_COUNT] = {nullptr};
+        lv_obj_t* panels[kUiPanelCount] = {nullptr};
         panels[static_cast<int>(PanelId::Home)] = home_widget_;
         NavigationManager::instance().set_panels(panels);
     }
@@ -61,7 +60,7 @@ class RenderModePinFixture : public LVGLUITestFixture {
     }
 
     static void drain() {
-        helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// Open print status and return its G-code viewer.

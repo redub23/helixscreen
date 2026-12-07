@@ -16,9 +16,9 @@
 
 #include "../lvgl_test_fixture.h"
 #include "../test_fixtures.h"
-#include "ams_backend_mock.h"
 #include "ams_state.h"
-#include "src/ui/ui_filament_path_internal.h"
+#include "src/ui/filament/ui_filament_path_internal.h"
+#include "test_helpers/afc_wire.h"
 
 #include <memory>
 
@@ -28,11 +28,8 @@ using namespace helix;
 
 TEST_CASE_METHOD(XMLTestFixture, "AmsPanel open paints the filament path once",
                  "[ui_integration][ams][filament_path][render_once]") {
-    auto owned = std::make_unique<AmsBackendMock>(4);
-    owned->set_afc_mode(true);
-    REQUIRE(owned->start().success());
-    AmsState::instance().set_backend(std::move(owned));
     AmsState::instance().init_subjects(true);
+    helix::test::RegisteredAfc<> afc;
     AmsState::instance().sync_from_backend();
 
     // Built hidden, the way get_global_ams_panel() builds it before the push.
@@ -43,7 +40,7 @@ TEST_CASE_METHOD(XMLTestFixture, "AmsPanel open paints the filament path once",
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "ams_panel", nullptr));
     REQUIRE(panel_obj != nullptr);
     panel.setup(panel_obj, test_screen());
-    lv_obj_add_flag(panel_obj, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(panel_obj, true);
     process_lvgl(100);
 
     lv_obj_t* canvas = lv_obj_find_by_name(panel.get_panel(), "path_canvas");
@@ -53,7 +50,7 @@ TEST_CASE_METHOD(XMLTestFixture, "AmsPanel open paints the filament path once",
     CHECK(data->layers.render_count == 0);
 
     // The push shows it and activates it.
-    lv_obj_remove_flag(panel_obj, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(panel_obj, false);
     panel.on_activate();
     process_lvgl(200);
 
@@ -64,9 +61,36 @@ TEST_CASE_METHOD(XMLTestFixture, "AmsPanel open paints the filament path once",
     SECTION("a backend push that changes nothing paints nothing") {
         // What every path observer the panel holds does on each notification.
         ams_detail_setup_path_canvas(canvas, lv_obj_find_by_name(panel.get_panel(), "slot_grid"),
-                                     -1, false);
+                                     -1);
         process_lvgl(100);
         CHECK(data->layers.render_count == 1);
+    }
+
+    SECTION("a canvas that moves paints again where it stands") {
+        // Its picture is drawn at absolute screen coordinates.
+        lv_area_t before, after;
+        lv_obj_get_coords(canvas, &before);
+        lv_obj_set_style_margin_top(canvas, -12, LV_PART_MAIN);
+        lv_obj_update_layout(lv_obj_get_screen(canvas));
+        lv_refr_now(nullptr);
+        process_lvgl(200);
+        lv_obj_get_coords(canvas, &after);
+        REQUIRE(after.y1 != before.y1);
+        CHECK(data->layers.render_count == 2);
+    }
+
+    SECTION("a canvas pulled up over the unit draws all the way up") {
+        // Its container lets it draw above itself by the canvas's overhang and its pull.
+        lv_obj_t* container = lv_obj_get_parent(canvas);
+        const auto ext = [&] {
+            int32_t size = 0;
+            lv_obj_send_event(container, LV_EVENT_REFR_EXT_DRAW_SIZE, &size);
+            return size;
+        };
+        lv_obj_set_style_margin_top(canvas, 0, LV_PART_MAIN);
+        const int32_t flush = ext();
+        lv_obj_set_style_margin_top(canvas, -40, LV_PART_MAIN);
+        CHECK(ext() == flush + 40);
     }
 
     SECTION("a state change after the open still paints") {
@@ -94,7 +118,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "FilamentPath: a canvas shown with no state ch
                  "[filament_path][render_once]") {
     lv_obj_t* box = lv_obj_create(test_screen());
     lv_obj_set_size(box, 600, 400);
-    lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(box, true);
     lv_obj_t* path = ui_filament_path_canvas_create(box);
     REQUIRE(path != nullptr);
     lv_obj_set_size(path, 470, 294);
@@ -107,7 +131,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "FilamentPath: a canvas shown with no state ch
 
     // Shown by its parent; nothing about the path itself changes. A drawn
     // frame is what notices.
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(box, false);
     lv_refr_now(nullptr);
     process_lvgl(100);
     CHECK(data->layers.render_count == 1);
@@ -121,7 +145,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
                  "[filament_path][render_once]") {
     lv_obj_t* box = lv_obj_create(test_screen());
     lv_obj_set_size(box, 600, 400);
-    lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(box, true);
     lv_obj_t* path = ui_filament_path_canvas_create(box);
     REQUIRE(path != nullptr);
     lv_obj_set_size(path, 470, 294);
@@ -135,7 +159,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     process_lvgl(100);
     CHECK(data->layers.render_count == 0);
 
-    lv_obj_remove_flag(box, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(box, false);
     lv_refr_now(nullptr);
     process_lvgl(100);
     CHECK(data->layers.render_count == 1);

@@ -13,14 +13,13 @@
  * that), so the epoch defence never trips for it. The only protection for an
  * outside observer is the death token handed out by
  * PrinterState::get_subjects_lifetime(). An observer created without it calls
- * lv_observer_remove() on a freed node when the controller is destroyed, a
+ * lv_observer_delete() on a freed node when the controller is destroyed, a
  * double free of that node.
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_ui_test_fixture.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "plr_offer_controller.h"
 #include "printer_state.h"
 
@@ -43,7 +42,7 @@ class PlrOfferLifetimeFixture : public LVGLUITestFixture {
         auto& ps = get_printer_state();
         ps.init_subjects();
 
-        subject_ = ps.print_state().get_pl_env_valid_subject();
+        subject_ = ps.print_state().get_plr_snapshot_valid_subject();
         REQUIRE(subject_ != nullptr);
         baseline_observers_ = lv_ll_get_len(&subject_->subs_ll);
 
@@ -100,7 +99,7 @@ TEST_CASE_METHOD(
     CHECK(lv_ll_get_len(&subject_->subs_ll) == 0);
 
     // Destroying the controller resets its guards. With the death token the
-    // reset skips lv_observer_remove(); without it this is a double free of a
+    // reset skips lv_observer_delete(); without it this is a double free of a
     // node lv_subject_deinit() already freed.
     controller_release();
 

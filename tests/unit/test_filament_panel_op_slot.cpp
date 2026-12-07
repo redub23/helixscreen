@@ -13,30 +13,34 @@
  * with a real ToolState topology + a recording AMS backend injected into the real
  * AmsState singleton. It asserts WHICH slot argument reaches the backend.
  *
- * The bug this guards (single-source-of-truth fix): execute_load/execute_unload
- * used to read backend->get_system_info().current_slot and act on THAT, so on a
- * BoxTurtle where lane 4 (slot 3) was loaded to the toolhead but the dropdown
- * defaulted to T0, Load acted on the already-loaded lane 3 instead of the
- * selected lane 0. Both executors now call the private selected_op_slot() — the
- * same resolution the button gating uses — so the op can never diverge.
+ * execute_load/execute_unload must not act on backend->get_system_info()
+ * .current_slot: on a BoxTurtle where lane 4 (slot 3) is loaded to the
+ * toolhead but the chosen tool is T0, Load would act on the
+ * already-loaded lane 3 instead of the selected lane 0. Both executors call the
+ * private selected_op_slot(), the same resolution the button gating uses, so
+ * the op can never diverge.
  *
  * Mutation check: reverting execute_load() to dispatching on sys.current_slot
  * makes "BoxTurtle: Load follows the selected tool" FAIL (the backend is asked
  * for 3, not 0). If it still passes, the test does not reach the callsite.
  */
 
+#include "ui_modal.h"
 #include "ui_panel_filament.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/filament_panel_test_access.h"
 #include "../test_helpers/log_capture.h"
+#include "../test_helpers/modal_answer.h"
+#include "../test_helpers/scoped_shared_resource.h"
 #include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "ams_types.h"
 #include "config.h"
+#include "core/update_queue.h"
 #include "post_op_cooldown_manager.h"
 #include "printer_state.h"
+#include "safety_settings_manager.h"
 #include "tool_state.h"
 
 #include <lvgl.h>
@@ -129,6 +133,12 @@ class RecordingBackend : public helix::AmsBackendMock {
         }
         return info;
     }
+    /// AmsBackend::toolhead_filament_unaccounted(): filament at the nozzle that
+    /// no lane claims. nullopt = no observation, the base contract's default.
+    std::optional<bool> unaccounted_;
+    [[nodiscard]] std::optional<bool> toolhead_filament_unaccounted() const override {
+        return unaccounted_;
+    }
     [[nodiscard]] helix::BackendTraits traits() const override {
         helix::BackendTraits t = helix::AmsBackendMock::traits();
         t.filament_ops_self_home = self_homes_;
@@ -160,12 +170,20 @@ struct OpSlotHarness {
     RecordingBackend* mock = nullptr;
     std::unique_ptr<FilamentPanel> panel;
     lv_obj_t* root = nullptr;
+    /// Tests that change "Confirm tool changes" leave it as they found it.
+    bool saved_confirm =
+        helix::SafetySettingsManager::instance().get_tool_change_require_confirmation();
+
+    ToolTopology topology;
 
     OpSlotHarness(LVGLUITestFixture& f, const AmsSystemInfo& sys, int loaded_slot,
                   const ToolTopology& topo)
-        : fx(f) {
+        : fx(f), topology(topo) {
         // The panel wires observers on ToolState + AmsState in its ctor, so their
-        // subjects must exist first.
+        // subjects must exist first. ToolState starts empty: the topology below
+        // is the whole tool list, with no tools, mount report or topology left
+        // by an earlier case.
+        ToolState::instance().deinit_subjects();
         ToolState::instance().init_subjects(true);
         helix::AmsState::instance().init_subjects(true);
 
@@ -187,20 +205,25 @@ struct OpSlotHarness {
 
         // Flush deferred observer callbacks (active-tool sync, gating recompute).
         fx.process_lvgl(30);
-
-        // Ensure the dropdown carries every tool so a T3 selection is reachable
-        // (setup() already calls this, but the topology publish may have raced).
-        TA::populate_extruder_dropdown(*panel);
     }
 
+    /// The tool the panel works on. Several heads: aim the panel at it, as a
+    /// tap on its Operations card cell does. One head behind a hub: the panel has no
+    /// chooser and follows the lane the hub has in the head, so mount it.
     void select_tool(int idx) {
-        lv_obj_t* dd = TA::extruder_dropdown(*panel);
-        REQUIRE(dd != nullptr);
-        REQUIRE(lv_dropdown_get_option_count(dd) >= static_cast<uint32_t>(idx + 1));
-        lv_dropdown_set_selected(dd, static_cast<uint32_t>(idx));
+        if (ToolState::instance().has_multiple_toolheads()) {
+            TA::choose_target(idx);
+            return;
+        }
+        topology.active_tool = idx;
+        ToolState::instance().set_ams_topology(topology);
+        fx.process_lvgl(10);
     }
 
     ~OpSlotHarness() {
+        helix::SafetySettingsManager::instance().set_tool_change_require_confirmation(
+            saved_confirm);
+        ModalStack::instance().clear();
         if (root) {
             lv_obj_delete(root); // delete UI subtree while panel subjects live
         }
@@ -246,6 +269,14 @@ ToolTopology identity_topo() {
     return topo;
 }
 
+/// identity_topo() with a head per tool: the panel aims at a tool there, where
+/// one head behind a hub has no tool choice.
+ToolTopology head_per_tool_topo() {
+    ToolTopology topo = identity_topo();
+    topo.tool_extruder = {"extruder", "extruder1", "extruder2", "extruder3"};
+    return topo;
+}
+
 } // namespace
 
 // Drive print state through the REAL input. These panels and managers gate on
@@ -262,7 +293,7 @@ static void set_wire_state(helix::PrinterState& st, const char* wire) {
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "BoxTurtle: execute_load targets the SELECTED tool, not current_slot",
                  "[filament][op_slot][panel]") {
-    // Dropdown = T0 while lane 4 (slot 3) is loaded. Filament is seated, so this
+    // Chosen tool = T0 while lane 4 (slot 3) is loaded. Filament is seated, so this
     // is a swap, not a fresh load (plan_load's load-vs-swap rule) — but the
     // argument must still come from the SELECTED lane: change_tool(0), never a
     // dispatch derived from current_slot 3. That is the single-source-of-truth
@@ -282,7 +313,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
 TEST_CASE_METHOD(LVGLUITestFixture, "BoxTurtle: execute_unload targets the selected loaded slot",
                  "[filament][op_slot][panel]") {
-    // Dropdown = T3 and slot 3 is loaded -> unload_filament(3).
+    // Chosen tool = T3 and slot 3 is loaded -> unload_filament(3).
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.select_tool(3);
 
@@ -297,7 +328,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "BoxTurtle: execute_unload targets the selec
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "BoxTurtle: execute_unload on an unloaded selected slot makes NO backend call",
                  "[filament][op_slot][panel]") {
-    // Dropdown = T0, slot 0 is NOT loaded (only slot 3 is). The "nothing loaded"
+    // Chosen tool = T0, slot 0 is NOT loaded (only slot 3 is). The "nothing loaded"
     // guard must refuse the unload — the backend is never asked to unload.
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.select_tool(0);
@@ -313,7 +344,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "Snapmaker U1 shape: selected tool survives a stuck current_slot",
                  "[filament][op_slot][panel]") {
     // Identity tool->slot map, current_slot stuck at -1 (the original U1 root
-    // cause), dropdown = T3. selected_op_slot() must yield 3 via the identity map,
+    // cause), chosen tool = T3. selected_op_slot() must yield 3 via the identity map,
     // and execute_load() must dispatch load_filament(3) — never a bare-default 0.
     AmsSystemInfo u1;
     u1.type = AmsType::SNAPMAKER;
@@ -333,81 +364,94 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(h.mock->last_load_slot == 3); // NOT 0 (bare default / stuck current_slot)
 }
 
-// ============================================================================
-// Bug A guard: the dropdown must NOT issue a physical tool change on a
+// Bug A guard: choosing a tool must NOT issue a physical tool change on a
 // shared-extruder AMS (HUB / LINEAR). Selecting a tool is selection-only there;
 // the explicit Load button performs the swap. Only a true PARALLEL toolchanger
 // (each tool = its own toolhead) changes tool on select. active_tool = T0 in
 // identity_topo(), so selecting T1 clears the "already active" early-return and
 // reaches the topology gate.
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "AFC/BoxTurtle (HUB): dropdown selection issues NO physical tool change",
+                 "AFC/BoxTurtle (HUB): a tool choice issues NO physical tool change",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.mock->topology_ = PathTopology::HUB;
     h.select_tool(1); // != active T0
 
-    TA::handle_extruder_changed(*h.panel);
-
     CHECK(h.mock->change_tool_calls == 0); // no cut/unload/load swap
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "AD5X IFS (LINEAR): dropdown selection issues NO physical tool change",
+                 "AD5X IFS (LINEAR): a tool choice issues NO physical tool change",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.mock->topology_ = PathTopology::LINEAR;
     h.select_tool(2); // != active T0
 
-    TA::handle_extruder_changed(*h.panel);
-
     CHECK(h.mock->change_tool_calls == 0);
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Toolchanger (PARALLEL): dropdown selection changes tool to the selected index",
+                 "Toolchanger (PARALLEL): a tool choice issues NO physical tool change",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.mock->topology_ = PathTopology::PARALLEL;
+    helix::SafetySettingsManager::instance().set_tool_change_require_confirmation(false);
     h.select_tool(1); // != active T0
 
-    // RecordingBackend::change_tool() succeeds synchronously, so on_success()
-    // (the "Switched to {}" toast) runs inside this call, on this thread.
-    helix::LogCapture log(64);
-    TA::handle_extruder_changed(*h.panel);
-
-    REQUIRE(h.mock->change_tool_calls == 1);
-    CHECK(h.mock->last_change_tool == 1);
-    // NOTIFY_SUCCESS logs once itself and the test stub's ui_notification_success
-    // echoes it a second time, so at least one line is the assertion, not exactly one.
-    // The toast names the tool the user tapped, never the 0-based G-code form.
-    CHECK(log.count_containing("Switched to Tool 2") >= 1);
-    CHECK(log.count_containing("Switched to T1") == 0);
+    // Choosing aims the panel; Pick up is the deliberate change.
+    CHECK(h.mock->change_tool_calls == 0);
+    CHECK(ModalStack::instance().stack_empty());
+    CHECK(TA::target_tool(*h.panel) == 1);
 }
 
-// ============================================================================
+namespace {
+
+/// Sets the active extruder's reading and target, in degrees.
+void set_nozzle(helix::PrinterState& st, int temp_c, int target_c) {
+    lv_subject_set_int(st.temperature_state().get_active_extruder_target_subject(), target_c * 10);
+    lv_subject_set_int(st.temperature_state().get_active_extruder_temp_subject(), temp_c * 10);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+}
+
+/// A ticket @p heater heated for: an op requested on a cold nozzle, run once hot.
+helix::ui::FilamentOpTicket heated_ticket(helix::ui::FilamentOpHeater& heater,
+                                          helix::PrinterState& st) {
+    set_nozzle(st, 25, 0);
+    helix::ui::FilamentOpTicket ticket = 0;
+    helix::ui::PreheatRequest req;
+    req.op = helix::ui::FilamentHeatOp::Extrude;
+    req.run = [&ticket](helix::ui::FilamentOpTicket t) { ticket = t; };
+    REQUIRE(heater.run_after_preheat(std::move(req)) ==
+            helix::ui::FilamentOpHeater::Outcome::Heating);
+    set_nozzle(st, 220, 220);
+    REQUIRE(ticket != 0);
+    return ticket;
+}
+
+} // namespace
+
 // Bug C guard: after a filament op, the extruder must cool back down. Two halves:
 //
-//   1. restore_heater_after_preheat() schedules the post-op cooldown whenever the
-//      printer is IDLE, and skips it while printing/paused (a real print manages
-//      its own heat — cooling under it would fight the job).
-//   2. Fire-and-forget AMS backend ops (AFC/BoxTurtle) complete via
-//      ams_action_observer_ returning to IDLE — NOT the gcode/macro success
-//      callback that used to be the only caller of restore_heater_after_preheat().
-//      That completion block must reach restore, or the nozzle holds the material
-//      temp indefinitely after a swap (the reported bug).
+//   1. FilamentOpHeater::op_succeeded() schedules the post-op cooldown for an op
+//      it heated for whenever the printer is IDLE, and skips it while a job holds
+//      the machine (a real print manages its own heat — cooling under it would
+//      fight the job).
+//   2. Fire-and-forget AMS backend ops (AFC/BoxTurtle) complete on the AMS
+//      action feed returning to IDLE, not on a gcode/macro reply. The heater
+//      watches that feed after the panel's dispatch, or the nozzle holds the
+//      material temp indefinitely after a swap.
 //
-// The 120s timer -> M104 S0 machinery itself lives in PostOpCooldownManager and is
-// shared/pre-existing; these tests pin only the panel's NEW scheduling behavior,
-// observed via PostOpCooldownManager::has_pending_timer().
-// ============================================================================
+// The 120s timer -> M104 S0 machinery itself lives in PostOpCooldownManager;
+// these tests pin the scheduling, observed via
+// PostOpCooldownManager::has_pending_timer().
 
-TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Bug C: restore_heater_after_preheat schedules a cooldown when idle",
+TEST_CASE_METHOD(LVGLUITestFixture, "Bug C: a finished filament op schedules a cooldown when idle",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    const auto ticket = heated_ticket(heater.get(), state());
 
     auto& cd = PostOpCooldownManager::instance();
     cd.init();
@@ -417,7 +461,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     set_wire_state(state(), "standby");
 
-    TA::restore_heater_after_preheat(*h.panel);
+    heater.get().op_succeeded(ticket);
     process_lvgl(30); // observer/schedule hops -> queued timer creation
 
     CHECK(cd.has_pending_timer());
@@ -427,9 +471,12 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Bug C: restore_heater_after_preheat does NOT schedule while printing",
+                 "Bug C: a finished filament op does NOT schedule while printing",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    const auto ticket = heated_ticket(heater.get(), state());
 
     auto& cd = PostOpCooldownManager::instance();
     cd.init();
@@ -439,7 +486,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     set_wire_state(state(), "printing");
 
-    TA::restore_heater_after_preheat(*h.panel);
+    heater.get().op_succeeded(ticket);
     process_lvgl(30);
 
     CHECK_FALSE(cd.has_pending_timer()); // a print manages its own heat
@@ -449,12 +496,15 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 }
 
 TEST_CASE_METHOD(LVGLUITestFixture,
-                 "Bug C: restore_heater_after_preheat does NOT schedule while PREPARING",
+                 "Bug C: a finished filament op does NOT schedule while PREPARING",
                  "[filament][op_slot][panel][print_guard]") {
     // print_stats reads standby for the whole of a host-side pre-start block, so
     // the old PRINTING||PAUSED test scheduled a cooldown that the block's own
     // heating would immediately undo - and then fight.
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    const auto ticket = heated_ticket(heater.get(), state());
 
     auto& cd = PostOpCooldownManager::instance();
     cd.init();
@@ -466,14 +516,17 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     state().print_state().set_print_start_state(helix::PrintStartPhase::BED_MESH, "", 0);
     process_lvgl(10);
 
-    TA::restore_heater_after_preheat(*h.panel);
+    heater.get().op_succeeded(ticket);
     process_lvgl(30);
     CHECK_FALSE(cd.has_pending_timer());
 
     // The block ending hands the behaviour back, so the guard cannot latch.
     state().print_state().set_print_start_state(helix::PrintStartPhase::IDLE, "", 0);
     process_lvgl(10);
-    TA::restore_heater_after_preheat(*h.panel);
+    const auto later_ticket = heated_ticket(heater.get(), state());
+    cd.cancel();
+    process_lvgl(10);
+    heater.get().op_succeeded(later_ticket);
     process_lvgl(30);
     CHECK(cd.has_pending_timer());
 
@@ -484,13 +537,15 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "Bug C: AFC backend load completion schedules the post-op cooldown",
                  "[filament][op_slot][panel]") {
-    // End-to-end: an AFC load is dispatched fire-and-forget, then the AMS action
-    // returns to IDLE (backend finished). The ams_action_observer_ completion
-    // block must run restore_heater_after_preheat() and leave a cooldown pending.
-    // Mutation target: delete the restore_heater_after_preheat() call in that block
-    // (ui_panel_filament.cpp) and this fails — no timer pending after completion.
+    // End-to-end: the panel heats a cold nozzle, an AFC load is dispatched
+    // fire-and-forget, then the AMS action returns to IDLE (backend finished).
+    // The heater's completion watch, armed by the dispatch, must leave a
+    // cooldown pending for the heat it sent.
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.select_tool(0); // slot 0 is NOT loaded (only slot 3 is) -> load proceeds
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    set_nozzle(state(), 25, 0);
 
     set_wire_state(state(), "standby");
 
@@ -503,6 +558,9 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // Fire-and-forget backend op; op guard now active. Lane 3 is seated, so the
     // dispatch is the swap arm — the completion path is the same either way.
     TA::execute_load(*h.panel);
+    REQUIRE(heater.get().pending());
+    REQUIRE(h.mock->change_tool_calls == 0);
+    set_nozzle(state(), 250, 250);
     REQUIRE(h.mock->change_tool_calls == 1);
 
     // Backend signals progress, then completion, via the shared AMS action subject.
@@ -518,7 +576,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     process_lvgl(10);
 }
 
-// ============================================================================
 // Opt-out guards: AFC (and other filament systems) run their own post-operation
 // cooldown, so ours has to be switchable off — otherwise two timers fight over
 // the same heater. Both off-switches are read inside PostOpCooldownManager::
@@ -526,7 +583,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 //
 // Mutation targets: delete either early-return in schedule() and the matching
 // test fails (a timer is left pending when the user asked for none).
-// ============================================================================
 
 namespace {
 
@@ -554,6 +610,9 @@ template <typename T> class ScopedConfigValue {
 TEST_CASE_METHOD(LVGLUITestFixture, "Post-op cooldown: disabled in settings schedules nothing",
                  "[filament][op_slot][panel]") {
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    const auto ticket = heated_ticket(heater.get(), state());
 
     auto* cfg = helix::Config::get_instance();
     ScopedConfigValue<bool> off(cfg->df() + "filament/auto_cooldown", false, true);
@@ -566,7 +625,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Post-op cooldown: disabled in settings sche
 
     set_wire_state(state(), "standby");
 
-    TA::restore_heater_after_preheat(*h.panel);
+    heater.get().op_succeeded(ticket);
     process_lvgl(30);
 
     CHECK_FALSE(cd.has_pending_timer()); // the filament system owns the cooldown
@@ -581,6 +640,9 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // CONFIGURATION.md documents cooldown_delay_seconds=0 as "disable auto-cooldown".
     // A 0ms lv_timer would instead fire on the next tick and cut the heater at once.
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    helix_test::ScopedSharedResource<helix::ui::FilamentOpHeater> heater(
+        std::make_shared<helix::ui::FilamentOpHeater>(state()));
+    const auto ticket = heated_ticket(heater.get(), state());
 
     auto* cfg = helix::Config::get_instance();
     ScopedConfigValue<bool> on(cfg->df() + "filament/auto_cooldown", true, true);
@@ -594,16 +656,14 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     set_wire_state(state(), "standby");
 
-    TA::restore_heater_after_preheat(*h.panel);
+    heater.get().op_succeeded(ticket);
 
     // Drain the update queue WITHOUT lv_timer_handler. schedule() creates the timer
     // from a queued lambda, but a 0ms timer would then fire and null itself inside
     // the same process_lvgl() sweep — making "fired instantly" (the bug) read
-    // identical to "never scheduled" (the fix). Draining alone lets the timer be
+    // identical to "never scheduled" (correct). Draining alone lets the timer be
     // created but never run, so its mere existence is the failure signal.
-    for (int i = 0; i < 5; ++i) {
-        helix::ui::UpdateQueue::instance().drain();
-    }
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     CHECK_FALSE(cd.has_pending_timer());
 
@@ -617,7 +677,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 // a panel that is already open — which is how the failure reached the user. The
 // AD5X reporter was sitting on the filament screen when the runout pause fired,
 // tapped a still-lit Load, and got "Cannot run filament operation while
-// printing" from the backend guard (bundle JX2FVRB9).
+// printing" from the backend guard.
 //
 // The panel watches print_lifecycle. It needs PRINTING -> PAUSED as a gating edge
 // (a pause UNGATES the buttons on every backend but AD5X, and print_active reads 1
@@ -629,6 +689,59 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 // Mutation check: drop `print_blocks_op` from the compute_op_button_gating()
 // call in update_filament_op_buttons(), OR delete the print-state observer
 // registration, and this test fails at the post-start assertions.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "AD5X: an unaccounted toolhead enables Unload and unloads the active head",
+                 "[filament][op_slot][panel][1324]") {
+    // The live AD5X IFS module shape: four virtual tools with an identity map,
+    // filament at the toolhead, no lane claiming it. Whatever tool the panel
+    // names, the button must act on the active head, not that tool's lane.
+    AmsSystemInfo sys = boxturtle_sys();
+    sys.type = AmsType::AD5X_IFS;
+    sys.current_slot = -1;
+    ToolTopology topo = identity_topo();
+    topo.active_tool = -1;
+
+    OpSlotHarness h(*this, sys, /*loaded_slot=*/-1, topo);
+    h.mock->unaccounted_ = true;
+    h.select_tool(1);
+    process_lvgl(10);
+
+    CHECK(TA::selected_op_slot(*h.panel) == helix::ui::kActiveHeadSlot);
+    lv_subject_t* unload_disabled = lv_xml_get_subject(nullptr, "filament_unload_disabled");
+    REQUIRE(unload_disabled != nullptr);
+    CHECK(lv_subject_get_int(unload_disabled) == 0);
+
+    TA::execute_unload(*h.panel);
+    REQUIRE(h.mock->unload_calls == 1);
+    CHECK(h.mock->last_unload_slot == helix::ui::kActiveHeadSlot);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "AD5X: the extruder-only clear answer reaches the backend from the Filament panel",
+                 "[filament][op_slot][panel][1324]") {
+    AmsSystemInfo sys = boxturtle_sys();
+    sys.type = AmsType::AD5X_IFS;
+    sys.current_slot = -1;
+    ToolTopology topo = identity_topo();
+    topo.active_tool = -1;
+
+    OpSlotHarness h(*this, sys, /*loaded_slot=*/-1, topo);
+    h.select_tool(1);
+    process_lvgl(10);
+
+    SECTION("dispatched unchanged while the toolhead is unaccounted") {
+        h.mock->unaccounted_ = true;
+        TA::handle_unload_button(*h.panel, helix::kClearToolheadSlot);
+        REQUIRE(h.mock->unload_calls == 1);
+        CHECK(h.mock->last_unload_slot == helix::kClearToolheadSlot);
+    }
+    SECTION("refused, sending nothing, when the backend accounts for the toolhead") {
+        h.mock->unaccounted_ = false;
+        TA::handle_unload_button(*h.panel, helix::kClearToolheadSlot);
+        CHECK(h.mock->unload_calls == 0);
+    }
+}
+
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "Filament panel greys Load/Unload when a print owns the toolhead",
                  "[filament][op_slot][panel][print_guard]") {
@@ -663,7 +776,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.select_tool(3); // T3 == the loaded lane
-    TA::handle_extruder_changed(*h.panel);
     process_lvgl(10);
 
     // Baseline, no print: slot 3 is loaded, so Load is greyed and Unload is live.
@@ -678,7 +790,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
 
     // The runout pause. AFC does not self-home, so refuse_if_printing() now
     // ALLOWS the unload here — pause-then-swap is the recovery Klipper asks for,
-    // and the panel must hand the button back or the fix is invisible.
+    // and the panel must hand the button back or the recovery is unreachable.
     set_job_state(helix::PrintJobState::PAUSED);
     CHECK(read("filament_load_disabled") == 1);   // slot 3 already loaded
     CHECK(read("filament_unload_disabled") == 0); // the paused-swap fix
@@ -719,15 +831,15 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         return lv_subject_get_int(s);
     };
 
-    OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/-1, identity_topo());
+    OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/-1, head_per_tool_topo());
     h.select_tool(2);
-    TA::handle_extruder_changed(*h.panel);
     process_lvgl(10);
     REQUIRE(read("filament_load_disabled") == 0);
     REQUIRE(read("filament_unload_disabled") == 1);
 
+    // Re-aimed, the panel reads the lane afresh.
     h.mock->parked_slot_ = 2;
-    TA::handle_extruder_changed(*h.panel);
+    h.select_tool(2);
     process_lvgl(10);
     CHECK(read("filament_load_disabled") == 0);
     CHECK(read("filament_unload_disabled") == 0);
@@ -753,20 +865,19 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         return lv_subject_get_int(s);
     };
 
-    OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
+    OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, head_per_tool_topo());
 
     SECTION("a lane the backend reports EMPTY cannot be loaded from") {
         h.mock->slot_status_ = SlotStatus::EMPTY;
         h.select_tool(0); // an unloaded lane
-        TA::handle_extruder_changed(*h.panel);
         process_lvgl(10);
+
         CHECK(read("filament_load_disabled") == 1);
     }
 
     SECTION("a lane with filament stays loadable") {
         h.mock->slot_status_ = SlotStatus::AVAILABLE;
         h.select_tool(0);
-        TA::handle_extruder_changed(*h.panel);
         process_lvgl(10);
         CHECK(read("filament_load_disabled") == 0);
     }
@@ -774,7 +885,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     SECTION("UNKNOWN presence does not grey Load") {
         h.mock->slot_status_ = SlotStatus::UNKNOWN;
         h.select_tool(0);
-        TA::handle_extruder_changed(*h.panel);
         process_lvgl(10);
         CHECK(read("filament_load_disabled") == 0);
     }
@@ -796,7 +906,6 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Filament panel greys Load/Unload while the 
 
     OpSlotHarness h(*this, boxturtle_sys(), /*loaded_slot=*/3, identity_topo());
     h.select_tool(3);
-    TA::handle_extruder_changed(*h.panel);
     process_lvgl(10);
     REQUIRE(read("filament_unload_disabled") == 0);
 
@@ -817,8 +926,31 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Filament panel greys Load/Unload while the 
     CHECK(read("filament_unload_disabled") == 0);
 }
 
+// A bypass strand at the toolhead sensor has not reached the nozzle: the sensor
+// sits above the gears, and the panel's Load is what feeds it the rest of the
+// way. Greying Load because the toolhead reads loaded leaves no way to load it.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Filament panel keeps Load live for a bypass strand at the toolhead sensor",
+                 "[filament][op_slot][panel][op_gating][bypass]") {
+    auto read = [](const char* name) {
+        lv_subject_t* s = lv_xml_get_subject(nullptr, name);
+        REQUIRE(s != nullptr);
+        return lv_subject_get_int(s);
+    };
+
+    AmsSystemInfo sys = boxturtle_sys();
+    sys.supports_bypass = true;
+    sys.current_slot = helix::ui::kExternalSpoolSlot;
+    sys.filament_loaded = true;
+    OpSlotHarness h(*this, sys, /*loaded_slot=*/-1, identity_topo());
+    process_lvgl(10);
+
+    CHECK(read("filament_load_disabled") == 0);
+    CHECK(read("filament_unload_disabled") == 0);
+}
+
 // The cold-nozzle "heat first" warning is hidden when the op preheats for a
-// known material, and Load/Unload preheat for the dropdown-selected slot. So the
+// known material, and Load/Unload preheat for the chosen slot. So the
 // material that hides the warning has to be the selected slot's, not the loaded
 // lane's.
 //
@@ -834,7 +966,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         return lv_subject_get_int(s);
     };
 
-    // Lane 4 (slot 3) is loaded and active; the dropdown selects T0.
+    // Lane 4 (slot 3) is loaded and active; T0 is the chosen tool.
     auto with_materials = [](std::string active_mat, std::string selected_mat) {
         AmsSystemInfo sys = boxturtle_sys();
         sys.units[0].slots[3].material = active_mat;
@@ -842,22 +974,20 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         return sys;
     };
 
-    SECTION("nothing loaded: the warning follows the dropdown") {
+    SECTION("nothing loaded: the warning follows the chosen tool") {
         AmsSystemInfo sys = with_materials("", "PETG");
         sys.current_slot = -1;
         sys.filament_loaded = false;
         OpSlotHarness h(*this, sys, /*loaded_slot=*/-1, identity_topo());
         h.mock->material_ = {{0, "PETG"}};
         REQUIRE_FALSE(helix::AmsState::instance().get_external_spool_info().has_value());
-        // Cold nozzle with T3 (no material) selected, then only the dropdown moves:
+        // Cold nozzle with T3 (no material) selected, then only the chosen tool moves:
         // the selection change alone has to re-evaluate the warning.
         h.select_tool(3);
-        TA::handle_extruder_changed(*h.panel);
         h.panel->set_temp(20, 0);
         process_lvgl(10);
         REQUIRE(warning() == 1);
         h.select_tool(0);
-        TA::handle_extruder_changed(*h.panel);
         process_lvgl(10);
         CHECK(warning() == 0);
     }
@@ -867,7 +997,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         h.mock->material_ = {{3, "PETG"}};
         REQUIRE_FALSE(helix::AmsState::instance().get_external_spool_info().has_value());
         h.select_tool(0);
-        TA::handle_extruder_changed(*h.panel);
         h.panel->set_temp(20, 0);
         process_lvgl(10);
         CHECK(warning() == 1);
@@ -898,7 +1027,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     auto cold_on_t0 = [this](OpSlotHarness& h) {
         REQUIRE_FALSE(helix::AmsState::instance().get_external_spool_info().has_value());
         h.select_tool(0);
-        TA::handle_extruder_changed(*h.panel);
         h.panel->set_temp(20, 0);
         process_lvgl(10);
         REQUIRE(TA::selected_op_slot(*h.panel) == 0);

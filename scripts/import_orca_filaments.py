@@ -18,9 +18,30 @@ TYPE_MAP = {
     "PET-CF": "PET-CF", "PET-GF": "PET-GF", "ABS": "ABS", "ABS-CF": "ABS-CF",
     "ASA": "ASA", "PC": "PC", "PA": "PA", "PA-CF": "PA-CF", "PA6": "PA6",
     "TPU": "TPU", "PVA": "PVA", "HIPS": "HIPS", "PPS-CF": "PPS-CF",
+    "PLA Silk": "Silk PLA",
 }
 
+# Orca vendor packs (resources/profiles/<vendor>/filament) whose filament
+# profiles become catalog products alongside the OrcaFilamentLibrary. Each pack
+# resolves inheritance within its own directory, never across packs.
+VENDOR_PACKS = ("Eryone",)
+
+# Per-material facts a vendor-pack profile inherits from its template only when
+# both are the same material (resolve_vendor_profile).
+_MATERIAL_FACT_KEYS = (
+    "nozzle_temperature",
+    "nozzle_temperature_range_low",
+    "nozzle_temperature_range_high",
+    "filament_density",
+    "textured_plate_temp",
+    "hot_plate_temp",
+    "cool_plate_temp",
+)
+
 BED_PRIORITY = ("textured_plate_temp", "hot_plate_temp", "cool_plate_temp")
+
+# Orca's per-filament melt limit in mm^3/s, emitted as `max_volumetric_speed`.
+FLOW_KEY = "filament_max_volumetric_speed"
 
 
 def load_profiles(root: str) -> dict:
@@ -96,8 +117,22 @@ def _slug(brand: str, name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
 
 
-def build_product(resolved: dict, base_type_range):
-    """Turn a resolved Orca profile into a filaments.json product dict."""
+def max_flow(resolved: dict):
+    """The profile's max volumetric speed in mm^3/s, or None when it states none."""
+    v = first_scalar(resolved.get(FLOW_KEY))
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 2) if f > 0 else None
+
+
+def build_product(resolved: dict, base_type_range, base_type_flow=None):
+    """Turn a resolved Orca profile into a filaments.json product dict.
+
+    `max_volumetric_speed` is emitted only where it differs from the type's own
+    (`base_type_flow`), as the nozzle range is: a product inherits its type's.
+    """
     orca_type = first_scalar(resolved.get("filament_type")) or ""
     brand = first_scalar(resolved.get("filament_vendor")) or "Generic"
     orca_id = resolved.get("filament_id", "")  # top-level bare string
@@ -149,9 +184,18 @@ def build_product(resolved: dict, base_type_range):
     dval = first_scalar(density)
     if dval and float(dval) > 0:
         product["density"] = round(float(dval), 3)
+    flow = max_flow(resolved)
+    if flow is not None and flow != base_type_flow:
+        product["max_volumetric_speed"] = flow
     if orca_id:
         product["orca_id"] = orca_id
     return product
+
+
+def _own_filament_id(resolved: dict, profile: dict) -> dict:
+    """Mark whether `resolved`'s filament_id is the profile's own or its parent's."""
+    resolved["_filament_id_inherited"] = "filament_id" not in profile
+    return resolved
 
 
 # @System / @<printer> / @base suffixes to strip from profile names for display.
@@ -166,6 +210,7 @@ _SUFFIX_RE = re.compile(r"\s*@.*$")
 #                  different temps. The library has PET-CF but no plain PET.
 #   PPS, PPS-CF  : no library equivalent; high-temp engineering material where
 #   PPA          : a wrong guess risks a ruined print or a damaged hotend.
+#   PEBA         : not in the library; TPU would load a different polymer's profile.
 ORCA_TYPE_OVERRIDES = {
     "rPLA": "PLA",
     "rPETG": "PETG",
@@ -187,14 +232,131 @@ def _display_name(profile_name: str, brand: str) -> str:
     return name or profile_name
 
 
-def build_catalog(orca_root, cfs_seed, type_ranges, library_marker="OrcaFilamentLibrary"):
+def _add_product(products, seen, resolved, profile_name, type_ranges, flows):
+    """Build one product from a resolved profile, collapsing per-color duplicates."""
+    brand = first_scalar(resolved.get("filament_vendor")) or "Generic"
+    resolved["_product_name"] = _display_name(profile_name, brand)
+    orca_type = first_scalar(resolved.get("filament_type")) or ""
+    our_type = map_type(orca_type)
+    product = build_product(resolved, type_ranges.get(our_type), flows.get(our_type))
+    if product.get("orca_id") and resolved.get("_filament_id_inherited"):
+        product["_orca_id_inherited"] = True
+    key = (product["brand"], product["name"])
+    if key in seen:
+        return
+    seen.add(key)
+    products.append(product)
+
+
+def _drop_shared_inherited_orca_ids(products):
+    """Drop an orca_id a product inherited when another product carries it too.
+
+    A vendor template that declares filament_id and is shared by several products
+    (Elegoo's "PLA @base" under 14 PLA variants) hands all of them its id, and
+    an id naming many products names none of them for OrcaSlicer's exact-preset
+    match. An inherited id carried by one product alone is that product's, and a
+    profile's own id always stands.
+    """
+    holders = {}
+    for p in products:
+        if p.get("orca_id"):
+            holders[p["orca_id"]] = holders.get(p["orca_id"], 0) + 1
+    for p in products:
+        if p.pop("_orca_id_inherited", False) and holders[p["orca_id"]] > 1:
+            del p["orca_id"]
+
+
+def resolve_vendor_profile(profile: dict, by_name: dict) -> dict:
+    """resolve_inherits() for a vendor pack, keeping only facts about this material.
+
+    Vendor packs derive every material from one template (Eryone's ABS, ASA, PA and
+    TPU all inherit "Eryone Standard PLA"). A profile that changes `filament_type`
+    keeps only the material facts it sets itself: the template's range, density and
+    plate temps describe the template's material, not this one.
+    """
+    resolved = resolve_inherits(profile, by_name)
+    parent = by_name.get(profile.get("inherits") or "")
+    if parent is None:
+        return resolved
+    parent_type = first_scalar(resolve_inherits(parent, by_name).get("filament_type"))
+    if first_scalar(resolved.get("filament_type")) == parent_type:
+        return resolved
+    for key in _MATERIAL_FACT_KEYS:
+        if key not in profile:
+            resolved.pop(key, None)
+    return resolved
+
+
+def _library_profiles(orca_root):
+    """The OrcaFilamentLibrary's profiles by name (the whole tree when it has none)."""
+    lib_root = os.path.join(orca_root, "OrcaFilamentLibrary", "filament")
+    return load_profiles(lib_root if os.path.isdir(lib_root) else orca_root)
+
+
+def _orca_names_for_type(type_name):
+    """The Orca filament_type spellings that stand for our type @p type_name."""
+    names = [type_name]
+    if type_name in ORCA_TYPE_OVERRIDES:
+        names.append(ORCA_TYPE_OVERRIDES[type_name])
+    names += [orca for orca, ours in TYPE_MAP.items() if ours == type_name and orca != type_name]
+    return names
+
+
+def type_flows(by_name, type_names):
+    """Each type's max volumetric speed from Orca's generic profiles.
+
+    For each Orca spelling of the type (_orca_names_for_type), in order: the
+    library's "Generic <type> @System" product, then a base template that
+    declares that filament_type itself. A type neither covers gets no entry.
+    """
+    flows = {}
+    for t in type_names:
+        for orca in _orca_names_for_type(t):
+            generic = by_name.get(f"Generic {orca} @System")
+            flow = max_flow(resolve_inherits(generic, by_name)) if generic else None
+            if flow is None:
+                for name in sorted(by_name):
+                    p = by_name[name]
+                    if (p.get("instantiation") != "true"
+                            and first_scalar(p.get("filament_type")) == orca):
+                        flow = max_flow(resolve_inherits(p, by_name))
+                        if flow is not None:
+                            break
+            if flow is not None:
+                flows[t] = flow
+                break
+    return flows
+
+
+def apply_type_flows(types, flows):
+    """Write each type row's `max_volumetric_speed` from @p flows, dropping a stale one."""
+    for t in types:
+        flow = flows.get(t["name"])
+        if flow is None:
+            t.pop("max_volumetric_speed", None)
+        else:
+            t["max_volumetric_speed"] = flow
+    return types
+
+
+def build_catalog(orca_root, seed, type_ranges, library_marker="OrcaFilamentLibrary",
+                  vendor_packs=None, id_products=None, flows=None):
+    """Products and library types from one Orca tree, plus the seed.
+
+    `id_products`, the products of a second tag's tree, replaces the orca_ids
+    (overlay_orca_ids) before the seed merges in. `flows` maps a type to
+    its max volumetric speed, which its products then carry only where theirs
+    differs.
+    """
+    if flows is None:
+        flows = {}
+    if vendor_packs is None:
+        vendor_packs = VENDOR_PACKS
     # The OrcaFilamentLibrary is self-contained (its own base/ dir). Resolve
     # inheritance ONLY within it: loading the ~30 other vendor packs clobbers
     # same-named bases (e.g. fdm_filament_pc) in the flat name->profile map and
     # corrupts inherited vendor + temperature values. See the collision test.
-    lib_root = os.path.join(orca_root, "OrcaFilamentLibrary", "filament")
-    load_root = lib_root if os.path.isdir(lib_root) else orca_root
-    by_name = load_profiles(load_root)
+    by_name = _library_profiles(orca_root)
     products = []
     seen = set()
     library_types = set()
@@ -203,32 +365,42 @@ def build_catalog(orca_root, cfs_seed, type_ranges, library_marker="OrcaFilament
             continue  # templates, not user-facing products
         if library_marker and library_marker not in profile.get("_src", ""):
             continue  # skip printer-specific profiles outside the library
-        resolved = resolve_inherits(profile, by_name)
-        brand = first_scalar(resolved.get("filament_vendor")) or "Generic"
-        resolved["_product_name"] = _display_name(pname, brand)
+        resolved = _own_filament_id(resolve_inherits(profile, by_name), profile)
         orca_type = first_scalar(resolved.get("filament_type")) or ""
         # RAW type — this is the vocabulary Orca matches on. Must NOT be
         # map_type()'d: our catalog deliberately carries finer types than Orca.
         if orca_type:
             library_types.add(orca_type)
-        base_range = type_ranges.get(map_type(orca_type))
-        product = build_product(resolved, base_range)
-        key = (product["brand"], product["name"])
-        if key in seen:
-            continue  # collapse per-color duplicates
-        seen.add(key)
-        products.append(product)
-    _merge_cfs_seed(products, cfs_seed)
+        _add_product(products, seen, resolved, pname, type_ranges, flows)
+    # Vendor packs add products only. Their types are not library types: Orca
+    # shows a vendor pack's presets on that vendor's printers alone, so a lane
+    # material matched against them would miss on every other printer.
+    for vendor in vendor_packs:
+        vendor_root = os.path.join(orca_root, vendor, "filament")
+        if not os.path.isdir(vendor_root):
+            continue
+        vendor_by_name = load_profiles(vendor_root)
+        for pname, profile in vendor_by_name.items():
+            # "@<nozzle>" / "@<printer>" variants retune a base profile for one
+            # machine; the base profile is the product.
+            if profile.get("instantiation") != "true" or "@" in pname:
+                continue
+            resolved = _own_filament_id(resolve_vendor_profile(profile, vendor_by_name), profile)
+            _add_product(products, seen, resolved, pname, type_ranges, flows)
+    _drop_shared_inherited_orca_ids(products)
+    if id_products is not None:
+        overlay_orca_ids(products, id_products)
+    _merge_seed(products, seed)
     _dedupe_ids(products)
     _assert_no_degenerate_ranges(products)
     products.sort(key=lambda p: (p.get("source", ""), p["brand"].lower(), p["name"].lower(), p["id"]))
     return products, sorted(library_types)
 
 
-def _merge_cfs_seed(products, cfs_seed):
-    """Fold the CFS seed into the Orca products instead of appending it wholesale.
+def _merge_seed(products, seed):
+    """Fold the filament seed into the Orca products instead of appending it wholesale.
 
-    The seed exists to carry per-material CFS codes (used to match a physical CFS
+    The seed carries per-material CFS codes (used to match a physical CFS
     spool by its embedded code), but it names its generics "Generic TPU" while the
     Orca library names the same material "TPU". Appended as-is, the two surface as
     duplicate picker rows with conflicting temps (the seed generics are nozzle-only).
@@ -249,13 +421,17 @@ def _merge_cfs_seed(products, cfs_seed):
     so hand-edits to assets/filaments.json alone would be wiped — the seed here is
     what makes the entry durable across regen.
 
-    Despite the `cfs_seed` name, the seed file is also the durable home for
+    The seed file is also the durable home for
     `source: "helix-seed"` placeholder products: minimal Generic entries whose only
     job is to make a filament_database.h type reachable in the material picker,
     which builds its list from the catalog rather than from the type table. They
     carry no temps or density on purpose — every value inherits from
     filament_database.h so the two layers cannot drift. Orca has no profiles for
     these types, so they always take the standalone-append path below.
+
+    `source: "vendor-spec"` entries are real products Orca has no profile for,
+    carrying the temperatures the maker publishes. They take the same
+    standalone-append path, and the next regen keeps them.
     """
     def _name_key(s):
         # Fold "PLA-Silk" == "PLA Silk", but keep "+" -- it's a meaningful suffix
@@ -276,7 +452,7 @@ def _merge_cfs_seed(products, cfs_seed):
     # exactly that pair), so dropping `type` from the key costs no precision, and
     # a type disagreement now RESOLVES instead of forking.
     orca_by_key = {(p["brand"], _name_key(p["name"])): p for p in products}
-    for entry in cfs_seed:
+    for entry in seed:
         merged = dict(entry)
         merged["name"] = _display_name(entry.get("name", ""), entry.get("brand", ""))
         merged["id"] = _slug(entry.get("brand", ""), merged["name"])
@@ -286,7 +462,7 @@ def _merge_cfs_seed(products, cfs_seed):
             if seed_type and match.get("type") != seed_type:
                 # The seed is hand-curated against filament_database.h; Orca's
                 # open-enum type is not. The seed wins, and says so out loud.
-                print(f"NOTE: cfs_seed retypes {match['id']}: "
+                print(f"NOTE: seed retypes {match['id']}: "
                       f"{match.get('type')!r} -> {seed_type!r}", file=sys.stderr)
                 match["type"] = seed_type
             codes = match.setdefault("codes", {})
@@ -299,7 +475,7 @@ def _merge_cfs_seed(products, cfs_seed):
 def _assert_no_degenerate_ranges(products):
     """Refuse to emit a catalog containing a zero-width or inverted nozzle range.
 
-    build_product() already reconciles Orca's ranges, but the cfs_seed path writes
+    build_product() already reconciles Orca's ranges, but the seed path writes
     nozzle_min/nozzle_max straight through unvalidated, so this is the one gate
     every product passes regardless of source. A degenerate range is silently
     useless in the UI, which is why it survived to ship once; failing the
@@ -321,7 +497,7 @@ def _assert_no_degenerate_ranges(products):
 def _dedupe_ids(products):
     """Disambiguate duplicate `id`s in place with a `-2`, `-3`, ... suffix.
 
-    Safety net for the union of Orca-derived products and cfs_seed: no matter
+    Safety net for the union of Orca-derived products and seed: no matter
     the source, a duplicate id would silently shadow an earlier product in any
     id-keyed consumer. Logs a warning naming every colliding id.
     """
@@ -344,7 +520,52 @@ def _dedupe_ids(products):
               file=sys.stderr)
 
 
-def _load_types(path):
+def overlay_orca_ids(products, id_products):
+    """Replace every Orca product's orca_id with the one a second Orca tag gives it.
+
+    Temps and the product list come from one tag while the filament ids come from
+    another, because OrcaSlicer changed its id scheme between them. Products are
+    matched on (brand, name), the pair build_catalog dedupes on. An Orca product
+    the ids tag does not name, or names without an id, carries no orca_id: an id
+    from the older scheme matches nothing in the newer one. Runs before the seed
+    merges in, so seed-only products are never touched. Returns the ids of the
+    products that lost their orca_id.
+    """
+    ids = {(p["brand"], p["name"]): p.get("orca_id") for p in id_products}
+    dropped = []
+    for product in products:
+        new_id = ids.get((product["brand"], product["name"]))
+        if new_id:
+            product["orca_id"] = new_id
+        elif product.pop("orca_id", None) is not None:
+            dropped.append(product["id"])
+    if dropped:
+        print(f"NOTE: no orca_id at the ids tag for: {sorted(dropped)}", file=sys.stderr)
+    return dropped
+
+
+_ID_TAG_RE = re.compile(r"filament ids from tag ([^,\s]+)")
+
+
+def attribution(orca_tag, orca_id_tag=None):
+    ids = f", filament ids from tag {orca_id_tag}" if orca_id_tag else ""
+    return ("Factual filament data derived from OrcaSlicer "
+            f"(github.com/SoftFever/OrcaSlicer, tag {orca_tag}{ids}, "
+            "AGPL-3.0). No OrcaSlicer profile files are shipped.")
+
+
+def attributed_id_tag(doc):
+    """The Orca tag a catalog's `_attribution` says its filament ids came from, or None."""
+    m = _ID_TAG_RE.search(doc.get("_attribution") or "")
+    return m.group(1) if m else None
+
+
+def _load_existing(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _load_types(doc, path):
     """The shipped material-type table, carried over from the existing output.
 
     `types` is hand-maintained inside assets/filaments.json itself (it is the
@@ -352,11 +573,23 @@ def _load_types(path):
     before overwriting the file. Its nozzle ranges also seed products that do
     not carry their own.
     """
-    with open(path, encoding="utf-8") as f:
-        types = json.load(f).get("types")
+    types = doc.get("types")
     if not isinstance(types, list) or not types:
         raise SystemExit(f"{path} has no `types` table to carry over; refusing to write one without it")
     return types
+
+
+def _check_id_tag(existing_tag, requested_tag, allow_change, path):
+    """Refuse a regen that would silently change which Orca tag the ids come from."""
+    if existing_tag is None or existing_tag == requested_tag or allow_change:
+        return
+    requested = requested_tag or "none (the ids would come from --orca-tag)"
+    raise SystemExit(
+        f"ERROR: {path} carries filament ids from Orca tag {existing_tag}, and this "
+        f"regen would take them from {requested}. Pass --orca-id-tag {existing_tag} "
+        f"with --orca-ids (make regen-filaments ORCA_ID_TAG={existing_tag}), or "
+        "--allow-id-tag-change (ALLOW_ID_TAG_CHANGE=1) to move to the new tag."
+    )
 
 
 def _type_ranges(types):
@@ -366,19 +599,31 @@ def _type_ranges(types):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Derive filaments.json from OrcaSlicer.")
     ap.add_argument("--orca", required=True, help="OrcaSlicer resources/profiles root")
-    ap.add_argument("--cfs-seed", required=True)
+    ap.add_argument("--seed", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--orca-tag", default="unknown")
+    ap.add_argument("--orca-ids", help="resources/profiles root of the tag the orca_ids come from")
+    ap.add_argument("--orca-id-tag", help="the tag --orca-ids was checked out at")
+    ap.add_argument("--allow-id-tag-change", action="store_true",
+                    help="overwrite a catalog whose ids came from a different tag")
     args = ap.parse_args(argv)
+    if bool(args.orca_ids) != bool(args.orca_id_tag):
+        raise SystemExit("ERROR: --orca-ids and --orca-id-tag go together")
 
-    with open(args.cfs_seed, encoding="utf-8") as f:
+    with open(args.seed, encoding="utf-8") as f:
         seed = json.load(f)
-    types = _load_types(args.out)
-    catalog, library_types = build_catalog(args.orca, seed, _type_ranges(types))
+    existing = _load_existing(args.out)
+    types = _load_types(existing, args.out)
+    _check_id_tag(attributed_id_tag(existing), args.orca_id_tag, args.allow_id_tag_change,
+                  args.out)
+    ranges = _type_ranges(types)
+    flows = type_flows(_library_profiles(args.orca), [t["name"] for t in types])
+    apply_type_flows(types, flows)
+    id_products = build_catalog(args.orca_ids, [], ranges)[0] if args.orca_ids else None
+    catalog, library_types = build_catalog(args.orca, seed, ranges, id_products=id_products,
+                                           flows=flows)
     doc = {
-        "_attribution": ("Factual filament data derived from OrcaSlicer "
-                         f"(github.com/SoftFever/OrcaSlicer, tag {args.orca_tag}, "
-                         "AGPL-3.0). No OrcaSlicer profile files are shipped."),
+        "_attribution": attribution(args.orca_tag, args.orca_id_tag),
         "orca_library_types": library_types,
         "orca_type_overrides": ORCA_TYPE_OVERRIDES,
         "types": types,

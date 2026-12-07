@@ -3,17 +3,22 @@
 
 #pragma once
 
+#include "ui_calibration_holds.h"
 #include "ui_frequency_response_chart.h"
-#include "ui_timer_guard.h"
+#include "ui_shaper_sweep_chart.h"
+#include "ui_widget_ref.h"
 
 #include "async_lifetime_guard.h"
 #include "calibration_types.h" // For InputShaperResult
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
+#include "core/timer_guard.h"
 #include "input_shaper_calibrator.h"
 #include "klipper_config_editor.h"
+#include "live_sweep_preview.h"
 #include "overlay_base.h"
 #include "platform_capabilities.h"
 #include "shaper_selection.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
 #include <algorithm>
@@ -25,8 +30,8 @@
 
 namespace helix {
 class IMoonrakerClient;
-}
 class IMoonrakerAPI;
+} // namespace helix
 
 class InputShaperPanelTestAccess; // test-only friend (tests/test_helpers/)
 
@@ -125,6 +130,11 @@ class InputShaperPanel : public OverlayBase {
     bool destroy_on_close() const override {
         return true;
     }
+    /// The calibration screens run for minutes and are drawn full width beside
+    /// the nav bar, with no gap showing the panel beneath. #1178
+    [[nodiscard]] bool is_destination() const override {
+        return true;
+    }
 
     const char* get_name() const override {
         return "Input Shaper";
@@ -169,7 +179,7 @@ class InputShaperPanel : public OverlayBase {
      * @param client helix::IMoonrakerClient (kept for potential future use)
      * @param api IMoonrakerAPI for G-code execution
      */
-    void set_api(helix::IMoonrakerClient* client, IMoonrakerAPI* api);
+    void set_api(helix::IMoonrakerClient* client, helix::IMoonrakerAPI* api);
 
     /**
      * @brief Get current panel state
@@ -193,10 +203,18 @@ class InputShaperPanel : public OverlayBase {
     void handle_save_clicked();
     void handle_print_test_pattern_clicked();
     void handle_help_clicked();
+    /// The intro's axis choice: 0 both axes, 1 X only, 2 Y only.
+    void handle_axis_choice(int choice);
+    /// The intro's primary: measures the chosen axes.
+    void handle_measure_clicked();
     void handle_chip_x_clicked(int index);
     void handle_chip_y_clicked(int index);
 
+    /// What a state holds: MEASURING shakes the machine, so the E-stop shows.
+    [[nodiscard]] static helix::calibration::StageNeeds stage_needs(State state);
+
   private:
+    helix::calibration::StageHolds holds_;
     friend class InputShaperPanelTestAccess;
 
     // Subject manager for RAII cleanup
@@ -209,12 +227,23 @@ class InputShaperPanel : public OverlayBase {
 
     // Calibration commands
     void start_calibration(char axis);
+    /// Ask the printer for klippy's socket and [resonance_tester] (preview_facts_).
+    void query_preview_facts();
+
+    /// The intro's accelerometer line: the [resonance_tester] chip(s), else the sensor count.
+    void refresh_accel_detail();
+    /// Start `axis`'s live chart in the MEASURING view when live_sweep_target() allows.
+    void begin_axis_preview(char axis);
+    /// Stop the live chart's stream and hide its host.
+    void stop_preview();
     void cancel_calibration();
     void apply_recommendation();
     void save_configuration();
 
     // Pre-flight noise check + calibration chain
     void start_with_preflight(char axis);
+    /// start_with_preflight() once the bed is known clear.
+    void start_once_bed_clear(char axis);
     void proceed_with_preflight(char axis);
     void calibrate_all();
     void on_preflight_complete(float noise_level);
@@ -245,6 +274,8 @@ class InputShaperPanel : public OverlayBase {
 
     // UI update helpers
     void populate_current_config(const InputShaperConfig& config);
+    /// Fills the intro caption and accelerometer line from history and discovery.
+    void refresh_intro_facts();
     void clear_results();
 
     // Analysis-phase display: spinner + elapsed-seconds step label. Shared
@@ -292,130 +323,142 @@ class InputShaperPanel : public OverlayBase {
 
     // Widget/client references (overlay_root_ inherited from OverlayBase)
     helix::IMoonrakerClient* client_ = nullptr;
-    IMoonrakerAPI* api_ = nullptr;
+    helix::IMoonrakerAPI* api_ = nullptr;
+
+    // Live sweep chart (MEASURING)
+    helix::Subject is_measuring_has_chart_{};
+    helix::calibration::LiveSweepFacts preview_facts_;
+    helix::ui::ShaperSweepChart sweep_chart_;
 
     // Private setup helper (called by create())
     void setup_widgets();
 
-    // Per-axis comparison table subjects (up to MAX_SHAPERS rows per axis, bound in XML)
-    static constexpr size_t MAX_SHAPERS = 11;
-    static constexpr size_t CMP_TYPE_BUF = 32;
-    static constexpr size_t CMP_VALUE_BUF = 24;
+    // Per-axis comparison table subjects (up to kMaxShapers rows per axis, bound in XML)
+    static constexpr size_t kMaxShapers = 11;
+    static constexpr size_t kCmpTypeBuf = 32;
+    static constexpr size_t kCmpValueBuf = 24;
 
     struct ComparisonRow {
-        char type_buf[CMP_TYPE_BUF] = {};
-        lv_subject_t type{};
-        char freq_buf[CMP_VALUE_BUF] = {};
-        lv_subject_t freq{};
-        char vib_buf[CMP_VALUE_BUF] = {};
-        lv_subject_t vib{};
-        char accel_buf[CMP_VALUE_BUF] = {};
-        lv_subject_t accel{};
+        char type_buf[kCmpTypeBuf] = {};
+        helix::Subject type{};
+        char freq_buf[kCmpValueBuf] = {};
+        helix::Subject freq{};
+        char vib_buf[kCmpValueBuf] = {};
+        helix::Subject vib{};
+        char accel_buf[kCmpValueBuf] = {};
+        helix::Subject accel{};
     };
 
-    std::array<ComparisonRow, MAX_SHAPERS> x_cmp_;
-    std::array<ComparisonRow, MAX_SHAPERS> y_cmp_;
+    std::array<ComparisonRow, kMaxShapers> x_cmp_;
+    std::array<ComparisonRow, kMaxShapers> y_cmp_;
 
     // Error message subject (replaces imperative lv_label_set_text)
     char is_error_message_buf_[128] = {};
-    lv_subject_t is_error_message_{};
+    helix::Subject is_error_message_{};
 
     // Current config display subjects
-    lv_subject_t is_shaper_configured_{};
+    helix::Subject is_shaper_configured_{};
     char is_current_x_type_buf_[32] = {};
-    lv_subject_t is_current_x_type_{};
+    helix::Subject is_current_x_type_{};
     char is_current_x_freq_buf_[32] = {};
-    lv_subject_t is_current_x_freq_{};
+    helix::Subject is_current_x_freq_{};
     char is_current_y_type_buf_[32] = {};
-    lv_subject_t is_current_y_type_{};
+    helix::Subject is_current_y_type_{};
     char is_current_y_freq_buf_[32] = {};
-    lv_subject_t is_current_y_freq_{};
+    helix::Subject is_current_y_freq_{};
     char is_current_max_accel_buf_[32] = {};
-    lv_subject_t is_current_max_accel_{};
+    helix::Subject is_current_max_accel_{};
 
     // Measuring state labels
     char is_measuring_axis_label_buf_[64] = {};
-    lv_subject_t is_measuring_axis_label_{};
+    helix::Subject is_measuring_axis_label_{};
     char is_measuring_step_label_buf_[64] = {};
-    lv_subject_t is_measuring_step_label_{};
-    lv_subject_t is_measuring_progress_{};
-    lv_subject_t
+    helix::Subject is_measuring_step_label_{};
+    helix::Subject is_measuring_progress_{};
+    helix::Subject
         is_measuring_has_progress_{}; // 0=indeterminate (spinner), 1=determinate (progress bar)
 
     // Analysis-phase elapsed label. The analysis reports no percent, so while
     // its spinner is shown a 1 Hz timer refreshes the step label
     // ("Analyzing data... Ns") from the tick stored when the phase began.
-    // ElapsedLabelTimer (ui_timer_guard.h) owns the timer; its destructor and
+    // ElapsedLabelTimer (core/timer_guard.h) owns the timer; its destructor and
     // cancel() are both cancel-safe from every teardown path.
     helix::ui::ElapsedLabelTimer analysis_elapsed_;
 
     // Per-axis result subjects
-    lv_subject_t is_results_has_x_{};
-    lv_subject_t is_results_has_y_{};
+    helix::Subject is_results_has_x_{};
+    helix::Subject is_results_has_y_{};
 
-    // Header button disabled state (1 = disabled, 0 = enabled)
-    lv_subject_t is_calibrate_all_disabled_{};
+    // Intro: the axis choice, its duration badge, the caption under the
+    // current shapers and the accelerometer line.
+    helix::Subject is_axis_choice_{};
+    char is_intro_duration_buf_[128] = {};
+    helix::Subject is_intro_duration_{};
+    char is_intro_caption_buf_[128] = {};
+    helix::Subject is_intro_caption_{};
+    char is_accel_detail_buf_[96] = {};
+    helix::Subject is_accel_detail_{};
 
     // Recommended row index per axis (for table highlight)
-    lv_subject_t is_x_recommended_row_{};
-    lv_subject_t is_y_recommended_row_{};
+    helix::Subject is_x_recommended_row_{};
+    helix::Subject is_y_recommended_row_{};
 
     // Number of shapers per axis (controls table row visibility)
-    lv_subject_t is_x_num_shapers_{};
-    lv_subject_t is_y_num_shapers_{};
+    helix::Subject is_x_num_shapers_{};
+    helix::Subject is_y_num_shapers_{};
     /// Chart chips actually backed by a curve, per axis. The XML declares a
-    /// fixed MAX_SHAPERS of them, so the surplus must be hidden or they render
+    /// fixed kMaxShapers of them, so the surplus must be hidden or they render
     /// as empty outlines. Separate from num_shapers: the chips come from the CSV
     /// curves, the table from the console output, and those two lists can
     /// legitimately differ in length and order.
-    lv_subject_t is_x_num_chips_{};
-    lv_subject_t is_y_num_chips_{};
+    helix::Subject is_x_num_chips_{};
+    helix::Subject is_y_num_chips_{};
 
     // X axis result display
     char is_result_x_shaper_buf_[48] = {};
-    lv_subject_t is_result_x_shaper_{};
+    helix::Subject is_result_x_shaper_{};
     char is_result_x_explanation_buf_[128] = {};
-    lv_subject_t is_result_x_explanation_{};
+    helix::Subject is_result_x_explanation_{};
     char is_result_x_vibration_buf_[96] = {};
-    lv_subject_t is_result_x_vibration_{};
+    helix::Subject is_result_x_vibration_{};
     char is_result_x_max_accel_buf_[32] = {};
-    lv_subject_t is_result_x_max_accel_{};
-    lv_subject_t is_result_x_quality_{};
+    helix::Subject is_result_x_max_accel_{};
+    helix::Subject is_result_x_quality_{};
 
     // Y axis result display
     char is_result_y_shaper_buf_[48] = {};
-    lv_subject_t is_result_y_shaper_{};
+    helix::Subject is_result_y_shaper_{};
     char is_result_y_explanation_buf_[128] = {};
-    lv_subject_t is_result_y_explanation_{};
+    helix::Subject is_result_y_explanation_{};
     char is_result_y_vibration_buf_[96] = {};
-    lv_subject_t is_result_y_vibration_{};
+    helix::Subject is_result_y_vibration_{};
     char is_result_y_max_accel_buf_[32] = {};
-    lv_subject_t is_result_y_max_accel_{};
-    lv_subject_t is_result_y_quality_{};
+    helix::Subject is_result_y_max_accel_{};
+    helix::Subject is_result_y_quality_{};
 
     // Live-before delta display per axis: the was -> measured line and the old
     // setting's residual-vibration verdict against the freshly measured PSD.
     // Each row is gated by a has-subject so it hides when the inputs are
     // missing (no before-config, no PSD data, or an unported shaper type).
     char is_x_delta_buf_[64] = {};
-    lv_subject_t is_x_delta_text_{};
+    helix::Subject is_x_delta_text_{};
     char is_y_delta_buf_[64] = {};
-    lv_subject_t is_y_delta_text_{};
-    lv_subject_t is_x_has_delta_{};
-    lv_subject_t is_y_has_delta_{};
+    helix::Subject is_y_delta_text_{};
+    helix::Subject is_x_has_delta_{};
+    helix::Subject is_y_has_delta_{};
     char is_x_verdict_buf_[96] = {};
-    lv_subject_t is_x_verdict_text_{};
+    helix::Subject is_x_verdict_text_{};
     char is_y_verdict_buf_[96] = {};
-    lv_subject_t is_y_verdict_text_{};
-    lv_subject_t is_x_has_verdict_{};
-    lv_subject_t is_y_has_verdict_{};
+    helix::Subject is_y_verdict_text_{};
+    helix::Subject is_x_has_verdict_{};
+    helix::Subject is_y_has_verdict_{};
 
     // Firmware overwrote the staged X result with Y's values during the Y run
     // (1 = show the warning row on the X results card)
-    lv_subject_t is_x_fw_overwrite_warn_{};
+    helix::Subject is_x_fw_overwrite_warn_{};
 
     // Low-RAM warning modal before resonance calibration (see memory_utils.h)
-    lv_obj_t* low_ram_warn_dialog_ = nullptr;
+    helix::ui::WidgetRef low_ram_warn_dialog_;
     char pending_calib_axis_ = 'X';
 
     // Calibrate All flow tracking
@@ -436,6 +479,8 @@ class InputShaperPanel : public OverlayBase {
 
     // Results data
     char current_axis_ = 'X';
+    /// MEASURING and not yet past the sweep: the live chart has data to stream.
+    bool sweeping_ = false;
     char last_calibrated_axis_ = 'X'; ///< Axis most recently calibrated (for apply)
     std::string recommended_type_;
     float recommended_freq_ = 0.0f;
@@ -446,13 +491,13 @@ class InputShaperPanel : public OverlayBase {
         std::vector<ShaperResponseCurve> shaper_curves;
         ui_frequency_response_chart_t* chart = nullptr;
         int raw_series_id = -1;
-        int shaper_series_ids[MAX_SHAPERS]; // initialized to -1 in constructor
+        int shaper_series_ids[kMaxShapers]; // initialized to -1 in constructor
         int selected_shaper = -1;           ///< index into shaper_curves, -1 = none selected
-        bool shaper_visible[MAX_SHAPERS] = {};
+        bool shaper_visible[kMaxShapers] = {};
         int old_setting_series_id = -1; ///< Muted overlay of the live-before shaper curve
 
         AxisChartData() {
-            std::fill(shaper_series_ids, shaper_series_ids + MAX_SHAPERS, -1);
+            std::fill(shaper_series_ids, shaper_series_ids + kMaxShapers, -1);
         }
     };
 
@@ -469,24 +514,24 @@ class InputShaperPanel : public OverlayBase {
     uint32_t save_restart_timeout_ms_ = 30000;
 
     // Freq data availability subjects (gating chart visibility in XML)
-    lv_subject_t is_x_has_freq_data_{};
-    lv_subject_t is_y_has_freq_data_{};
+    helix::Subject is_x_has_freq_data_{};
+    helix::Subject is_y_has_freq_data_{};
 
     // Chip label subjects (dynamically set from shaper names)
-    static constexpr size_t CHIP_LABEL_BUF = 20;
+    static constexpr size_t kChipLabelBuf = 20;
     struct ChipRow {
-        char label_buf[CHIP_LABEL_BUF] = {};
-        lv_subject_t label{};
-        lv_subject_t active{}; // 0=off, 1=on
+        char label_buf[kChipLabelBuf] = {};
+        helix::Subject label{};
+        helix::Subject active{}; // 0=off, 1=on
     };
-    std::array<ChipRow, MAX_SHAPERS> x_chips_;
-    std::array<ChipRow, MAX_SHAPERS> y_chips_;
+    std::array<ChipRow, kMaxShapers> x_chips_;
+    std::array<ChipRow, kMaxShapers> y_chips_;
 
     // Legend subjects (shaper name label, updated on chip toggle)
-    char is_x_legend_shaper_label_buf_[CHIP_LABEL_BUF] = {};
-    lv_subject_t is_x_legend_shaper_label_{};
-    char is_y_legend_shaper_label_buf_[CHIP_LABEL_BUF] = {};
-    lv_subject_t is_y_legend_shaper_label_{};
+    char is_x_legend_shaper_label_buf_[kChipLabelBuf] = {};
+    helix::Subject is_x_legend_shaper_label_{};
+    char is_y_legend_shaper_label_buf_[kChipLabelBuf] = {};
+    helix::Subject is_y_legend_shaper_label_{};
 
     // Legend dot widget pointers (for programmatic color updates)
     lv_obj_t* legend_x_shaper_dot_ = nullptr;

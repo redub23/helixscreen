@@ -3,8 +3,11 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
+#include "ui_widget_ref.h"
 
+#include "core/observer_guard.h"
+#include "core/subject.h"
+#include "display_awake_hold.h"
 #include "i_moonraker_api.h"
 #include "lvgl.h"
 #include "printer_state.h"
@@ -29,7 +32,7 @@ enum class RecoveryReason {
 };
 
 /// Recovery dialog suppression durations (milliseconds)
-namespace RecoverySuppression {
+namespace helix::recovery_suppression {
 static constexpr uint32_t SHORT = 5000;   ///< Brief operations (settings switch)
 static constexpr uint32_t NORMAL = 10000; ///< Standard restarts (firmware restart, power toggle)
 /// Extended operations (calibration, service install).
@@ -74,8 +77,8 @@ static constexpr uint32_t EXTRA = 30000; ///< Multi-step operations (PID→MPC m
 /// did - hides every subsequent shutdown for the life of the process. Same
 /// preference as the LONG comment above: a spurious dialog over a silently-eaten
 /// shutdown.
-static constexpr uint32_t RESTART_FLAG_TIMEOUT = EXTRA;
-} // namespace RecoverySuppression
+static constexpr uint32_t kRestartFlagTimeout = EXTRA;
+} // namespace helix::recovery_suppression
 
 /**
  * @brief Emergency stop visibility coordinator
@@ -101,6 +104,11 @@ static constexpr uint32_t RESTART_FLAG_TIMEOUT = EXTRA;
  */
 class EmergencyStopOverlay {
   public:
+    /// How long the lock screen's E-Stop must be held before it fires. A locked
+    /// screen guards against stray touches, and a confirmation dialog would open
+    /// behind the lock layer, so the hold is the confirmation.
+    static constexpr uint32_t kLockEstopHoldMs = 2000;
+
     /**
      * @brief Get singleton instance
      * @return Reference to the global EmergencyStopOverlay instance
@@ -116,7 +124,7 @@ class EmergencyStopOverlay {
      * @param printer_state Reference to helix::PrinterState for print job state
      * @param api Pointer to IMoonrakerAPI for emergency_stop() calls
      */
-    void init(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    void init(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
 
     /**
      * @brief Initialize subjects for XML binding
@@ -132,6 +140,15 @@ class EmergencyStopOverlay {
      * Must be called before lv_deinit() to prevent observer corruption.
      */
     void deinit_subjects();
+
+    /// The estop_visible subject (1 while a job holds the machine).
+    lv_subject_t* get_visible_subject() {
+        return &estop_visible_;
+    }
+    /// Death signal for every subject above, for observers outside the overlay.
+    [[nodiscard]] SubjectLifetime get_subjects_lifetime() const {
+        return subjects_.get_subjects_lifetime();
+    }
 
     /**
      * @brief Initialize visibility coordination
@@ -154,6 +171,18 @@ class EmergencyStopOverlay {
      * called manually if needed.
      */
     void update_visibility();
+
+    /**
+     * @brief Hold the E-Stop visible while the app moves or heats the machine
+     *        itself, with no print job to say so
+     *
+     * A console script (a tuner's PRINT_START, a homing-and-heating macro run
+     * before any job exists) holds the machine while print_stats reads standby.
+     * Reference-counted; release without a matching acquire does nothing. Take
+     * it through helix::MachineBusyToken rather than by hand. Main thread only.
+     */
+    void acquire_machine_busy();
+    void release_machine_busy();
 
     /**
      * @brief Set whether confirmation dialog is required
@@ -188,7 +217,17 @@ class EmergencyStopOverlay {
      *
      * @param duration_ms How long to suppress (default LONG)
      */
-    void suppress_recovery_dialog(uint32_t duration_ms = RecoverySuppression::LONG);
+    void suppress_recovery_dialog(uint32_t duration_ms = helix::recovery_suppression::LONG);
+
+    /**
+     * @brief Suppress the recovery dialog for at least @p duration_ms from now
+     *
+     * Like suppress_recovery_dialog(), but never shortens a longer window that
+     * is already pending, so a generic restart announcement made inside a flow's
+     * own longer window (PID migration's EXTRA) leaves that window intact.
+     * Safe from any thread.
+     */
+    void extend_recovery_suppression(uint32_t duration_ms);
 
     /**
      * @brief Check if recovery dialog suppression is active
@@ -230,14 +269,14 @@ class EmergencyStopOverlay {
 
     // Dependencies (set via init())
     helix::PrinterState* printer_state_ = nullptr;
-    IMoonrakerAPI* api_ = nullptr;
+    helix::IMoonrakerAPI* api_ = nullptr;
 
     // Confirmation requirement (set via set_require_confirmation())
     bool require_confirmation_ = false;
 
     // Dialog widget references (created on-demand)
-    lv_obj_t* confirmation_dialog_ = nullptr;
-    lv_obj_t* recovery_dialog_ = nullptr;
+    helix::ui::WidgetRef confirmation_dialog_;
+    helix::ui::WidgetRef recovery_dialog_;
 
     // Restart operation tracking - prevents recovery dialog during expected
     // SHUTDOWN. Deadline (lv_tick_get() ms) past which the restart stops
@@ -257,11 +296,9 @@ class EmergencyStopOverlay {
     // WebSocket thread), read on the LVGL main thread.
     std::atomic<uint32_t> restart_expires_at_{0};
 
-    // Skip the first klippy_state observer fire — it carries the subject's
-    // default (SHUTDOWN) before Moonraker has reported real state. A real
-    // shutdown at startup is delivered separately via the
-    // MoonrakerEventType::KLIPPY_SHUTDOWN event in MoonrakerManager.
-    bool klippy_state_initial_seen_ = false;
+    // Klippy reported STARTUP since the restart window opened, so a SHUTDOWN or
+    // ERROR now is where the restart landed, not the stop on its way down.
+    std::atomic<bool> restart_saw_startup_{false};
 
     // Recovery dialog state
     RecoveryReason recovery_reason_ = RecoveryReason::NONE;
@@ -273,14 +310,15 @@ class EmergencyStopOverlay {
     // thread. Plain uint32_t here was a data race.
     std::atomic<uint32_t> suppress_recovery_until_{0};
 
-    // The recovery reason held back by an active suppression window, so the
-    // window can hand it back when it expires instead of dropping it.
+    // The recovery reason held back by an expected-restart window (suppression
+    // or a user-initiated restart), so the window can hand it back when it ends
+    // instead of dropping it. A klippy READY empties it.
     //
     // Both producers of the dialog are edge- or event-driven: the klippy_state
     // observer fires on a transition and MoonrakerEventRoute::RecoveryShutdown
     // on an event. A host that goes down and STAYS down produces exactly one of
     // each, so a suppression window covering them did not delay the dialog, it
-    // removed it - which is the "silently-eaten shutdown" RecoverySuppression's
+    // removed it - which is the "silently-eaten shutdown" recovery_suppression's
     // own comment says to prefer a spurious dialog over. Atomic for the same
     // reason as suppress_recovery_until_: latched from whichever thread called
     // show_recovery_for(), read on the main thread.
@@ -301,22 +339,30 @@ class EmergencyStopOverlay {
     int recovery_recheck_retries_ = 0;
 
     // Visibility subject (1=visible, 0=hidden) - drives XML bindings
-    lv_subject_t estop_visible_{};
+    helix::Subject estop_visible_{};
 
     // Recovery dialog subjects (drive XML bindings in klipper_recovery_dialog.xml)
-    lv_subject_t recovery_title_subject_{};
-    char recovery_title_buf_[64]{};
-    lv_subject_t recovery_message_subject_{};
-    char recovery_message_buf_[512]{};
-    lv_subject_t recovery_can_restart_{}; // 1=show restart buttons, 0=hide (disconnected)
+    helix::Subject recovery_title_subject_{};
+    char recovery_title_buf_[128]{};
+    helix::Subject recovery_message_subject_{};
+    char recovery_message_buf_[1024]{};
     // Klipper error code split out of a JSON state_message (e.g. "key1"). Rendered
     // dim in the dialog header; recovery_has_code_ drives its visibility, since
     // bind_flag_if_eq compares ints and cannot test a string for emptiness.
-    lv_subject_t recovery_code_subject_{};
+    helix::Subject recovery_code_subject_{};
     char recovery_code_buf_[64]{};
-    lv_subject_t recovery_has_code_{}; // 1=code present, 0=none (hides the label)
+    helix::Subject recovery_has_code_{}; // 1=code present, 0=none (hides the label)
+
+    // Lock screen E-Stop hold: 0-100 percent of kLockEstopHoldMs, 0 when not held.
+    helix::Subject lock_estop_hold_progress_{};
+    // Main thread only, touched by the lock screen E-Stop's press events.
+    bool lock_hold_armed_ = false;
+    uint32_t lock_hold_start_tick_ = 0;
 
     bool subjects_initialized_ = false;
+
+    // Holds taken through acquire_machine_busy(). Main thread only.
+    int machine_busy_count_ = 0;
 
     // RAII subject manager for automatic cleanup
     SubjectManager subjects_;
@@ -325,10 +371,16 @@ class EmergencyStopOverlay {
     ObserverGuard print_state_observer_;
     ObserverGuard klippy_state_observer_;
     ObserverGuard klippy_message_observer_;
+    ObserverGuard wizard_observer_;
 
     // Event handlers
     void handle_click();
     void execute_emergency_stop();
+    void begin_lock_hold();
+    /// Advances the hold's fill; true when it completed and fired the stop.
+    bool advance_lock_hold();
+    void reset_lock_hold();
+    void confirm_emergency_stop(); ///< Close the confirmation, then stop
     void show_confirmation_dialog();
     void dismiss_confirmation_dialog();
     friend class EmergencyStopOverlayTestAccess;
@@ -336,7 +388,7 @@ class EmergencyStopOverlay {
     void show_recovery_dialog();
 
     /// Start treating klippy's next SHUTDOWN as a user-initiated restart, for
-    /// RecoverySuppression::RESTART_FLAG_TIMEOUT or until klippy reports READY,
+    /// recovery_suppression::kRestartFlagTimeout or until klippy reports READY,
     /// whichever comes first. Safe from any thread - one atomic store.
     void begin_restart_window();
 
@@ -345,9 +397,21 @@ class EmergencyStopOverlay {
     /// suppressing every recovery dialog for the rest of the process.
     bool restart_in_progress() const;
 
-    /// Arm the one-shot re-check for the current suppression deadline, and reset
+    /// Stop treating a restart as in flight. Safe from any thread.
+    void end_restart_window();
+
+    /// Arm the one-shot re-check for when the expected-restart windows close, and reset
     /// the decline budget. Main thread only - it calls lv_timer_create().
     void arm_recovery_recheck();
+
+    /// Milliseconds until both expected-restart windows (the suppression window
+    /// and the user-initiated restart) have closed; 0 when neither is open.
+    uint32_t expected_restart_remaining_ms() const;
+
+    /// The reason a held SHUTDOWN or ERROR should show as, given Klippy's state
+    /// now: NONE when Klippy is READY, the state's own reason when it is SHUTDOWN
+    /// or ERROR, @p latched otherwise (a disconnect, STARTUP, or no report yet).
+    RecoveryReason reason_for_current_state(RecoveryReason latched) const;
 
     /// Arm the one-shot re-check a fixed delay from now, leaving the decline
     /// budget alone. The retry half of arm_recovery_recheck(), which cannot use
@@ -374,11 +438,36 @@ class EmergencyStopOverlay {
     bool show_recovery_for_main(RecoveryReason reason);
     void dismiss_recovery_dialog();
     void update_recovery_dialog_content();
+
+    /// Show the recovery dialog for a SHUTDOWN or ERROR Klippy has already
+    /// reported. For the moments a fault went unshown with no edge left to
+    /// carry it, such as the setup wizard closing over a faulted printer.
+    void surface_reported_klippy_fault();
+    /// While a restart is in flight, toast that one is and return true, so the
+    /// caller sends nothing. Main thread only.
+    bool refuse_restart_in_flight();
     void restart_klipper();
+    /// True, after toasting why, when a Moonraker restart cannot be sent now:
+    /// no connection to carry it, a job holding the machine, or a Klipper
+    /// restart still in flight. Main thread only.
+    bool refuse_moonraker_restart();
+    void restart_moonraker();
+
+  public:
+    /// Restart Klipper firmware: the platform-correct sequence (a plain
+    /// printer.firmware_restart where that is right), guarded against a
+    /// restart already in flight, with the recovery dialogs suppressed for
+    /// the restart window. The restart is machine-moving, so a caller offers
+    /// it behind its own confirmation - the home panel's Firmware Restart
+    /// row is the shape to follow.
     void firmware_restart();
 
+  private:
     // Static callbacks
     static void emergency_stop_clicked(lv_event_t* e);
+    static void lock_screen_estop_pressed(lv_event_t* e);
+    static void lock_screen_estop_pressing(lv_event_t* e);
+    static void lock_screen_estop_released(lv_event_t* e);
     static void estop_dialog_cancel_clicked(lv_event_t* e);
     static void estop_dialog_confirm_clicked(lv_event_t* e);
     static void recovery_restart_klipper_clicked(lv_event_t* e);
@@ -387,17 +476,57 @@ class EmergencyStopOverlay {
     static void advanced_estop_clicked(lv_event_t* e);
     static void advanced_restart_klipper_clicked(lv_event_t* e);
     static void advanced_firmware_restart_clicked(lv_event_t* e);
+    static void advanced_restart_moonraker_clicked(lv_event_t* e);
     static void home_firmware_restart_clicked(lv_event_t* e);
 };
 
 namespace helix {
+
+/// At most one EmergencyStopOverlay::acquire_machine_busy(), released by reset()
+/// or destruction. A flow that runs a script that moves or heats the machine
+/// acquires it before the send and resets it when the script answers or the flow
+/// ends. While it is held the display also stays awake (DisplayAwakeToken): an
+/// operation the app runs or follows, a calibration above all, is watched the
+/// way a print is, and a screen saver over it hides its progress. Main thread only.
+class MachineBusyToken {
+  public:
+    MachineBusyToken() = default;
+    ~MachineBusyToken() {
+        reset();
+    }
+    MachineBusyToken(const MachineBusyToken&) = delete;
+    MachineBusyToken& operator=(const MachineBusyToken&) = delete;
+
+    void acquire() {
+        if (!held_) {
+            held_ = true;
+            EmergencyStopOverlay::instance().acquire_machine_busy();
+            awake_.acquire();
+        }
+    }
+    void reset() {
+        if (held_) {
+            held_ = false;
+            EmergencyStopOverlay::instance().release_machine_busy();
+            awake_.reset();
+        }
+    }
+    [[nodiscard]] bool held() const {
+        return held_;
+    }
+
+  private:
+    bool held_ = false;
+    DisplayAwakeToken awake_;
+};
+
 namespace ui {
 
 /// Disconnect-modal suppression window armed by begin_expected_klippy_restart().
-/// Mirrors RecoverySuppression::LONG - the reconnect blip from a klippy restart
+/// Mirrors recovery_suppression::LONG - the reconnect blip from a klippy restart
 /// resolves in roughly the same span as the recovery-dialog window. 15 s is the
 /// value input-shaper armed before the helper existed; it is uniform now.
-constexpr uint32_t EXPECTED_RESTART_DISCONNECT_MODAL_MS = 15000;
+constexpr uint32_t kExpectedRestartDisconnectModalMs = 15000;
 
 /**
  * @brief Initiate an action that will restart Klipper
@@ -419,10 +548,12 @@ constexpr uint32_t EXPECTED_RESTART_DISCONNECT_MODAL_MS = 15000;
  *
  * @param message UNTRANSLATED source string; translated on the main thread
  *                when the toast is shown. Taken by value because that happens
- *                on a later tick - the previous const char* form kept only the
- *                pointer, which outlived any caller-owned buffer.
+ *                on a later tick.
+ * @param api The API the restarting command goes through, so the window is
+ *            armed on the connection that is about to drop. Null arms only the
+ *            recovery dialog's window.
  */
-void begin_expected_klippy_restart(std::string message);
+void begin_expected_klippy_restart(std::string message, IMoonrakerAPI* api);
 
 } // namespace ui
 } // namespace helix

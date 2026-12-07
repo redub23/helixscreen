@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "helix_shared_callback.h"
+
 /**
  * @file moonraker_validation.h
  * @brief Input validators and error-report helpers for the Moonraker sub-APIs
@@ -15,10 +17,12 @@
 #include "moonraker_error.h"
 #include "moonraker_types.h"
 #include "spdlog/spdlog.h"
+#include "utf8_validation.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -37,15 +41,42 @@ namespace helix {
  * @param detail Developer-facing reason, logged at warn
  * @param user_message Text a UI shows: the MoonrakerError message or the toast
  */
-void report_validation_error(const std::function<void(const MoonrakerError&)>& on_error,
+void report_validation_error(const helix::SharedCallback<void(const MoonrakerError&)>& on_error,
                              const char* method, const std::string& detail,
                              const std::string& user_message);
+
+/**
+ * @brief The one gate every heater target passes: finite, and inside @p heater's limits
+ *
+ * MoonrakerAPI::set_temperature() and TemperatureController (for targets it
+ * sends by another route) both ask it, so no route skips the limits.
+ * Defined in src/api/moonraker_api_validation.cpp.
+ *
+ * @return true when the target is refused (reported through @p on_error, or a
+ *         toast without one); the caller sends nothing
+ */
+bool reject_unsafe_temperature(double temperature, const SafetyLimits& limits,
+                               const std::string& heater, const char* method,
+                               const helix::SharedCallback<void(const MoonrakerError&)>& on_error);
+
+/**
+ * @brief Whether @p cp is a non-ASCII codepoint Python's str.isspace() treats as whitespace
+ *
+ * Klipper strips and splits G-code lines with Python's Unicode-aware whitespace rules, so
+ * any of these inside a parameter value truncates it the way an ASCII space does. U+180E
+ * (whitespace only in Unicode tables before 6.3) is included as well.
+ */
+inline bool is_unicode_space(uint32_t cp) {
+    return cp == 0x85 || cp == 0xA0 || cp == 0x1680 || cp == 0x180E ||
+           (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F ||
+           cp == 0x205F || cp == 0x3000;
+}
 
 } // namespace helix
 
 namespace moonraker_internal {
 
-using ErrorCallback = std::function<void(const MoonrakerError&)>;
+using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
 
 /**
  * @brief Validate that a string contains only safe identifier characters
@@ -94,36 +125,57 @@ inline bool is_safe_file_root(const std::string& root) {
  * (e.g., `Part.stl_id_0_copy_0`, `model-v2.3mf`, `component:sub`). Rejecting these silently
  * breaks EXCLUDE_OBJECT for most real-world prints (prestonbrown/helixscreen#768).
  *
- * Allows: alphanumeric, `_ - . : ( ) [ ]`. Rejects everything else — which keeps G-code
- * injection vectors closed: `;` (comment), `\n\r` (line injection), control chars, quotes,
- * backslash, and — critically — whitespace. Klipper's G-code parser tokenizes parameters
- * on whitespace, so a NAME containing a space would either truncate (wrong object excluded)
- * or leak trailing tokens into the parameter list. Slicers URL-encode/underscore-replace
+ * Allows: alphanumeric, `_ - . : ( ) [ ]`, and well-formed UTF-8 for any codepoint from
+ * U+00A0 up that is not Unicode whitespace (helix::is_unicode_space()). Rejects everything else —
+ * which keeps G-code injection vectors closed: `;` (comment), `\n\r` (line injection), control
+ * chars, quotes, backslash, and — critically — whitespace. Klipper's G-code parser tokenizes
+ * parameters on whitespace, so a NAME containing a space would either truncate (wrong object
+ * excluded) or leak trailing tokens into the parameter list. Slicers URL-encode/underscore-replace
  * spaces in object names, so disallowing space breaks nothing real.
+ *
+ * Non-ASCII is allowed because slicers keep the model's own name, so a Chinese or Japanese
+ * model file defines `EXCLUDE_OBJECT_DEFINE NAME=测试件.stl_id_0_copy_0`, and Klipper accepts
+ * it. Every byte of a multi-byte UTF-8 sequence is >= 0x80, so none can be one of the ASCII
+ * delimiters above. The sequence must be well-formed because the name travels in a JSON-RPC
+ * request, and malformed UTF-8 cannot be serialized.
  */
 inline bool is_safe_object_name(const std::string& str) {
     if (str.empty()) {
         return false;
     }
 
-    return std::all_of(str.begin(), str.end(), [](char c) {
-        if (std::isalnum(static_cast<unsigned char>(c))) {
-            return true;
+    size_t i = 0;
+    while (i < str.size()) {
+        const auto c = static_cast<unsigned char>(str[i]);
+        if (c < 0x80) {
+            if (std::isalnum(c)) {
+                ++i;
+                continue;
+            }
+            switch (c) {
+            case '_':
+            case '-':
+            case '.':
+            case ':':
+            case '(':
+            case ')':
+            case '[':
+            case ']':
+                ++i;
+                continue;
+            default:
+                return false;
+            }
         }
-        switch (c) {
-        case '_':
-        case '-':
-        case '.':
-        case ':':
-        case '(':
-        case ')':
-        case '[':
-        case ']':
-            return true;
-        default:
+
+        const std::optional<helix::text_io::Utf8Sequence> seq = helix::text_io::decode_utf8(str, i);
+        // U+0080..U+009F are C1 controls; U+00A0 opens the printable range.
+        if (!seq || seq->codepoint < 0xA0 || helix::is_unicode_space(seq->codepoint)) {
             return false;
         }
-    });
+        i += seq->length;
+    }
+    return true;
 }
 
 /**
@@ -132,8 +184,8 @@ inline bool is_safe_object_name(const std::string& str) {
  * Material names carry punctuation that `is_safe_identifier()` rejects. `PLA+`, `PA6-CF`,
  * `PETG-CF`, `PC-ABS`, `Silk PLA` all ship in our own filament database
  * (`include/filament_database.h`), so gating SET_MATERIAL / MMU_GATE_MAP on the identifier
- * charset made the app offer materials its own persistence layer refused to send: the save
- * dropped the material, logged a warning nobody reads, and reported success.
+ * charset would make the app offer materials its own persistence layer refuses to send: the
+ * save would drop the material, log a warning nobody reads, and report success.
  *
  * Allows: alphanumeric, `+ - _ . ( ) /` and space. Rejects everything else, which keeps the
  * injection vectors closed: `\n\r` (Moonraker runs a `printer.gcode.script` body line by
@@ -186,11 +238,11 @@ inline bool is_safe_material_param(const std::string& str) {
  * command" — the value never reaches the firmware. Quoting it makes shlex yield the one token
  * `MATERIAL=Silk PLA`, with the quotes stripped before the firmware sees it.
  *
- * Only values containing whitespace are quoted, so every value that works today goes out on
+ * Only values containing whitespace are quoted, so a value without whitespace goes out on
  * the wire byte-for-byte unchanged.
  *
  * @pre The value has passed a validator that rejects `"` and `\`. Without that this would be
- *      an injection point rather than a fix.
+ *      an injection point.
  */
 inline std::string gcode_param_value(const std::string& value) {
     if (value.find_first_of(" \t") == std::string::npos) {
@@ -205,9 +257,9 @@ inline std::string gcode_param_value(const std::string& value) {
  * Moonraker power-device names are arbitrary config section names — `[power -Power-]`,
  * `[power Printer PSU]`, `[power shelly.plug.1]` are all legal — and they routinely contain
  * `-`, `.`, `(`, `)` and other punctuation. Gating `set_device_power()` on
- * `is_safe_identifier()` (alphanumeric, `_`, space only) rejected those names before the
- * request was ever built, so power control silently did nothing for anyone whose device name
- * carried a hyphen (prestonbrown/helixscreen#1241).
+ * `is_safe_identifier()` (alphanumeric, `_`, space only) would reject those names before the
+ * request is built, so power control would silently do nothing for any device name with a
+ * hyphen (prestonbrown/helixscreen#1241).
  *
  * The caller percent-encodes every non-`[A-Za-z0-9_.-]` byte into the query string and the
  * value never reaches G-code, so no character class needs to be filtered for injection here.
@@ -238,6 +290,7 @@ inline bool is_safe_url_param(const std::string& str) {
  * - Null bytes (path truncation attack)
  * - Windows-style absolute paths (C:, D:, etc)
  * - Suspicious characters (<>|*?)
+ * - Control characters, and the empty path
  *
  * @param path File path to validate
  * @return true if safe relative path, false otherwise
@@ -304,7 +357,7 @@ inline bool is_safe_temperature(double temp, const SafetyLimits& limits) {
  *
  * Prefer this over the two-argument form wherever the heater is known: the
  * global bound is a 400°C sanity net that no real hotend reaches, so validating
- * against it accepted targets the printer was always going to reject
+ * against it accepts targets the printer will reject
  * (prestonbrown/helixscreen#1355).
  *
  * @param temp   Target in Celsius
@@ -372,18 +425,29 @@ inline bool is_safe_position(double position, const SafetyLimits& limits) {
 //   if (reject_invalid_path(filename, "method_name", on_error)) return;
 //   if (reject_invalid_path(filename, "method_name", on_error, silent)) return;
 
+/// True when @p root, or, with no root given, a root-prefixed @p path such as
+/// "config/printer.cfg", names Moonraker's config root, which holds Moonraker's and
+/// Klipper's configuration. A path under an explicit root ("gcodes", "config/x") is a
+/// folder in that root, never the config root.
+inline bool names_config_root(std::string_view root, std::string_view path) {
+    if (!root.empty()) {
+        return root == "config";
+    }
+    return path == "config" || path.substr(0, 7) == "config/";
+}
+
 /**
  * @brief Validate path and invoke error callback if invalid
  *
  * Consolidates the common pattern of:
  * 1. Check is_safe_path()
- * 2. NOTIFY_ERROR if !silent
+ * 2. Log at error level if !silent
  * 3. Construct MoonrakerError and call on_error if provided
  *
  * @param path Path to validate
  * @param method Method name for error context
  * @param on_error Error callback (may be nullptr)
- * @param silent If true, skip NOTIFY_ERROR (default: false)
+ * @param silent If true, skip error logging (default: false)
  * @return true if path is INVALID (caller should return), false if valid
  */
 inline bool reject_invalid_path(const std::string& path, const char* method,
@@ -529,6 +593,7 @@ inline bool reject_non_finite(std::initializer_list<double> values, const char* 
 //   report_error(on_error, MoonrakerErrorType::CONNECTION_LOST, "method", "message");
 //   report_http_error(on_error, 404, "method", "status message");
 
+using helix::reject_unsafe_temperature;
 using helix::report_validation_error;
 
 /**

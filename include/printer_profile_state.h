@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "core/subject.h"
 #include "pre_print_option.h"
 #include "preprint_skip_wrappers.h"
 #include "subject_managed_panel.h"
@@ -9,6 +10,8 @@
 #include <lvgl.h>
 #include <map>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace helix {
 
@@ -16,16 +19,92 @@ namespace helix {
  * @brief Z-offset calibration strategy — determines gcode commands for calibration and save
  *
  * Different printers need different approaches to calibrate and persist Z-offset.
- * FIRMWARE_MANAGED: firmware or macros auto-persist (FlashForge, Snapmaker U1, Artillery M1,
- * ForgeX-mod). PROBE_CALIBRATE: standard Klipper PROBE_CALIBRATE -> ACCEPT -> SAVE_CONFIG. ENDSTOP:
- * Z_ENDSTOP_CALIBRATE -> ACCEPT -> Z_OFFSET_APPLY_ENDSTOP -> SAVE_CONFIG.
+ * FIRMWARE_MANAGED: HelixScreen offers no Save step; calibration applies SET_GCODE_OFFSET and
+ * the firmware owns what happens next (FlashForge, ForgeX-mod and Artillery M1 persist it; the
+ * Snapmaker U1 does not, see ZOffsetTuneHint). PROBE_CALIBRATE: standard Klipper
+ * PROBE_CALIBRATE -> ACCEPT -> SAVE_CONFIG. ENDSTOP: Z_ENDSTOP_CALIBRATE -> ACCEPT ->
+ * SAVE_CONFIG. ACCEPT stages the calibrated value; a baby-step save, which has no ACCEPT,
+ * stages it with Z_OFFSET_APPLY_PROBE or Z_OFFSET_APPLY_ENDSTOP before SAVE_CONFIG.
  */
 enum class ZOffsetCalibrationStrategy {
     PROBE_CALIBRATE,  ///< Standard Klipper: PROBE_CALIBRATE -> ACCEPT -> SAVE_CONFIG
-    FIRMWARE_MANAGED, ///< Firmware/macros auto-persist (FlashForge, Snapmaker U1, Artillery M1,
-                      ///< ForgeX-mod)
-    ENDSTOP ///< Endstop: Z_ENDSTOP_CALIBRATE -> ACCEPT -> Z_OFFSET_APPLY_ENDSTOP -> SAVE_CONFIG
+    FIRMWARE_MANAGED, ///< No HelixScreen Save step: SET_GCODE_OFFSET, then the firmware's call
+    ENDSTOP           ///< Endstop: Z_ENDSTOP_CALIBRATE -> ACCEPT -> SAVE_CONFIG
 };
+
+/**
+ * @brief What Print Tune can truthfully say about a z-offset adjustment
+ *
+ * Published as the `z_offset_tune_hint` subject; the values are the XML's ref_values.
+ */
+enum class ZOffsetTuneHint {
+    SAVE_ON_CONTROLS = 0,      ///< Temporary unless the user saves it (Save Z Offset)
+    AUTO_SAVED = 1,            ///< The firmware or an installed module persists it
+    TEMPORARY = 2,             ///< No save path: it lasts until the print ends
+    TEMPORARY_TOOL_CHANGE = 3, ///< As TEMPORARY, and a tool change re-applies the head's own
+                               ///< stored offset over it
+    AUTO_SAVED_PER_HEAD = 4,   ///< The firmware saves it for the mounted head; the other heads
+                               ///< keep their own
+    SAVE_ALL_HEADS = 5,        ///< Applies to the mounted head until a tool change; a Save after
+                               ///< the print folds it into the offset every head shares
+};
+
+/**
+ * @brief Pick the tune hint from what is known about persistence
+ *
+ * @param strategy the save strategy (resolve_z_offset_save_strategy())
+ * @param external_persistence an installed z-offset persistence provider is latched
+ * @param db_persists the printer database does not say the firmware drops the offset
+ *        (`z_offset_persists`, default true)
+ * @param tool_change_resets the printer database's `tool_change_resets_z_offset`
+ * @param save_enabled the user offers Z-offset saves on this printer
+ *        (helix::zoffset::save_enabled()); off turns a Save step into no save path
+ * @param per_head the firmware keeps a Z offset per head
+ *        (helix::zoffset::firmware_applies_z_offset_per_head())
+ */
+ZOffsetTuneHint resolve_z_offset_tune_hint(ZOffsetCalibrationStrategy strategy,
+                                           bool external_persistence, bool db_persists,
+                                           bool tool_change_resets, bool save_enabled,
+                                           bool per_head = false);
+
+/**
+ * @brief Pick the Z-offset calibration strategy for a printer
+ *
+ * A strategy the printer database names wins. Otherwise Z0 decides: a numeric
+ * stepper_z position_endstop means Z homes on a switch, so the endstop holds Z0
+ * and only Z_ENDSTOP_CALIBRATE / Z_OFFSET_APPLY_ENDSTOP move it, probe or not.
+ * Without one, a probe is the Z endstop (PROBE_CALIBRATE). Klipper registers the
+ * endstop commands only when that option is set (klippy/extras/manual_probe.py);
+ * a delta has no [stepper_z] and registers only its own Z_OFFSET_APPLY_ENDSTOP,
+ * so a delta without a probe gets FIRMWARE_MANAGED, whose commands every
+ * kinematics has. No probe and no endstop reading on any other kinematics stays
+ * ENDSTOP: Klipper requires position_endstop there, so the reading is late.
+ *
+ * @param db_strategy the database's `z_offset_calibration_strategy`, "" for none
+ * @param z_position_endstop_numeric stepper_z position_endstop is a number
+ * @param kinematics `[printer] kinematics`, "" while unknown
+ */
+ZOffsetCalibrationStrategy resolve_z_offset_calibration_strategy(std::string_view db_strategy,
+                                                                 bool has_probe,
+                                                                 bool z_position_endstop_numeric,
+                                                                 std::string_view kinematics);
+
+/**
+ * @brief Pick where a Save writes the machine-wide Z offset
+ *
+ * The calibration strategy, except where the printer database names a save
+ * target of its own (`z_offset_save`): a firmware that manages calibration
+ * itself and yet keeps no adjustment ("probe" saves to the probe's z_offset,
+ * "endstop" to stepper_z's position_endstop). An installed persistence provider
+ * keeps FIRMWARE_MANAGED: it already saves the offset.
+ *
+ * @param calibration the resolved calibration strategy
+ * @param db_save the database's `z_offset_save`, "" for none
+ * @param external_persistence an installed z-offset persistence provider is latched
+ */
+ZOffsetCalibrationStrategy resolve_z_offset_save_strategy(ZOffsetCalibrationStrategy calibration,
+                                                          std::string_view db_save,
+                                                          bool external_persistence);
 
 /**
  * @brief The printer type and what it decides: the pre-print option set and the
@@ -44,6 +123,28 @@ class PrinterProfileState {
 
     void init_subjects(bool register_xml = true);
     void deinit_subjects();
+
+    /// Forget the printer this state described: the plain members that
+    /// deinit_subjects() leaves alone. PrinterState::clear_printer_data() runs it.
+    void clear_data() {
+        printer_type_.clear();
+        pre_print_option_set_ = PrePrintOptionSet();
+        z_offset_calibration_strategy_ = ZOffsetCalibrationStrategy::PROBE_CALIBRATE;
+        z_offset_save_strategy_ = ZOffsetCalibrationStrategy::PROBE_CALIBRATE;
+        external_persistence_ = false;
+        // The tune hint subject is seeded from this cached value on re-init.
+        z_offset_tune_hint_value_ = ZOffsetTuneHint::SAVE_ON_CONTROLS;
+        z_offset_save_enabled_ = true;
+        db_z_offset_persists_ = true;
+        db_tool_change_resets_z_offset_ = false;
+        z_position_endstop_numeric_ = false;
+        kinematics_.clear();
+        db_enclosed_ = false;
+        db_hides_dot_dirs_ = false;
+        timelapse_default_enabled_ = false;
+        heat_soak_macro_.clear();
+        firmware_option_defaults_.clear();
+    }
 
     /**
      * @brief Resolve @p type against the printer database
@@ -74,18 +175,64 @@ class PrinterProfileState {
      * @brief Record whether an installed module persists the z-offset itself
      *
      * While set the strategy resolves to FIRMWARE_MANAGED whatever the type
-     * says (prestonbrown/helixscreen#1401). The caller re-resolves the type.
+     * says, and the tune hint to AUTO_SAVED (prestonbrown/helixscreen#1401).
+     * The caller re-resolves the type.
      * @return true when the flag changed
      */
     bool set_external_persistence(bool persisted);
+
+    /**
+     * @brief Record how Z finds Z0, for the strategy when the database names none
+     *
+     * @param z_position_endstop_numeric stepper_z position_endstop is a number
+     * @param kinematics `[printer] kinematics`
+     * The caller re-resolves the type.
+     * @return true when either input changed
+     */
+    bool set_z_homing(bool z_position_endstop_numeric, const std::string& kinematics);
     bool external_persistence() const {
         return external_persistence_;
+    }
+
+    /**
+     * @brief Record whether the firmware keeps a Z offset per head
+     *
+     * Feeds the tune hint, which then says the adjustment is saved for the
+     * mounted head only. The caller re-resolves the type.
+     * @return true when the flag changed
+     */
+    bool set_z_offset_per_head(bool per_head);
+
+    /**
+     * @brief Whether the firmware applies each head's own Z offset at pickup
+     *
+     * True where discovery found per-head storage (set_z_offset_per_head()) or the
+     * database says a tool change re-applies the head's stored offset
+     * (`tool_change_resets_z_offset`). An absolute SET_GCODE_OFFSET Z= there lands
+     * on the mounted head's offset, so adjustments go relative and the manual
+     * Z-offset calibration, which ends in one, is not offered. Published as
+     * `z_offset_reapplied_per_head`.
+     */
+    bool z_offset_reapplied_per_head() const {
+        return z_offset_per_head_ || db_tool_change_resets_z_offset_;
     }
 
     /// Default for the synthesized timelapse option: the global
     /// moonraker-timelapse `enabled` setting (#1094).
     void set_timelapse_default_enabled(bool enabled) {
         timelapse_default_enabled_ = enabled;
+    }
+
+    /// The soak macro the synthesized heat soak option runs ahead of the
+    /// start; empty when the printer has none or the user turned it off.
+    void set_heat_soak_macro(std::string macro) {
+        heat_soak_macro_ = std::move(macro);
+    }
+
+    /// The database declares this printer's own timelapse option, so its firmware
+    /// records timelapses and the plugin's controls do not apply.
+    [[nodiscard]] bool firmware_owns_timelapse() const {
+        return firmware_owns_timelapse_;
     }
 
     /// Merge the settings a self-storing firmware holds, keyed by option id.
@@ -107,9 +254,28 @@ class PrinterProfileState {
     ZOffsetCalibrationStrategy z_offset_calibration_strategy() const {
         return z_offset_calibration_strategy_;
     }
+    /// Where a Save writes the machine-wide offset (resolve_z_offset_save_strategy()).
+    /// FIRMWARE_MANAGED means the firmware persists it and there is nothing to save.
+    ZOffsetCalibrationStrategy z_offset_save_strategy() const {
+        return z_offset_save_strategy_;
+    }
     /// The printer database says this printer type is enclosed.
     bool db_enclosed() const {
         return db_enclosed_;
+    }
+
+    /// Whether this printer's Klipper skips dot-directories when it resolves a
+    /// print (the printer database's `klipper_hides_dot_dirs`): files the app
+    /// stages for printing must sit in a visible directory.
+    bool klipper_hides_dot_dirs() const {
+        return db_hides_dot_dirs_;
+    }
+
+    /// Whether this printer's firmware turns the heaters off itself when a
+    /// print errors (the printer database's `firmware_owns_error_heaters`):
+    /// the app sends no heater command of its own.
+    bool firmware_owns_error_heaters() const {
+        return db_firmware_owns_error_heaters_;
     }
 
     /**
@@ -122,9 +288,22 @@ class PrinterProfileState {
     lv_subject_t* get_printer_type_subject() {
         return &printer_type_subject_;
     }
-    /// 1 when Save Z Offset is needed, 0 when firmware or a module auto-saves.
+    /// 1 when HelixScreen offers Save Z Offset, 0 when the strategy has no Save step.
     lv_subject_t* get_z_offset_can_save_subject() {
         return &z_offset_can_save_;
+    }
+    /// Whether Z-offset saving is offered on this printer, as
+    /// helix::zoffset::save_enabled() decides it; feeds the tune hint.
+    /// Returns true when the published hint changed.
+    bool set_z_offset_save_enabled(bool enabled);
+
+    /// The ZOffsetTuneHint for the resolved type, as an int.
+    lv_subject_t* get_z_offset_tune_hint_subject() {
+        return &z_offset_tune_hint_;
+    }
+    /// 1 when z_offset_reapplied_per_head(), as an int for XML.
+    lv_subject_t* get_z_offset_reapplied_per_head_subject() {
+        return &z_offset_reapplied_per_head_;
     }
 
   private:
@@ -137,16 +316,33 @@ class PrinterProfileState {
     PrePrintOptionSet pre_print_option_set_;
     ZOffsetCalibrationStrategy z_offset_calibration_strategy_ =
         ZOffsetCalibrationStrategy::PROBE_CALIBRATE;
+    ZOffsetCalibrationStrategy z_offset_save_strategy_ =
+        ZOffsetCalibrationStrategy::PROBE_CALIBRATE;
     bool external_persistence_ = false;
+    bool z_position_endstop_numeric_ = false;
+    std::string kinematics_;
+    bool z_offset_per_head_ = false;
+
+    void publish_z_offset_reapplied_per_head();
+    ZOffsetTuneHint z_offset_tune_hint_value_ = ZOffsetTuneHint::SAVE_ON_CONTROLS;
+    bool z_offset_save_enabled_ = true;
+    bool db_z_offset_persists_ = true;
+    bool db_tool_change_resets_z_offset_ = false;
     bool db_enclosed_ = false;
+    bool db_hides_dot_dirs_ = false;
+    bool db_firmware_owns_error_heaters_ = false;
     bool timelapse_default_enabled_ = false;
+    bool firmware_owns_timelapse_ = false;
+    std::string heat_soak_macro_;
     /// What the firmware reports for each pre-print option it stores itself.
     /// Empty on printers whose firmware stores none.
     std::map<std::string, bool> firmware_option_defaults_;
 
-    lv_subject_t printer_type_subject_{};
+    helix::Subject printer_type_subject_{};
     char printer_type_subject_buf_[128];
-    lv_subject_t z_offset_can_save_{};
+    helix::Subject z_offset_can_save_{};
+    helix::Subject z_offset_tune_hint_{};
+    helix::Subject z_offset_reapplied_per_head_{};
 };
 
 } // namespace helix

@@ -2,24 +2,35 @@
 #pragma once
 
 #include "ui_context_menu.h"
-#include "ui_observer_guard.h"
 
 #include "ams_error.h"
 #include "async_lifetime_guard.h"
-#include "src/ui/panel_widgets/tiled_panel_widget.h"
+#include "core/observer_guard.h"
+#include "display_numbering.h"
+#include "panel_widget.h"
+#include "src/ui/panel_widgets/tool_switcher_layout.h"
 #include "subject_managed_panel.h"
 
-#include <cstdint>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace helix {
 
 class PrinterState;
 class ToolSwitcherTestAccess;
+struct HeadIdentity;
 
-class ToolSwitcherWidget : public TiledPanelWidget {
+/// Draws its own measured layout (decide_tool_switcher_layout()), so it takes no
+/// part in the TileSizing ladder.
+class ToolSwitcherWidget : public PanelWidget {
   public:
+    /// The most heads the rail draws. A printer with more gets the face, and
+    /// the picker lists every head: the per-head subject pools start at this
+    /// size and grow to the head count before any cell binds them.
+    static constexpr int kMaxRailHeads = 16;
+
     explicit ToolSwitcherWidget(PrinterState& printer_state);
     ~ToolSwitcherWidget() override;
 
@@ -29,115 +40,101 @@ class ToolSwitcherWidget : public TiledPanelWidget {
         return "tool_switcher";
     }
     void on_size_changed(int colspan, int rowspan, int width_px, int height_px) override;
-    /// Pills lay themselves out in any box they are given; the compact form
-    /// is a sized tile and refuses what TileSizing cannot draw.
-    bool fits_at(int width_px, int height_px) const override {
-        return !is_compact_at(width_px, height_px) || sizing_.fits(width_px, height_px);
-    }
-    bool has_overlay_open() const override {
-        return picker_.is_visible();
-    }
-
-    // Static instance tracker for callbacks from static event handlers
-    static ToolSwitcherWidget* s_active_instance;
+    /// Whether the content box (the tile less space_md each side) holds one
+    /// touch target on both axes: the face every smaller box would fall to.
+    bool fits_at(int width_px, int height_px) const override;
+    /// Whether the picker this tile raised is open.
+    bool has_overlay_open() const override;
 
   private:
     friend class ToolSwitcherTestAccess;
 
-    /// Single-select list of the printer's tools, raised by a tap on the compact
-    /// tile. Picking a row issues the change; a tap outside it chooses nothing.
-    class ToolPicker : public helix::ui::ContextMenu {
-        HELIX_CONTEXT_MENU_KIND(ToolPicker)
-
-      public:
-        explicit ToolPicker(ToolSwitcherWidget& owner) : owner_(owner) {}
-
-      protected:
-        const char* xml_component_name() const override {
-            return "tool_switcher_picker";
-        }
-        void on_created(lv_obj_t* backdrop) override;
-
-      private:
-        ToolSwitcherWidget& owner_;
-    };
-
     PrinterState& printer_state_;
     lv_obj_t* widget_obj_ = nullptr;
     lv_obj_t* parent_screen_ = nullptr;
-    ToolPicker picker_{*this};
-    /// Compact-mode tool label. Held so the print gate can grey it without
-    /// re-running the whole rebuild; nulled by rebuild_pills() and detach().
-    lv_obj_t* compact_label_ = nullptr;
 
     // Physical size the widget was last granted, cached for observer paths
-    // (tool_count_observer_, on_active_tool_changed()) that fire later and
-    // need to know which layout is currently built without a size to read.
+    // (the heads listener, on_active_tool_changed()) that fire later and
+    // need to re-decide without a size to read.
     int current_width_px_ = 0;
     int current_height_px_ = 0;
 
-    ObserverGuard active_tool_observer_;
-    ObserverGuard tool_count_observer_;
+    /// The verdict last published, and the label form the segments read in.
+    ToolSwitcherLayout layout_{};
+    ui::ToolLabelForm label_form_ = ui::ToolLabelForm::Full;
+    /// This tile's listener on ui::ToolHeadsModel, 0 while detached.
+    int heads_listener_ = 0;
+    /// Re-publishes the head readings on a °C/°F switch.
+    ObserverGuard temp_unit_observer_;
     ObserverGuard print_state_observer_;
-
-    std::vector<lv_obj_t*> pill_buttons_;
-
-    // Grid layout descriptors for multi-row pill layout. LVGL stores these
-    // pointers (no copy), so the backing arrays must outlive the layout.
-    std::vector<int32_t> grid_col_dsc_;
-    std::vector<int32_t> grid_row_dsc_;
-
-    // tool_switcher_container, cached so teardown can strip its grid layout:
-    // LVGL keeps pointers into grid_col_dsc_/grid_row_dsc_ rather than copies.
-    lv_obj_t* pill_container_ = nullptr;
-
-    /// 1 while the compact form is shown; XML hides the other form.
-    lv_subject_t compact_subject_{};
-    lv_subject_t active_label_subject_{};
-    char active_label_buf_[32] = {};
-    SubjectManager subjects_;
+    ObserverGuard spool_latch_observer_;
 
     // MUST stay declared LAST: reverse-declaration destruction makes this the
     // first member torn down, invalidating every captured token before any
     // observer destructs. Without this, queued observer callbacks captured
     // via tok.defer() see token.expired() == false after the observers are
-    // already gone and dereference a half-destroyed widget. See temp_stack_widget.h
-    // (commit 45abc8c2a, bundle AX3CKAKB).
+    // already gone and dereference a half-destroyed widget. See temp_stack_widget.h.
     helix::AsyncLifetimeGuard lifetime_;
 
-    void rebuild_pills();
-    void rebuild_compact();
-    void show_tool_picker();
-    void handle_tool_selected(int tool_index);
+    /// The widget a segment belongs to: a rail cell's tile, or the open picker's owner.
+    static ToolSwitcherWidget* from_event(lv_event_t* e);
 
-    /// Null every cached widget pointer (pills, compact label, container
-    /// hooks, tile root) without touching observers or the widget tree.
-    /// Shared by detach() and the raw-delete hook.
+    void show_tool_picker();
+    /// Close the picker when this tile raised it.
+    void hide_mount_picker();
+    void forget_heads_listener();
+    /// Mount head @p head_index (an index into ToolState::physical_heads())
+    /// by its own tool. Every segment and picker index is a head index: the
+    /// switcher draws physical heads, and the filament panel chooses lanes.
+    void handle_tool_selected(int head_index);
+    /// A rail segment's tap: mount that head, or raise the sheet when it is
+    /// the mounted one.
+    void handle_segment_tapped(int head_index);
+
+    /// Null every cached widget pointer without touching observers or the
+    /// widget tree. Shared by detach() and the raw-delete hook.
     void forget_tile_widgets();
 
     void on_hooked_root_deleted() override;
 
-    // Layout predicates over the cached granted size — shared by the readers
-    // that fire from on_size_changed() itself and the ones that fire later
-    // from observers (tool_count_observer_, on_active_tool_changed()).
-    bool is_compact_size() const;
-    /// Pills show only when every pill fits legibly in this box; otherwise the
-    /// compact form does.
-    static bool is_compact_at(int width_px, int height_px);
+    /// Measure the cached box, decide, and publish everything the XML binds.
+    void publish();
+    /// The mode and geometry for the cached box, and the label form the
+    /// segments or face have room for.
+    void publish_layout();
+    /// Every head's segment text and colour, the detail rows, the face and
+    /// whether the cells hold a second line, from ToolState, the filament
+    /// system and the temperatures.
+    void publish_heads();
+    /// Head @p i's new temperature: its segment's temperature (and second
+    /// line in the Code form), its detail line, the face's second line when
+    /// it is mounted, and whether the second lines still fit. Labels, colours
+    /// and materials keep what publish_heads() last published.
+    void publish_head_temp(int i);
+    /// Whether every cell shown holds its second line.
+    void publish_two_line();
+    /// Head @p i's temperature, empty while unknown.
+    std::string head_temp_text(int i) const;
+    /// Whether head @p i reads hot.
+    bool head_hot(int i) const;
+    /// Head @p i's detail line, named for @p head: its name, the lane it holds
+    /// where it has several, material and temperature, in the full form for
+    /// the @p main line where the content box has room for it.
+    std::string detail_head_text(int i, const HeadIdentity& head, bool main) const;
 
-    /// Columns and rows of equal pill cells; zero when no arrangement fits.
-    struct PillGrid {
-        int cols = 0;
-        int rows = 0;
-        bool fits() const {
-            return cols > 0;
-        }
-    };
-    /// The arrangement of equal cells, each holding the widest tool label
-    /// legibly in a width_px x height_px tile, whose cells are squarest.
-    static PillGrid pill_grid_at(int width_px, int height_px);
-    /// Budget the compact value at the widest label any tool carries.
-    void refresh_label_budget();
+    /// @p head's label in @p form, in the connected printer's tool noun.
+    static std::string tool_text(const HeadIdentity& head, ui::ToolLabelForm form);
+    /// What a wide segment calls @p head: its configured name, else "Tool 1".
+    static std::string name_text(const HeadIdentity& head);
+    /// What a narrow segment calls @p head: its number in the printer's own
+    /// numbering ("1", or "T0" where the machine is labeled by G-code name).
+    /// The sheet's Short form, so the rail and the sheet never name one head two ways.
+    static std::string short_text(const HeadIdentity& head);
+    /// The G-code name @p head answers to ("T0"): a wide segment's second line.
+    static std::string code_text(const HeadIdentity& head);
+    /// A segment's second line under @p head's own: in Full the lane it holds
+    /// or the G-code name, in Short the lane and @p temp.
+    std::string segment_sub_text(const HeadIdentity& head, const std::string& temp) const;
     void on_active_tool_changed(int tool_index);
 
     /**
@@ -155,17 +152,40 @@ class ToolSwitcherWidget : public TiledPanelWidget {
      */
     [[nodiscard]] AmsError tool_change_refusal() const;
 
-    /// Grey the pills / compact label whenever tool_change_refusal() refuses.
-    /// Called from both rebuild paths and from the print-state observer, so a
-    /// recycled instance re-applies it on attach as well as on state change.
+    /// Publish tool_switcher_change_blocked: tool_change_refusal(), or spools
+    /// on the bed. Called from publish() and the print-state and latch
+    /// observers, so a recycled instance re-applies it on attach as well as on
+    /// state change.
     void refresh_print_gating();
 
-    /// Issue the change and report any refusal. Static so the confirmation
-    /// modal's stateless event callback shares the one on_error path.
-    static void dispatch_tool_change(int tool_index);
+    /// Whether spools lying on the bed refuse every move, telling the user so
+    /// when they do. The tile is disabled then too; this catches the tap that
+    /// lands first.
+    [[nodiscard]] bool refuse_while_spools_on_bed() const;
+
+    /// The action cells the connected backend offers: Park where it can dock
+    /// the mounted tool, the feeder where it has one the user can open.
+    static ToolSwitcherActions actions_offered();
+    /// Publish actions_offered() for the rail's action cells and the picker's
+    /// footer.
+    void refresh_action_support();
+    /// Whether a job holding the machine or spools on the bed refuse an action
+    /// that moves it, telling the user so when they do. @p technical is the
+    /// log text, @p while_printing the user's copy for the print case.
+    [[nodiscard]] bool refuse_machine_action(const char* technical,
+                                             const char* while_printing) const;
+    /// Dock the mounted tool, refusing while a print holds the machine or
+    /// nothing is mounted. Every Park tap lands here.
+    void handle_park_requested();
+    /// Open the feeder when it is closed and close it when it is open,
+    /// refusing while a print holds the machine. Every feeder tap lands here.
+    void handle_feeder_toggled();
 
   public:
-    static void tool_compact_cb(lv_event_t* e);
+    static void tool_segment_cb(lv_event_t* e);
+    static void tool_face_cb(lv_event_t* e);
+    static void tool_park_cb(lv_event_t* e);
+    static void tool_feeder_cb(lv_event_t* e);
 };
 
 void register_tool_switcher_widget();

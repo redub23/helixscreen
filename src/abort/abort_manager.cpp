@@ -5,35 +5,29 @@
 #include "ui_callback_helpers.h"
 #include "ui_effects.h"
 #include "ui_emergency_stop.h"
-#include "ui_update_queue.h"
 #include "ui_utils.h"
 
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
+#include "core/observer_factory.h"
+#include "core/static_panel_registry.h"
+#include "core/update_queue.h"
 #include "i_moonraker_api.h"
-#include "observer_factory.h"
+#include "moonraker_request_tracker.h"
 #include "printer_recovery_service.h"
 #include "printer_state.h"
 #include "safety_settings_manager.h"
-#include "static_panel_registry.h"
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <cstring>
 
 namespace helix {
-
-// ============================================================================
-// Singleton Instance
-// ============================================================================
 
 AbortManager& AbortManager::instance() {
     static AbortManager instance;
     return instance;
 }
-
-// ============================================================================
-// Initialization
-// ============================================================================
 
 void AbortManager::init(IMoonrakerAPI* api, PrinterState* state) {
     api_ = api;
@@ -46,7 +40,6 @@ void AbortManager::init_subjects() {
         return;
     }
 
-    // Register XML component for the modal
     lv_xml_register_component_from_file(
         helix::asset_component_uri("ui_xml/abort_progress_modal.xml").c_str());
 
@@ -59,11 +52,9 @@ void AbortManager::init_subjects() {
          }},
     });
 
-    // Initialize state subject (default IDLE)
     UI_MANAGED_SUBJECT_INT(abort_state_subject_, static_cast<int>(State::IDLE), "abort_state",
                            subjects_);
 
-    // Initialize progress message subject
     UI_MANAGED_SUBJECT_STRING(progress_message_subject_, progress_message_buf_, "",
                               "abort_progress_message", subjects_);
 
@@ -81,7 +72,6 @@ void AbortManager::deinit_subjects() {
         return;
     }
 
-    // Cancel any pending timers
     cancel_all_timers();
 
     // Clear klippy observer before deinitializing subjects
@@ -92,7 +82,6 @@ void AbortManager::deinit_subjects() {
     // (Display may already be deleted if window was closed via X button)
     helix::ui::safe_delete(backdrop_);
 
-    // Deinitialize all subjects via RAII manager
     subjects_.deinit_all();
 
     subjects_initialized_ = false;
@@ -103,8 +92,7 @@ void AbortManager::deinit_subjects() {
 // Public API
 // ============================================================================
 
-void AbortManager::start_abort() {
-    // Ignore if already aborting
+void AbortManager::start_abort(Entry entry) {
     if (is_aborting()) {
         spdlog::debug("[AbortManager] Already aborting, ignoring start_abort()");
         return;
@@ -114,9 +102,23 @@ void AbortManager::start_abort() {
 
     spdlog::info("[AbortManager] Starting abort sequence");
     escalation_level_ = 0;
+    heater_interrupt_sent_ms_ = 0;
     {
         std::lock_guard<std::mutex> lock(message_mutex_);
         last_result_message_.clear();
+    }
+
+    if (entry == Entry::Cancel) {
+        spdlog::info("[AbortManager] Caller ended the queue's wait; cancelling directly");
+        set_state(State::SENT_CANCEL);
+        set_progress_message("Stopping print...");
+        send_cancel_print();
+        return;
+    }
+    if (entry == Entry::EmergencyStop) {
+        spdlog::info("[AbortManager] Caller confirmed an emergency stop");
+        escalate_to_estop();
+        return;
     }
 
     // Ask the capability instead of probing: sending HEATER_INTERRUPT to firmware without it
@@ -148,6 +150,22 @@ void AbortManager::start_abort() {
 bool AbortManager::is_aborting() const {
     State current = abort_state_.load();
     return current != State::IDLE && current != State::COMPLETE;
+}
+
+namespace {
+int64_t steady_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+} // namespace
+
+bool AbortManager::interrupted_a_command() const {
+    const int64_t sent = heater_interrupt_sent_ms_.load();
+    if (sent == 0) {
+        return false;
+    }
+    return is_aborting() || steady_now_ms() - sent < kInterruptEchoWindowMs;
 }
 
 bool AbortManager::is_idle() const {
@@ -236,10 +254,11 @@ void AbortManager::try_heater_interrupt() {
     commands_sent_++;
 
     // Start timeout timer (one-shot; guard auto-deletes on reassignment or destruction)
-    auto* t = lv_timer_create(heater_interrupt_timer_cb, HEATER_INTERRUPT_TIMEOUT_MS, this);
+    auto* t = lv_timer_create(heater_interrupt_timer_cb, kHeaterInterruptTimeoutMs, this);
     lv_timer_set_repeat_count(t, 1);
     heater_interrupt_timer_.reset(t);
 
+    heater_interrupt_sent_ms_ = steady_now_ms();
     // Send HEATER_INTERRUPT G-code.
     // ERROR_OWNERSHIP_OK: the error advances the abort state machine; "Unknown
     // command" from a printer without it is expected and must stay quiet.
@@ -265,12 +284,10 @@ void AbortManager::start_probe() {
 
     commands_sent_++;
 
-    // Start timeout timer (one-shot)
-    auto* t = lv_timer_create(probe_timer_cb, PROBE_TIMEOUT_MS, this);
+    auto* t = lv_timer_create(probe_timer_cb, kProbeTimeoutMs, this);
     lv_timer_set_repeat_count(t, 1);
     probe_timer_.reset(t);
 
-    // Send M115 to probe the queue
     api_->execute_gcode(
         "M115",
         // Success - queue is responsive
@@ -305,7 +322,6 @@ void AbortManager::send_cancel_print() {
 
     commands_sent_++;
 
-    // Start timeout timer (one-shot)
     bool escalation_enabled = SafetySettingsManager::instance().get_cancel_escalation_enabled();
     uint32_t timeout_ms;
     if (escalation_enabled) {
@@ -316,9 +332,9 @@ void AbortManager::send_cancel_print() {
         spdlog::info("[AbortManager] Cancel escalation enabled, timeout: {}ms", timeout_ms);
     } else {
         // Escalation disabled — still create a nudge timer so user gets feedback
-        timeout_ms = CANCEL_NUDGE_MS;
+        timeout_ms = kCancelNudgeMs;
         spdlog::info("[AbortManager] Cancel escalation disabled, nudge timer at {}ms",
-                     CANCEL_NUDGE_MS);
+                     kCancelNudgeMs);
     }
     auto* ct = lv_timer_create(cancel_timer_cb, timeout_ms, this);
     lv_timer_set_repeat_count(ct, 1);
@@ -365,7 +381,6 @@ void AbortManager::escalate_to_estop() {
 
     commands_sent_++;
 
-    // Send M112 emergency stop
     api_->emergency_stop(
         lifetime_.bg_cb("AbortManager::estop_ok", [this]() { on_estop_sent(); }),
         // Even on error, proceed to restart (M112 may have worked)
@@ -377,6 +392,10 @@ void AbortManager::send_firmware_restart() {
     spdlog::info("[AbortManager] Initiating recovery (firmware_restart + platform fallback)");
     set_state(State::SENT_RESTART);
     set_progress_message("Restarting...");
+
+    auto* rt = lv_timer_create(restart_timer_cb, kRestartTimeoutMs, this);
+    lv_timer_set_repeat_count(rt, 1);
+    restart_timer_.reset(rt);
 
     // If no API, just stay in SENT_RESTART state
     // Tests will call on_restart_sent() via AbortManagerTestAccess to progress
@@ -392,16 +411,18 @@ void AbortManager::send_firmware_restart() {
     // fault leaves the rpi-MCU bridge (klipper_mcu daemon) shut down, which
     // *traps* a plain printer.firmware_restart — only bouncing klipper_mcu
     // first via helix-recover.sh clears it. Stock Klipper / Pi hosts fall
-    // through to printer.firmware_restart and behave exactly as before.
+    // through to a plain printer.firmware_restart.
     PrinterRecoveryService recovery(api_);
     recovery.recover(
-        lifetime_.bg_cb("AbortManager::restart_ok", [this]() { on_restart_sent(); }),
+        lifetime_.bg_cb("AbortManager::restart_ok",
+                        [this](RecoveryOutcome outcome) { on_restart_sent(outcome); }),
         // Even on error, proceed to wait for reconnect — Klipper may
         // still come back via natural recovery, and if it doesn't the
         // reconnect timer surfaces the recovery dialog so the user has
         // a path forward.
-        lifetime_.bg_cb("AbortManager::restart_err",
-                        [this](const MoonrakerError& /* err */) { on_restart_sent(); }));
+        lifetime_.bg_cb("AbortManager::restart_err", [this](const MoonrakerError& /* err */) {
+            on_restart_sent(RecoveryOutcome::RESTART_ISSUED);
+        }));
 }
 
 void AbortManager::wait_for_reconnect() {
@@ -414,8 +435,7 @@ void AbortManager::wait_for_reconnect() {
     set_state(State::WAITING_RECONNECT);
     set_progress_message("Restarting...");
 
-    // Start reconnect timeout timer (one-shot)
-    auto* rt = lv_timer_create(reconnect_timer_cb, RECONNECT_TIMEOUT_MS, this);
+    auto* rt = lv_timer_create(reconnect_timer_cb, kReconnectTimeoutMs, this);
     lv_timer_set_repeat_count(rt, 1);
     reconnect_timer_.reset(rt);
 
@@ -438,11 +458,10 @@ void AbortManager::complete_abort(const char* message) {
     // Clear klippy observer since we're no longer waiting for reconnect
     klippy_observer_.reset();
 
-    // Always clear the suppression flag at end-of-abort. Previously this was
-    // only cleared by on_klippy_state_changed when Klipper transitioned
-    // SHUTDOWN→READY, so a reconnect timeout (K2 with CFS trsync wedged
-    // klipper_mcu — see helix-recover.sh) latched the flag forever and
-    // silently suppressed every future recovery dialog.
+    // Always clear the suppression flag at end-of-abort, not only on a
+    // SHUTDOWN→READY transition: a reconnect timeout (K2 with CFS trsync
+    // wedged klipper_mcu, see helix-recover.sh) never sees READY, and a flag
+    // left set silently suppresses every future recovery dialog.
     bool was_handling_shutdown = shutdown_recovery_in_progress_.exchange(false);
 
     // Set print outcome to CANCELLED for UI badge display
@@ -490,13 +509,11 @@ void AbortManager::on_heater_interrupt_success() {
         return; // Stale callback
     }
 
-    // Cancel timeout timer
     heater_interrupt_timer_.reset();
 
     spdlog::info("[AbortManager] HEATER_INTERRUPT supported (command succeeded)");
     heater_interrupt_support_ = HeaterInterruptSupport::SUPPORTED;
 
-    // Proceed to PROBE_QUEUE
     set_state(State::PROBE_QUEUE);
     set_progress_message("Stopping print...");
     start_probe();
@@ -507,13 +524,11 @@ void AbortManager::on_heater_interrupt_error() {
         return; // Stale callback
     }
 
-    // Cancel timeout timer
     heater_interrupt_timer_.reset();
 
     spdlog::info("[AbortManager] HEATER_INTERRUPT unsupported (command failed)");
     heater_interrupt_support_ = HeaterInterruptSupport::UNSUPPORTED;
 
-    // Proceed to PROBE_QUEUE
     set_state(State::PROBE_QUEUE);
     set_progress_message("Stopping print...");
     start_probe();
@@ -529,7 +544,6 @@ void AbortManager::on_heater_interrupt_timeout() {
     spdlog::warn("[AbortManager] HEATER_INTERRUPT timed out, treating as unsupported");
     heater_interrupt_support_ = HeaterInterruptSupport::UNSUPPORTED;
 
-    // Proceed to PROBE_QUEUE
     set_state(State::PROBE_QUEUE);
     set_progress_message("Stopping print...");
     start_probe();
@@ -540,7 +554,6 @@ void AbortManager::on_probe_response() {
         return; // Stale callback
     }
 
-    // Cancel timeout timer
     probe_timer_.reset();
 
     spdlog::info("[AbortManager] Queue responsive, sending cancel via RPC");
@@ -574,13 +587,12 @@ void AbortManager::on_cancel_success() {
         return; // Stale callback
     }
 
-    // Cancel timeout timer
     cancel_timer_.reset();
 
     // Note: cancel_state_observer_ is cleaned up by complete_abort() → cancel_all_timers()
 
     spdlog::info("[AbortManager] printer.print.cancel succeeded");
-    complete_abort("Print cancelled");
+    complete_abort("Print canceled");
 }
 
 void AbortManager::on_cancel_timeout() {
@@ -597,7 +609,7 @@ void AbortManager::on_cancel_timeout() {
         escalate_to_estop();
     } else {
         spdlog::info("[AbortManager] Cancel taking a while, escalation disabled — showing nudge");
-        set_progress_message("Cancelling is taking a while.\nUse E-Stop to stop immediately.");
+        set_progress_message("Canceling is taking a while.\nUse E-Stop to stop immediately.");
     }
 }
 
@@ -610,9 +622,19 @@ void AbortManager::on_estop_sent() {
     send_firmware_restart();
 }
 
-void AbortManager::on_restart_sent() {
+void AbortManager::on_restart_sent(RecoveryOutcome outcome) {
     if (abort_state_ != State::SENT_RESTART) {
         return; // Stale callback
+    }
+    restart_timer_.reset();
+
+    // A verified READY may already have reached the klippy subject, so
+    // wait_for_reconnect()'s SHUTDOWN-then-READY edge would never come.
+    if (outcome == RecoveryOutcome::KLIPPY_READY) {
+        shutdown_recovery_in_progress_.store(false);
+        spdlog::info("[AbortManager] Recovery verified Klippy ready, abort complete");
+        complete_abort("Print aborted. Home before resuming.");
+        return;
     }
 
     spdlog::info("[AbortManager] FIRMWARE_RESTART sent, waiting for reconnect");
@@ -641,7 +663,6 @@ void AbortManager::on_klippy_state_changed(KlippyState klippy_state) {
             return;
         }
 
-        // Cancel reconnect timer
         reconnect_timer_.reset();
 
         // Clear the persistent shutdown recovery flag - we've seen READY after SHUTDOWN
@@ -671,7 +692,7 @@ void AbortManager::on_print_state_during_cancel(PrintJobState state) {
                      print_job_state_to_string(state));
 
         // complete_abort() → cancel_all_timers() handles timer + observer cleanup
-        complete_abort("Print cancelled");
+        complete_abort("Print canceled");
         break;
 
     // RAW_PRINT_STATE_OK: still-running arms of the cancel wait; see above.
@@ -707,7 +728,7 @@ void AbortManager::set_progress_message(const char* message) {
     progress_message_buf_[sizeof(progress_message_buf_) - 1] = '\0';
 
     if (subjects_initialized_) {
-        lv_subject_copy_string(&progress_message_subject_, progress_message_buf_);
+        lv_subject_set_string(&progress_message_subject_, progress_message_buf_);
     }
 }
 
@@ -716,6 +737,7 @@ void AbortManager::cancel_all_timers() {
     probe_timer_.reset();
     cancel_timer_.reset();
     reconnect_timer_.reset();
+    restart_timer_.reset();
 
     // Also clean up cancel state observer (may be active during SENT_CANCEL)
     cancel_state_observer_.reset();
@@ -747,13 +769,13 @@ void AbortManager::create_modal() {
         static_cast<lv_obj_t*>(lv_xml_create(backdrop_, "abort_progress_modal", nullptr));
     if (!dialog) {
         spdlog::error("[AbortManager] Failed to create abort_progress_modal");
-        lv_obj_del(backdrop_);
+        lv_obj_delete(backdrop_);
         backdrop_ = nullptr;
         return;
     }
 
     // Start hidden — update_visibility() will show when abort begins
-    lv_obj_add_flag(backdrop_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(backdrop_, true);
     spdlog::debug("[AbortManager] Modal created on lv_layer_top() (hidden)");
 }
 
@@ -777,9 +799,9 @@ void AbortManager::update_visibility() {
     }
 
     if (visible) {
-        lv_obj_remove_flag(backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(backdrop_, false);
     } else {
-        lv_obj_add_flag(backdrop_, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(backdrop_, true);
     }
     spdlog::debug("[AbortManager] Visibility updated: {}", visible ? "visible" : "hidden");
 }
@@ -809,6 +831,21 @@ void AbortManager::cancel_timer_cb(lv_timer_t* timer) {
     if (self) {
         self->cancel_timer_.release(); // One-shot auto-deleted by LVGL
         self->on_cancel_timeout();
+    }
+}
+
+static_assert(AbortManager::kRestartTimeoutMs >
+                  RecoveryTiming{}.chain_deadline_ms + RecoveryTiming{}.script_timeout_ms +
+                      RecoveryTiming{}.poll_interval_ms +
+                      MoonrakerRequestTracker::kDefaultRequestTimeoutMs,
+              "the restart backstop must outlast the recovery chain's worst case");
+
+void AbortManager::restart_timer_cb(lv_timer_t* timer) {
+    auto* self = static_cast<AbortManager*>(lv_timer_get_user_data(timer));
+    if (self) {
+        self->restart_timer_.release(); // One-shot auto-deleted by LVGL
+        spdlog::warn("[AbortManager] Recovery never reported back after {}ms", kRestartTimeoutMs);
+        self->complete_abort("Abort complete (restart timeout). Check printer status.");
     }
 }
 

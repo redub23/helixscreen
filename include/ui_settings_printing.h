@@ -3,13 +3,14 @@
 
 /**
  * @file ui_settings_printing.h
- * @brief Printing Settings overlay - machine limits, retraction, filament temps and
- *        cooldown behaviour, timelapse
+ * @brief Printing Settings overlay - machine limits, retraction, multi-filament system,
+ *        filament temps and cooldown behaviour, timelapse
  *
  * This overlay allows users to configure:
  * - Machine velocity/acceleration limits
  * - Firmware retraction settings (when available)
  * - Enclosure marking
+ * - Multi-filament system management (when an AMS is detected)
  * - Material temperature presets
  * - Cold extrude / post-op nozzle cooldown behaviour
  * - Timelapse recording (when available)
@@ -23,11 +24,16 @@
 
 #pragma once
 
+#include "core/observer_factory.h"
+#include "core/static_panel_registry.h"
 #include "lvgl/lvgl.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 
 namespace helix::settings {
+
+/// The cool-after-filament-ops setting as the Printing page sets it: stored, and a
+/// countdown already running is cancelled when it turns off. Main thread.
+void apply_filament_auto_cooldown(bool enabled);
 
 /**
  * @class PrintingSettingsOverlay
@@ -45,8 +51,20 @@ class PrintingSettingsOverlay : public OverlayBase {
     const char* xml_component() const override {
         return "settings_printing_overlay";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
+    /// The nozzle-offset macro picker binds the macro choice subjects.
+    void init_subjects() override;
     void register_callbacks() override;
+    void on_activate() override;
+
+  private:
+    /// Re-asks the mesh-include status whenever the plr feature publishes a
+    /// non-Absent state, so the rows cannot sit on a stale or missing answer
+    /// while the page is open.
+    ObserverGuard plr_feature_observer_;
 };
 
 inline PrintingSettingsOverlay& get_printing_settings_overlay() {

@@ -58,9 +58,12 @@
 #   check_orphan_subjects.py --repo-root DIR      # scan a tree other than this one
 
 import argparse
+import json
 import pathlib
 import re
 import sys
+import ratchet  # noqa: E402
+from qc_file_cache import FileCache  # noqa: E402
 
 SRC_DIRS = ("src", "include")
 # The subject macros' own doc comments register "my_count"/"name"/"temperature"
@@ -207,11 +210,62 @@ def source_files(root: pathlib.Path) -> list:
             if p.suffix in (".cpp", ".h", ".hpp", ".cc")]
 
 
-def collect_registrations(root: pathlib.Path, files=None, read=None):
+def file_facts(text: str) -> dict:
+    """What one source says on its own: the accessors it defines and the subjects it
+    registers, with each registration's member, or the accessor it re-publishes
+    through, left for collect_registrations to resolve across files.
+
+    accessors: [[accessor, member]]. registrations: [[name, line, member, call]],
+    member None when the call names none, call the accessor a re-publication
+    calls, else None. macro registrations take the member `<name>_`.
+    """
+    accessors = [[m.group(1), m.group(2)] for m in ACCESSOR_DEF_RE.finditer(text)]
+    regs: list[list] = []
+    lines = text.splitlines()
+    # The macro families wrap freely, so their name literal is often not
+    # on the line the macro starts. Scan the whole text for those.
+    for name, member, start, end in find_managed_macro_calls(text):
+        first = text.count("\n", 0, start)
+        last = text.count("\n", 0, end)
+        if any(ALLOW_RE.search(l) for l in lines[first:last + 2]):
+            continue
+        regs.append([name, first + 1, member, None])
+    for n, line in enumerate(lines, 1):
+        # Prose naming a macro is not a registration, and the macros are
+        # documented with worked examples wherever they are mentioned.
+        if COMMENT_LINE_RE.match(line):
+            continue
+        # The call may wrap; accept the opt-out on any of its lines.
+        if any(ALLOW_RE.search(l) for l in lines[n - 1:n + 2]):
+            continue
+        for m in REGISTER_RE.finditer(line):
+            tail = line[m.end():]
+            # The pointer argument wraps onto the next line only while
+            # the call's paren is still open.
+            if (line.count("(", m.start()) > line.count(")", m.start())
+                    and n < len(lines)):
+                tail += " " + lines[n]
+            mem = MEMBER_RE.search(tail)
+            call = None if mem else ACCESSOR_CALL_RE.search(tail)
+            regs.append([m.group(1), n, mem.group(1) if mem else None,
+                         call.group(1) if call else None])
+        for m in MACRO_REGISTER_RE.finditer(line):
+            regs.append([m.group(1), n, f"{m.group(1)}_", None])
+    return {"accessors": accessors, "registrations": regs}
+
+
+# Every script whose code decides a cached per-file answer below.
+_SALT = [pathlib.Path(__file__)]
+
+
+def collect_registrations(root: pathlib.Path, files=None, read=None,
+                          read_key: str | None = None):
     """Map subject name -> (sites, members, owned).
 
     `files` narrows the scan to a build's own sources and `read` lets a caller
     preprocess each file's text; both default to every file under SRC_DIRS as is.
+    Each file's facts are cached by content (qc_file_cache); a caller passing `read`
+    names what it does with `read_key`, or its files are parsed afresh.
 
     `owned` keys each member by its owner - the stem of the file that
     registers it or defines its accessor - so two classes that both name a
@@ -224,71 +278,50 @@ def collect_registrations(root: pathlib.Path, files=None, read=None):
     # more than one owner is ambiguous and resolves to nothing.
     accessors: dict[str, set[tuple[str, str]]] = {}
     files = source_files(root) if files is None else files
-    read = read or (lambda p: p.read_text(errors="ignore"))
-    texts = {path: read(path) for path in files}
-    for path, text in texts.items():
-        for m in ACCESSOR_DEF_RE.finditer(text):
-            accessors.setdefault(m.group(1), set()).add((path.stem, m.group(2)))
-    for path, text in texts.items():
+    cache = FileCache("subject_registrations", _SALT)
+    facts = {}
+    for path in files:
+        if read is None:
+            facts[path] = cache.get(path, "raw", file_facts, errors="ignore")
+        elif read_key is not None:
+            facts[path] = cache.get(path, read_key,
+                                    lambda _t, p=path: file_facts(read(p)))
+        else:
+            facts[path] = file_facts(read(path))
+    cache.save()
+    for path, fact in facts.items():
+        for accessor, member in fact["accessors"]:
+            accessors.setdefault(accessor, set()).add((path.stem, member))
+    for path, fact in facts.items():
         if str(path.relative_to(root)) in SKIP_FILES:
             continue
-        lines = text.splitlines()
         rel = path.relative_to(root)
-        # The macro families wrap freely, so their name literal is often not
-        # on the line the macro starts. Scan the whole text for those.
-        for name, member, start, end in find_managed_macro_calls(text):
-            first = text.count("\n", 0, start)
-            last = text.count("\n", 0, end)
-            if any(ALLOW_RE.search(l) for l in lines[first:last + 2]):
-                continue
-            found.setdefault(name, []).append(f"{rel}:{first + 1}")
+        for name, line, member, call in fact["registrations"]:
+            found.setdefault(name, []).append(f"{rel}:{line}")
             if member:
                 members.setdefault(name, set()).add(member)
                 owned.setdefault(name, set()).add((path.stem, member))
-        for n, line in enumerate(lines, 1):
-            # Prose naming a macro is not a registration, and the macros are
-            # documented with worked examples wherever they are mentioned.
-            if COMMENT_LINE_RE.match(line):
-                continue
-            # The call may wrap; accept the opt-out on any of its lines.
-            if any(ALLOW_RE.search(l) for l in lines[n - 1:n + 2]):
-                continue
-            for m in REGISTER_RE.finditer(line):
-                name = m.group(1)
-                found.setdefault(name, []).append(f"{rel}:{n}")
-                tail = line[m.end():]
-                # The pointer argument wraps onto the next line only while
-                # the call's paren is still open.
-                if (line.count("(", m.start()) > line.count(")", m.start())
-                        and n < len(lines)):
-                    tail += " " + lines[n]
-                mem = MEMBER_RE.search(tail)
-                if mem:
-                    members.setdefault(name, set()).add(mem.group(1))
-                    owned.setdefault(name, set()).add((path.stem, mem.group(1)))
-                    continue
+            elif call is not None:
                 # Re-published through the owner's accessor: the alias
                 # shares the member, so binding either name reads it.
-                call = ACCESSOR_CALL_RE.search(tail)
-                targets = accessors.get(call.group(1), set()) if call else set()
+                targets = accessors.get(call, set())
                 if len(targets) == 1:
                     owned.setdefault(name, set()).update(targets)
-            for m in MACRO_REGISTER_RE.finditer(line):
-                name = m.group(1)
-                found.setdefault(name, []).append(f"{rel}:{n}")
-                members.setdefault(name, set()).add(f"{name}_")
-                owned.setdefault(name, set()).add((path.stem, f"{name}_"))
     return found, members, owned
 
 
-def collect_xml_refs(root: pathlib.Path) -> set[str]:
+def collect_xml_refs(root: pathlib.Path, xml_files=None, ignore_attrs=()) -> set[str]:
+    """xml_files limits the XML read; default ui_xml/. ignore_attrs names attributes
+    whose values are never subject names (a widget's name=)."""
     refs: set[str] = set()
-    for path in (root / XML_DIR).rglob("*.xml"):
+    for path in (root / XML_DIR).rglob("*.xml") if xml_files is None else xml_files:
         text = path.read_text(errors="ignore")
         # Any attribute value that is a bare identifier may be a subject name:
         # bind_text=, subject=, and caller-named component params alike.
-        for m in re.finditer(r'="([^"]*)"', text):
-            val = m.group(1)
+        for m in re.finditer(r'([\w:.-]*)="([^"]*)"', text):
+            if m.group(1) in ignore_attrs:
+                continue
+            val = m.group(2)
             if "${" in val or val.startswith(("#", "$")):
                 continue
             # `@name` is the subject-reference spelling for widget attributes
@@ -301,6 +334,33 @@ def collect_xml_refs(root: pathlib.Path) -> set[str]:
         for m in XML_EXPR_RE.finditer(text):
             refs.update(IDENT_RE.findall(m.group(1)))
     return refs
+
+
+def collect_layout_gates(root: pathlib.Path) -> set[str]:
+    """Subjects a layout file names in a `requires` list.
+
+    PanelWidgetManager observes each one to decide whether a home widget may
+    stand in its cell, so naming it there reads it.
+    """
+    names: set[str] = set()
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "requires" and isinstance(value, list):
+                    names.update(v for v in value if isinstance(v, str) and IDENT_RE.fullmatch(v))
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for path in (root / "assets" / "config").glob("*.json"):
+        try:
+            walk(json.loads(path.read_text(errors="ignore")))
+        except ValueError:
+            continue
+    return names
 
 
 def mask_registrations(text: str) -> str:
@@ -414,7 +474,7 @@ def main() -> int:
 
     root = args.repo_root.resolve() if args.repo_root else repo_root()
     registered, members, owned = collect_registrations(root)
-    bound = collect_xml_refs(root)
+    bound = collect_xml_refs(root) | collect_layout_gates(root)
     read_text = collect_read_text(root)
     # A member published under several names is read when any of them is bound.
     bound_members = {om for n in bound if n in registered for om in owned.get(n, ())}
@@ -479,10 +539,12 @@ def main() -> int:
 
     gone = sorted(accepted - set(orphans))
     if gone:
-        print(f"✅ Orphan subjects: {count} of {len(registered)} registered, "
-              f"{len(gone)} fewer than {args.baseline} — re-run with --write-baseline "
-              f"to hold the gain ({', '.join(gone)}).")
-        return 0
+        return ratchet.under_baseline(
+            "Orphan subjects", f"{args.baseline} (re-run with --write-baseline)",
+            [f"{name}: no longer an orphan" for name in gone],
+            f"✅ Orphan subjects: {count} of {len(registered)} registered, "
+            f"{len(gone)} fewer than {args.baseline} — re-run with --write-baseline "
+            f"to hold the gain ({', '.join(gone)}).")
 
     print(f"✅ Orphan subjects: {count} of {len(registered)} registered, all accepted debt "
           f"in {args.baseline}")

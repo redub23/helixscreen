@@ -11,16 +11,19 @@
  *
  * @pattern Overlay (lazy init, singleton)
  * @threading Camera/USB callbacks fire on background threads; all LVGL
- *           interaction marshalled via ui_queue_update().
+ *           interaction marshalled via queue_update().
  */
 
 #pragma once
 
+#include "ui_widget_ref.h"
+
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "overlay_base.h"
 #include "qr_decoder.h"
 #include "snapshot_qr_scanner.h"
 #include "spoolman_types.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 #include "usb_scanner_monitor.h"
 
@@ -101,6 +104,8 @@ class QrScannerOverlay : public OverlayBase {
   private:
     void handle_close();
     void start_scanning();
+    /// Lowers a moving bed for camera clearance and starts the camera or snapshot decode.
+    void start_camera();
     void stop_scanning();
     void on_spool_id_detected(int spool_id);
     void lookup_spool(int spool_id);
@@ -111,6 +116,7 @@ class QrScannerOverlay : public OverlayBase {
 #if HELIX_HAS_CAMERA
     void on_camera_frame(lv_draw_buf_t* frame);
 #endif
+    /// Main thread: shows the frame and lets the snapshot scanner fetch the next.
     void on_snapshot_frame(lv_draw_buf_t* frame);
 
     // State
@@ -131,19 +137,19 @@ class QrScannerOverlay : public OverlayBase {
 
     // Target max dimension for QR decode — QR codes are readable at low
     // resolution, so we subsample to avoid burning CPU on full-res frames.
-    static constexpr int QR_MAX_DIMENSION = 480;
+    static constexpr int kQrMaxDimension = 480;
 #endif
     std::unique_ptr<helix::SnapshotQrScanner> snapshot_scanner_;
     helix::UsbScannerMonitor usb_monitor_;
 
     // LVGL subjects for XML binding
     SubjectManager subjects_;
-    lv_subject_t status_subject_{};
-    lv_subject_t success_subject_{};
+    helix::Subject status_subject_{};
+    helix::Subject success_subject_{};
     char status_buf_[128]{};
 
     // Cached widget pointers
-    lv_obj_t* viewfinder_ = nullptr;
+    helix::ui::WidgetRef viewfinder_;
     lv_obj_t* success_flash_ = nullptr;
 
     // Timers (tracked for cleanup)

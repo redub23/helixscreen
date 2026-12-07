@@ -2,6 +2,7 @@
 #include "hardware_role_registry.h"
 
 #include "config.h"
+#include "hardware_object_table.h"
 #include "printer_discovery.h"
 #include "printer_hardware.h"
 #include "wizard_config_paths.h"
@@ -21,21 +22,25 @@ bool contains(const std::vector<std::string>& v, const std::string& s) {
 // These gate heuristic/canonical picks so a fallback guess can't pick a wrong-category object
 // (e.g. guess_part_cooling_fan() falling back to fans_[0] which is a controller_fan).
 
+using hw::ObjectKind;
+
 // Part cooling: anything that is NOT an auto-controlled fan type.
 bool is_part_fan_candidate(const std::string& o) {
-    return o.rfind("heater_fan ", 0) != 0 && o.rfind("controller_fan ", 0) != 0 &&
-           o.rfind("temperature_fan ", 0) != 0;
+    const ObjectKind kind = hw::classify_object(o).kind;
+    return kind != ObjectKind::HeaterFan && kind != ObjectKind::ControllerFan &&
+           kind != ObjectKind::TemperatureFan;
 }
 // Hotend / heatbreak cooling fan.
 // NOTE: intentionally avoids bare "heat" to prevent matching "heater_bed".
 bool is_hotend_fan_candidate(const std::string& o) {
-    return o.rfind("heater_fan ", 0) == 0 || o.find("hotend") != std::string::npos ||
-           o.find("heatbreak") != std::string::npos;
+    return hw::classify_object(o).kind == ObjectKind::HeaterFan ||
+           o.find("hotend") != std::string::npos || o.find("heatbreak") != std::string::npos;
 }
 // Chamber circulation / filter fan.
 bool is_chamber_fan_candidate(const std::string& o) {
-    return o.find("chamber") != std::string::npos || o.find("nevermore") != std::string::npos ||
-           o.find("filter") != std::string::npos || o.rfind("temperature_fan ", 0) == 0;
+    return hw::classify_object(o).kind == ObjectKind::TemperatureFan ||
+           o.find("chamber") != std::string::npos || o.find("nevermore") != std::string::npos ||
+           o.find("filter") != std::string::npos;
 }
 // Exhaust / vent fan.
 bool is_exhaust_fan_candidate(const std::string& o) {
@@ -51,8 +56,10 @@ bool is_bed_heater_candidate(const std::string& o) {
     return o.find("bed") != std::string::npos;
 }
 bool is_hotend_heater_candidate(const std::string& o) {
-    return o == "extruder" || o.rfind("extruder", 0) == 0 ||
-           o.find("hotend") != std::string::npos || o == "e0";
+    if (hw::classify_object(o).kind == ObjectKind::Heater && o != "heater_bed") {
+        return true;
+    }
+    return o.rfind("extruder", 0) == 0 || o.find("hotend") != std::string::npos || o == "e0";
 }
 
 // --- guess adapters: reuse the single heuristic implementation in PrinterHardware ---
@@ -79,7 +86,7 @@ std::string guess_hotend_heater(const std::vector<std::string>& heaters) {
 }
 
 const std::vector<HardwareRoleDescriptor>& registry() {
-    static const std::vector<HardwareRoleDescriptor> REG = {
+    static const std::vector<HardwareRoleDescriptor> kReg = {
         {HardwareRoleId::HotendHeater, helix::wizard::HOTEND_HEATER, "extruder",
          HardwareCategory::Heater, helix::wizard::StepId::HeaterSelect, true,
          &is_hotend_heater_candidate, &guess_hotend_heater},
@@ -94,10 +101,10 @@ const std::vector<HardwareRoleDescriptor>& registry() {
          helix::wizard::StepId::FanSelect, true, &is_chamber_fan_candidate, &guess_chamber_fan},
         {HardwareRoleId::ExhaustFan, helix::wizard::EXHAUST_FAN, "", HardwareCategory::Fan,
          helix::wizard::StepId::FanSelect, true, &is_exhaust_fan_candidate, &guess_exhaust_fan},
-        {HardwareRoleId::AuxFan, helix::wizard::AUX_FAN, "", HardwareCategory::Fan,
+        {HardwareRoleId::AuxFan, helix::wizard::kAuxFan, "", HardwareCategory::Fan,
          helix::wizard::StepId::FanSelect, true, &is_aux_fan_candidate, &guess_aux_fan},
     };
-    return REG;
+    return kReg;
 }
 
 } // namespace
@@ -212,12 +219,11 @@ bool heal_heater_roles(Config* config, const std::vector<std::string>& heaters) 
     return changed;
 }
 
-std::vector<helix::wizard::StepId> unresolved_guided_steps(Config* config,
-                                                           const PrinterDiscovery& hw) {
-    std::vector<helix::wizard::StepId> out;
-    if (!config) {
-        return out;
-    }
+namespace {
+/// Calls @p fn(desc, key, saved) for every guided role whose present (non-empty)
+/// saved value resolve_role() leaves Unresolved against @p hw.
+template <typename Fn>
+void for_each_unresolved_guided_role(Config* config, const PrinterDiscovery& hw, Fn&& fn) {
     for (const auto& desc : hardware_role_registry()) {
         if (!desc.guided) {
             continue;
@@ -233,59 +239,41 @@ std::vector<helix::wizard::StepId> unresolved_guided_steps(Config* config,
         // Read with an EMPTY default (NOT the canonical default): an absent config
         // key means this role is not configured for THIS printer (e.g. a bed-less
         // printer has no heaters/bed key, a part-fan-less printer has no fans/part
-        // key). Absent must NOT be treated as a problem to reconfigure.
+        // key). Absent is not a stale role.
         const std::string saved = config->get<std::string>(key, "");
         if (saved.empty()) {
-            continue; // role not configured for this printer → nothing to reconfigure
+            continue;
         }
         if (resolve_role(desc, saved, *discovered).status == RoleResolutionStatus::Unresolved) {
-            if (std::find(out.begin(), out.end(), desc.wizard_step) == out.end()) {
-                out.push_back(desc.wizard_step);
-            }
+            fn(desc, key, saved);
         }
     }
-    return out;
 }
+} // namespace
 
-bool decline_unresolved_guided_roles(Config* config, const PrinterDiscovery& hw) {
+bool settle_unreported_roles(Config* config, const PrinterDiscovery& hw, const SeenHardware& seen) {
     if (!config) {
         return false;
     }
     bool changed = false;
-    for (const auto& desc : hardware_role_registry()) {
-        if (!desc.guided) {
-            continue;
-        }
-        const std::vector<std::string>* discovered =
-            desc.category == HardwareCategory::Fan      ? &hw.fans()
-            : desc.category == HardwareCategory::Heater ? &hw.heaters()
-                                                        : nullptr;
-        if (!discovered) {
-            continue;
-        }
-        const std::string key = config->df() + desc.config_key;
-        // Only a present (non-empty) saved key can be "declined". An absent key is
-        // already unconfigured — leave it alone (it isn't re-nagged after C1a).
-        const std::string saved = config->get<std::string>(key, "");
-        if (saved.empty()) {
-            continue;
-        }
-        if (resolve_role(desc, saved, *discovered).status == RoleResolutionStatus::Unresolved) {
-            // No confident substitute exists against current hardware. Record the
-            // user's cancel as "declined/unconfigured" ("") so this role is skipped
-            // on the next connection instead of re-launching the wizard forever.
+    for_each_unresolved_guided_role(
+        config, hw,
+        [&](const HardwareRoleDescriptor& desc, const std::string& key, const std::string& saved) {
+            const std::vector<std::string>& known =
+                desc.category == HardwareCategory::Fan ? seen.fans : seen.heaters;
+            if (known.empty() || std::find(known.begin(), known.end(), saved) != known.end()) {
+                return;
+            }
+            spdlog::info("[HardwareRole] Role '{}' (saved '{}') names hardware this printer never "
+                         "reported; leaving it unconfigured",
+                         desc.config_key, saved);
             config->set<std::string>(key, std::string(""));
             changed = true;
-        }
-    }
+        });
     if (changed && !config->save()) {
-        spdlog::warn("[HardwareRole] Failed to persist declined role(s)");
+        spdlog::warn("[HardwareRole] Failed to persist settled role(s)");
     }
     return changed;
-}
-
-bool settle_targeted_reconfig(Config* config, const PrinterDiscovery& hw) {
-    return decline_unresolved_guided_roles(config, hw);
 }
 
 } // namespace helix

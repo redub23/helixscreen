@@ -6,9 +6,10 @@
  * @brief The navbar carries the one E-stop while a job holds the machine.
  *
  * The navbar keeps a slot; the button itself lives on the screen over that slot,
- * so it stays bright and tappable above overlay and modal backdrops, which dim
- * the rest of the navbar. Every panel and overlay sits beside the navbar. Screens
- * that cover the navbar (lock screen, fullscreen camera) carry their own.
+ * so it stays bright and tappable above overlay and keypad backdrops, which dim
+ * the rest of the navbar. An open modal covers it, like the rest of the navbar. Every panel and
+ * overlay sits beside the navbar. Screens that cover the navbar (lock screen, fullscreen camera)
+ * carry their own.
  *
  * Run with: ./build/bin/helix-tests "[estop_navbar]"
  */
@@ -19,11 +20,15 @@
 #include "ui_lock_screen.h"
 #include "ui_modal.h"
 #include "ui_nav_manager.h"
-#include "ui_update_queue.h"
+#include "ui_test_utils.h"
 #include "ui_utils.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/navigation_manager_test_access.h"
+#include "../test_helpers/sample_checks.h"
+#include "../test_helpers/xml_stand_in_subject.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "theme_manager.h"
 
@@ -40,7 +45,10 @@ namespace {
 
 std::string read_xml(const std::string& path) {
     std::ifstream file(path);
-    REQUIRE(file.is_open());
+    // Called for every source file under src/, so a passing open stays out of the report.
+    if (!file.is_open()) {
+        FAIL("cannot open " << path);
+    }
     std::stringstream buffer;
     buffer << file.rdbuf();
     return buffer.str();
@@ -49,8 +57,26 @@ std::string read_xml(const std::string& path) {
 /// Whether @p xml has an element bound to estop_visible that fires the E-stop.
 bool has_estop_button(const std::string& xml) {
     return xml.find("subject=\"estop_visible\"") != std::string::npos &&
-           xml.find("callback=\"emergency_stop_clicked\"") != std::string::npos;
+           (xml.find("callback=\"emergency_stop_clicked\"") != std::string::npos ||
+            xml.find("callback=\"lock_screen_estop_pressing\"") != std::string::npos);
 }
+
+/// The keyboard manager initialised on @p parent for one test, reset after.
+struct ScopedKeyboard {
+    explicit ScopedKeyboard(lv_obj_t* parent) {
+        release();
+        KeyboardManager::instance().init(parent);
+    }
+    ~ScopedKeyboard() {
+        release();
+    }
+    ScopedKeyboard(const ScopedKeyboard&) = delete;
+    ScopedKeyboard& operator=(const ScopedKeyboard&) = delete;
+    static void release() {
+        KeyboardManager::instance().reset();
+        helix::ui::UpdateQueue::instance().drain();
+    }
+};
 
 struct NavbarFixture : public LVGLUITestFixture {
     NavbarFixture() {
@@ -92,13 +118,13 @@ struct NavbarFixture : public LVGLUITestFixture {
 TEST_CASE_METHOD(NavbarFixture, "navbar E-stop is shown exactly while estop_visible is set",
                  "[estop_navbar][navigation]") {
     set_visible(0);
-    CHECK(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(slot_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(estop_));
+    CHECK(lv_obj_is_hidden(slot_));
     set_visible(1);
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
-    CHECK_FALSE(lv_obj_has_flag(slot_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
+    CHECK_FALSE(lv_obj_is_hidden(slot_));
     set_visible(0);
-    CHECK(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(estop_));
 }
 
 TEST_CASE_METHOD(NavbarFixture, "navbar E-stop fires the emergency stop callback",
@@ -127,35 +153,48 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop sits over its slot in the navbar"
     CHECK(lv_area_get_height(&button) == lv_area_get_height(&slot));
 }
 
-TEST_CASE_METHOD(NavbarFixture, "navbar E-stop survives a panel switch", "[estop_navbar][navigation]") {
+TEST_CASE_METHOD(NavbarFixture, "navbar E-stop survives a panel switch",
+                 "[estop_navbar][navigation]") {
     // Switching panels hides every stray screen child as a stale overlay; the
     // E-stop is not one and must stay up.
     auto& nav = NavigationManager::instance();
-    lv_obj_t* panels[UI_PANEL_COUNT] = {nullptr};
+    lv_obj_t* panels[kUiPanelCount] = {nullptr};
     panels[static_cast<int>(PanelId::Home)] = lv_obj_create(test_screen());
-    panels[static_cast<int>(PanelId::Controls)] = lv_obj_create(test_screen());
+    panels[static_cast<int>(PanelId::Settings)] = lv_obj_create(test_screen());
     nav.set_panels(panels);
     set_visible(1);
-    REQUIRE_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(estop_));
 
-    NavigationManagerTestAccess::switch_to_panel(nav, PanelId::Controls);
+    // A tap on a nav button switches the panel.
+    lv_obj_send_event(lv_obj_find_by_name(navbar_, "nav_btn_settings"), LV_EVENT_CLICKED, nullptr);
     helix::ui::UpdateQueue::instance().drain();
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(nav.get_active() == PanelId::Settings);
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
 
     // Closing an overlay sweeps stray screen children the same way.
     lv_obj_t* overlay = lv_obj_create(test_screen());
-    lv_obj_add_flag(overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(overlay, true);
     nav.register_overlay_instance(overlay, nullptr);
     nav.push_overlay(overlay);
     helix::ui::UpdateQueue::instance().drain();
     nav.go_back();
     helix::ui::UpdateQueue::instance().drain();
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
-    nav.unregister_overlay_instance(overlay);
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
 
-    NavigationManagerTestAccess::switch_to_panel(nav, PanelId::Home);
+    // A tap on a nav button behind an open overlay's backdrop reaches the button.
+    nav.push_overlay(overlay);
     helix::ui::UpdateQueue::instance().drain();
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    process_lvgl(50);
+    // The hit test reads computed coordinates, and nothing renders this screen.
+    lv_obj_update_layout(test_screen());
+    lv_area_t home;
+    lv_obj_get_coords(lv_obj_find_by_name(navbar_, "nav_btn_home"), &home);
+    UITest::init(test_screen());
+    REQUIRE(UITest::click_at((home.x1 + home.x2) / 2, (home.y1 + home.y2) / 2));
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE(nav.get_active() == PanelId::Home);
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
+    nav.unregister_overlay_instance(overlay);
 }
 
 TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays bright above an overlay backdrop",
@@ -169,47 +208,59 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays bright above an overlay bac
     // Above the dimming backdrop, not part of it: still its own, fully opaque
     // button, and still the thing a tap there lands on.
     CHECK(index_of(estop_) > index_of(backdrop));
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
     CHECK(lv_obj_get_style_opa(estop_, LV_PART_MAIN) == LV_OPA_COVER);
-
-    // A re-taken snapshot slots in above the old one; the E-stop stays above it.
-    NavigationManagerTestAccess::refresh_overlay_backdrop(nav);
-    lv_obj_t* fresh = NavigationManagerTestAccess::overlay_backdrop(nav);
-    REQUIRE(fresh != nullptr);
-    CHECK(index_of(estop_) > index_of(fresh));
 }
 
-TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays reachable above a modal",
-                 "[estop_navbar][navigation]") {
+TEST_CASE_METHOD(NavbarFixture, "an open modal covers the navbar E-stop",
+                 "[estop_navbar][navigation][modal_covers_navbar]") {
     set_visible(1);
+    lv_obj_update_layout(test_screen());
+    lv_area_t button;
+    lv_obj_get_coords(estop_, &button);
+    lv_point_t tap{(button.x1 + button.x2) / 2, (button.y1 + button.y2) / 2};
+    REQUIRE(lv_indev_search_obj(test_screen(), &tap) == estop_);
+
+    bool dismissed = false;
+    helix::ui::ConfirmOptions opts;
+    opts.on_dismiss = [&dismissed] { dismissed = true; };
     lv_obj_t* dialog =
-        helix::ui::modal_confirm("Title", "Message", ModalSeverity::Info, "OK", [] {});
+        helix::ui::modal_confirm("Title", "Message", ModalSeverity::Info, "OK", [] {}, opts);
     REQUIRE(dialog != nullptr);
     lv_obj_t* backdrop = lv_obj_get_parent(dialog);
     REQUIRE(backdrop != nullptr);
     REQUIRE(lv_obj_get_parent(backdrop) == lv_obj_get_parent(estop_));
-    CHECK(index_of(estop_) > index_of(backdrop));
-    Modal::hide(dialog);
+    CHECK(index_of(backdrop) > index_of(estop_));
+
+    // A tap on the E-stop's spot reaches the backdrop, never the button. The plain
+    // backdrop a tripped blur breaker falls back to has no size until a layout pass.
+    lv_obj_update_layout(test_screen());
+    lv_obj_t* hit = lv_indev_search_obj(test_screen(), &tap);
+    CHECK(hit == backdrop);
+
+    // A keypad or overlay raised while the modal is open leaves it covered.
+    lv_obj_t* other = lv_obj_create(test_screen());
+    helix::ui::bring_to_front(other);
+    CHECK(index_of(estop_) < index_of(backdrop));
+    helix::ui::safe_delete(other);
+
+    // The backdrop takes the tap and, for a dismissible modal, closes it.
+    REQUIRE(hit != nullptr);
+    lv_obj_send_event(hit, LV_EVENT_CLICKED, nullptr);
+    process_lvgl(400);
     helix::ui::UpdateQueue::instance().drain();
+    CHECK(dismissed);
+    CHECK_FALSE(Modal::any_visible());
+
+    // Closed, the navbar is live again.
+    CHECK(lv_indev_search_obj(test_screen(), &tap) == estop_);
 }
 
 TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays reachable above the keyboard",
                  "[estop_navbar][navigation]") {
     // The keyboard spans the bottom of the screen, navbar included, which is
     // where the E-stop sits.
-    struct KeyboardOwner {
-        explicit KeyboardOwner(lv_obj_t* parent) {
-            release();
-            KeyboardManager::instance().init(parent);
-        }
-        ~KeyboardOwner() {
-            release();
-        }
-        static void release() {
-            KeyboardManager::instance().reset();
-            helix::ui::UpdateQueue::instance().drain();
-        }
-    } keyboard(test_screen());
+    ScopedKeyboard keyboard(test_screen());
 
     set_visible(1);
     lv_obj_t* textarea = lv_textarea_create(test_screen());
@@ -217,7 +268,7 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays reachable above the keyboar
     lv_obj_t* kb = KeyboardManager::instance().get_instance();
     REQUIRE(kb != nullptr);
     REQUIRE(lv_obj_get_parent(kb) == lv_obj_get_parent(estop_));
-    REQUIRE_FALSE(lv_obj_has_flag(kb, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE_FALSE(lv_obj_is_hidden(kb));
     lv_obj_update_layout(test_screen());
 
     // Visible, clear of every key, and above the keyboard in z.
@@ -226,7 +277,7 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays reachable above the keyboar
     lv_obj_get_coords(estop_, &button);
     lv_obj_get_coords(slot_, &slot);
     REQUIRE(slot.y2 >= kb_area.y1); // the premise: the keyboard covers the slot
-    CHECK_FALSE(lv_obj_has_flag(estop_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(estop_));
     CHECK(button.y2 < kb_area.y1);
     CHECK(button.y1 >= 0);
     CHECK(button.x1 == slot.x1);
@@ -239,24 +290,30 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop stays reachable above the keyboar
     CHECK(button.y1 == slot.y1);
 }
 
-TEST_CASE_METHOD(NavbarFixture, "a portrait keyboard covers the navbar E-stop instead of lifting it",
+TEST_CASE_METHOD(NavbarFixture, "a keyboard opened over a modal does not lift the E-stop over it",
+                 "[estop_navbar][navigation][modal_covers_navbar]") {
+    ScopedKeyboard keyboard(test_screen());
+    set_visible(1);
+    lv_obj_t* dialog =
+        helix::ui::modal_confirm("Title", "Message", ModalSeverity::Info, "OK", [] {});
+    REQUIRE(dialog != nullptr);
+    lv_obj_t* backdrop = lv_obj_get_parent(dialog);
+
+    lv_obj_t* textarea = lv_textarea_create(dialog);
+    KeyboardManager::instance().show(textarea);
+    REQUIRE(KeyboardManager::instance().is_visible());
+
+    CHECK(index_of(estop_) < index_of(backdrop));
+    KeyboardManager::instance().hide();
+}
+
+TEST_CASE_METHOD(NavbarFixture,
+                 "a portrait keyboard covers the navbar E-stop instead of lifting it",
                  "[estop_navbar][navigation]") {
     // A bottom bar: wider than tall, along the bottom of the screen.
     lv_obj_set_size(navbar_, lv_obj_get_width(test_screen()), 70);
     lv_obj_align(navbar_, LV_ALIGN_BOTTOM_MID, 0, 0);
-    struct KeyboardOwner {
-        explicit KeyboardOwner(lv_obj_t* parent) {
-            release();
-            KeyboardManager::instance().init(parent);
-        }
-        ~KeyboardOwner() {
-            release();
-        }
-        static void release() {
-            KeyboardManager::instance().reset();
-            helix::ui::UpdateQueue::instance().drain();
-        }
-    } keyboard(test_screen());
+    ScopedKeyboard keyboard(test_screen());
 
     set_visible(1);
     REQUIRE(lv_obj_get_width(navbar_) > lv_obj_get_height(navbar_));
@@ -271,9 +328,64 @@ TEST_CASE_METHOD(NavbarFixture, "a portrait keyboard covers the navbar E-stop in
     KeyboardManager::instance().hide();
 }
 
+TEST_CASE_METHOD(NavbarFixture,
+                 "a modal closing over a portrait keyboard leaves the E-stop under it",
+                 "[estop_navbar][navigation][modal_covers_navbar]") {
+    lv_obj_set_size(navbar_, lv_obj_get_width(test_screen()), 70);
+    lv_obj_align(navbar_, LV_ALIGN_BOTTOM_MID, 0, 0);
+    ScopedKeyboard keyboard(test_screen());
+
+    set_visible(1);
+    lv_obj_t* textarea = lv_textarea_create(test_screen());
+    KeyboardManager::instance().show(textarea);
+    lv_obj_t* kb = KeyboardManager::instance().get_instance();
+    REQUIRE(kb != nullptr);
+    REQUIRE(index_of(estop_) < index_of(kb));
+
+    lv_obj_t* dialog =
+        helix::ui::modal_confirm("Title", "Message", ModalSeverity::Info, "OK", [] {});
+    REQUIRE(dialog != nullptr);
+    Modal::hide(dialog);
+    process_lvgl(400);
+    helix::ui::UpdateQueue::instance().drain();
+    REQUIRE_FALSE(Modal::any_visible());
+
+    CHECK(index_of(estop_) < index_of(kb));
+    KeyboardManager::instance().hide();
+}
+
+TEST_CASE_METHOD(NavbarFixture, "a navbar E-stop built while a modal is open sits under it",
+                 "[estop_navbar][navigation][modal_covers_navbar]") {
+    set_visible(1);
+    lv_obj_t* dialog =
+        helix::ui::modal_confirm("Title", "Message", ModalSeverity::Info, "OK", [] {});
+    REQUIRE(dialog != nullptr);
+    lv_obj_t* backdrop = lv_obj_get_parent(dialog);
+
+    // A navbar rebuild with the modal still up builds a fresh E-stop.
+    lv_obj_t* rebuilt =
+        static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "navigation_bar", nullptr));
+    REQUIRE(rebuilt != nullptr);
+    NavigationManager::instance().wire_events(rebuilt);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_t* fresh = NavigationManager::instance().navbar_estop();
+    REQUIRE(fresh != nullptr);
+    REQUIRE(lv_obj_get_parent(fresh) == lv_obj_get_parent(backdrop));
+    CHECK(index_of(fresh) < index_of(backdrop));
+
+    Modal::hide(dialog);
+    process_lvgl(400);
+    helix::ui::UpdateQueue::instance().drain();
+    lv_obj_update_layout(test_screen());
+    lv_area_t button;
+    lv_obj_get_coords(fresh, &button);
+    lv_point_t tap{(button.x1 + button.x2) / 2, (button.y1 + button.y2) / 2};
+    CHECK(lv_indev_search_obj(test_screen(), &tap) == fresh);
+}
+
 TEST_CASE_METHOD(NavbarFixture, "a keypad over an overlay keeps the navbar E-stop on top",
                  "[estop_navbar][navigation][keypad]") {
-    std::array<lv_obj_t*, UI_PANEL_COUNT> panels{};
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
     for (auto& panel : panels) {
         panel = lv_obj_create(test_screen());
     }
@@ -329,9 +441,9 @@ TEST_CASE_METHOD(NavbarFixture, "a printer switch leaves exactly one navbar E-st
     REQUIRE(current != nullptr);
     CHECK(helix::ui::is_screen_chrome(current));
     set_visible(1);
-    CHECK_FALSE(lv_obj_has_flag(current, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(current));
     set_visible(0);
-    CHECK(lv_obj_has_flag(current, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(current));
 }
 
 TEST_CASE_METHOD(NavbarFixture, "the lock screen covers the navbar E-stop",
@@ -366,7 +478,8 @@ TEST_CASE_METHOD(NavbarFixture, "navbar E-stop is no smaller than the circles it
     CHECK(lv_obj_get_height(estop_) == size);
 }
 
-TEST_CASE("every overlay leaves the navbar and its E-stop on screen", "[estop_navbar][navigation]") {
+TEST_CASE("every overlay leaves the navbar and its E-stop on screen",
+          "[estop_navbar][navigation]") {
     // Panels live beside the navbar in app_layout; overlays are sized by these two
     // classes. Neither may reach into the navbar's strip, or the E-stop under it
     // would be covered.
@@ -406,8 +519,7 @@ TEST_CASE("the navbar is the one E-stop where the navbar shows, and screens that
 
     // These sit beside the navbar and drew a second E-stop over their content.
     for (const char* path : {"ui_xml/home_panel.xml", "ui_xml/controls_panel.xml",
-                             "ui_xml/micro/controls_panel.xml", "ui_xml/print_status_panel.xml",
-                             "ui_xml/portrait/print_status_panel.xml", "ui_xml/motion_panel.xml"}) {
+                             "ui_xml/print_status_panel.xml", "ui_xml/motion_panel.xml"}) {
         INFO(path);
         const std::string xml = read_xml(path);
         CHECK(xml.find("estop_visible") == std::string::npos);
@@ -425,7 +537,7 @@ TEST_CASE("every screen-level backdrop goes up through bring_to_front",
             continue;
         }
         const std::string path = entry.path().generic_string();
-        if (path == "src/ui/ui_effects.cpp" || path == "src/ui/backdrop_blur.cpp") {
+        if (path == "src/ui/effects/ui_effects.cpp" || path == "src/ui/effects/backdrop_blur.cpp") {
             continue; // the creators themselves
         }
         if (path == "src/ui/ui_busy_overlay.cpp") {
@@ -434,7 +546,7 @@ TEST_CASE("every screen-level backdrop goes up through bring_to_front",
         const std::string src = read_xml(path);
         size_t pos = 0;
         bool creates_screen_backdrop = false;
-        for (const char* call : {"create_fullscreen_backdrop(", "create_darkened_backdrop("}) {
+        for (const char* call : {"create_fullscreen_backdrop(", "create_dim_layer("}) {
             pos = 0;
             while ((pos = src.find(call, pos)) != std::string::npos) {
                 const size_t eol = src.find('\n', pos);
@@ -461,16 +573,11 @@ TEST_CASE("no root panel takes text input, so the keyboard never opens over a li
     // navbar is inert under an overlay or modal backdrop.
     for (const char* stem : {"home_panel", "print_select_panel", "controls_panel", "filament_panel",
                              "settings_panel", "advanced_panel"}) {
-        for (const char* dir : {"ui_xml/", "ui_xml/micro/", "ui_xml/portrait/"}) {
-            const std::string path = std::string(dir) + stem + ".xml";
-            if (!std::filesystem::exists(path)) {
-                continue;
-            }
-            INFO(path);
-            const std::string xml = read_xml(path);
-            CHECK(xml.find("<text_input") == std::string::npos);
-            CHECK(xml.find("<lv_textarea") == std::string::npos);
-        }
+        const std::string path = std::string("ui_xml/") + stem + ".xml";
+        INFO(path);
+        const std::string xml = read_xml(path);
+        CHECK(xml.find("<text_input") == std::string::npos);
+        CHECK(xml.find("<lv_textarea") == std::string::npos);
     }
 }
 
@@ -483,14 +590,10 @@ namespace {
 
 struct DryingNavbarFixture : public NavbarFixture {
     DryingNavbarFixture() {
-        drying_state_ = lv_xml_get_subject(nullptr, "bed_drying_state");
-        if (!drying_state_) {
-            // The registry keeps the pointer past this fixture, so it is static.
-            static lv_subject_t own_state;
-            lv_subject_init_int(&own_state, 0);
-            lv_xml_register_subject(nullptr, "bed_drying_state", &own_state);
-            drying_state_ = &own_state;
-            // The navbar binds at creation, so rebuild it against the subject.
+        const bool published = lv_xml_get_subject(nullptr, "bed_drying_state") != nullptr;
+        drying_state_ = helix::test::xml_stand_in("bed_drying_state", 0);
+        if (!published) {
+            // The navbar binds at creation, so rebuild it against the stand-in.
             auto& nav = NavigationManager::instance();
             nav.deinit_subjects();
             nav.init();
@@ -528,16 +631,17 @@ struct DryingNavbarFixture : public NavbarFixture {
 
 } // namespace
 
-TEST_CASE_METHOD(DryingNavbarFixture, "navbar drying button is shown exactly while spools are latched",
+TEST_CASE_METHOD(DryingNavbarFixture,
+                 "navbar drying button is shown exactly while spools are latched",
                  "[estop_navbar][bed_drying][navigation]") {
     set_latched(0);
-    CHECK(lv_obj_has_flag(drying_, LV_OBJ_FLAG_HIDDEN));
-    CHECK(lv_obj_has_flag(drying_slot_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(drying_));
+    CHECK(lv_obj_is_hidden(drying_slot_));
     set_latched(4); // any non-idle run state
-    CHECK_FALSE(lv_obj_has_flag(drying_, LV_OBJ_FLAG_HIDDEN));
-    CHECK_FALSE(lv_obj_has_flag(drying_slot_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(drying_));
+    CHECK_FALSE(lv_obj_is_hidden(drying_slot_));
     set_latched(0);
-    CHECK(lv_obj_has_flag(drying_, LV_OBJ_FLAG_HIDDEN));
+    CHECK(lv_obj_is_hidden(drying_));
 }
 
 TEST_CASE_METHOD(DryingNavbarFixture, "navbar drying button does what the banner does",
@@ -572,6 +676,6 @@ TEST_CASE_METHOD(DryingNavbarFixture,
     REQUIRE(backdrop != nullptr);
     CHECK(index_of(drying_) > index_of(backdrop));
     CHECK(index_of(estop_) > index_of(backdrop));
-    CHECK_FALSE(lv_obj_has_flag(drying_, LV_OBJ_FLAG_HIDDEN));
+    CHECK_FALSE(lv_obj_is_hidden(drying_));
     CHECK(helix::ui::is_screen_chrome(drying_));
 }

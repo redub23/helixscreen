@@ -4,17 +4,20 @@
 #pragma once
 
 #include "filament_database.h"
+#include "json_fwd.h"
 #include "macro_param_cache.h"
 #include "macro_params.h"
+#include "print_lifecycle_state.h"
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <string>
 #include <unordered_set>
 
-#include "hv/json.hpp"
-
+namespace helix {
 class IMoonrakerAPI;
+}
 struct MoonrakerError;
 
 namespace helix {
@@ -46,27 +49,58 @@ enum class MaterialPreheatMode {
     TEMPERATURES,            ///< No macro assigned: send the preset temperatures.
     TEMPERATURES_THEN_MACRO, ///< Send the temperatures, then run the additive macro.
     MACRO_ONLY,              ///< The macro sets every temperature itself.
-    MACRO_MISSING,           ///< Assigned, but this printer lacks it: send the temperatures.
+    MACRO_MISSING,           ///< Assigned, but this printer lacks it: send nothing, and say so.
+    MACRO_UNCONFIRMED,       ///< Assigned, but the printer has not reported its macros yet:
+                             ///< send nothing, and say the printer is not ready.
+    MACRO_HELD_BY_JOB,       ///< Assigned, but a job holds the machine: send the temperatures.
 };
 
 struct MaterialPreheatPlan {
     MaterialPreheatMode mode;
     std::string macro; ///< Empty for TEMPERATURES.
+
+    /// True when nothing is sent and a notice says why (MACRO_MISSING,
+    /// MACRO_UNCONFIRMED). A caller that shows a selection makes nothing look
+    /// selected for a plan like this.
+    [[nodiscard]] bool refused() const {
+        return mode == MaterialPreheatMode::MACRO_MISSING ||
+               mode == MaterialPreheatMode::MACRO_UNCONFIRMED;
+    }
 };
 
-/// Decide a material preheat from its override and this printer's macros.
-/// Material overrides are shared across printers, so an assigned macro may
-/// exist on another printer only; that plans MACRO_MISSING, never a macro send.
+/// Decide a material preheat from its override, this printer's macros and the
+/// print lifecycle. Material overrides are shared across printers, so an
+/// assigned macro may exist on another printer only; that plans MACRO_MISSING,
+/// never a macro send. Until the printer reports its objects (PrinterDiscovery
+/// ::objects_reported()), its macro list is no observation: the plan is
+/// MACRO_UNCONFIRMED, whichever macros it will turn out to have. While
+/// job_holds_machine(lifecycle), a macro the printer does define plans
+/// MACRO_HELD_BY_JOB: the job did not ask for its G-code.
 [[nodiscard]] MaterialPreheatPlan plan_material_preheat(const filament::MaterialOverride* override,
-                                                        const PrinterDiscovery& hw);
+                                                        const PrinterDiscovery& hw,
+                                                        PrintState lifecycle);
 
 /// Carry out @p plan. The temperature sender runs synchronously, before an
-/// additive macro, or alone for TEMPERATURES and MACRO_MISSING.
+/// additive macro, or alone for TEMPERATURES and MACRO_HELD_BY_JOB. A refused
+/// plan (MaterialPreheatPlan::refused()) sends nothing and shows its notice:
+/// MACRO_MISSING names the macro, since the preset was set to run it and
+/// heating without it would do part of what it was told not to, and
+/// MACRO_UNCONFIRMED says the printer is not ready.
+/// A macro that is sent gets the pre-start limit: a soak or a wipe runs for many
+/// minutes, and a timeout with the printer still busy reports nothing. A macro
+/// still waiting for its answer is not sent again, so a second tap on the preset
+/// while it runs changes nothing.
 /// Call on the UI thread; the sender is never retained. Filament-change heating
 /// and individual heater controls do not use this policy.
 void execute_material_preheat(IMoonrakerAPI* api, const MaterialPreheatPlan& plan,
                               const std::function<void()>& set_temperatures, const char* caller_tag,
                               const PrinterDiscovery& hw);
+
+/// Reaches the preheat macros a send has not answered yet, for tests.
+struct MaterialPreheatTestAccess {
+    /// Forgets every preheat macro in flight, as a new case needs.
+    static void forget_macros_in_flight();
+};
 
 /// Commands that restart the Klipper host or halt the printer. Seeds both the
 /// name check below and the macro-body analysis.
@@ -119,7 +153,7 @@ enum class MacroRunAction {
     Run,              ///< Execute now with the returned params.
     ConfirmRun,       ///< Ask "Run X?" first, then execute with the returned params.
     Prompt,           ///< Show the parameter modal, prefilled with the returned params.
-    PromptUnknown,    ///< Show the free-form modal for a macro whose params are unknown.
+    PromptUnknown,    ///< Show the free-form modal, prefilled with the returned params.
 };
 
 /// What one caller knows about the click it is dispatching. A caller that never
@@ -160,11 +194,18 @@ struct MacroRunDecision {
 /// known_values covers every one of them, else prompts with the names it did
 /// cover plus the saved values for the rest - a full saved set still prompts,
 /// because a saved value is what the user last typed, not what they chose for
-/// this run. An UNKNOWN macro always prompts free-form. KNOWN_PARAMS always
-/// carries at least one parameter (MacroParamCache never stores an empty list
-/// as known).
+/// this run. An UNKNOWN macro always prompts free-form, prefilled with its
+/// saved values; its plain run sends them unfiltered, since it declares no
+/// names, and never sends known_values. KNOWN_PARAMS always carries at least
+/// one parameter (MacroParamCache never stores an empty list as known).
 [[nodiscard]] MacroRunDecision decide_macro_run(const CachedMacroInfo& cached,
                                                 const MacroRunRequest& req);
+
+/// Whether a macro offers a "Default Parameters" editor: a declared field list
+/// (KNOWN_PARAMS) or the free-form KEY=VALUE text an UNKNOWN macro runs with.
+/// A KNOWN_NO_PARAMS macro never prompts, so nothing would ever show or send
+/// what it saved.
+[[nodiscard]] bool macro_takes_saved_defaults(MacroParamKnowledge knowledge);
 
 /// Split a KEY=VALUE map into a MacroParamResult following the macro's declared
 /// parameter shapes: declared-variable names go to result.variables (the
@@ -224,5 +265,33 @@ enum class MacroFailureReport {
 /// @param err     The error the RPC came back with.
 [[nodiscard]] MacroFailureReport classify_macro_rpc_failure(MacroHostEffect effect,
                                                             const MoonrakerError& err);
+
+/// One gcode send whose failure is reported the macro way: a host that
+/// restarts or halts mid-command is absorbed per classify_macro_rpc_failure(),
+/// and anything else toasts "<display_name> failed".
+struct MachineGcode {
+    std::string gcode;
+    std::string log_name;     ///< For logs: the macro or routine sent
+    std::string display_name; ///< Shown in the "<name> sent" / "<name> failed" toasts
+    MacroHostEffect host_effect = MacroHostEffect::None;
+    /// 0 means IMoonrakerAPI::kMacroTimeoutMs.
+    uint32_t timeout_ms = 0;
+    /// A macro that runs for many minutes, as a heat soak does: a timeout while
+    /// the printer still reports busy is the macro still running, and is not
+    /// reported as a failure.
+    bool long_running = false;
+    /// Runs once on the main thread when the send is over, whatever the outcome:
+    /// answered, failed, absorbed, refused before sending, or homing failed.
+    std::function<void()> on_finished;
+};
+
+/// Send @p cmd and report its outcome. A null @p api logs and sends nothing.
+void execute_machine_gcode(IMoonrakerAPI* api, const MachineGcode& cmd, const char* caller_tag);
+
+/// Start a calibration routine from a UI entry: refused with a toast while a
+/// print holds the machine, homed first (ensure_homed_then, no prompt) when
+/// @p needs_home, then execute_machine_gcode(). Main thread only.
+void start_calibration_gcode(IMoonrakerAPI* api, const MachineGcode& cmd, bool needs_home,
+                             const char* caller_tag);
 
 } // namespace helix

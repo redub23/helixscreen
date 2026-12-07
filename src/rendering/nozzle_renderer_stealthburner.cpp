@@ -3,8 +3,8 @@
 /// @file nozzle_renderer_stealthburner.cpp
 /// @brief Voron Stealthburner toolhead renderer implementation
 ///
-/// Ported from toolhead_icon_scaled.c - a traced SVG of the Stealthburner
-/// using LVGL polygon primitives for vector rendering.
+/// A traced SVG of the Stealthburner, drawn with LVGL polygon primitives for
+/// vector rendering.
 
 #include "nozzle_renderer_stealthburner.h"
 
@@ -13,10 +13,8 @@
 #include <cmath>
 #include <iterator>
 
-// ============================================================================
 // Polygon Data (1000x1000 design space, centered at 500,500)
 // Traced from Voron Stealthburner SVG
-// ============================================================================
 
 static const lv_point_t pts_housing[] = {
     {583, 928}, {560, 920}, {554, 914}, {538, 872}, {530, 877}, {529, 896}, {504, 900}, {497, 908},
@@ -45,8 +43,8 @@ static const lv_point_t pts_top_circle[] = {
     {586, 302}, {578, 338}, {556, 373}, {540, 390}, {507, 398},
 };
 
-// Bottom fan is now drawn as a simple circle (see draw_circle in draw_nozzle_stealthburner)
-// The original complex polygon with fan blade details caused triangulation artifacts
+// The bottom fan is a simple circle (see draw_circle in draw_nozzle_stealthburner):
+// a polygon with fan blade details triangulates with artifacts
 
 static const lv_point_t pts_logo_1[] = {
     {457, 498}, {472, 472}, {474, 470}, {485, 470}, {469, 499},
@@ -139,10 +137,7 @@ static const lv_point_t pts_facet_10[] = {
     {290, 796}, {291, 792}, {293, 796}, {307, 788}, {324, 791}, {344, 867}, {323, 898},
 };
 
-// Maximum polygon size (pts_housing has 71 points)
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
 /// @brief Draw a filled circle using triangle fan (clean, simple rendering)
 /// @param layer LVGL draw layer
@@ -174,8 +169,8 @@ static void draw_circle(lv_layer_t* layer, int32_t cx, int32_t cy, int32_t radiu
 
 // Visual center of the Stealthburner polygon data (not exactly 500,500)
 // Measured from bounding box: X=[274,710] midpoint=492, Y=[78,928] midpoint=503
-static constexpr int DESIGN_CENTER_X = 492;
-static constexpr int DESIGN_CENTER_Y = 500;
+static constexpr int kDesignCenterX = 492;
+static constexpr int kDesignCenterY = 500;
 
 namespace {
 enum : uint8_t {
@@ -191,9 +186,7 @@ enum : uint8_t {
 };
 } // namespace
 
-// ============================================================================
 // Main Drawing Function
-// ============================================================================
 
 void draw_nozzle_stealthburner(lv_layer_t* layer, int32_t cx, int32_t cy,
                                std::optional<lv_color_t> filament, int32_t scale_unit,
@@ -237,12 +230,12 @@ void draw_nozzle_stealthburner(lv_layer_t* layer, int32_t cx, int32_t cy,
         helix::nr_poly(pts_top_circle, RECESS),      // Extruder motor recess
     };
     helix::nr_draw_polygons(layer, body_polys, std::size(body_polys), palette, cx, cy, scale,
-                            {DESIGN_CENTER_X, DESIGN_CENTER_Y});
+                            {kDesignCenterX, kDesignCenterY});
 
     // Bottom circle (fan) - simple filled circle instead of complex polygon
     // Fan center is at (490, 690) in design space with radius ~115
-    int32_t fan_cx = cx + (int32_t)((490 - DESIGN_CENTER_X) * scale);
-    int32_t fan_cy = cy + (int32_t)((690 - DESIGN_CENTER_Y) * scale);
+    int32_t fan_cx = cx + (int32_t)((490 - kDesignCenterX) * scale);
+    int32_t fan_cy = cy + (int32_t)((690 - kDesignCenterY) * scale);
     int32_t fan_radius = (int32_t)(115 * scale);
     draw_circle(layer, fan_cx, fan_cy, fan_radius, palette[RECESS], 32);
 
@@ -253,14 +246,14 @@ void draw_nozzle_stealthburner(lv_layer_t* layer, int32_t cx, int32_t cy,
         helix::nr_poly(pts_logo_3, LOGO),
     };
     helix::nr_draw_polygons(layer, logo_polys, std::size(logo_polys), palette, cx, cy, scale,
-                            {DESIGN_CENTER_X, DESIGN_CENTER_Y});
+                            {kDesignCenterX, kDesignCenterY});
 
     // Nozzle tip indicator at bottom (shows filament color when loaded)
     // Position below the Stealthburner body (body bottom is ~Y=898)
     // Y=920 places the tip just below the housing where the nozzle emerges
     // Offset +2px right, -4px up to align with the Stealthburner body's nozzle opening
     int32_t tip_cx = cx;
-    int32_t nozzle_top_y = cy + (int32_t)((920 - DESIGN_CENTER_Y) * scale) - 6;
+    int32_t nozzle_top_y = cy + (int32_t)((920 - kDesignCenterY) * scale) - 6;
     int32_t nozzle_height = (int32_t)(40 * scale); // Small tip
     int32_t nozzle_top_width = (int32_t)(60 * scale);
     int32_t nozzle_bottom_width = (int32_t)(20 * scale);

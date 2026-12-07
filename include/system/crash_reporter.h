@@ -20,10 +20,10 @@
  * Independent of TelemetryManager — works without telemetry opt-in.
  */
 
+#include "json_fwd.h"
+
 #include <string>
 #include <vector>
-
-#include "hv/json.hpp"
 
 /**
  * @brief Is a reported heap-snapshot age arithmetically possible?
@@ -78,6 +78,9 @@ class CrashReporter {
         std::string signal_name;
         std::string app_version;
         std::string timestamp;
+        /// "watchdog" when the supervisor wrote the record because the app could not;
+        /// empty for the app's own handler.
+        std::string recorded_by;
         int uptime_sec = 0;
         std::vector<std::string> backtrace;
 
@@ -101,18 +104,20 @@ class CrashReporter {
         // through to a bare abort() (which leaves __abort_msg empty). This is
         // the reason behind an otherwise-blank SIGABRT (issue #987).
         std::string terminate_msg;
+        /// The thread that threw an uncaught exception (its kernel name).
+        std::string thread_name;
 
         // Most recent ERROR-level log lines before the crash (newest first),
         // captured by CrashErrorLogSink. Last-ditch context when neither
         // abort_msg nor terminate_msg is available (issue #987).
         std::vector<std::string> recent_errors;
 
-        // Fault info (Phase 2 - from siginfo_t)
+        // Fault info (from siginfo_t)
         std::string fault_addr;
         int fault_code = 0;
         std::string fault_code_name;
 
-        // Register state (Phase 2 - from ucontext_t)
+        // Register state (from ucontext_t)
         std::string reg_pc;
         std::string reg_sp;
         std::string reg_lr; // ARM only
@@ -131,6 +136,9 @@ class CrashReporter {
         std::string event_target;
         std::string event_original_target;
         int event_code = 0;
+        // "<major>.<minor>" of the LVGL the crashing binary was built against: the
+        // enum event_code belongs to. Empty in records written before it was recorded.
+        std::string lvgl_version;
 
         // Cached heap snapshot (refreshed every ~10s from main loop)
         struct HeapSnapshot {
@@ -170,7 +178,7 @@ class CrashReporter {
         std::string stack_base;
         std::vector<std::string> stack_dump;
 
-        // Extra registers (ARM32: r0-r12, fp, ip; MIPS: ra, etc.)
+        // Registers beyond pc/sp/lr/bp, from crash_handler::extra_registers()
         // Key = register name (e.g., "r0", "fp"), value = hex string
         std::vector<std::pair<std::string, std::string>> extra_registers;
 
@@ -184,14 +192,33 @@ class CrashReporter {
         std::string display_info;
         int ram_total_mb = 0;
         int cpu_cores = 0;
-        // Which firmware population this is: one platform key ("mips") serves
-        // the K1 series and both AD5X firmwares, which only mod_flavor splits.
+        // Which FlashForge mod tree this is ("none", "ZMOD" or "Forge-X"). One
+        // platform key ("mips", "armv7") serves several boards; `board` names the board,
+        // this names the mod's filesystem layout.
         std::string mod_flavor;
+        std::string board; ///< helix::board::current_info().key
         // Resolved layout: where the config this process read and the cache it
         // would have used actually live, and which cascade rung won the cache.
         std::string config_dir;
         std::string cache_dir;
         std::string cache_tier; ///< "" for a fall-through rung (XDG, $HOME, /var/tmp, /tmp)
+
+        /// What the watchdog recorded about a SIGKILL: who sent it, and the kernel's
+        /// own account when the OOM killer did. Empty for any other death.
+        struct KillInfo {
+            std::string cause;        ///< "oom_kill_on_system", "oom_kill_in_cgroup" or "unknown"
+            std::string oom_invoker;  ///< the task whose allocation invoked the OOM killer
+            std::string oom_function; ///< the work function or first frame past the allocator
+            int oom_order = -1;       ///< order of the failed allocation; -1 unknown
+            long long peak_rss_kb = -1;
+            long long mem_total_kb = -1;
+            long long mem_available_kb = -1; ///< when the watchdog reaped the app
+
+            [[nodiscard]] bool is_oom() const {
+                return cause == "oom_kill_on_system" || cause == "oom_kill_in_cgroup";
+            }
+        };
+        KillInfo kill;
 
         // Share code of a debug bundle uploaded alongside this report. Empty
         // when no bundle was attached (bundle upload failed, disabled, or the
@@ -229,6 +256,15 @@ class CrashReporter {
      * Matches the server-side crashFingerprint() in crash-worker.
      */
     static std::string fingerprint(const CrashReport& report);
+
+    /**
+     * @brief "Killed by the kernel OOM killer (invoked by <task> in <function>, order N)"
+     *
+     * For a report the OOM killer explains, with whichever of the kernel's details
+     * were recorded; "" for any other death. The crash worker titles its issue the
+     * same way (server/crash-worker/src/index.ts#oomKillSummary).
+     */
+    static std::string oom_kill_summary(const CrashReport& report);
 
     /**
      * @brief Generate a pre-filled GitHub issue URL (for QR code)
@@ -270,7 +306,7 @@ class CrashReporter {
     std::string get_log_tail(int num_lines = 500);
 
     /// Worker endpoint for auto-send
-    static constexpr const char* CRASH_WORKER_URL = "https://crash.helixscreen.org/v1/report";
+    static constexpr const char* kCrashWorkerUrl = "https://crash.helixscreen.org/v1/report";
 
     /// GitHub repo for issue URL generation
     static constexpr const char* GITHUB_REPO = "prestonbrown/helixscreen";

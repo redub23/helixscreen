@@ -16,12 +16,17 @@
 
 #pragma once
 
+#include "capability_chip_text.h"
+#include "core/observer_guard.h"
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "lvgl/lvgl.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 
+#include <array>
 #include <string>
+#include <vector>
 
 /**
  * @class PrinterManagerOverlay
@@ -124,15 +129,48 @@ class PrinterManagerOverlay : public OverlayBase {
      */
     void refresh_printer_info();
 
+    /**
+     * @brief Recompute every capability chip's text and the overlay-owned
+     *        visibility subjects from the current printer
+     *
+     * Runs once per activation, so a printer switched while the overlay was
+     * closed never shows the previous printer's details, and again whenever
+     * discovery, a backend or a count a chip shows changes while it is open.
+     */
+    void refresh_capability_chips();
+
+    /// Schedule one refresh_capability_chips(); further requests before it runs join it.
+    void request_chip_refresh();
+
+    /// Observe what the chips read; replaces any earlier observers and asks for one refresh.
+    void observe_chip_inputs();
+
     //
     // === Subject State ===
     //
 
     SubjectManager subjects_;
 
-    lv_subject_t printer_manager_name_{};
-    lv_subject_t printer_manager_model_{};
-    lv_subject_t helix_version_{};
+    helix::Subject printer_manager_name_{};
+    helix::Subject printer_manager_model_{};
+    helix::Subject helix_version_{};
+
+    /// One string subject per capability chip, in CapChip order.
+    static constexpr size_t kChipTextLen = 96;
+    std::array<helix::Subject, helix::kCapChipCount> chip_text_{};
+    std::array<std::array<char, kChipTextLen>, helix::kCapChipCount> chip_text_bufs_{};
+
+    /// Visibility for chips whose fact has no app-wide subject.
+    helix::Subject has_kinematics_{};
+    helix::Subject has_build_volume_{};
+    helix::Subject has_filament_system_{};
+    helix::Subject has_tool_changer_{};
+    helix::Subject has_mcus_{};
+
+    /// Everything a chip's text or visibility reads that can change while open.
+    std::vector<ObserverGuard> chip_input_observers_;
+    bool chip_refresh_pending_ = false;
+    int chip_refresh_count_ = 0; ///< refreshes run, for tests
 
     char name_buf_[128] = {};
     char model_buf_[128] = {};
@@ -146,7 +184,7 @@ class PrinterManagerOverlay : public OverlayBase {
     lv_obj_t* printer_image_obj_ = nullptr;
 
     // Name editing state (subject-driven visibility via bind_flag_if_eq in XML)
-    lv_subject_t name_editing_{};
+    helix::Subject name_editing_{};
     lv_obj_t* name_input_ = nullptr;
 
     void start_name_edit();

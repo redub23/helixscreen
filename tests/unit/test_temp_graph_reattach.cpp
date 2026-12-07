@@ -16,18 +16,16 @@
  *
  * What makes this easy to get wrong — and what these tests pin — is that the
  * attach fire is not synchronous. observe<int>'s LVGL callback only QUEUES
- * the handler (observer_factory.h), so it runs on a later UpdateQueue tick,
+ * the handler (core/observer_factory.h), so it runs on a later UpdateQueue tick,
  * long after setup_observers() has returned. Any suppression scoped to the
  * body of reattach_observers() is a no-op.
  */
 
-#include "ui_update_queue.h"
-
 #include "../../include/temp_graph_controller.h"
 #include "../../include/ui_temp_graph.h"
 #include "../lvgl_test_fixture.h"
-#include "../test_helpers/temp_graph_controller_test_access.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "lvgl/lvgl.h"
 #include "printer_state.h"
 
@@ -46,8 +44,8 @@ namespace {
 /// setup_connection_observer() by writing the real PrinterState subject; only the
 /// two enum values it compares against are named locally, because production
 /// spells them as bare literals with no shared enum to import.
-constexpr int CONN_DISCONNECTED = 0;
-constexpr int CONN_CONNECTED = 2;
+constexpr int kConnDisconnected = 0;
+constexpr int kConnConnected = 2;
 
 class TempGraphReattachFixture : public LVGLTestFixture {
   public:
@@ -76,9 +74,7 @@ class TempGraphReattachFixture : public LVGLTestFixture {
     /// callbacks queued FROM a callback (the attach fires, then the suppression
     /// clear behind them) land on the following tick.
     static void settle() {
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     /// Drive a disconnect → reconnect transition past the controller's
@@ -86,9 +82,9 @@ class TempGraphReattachFixture : public LVGLTestFixture {
     static void reconnect() {
         auto* conn = get_printer_state().network_state().get_printer_connection_state_subject();
         REQUIRE(conn != nullptr);
-        lv_subject_set_int(conn, CONN_DISCONNECTED);
+        lv_subject_set_int(conn, kConnDisconnected);
         settle();
-        lv_subject_set_int(conn, CONN_CONNECTED);
+        lv_subject_set_int(conn, kConnConnected);
         settle();
     }
 };
@@ -137,9 +133,9 @@ TEST_CASE_METHOD(TempGraphReattachFixture,
 
     reconnect();
 
-    // Nothing new on the chart. Before the fix this was baseline + 1: the
-    // attach fire ran a tick after reattach_observers() had already restored
-    // the suppression flag, so it sailed through and stamped 200.0 C at `now`.
+    // Nothing new on the chart, not baseline + 1: an attach fire that runs a
+    // tick after reattach_observers() restores the suppression flag sails
+    // through and stamps 200.0 C at `now`.
     REQUIRE(controller->graph()->visible_point_count == baseline);
 
     controller.reset();
@@ -207,11 +203,11 @@ TEST_CASE_METHOD(TempGraphReattachFixture,
     TempGraphControllerConfig cfg;
     cfg.series = {{"heater_bed", lv_color_hex(0x88C0D0), false, "Bed"},
                   {"chamber", lv_color_hex(0xA3BE8C), false, "Chamber"}};
-    auto controller = std::make_unique<TempGraphController>(test_screen(), cfg);
-    REQUIRE(controller->is_valid());
     constexpr int64_t slot = UI_TEMP_GRAPH_SAMPLE_INTERVAL_SEC * 1000;
     int64_t now = 1'000'000 * slot + 100;
-    TempGraphControllerTestAccess::set_clock(*controller, [&now] { return now; });
+    cfg.now_ms = [&now] { return now; };
+    auto controller = std::make_unique<TempGraphController>(test_screen(), cfg);
+    REQUIRE(controller->is_valid());
     settle();
     const int baseline = controller->graph()->visible_point_count;
 
@@ -246,4 +242,20 @@ TEST_CASE_METHOD(TempGraphReattachFixture,
 
     controller.reset();
     settle();
+}
+
+TEST_CASE_METHOD(TempGraphReattachFixture, "Detach runs no queued callback",
+                 "[temp_graph][drain_reentrancy]") {
+    TempGraphControllerConfig cfg;
+    cfg.series = {{"heater_bed", lv_color_hex(0x88C0D0), true, "Bed"}};
+    auto controller = std::make_unique<TempGraphController>(test_screen(), cfg);
+    REQUIRE(controller->is_valid());
+    settle();
+
+    bool ran = false;
+    helix::ui::UpdateQueue::instance().queue("test::drain_canary", [&ran]() { ran = true; });
+    controller->detach();
+    CHECK_FALSE(ran);
+    settle();
+    CHECK(ran);
 }

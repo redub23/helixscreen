@@ -1,18 +1,21 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Define STB implementations in this compilation unit only
+// Define STB implementations in this compilation unit only. Every stb_image
+// allocation goes through the budgeted allocator (stb_alloc_budget.h).
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_RESIZE_IMPLEMENTATION
-
+#define STBI_MALLOC(sz) helix::stb_budget_malloc(sz)
+#define STBI_REALLOC(p, newsz) helix::stb_budget_realloc(p, newsz)
+#define STBI_FREE(p) helix::stb_budget_free(p)
 #include "thumbnail_processor.h"
 
-#include "ui_update_queue.h"
-
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "helix_thread.h"
 #include "lvgl_image_writer.h"
 #include "memory_monitor.h"
+#include "stb_alloc_budget.h"
 #include "system/crash_handler.h"
 #include "thumbnail_cache.h"
 #include "thumbnail_rules.h"
@@ -32,26 +35,24 @@
 #include "stb_image_resize.h"
 
 // LVGL headers for correct binary format
-#include <lvgl/src/draw/lv_image_dsc.h>
+#include "lvgl.h"
 
 namespace helix {
 
 // Default cache directory - will be overridden by ThumbnailCache when it initializes.
 // This is just a fallback for early initialization before ThumbnailCache runs.
-static constexpr const char* DEFAULT_CACHE_DIR = "/tmp/helix_thumbs";
+static constexpr const char* kDefaultCacheDir = "/tmp/helix_thumbs";
 
 // Thread pool configuration
-static constexpr int MIN_WORKER_THREADS = 1;
-static constexpr int MAX_WORKER_THREADS = 2; // Don't starve UI thread on single-core
+static constexpr int kMinWorkerThreads = 1;
+static constexpr int kMaxWorkerThreads = 2; // Don't starve UI thread on single-core
 
 // Safety limits to prevent memory exhaustion and integer overflow
-static constexpr size_t MAX_PNG_INPUT_SIZE = 10 * 1024 * 1024; // 10 MB compressed
-static constexpr int MAX_SOURCE_DIMENSION = THUMBNAIL_MAX_SOURCE_DIMENSION;
-static constexpr int MAX_OUTPUT_DIMENSION = 1024; // 1K max output
+static constexpr size_t kMaxPngInputSize = 10 * 1024 * 1024; // 10 MB compressed
+static constexpr int kMaxSourceDimension = kThumbnailMaxSourceDimension;
+static constexpr int kMaxOutputDimension = 1024; // 1K max output
 
-// ============================================================================
 // Singleton
-// ============================================================================
 
 ThumbnailProcessor& ThumbnailProcessor::instance() {
     static ThumbnailProcessor instance;
@@ -59,10 +60,10 @@ ThumbnailProcessor& ThumbnailProcessor::instance() {
 }
 
 ThumbnailProcessor::ThumbnailProcessor()
-    : thread_pool_(std::make_shared<HThreadPool>(MIN_WORKER_THREADS, MAX_WORKER_THREADS)),
+    : thread_pool_(std::make_shared<HThreadPool>(kMinWorkerThreads, kMaxWorkerThreads)),
       cache_dir_(get_helix_cache_dir("helix_thumbs")) {
     if (cache_dir_.empty()) {
-        cache_dir_ = DEFAULT_CACHE_DIR; // last-resort; ThumbnailCache re-points later
+        cache_dir_ = kDefaultCacheDir; // last-resort; ThumbnailCache re-points later
     }
     // Ensure cache directory exists
     try {
@@ -71,10 +72,9 @@ ThumbnailProcessor::ThumbnailProcessor()
         spdlog::warn("[ThumbnailProcessor] Failed to create cache directory: {}", e.what());
     }
 
-    // Start thread pool
-    thread_pool_->start(MIN_WORKER_THREADS);
+    thread_pool_->start(kMinWorkerThreads);
     spdlog::debug("[ThumbnailProcessor] Initialized with {} worker threads, cache: {}",
-                  MIN_WORKER_THREADS, cache_dir_);
+                  kMinWorkerThreads, cache_dir_);
 }
 
 ThumbnailProcessor::~ThumbnailProcessor() {
@@ -96,9 +96,7 @@ void ThumbnailProcessor::shutdown() {
     // when spdlog is already destroyed (static destruction order fiasco)
 }
 
-// ============================================================================
 // Public API
-// ============================================================================
 
 void ThumbnailProcessor::deliver_result(const ProcessResult& result, const std::string& source,
                                         ProcessSuccessCallback on_success,
@@ -160,9 +158,8 @@ void ThumbnailProcessor::process_file_async(const std::string& png_path,
                 // libhv's HThreadPool spawns its own workers, so each task
                 // makes sure the worker it lands on has a signal stack.
                 helix::install_thread_altstack();
-                // The read happens HERE, on the worker. Callers used to slurp the
-                // PNG on the main thread purely to hand the bytes straight back
-                // to this pool - once per file while a listing populated.
+                // The read happens HERE, on the worker, so a listing populating
+                // on the main thread never reads a PNG there once per file.
                 std::ifstream file(path_copy, std::ios::binary | std::ios::ate);
                 if (!file) {
                     deliver_result(ProcessResult{false, "", "Cannot read PNG: " + path_copy, 0, 0},
@@ -326,8 +323,8 @@ void ThumbnailProcessor::clear_cache() {
 }
 
 size_t ThumbnailProcessor::pending_tasks() const {
-    // Was an unlocked null-check followed by an unlocked dereference — the same
-    // use-after-free window as process_async(), against shutdown()'s reset
+    // An unlocked null-check followed by an unlocked dereference is the same
+    // use-after-free window as process_async() has against shutdown()'s reset
     // (#1202). All three reads are cheap, so the whole thing goes under the lock.
     std::lock_guard<std::mutex> lock(mutex_);
     if (!thread_pool_) {
@@ -345,7 +342,7 @@ size_t ThumbnailProcessor::pending_tasks() const {
 }
 
 void ThumbnailProcessor::wait_for_completion() {
-    // Same defect as pending_tasks(), but wait() BLOCKS until the queue drains,
+    // Same shutdown() race as pending_tasks(), but wait() BLOCKS until the queue drains,
     // so it must not be called with mutex_ held — shutdown() would be stuck
     // behind it. Take a strong reference under the lock instead and wait on
     // that: the pool then outlives a concurrent shutdown() reset, and wait()
@@ -374,9 +371,7 @@ void ThumbnailProcessor::submit_test_task(std::function<void()> task) {
     }
 }
 
-// ============================================================================
 // Private Implementation
-// ============================================================================
 
 ProcessResult
 ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::string& source_path,
@@ -391,32 +386,29 @@ ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::
     }
 
     // Safety check: reject excessively large PNG files
-    if (png_data.size() > MAX_PNG_INPUT_SIZE) {
+    if (png_data.size() > kMaxPngInputSize) {
         result.error = "PNG too large (" + std::to_string(png_data.size() / 1024 / 1024) +
-                       " MB, max " + std::to_string(MAX_PNG_INPUT_SIZE / 1024 / 1024) + " MB)";
+                       " MB, max " + std::to_string(kMaxPngInputSize / 1024 / 1024) + " MB)";
         return result;
     }
 
     // stb_image is fragile on malformed/truncated input: a severed stream (the
     // 100 KB gcode-header boundary, a partial download) can drive heap
     // overreads on this worker that surface later as an unrelated abort on the
-    // main thread (debug bundle 783DVYKD). Only a complete PNG or JPEG is decoded.
+    // main thread. Only a complete PNG or JPEG is decoded.
     if (!is_complete_image(png_data)) {
         result.error = "Incomplete or unsupported thumbnail data (not a complete PNG or JPEG)";
         return result;
     }
 
-    // ========================================================================
     // Step 1: Decode PNG with stb_image
-    // ========================================================================
     int src_width = 0, src_height = 0, src_channels = 0;
 
     helix::MemoryMonitor::log_now("thumbnail_decode_start");
 
-    // Bracket the decode so the next crash bundle shows directly whether one
-    // was in flight, instead of it having to be inferred from a post-restart
-    // log the way 6F3QJLFG's was (prestonbrown/helixscreen#960). Worker thread
-    // — breadcrumb::note() is written for concurrent producers.
+    // Bracket the decode so a crash bundle shows directly whether one was in
+    // flight (prestonbrown/helixscreen#960). Worker thread — breadcrumb::note()
+    // is written for concurrent producers.
     crash_handler::breadcrumb::note("thumb", "decode_begin", static_cast<long>(png_data.size()));
 
     // Read the dimensions from the header first: the decode allocates
@@ -427,10 +419,10 @@ ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::
         result.error = std::string("Failed to read PNG header: ") + stbi_failure_reason();
         return result;
     }
-    if (src_width > MAX_SOURCE_DIMENSION || src_height > MAX_SOURCE_DIMENSION) {
+    if (src_width > kMaxSourceDimension || src_height > kMaxSourceDimension) {
         result.error = "Source image too large (" + std::to_string(src_width) + "x" +
-                       std::to_string(src_height) + ", max " +
-                       std::to_string(MAX_SOURCE_DIMENSION) + ")";
+                       std::to_string(src_height) + ", max " + std::to_string(kMaxSourceDimension) +
+                       ")";
         return result;
     }
 
@@ -448,37 +440,26 @@ ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::
     spdlog::trace("[ThumbnailProcessor] Decoded {}x{} ({} channels)", src_width, src_height,
                   src_channels);
 
-    // ========================================================================
-    // Step 2: Calculate output dimensions (preserve aspect ratio, cover target)
-    // ========================================================================
-    // Scale to fit within the target area while maintaining aspect ratio.
-    // Using min() ensures the image never exceeds the target dimensions.
-
-    float scale_x = static_cast<float>(target.width) / src_width;
-    float scale_y = static_cast<float>(target.height) / src_height;
-    float scale = std::min(scale_x, scale_y);
-
-    int out_width = static_cast<int>(src_width * scale);
-    int out_height = static_cast<int>(src_height * scale);
-
-    // Ensure minimum dimensions
-    out_width = std::max(out_width, 1);
-    out_height = std::max(out_height, 1);
+    // Step 2: The source window and the output size: the whole image fitted
+    // inside the target, or the target's shape cut from its middle to fill it.
+    const ThumbnailScalePlan plan = plan_thumbnail_scale(src_width, src_height, target);
 
     // Clamp output dimensions to prevent integer overflow in buffer allocation
-    out_width = std::min(out_width, MAX_OUTPUT_DIMENSION);
-    out_height = std::min(out_height, MAX_OUTPUT_DIMENSION);
+    const int out_width = std::min(plan.out_w, kMaxOutputDimension);
+    const int out_height = std::min(plan.out_h, kMaxOutputDimension);
 
-    spdlog::trace("[ThumbnailProcessor] Scaling {}x{} -> {}x{} (scale: {:.2f})", src_width,
-                  src_height, out_width, out_height, scale);
+    spdlog::trace("[ThumbnailProcessor] Scaling {}x{} (window {}x{} at {},{}) -> {}x{}", src_width,
+                  src_height, plan.crop_w, plan.crop_h, plan.crop_x, plan.crop_y, out_width,
+                  out_height);
 
-    // ========================================================================
-    // Step 3: Resize with stb_image_resize (high-quality Mitchell filter)
-    // ========================================================================
-    std::vector<unsigned char> resized_pixels(out_width * out_height * 4);
+    // Step 3: Resize with stb_image_resize (high-quality Mitchell filter). The
+    // window is read in place: its first pixel, at the full image's row stride.
+    std::vector<unsigned char> resized_pixels(static_cast<size_t>(out_width) * out_height * 4);
+    const unsigned char* window =
+        src_pixels + (static_cast<size_t>(plan.crop_y) * src_width + plan.crop_x) * 4;
 
     int resize_result =
-        stbir_resize_uint8(src_pixels, src_width, src_height, 0,            // input
+        stbir_resize_uint8(window, plan.crop_w, plan.crop_h, src_width * 4, // input
                            resized_pixels.data(), out_width, out_height, 0, // output
                            4                                                // RGBA channels
         );
@@ -491,15 +472,10 @@ ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::
         return result;
     }
 
-    // ========================================================================
     // Step 4: Convert RGBA to ARGB8888 (LVGL's expected format)
-    // ========================================================================
-    // stb_image gives us RGBA (R,G,B,A order)
-    // LVGL ARGB8888 expects (B,G,R,A order) - actually BGRA in memory
-    //
-    // Wait, let's check the LVGL format more carefully...
-    // LV_COLOR_FORMAT_ARGB8888 on little-endian is stored as B,G,R,A in memory
-    // because when read as uint32_t, it's 0xAARRGGBB
+    // stb_image gives RGBA (R,G,B,A in memory). LV_COLOR_FORMAT_ARGB8888 on
+    // little-endian is stored as B,G,R,A in memory, because read as a uint32_t
+    // it is 0xAARRGGBB.
 
     for (size_t i = 0; i < resized_pixels.size(); i += 4) {
         // Swap R and B channels: RGBA -> BGRA
@@ -513,9 +489,7 @@ ThumbnailProcessor::do_process(const std::vector<uint8_t>& png_data, const std::
     crash_handler::breadcrumb::note("thumb", "decode_end",
                                     static_cast<long>(out_width) * 10000 + out_height);
 
-    // ========================================================================
     // Step 5: Write LVGL binary file
-    // ========================================================================
     std::string filename = thumbnail_file_name(cache_key, &target);
     std::string output_path = cache_dir + "/" + filename;
 

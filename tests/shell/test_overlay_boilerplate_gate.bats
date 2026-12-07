@@ -61,7 +61,13 @@ CPP
     contains "static_unique 1 -> 2" "$output"
 }
 
-@test "this tree holds its baseline" {
-    run python3 "$GATE" --baseline scripts/overlay_boilerplate_baseline.txt
-    [ "$status" -eq 0 ]
+@test "a shrink passes and asks for the baseline to follow" {
+    printf 'already_exists=1\nstatic_unique=3\n' > "$ROOT/baseline.txt"
+    cat > "$ROOT/src/ui/demo.cpp" <<'CPP'
+static std::unique_ptr<Demo> g_demo;
+void f() { spdlog::warn("overlay already exists"); }
+CPP
+    run python3 "$GATE" --repo-root "$ROOT" --baseline "$ROOT/baseline.txt"
+    [ "$status" -eq 0 ] || fail "a shrink failed: $output"
+    contains "hold the gain" "$output"
 }

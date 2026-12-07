@@ -5,37 +5,43 @@
 
 #include "ams_types.h"
 #include "bed_drying.h"
+#include "core/tool_number_style.h"
 #include "lvgl/lvgl.h"
+#include "maintenance_meters.h"
+#include "mount_feed_sequence.h"
 #include "persisted_setting.h"
 #include "subject_managed_panel.h"
+#include "toolhead_style.h"
+#include "unit_colors.h"
 
 #include <algorithm>
+#include <atomic>
+#include <iterator>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace helix {
-class IMoonrakerClient;
 
-/// Jog step mode selector — defined in ui_panel_motion.h. Declared here so the
-/// jog-distance accessors can take it without pulling the motion panel's UI
-/// machinery into every settings consumer.
-enum class JogMode;
+namespace print_cost {
+struct CostSettings;
+}
+
+/// Jog step mode selector. The setting stores it; the motion panel offers it.
+enum class JogMode { Fine = 0, Coarse = 1, Turbo = 2 };
+constexpr int kJogModeCount = 3;
 
 /** @brief Z movement style override (Auto=detect from kinematics, or force) */
 enum class ZMovementStyle { AUTO = 0, BED_MOVES = 1, NOZZLE_MOVES = 2 };
 
-/** @brief Toolhead rendering style (Auto=detect from printer type, or force) */
-enum class ToolheadStyle {
-    AUTO = 0,
-    DEFAULT = 1,
-    A4T = 2,
-    ANTHEAD = 3,
-    JABBERWOCKY = 4,
-    STEALTHBURNER = 5,
-    CREALITY_K1 = 6,
-    CREALITY_K2 = 7
-};
+/// Motion panel Jog-tab arrangement. Pad is the circular two-ring pad with a
+/// Z column; Arrows and ArrowsHome are arrow keys with one shared step
+/// selector (home buttons beside the arrows, or in the centre of each cross);
+/// AxisRows gives each axis a row of minus/plus buttons at the jog mode's two
+/// distances.
+enum class MotionLayout { Pad = 0, Arrows = 1, ArrowsHome = 2, AxisRows = 3 };
+inline constexpr int kMotionLayoutCount = 4;
 
 /**
  * @brief Storage layer for the user-supplied console filter lists.
@@ -51,8 +57,8 @@ enum class ConsoleFilterScope {
 
 /// Range of the Bed-tab clearance setting, in whole mm; shared by the
 /// persisted table and the settings keypad.
-inline constexpr int BED_MAP_CLEARANCE_MIN_MM = 1;
-inline constexpr int BED_MAP_CLEARANCE_MAX_MM = 50;
+inline constexpr int kBedMapClearanceMinMm = 1;
+inline constexpr int kBedMapClearanceMaxMm = 50;
 
 /**
  * @brief Application settings manager with reactive UI binding
@@ -68,9 +74,7 @@ inline constexpr int BED_MAP_CLEARANCE_MAX_MM = 50;
  * - SafetySettingsManager: e-stop confirmation, cancel escalation
  *
  * SettingsManager retains ownership of:
- * - LED control (depends on MoonrakerClient)
  * - Z movement style (depends on PrinterState)
- * - External spool info (depends on AMS types)
  *
  * Thread safety: Single-threaded, main LVGL thread only.
  */
@@ -81,6 +85,9 @@ class SettingsManager {
      * @return Reference to global SettingsManager
      */
     static SettingsManager& instance();
+
+    /// The static PersistedSetting table this manager is built from.
+    static settings::TableView persisted_table();
 
     // Prevent copying
     SettingsManager(const SettingsManager&) = delete;
@@ -106,16 +113,6 @@ class SettingsManager {
     [[nodiscard]] bool are_subjects_initialized() const {
         return subjects_initialized_;
     }
-
-    /**
-     * @brief Set Moonraker client reference for remote commands
-     *
-     * Required for LED control and other printer-dependent settings.
-     * Call after MoonrakerClient is initialized.
-     *
-     * @param client Pointer to active MoonrakerClient (can be nullptr to disable)
-     */
-    void set_moonraker_client(IMoonrakerClient* client);
 
     // =========================================================================
     // Z MOVEMENT STYLE (owned by SettingsManager — PrinterState dependency)
@@ -152,6 +149,42 @@ class SettingsManager {
     bool clear_bed_drying_record();
 
     // =========================================================================
+    // MAINTENANCE METERS
+    // =========================================================================
+
+    /// The maintenance meters saved in the printer section @p printer_prefix (a
+    /// Config::df() value); nullopt when none was ever saved there.
+    std::optional<helix::maintenance::State>
+    get_maintenance_record(const std::string& printer_prefix) const;
+    /// Written and saved at once. False when the save failed.
+    bool set_maintenance_record(const std::string& printer_prefix,
+                                const helix::maintenance::State& state);
+
+    // =========================================================================
+    // PRINT COST (prestonbrown/helixscreen#2132)
+    // =========================================================================
+
+    /// The materials Settings > Print Cost lists a price per kg for. Any other
+    /// material uses the default price.
+    static constexpr const char* kCostMaterials[] = {"PLA", "PETG", "ABS", "ASA",
+                                                     "TPU", "PA",   "PC"};
+
+    /// Prices per kg, electricity price (global) and printer watts (this printer).
+    helix::print_cost::CostSettings get_cost_settings() const;
+    /// The currency for prices that are not Spoolman's; "USD" until set.
+    std::string get_cost_currency() const;
+    void set_cost_currency(const std::string& code);
+    /// Price per kg for @p material ("" = the default for every other material); 0 = unset.
+    double get_cost_price_per_kg(const std::string& material) const;
+    void set_cost_price_per_kg(const std::string& material, double price);
+    /// Printer's average power draw while printing, in watts; 0 = unset.
+    double get_cost_watts() const;
+    void set_cost_watts(double watts);
+    /// Electricity price per kWh; 0 = unset.
+    double get_cost_price_per_kwh() const;
+    void set_cost_price_per_kwh(double price);
+
+    // =========================================================================
     // CHAMBER ASSIGNMENT (owned by SettingsManager — sensor/heater override)
     // =========================================================================
 
@@ -179,6 +212,12 @@ class SettingsManager {
     /** @brief Set the tool-changer feeder CLOSE macro and persist */
     void set_feeder_close_macro(const std::string& value);
 
+    /** @brief How far a mount-to-feed load purges past the nozzle, in mm */
+    int get_mount_feed_purge_mm() const;
+
+    /** @brief Set the mount-to-feed purge length (clamped to 0..kMaxPurgeMm) and persist */
+    void set_mount_feed_purge_mm(int mm);
+
     /** @brief Get the ACE bypass ON macro ("auto" = detected default) */
     std::string get_ace_bypass_on_macro() const;
 
@@ -202,7 +241,8 @@ class SettingsManager {
 
     /** @brief Get toolhead rendering style */
     ToolheadStyle get_toolhead_style() const {
-        return static_cast<ToolheadStyle>(std::clamp(settings_.get(Key::ToolheadStyle), 0, 7));
+        return static_cast<ToolheadStyle>(
+            std::clamp(settings_.get(Key::ToolheadStyle), 0, kLastToolheadStyle));
     }
 
     /** @brief Get effective toolhead style (resolves AUTO using printer detection) */
@@ -213,8 +253,16 @@ class SettingsManager {
         settings_.set(Key::ToolheadStyle, static_cast<int>(style));
     }
 
-    /** @brief Get dropdown options string */
+    /** @brief The toolhead style options, one per line, in ToolheadStyle order */
     static std::string get_toolhead_style_options();
+
+    /** @brief What picking toolhead option @p index does (the Appearance row's callback) */
+    void set_toolhead_style_by_index(int index) {
+        set_toolhead_style(dropdown_index_to_toolhead_style(index));
+    }
+
+    /** @brief Rewrite settings_toolhead_style_options in the new language */
+    void on_language_changed();
 
     /** @brief Convert toolhead style to dropdown index (native styles map to 0/Auto) */
     static int toolhead_style_to_dropdown_index(ToolheadStyle style);
@@ -222,15 +270,50 @@ class SettingsManager {
     /** @brief Convert dropdown index to toolhead style enum value */
     static ToolheadStyle dropdown_index_to_toolhead_style(int index);
 
-    /** @brief Toolhead style subject (integer: 0=Auto, 1=Stealthburner, 2=A4T, 3=AntHead,
-     * 4=JabberWocky) */
+    /** @brief Toolhead style subject (holds a ToolheadStyle value, include/toolhead_style.h) */
     lv_subject_t* subject_toolhead_style() {
         return settings_.subject(Key::ToolheadStyle);
     }
 
     // =========================================================================
+    // TOOL NUMBER STYLE (per printer: "1, 2, 3" or "T0, T1, T2")
+    // =========================================================================
+
+    /** @brief The per-printer tool number override; Auto follows the backend */
+    helix::ui::ToolNumberStyleSetting get_tool_number_style_setting() const {
+        return static_cast<helix::ui::ToolNumberStyleSetting>(
+            std::clamp(settings_.get(Key::ToolNumberStyle), 0, 2));
+    }
+
+    /**
+     * @brief get_tool_number_style_setting() for any thread
+     *
+     * A copy of the setting kept beside its subject, so a backend's message
+     * builders never read the LVGL subject off the main thread.
+     */
+    helix::ui::ToolNumberStyleSetting get_tool_number_style_setting_any_thread() const {
+        return static_cast<helix::ui::ToolNumberStyleSetting>(
+            tool_number_style_mirror_.load(std::memory_order_relaxed));
+    }
+
+    /** @brief Set the per-printer tool number override and persist */
+    void set_tool_number_style_setting(helix::ui::ToolNumberStyleSetting setting) {
+        settings_.set(Key::ToolNumberStyle, static_cast<int>(setting));
+        sync_tool_number_style_mirror();
+    }
+
+    /** @brief Tool number style subject (integer: 0=Auto, 1=Physical, 2=Gcode) */
+    lv_subject_t* subject_tool_number_style() {
+        return settings_.subject(Key::ToolNumberStyle);
+    }
+
+    // =========================================================================
     // EXTRUDE/RETRACT SPEED (owned by SettingsManager — persisted)
     // =========================================================================
+
+    /// Quick choices the Filament panel offers for extrude_speed, in mm/s. Each
+    /// lies inside the setting's 1-50 range; Machine Limits sets any value in it.
+    static constexpr int kExtrudeSpeedPresets[] = {1, 2, 3, 5, 8, 10, 15, 20, 30, 50};
 
     /** @brief Get extrude/retract speed in mm/s (default 5, range 1-50) */
     int get_extrude_speed() const {
@@ -242,9 +325,50 @@ class SettingsManager {
         settings_.set(Key::ExtrudeSpeed, mm_per_sec);
     }
 
+    /// Shipped extrude speed in mm/s.
+    int get_extrude_speed_default() const {
+        return settings_.default_of(Key::ExtrudeSpeed);
+    }
+
+    /// Sets extrude_speed to kExtrudeSpeedPresets[@p index]; an index outside the
+    /// list changes nothing.
+    void set_extrude_speed_preset(uint32_t index) {
+        if (index < std::size(kExtrudeSpeedPresets)) {
+            set_extrude_speed(kExtrudeSpeedPresets[index]);
+        }
+    }
+
     /** @brief Extrude speed subject (integer: mm/s) for UI binding */
     lv_subject_t* subject_extrude_speed() {
         return settings_.subject(Key::ExtrudeSpeed);
+    }
+
+    // =========================================================================
+    // EXTRUDE/RETRACT LENGTH PRESETS (persisted per-printer)
+    // =========================================================================
+
+    /// The Filament panel's three length buttons, each a persisted length in mm
+    /// (defaults 5, 10, 25). XML binds their labels to settings_extrude_length_<i>.
+    static constexpr int kExtrudeLengthPresetCount = 3;
+    static constexpr int kExtrudeLengthMinMm = 1;
+    static constexpr int kExtrudeLengthMaxMm = 500;
+
+    /// Length of preset button @p index in mm; an index outside the presets reads 0.
+    int get_extrude_length_preset(int index) const {
+        return extrude_length_key(index) ? settings_.get(*extrude_length_key(index)) : 0;
+    }
+
+    /// Shipped length of preset button @p index in mm; an index outside the presets reads 0.
+    int get_extrude_length_default(int index) const {
+        return extrude_length_key(index) ? settings_.default_of(*extrude_length_key(index)) : 0;
+    }
+
+    /// Sets preset button @p index to @p mm (clamped to kExtrudeLengthMinMm..MaxMm,
+    /// persisted); an index outside the presets changes nothing.
+    void set_extrude_length_preset(int index, int mm) {
+        if (const auto key = extrude_length_key(index)) {
+            settings_.set(*key, mm);
+        }
     }
 
     // =========================================================================
@@ -271,6 +395,11 @@ class SettingsManager {
         settings_.set(Key::JogSpeedZ, mm_per_min);
     }
 
+    /// Shipped jog feedrate in mm/min, Z's when @p z.
+    int get_jog_speed_default(bool z) const {
+        return settings_.default_of(z ? Key::JogSpeedZ : Key::JogSpeedXy);
+    }
+
     /** @brief Get whether the motion readout shows actual (live) position
      *  (default false: commanded position) */
     bool get_motion_show_actual_position() const {
@@ -288,7 +417,7 @@ class SettingsManager {
     }
 
     /** @brief Height in mm below which a Bed-tab move lifts Z before it
-     *  travels (default 5, range BED_MAP_CLEARANCE_MIN_MM-BED_MAP_CLEARANCE_MAX_MM) */
+     *  travels (default 5, range kBedMapClearanceMinMm-kBedMapClearanceMaxMm) */
     int get_bed_map_clearance_mm() const {
         return settings_.get(Key::BedMapClearance);
     }
@@ -296,6 +425,26 @@ class SettingsManager {
     /** @brief Set the Bed-tab clearance height in mm (clamped, persisted) */
     void set_bed_map_clearance_mm(int mm) {
         settings_.set(Key::BedMapClearance, mm);
+    }
+
+    /// Shipped Bed-tab clearance height in mm.
+    int get_bed_map_clearance_default_mm() const {
+        return settings_.default_of(Key::BedMapClearance);
+    }
+
+    /** @brief Motion panel Jog-tab layout (default Pad) */
+    MotionLayout get_motion_layout() const {
+        return static_cast<MotionLayout>(settings_.get(Key::MotionLayout));
+    }
+
+    /** @brief Set the motion panel Jog-tab layout (clamped, persisted) */
+    void set_motion_layout(MotionLayout layout) {
+        settings_.set(Key::MotionLayout, static_cast<int>(layout));
+    }
+
+    /** @brief Motion layout subject (integer, MotionLayout values) */
+    lv_subject_t* subject_motion_layout() {
+        return settings_.subject(Key::MotionLayout);
     }
 
     // =========================================================================
@@ -308,6 +457,9 @@ class SettingsManager {
 
     /** @brief Set the jog step distance in mm (clamped 0.01-200, persisted) */
     void set_jog_distance(JogMode mode, bool outer, float mm);
+
+    /** @brief Shipped jog step distance in mm for a mode and ring */
+    static float get_jog_distance_default(JogMode mode, bool outer);
 
     /**
      * @brief Re-read every persisted setting and the jog distance cache from Config.
@@ -322,59 +474,38 @@ class SettingsManager {
     void reset_jog_distances();
 
     // =========================================================================
-    // QIDI BOX EJECT (owned by SettingsManager — persisted per-printer)
+    // LANE EJECT (owned by SettingsManager — persisted per-printer)
     // =========================================================================
 
-    /** @brief Get QIDI Box eject distance magnitude in mm (default 878, range 100-2000) */
-    int get_qidi_eject_distance() const {
-        return settings_.get(Key::QidiEjectDistance);
+    /** @brief Lane eject distance magnitude in mm; 0 (the default) = the backend's own */
+    int get_ams_eject_distance() const {
+        return settings_.get(Key::AmsEjectDistance);
     }
 
-    /** @brief Set QIDI Box eject distance magnitude in mm (clamped 100-2000, persisted) */
-    void set_qidi_eject_distance(int mm) {
-        settings_.set(Key::QidiEjectDistance, mm);
+    /** @brief Set the lane eject distance magnitude in mm (clamped 0-2000, persisted) */
+    void set_ams_eject_distance(int mm) {
+        settings_.set(Key::AmsEjectDistance, mm);
     }
 
-    /** @brief QIDI eject distance subject (integer: mm) for UI binding */
-    lv_subject_t* subject_qidi_eject_distance() {
-        return settings_.subject(Key::QidiEjectDistance);
+    /** @brief Lane eject distance subject (integer: mm) */
+    lv_subject_t* subject_ams_eject_distance() {
+        return settings_.subject(Key::AmsEjectDistance);
     }
 
-    /** @brief Get QIDI Box eject velocity in mm/s (default 100, range 10-300) */
-    int get_qidi_eject_velocity() const {
-        return settings_.get(Key::QidiEjectVelocity);
+    /** @brief Lane eject velocity in mm/s; 0 (the default) = the backend's own */
+    int get_ams_eject_velocity() const {
+        return settings_.get(Key::AmsEjectVelocity);
     }
 
-    /** @brief Set QIDI Box eject velocity in mm/s (clamped 10-300, persisted) */
-    void set_qidi_eject_velocity(int mm_per_sec) {
-        settings_.set(Key::QidiEjectVelocity, mm_per_sec);
+    /** @brief Set the lane eject velocity in mm/s (clamped 0-300, persisted) */
+    void set_ams_eject_velocity(int mm_per_sec) {
+        settings_.set(Key::AmsEjectVelocity, mm_per_sec);
     }
 
-    /** @brief QIDI eject velocity subject (integer: mm/s) for UI binding */
-    lv_subject_t* subject_qidi_eject_velocity() {
-        return settings_.subject(Key::QidiEjectVelocity);
+    /** @brief Lane eject velocity subject (integer: mm/s) */
+    lv_subject_t* subject_ams_eject_velocity() {
+        return settings_.subject(Key::AmsEjectVelocity);
     }
-
-    // =========================================================================
-    // FILAMENT SETTINGS (owned by SettingsManager — AMS types dependency)
-    // =========================================================================
-
-    /**
-     * @brief Get external spool info (bypass/direct spool)
-     * @return SlotInfo with external spool data, or nullopt if not set
-     */
-    std::optional<SlotInfo> get_external_spool_info() const;
-
-    /**
-     * @brief Set external spool info (bypass/direct spool)
-     * @param info SlotInfo with filament data (slot_index forced to -2)
-     */
-    void set_external_spool_info(const SlotInfo& info);
-
-    /**
-     * @brief Clear external spool info (back to unassigned)
-     */
-    void clear_external_spool_info();
 
     // =========================================================================
     // SUBJECT ACCESSORS (for XML binding) — owned subjects only
@@ -454,26 +585,127 @@ class SettingsManager {
     // =========================================================================
 
     /**
-     * @brief Get whether AFC unloads filament from the toolhead after a print.
+     * @brief Whether the filament system unloads the toolhead when a print ends,
+     * on systems where that is the user's end-of-print macros' choice (AFC).
      *
-     * AFC behavior depends on the user's end-of-print macros: some retract
-     * filament out of the extruder, leaving the toolhead empty by design,
-     * others leave it loaded. When enabled, the pre-print runout warning is
-     * suppressed (an empty toolhead is expected, not a fault). Default false.
+     * Some end macros retract filament out of the extruder, leaving the
+     * toolhead empty by design, others leave it loaded. When enabled, the
+     * pre-print runout warning is suppressed (an empty toolhead is expected,
+     * not a fault). Default false.
      */
-    bool get_afc_unload_after_print() const {
-        return settings_.get_bool(Key::AfcUnloadAfterPrint);
+    bool get_unload_after_print() const {
+        return settings_.get_bool(Key::UnloadAfterPrint);
     }
 
-    /** @brief Set whether AFC unloads filament from the toolhead after a print */
-    void set_afc_unload_after_print(bool enabled) {
-        settings_.set(Key::AfcUnloadAfterPrint, enabled);
+    /** @brief Set whether the toolhead is unloaded when a print ends */
+    void set_unload_after_print(bool enabled) {
+        settings_.set(Key::UnloadAfterPrint, enabled);
     }
 
-    /** @brief AFC unload-after-print subject (integer: 0=off, 1=on) */
-    lv_subject_t* subject_afc_unload_after_print() {
-        return settings_.subject(Key::AfcUnloadAfterPrint);
+    /** @brief Unload-after-print subject (integer: 0=off, 1=on) */
+    lv_subject_t* subject_unload_after_print() {
+        return settings_.subject(Key::UnloadAfterPrint);
     }
+
+    // =========================================================================
+    // END-OF-PRINT UNLOAD PER TOOL (per-printer; for firmware that forgets it)
+    // =========================================================================
+
+    /**
+     * @brief Which tools unload their filament when a print ends, bit N = tool N.
+     *
+     * For firmware that takes this as a per-print option and clears it when
+     * each print ends: the choice is kept here and the filament backend sends
+     * it ahead of every print. Default 0 (no tool unloads).
+     */
+    int get_end_of_print_unload_tools() const {
+        return settings_.get(Key::EndOfPrintUnloadTools);
+    }
+
+    /** @brief Replace the whole end-of-print unload mask */
+    void set_end_of_print_unload_tools(int mask) {
+        settings_.set(Key::EndOfPrintUnloadTools, mask);
+    }
+
+    /** @brief Whether @p tool unloads when a print ends; false outside the mask's range */
+    bool get_end_of_print_unload_tool(int tool) const {
+        return tool >= 0 && tool < kEndOfPrintUnloadMaxTools &&
+               (get_end_of_print_unload_tools() & (1 << tool)) != 0;
+    }
+
+    /** @brief Set one tool's bit, leaving the others as stored; ignores a tool out of range */
+    void set_end_of_print_unload_tool(int tool, bool unload) {
+        if (tool < 0 || tool >= kEndOfPrintUnloadMaxTools) {
+            return;
+        }
+        const int mask = get_end_of_print_unload_tools();
+        set_end_of_print_unload_tools(unload ? (mask | (1 << tool)) : (mask & ~(1 << tool)));
+    }
+
+    /** @brief End-of-print unload mask subject (integer bitmask) */
+    lv_subject_t* subject_end_of_print_unload_tools() {
+        return settings_.subject(Key::EndOfPrintUnloadTools);
+    }
+
+    /// Tools the end-of-print unload mask can name (its row's maximum is 255).
+    static constexpr int kEndOfPrintUnloadMaxTools = 8;
+
+    /**
+     * @brief What the user said each head's nozzle flow type is, bit N = extruder N.
+     *
+     * Klipper has no such setting, so it is the user's statement about the nozzle, kept
+     * per printer. A head is unset until the user picks a type: the "set" mask says
+     * whether they did, the "high flow" mask which type. A firmware that reports a flow
+     * type itself overrides both (nozzle_size::head_volume_type()).
+     */
+    lv_subject_t* subject_nozzle_high_flow_heads() {
+        return settings_.subject(Key::NozzleHighFlowHeads);
+    }
+    lv_subject_t* subject_nozzle_flow_set_heads() {
+        return settings_.subject(Key::NozzleFlowSetHeads);
+    }
+    int get_nozzle_high_flow_heads() const {
+        return settings_.get(Key::NozzleHighFlowHeads);
+    }
+    int get_nozzle_flow_set_heads() const {
+        return settings_.get(Key::NozzleFlowSetHeads);
+    }
+    void set_nozzle_high_flow_heads(int mask) {
+        settings_.set(Key::NozzleHighFlowHeads, mask);
+    }
+    void set_nozzle_flow_set_heads(int mask) {
+        settings_.set(Key::NozzleFlowSetHeads, mask);
+    }
+    /** @brief Whether the user has said what @p extruder's flow type is */
+    bool get_nozzle_flow_set(int extruder) const {
+        return extruder >= 0 && extruder < kNozzleFlowMaxHeads &&
+               (get_nozzle_flow_set_heads() & (1 << extruder)) != 0;
+    }
+    /** @brief Whether @p extruder was set to High Flow; false while unset */
+    bool get_nozzle_high_flow(int extruder) const {
+        return get_nozzle_flow_set(extruder) &&
+               (get_nozzle_high_flow_heads() & (1 << extruder)) != 0;
+    }
+    /** @brief Record the user's statement for one head; ignores a head out of range */
+    void set_nozzle_high_flow(int extruder, bool high_flow) {
+        if (extruder < 0 || extruder >= kNozzleFlowMaxHeads) {
+            return;
+        }
+        const int mask = get_nozzle_high_flow_heads();
+        set_nozzle_high_flow_heads(high_flow ? (mask | (1 << extruder))
+                                             : (mask & ~(1 << extruder)));
+        set_nozzle_flow_set_heads(get_nozzle_flow_set_heads() | (1 << extruder));
+    }
+    /** @brief Back to unset */
+    void clear_nozzle_flow(int extruder) {
+        if (extruder < 0 || extruder >= kNozzleFlowMaxHeads) {
+            return;
+        }
+        set_nozzle_high_flow_heads(get_nozzle_high_flow_heads() & ~(1 << extruder));
+        set_nozzle_flow_set_heads(get_nozzle_flow_set_heads() & ~(1 << extruder));
+    }
+    /// Heads the flow masks can name (their maximum is 255).
+    static constexpr int kNozzleFlowMaxHeads = 8;
 
     /**
      * @brief Whether to show the bypass spool even when bypass is disengaged.
@@ -501,11 +733,9 @@ class SettingsManager {
     /**
      * @brief Keep Spoolman spool info on a slot the firmware reports as ejected.
      *
-     * classify_binding() arms its eject verdict only on backends whose
-     * firmware reports spool ids (AFC, Happy Hare): there, firmware id 0/null
-     * means the spool was ejected. This setting decides whether the lane keeps
-     * its declared identity anyway. Default true: retention is the designed
-     * behavior, and disabling it starts an ejected lane fresh.
+     * Decides whether a lane keeps its identity when its spool is ejected.
+     * Default true: retention is the designed behavior, and disabling it
+     * starts an ejected lane fresh.
      * Per-printer setting.
      */
     bool get_ams_keep_spool_info_on_eject() const {
@@ -520,6 +750,27 @@ class SettingsManager {
     /** @brief Keep-spool-info-on-eject subject (integer: 0=off, 1=on) */
     lv_subject_t* subject_ams_keep_spool_info_on_eject() {
         return settings_.subject(Key::AmsKeepSpoolInfoOnEject);
+    }
+
+    /**
+     * @brief Link a lane to the Spoolman spool its tag names when the spool is seated.
+     *
+     * Read by AmsState's tag-link pass, which acts only on backends whose tags
+     * can name a spool (ISpoolmanTagLinks::tags_name_spoolman_spools()). Default on.
+     * Per-printer setting.
+     */
+    bool get_ams_tag_links_spoolman() const {
+        return settings_.get_bool(Key::AmsTagLinksSpoolman);
+    }
+
+    /** @brief Set whether a tag naming a Spoolman spool links its lane */
+    void set_ams_tag_links_spoolman(bool enabled) {
+        settings_.set(Key::AmsTagLinksSpoolman, enabled);
+    }
+
+    /** @brief Tag-links-Spoolman subject (integer: 0=off, 1=on) */
+    lv_subject_t* subject_ams_tag_links_spoolman() {
+        return settings_.subject(Key::AmsTagLinksSpoolman);
     }
 
     /**
@@ -542,24 +793,30 @@ class SettingsManager {
         settings_.set(Key::AmsForceBypassControls, enabled);
     }
 
-    /**
-     * @brief Whether bypass was declared on a system with no firmware bypass
-     *        command (per-printer, backend-owned).
-     *
-     * Persists the user's bypass toggle for backends whose firmware cannot
-     * hold that state itself — today only the stock CFS dialect (its
-     * BOX_ENABLE_CFS_PRINT stand-down persists in the box, but HelixScreen's
-     * declaration is ours to remember across restarts). Not a user setting;
-     * no subject — read once at backend start, written on the toggle.
-     */
-    bool get_bypass_declared() const;
-    /** @brief Persist the bypass declaration (see get_bypass_declared) */
-    void set_bypass_declared(bool declared);
-
     /** @brief Force-bypass-controls subject (integer: 0=off, 1=on) */
     lv_subject_t* subject_ams_force_bypass_controls() {
         return settings_.subject(Key::AmsForceBypassControls);
     }
+
+    /// The drawing this printer's user picked for the unit whose identity is @p unit_identity
+    /// (helix::ams_unit_identity): a unit shell id, or empty for detection.
+    std::string get_ams_unit_drawing(const std::string& unit_identity) const;
+    /// Every unit drawing this printer's user picked, by unit identity, in one read.
+    std::map<std::string, std::string> get_ams_unit_drawings() const;
+    /// Save @p shell_id as the unit's drawing on this printer; empty returns it to detection.
+    void set_ams_unit_drawing(const std::string& unit_identity, const std::string& shell_id);
+    /// The colors this printer's user picked for the unit whose identity is @p unit_identity
+    /// (helix::ams_unit_identity); every region unset when none were picked.
+    helix::UnitColors get_ams_unit_colors(const std::string& unit_identity) const;
+    /// Save @p colors as the unit's colors on this printer; all unset returns it to its baked
+    /// colors.
+    void set_ams_unit_colors(const std::string& unit_identity, const helix::UnitColors& colors);
+    /// The colors this printer's user picked for the head that heats @p extruder ("extruder",
+    /// "extruder1"); every region unset when none were picked.
+    helix::UnitColors get_toolhead_colors(const std::string& extruder) const;
+    /// Save @p colors as that head's colors on this printer; all unset returns it to its baked
+    /// colors.
+    void set_toolhead_colors(const std::string& extruder, const helix::UnitColors& colors);
 
     // =========================================================================
     // POST-OP COOLDOWN (owned by SettingsManager — per-printer filament behavior)
@@ -605,6 +862,50 @@ class SettingsManager {
     /** @brief Auto-open-editor subject (integer: 0=off, 1=on) */
     lv_subject_t* subject_filament_auto_open_editor() {
         return settings_.subject(Key::FilamentAutoOpenEditor);
+    }
+
+    /**
+     * @brief Whether a material preset heats the bed and chamber along with the nozzle.
+     *
+     * Default true. Per-printer setting. Off, every material preset (the
+     * Filament panel's, the Home preheat tile's, the temperature graph's)
+     * heats the nozzle alone. helix::presets::heater_targets() reads it.
+     */
+    bool get_material_presets_heat_bed_and_chamber() const {
+        return settings_.get_bool(Key::MaterialPresetsHeatBedAndChamber);
+    }
+
+    /** @brief Set whether material presets heat the bed and chamber */
+    void set_material_presets_heat_bed_and_chamber(bool enabled) {
+        settings_.set(Key::MaterialPresetsHeatBedAndChamber, enabled);
+    }
+
+    /** @brief Presets-heat-bed-and-chamber subject (integer: 0=off, 1=on) */
+    lv_subject_t* subject_material_presets_heat_bed_and_chamber() {
+        return settings_.subject(Key::MaterialPresetsHeatBedAndChamber);
+    }
+
+    /**
+     * @brief Show filament positions counted from 0 rather than 1.
+     *
+     * Default false. Per-printer setting. Display only; helix::ui::lane_number() reads it.
+     */
+    bool get_number_lanes_from_zero() const {
+        return settings_.get_bool(Key::NumberLanesFromZero);
+    }
+
+    /** @brief Set whether filament positions count from 0 */
+    void set_number_lanes_from_zero(bool enabled);
+
+    /// The numbering the printer's filament system counts lanes in
+    /// (AmsTypeTraits::lanes_count_from_zero), which number_lanes_from_zero
+    /// shows and applies while the user has not set it for this printer.
+    /// AmsState calls it as a backend appears or goes.
+    void set_lane_numbering_default(bool from_zero);
+
+    /** @brief Number-lanes-from-zero subject (integer: 0=off, 1=on) */
+    lv_subject_t* subject_number_lanes_from_zero() {
+        return settings_.subject(Key::NumberLanesFromZero);
     }
 
     // =========================================================================
@@ -692,6 +993,20 @@ class SettingsManager {
     bool hidden_macros_key_exists() const;
 
     // =========================================================================
+    // COLOR PICKER RECENTS (global, not per printer; see color_recents.h)
+    // =========================================================================
+
+    /**
+     * @brief The stored "#RRGGBB" list for one recents kind ("filament", "led"),
+     *        newest first, or nullopt when it has never been written (a fresh
+     *        install, which the caller seeds).
+     */
+    std::optional<std::vector<std::string>> get_color_recents(const std::string& kind) const;
+
+    /** @brief Replace one recents list. Persists immediately. */
+    void set_color_recents(const std::string& kind, const std::vector<std::string>& hexes);
+
+    // =========================================================================
     // SPAGHETTI DETECTION (owned by SettingsManager — master toggle + per-source policy)
     // =========================================================================
 
@@ -736,6 +1051,16 @@ class SettingsManager {
     void mark_detection_seeded();
 
     /**
+     * @brief Whether the printer's own detection switch has been read into the
+     *        setting once. Until then the first read adopts the printer's value
+     *        instead of overriding it; afterwards the setting drives the printer.
+     */
+    bool is_detection_switch_adopted() const;
+
+    /** @brief Mark the printer's detection switch as adopted (one-time) */
+    void mark_detection_switch_adopted();
+
+    /**
      * @brief Get per-source policy for the Snapmaker U1 built-in detector
      *        0=Off, 1=NotifyOnly, 2=DeferToSource (default)
      */
@@ -751,6 +1076,96 @@ class SettingsManager {
     /** @brief Detection policy subject for U1 (integer: 0=Off, 1=NotifyOnly, 2=DeferToSource) */
     lv_subject_t* subject_detection_policy_u1() {
         return settings_.subject(Key::DetectionPolicyU1);
+    }
+
+    // =========================================================================
+    // Z-OFFSET SAVE (per-printer; the decision lives in helix::zoffset)
+    // =========================================================================
+
+    /// Whether the app offers to persist the Z offset on this printer, as a
+    /// helix::zoffset::SaveMode: 0=Auto, 1=Show, 2=Hide. Read it through
+    /// helix::zoffset::save_enabled(), which resolves Auto.
+    int get_z_offset_save_mode() const {
+        return settings_.get(Key::ZOffsetSaveMode);
+    }
+    void set_z_offset_save_mode(int mode) {
+        settings_.set(Key::ZOffsetSaveMode, mode);
+    }
+    lv_subject_t* subject_z_offset_save_mode() {
+        return settings_.subject(Key::ZOffsetSaveMode);
+    }
+
+    // =========================================================================
+    // BELT NAMES (per-printer; the names live in helix::ui::belt_path_name)
+    // =========================================================================
+
+    /// Which physical belt each Belt Tension path is, as a
+    /// helix::calibration::BeltLayout (0 = not set).
+    int get_belt_layout() const {
+        return settings_.get(Key::BeltLayout);
+    }
+    void set_belt_layout(int layout) {
+        settings_.set(Key::BeltLayout, layout);
+    }
+    lv_subject_t* subject_belt_layout() {
+        return settings_.subject(Key::BeltLayout);
+    }
+
+    // =========================================================================
+    // TEMPERATURE GRAPH
+    // =========================================================================
+
+    /** @brief Whether the temperature graph shows MCU temperatures (default false) */
+    bool get_temp_graph_show_mcu() const {
+        return settings_.get_bool(Key::TempGraphShowMcu);
+    }
+
+    /** @brief Set whether the temperature graph shows MCU temperatures (persisted) */
+    void set_temp_graph_show_mcu(bool show) {
+        settings_.set(Key::TempGraphShowMcu, show);
+    }
+
+    /** @brief Whether the temperature graph shows host temperatures (default false) */
+    bool get_temp_graph_show_host() const {
+        return settings_.get_bool(Key::TempGraphShowHost);
+    }
+
+    /** @brief Set whether the temperature graph shows host temperatures (persisted) */
+    void set_temp_graph_show_host(bool show) {
+        settings_.set(Key::TempGraphShowHost, show);
+    }
+
+    /** @brief Whether the temperature graph shows stepper driver temperatures (default false) */
+    bool get_temp_graph_show_drivers() const {
+        return settings_.get_bool(Key::TempGraphShowDrivers);
+    }
+
+    /** @brief Set whether the temperature graph shows stepper driver temperatures (persisted) */
+    void set_temp_graph_show_drivers(bool show) {
+        settings_.set(Key::TempGraphShowDrivers, show);
+    }
+
+    // =========================================================================
+    // HOST TERMINAL
+    // =========================================================================
+
+    /// Whether Advanced offers the Host Terminal row (default false, #1573).
+    bool get_host_terminal_enabled() const {
+        return settings_.get_bool(Key::HostTerminalEnabled);
+    }
+    void set_host_terminal_enabled(bool enabled) {
+        settings_.set(Key::HostTerminalEnabled, enabled);
+    }
+    lv_subject_t* subject_host_terminal_enabled() {
+        return settings_.subject(Key::HostTerminalEnabled);
+    }
+
+    /// Whether the terminal's first-open warning was acknowledged (default false).
+    bool get_host_terminal_warning_seen() const {
+        return settings_.get_bool(Key::HostTerminalWarningSeen);
+    }
+    void set_host_terminal_warning_seen(bool seen) {
+        settings_.set(Key::HostTerminalWarningSeen, seen);
     }
 
     // =========================================================================
@@ -802,44 +1217,75 @@ class SettingsManager {
         ZMovementStyle,
         EnclosureStyle,
         ExtrudeSpeed,
+        ExtrudeLength0,
+        ExtrudeLength1,
+        ExtrudeLength2,
         JogSpeedXy,
         JogSpeedZ,
         MotionShowActualPosition,
         BedMapClearance,
-        QidiEjectDistance,
-        QidiEjectVelocity,
+        MotionLayout,
+        AmsEjectDistance,
+        AmsEjectVelocity,
         ToolheadStyle,
+        ToolNumberStyle,
         ShowPrinterSwitcher,
         ShowWidgetLabels,
         AutoColorMap,
-        AfcUnloadAfterPrint,
+        UnloadAfterPrint,
+        EndOfPrintUnloadTools,
+        NozzleHighFlowHeads,
+        NozzleFlowSetHeads,
         AmsAlwaysShowBypassSpool,
         AmsKeepSpoolInfoOnEject,
+        AmsTagLinksSpoolman,
         AmsForceBypassControls,
         FilamentAutoCooldown,
         FilamentAutoOpenEditor,
+        MaterialPresetsHeatBedAndChamber,
+        NumberLanesFromZero,
         ConsoleFilterTemps,
         ConsoleFilterFirmwareNoise,
         DetectionEnabled,
         DetectionPauseOnDetect,
         DetectionPolicyU1,
+        ZOffsetSaveMode,
+        BeltLayout,
+        TempGraphShowMcu,
+        TempGraphShowHost,
+        TempGraphShowDrivers,
+        HostTerminalEnabled,
+        HostTerminalWarningSeen,
         COUNT
     };
     settings::PersistedSettings<Key, static_cast<size_t>(Key::COUNT)> settings_;
+
+    static constexpr std::optional<Key> extrude_length_key(int index) {
+        if (index < 0 || index >= kExtrudeLengthPresetCount) {
+            return std::nullopt;
+        }
+        return static_cast<Key>(static_cast<int>(Key::ExtrudeLength0) + index);
+    }
 
     // Jog step distances in mm, [static_cast<int>(JogMode)][outer]. Cached
     // config values rather than subjects: read on every jog, not widget-bound.
     // Sized for the three JogMode values; static_assert in load_jog_distances().
     float jog_distances_[3][2]{};
-    void load_jog_distances();
 
-    // External references
-    IMoonrakerClient* moonraker_client_ = nullptr;
+    /// get_tool_number_style_setting() as of its last set or load; read off the main thread.
+    std::atomic<int> tool_number_style_mirror_{0};
+    /// Copy the setting into tool_number_style_mirror_. Main thread, after every set or load.
+    void sync_tool_number_style_mirror() {
+        tool_number_style_mirror_.store(static_cast<int>(get_tool_number_style_setting()),
+                                        std::memory_order_relaxed);
+    }
+    void load_jog_distances();
 
     // Chamber assignment settings (plain strings, no LVGL subjects needed)
     std::string chamber_heater_assignment_{"auto"};
     std::string feeder_open_macro_{"auto"};
     std::string feeder_close_macro_{"auto"};
+    int mount_feed_purge_mm_ = helix::mount_feed::kDefaultPurgeMm; ///< Loaded in init_subjects()
     std::string ace_bypass_on_macro_{"auto"};
     std::string ace_bypass_off_macro_{"auto"};
     std::string chamber_sensor_assignment_{"auto"};
@@ -851,7 +1297,16 @@ class SettingsManager {
     std::string scanner_keymap_{"qwerty"}; // "qwerty" | "qwertz" | "azerty"
 
     // State
+    /// set_lane_numbering_default()'s value; number_lanes_from_zero shows it
+    /// until set.
+    bool lane_numbering_default_ = false;
+    /// Show the default where number_lanes_from_zero is unset, then hand the
+    /// effective value to the labels.
+    void resolve_lane_numbering();
     bool subjects_initialized_ = false;
+    /// The toolhead style row's options (bind_options); "Auto" and "Default" are translated.
+    helix::Subject toolhead_style_options_subject_{};
+    char toolhead_style_options_buf_[512] = {};
 };
 
 } // namespace helix

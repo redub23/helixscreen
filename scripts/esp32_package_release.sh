@@ -13,6 +13,12 @@
 #   helixscreen-esp32-ktouch-factory.bin  every image merged, flashed at 0x0
 #   flash_args + the images it names      for an update that keeps WiFi
 #   README.txt                            both esptool commands
+#   helixscreen-esp32-ktouch-logtok.json  the token database that turns this build's
+#                                         console log into text (detokenize_log.py)
+# and, beside the zip, the two images an over-the-air update fetches, which
+# generate-manifest.sh lists under the esp32-ktouch key:
+#   OUT_DIR/helixscreen-esp32-ktouch-app-TAG.bin      the app image
+#   OUT_DIR/helixscreen-esp32-ktouch-storage-TAG.bin  the packed asset image it was built with
 #
 # Needs esptool importable by $PYTHON (default python3): the ESP-IDF image's
 # python has it. Called by .github/workflows/esp32-build.yml when releasing.
@@ -26,9 +32,27 @@ PYTHON="${PYTHON:-python3}"
 
 NAME="helixscreen-esp32-ktouch-${TAG}"
 FACTORY="helixscreen-esp32-ktouch-factory.bin"
+LOGTOK="helixscreen-esp32-ktouch-logtok.json"
 PARTITIONS="$BUILD_DIR/../partitions.csv"
 
 [ -f "$BUILD_DIR/flash_args" ] || { echo "error: no flash_args in $BUILD_DIR (build first)" >&2; exit 1; }
+# Without its database a release's console log cannot be read at all.
+[ -f "$BUILD_DIR/helixscreen_esp32.logtok.json" ] ||
+    { echo "error: no helixscreen_esp32.logtok.json in $BUILD_DIR (build first)" >&2; exit 1; }
+python3 -c 'import json, sys; sys.exit(0 if json.load(open(sys.argv[1])).get("tokens") else 1)' \
+    "$BUILD_DIR/helixscreen_esp32.logtok.json" ||
+    { echo "error: $BUILD_DIR/helixscreen_esp32.logtok.json has no tokens (built with CONFIG_HELIX_LOG_TOKENIZE off?)" >&2; exit 1; }
+# A release's image must be a release build, or a board on it that loses its assets would never
+# fetch them. A tag other than VERSION.txt's (a dry run's) is no release of this tree.
+VERSION_FILE="$(cd "$(dirname "$0")/.." && pwd)/VERSION.txt"
+if [ -f "$VERSION_FILE" ] && [ "$TAG" = "v$(head -n1 "$VERSION_FILE" | tr -d '[:space:]')" ] &&
+    [ "$(cat "$BUILD_DIR/helix_release_build" 2>/dev/null)" != 1 ]; then
+    echo "error: $TAG is this tree's version but $BUILD_DIR was not built as a release (helix_release_build)" >&2
+    exit 1
+fi
+# The storage image published beside the app must be the one the app checks itself against.
+"$(dirname "$0")/esp32_check_asset_hash.sh" "$BUILD_DIR"
+
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
@@ -44,6 +68,8 @@ tail -n +2 "$BUILD_DIR/flash_args" | while read -r _offset path; do
     mkdir -p "$PKG/$(dirname "$path")"
     cp "$BUILD_DIR/$path" "$PKG/$path"
 done
+
+cp "$BUILD_DIR/helixscreen_esp32.logtok.json" "$PKG/$LOGTOK"
 
 # No --fill-flash-size: the image must stop short of the cfg partition, so a
 # fresh install leaves saved settings alone.
@@ -71,9 +97,15 @@ Fresh install (also wipes saved WiFi; settings are kept):
 Update an existing HelixScreen install (keeps WiFi and settings):
   python3 -m esptool --chip esp32s3 -p PORT -b 460800 write_flash @flash_args
 
+The serial console prints most log lines as "$..." records. To read a capture:
+  python3 scripts/detokenize_log.py ${LOGTOK} serial.log
+(scripts/detokenize_log.py is in the HelixScreen source tree.)
+
 Full guide: https://github.com/prestonbrown/helixscreen/blob/main/docs/user/INSTALL.md
 EOF
 
 rm -f "$OUT_DIR/$NAME.zip"
 (cd "$STAGE" && zip -qr "$OUT_DIR/$NAME.zip" "$NAME")
-echo "Packaged $OUT_DIR/$NAME.zip ($FACTORY: $size bytes, cfg at $cfg_offset)"
+cp "$BUILD_DIR/helixscreen_esp32.bin" "$OUT_DIR/helixscreen-esp32-ktouch-app-${TAG}.bin"
+cp "$BUILD_DIR/storage_frogfs.bin" "$OUT_DIR/helixscreen-esp32-ktouch-storage-${TAG}.bin"
+echo "Packaged $OUT_DIR/$NAME.zip ($FACTORY: $size bytes, cfg at $cfg_offset) and its app and storage images"

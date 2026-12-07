@@ -3,6 +3,7 @@
 // Link stubs, round 2 — platform-bound singletons/utilities demanded by the
 // slice link. One row each in the audit categorization table.
 
+#include "ui_overlay_ipv4_settings.h"
 #include "ui_panel_spoolman.h"
 #include "ui_spoolman_overlay.h"
 
@@ -41,14 +42,9 @@
 #include <sys/types.h>
 #include <vector>
 
+#include "hv/json.hpp"
+
 // --- DisplayManager (SDL/DRM/fbdev backends; ESP32 uses esp_lcd) -----------
-// The header contract allows instance() to return nullptr when no Application
-// has constructed one — exactly the slice's situation, so no static instance
-// is needed.
-DisplayManager* DisplayManager::instance() {
-    return nullptr;
-}
-void DisplayManager::wake_display() {}
 void DisplayManager::register_resize_callback(ResizeCallback) {}
 bool DisplayManager::needs_touch_calibration() const {
     return false;
@@ -94,7 +90,7 @@ bool is_android_platform() {
     return false;
 }
 bool platform_host_power_supported() {
-    // Mirrors src/system/platform_info.cpp (excluded from this cut): host power
+    // Mirrors src/platform/platform_info.cpp (excluded from this cut): host power
     // is available everywhere except Android. show_shutdown_dialog()'s backstop
     // (e49f8968e) is the first kept TU to reach this — ESP32 drives the printer
     // host's machine.shutdown/reboot over WiFi, so the answer is true here.
@@ -104,18 +100,21 @@ bool platform_host_power_supported() {
 
 // --- app_globals slice seam (Linux app-lifecycle hub) ------------------------
 // get_printer_state is already stubbed in audit_stubs.cpp.
+// ESP32 has no first-run wizard, so the flag stays false and setting it is a no-op.
 bool is_wizard_active() {
     return false;
 }
+void set_wizard_active(bool) {}
+void set_wizard_cancel_callback(std::function<void()>) {}
 // Real process-global storage for the Moonraker API/client pointers: app_boot
 // wires them via set_moonraker_api/client, and consumers read them back here
 // (the audit slice returned nullptr because nothing set them). set_moonraker_
 // manager lives in helixapp_platform_stubs.cpp next to get_moonraker_manager.
-static IMoonrakerAPI* g_moonraker_api = nullptr;
-IMoonrakerAPI* get_moonraker_api() {
+static helix::IMoonrakerAPI* g_moonraker_api = nullptr;
+helix::IMoonrakerAPI* get_moonraker_api() {
     return g_moonraker_api;
 }
-void set_moonraker_api(IMoonrakerAPI* api) {
+void set_moonraker_api(helix::IMoonrakerAPI* api) {
     g_moonraker_api = api;
 }
 std::string app_get_runtime_dir() {
@@ -123,7 +122,7 @@ std::string app_get_runtime_dir() {
 }
 
 // --- SpoolmanOverlay (Moonraker database + HTTP probe UI) --------------------
-// The real ctor/dtor and virtual overrides live in src/ui/ui_spoolman_overlay
+// The real ctor/dtor and virtual overrides live in src/ui/filament/ui_spoolman_overlay
 // .cpp (outside the slice). Constructing the function-local static emits the
 // vtable, so every non-inline virtual must be defined here too. Members are
 // plain pointers/lv_subject_t — no cascading dtors.
@@ -141,8 +140,11 @@ void SpoolmanOverlay::on_activate() {}
 void SpoolmanOverlay::on_deactivating(DeactivateReason) {}
 void SpoolmanOverlay::before_show() {}
 SpoolmanOverlay& get_spoolman_overlay() {
-    static SpoolmanOverlay overlay;
+    static HELIX_PSRAM_BSS SpoolmanOverlay overlay;
     return overlay;
+}
+void open_spoolman_settings(lv_obj_t* parent) {
+    get_spoolman_overlay().show(parent);
 }
 } // namespace ui
 } // namespace helix
@@ -161,10 +163,9 @@ SpoolmanOverlay& get_spoolman_overlay() {
 // error rather than a null-vtable fault). SpoolmanSlotSaver is constructed by
 // value in ui_ams_edit_overlay.cpp, so it needs a real ctor.
 //
-// SpoolmanPanel CANNOT be raw storage: two kept call sites
-// (ui_panel_advanced.cpp handle_spoolman_clicked, the pm_chip_spoolman_clicked
-// entry in ui_printer_manager_overlay.cpp PrinterManagerOverlay::register_callbacks)
-// hand it to lazy_create_and_push_overlay, which dispatches init_subjects(),
+// SpoolmanPanel CANNOT be raw storage: the kept call site
+// (ui_panel_advanced.cpp handle_spoolman_clicked) hands it to
+// lazy_create_and_push_overlay, which dispatches init_subjects(),
 // register_callbacks() and create() on it.
 // Those are virtual, so raw storage would fault (LoadProhibited) the moment
 // the capability gate that hides both rows is lifted. So the accessor
@@ -180,7 +181,7 @@ SpoolmanOverlay& get_spoolman_overlay() {
 // both bound solely by spoolman_panel.xml — an overlay that is never created
 // here — so the no-op body leaves no binding unsatisfied.
 
-// src/ui/ui_panel_spoolman.cpp (DEFINE_GLOBAL_PANEL)
+// src/ui/filament/ui_panel_spoolman.cpp (DEFINE_GLOBAL_PANEL)
 // The panel's SearchDebounce member has no default ctor (a search callback is
 // mandatory), so the stub constructs it with a null one - never fired, because
 // this target never creates the panel (create() below returns nullptr).
@@ -193,9 +194,10 @@ lv_obj_t* SpoolmanPanel::create(lv_obj_t*) {
 }
 void SpoolmanPanel::on_activate() {}
 void SpoolmanPanel::on_deactivating(DeactivateReason) {}
+void SpoolmanPanel::on_ui_destroyed() {}
 
 SpoolmanPanel& get_global_spoolman_panel() {
-    static SpoolmanPanel panel;
+    static HELIX_PSRAM_BSS SpoolmanPanel panel;
     return panel;
 }
 
@@ -203,7 +205,7 @@ SpoolmanPanel& get_global_spoolman_panel() {
 // the panel above requires their ctors/dtors, and defining their out-of-line
 // virtuals here is what makes their vtables emit complete too.
 
-// src/ui/ui_spoolman_list_view.cpp
+// src/ui/filament/ui_spoolman_list_view.cpp
 namespace helix::ui {
 SpoolmanListView::~SpoolmanListView() = default;
 // ContainerDeleteNet override (declared out-of-line in the header): without a
@@ -211,13 +213,13 @@ SpoolmanListView::~SpoolmanListView() = default;
 // firmware link fails with an undefined _ZTV reference.
 void SpoolmanListView::on_netted_container_destroyed() {}
 
-// src/ui/ui_spoolman_context_menu.cpp
+// src/ui/filament/ui_spoolman_context_menu.cpp
 SpoolmanContextMenu::SpoolmanContextMenu() = default;
 SpoolmanContextMenu::~SpoolmanContextMenu() = default;
 void SpoolmanContextMenu::on_created(lv_obj_t*) {}
 void SpoolmanContextMenu::on_backdrop_clicked() {}
 
-// src/ui/ui_spoolman_edit_modal.cpp
+// src/ui/filament/ui_spoolman_edit_modal.cpp
 SpoolEditModal::SpoolEditModal() = default;
 SpoolEditModal::~SpoolEditModal() = default;
 void SpoolEditModal::on_show() {}
@@ -243,7 +245,7 @@ SpoolmanManager& SpoolmanManager::instance() {
     return *reinterpret_cast<SpoolmanManager*>(storage);
 }
 void SpoolmanManager::init_subjects() {}
-void SpoolmanManager::set_api(IMoonrakerAPI*) {}
+void SpoolmanManager::set_api(helix::IMoonrakerAPI*) {}
 void SpoolmanManager::start_spoolman_polling() {}
 void SpoolmanManager::stop_spoolman_polling() {}
 // Called by the KEPT ams_state.cpp commit_slot_edit() when an edit drops a
@@ -408,8 +410,14 @@ void DebugBundleCollector::upload_async(const BundleOptions&, ResultCallback cal
 std::string host_arch_string() {
     return std::string("xtensa");
 }
-bool ad5x_mod_layout_present(const std::string&, const char**) {
-    return false;
+std::optional<FlashForgeMachine> flashforge_machine_id(const std::string&) {
+    return std::nullopt;
+}
+FlashForgeModTree flashforge_mod_tree(const std::string&) {
+    return FlashForgeModTree::None;
+}
+const char* flashforge_mod_tree_name(FlashForgeModTree) {
+    return "none";
 }
 
 // --- IppPrinter (IPP/PWG-Raster over libhv HTTP; detached print thread) ------
@@ -504,8 +512,11 @@ void UpdateChecker::init() {
 }
 void UpdateChecker::on_language_changed() {}
 void UpdateChecker::clear_cache() {}
-void UpdateChecker::start_download() {}
+void UpdateChecker::start_download(InstallOrigin) {}
 void UpdateChecker::cancel_download() {}
+lv_subject_t* UpdateChecker::download_status_subject() {
+    return &download_status_subject_;
+}
 // Firmware updates are flashed whole; there is no tarball to stage.
 std::string UpdateChecker::compute_update_staging_dir(const std::string&, const std::string&) {
     return {};
@@ -540,13 +551,7 @@ ssize_t readlink(const char*, char*, size_t) {
 // Round 3 — third batch of link-loop demands.
 // ============================================================================
 
-// --- DisplayManager screensaver/backlight, third batch (sysfs backlight) -----
-void DisplayManager::set_dim_timeout(int) {}
-void DisplayManager::preview_screensaver(int) {}
-void DisplayManager::set_backlight_brightness(int) {}
-bool DisplayManager::has_backlight_control() const {
-    return false;
-}
+// --- DisplayManager calibration readout ------------------------------------
 helix::TouchCalibration DisplayManager::get_current_calibration() const {
     return {};
 }
@@ -575,8 +580,8 @@ std::string peek_helix_cache_dir(const std::string& subdir, const char** tier_ou
 
 namespace helix {
 
-// --- WiFiManager: Task 13 replaces this stub. src/api/wifi_manager.cpp (the
-// real, desktop-shared implementation) and src/api/wifi_backend.cpp are now
+// --- WiFiManager: Task 13 replaces this stub. src/network/wifi_manager.cpp (the
+// real, desktop-shared implementation) and src/network/wifi_backend.cpp are now
 // compiled in (app_srcs.txt); WifiBackend::create() dispatches to
 // helix::create_platform_wifi_backend() on ESP_PLATFORM, implemented in
 // wifi_backend_esp.cpp against esp_wifi. get_wifi_manager()'s singleton
@@ -672,6 +677,8 @@ int resolve_label_printer_channel(const std::string&, int) {
 // --- TelemetryManager, third batch (see rounds 1-2) ---------------------------
 void TelemetryManager::notify_widget_interaction(const std::string&) {}
 void TelemetryManager::notify_print_started_in_app() {}
+void TelemetryManager::notify_print_cancel_requested() {}
+void TelemetryManager::notify_filament_op_cancel_requested() {}
 
 // The lock-free crash/telemetry context globals normally defined in
 // telemetry_manager.cpp — subject pipeline and panels write them
@@ -681,6 +688,12 @@ namespace telemetry_context {
 std::atomic<int> print_state_int{-1};
 std::atomic<int> active_panel_int{-1};
 std::atomic<bool> gcode_renderer_loaded{false};
+// NavigationManager records the top overlay for the hang reporter; the
+// firmware has no telemetry, so the record goes nowhere.
+void set_top_overlay(std::string) {}
+std::string top_overlay() {
+    return {};
+}
 } // namespace telemetry_context
 } // namespace helix
 
@@ -700,7 +713,9 @@ void UpdateChecker::on_channel_changed() {}
 void UpdateChecker::sync_moonraker_channel() {}
 // The notification history panel's "show update" action. Nothing posts an
 // update notification in this slice, so the action is never dispatched.
-void UpdateChecker::show_update_notification() {}
+namespace helix::ui {
+void show_update_notification() {}
+} // namespace helix::ui
 void UpdateChecker::report_download_status(DownloadStatus, int, const std::string&,
                                            const std::string&) {}
 std::optional<UpdateChecker::ReleaseInfo> UpdateChecker::get_cached_update() const {
@@ -726,6 +741,29 @@ int dup2(int, int) {
 EthernetManager::EthernetManager() {}
 EthernetManager::~EthernetManager() = default;
 void EthernetManager::get_info_async(std::function<void(const EthernetInfo&)>) {}
+void EthernetManager::add_link_observer(helix::LifetimeToken, helix::SharedCallback<void()>) {}
+
+// --- Static IPv4 (src/network/ipv4_manager_ops.cpp, ui_overlay_ipv4_settings.cpp).
+// No ESP32 backend can keep a static address, so Network Settings hides both
+// IPv4 rows; these answer "unsupported" for the code that asks.
+bool EthernetManager::supports_ipv4_config() {
+    return false;
+}
+void EthernetManager::get_ipv4_config_async(
+    helix::LifetimeToken, helix::SharedCallback<void(bool, const helix::net::Ipv4Config&)>) {}
+namespace helix {
+bool WiFiManager::supports_ipv4_config() {
+    return false;
+}
+void WiFiManager::get_ipv4_config_async(LifetimeToken,
+                                        SharedCallback<void(bool, const net::Ipv4Config&)>) {}
+} // namespace helix
+namespace helix::settings {
+void open_ipv4_settings(lv_obj_t*, net::Ipv4Link, const std::string&) {}
+std::string ipv4_row_summary(const net::Ipv4Config&) {
+    return {};
+}
+} // namespace helix::settings
 
 // --- app_globals, fourth batch ------------------------------------------------
 // Process-global storage for both accessors (get returns what set stored),
@@ -752,8 +790,10 @@ std::string app_get_install_root() {
 
 // --- DisplayManager, fourth batch (see rounds 1-3) -----------------------------
 void DisplayManager::enable_affine_calibration() {}
-bool DisplayManager::has_dimming_control() const {
-    return false;
+void DisplayManager::disable_affine_calibration() {}
+// GT911 reports panel coordinates directly; there is no evdev range to read back.
+helix::LiveTouchRange DisplayManager::current_touch_range() const {
+    return {};
 }
 bool DisplayManager::is_software_rotated() const {
     return false;

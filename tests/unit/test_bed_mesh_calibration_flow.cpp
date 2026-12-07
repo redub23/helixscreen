@@ -11,9 +11,14 @@
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/bed_mesh_panel_test_access.h"
 #include "../test_helpers/printer_state_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
+#include "calibration_catalog.h"
+#include "core/observer_factory.h"
+#include "core/update_queue.h"
+#include "filament_database.h"
+#include "gcode_wait_line.h"
+#include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_advanced_api.h"
 #include "moonraker_api.h"
 #include "moonraker_api_mock.h"
@@ -23,8 +28,12 @@
 #include "printer_state.h"
 #include "standard_macros.h"
 #include "temperature_controller.h"
+#include "thermal_rate_model.h"
 
 #include <algorithm>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,9 +46,7 @@ using json = nlohmann::json;
 namespace {
 
 void drain() {
-    for (int i = 0; i < 32; ++i) {
-        helix::ui::UpdateQueueTestAccess::drain_all(UpdateQueue::instance());
-    }
+    helix::ui::UpdateQueue::instance().drain_until_empty(32);
 }
 
 bool mentions(const std::string& haystack, const char* needle) {
@@ -126,13 +133,14 @@ class BedMeshPanelFlowFixture : public LVGLTestFixture {
 
     BedMeshPanelFlowFixture() {
         state.init_subjects(false);
-        set_moonraker_api(&api);
+        set_moonraker_api(nullptr); // only panel.set_api() reaches the mock
         client.clear_gcode_script_history();
         // The panel reads bed temperatures and homing from the process-wide state,
         // whose subjects no base fixture creates.
         helix::PrinterStateTestAccess::reset(get_printer_state());
         get_printer_state().init_subjects(false);
         get_printer_state().update_from_status({{"toolhead", {{"homed_axes", ""}}}});
+        set_link(true);
         helix::ui::set_test_notification_error_hook(
             [this](const std::string& m) { errors.push_back(m); });
         helix::ui::set_test_notification_success_hook([this](const std::string& m) {
@@ -143,7 +151,6 @@ class BedMeshPanelFlowFixture : public LVGLTestFixture {
     ~BedMeshPanelFlowFixture() override {
         helix::ui::set_test_notification_error_hook(nullptr);
         helix::ui::set_test_notification_success_hook(nullptr);
-        set_moonraker_api(nullptr);
         StandardMacros::instance().init(helix::PrinterDiscovery{}, "");
         drain();
     }
@@ -154,6 +161,19 @@ class BedMeshPanelFlowFixture : public LVGLTestFixture {
 
     static void detect_macros(const json& objects) {
         detect_macros_in(objects);
+    }
+
+    static void set_link(bool up) {
+        lv_subject_set_int(
+            get_printer_state().network_state().get_printer_connection_state_subject(),
+            static_cast<int>(up ? helix::ConnectionState::CONNECTED
+                                : helix::ConnectionState::DISCONNECTED));
+        drain();
+    }
+
+    static void set_nozzle(double target) {
+        get_printer_state().update_from_status(
+            {{"extruder", {{"temperature", 25.0}, {"target", target}}}});
     }
 
     static void set_bed(double temperature, double target) {
@@ -250,6 +270,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "start_calibration moves an initialized panel into naming", "[bed_mesh_flow]") {
     use_printer("");
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     REQUIRE(helix::ui::BedMeshPanelTestAccess::calibrate_state_type(panel) ==
             static_cast<int>(LV_SUBJECT_TYPE_INT));
@@ -262,10 +283,31 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     CHECK(sent().empty());
 }
 
+TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a calibration that cannot start shows why",
+                 "[bed_mesh_flow]") {
+    use_printer("");
+    BedMeshPanel panel; // no API
+    panel.init_subjects();
+    lv_subject_t* error = lv_xml_get_subject(nullptr, "bed_mesh_error_message");
+    REQUIRE(error != nullptr);
+    // The error label redraws only on a notification of its subject.
+    int notes = 0;
+    ObserverGuard guard = helix::ui::observe<const char*>(
+        error, &notes, [](int* n, const char*) { ++*n; }, subject_never_freed(),
+        helix::ui::Dispatch::Immediate);
+    notes = 0;
+
+    calibrate_as(panel, "default");
+
+    CHECK(notes > 0);
+    CHECK(std::string(lv_subject_get_string(error)).find("API") != std::string::npos);
+}
+
 TEST_CASE_METHOD(BedMeshPanelFlowFixture, "the mesh is named before any calibration gcode is sent",
                  "[bed_mesh_flow]") {
     use_printer("");
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
 
     panel.start_calibration();
@@ -283,6 +325,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     use_printer("");
     set_bed(24.0, 0.0);
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "default");
 
@@ -300,6 +343,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a named mesh is probed straight into 
                  "[bed_mesh_flow]") {
     use_printer("");
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "cold");
 
@@ -326,6 +370,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                     get_printer_state().temperature_state().get_bed_target_subject()) == 700);
 
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
 
@@ -338,6 +383,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         set_bed(100.4, 60.0);
 
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
 
@@ -351,6 +397,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                     get_printer_state().temperature_state().get_bed_temp_subject()) == 874);
 
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
 
@@ -362,6 +409,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         set_bed(24.0, 0.0);
 
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "cold");
 
@@ -370,6 +418,41 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         CHECK(errors.empty());
         REQUIRE(successes.size() == 1);
         CHECK(mentions(successes[0], "'cold'"));
+    }
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a bed temperature picked on the intro is the probe's",
+                 "[bed_mesh_flow][calibration_intro]") {
+    SECTION("a shipped sequence is given the picked temperature over the set target") {
+        use_printer("Elegoo Centauri Carbon");
+        set_bed(24.0, 70.0);
+        BedMeshPanel panel;
+        panel.set_api(&api);
+        panel.init_subjects();
+        panel.pick_heat_choice(2);
+        const auto petg = filament::find_material("PETG");
+        REQUIRE(petg);
+        calibrate_as(panel, "default");
+
+        REQUIRE(sent().size() == 1);
+        CHECK(sent()[0] == "BED_MESH_CALIBRATE BED_TEMP=" + std::to_string(petg->bed_temp));
+    }
+
+    SECTION("a cold bed is neither heated nor waited for") {
+        use_printer("");
+        ScopedTemperatureController heaters(get_printer_state(), &api);
+        set_nozzle(0.0);
+        set_bed(24.0, 0.0);
+        BedMeshPanel panel;
+        panel.set_api(&api);
+        panel.init_subjects();
+        panel.pick_heat_choice(0);
+        client.force_next_gcode_dropped_response("TEMPERATURE_WAIT");
+        calibrate_as(panel, "default");
+
+        REQUIRE(any_sent(sent(), "TEMPERATURE_WAIT SENSOR=extruder"));
+        CHECK_FALSE(any_sent(sent(), "TEMPERATURE_WAIT SENSOR=heater_bed"));
+        CHECK_FALSE(any_sent(sent(), "HEATER=heater_bed TARGET=6"));
     }
 }
 
@@ -384,6 +467,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     SECTION("bed and nozzle both off") {
         set_bed(24.0, 0.0);
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
 
@@ -396,6 +480,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     SECTION("a bed the user was heating stays on") {
         set_bed(24.0, 70.0);
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
 
@@ -403,6 +488,113 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         CHECK(first_sent(sent(), "HEATER=extruder TARGET=0") > 0);
         CHECK_FALSE(any_sent(sent(), "HEATER=heater_bed TARGET=0"));
     }
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture,
+                 "a mesh that finishes behind the screensaver still cools down and saves",
+                 "[bed_mesh_flow][1516]") {
+    use_printer("Elegoo Centauri Carbon");
+    ScopedTemperatureController heaters(get_printer_state(), &api);
+    get_printer_state().update_from_status(
+        {{"extruder", {{"temperature", 25.0}, {"target", 0.0}}}});
+    set_bed(24.0, 0.0);
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+
+    client.defer_next("printer.gcode.script");
+    calibrate_as(panel, "default");
+    REQUIRE(client.call_count("printer.gcode.script") == 1); // the mesh command, held
+    REQUIRE(successes.empty());
+
+    panel.on_deactivate(DeactivateReason::Suspended);
+    client.fire_deferred("printer.gcode.script");
+    drain();
+    panel.on_activate();
+    drain();
+
+    CHECK(any_sent(sent(), "HEATER=extruder TARGET=0"));
+    CHECK(any_sent(sent(), "HEATER=heater_bed TARGET=0"));
+    CHECK(errors.empty());
+    REQUIRE(successes.size() == 1);
+    CHECK(mentions(successes[0], "'default'"));
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture,
+                 "a wake from the screensaver keeps the intro's pick and the profiles view",
+                 "[bed_mesh_flow][calibration_intro]") {
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    lv_subject_t* choice = lv_xml_get_subject(nullptr, "bed_mesh_heat_choice");
+    lv_subject_t* view = lv_xml_get_subject(nullptr, "bed_mesh_view");
+    REQUIRE(choice != nullptr);
+    REQUIRE(view != nullptr);
+    panel.on_activate();
+    drain();
+    panel.pick_heat_choice(3);
+    panel.show_view(1);
+
+    panel.on_deactivate(DeactivateReason::Suspended);
+    panel.on_activate();
+    drain();
+    CHECK(lv_subject_get_int(choice) == 3);
+    CHECK(lv_subject_get_int(view) == 1);
+
+    // Leaving and coming back starts over.
+    panel.on_deactivate(DeactivateReason::NavigateAway);
+    panel.on_activate();
+    drain();
+    CHECK(lv_subject_get_int(choice) == 1);
+    CHECK(lv_subject_get_int(view) == 0);
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture,
+                 "the intro's duration prices the heat-up from the bed's own heating rate",
+                 "[bed_mesh_flow][calibration_intro]") {
+    struct RatesScope {
+        RatesScope() {
+            ThermalRateManager::instance().reset();
+            ThermalRateManager::instance().get_model("heater_bed").set_default_rate(2.0f);
+        }
+        ~RatesScope() {
+            ThermalRateManager::instance().reset();
+        }
+    } rates;
+    const auto pla = filament::find_material("PLA");
+    REQUIRE(pla);
+    const double pla_c = pla->bed_temp;
+    set_bed(pla_c - 20.0, 0.0);
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    lv_subject_t* duration = lv_xml_get_subject(nullptr, "bed_mesh_intro_duration");
+    REQUIRE(duration != nullptr);
+    panel.on_activate();
+    drain();
+    // The minutes in the footer's line: the number after "about".
+    const auto minutes = [&] {
+        const std::string line = lv_subject_get_string(duration);
+        const auto at = line.find_first_of("0123456789", line.find("about"));
+        REQUIRE(at != std::string::npos);
+        return std::stoi(line.substr(at));
+    };
+    const int probing =
+        helix::calibration::step_default_minutes(helix::calibration::StepKind::BedMesh);
+
+    // 20° to go at 2 s/°C is 40 s, a minute, on top of the catalog's probing time.
+    CHECK(minutes() == probing + 1);
+    panel.pick_heat_choice(0);
+    CHECK(minutes() == probing);
+    panel.pick_heat_choice(1);
+    CHECK(minutes() == probing + 1);
+
+    // A colder bed takes longer, priced again when the panel opens.
+    panel.on_deactivate(DeactivateReason::NavigateAway);
+    set_bed(pla_c - 50.0, 0.0);
+    panel.on_activate();
+    drain();
+    CHECK(minutes() == probing + 2);
 }
 
 TEST_CASE_METHOD(BedMeshPanelFlowFixture,
@@ -414,6 +606,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     set_bed(24.0, 0.0);
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "default");
 
@@ -427,14 +620,211 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     CHECK(home < mesh);
 }
 
+namespace {
+constexpr const char* kNozzleOff = "HEATER=extruder TARGET=0";
+constexpr const char* kBedOff = "HEATER=heater_bed TARGET=0";
+} // namespace
+
+/// A preheat in progress: both heaters were off and the wait never answers.
+class BedMeshHeatFixture : public BedMeshPanelFlowFixture {
+  public:
+    ScopedTemperatureController heaters{get_printer_state(), &api};
+    std::unique_ptr<BedMeshPanel> panel = std::make_unique<BedMeshPanel>();
+
+    BedMeshHeatFixture() {
+        use_printer("");
+        set_nozzle(0.0);
+        set_bed(24.0, 0.0);
+        panel->set_api(&api);
+        panel->init_subjects();
+        client.force_next_gcode_dropped_response("TEMPERATURE_WAIT");
+        calibrate_as(*panel, "default");
+        REQUIRE(any_sent(sent(), "TEMPERATURE_WAIT"));
+        REQUIRE_FALSE(any_sent(sent(), "G28"));
+    }
+};
+
+TEST_CASE_METHOD(BedMeshHeatFixture, "the preheat waits on each heater it turned on",
+                 "[bed_mesh_flow]") {
+    CHECK(any_sent(sent(), "TEMPERATURE_WAIT SENSOR=extruder"));
+    CHECK(any_sent(sent(), "TEMPERATURE_WAIT SENSOR=heater_bed"));
+}
+
+TEST_CASE_METHOD(BedMeshHeatFixture, "the preheat accepts a heater settled just under its target",
+                 "[bed_mesh_flow]") {
+    // A heater under PID can hold a fraction of a degree under its target for
+    // good: each wait must return there rather than hold the queue.
+    std::map<std::string, double> targets;
+    std::map<std::string, double> minimums;
+    for (const std::string& script : sent()) {
+        size_t start = 0;
+        while (start <= script.size()) {
+            const size_t end = std::min(script.find('\n', start), script.size());
+            const std::string_view line(script.data() + start, end - start);
+            const auto target = helix::heater_target_line(line);
+            if (!target.heater.empty() && target.target) {
+                targets[target.heater] = *target.target;
+            }
+            const auto wait = helix::classify_wait_line(line);
+            if (wait.kind == helix::WaitKind::TemperatureWait && wait.minimum) {
+                minimums[wait.sensor] = *wait.minimum;
+            }
+            start = end + 1;
+        }
+    }
+    for (const char* heater : {"extruder", "heater_bed"}) {
+        INFO(heater);
+        REQUIRE(targets.count(heater) == 1);
+        REQUIRE(minimums.count(heater) == 1);
+        CHECK(targets[heater] > 0.0);
+        CHECK(minimums[heater] <= targets[heater] - 0.5);
+    }
+}
+
+TEST_CASE_METHOD(BedMeshHeatFixture, "a preheating mesh holds SIGTERM for its heat",
+                 "[bed_mesh_flow][heater_hold]") {
+    REQUIRE(panel->holds_owned_heat());
+    CHECK(helix::CleanupHold::any_held_signal_safe());
+
+    SECTION("shutdown sends both offs and nothing that moves") {
+        client.clear_gcode_script_history();
+        panel->before_disconnect();
+        drain();
+        CHECK(any_sent(sent(), kNozzleOff));
+        CHECK(any_sent(sent(), kBedOff));
+        CHECK_FALSE(any_sent(sent(), "G28"));
+        CHECK_FALSE(any_sent(sent(), "G1 "));
+        CHECK_FALSE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+        CHECK_FALSE(panel->holds_owned_heat());
+        CHECK_FALSE(helix::CleanupHold::any_held_signal_safe());
+    }
+
+    SECTION("shutdown leaves a bed someone has retargeted since") {
+        set_bed(24.0, 80.0);
+        client.clear_gcode_script_history();
+        panel->before_disconnect();
+        drain();
+        CHECK(any_sent(sent(), kNozzleOff));
+        CHECK_FALSE(any_sent(sent(), kBedOff));
+        CHECK_FALSE(panel->holds_owned_heat());
+    }
+
+    SECTION("an error ending clears both and releases") {
+        client.clear_gcode_script_history();
+        panel->on_calibration_error("Preheat failed");
+        drain();
+        CHECK(any_sent(sent(), kNozzleOff));
+        CHECK(any_sent(sent(), kBedOff));
+        CHECK_FALSE(panel->holds_owned_heat());
+    }
+
+    SECTION("emergency stop releases without a send of its own") {
+        client.clear_gcode_script_history();
+        panel->handle_emergency_stop();
+        drain();
+        CHECK_FALSE(any_sent(sent(), kBedOff));
+        CHECK_FALSE(panel->holds_owned_heat());
+        CHECK_FALSE(helix::CleanupHold::any_held_signal_safe());
+    }
+
+    SECTION("leaving for another view gives the heat back") {
+        client.clear_gcode_script_history();
+        panel->on_deactivating(DeactivateReason::NavigateAway);
+        drain();
+        CHECK(any_sent(sent(), kNozzleOff));
+        CHECK(any_sent(sent(), kBedOff));
+        CHECK_FALSE(any_sent(sent(), "G28"));
+        CHECK_FALSE(panel->holds_owned_heat());
+    }
+
+    SECTION("a hot-reload gives the heat back") {
+        client.clear_gcode_script_history();
+        panel->on_deactivating(DeactivateReason::Rebuild);
+        drain();
+        CHECK(any_sent(sent(), kBedOff));
+        CHECK_FALSE(panel->holds_owned_heat());
+    }
+
+    SECTION("the screensaver keeps the heat") {
+        client.clear_gcode_script_history();
+        panel->on_deactivating(DeactivateReason::Suspended);
+        drain();
+        CHECK_FALSE(any_sent(sent(), kBedOff));
+        CHECK(panel->holds_owned_heat());
+    }
+
+    SECTION("destroying the panel releases") {
+        panel.reset();
+        CHECK_FALSE(helix::CleanupHold::any_held_signal_safe());
+    }
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a mesh wrapper's own target is still this run's heat",
+                 "[bed_mesh_flow][heater_hold]") {
+    use_printer("");
+    ScopedTemperatureController heaters(get_printer_state(), &api);
+    set_nozzle(0.0);
+    set_bed(24.0, 0.0);
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    client.force_next_gcode_dropped_response("BED_MESH_CALIBRATE");
+    calibrate_as(panel, "default");
+    REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+    REQUIRE(panel.holds_owned_heat());
+
+    set_bed(24.0, 70.0);
+    client.clear_gcode_script_history();
+    panel.on_calibration_error("probe failed");
+    drain();
+
+    CHECK(any_sent(sent(), kBedOff));
+    CHECK_FALSE(panel.holds_owned_heat());
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a finished mesh holds nothing for its heat",
+                 "[bed_mesh_flow][heater_hold]") {
+    use_printer("");
+    ScopedTemperatureController heaters(get_printer_state(), &api);
+    set_nozzle(0.0);
+    set_bed(24.0, 0.0);
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    calibrate_as(panel, "default");
+
+    CHECK(any_sent(sent(), kBedOff));
+    CHECK_FALSE(panel.holds_owned_heat());
+}
+
+TEST_CASE_METHOD(BedMeshPanelFlowFixture, "a mesh on heaters already running holds nothing",
+                 "[bed_mesh_flow][heater_hold]") {
+    use_printer("");
+    ScopedTemperatureController heaters(get_printer_state(), &api);
+    set_nozzle(180.0);
+    set_bed(24.0, 70.0);
+    BedMeshPanel panel;
+    panel.set_api(&api);
+    panel.init_subjects();
+    client.force_next_gcode_dropped_response("BED_MESH_CALIBRATE");
+    calibrate_as(panel, "default");
+    REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+
+    CHECK_FALSE(panel.holds_owned_heat());
+    panel.before_disconnect();
+    drain();
+    CHECK_FALSE(any_sent(sent(), kBedOff));
+}
+
 TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "a command that cannot be named is copied into the chosen profile afterwards",
                  "[bed_mesh_flow]") {
     detect_macros({"gcode_macro G29"});
     REQUIRE(StandardMacros::instance().get(StandardMacroSlot::BedMesh).get_macro() == "G29");
-    client.force_next_mesh_calibration("G29", "default");
+    client.impl().force_next_mesh_calibration("G29", "default");
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "cold");
 
@@ -456,12 +846,13 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "a refused save is an error, and the only copy of the mesh is not removed",
                  "[bed_mesh_flow]") {
     detect_macros({"gcode_macro G29"});
-    client.force_next_mesh_calibration("G29", "default");
+    client.impl().force_next_mesh_calibration("G29", "default");
     client.force_next_gcode_console_reply(
         "BED_MESH_PROFILE SAVE=",
         "// Unable to save to profile [cold], the bed has not been probed");
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "cold");
 
@@ -476,9 +867,10 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "a BED_MESH_CALIBRATE that drops its PROFILE is copied from default",
                  "[bed_mesh_flow]") {
     detect_macros({"gcode_macro BED_MESH_CALIBRATE"});
-    client.force_next_mesh_calibration("BED_MESH_CALIBRATE", "default");
+    client.impl().force_next_mesh_calibration("BED_MESH_CALIBRATE", "default");
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "cold");
 
@@ -500,6 +892,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     SECTION("the copy plan, whose default did not change") {
         detect_macros({"gcode_macro G29"});
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "cold");
         REQUIRE(any_sent(sent(), "G29"));
@@ -509,8 +902,9 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
 
     SECTION("stored under a profile nobody chose") {
         detect_macros({"gcode_macro BED_MESH_CALIBRATE"});
-        client.force_next_mesh_calibration("BED_MESH_CALIBRATE", "adaptive");
+        client.impl().force_next_mesh_calibration("BED_MESH_CALIBRATE", "adaptive");
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "cold");
         REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
@@ -527,12 +921,13 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "SAVE_CONFIG prompt follows it",
                  "[bed_mesh_flow]") {
     detect_macros({"gcode_macro G29"});
-    client.force_next_mesh_calibration("G29", "default");
+    client.impl().force_next_mesh_calibration("G29", "default");
     // The command keeps running after its console reports the mesh, as a macro
     // that goes on to measure a Z offset does.
     client.force_next_gcode_dropped_response("G29");
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     calibrate_as(panel, "cold");
     const long mesh = first_sent(sent(), "G29");
@@ -556,6 +951,251 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
     CHECK(errors.empty());
 }
 
+// ============================================================================
+// Guided run: calibrate_for_run() and end_run()
+// ============================================================================
+
+namespace {
+
+/// The largest minus the smallest Z among @p points, worked out here.
+double points_spread(const json& points) {
+    double lo = 1e9;
+    double hi = -1e9;
+    for (const auto& row : points) {
+        for (const auto& z : row) {
+            lo = std::min(lo, z.get<double>());
+            hi = std::max(hi, z.get<double>());
+        }
+    }
+    return hi - lo;
+}
+
+class BedMeshRunFixture : public BedMeshPanelFlowFixture {
+  public:
+    BedMeshPanel panel;
+    std::vector<std::pair<std::string, std::optional<double>>> stored;
+    std::vector<std::pair<std::string, std::string>> failed;
+
+    BedMeshRunFixture() {
+        use_printer("");
+    }
+
+    BedMeshPanel::RunHooks hooks() {
+        BedMeshPanel::RunHooks h;
+        h.stored = [this](const std::string& profile, std::optional<double> range) {
+            stored.emplace_back(profile, range);
+        };
+        h.failed = [this](const std::string& why, const std::string& staged, const std::string&) {
+            failed.emplace_back(why, staged);
+        };
+        return h;
+    }
+
+    /// Heaters already at a probing target, so nothing is preheated.
+    static void heaters_on() {
+        set_nozzle(150.0);
+        set_bed(60.0, 60.0);
+    }
+
+    static void homed() {
+        get_printer_state().update_from_status({{"toolhead", {{"homed_axes", "xyz"}}}});
+    }
+
+    int queries() const {
+        return client.call_count("printer.objects.query");
+    }
+
+    int scripts() const {
+        return client.call_count("printer.gcode.script");
+    }
+};
+
+} // namespace
+
+TEST_CASE_METHOD(BedMeshRunFixture,
+                 "a guided run's mesh is handed to the run with its flatness, and nothing asks "
+                 "to save it",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    panel.calibrate_for_run(&api, hooks());
+    drain();
+
+    REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+    REQUIRE(stored.size() == 1);
+    CHECK(stored[0].first == "default");
+    const json points = client.impl().bed_mesh_status()["profiles"]["default"]["points"];
+    REQUIRE(points.size() > 1);
+    const double spread = points_spread(points);
+    REQUIRE(spread > 0.0);
+    REQUIRE(stored[0].second.has_value());
+    CHECK(*stored[0].second == Catch::Approx(spread).margin(1e-6));
+    CHECK(failed.empty());
+    CHECK(successes.empty());
+    CHECK(errors.empty());
+    CHECK_FALSE(any_sent(sent(), "SAVE_CONFIG"));
+    CHECK(helix::ui::BedMeshPanelTestAccess::calibrate_state(panel) ==
+          static_cast<int>(BedMeshCalibrationState::IDLE));
+}
+
+TEST_CASE_METHOD(BedMeshRunFixture,
+                 "a guided run whose calibration stored nothing hears why, with no toast",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    client.impl().force_next_mesh_calibration("BED_MESH_CALIBRATE", "adaptive");
+    panel.calibrate_for_run(&api, hooks());
+    drain();
+
+    REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+    CHECK(stored.empty());
+    REQUIRE(failed.size() == 1);
+    CHECK(mentions(failed[0].first, "default"));
+    CHECK(failed[0].second.empty());
+    CHECK(errors.empty());
+    CHECK(helix::ui::BedMeshPanelTestAccess::calibrate_state(panel) ==
+          static_cast<int>(BedMeshCalibrationState::IDLE));
+}
+
+TEST_CASE_METHOD(BedMeshRunFixture,
+                 "a cancelled run's preparation sends nothing more once its reply arrives",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    SECTION("cancelled while the stored meshes are read") {
+        set_bed(24.0, 0.0); // a cold bed is preheated first
+        client.defer_next("printer.objects.query");
+        panel.calibrate_for_run(&api, hooks());
+        drain();
+        REQUIRE(queries() == 1);
+        REQUIRE(scripts() == 0);
+
+        panel.end_run(BedMeshPanel::RunEnd::Cancelled);
+        client.fire_deferred("printer.objects.query");
+        drain();
+        CHECK(scripts() == 0);
+    }
+
+    SECTION("cancelled while the preheat waits") {
+        set_bed(24.0, 0.0);
+        client.defer_next("printer.gcode.script");
+        panel.calibrate_for_run(&api, hooks());
+        drain();
+        REQUIRE(mentions(client.last_send_script(), "TEMPERATURE_WAIT"));
+        const int before = scripts();
+
+        panel.end_run(BedMeshPanel::RunEnd::Cancelled);
+        drain();
+        const int after_cancel = scripts();
+        client.fire_deferred("printer.gcode.script");
+        drain();
+        CHECK(scripts() == after_cancel);
+        CHECK_FALSE(any_sent(sent(), "G28"));
+    }
+
+    SECTION("cancelled while homing") {
+        heaters_on();
+        client.defer_next("printer.gcode.script");
+        panel.calibrate_for_run(&api, hooks());
+        drain();
+        REQUIRE(mentions(client.last_send_script(), "G28"));
+        REQUIRE(queries() == 1);
+
+        panel.end_run(BedMeshPanel::RunEnd::Cancelled);
+        client.fire_deferred("printer.gcode.script");
+        drain();
+        CHECK(queries() == 1);
+    }
+
+    SECTION("cancelled while the probe count is read") {
+        heaters_on();
+        homed();
+        panel.calibrate_for_run(&api, hooks());
+        // The stored meshes have been read; the next query is the probe count.
+        REQUIRE(queries() == 1);
+        client.defer_next("printer.objects.query");
+        drain();
+        REQUIRE(queries() == 2);
+
+        panel.end_run(BedMeshPanel::RunEnd::Cancelled);
+        client.fire_deferred("printer.objects.query");
+        drain();
+        CHECK_FALSE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+        CHECK_FALSE(panel.calibration_command_sent());
+    }
+
+    CHECK(errors.empty());
+}
+
+TEST_CASE_METHOD(BedMeshRunFixture,
+                 "a stopped run's calibration ignores what its command reports afterwards",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    heaters_on();
+    homed();
+    client.set_config_bed_mesh_probe_count(3, 3);
+    client.defer_next("printer.gcode.script");
+    panel.calibrate_for_run(&api, hooks());
+    drain();
+    REQUIRE(mentions(client.last_send_script(), "BED_MESH_CALIBRATE"));
+    REQUIRE(panel.calibration_command_sent());
+
+    panel.end_run(BedMeshPanel::RunEnd::Stopped);
+    drain();
+    lv_subject_t* progress = lv_xml_get_subject(nullptr, "bed_mesh_probe_progress");
+    REQUIRE(progress != nullptr);
+    REQUIRE(lv_subject_get_int(progress) == 0);
+    const int queries_at_stop = queries();
+
+    SECTION("a probe point") {
+        client.dispatch_gcode_response("// probe at 9.998,9.998 is z=0.265669");
+        drain();
+        CHECK(lv_subject_get_int(progress) == 0);
+    }
+
+    SECTION("the mesh finishing") {
+        client.dispatch_gcode_response("// Mesh Bed Leveling Complete");
+        drain();
+        CHECK(queries() == queries_at_stop);
+    }
+
+    SECTION("the command failing") {
+        client.fire_deferred_error("printer.gcode.script",
+                                   MoonrakerError::unknown("Printer is shutdown"));
+        drain();
+        CHECK(helix::ui::BedMeshPanelTestAccess::calibrate_state(panel) ==
+              static_cast<int>(BedMeshCalibrationState::IDLE));
+    }
+
+    CHECK(errors.empty());
+}
+
+TEST_CASE_METHOD(BedMeshRunFixture,
+                 "a guided run probes at the default bed temperature, not the intro's last pick",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    ScopedTemperatureController heaters(get_printer_state(), &api);
+    set_nozzle(0.0);
+    set_bed(24.0, 0.0);
+    panel.init_subjects();
+    panel.pick_heat_choice(3);
+    client.force_next_gcode_dropped_response("TEMPERATURE_WAIT");
+    panel.calibrate_for_run(&api, hooks());
+    drain();
+
+    CHECK(any_sent(
+        sent(),
+        helix::heat_wait_line("heater_bed", helix::bed_mesh::kDefaultProbeBedTempC).c_str()));
+    CHECK_FALSE(any_sent(sent(), helix::heat_wait_line("heater_bed", 100).c_str()));
+}
+
+TEST_CASE_METHOD(BedMeshRunFixture, "a calibration after a cancelled run probes as usual",
+                 "[bed_mesh_flow][bed_mesh_run]") {
+    client.defer_next("printer.objects.query");
+    panel.calibrate_for_run(&api, hooks());
+    panel.end_run(BedMeshPanel::RunEnd::Cancelled);
+    client.fire_deferred("printer.objects.query");
+    drain();
+    REQUIRE_FALSE(any_sent(sent(), "BED_MESH_CALIBRATE"));
+
+    panel.calibrate_for_run(&api, hooks());
+    drain();
+    CHECK(any_sent(sent(), "BED_MESH_CALIBRATE"));
+    CHECK(stored.size() == 1);
+}
+
 TEST_CASE_METHOD(LVGLTestFixture, "the mock printer's calibration runs the command it was given",
                  "[bed_mesh_flow]") {
     MoonrakerClientMock client{MoonrakerClientMock::PrinterType::VORON_24};
@@ -567,7 +1207,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "the mock printer's calibration runs the comma
     api.advanced().start_bed_mesh_calibrate(
         {"BED_MESH_CALIBRATE PROFILE=cold", /*self_prepares=*/false}, nullptr,
         [&done]() { done = true; }, nullptr, /*expected_probes=*/0, /*probe_samples=*/1);
-    REQUIRE(wait_until([&done]() { return done; }, 20000));
+    REQUIRE(advance_until([&done]() { return done; }, 20000));
 
     CHECK(any_sent(client.gcode_script_history(), "BED_MESH_CALIBRATE PROFILE=cold"));
     const auto& profiles = client.get_bed_mesh_profiles();
@@ -582,6 +1222,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         client.force_next_gcode_console_reply("BED_MESH_CALIBRATE",
                                               "// Unknown command:\"CLEAN_NOZZLE\"");
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
         REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
@@ -593,6 +1234,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         client.force_next_gcode_console_reply("BED_MESH_CALIBRATE",
                                               "// Unknown command:\"CLEAN_NOZZLE\"");
         BedMeshPanel panel;
+        panel.set_api(&api);
         panel.init_subjects();
         calibrate_as(panel, "default");
         REQUIRE(any_sent(sent(), "BED_MESH_CALIBRATE"));
@@ -605,6 +1247,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
 TEST_CASE_METHOD(BedMeshPanelFlowFixture, "loading and deleting a profile quote its name",
                  "[bed_mesh_flow]") {
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
 
     SECTION("load") {
@@ -627,6 +1270,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture, "loading and deleting a profile quote 
 TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "a name Klipper would cut short is refused before probing", "[bed_mesh_flow]") {
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     panel.start_calibration();
     drain();
@@ -639,6 +1283,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
                  "renaming a profile to default is refused before anything is sent",
                  "[bed_mesh_flow]") {
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     panel.show_rename_modal("cold");
     panel.rename_profile_checked("default");
@@ -656,6 +1301,7 @@ TEST_CASE_METHOD(BedMeshPanelFlowFixture,
         "// Unable to save to profile [warm], the bed has not been probed");
 
     BedMeshPanel panel;
+    panel.set_api(&api);
     panel.init_subjects();
     panel.show_rename_modal("cold");
     panel.rename_profile_checked("warm");
@@ -680,7 +1326,8 @@ class BedMeshDialogFixture : public LVGLUITestFixture {
     BedMeshPanel panel;
 
     BedMeshDialogFixture() {
-        set_moonraker_api(&api);
+        panel.set_api(&api);
+        set_moonraker_api(nullptr); // only panel.set_api() reaches the mock
         StandardMacros::instance().init(helix::PrinterDiscovery{}, "");
         // The dialog binds the panel's calibration subjects by name.
         panel.init_subjects();
@@ -692,7 +1339,6 @@ class BedMeshDialogFixture : public LVGLUITestFixture {
             settle();
         }
         settle();
-        set_moonraker_api(nullptr);
     }
 
     /// Let a close finish: the deferred widget delete and any dismissal report.
@@ -747,6 +1393,33 @@ class BedMeshDialogFixture : public LVGLUITestFixture {
 };
 
 } // namespace
+
+TEST_CASE_METHOD(BedMeshDialogFixture, "an open panel reads the printer it was handed",
+                 "[bed_mesh_flow]") {
+    store_profiles_on_printer({});
+    REQUIRE(panel.create(test_screen()) != nullptr);
+    auto row = [](const char* field) {
+        const std::string key = std::string("bed_mesh_profile_0_") + field;
+        return lv_xml_get_subject(nullptr, key.c_str());
+    };
+    auto name = [&] { return std::string(lv_subject_get_string(row("name"))); };
+
+    // Opening fills the list from the panel's API, ranges included.
+    CHECK(name() == api.advanced().get_bed_mesh_profiles()[0]);
+    CHECK(std::string(lv_subject_get_string(row("range"))) != "0.000");
+
+    // A printer update refills it through the panel's subscription.
+    lv_subject_set_string(row("name"), "");
+    api.execute_gcode("BED_MESH_PROFILE SAVE=late", nullptr, nullptr);
+    settle();
+    CHECK(name() == api.advanced().get_bed_mesh_profiles()[0]);
+
+    // Coming back to the panel does too.
+    lv_subject_set_string(row("name"), "");
+    panel.on_activate();
+    settle();
+    CHECK(name() == api.advanced().get_bed_mesh_profiles()[0]);
+}
 
 TEST_CASE_METHOD(BedMeshDialogFixture, "dismissing the naming dialog leaves Probe working",
                  "[bed_mesh_flow][bed_mesh_dialog]") {

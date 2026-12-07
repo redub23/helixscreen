@@ -3,21 +3,23 @@
 
 #include "ams_backend_openams.h"
 
-#include "ui_insert_notice.h"
-#include "ui_update_queue.h"
-
+#include "ams_fault_event.h"
+#include "core/update_queue.h"
+#include "dryer_request.h"
 #include "i_moonraker_api.h"
+#include "json_utils.h"
 #include "lane_apply.h"
-#include "lane_legacy_migration.h"
 #include "lane_source_store.h"
+#include "lane_translation.h"
+#include "lvgl.h"
+#include "notice.h"
 #include "openams_api.h"
+#include "openams_status_parse.h"
 #include "printer_discovery.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cctype>
-#include <set>
 #include <utility>
 
 #include "hv/json.hpp"
@@ -27,78 +29,53 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr const char* kLoad = "load";
-constexpr const char* kUnload = "unload";
-constexpr const char* kCancel = "cancel";
-constexpr const char* kReset = "reset";
+constexpr const char* kSpoolmanStatusMethod = "notify_openams_spoolman_status";
+constexpr const char* kSpoolmanStatusHandler = "helix_openams_spoolman_status";
+constexpr const char* kLoad = openams::kCommandLoad;
+constexpr const char* kUnload = openams::kCommandUnload;
+constexpr const char* kCancel = openams::kCommandCancel;
+constexpr const char* kReset = openams::kCommandReset;
 
 const json* object_member(const json& object, const char* key) {
-    auto it = object.find(key);
-    return it != object.end() && it->is_object() ? &(*it) : nullptr;
+    return helix::json_util::find_object(object, key);
 }
 
-const json& array_member(const json& object, const char* key) {
-    static const json kEmpty = json::array();
-    auto it = object.find(key);
-    return it != object.end() && it->is_array() ? *it : kEmpty;
-}
-
-std::string string_member(const json& object, const char* key, std::string fallback = {}) {
-    auto it = object.find(key);
-    return it != object.end() && it->is_string() ? it->get<std::string>() : std::move(fallback);
-}
-
-bool bool_member(const json& object, const char* key, bool fallback) {
-    auto it = object.find(key);
-    return it != object.end() && it->is_boolean() ? it->get<bool>() : fallback;
-}
-
-int int_member(const json& object, const char* key, int fallback) {
-    auto it = object.find(key);
-    return it != object.end() && it->is_number_integer() ? it->get<int>() : fallback;
-}
-
-/// A command name is sent verbatim, so it must be one G-code word.
-bool command_name_is_safe(const std::string& command) {
-    return !command.empty() && std::all_of(command.begin(), command.end(), [](unsigned char ch) {
-        return std::isalnum(ch) != 0 || ch == '_';
-    });
-}
-
-/// Tool number a `T<n>` group stands for, or -1 for any other group name.
-int tool_from_group(const std::string& group) {
-    if (group.size() < 2 || group.size() > 4 || group.front() != 'T') {
-        return -1;
+/// A fault code in plain words; an unfamiliar code reads as the unit's own text.
+std::string describe_fault(const std::string& code, const std::string& text) {
+    if (code == "motor_drive_fault") {
+        return lv_tr("Motor drive fault");
     }
-    int value = 0;
-    for (std::size_t i = 1; i < group.size(); ++i) {
-        const unsigned char ch = static_cast<unsigned char>(group[i]);
-        if (std::isdigit(ch) == 0) {
-            return -1;
+    if (code == "motion_timeout") {
+        return lv_tr("Motion timed out");
+    }
+    return !text.empty() ? text
+                         : (!code.empty() ? code : std::string(lv_tr("Filament System Error")));
+}
+
+/// Marks each unit's faulted slots with the fault in the current language: a
+/// fault naming a bay marks that slot, one without marks every slot of the unit.
+/// Returns whether any unit reports a fault.
+bool apply_unit_faults(std::vector<AmsUnit>& units,
+                       const std::vector<std::vector<openams::UnitFault>>& faults) {
+    bool any_fault = false;
+    for (std::size_t u = 0; u < units.size() && u < faults.size(); ++u) {
+        for (const openams::UnitFault& fault : faults[u]) {
+            any_fault = true;
+            SlotError error;
+            error.message = describe_fault(fault.code, fault.text);
+            error.severity = SlotError::ERROR;
+            for (auto& slot : units[u].slots) {
+                if (fault.bay < 0 || fault.bay == slot.slot_index) {
+                    slot.error = error;
+                }
+            }
         }
-        value = value * 10 + (ch - '0');
     }
-    return value;
+    return any_fault;
 }
 
-std::optional<PathTopology> topology_from_token(const std::string& topology) {
-    const std::string token = ams_normalize_state_token(topology);
-    if (token == "hub")
-        return PathTopology::HUB;
-    if (token == "linear")
-        return PathTopology::LINEAR;
-    if (token == "parallel")
-        return PathTopology::PARALLEL;
-    if (token == "mixed")
-        return PathTopology::MIXED;
-    return std::nullopt;
-}
-
-/// Put @p info's filament fields on @p slot, so get_slot_info returns them at
-/// once rather than after the next frame.
-void write_filament_fields(SlotInfo& slot, const SlotInfo& info) {
-    slot.assign_filament_fields(info);
-    slot.multi_color_hexes = info.multi_color_hexes;
+std::string string_member(const json& object, const char* key) {
+    return helix::json_util::read_field<std::string>(object, key).value_or(std::string());
 }
 
 } // namespace
@@ -107,7 +84,8 @@ json AmsBackendOpenAms::required_status_objects(const PrinterDiscovery& hw) {
     json objects = json::object();
     if (hw.mmu_type() == AmsType::OPENAMS) {
         objects[openams::kManagerObject] =
-            json::array({"api_version", "schema", "ready", "commands", "lanes", "units", "groups"});
+            helix::json_util::string_array({"api_version", "schema", "ready", "commands", "lanes",
+                                            "units", "groups", "devices", "lanes_by_fps"});
     }
     return objects;
 }
@@ -128,21 +106,43 @@ void AmsBackendOpenAms::on_started() {
     if (!api_) {
         return;
     }
-    // Blocks on the Moonraker DB, so no lock is held; the result is published
-    // under the lock in one move.
-    auto loaded =
-        helix::ams::make_loaded_override_store(api_, "openams", get_type(), backend_log_tag());
-    if (loaded.store) {
-        helix::ams::ingest_legacy_records(*loaded.store, helix::ams::LegacyLockKeys::LaneData,
-                                          backend_index());
-    }
+    open_lane_record_store("openams");
+    query_component_status();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        override_store_ = std::move(loaded.store);
-        overrides_ = std::move(loaded.overrides);
         parse_snapshot_locked();
     }
     emit_event(EVENT_STATE_CHANGED);
+
+    // The openams_spoolman component rewrites lane_data whenever a spool link
+    // changes and announces it with this notification. A manager without the
+    // component never sends it, and its links live in the override store.
+    if (client_) {
+        client_->register_method_callback(
+            kSpoolmanStatusMethod, kSpoolmanStatusHandler,
+            [this, token = lifetime_.token()](const json& note) {
+                // The notification carries the status
+                // object; an older one carries less.
+                json status;
+                const auto* params = json_util::find_array(note, "params");
+                if (params != nullptr && !params->empty()) {
+                    status = (*params)[0];
+                }
+                token.defer("AmsBackendOpenAms::spoolman_status", [this, status]() {
+                    if (object_member(status, "bays")) {
+                        adopt_component_status(status);
+                    } else {
+                        query_component_status();
+                    }
+                });
+            });
+    }
+}
+
+void AmsBackendOpenAms::on_stopping() {
+    if (client_) {
+        client_->unregister_method_callback(kSpoolmanStatusMethod, kSpoolmanStatusHandler);
+    }
 }
 
 void AmsBackendOpenAms::handle_status(const json& status) {
@@ -166,6 +166,15 @@ void AmsBackendOpenAms::present_nothing_locked() {
     manager_ready_ = false;
     reported_action_ = AmsAction::IDLE;
     lane_states_.clear();
+    lane_ids_.clear();
+    lane_loaded_slots_.clear();
+    slot_lanes_.clear();
+    unit_faults_.clear();
+    unit_dryers_.clear();
+    has_unit_climate_ = false;
+    requested_dry_min_.clear();
+    dry_cycle_.clear();
+    unit_oams_idx_.clear();
     present_by_slot_id_.clear();
     remote_slot_ids_.clear();
     slot_groups_.clear();
@@ -176,6 +185,9 @@ void AmsBackendOpenAms::present_nothing_locked() {
     system_info_.units.clear();
     system_info_.total_slots = 0;
     system_info_.tool_to_slot_map.clear();
+    system_info_.endless_spool_group_ids.clear();
+    system_info_.endless_spool_groups_reported = false;
+    system_info_.endless_spool_enabled = false;
     system_info_.current_slot = -1;
     system_info_.current_tool = -1;
     system_info_.filament_loaded = false;
@@ -184,7 +196,8 @@ void AmsBackendOpenAms::present_nothing_locked() {
 }
 
 void AmsBackendOpenAms::parse_snapshot_locked() {
-    if (!openams::api_supported(snapshot_)) {
+    openams::ManagerStatus parsed = openams::parse_manager_status(snapshot_);
+    if (!parsed.supported) {
         if (api_supported_) {
             spdlog::warn("{} oams_manager stopped publishing a supported UI API; presenting "
                          "no slots",
@@ -193,21 +206,12 @@ void AmsBackendOpenAms::parse_snapshot_locked() {
         present_nothing_locked();
         return;
     }
-
-    std::unordered_map<std::string, std::string> next_commands;
-    if (const json* commands = object_member(snapshot_, "commands")) {
-        for (const char* action : {kLoad, kUnload, kCancel, kReset}) {
-            const std::string command = string_member(*commands, action);
-            if (command.empty()) {
-                continue;
-            }
-            if (!command_name_is_safe(command)) {
-                spdlog::warn("{} Ignoring unsafe {} command name '{}'", backend_log_tag(), action,
-                             command);
-                continue;
-            }
-            next_commands[action] = command;
-        }
+    for (const auto& [action, command] : parsed.unsafe_commands) {
+        spdlog::warn("{} Ignoring unsafe {} command name '{}'", backend_log_tag(), action, command);
+    }
+    for (const auto& [unit, topology] : parsed.unknown_topologies) {
+        spdlog::debug("{} Unit '{}' has unknown topology '{}'; drawing it as a hub",
+                      backend_log_tag(), unit, topology);
     }
 
     AmsSystemInfo next;
@@ -215,186 +219,102 @@ void AmsBackendOpenAms::parse_snapshot_locked() {
     next.type_name = system_info_.type_name;
     next.version = std::to_string(openams::kApiVersion);
     next.supports_bypass = false;
+    next.units = std::move(parsed.units);
+    next.total_slots = parsed.total_slots;
+    next.filament_loaded = parsed.filament_loaded;
+    next.current_slot = parsed.current_slot;
+    next.current_tool = parsed.current_tool;
 
-    std::vector<int> next_remote_ids;
-    std::unordered_map<int, int> remote_to_global;
-    std::set<PathTopology> topologies;
-    std::vector<std::string> unit_lanes;
-
-    for (const auto& unit_json : array_member(snapshot_, "units")) {
-        if (!unit_json.is_object()) {
-            continue;
-        }
-        AmsUnit unit;
-        unit.unit_index = static_cast<int>(next.units.size());
-        unit.name = string_member(unit_json, "id", std::to_string(unit.unit_index));
-        unit.display_name = string_member(unit_json, "name", unit.name);
-        unit.first_slot_global_index = next.total_slots;
-        unit.connected = bool_member(unit_json, "connected", true);
-        unit.topology = PathTopology::HUB;
-        // The oams_manager contract publishes no toolhead filament sensor.
-        unit.has_toolhead_sensor = false;
-        const std::string topology = string_member(unit_json, "topology");
-        if (!topology.empty()) {
-            if (auto parsed = topology_from_token(topology)) {
-                unit.topology = *parsed;
-            } else {
-                // Topology only shapes the drawing; slots are addressed by id,
-                // so an unfamiliar shape still loads and unloads correctly.
-                spdlog::debug("{} Unit '{}' has unknown topology '{}'; drawing it as a hub",
-                              backend_log_tag(), unit.name, topology);
-            }
-        }
-        topologies.insert(unit.topology);
-
-        for (const auto& slot_json : array_member(unit_json, "slots")) {
-            if (!slot_json.is_object()) {
-                continue;
-            }
-            const int remote_id = int_member(slot_json, "id", -1);
-            if (remote_id < 0 || remote_to_global.count(remote_id) != 0) {
-                continue;
-            }
-            SlotInfo slot;
-            slot.slot_index = int_member(slot_json, "bay", static_cast<int>(unit.slots.size()));
-            slot.global_index = next.total_slots++;
-            if (bool_member(slot_json, "loaded", false)) {
-                slot.status = SlotStatus::LOADED;
-            } else if (bool_member(slot_json, "ready", false)) {
-                slot.status = SlotStatus::AVAILABLE;
-            } else {
-                slot.status = SlotStatus::EMPTY;
-            }
-            remote_to_global[remote_id] = slot.global_index;
-            next_remote_ids.push_back(remote_id);
-            unit.slots.push_back(std::move(slot));
-        }
-        unit.slot_count = static_cast<int>(unit.slots.size());
-        unit_lanes.push_back(string_member(unit_json, "lane"));
-        next.units.push_back(std::move(unit));
-    }
-
-    std::vector<std::string> next_slot_groups(next_remote_ids.size());
-    std::vector<Group> next_groups;
-    for (const auto& group_json : array_member(snapshot_, "groups")) {
-        if (!group_json.is_object()) {
-            continue;
-        }
-        Group group;
-        group.name = string_member(group_json, "name");
-        group.lane = string_member(group_json, "lane");
-        if (group.name.empty()) {
-            continue;
-        }
-        const int tool = tool_from_group(group.name);
-        for (const auto& member : array_member(group_json, "slots")) {
-            if (!member.is_number_integer()) {
-                continue;
-            }
-            auto global = remote_to_global.find(member.get<int>());
-            if (global == remote_to_global.end()) {
-                continue;
-            }
-            group.slots.push_back(global->second);
-            next_slot_groups[static_cast<std::size_t>(global->second)] = group.name;
-            if (SlotInfo* slot = next.get_slot_global(global->second)) {
-                slot->mapped_tool = tool;
-            }
-        }
-        next_groups.push_back(std::move(group));
-    }
-
-    reported_action_ = AmsAction::IDLE;
+    reported_action_ = parsed.reported_action;
     lane_states_.clear();
-    std::set<int> current_slots;
-    std::string current_group;
-    std::unordered_map<std::string, BufferHealth> lane_fps;
-    for (const auto& lane_json : array_member(snapshot_, "lanes")) {
-        if (!lane_json.is_object()) {
-            continue;
-        }
-        // The lane's filament pressure sensor, 0 to 1. Below set_point the
-        // extruder pulls harder than the hub feeds; above it the hub overfeeds.
-        // A manager that publishes no pressure leaves the lane with no buffer
-        // rather than a made-up reading.
-        auto pressure = lane_json.find("pressure");
-        if (pressure != lane_json.end() && pressure->is_number()) {
-            BufferHealth fps;
-            fps.fps_value = fps.smoothed_fps = pressure->get<float>();
-            fps.fps_reported = true;
-            auto set_point = lane_json.find("set_point");
-            if (set_point != lane_json.end() && set_point->is_number()) {
-                fps.fps_set_point = set_point->get<float>();
-            }
-            lane_fps[string_member(lane_json, "id")] = fps;
-        }
-        const std::string state = string_member(lane_json, "state");
-        lane_states_.push_back(ams_normalize_state_token(state));
-        const AmsAction action = action_from_lane_state(state);
-        if (action == AmsAction::ERROR ||
-            (reported_action_ != AmsAction::ERROR && action != AmsAction::IDLE)) {
-            reported_action_ = action;
-        }
-        auto global = remote_to_global.find(int_member(lane_json, "current_slot", -1));
-        if (global != remote_to_global.end()) {
-            current_slots.insert(global->second);
-            if (SlotInfo* slot = next.get_slot_global(global->second)) {
-                slot->status = SlotStatus::LOADED;
-            }
-            current_group = string_member(lane_json, "current_group");
-        }
+    lane_ids_.clear();
+    lane_loaded_slots_.clear();
+    for (auto& lane : parsed.lanes) {
+        lane_states_.push_back(std::move(lane.state));
+        lane_ids_.push_back(std::move(lane.id));
+        lane_loaded_slots_.push_back(lane.loaded_slot);
     }
 
-    for (std::size_t u = 0; u < next.units.size(); ++u) {
-        auto fps = lane_fps.find(unit_lanes[u]);
-        if (fps != lane_fps.end()) {
-            next.units[u].buffer_health = fps->second;
+    // The unit reports only the time left. A cycle's length is what this screen
+    // asked for, or the most time left seen since it began; one already running
+    // at the first reading has no known length.
+    for (std::size_t u = 0; u < parsed.dryers.size(); ++u) {
+        DryerInfo& info = parsed.dryers[u].info;
+        ChamberCycle& cycle = dry_cycle_[static_cast<int>(u)];
+        cycle = next_chamber_cycle(cycle, true, info.active, info.remaining_min);
+        if (info.active) {
+            const auto requested = requested_dry_min_.find(static_cast<int>(u));
+            info.duration_min = std::max(
+                cycle.total_min, requested != requested_dry_min_.end() ? requested->second : 0);
         }
     }
+    const auto drop_inactive = [&parsed](std::unordered_map<int, int>& per_unit) {
+        for (auto it = per_unit.begin(); it != per_unit.end();) {
+            const auto u = static_cast<std::size_t>(it->first);
+            it = (u < parsed.dryers.size() && parsed.dryers[u].info.active) ? std::next(it)
+                                                                            : per_unit.erase(it);
+        }
+    };
+    drop_inactive(requested_dry_min_);
 
-    // Independent lanes are never folded into one current slot: with several
-    // loaded there is no single answer to give.
-    next.filament_loaded = !current_slots.empty();
-    next.current_slot = current_slots.size() == 1 ? *current_slots.begin() : -1;
-    next.current_tool = current_slots.size() == 1 ? tool_from_group(current_group) : -1;
+    const bool any_fault = apply_unit_faults(next.units, parsed.faults);
 
-    remote_slot_ids_ = std::move(next_remote_ids);
-    slot_groups_ = std::move(next_slot_groups);
-    groups_ = std::move(next_groups);
-    commands_ = std::move(next_commands);
-    manager_ready_ = bool_member(snapshot_, "ready", false);
+    remote_slot_ids_ = std::move(parsed.remote_slot_ids);
+    slot_groups_ = std::move(parsed.slot_groups);
+    slot_lanes_ = std::move(parsed.slot_lanes);
+    unit_faults_ = std::move(parsed.faults);
+    unit_dryers_ = std::move(parsed.dryers);
+    has_unit_climate_ = std::any_of(unit_dryers_.begin(), unit_dryers_.end(),
+                                    [](const UnitDryer& d) { return d.environment || d.offered; });
+    unit_oams_idx_ = std::move(parsed.unit_oams_idx);
+    groups_ = std::move(parsed.groups);
+    commands_ = std::move(parsed.commands);
+    manager_ready_ = parsed.ready;
     api_supported_ = true;
-    topology_ = topologies.size() > 1
-                    ? PathTopology::MIXED
-                    : (topologies.empty() ? PathTopology::HUB : *topologies.begin());
+    topology_ = parsed.topology;
 
-    // A T<n> group names the slots that can serve tool n. The one the map
-    // shows is the slot that would serve it now.
+    // A T<n> group names the slots that can serve tool n. Exactly one of them
+    // serves it and carries the tool. The others are its runout backups and
+    // carry none, so a Load on a backup dispatches that exact slot, not a tool
+    // change that would load the serving slot instead.
     for (const auto& group : groups_) {
-        const int tool = tool_from_group(group.name);
+        const int tool = openams::tool_from_group(group.name);
         if (tool < 0 || group.slots.empty()) {
             continue;
         }
-        int chosen = group.slots.front();
-        for (int slot : group.slots) {
-            if (current_slots.count(slot) != 0) {
-                chosen = slot;
-                break;
-            }
-        }
-        if (current_slots.count(chosen) == 0) {
-            for (int slot : group.slots) {
-                const SlotInfo* info = next.get_slot_global(slot);
-                if (info && info->status == SlotStatus::AVAILABLE) {
-                    chosen = slot;
-                    break;
-                }
-            }
-        }
+        const int serving = serving_slot_locked(group, next);
         if (tool >= static_cast<int>(next.tool_to_slot_map.size())) {
             next.tool_to_slot_map.resize(static_cast<std::size_t>(tool) + 1, -1);
         }
-        next.tool_to_slot_map[static_cast<std::size_t>(tool)] = chosen;
+        next.tool_to_slot_map[static_cast<std::size_t>(tool)] = serving;
+        for (int member : group.slots) {
+            if (SlotInfo* slot = next.get_slot_global(member)) {
+                slot->mapped_tool = member == serving ? tool : -1;
+            }
+        }
+    }
+
+    // A group of two or more slots is OpenAMS's runout backup, which the app
+    // calls endless spool. The firmware config defines these groups, so they
+    // are reported read-only. Held back until the manager is ready, so until
+    // then the endless-spool defaults stand.
+    if (manager_ready_) {
+        std::vector<int> endless_ids(static_cast<std::size_t>(next.total_slots), -1);
+        int endless_ordinal = 0;
+        for (const auto& group : groups_) {
+            if (group.slots.size() < 2) {
+                continue;
+            }
+            for (int member : group.slots) {
+                if (member >= 0 && member < next.total_slots) {
+                    endless_ids[static_cast<std::size_t>(member)] = endless_ordinal;
+                }
+            }
+            ++endless_ordinal;
+        }
+        next.endless_spool_group_ids = std::move(endless_ids);
+        next.endless_spool_groups_reported = true;
+        next.endless_spool_enabled = endless_ordinal > 0;
     }
 
     // OpenAMS reads nothing off a spool, so every insert is one the hardware
@@ -419,7 +339,8 @@ void AmsBackendOpenAms::parse_snapshot_locked() {
             if (present && before != present_by_slot_id_.end() && !before->second) {
                 const int slot_index = slot.global_index;
                 helix::ui::queue_update("AmsBackendOpenAms::parse_snapshot_locked", [slot_index] {
-                    helix::ui::offer_clear_after_unverified_insert(slot_index);
+                    helix::publish_ui_request(
+                        {helix::UiRequestKind::OfferClearAfterUnverifiedInsert, slot_index});
                 });
             }
             present_now[slot_id] = present;
@@ -437,21 +358,9 @@ void AmsBackendOpenAms::parse_snapshot_locked() {
     next.action = pending_action_ != AmsAction::IDLE ? pending_action_ : reported_action_;
     next.operation_detail = failure_detail_;
     system_info_ = std::move(next);
-}
-
-AmsAction AmsBackendOpenAms::action_from_lane_state(const std::string& state) {
-    const std::string token = ams_normalize_state_token(state);
-    if (token == "loading")
-        return AmsAction::LOADING;
-    if (token == "unloading")
-        return AmsAction::UNLOADING;
-    if (token == "calibrating")
-        return AmsAction::RESETTING;
-    if (token == "error")
-        return AmsAction::ERROR;
-    if (token == "paused")
-        return AmsAction::PAUSED;
-    return AmsAction::IDLE;
+    if (system_info_.operation_detail.empty() && any_fault) {
+        system_info_.operation_detail = fault_detail_locked();
+    }
 }
 
 // ============================================================================
@@ -561,8 +470,59 @@ bool AmsBackendOpenAms::slot_loadable_locked(int slot_index) const {
     return slot && (slot->status == SlotStatus::AVAILABLE || slot->status == SlotStatus::LOADED);
 }
 
+int AmsBackendOpenAms::serving_slot_locked(const Group& group, const AmsSystemInfo& info) const {
+    // The loaded member first, so a tool change to the active tool stays on its
+    // spool; otherwise the first member with a spool ready to feed.
+    for (int member : group.slots) {
+        const SlotInfo* slot = info.get_slot_global(member);
+        if (slot && slot->status == SlotStatus::LOADED) {
+            return member;
+        }
+    }
+    for (int member : group.slots) {
+        const SlotInfo* slot = info.get_slot_global(member);
+        if (slot && slot->status == SlotStatus::AVAILABLE) {
+            return member;
+        }
+    }
+    // Nothing can feed: the first member names the slot a refusal reports.
+    return group.slots.empty() ? -1 : group.slots.front();
+}
+
 int AmsBackendOpenAms::loaded_lane_count_locked() const {
     return static_cast<int>(std::count(lane_states_.begin(), lane_states_.end(), "loaded"));
+}
+
+std::string AmsBackendOpenAms::loaded_lane_of_slot_locked(int slot_index) const {
+    if (slot_index < 0) {
+        return {};
+    }
+    for (std::size_t i = 0; i < lane_loaded_slots_.size(); ++i) {
+        if (lane_loaded_slots_[i] == slot_index) {
+            return lane_ids_[i];
+        }
+    }
+    return {};
+}
+
+int AmsBackendOpenAms::loaded_slot_on_lane_locked(const std::string& lane) const {
+    for (std::size_t i = 0; i < lane_ids_.size(); ++i) {
+        if (lane_ids_[i] == lane) {
+            return lane_loaded_slots_[i];
+        }
+    }
+    return -1;
+}
+
+bool AmsBackendOpenAms::needs_unload_before_load(const AmsSystemInfo& info, int target_slot) const {
+    (void)info;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (target_slot < 0 || static_cast<std::size_t>(target_slot) >= slot_lanes_.size()) {
+        return false;
+    }
+    const int loaded =
+        loaded_slot_on_lane_locked(slot_lanes_[static_cast<std::size_t>(target_slot)]);
+    return loaded >= 0 && loaded != target_slot;
 }
 
 AmsError AmsBackendOpenAms::load_gcode_locked(int slot_index, std::string& gcode) const {
@@ -571,8 +531,8 @@ AmsError AmsBackendOpenAms::load_gcode_locked(int slot_index, std::string& gcode
     }
     const std::string command = command_locked(kLoad);
     if (command.empty()) {
-        return AmsErrorHelper::not_supported("OpenAMS load (install OPENAMS_LOAD from "
-                                             "oams_macros.cfg)");
+        return AmsErrorHelper::not_supported("OpenAMS load: this manager advertises no load "
+                                             "command");
     }
     if (AmsError valid = validate_slot_index_locked(slot_index); !valid.success()) {
         return valid;
@@ -587,14 +547,31 @@ AmsError AmsBackendOpenAms::load_gcode_locked(int slot_index, std::string& gcode
     }
     gcode = command + " GROUP=" + IMoonrakerAPI::gcode_param_value(group) +
             " SLOT=" + std::to_string(remote_slot_ids_[static_cast<std::size_t>(slot_index)]);
+
+    // The manager's load does not clear a lane that already holds another
+    // slot, so that lane is unloaded first, in the same script.
+    const std::string& lane = slot_lanes_[static_cast<std::size_t>(slot_index)];
+    const int loaded = lane.empty() ? -1 : loaded_slot_on_lane_locked(lane);
+    if (loaded >= 0 && loaded != slot_index) {
+        const std::string unload = command_locked(kUnload);
+        if (unload.empty()) {
+            return AmsErrorHelper::not_supported(
+                "OpenAMS swap: this manager advertises no unload command");
+        }
+        if (!IMoonrakerAPI::is_safe_gcode_param(lane)) {
+            return AmsErrorHelper::invalid_parameter("OpenAMS lane '" + lane +
+                                                     "' is not a usable gcode parameter");
+        }
+        gcode = unload + " FPS=" + IMoonrakerAPI::gcode_param_value(lane) + "\n" + gcode;
+    }
     return AmsErrorHelper::success();
 }
 
-AmsError
-AmsBackendOpenAms::send_operation_gcode(const std::string& gcode, std::function<void()> on_complete,
-                                        std::function<void(const MoonrakerError&)> on_error) {
+AmsError AmsBackendOpenAms::send_operation_gcode(
+    const std::string& gcode, helix::SharedCallback<void()> on_complete,
+    helix::SharedCallback<void(const MoonrakerError&)> on_error) {
     return ensure_homed_then(gcode, std::move(on_complete), std::move(on_error),
-                             IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS,
+                             IMoonrakerAPI::kAmsOperationTimeoutMs,
                              /*skip_homing=*/true, /*silent=*/false,
                              /*caller_surfaces_errors=*/false);
 }
@@ -688,13 +665,12 @@ AmsError AmsBackendOpenAms::do_load_filament(int slot_index) {
             return ready;
         }
     }
-    return begin_operation(AmsAction::LOADING, slot_index, gcode, EVENT_LOAD_COMPLETE);
+    return begin_operation(AmsAction::LOADING, slot_index, gcode, kEventLoadComplete);
 }
 
 AmsError AmsBackendOpenAms::do_unload_filament(int slot_index) {
-    (void)slot_index;
     std::string command;
-    int current_slot = -1;
+    int unload_slot = -1;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (AmsError accepts = manager_accepts_locked(); !accepts.success()) {
@@ -702,17 +678,33 @@ AmsError AmsBackendOpenAms::do_unload_filament(int slot_index) {
         }
         command = command_locked(kUnload);
         if (command.empty()) {
-            return AmsErrorHelper::not_supported("OpenAMS unload (install OPENAMS_UNLOAD from "
-                                                 "oams_macros.cfg)");
+            return AmsErrorHelper::not_supported("OpenAMS unload: this manager advertises no "
+                                                 "unload command");
         }
-        // The v1 unload takes no lane, so with two lanes loaded it cannot say
-        // which one it empties.
-        if (loaded_lane_count_locked() > 1) {
-            return AmsErrorHelper::not_supported("OpenAMS unload with several lanes loaded");
+        // The unload names the lane the loaded slot sits on, so it empties
+        // that lane even when several are loaded. A caller that names no
+        // loaded slot gets the one lane that is loaded, if there is only one.
+        unload_slot = slot_index;
+        std::string lane = loaded_lane_of_slot_locked(unload_slot);
+        if (lane.empty()) {
+            unload_slot = system_info_.current_slot;
+            lane = loaded_lane_of_slot_locked(unload_slot);
         }
-        current_slot = system_info_.current_slot;
+        if (lane.empty() && loaded_lane_count_locked() == 1) {
+            auto loaded = std::find_if(lane_loaded_slots_.begin(), lane_loaded_slots_.end(),
+                                       [](int s) { return s >= 0; });
+            if (loaded != lane_loaded_slots_.end()) {
+                unload_slot = *loaded;
+                lane = loaded_lane_of_slot_locked(unload_slot);
+            }
+        }
+        if (lane.empty() || !IMoonrakerAPI::is_safe_gcode_param(lane)) {
+            return AmsErrorHelper::invalid_parameter(
+                "OpenAMS unload: no loaded slot names a usable lane");
+        }
+        command += " FPS=" + IMoonrakerAPI::gcode_param_value(lane);
     }
-    return begin_operation(AmsAction::UNLOADING, current_slot, command, EVENT_UNLOAD_COMPLETE);
+    return begin_operation(AmsAction::UNLOADING, unload_slot, command, kEventUnloadComplete);
 }
 
 AmsError AmsBackendOpenAms::do_select_slot(int slot_index) {
@@ -734,57 +726,125 @@ AmsError AmsBackendOpenAms::do_change_tool(int tool_number) {
         if (tool_number < 0 || group == groups_.end() || group->slots.empty()) {
             return AmsErrorHelper::tool_out_of_range(tool_number);
         }
-        // The loaded member first, so a tool change to the active tool stays
-        // on its spool; otherwise the first member with a spool ready to feed.
-        for (int member : group->slots) {
-            const SlotInfo* info = system_info_.get_slot_global(member);
-            if (info && info->status == SlotStatus::LOADED) {
-                slot = member;
-                break;
-            }
-        }
-        if (slot < 0) {
-            for (int member : group->slots) {
-                if (slot_loadable_locked(member)) {
-                    slot = member;
-                    break;
-                }
-            }
-        }
-        if (slot < 0) {
+        slot = serving_slot_locked(*group, system_info_);
+        if (!slot_loadable_locked(slot)) {
             return AmsErrorHelper::slot_not_available(lane_noun(), group->slots.front());
         }
         if (AmsError ready = load_gcode_locked(slot, gcode); !ready.success()) {
             return ready;
         }
     }
-    return begin_operation(AmsAction::LOADING, slot, gcode, EVENT_LOAD_COMPLETE);
+    return begin_operation(AmsAction::LOADING, slot, gcode, kEventLoadComplete);
 }
 
 // ============================================================================
 // Recovery
 // ============================================================================
 
+std::string AmsBackendOpenAms::clear_script_locked() const {
+    std::string script;
+    for (std::size_t u = 0; u < unit_faults_.size() && u < unit_oams_idx_.size(); ++u) {
+        const bool clearable = std::any_of(unit_faults_[u].begin(), unit_faults_[u].end(),
+                                           [](const UnitFault& f) { return f.clearable; });
+        if (clearable && unit_oams_idx_[u] >= 0) {
+            script += "OAMS_CLEAR_FAULT OAMS=" + std::to_string(unit_oams_idx_[u]) + "\n";
+        }
+    }
+    const std::string reset = command_locked(kReset);
+    script += reset;
+    if (reset.empty() && !script.empty()) {
+        script.pop_back(); // the trailing newline
+    }
+    return script;
+}
+
+bool AmsBackendOpenAms::has_clearable_fault_locked() const {
+    return std::any_of(unit_faults_.begin(), unit_faults_.end(), [](const auto& faults) {
+        return std::any_of(faults.begin(), faults.end(),
+                           [](const UnitFault& f) { return f.clearable; });
+    });
+}
+
+void AmsBackendOpenAms::refresh_translated_texts() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    apply_unit_faults(system_info_.units, unit_faults_);
+    // A failed operation's text is the macro's own; only the fault summary
+    // this backend composed is re-worded.
+    if (failure_detail_.empty() && !system_info_.operation_detail.empty()) {
+        system_info_.operation_detail = fault_detail_locked();
+    }
+}
+
+std::string AmsBackendOpenAms::fault_detail_locked() const {
+    std::string detail;
+    for (std::size_t u = 0; u < unit_faults_.size() && u < system_info_.units.size(); ++u) {
+        for (const UnitFault& fault : unit_faults_[u]) {
+            if (!detail.empty()) {
+                detail += "; ";
+            }
+            const AmsUnit& unit = system_info_.units[u];
+            detail += (unit.display_name.empty() ? unit.name : unit.display_name) + ": " +
+                      describe_fault(fault.code, fault.text);
+        }
+    }
+    return detail;
+}
+
+std::optional<helix::ErrorEvent> AmsBackendOpenAms::current_error() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string detail = fault_detail_locked();
+    if (detail.empty()) {
+        return std::nullopt;
+    }
+    std::vector<helix::RecoveryAction> actions;
+    const std::string script = clear_script_locked();
+    if (!script.empty()) {
+        actions.push_back({lv_tr("Reset"), script, "openams::clear_fault", "primary"});
+    } else {
+        // A critical event with no action is a button-less dialog the user
+        // cannot close; an empty gcode is the dismiss spelling.
+        actions.push_back({lv_tr("OK"), "", "openams::dismiss", ""});
+    }
+    return helix::make_ams_fault_event(helix::ErrorSource::OPENAMS, lv_tr("Filament System Error"),
+                                       detail, std::move(actions));
+}
+
 AmsError AmsBackendOpenAms::reset() {
-    std::string command;
+    std::string script;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!api_supported_) {
             return AmsErrorHelper::not_supported("OpenAMS without its UI API");
         }
-        command = command_locked(kReset);
+        script = clear_script_locked();
     }
-    if (command.empty()) {
+    if (script.empty()) {
         return AmsErrorHelper::not_supported("OpenAMS reset");
     }
-    return execute_gcode(command);
+    return execute_gcode(script);
+}
+
+bool AmsBackendOpenAms::reset_available() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return api_supported_ && !clear_script_locked().empty();
 }
 
 AmsError AmsBackendOpenAms::recover() {
     return reset();
 }
 
-AmsError AmsBackendOpenAms::cancel() {
+void AmsBackendOpenAms::on_klipper_restarted() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_action_ = AmsAction::IDLE;
+        pending_slot_ = -1;
+        ++operation_generation_;
+        system_info_.pending_target_slot = -1;
+    }
+    AmsSubscriptionBackend::on_klipper_restarted();
+}
+
+AmsError AmsBackendOpenAms::do_cancel() {
     std::string command;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -812,12 +872,21 @@ bool AmsBackendOpenAms::can_cancel_operation() const {
 
 AmsError AmsBackendOpenAms::clear_fault(int slot_index) {
     (void)slot_index;
+    std::string script;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         failure_detail_.clear();
         system_info_.operation_detail.clear();
+        // Only a latched unit fault is cleared from here; lane errors stay
+        // with Reset.
+        if (has_clearable_fault_locked()) {
+            script = clear_script_locked();
+        }
     }
     emit_event(EVENT_STATE_CHANGED);
+    if (!script.empty()) {
+        return execute_gcode(script);
+    }
     return AmsErrorHelper::success();
 }
 
@@ -825,8 +894,89 @@ AmsError AmsBackendOpenAms::clear_fault(int slot_index) {
 // Slot identity
 // ============================================================================
 
-AmsError AmsBackendOpenAms::apply_user_edit(int slot_index, const SlotInfo& info,
-                                            const helix::ams::Observation& declared) {
+// ============================================================================
+// Dryer
+// ============================================================================
+
+DryerInfo AmsBackendOpenAms::get_dryer_info(int unit) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (unit < 0 || static_cast<std::size_t>(unit) >= unit_dryers_.size() ||
+        !unit_dryers_[static_cast<std::size_t>(unit)].offered) {
+        return DryerInfo{.supported = false};
+    }
+    return unit_dryers_[static_cast<std::size_t>(unit)].info;
+}
+
+AmsError AmsBackendOpenAms::start_drying(float temp_c, int duration_min, int fan_pct, int unit) {
+    (void)fan_pct;
+    std::string gcode;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto u = static_cast<std::size_t>(unit);
+        if (unit < 0 || u >= unit_dryers_.size() || !unit_dryers_[u].offered ||
+            unit_oams_idx_.size() <= u || unit_oams_idx_[u] < 0) {
+            return AmsErrorHelper::not_supported("Dryer");
+        }
+        const UnitDryer& dryer = unit_dryers_[u];
+        if (!dryer.can_start) {
+            return AmsError(AmsResult::WRONG_STATE, "Dryer is not accepting a start",
+                            lv_tr("Dryer already running"),
+                            lv_tr("Stop the running cycle before starting another"));
+        }
+        if (dryer.requires_unloaded && u < system_info_.units.size()) {
+            for (const SlotInfo& slot : system_info_.units[u].slots) {
+                if (slot.status == SlotStatus::LOADED) {
+                    return AmsError(
+                        AmsResult::WRONG_STATE, "Dryer needs every bay of this unit unloaded",
+                        lv_tr("Unload this unit first"),
+                        lv_tr("This dryer cannot run while filament from the unit is loaded"));
+                }
+            }
+        }
+        // Seven days is the firmware's ceiling whatever the capabilities state.
+        DryerLimits limits = DryerLimits::of(dryer.info);
+        limits.max_duration_min = openams::kMaxDryerSeconds / 60;
+        if (!(limits.max_temp_c > 0.0f)) {
+            spdlog::warn("{} Unit {} states no dryer ceiling ({}); judging against {}°C",
+                         backend_log_tag(), unit, limits.max_temp_c, limits.ceiling_c());
+        }
+        const auto verdict = classify_dryer_request(limits, temp_c, duration_min);
+        if (!verdict.accepted()) {
+            return dryer_refusal_error(verdict, limits);
+        }
+        const int seconds = verdict.duration_min * 60;
+        gcode = fmt::format("OAMS_DRYER_START OAMS={} TARGET={:g} DURATION={}", unit_oams_idx_[u],
+                            verdict.temp_c, seconds);
+        requested_dry_min_[unit] = seconds / 60;
+        dry_cycle_.erase(unit);
+    }
+    return execute_gcode(gcode);
+}
+
+AmsError AmsBackendOpenAms::stop_drying(int unit) {
+    std::string gcode;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto u = static_cast<std::size_t>(unit);
+        if (unit < 0 || u >= unit_dryers_.size() || !unit_dryers_[u].offered ||
+            unit_oams_idx_.size() <= u || unit_oams_idx_[u] < 0) {
+            return AmsErrorHelper::not_supported("Dryer");
+        }
+        if (!unit_dryers_[u].can_stop) {
+            return AmsError(AmsResult::WRONG_STATE, "Dryer is not accepting a stop",
+                            lv_tr("Dryer is not running"), lv_tr("There is no cycle to stop"));
+        }
+        gcode = fmt::format("OAMS_DRYER_STOP OAMS={}", unit_oams_idx_[u]);
+        requested_dry_min_.erase(unit);
+        dry_cycle_.erase(unit);
+    }
+    return execute_gcode(gcode);
+}
+
+AmsError AmsBackendOpenAms::apply_user_edit(int slot_index, const SlotInfo& info) {
+    if (spoolman_component_) {
+        return apply_edit_through_component(slot_index, info);
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         SlotInfo* slot = system_info_.get_slot_global(slot_index);
@@ -834,60 +984,210 @@ AmsError AmsBackendOpenAms::apply_user_edit(int slot_index, const SlotInfo& info
             return AmsErrorHelper::invalid_slot(lane_noun(), slot_index,
                                                 system_info_.total_slots - 1);
         }
-        write_filament_fields(*slot, info);
-        helix::ams::stage_user_override(overrides_, slot_index, info, declared);
+        slot->assign_filament_fields(info);
+        // OpenAMS holds no identity, so the lane record is the whole of it.
+        // Where [openams_spoolman] writes lane_data, the store's writer rule
+        // refuses the save and the edit is withdrawn.
+        persist_user_record_locked(slot_index, info);
     }
-    if (override_store_) {
-        helix::ams::persist_staged_override(override_store_.get(), mutex_, overrides_, slot_index,
-                                            backend_log_tag(), "Override");
-    }
-    emit_event(EVENT_SLOT_CHANGED, std::to_string(slot_index));
+    emit_event(kEventSlotChanged, std::to_string(slot_index));
     return AmsErrorHelper::success();
 }
 
-AmsError AmsBackendOpenAms::sync_external_identity(int slot_index, const SlotInfo& info) {
+void AmsBackendOpenAms::query_component_status() {
+    if (!client_) {
+        return;
+    }
+    if (!spoolman_component_) {
+        component_probe_out_ = true;
+    }
+    auto token = lifetime_.token();
+    client_->send_jsonrpc(
+        "server.openams_spoolman.status", json::object(),
+        [this, token](const json& response) {
+            const json* result = json_util::find_member(response, "result");
+            json status = result ? *result : response;
+            token.defer("AmsBackendOpenAms::component_status",
+                        [this, status]() { adopt_component_status(status); });
+        },
+        [this, token](const MoonrakerError&) {
+            // No component: the records are per slot, read before this knew.
+            token.defer("AmsBackendOpenAms::no_component", [this]() {
+                if (component_probe_out_.exchange(false) && !spoolman_component_) {
+                    reread_lane_records();
+                    emit_event(EVENT_STATE_CHANGED);
+                }
+            });
+        },
+        0, /*silent=*/true);
+}
+
+void AmsBackendOpenAms::adopt_component_status(const json& status) {
+    const bool first = !spoolman_component_.exchange(true);
+    component_probe_out_ = false;
+    const json* bays = object_member(status, "bays");
+    std::vector<std::pair<int, std::string>> slots;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        SlotInfo* slot = system_info_.get_slot_global(slot_index);
-        if (!slot) {
+        for (const auto& unit : system_info_.units) {
+            for (int i = 0; i < unit.slot_count; ++i) {
+                const SlotInfo* slot = unit.get_slot(i);
+                if (slot) {
+                    slots.emplace_back(unit.first_slot_global_index + i,
+                                       unit.display_name + "-" + std::to_string(slot->slot_index));
+                }
+            }
+        }
+    }
+    for (const auto& [slot_index, key] : slots) {
+        const helix::ams::LaneId lane = lane_id(slot_index);
+        // Its lane_data is per tool, so nothing read from it describes a bay.
+        if (first) {
+            helix::ams::drop_lane_source(lane, helix::ams::ObservationSource::Record);
+        }
+        const json* bay = bays ? object_member(*bays, key.c_str()) : nullptr;
+        helix::ams::Observation firmware(helix::ams::ObservationSource::Firmware);
+        if (bay) {
+            if (const auto id = bay->find("spool_id");
+                id != bay->end() && id->is_number_integer() && id->get<int>() > 0) {
+                firmware.spoolman_id = id->get<int>();
+            }
+            if (const json* spool = object_member(*bay, "spool")) {
+                if (std::string m = string_member(*spool, "material"); !m.empty()) {
+                    firmware.material = std::move(m);
+                }
+                if (std::string v = string_member(*spool, "vendor"); !v.empty()) {
+                    firmware.brand = std::move(v);
+                }
+                const auto color = helix::ams::read_lane_color(string_member(*spool, "color_hex"));
+                if (color.kind == helix::ams::ColorReadingKind::Observed) {
+                    firmware.color_rgb = color.rgb;
+                }
+                if (const auto g = spool->find("remaining_g");
+                    g != spool->end() && g->is_number()) {
+                    firmware.remaining_weight_g = g->get<float>();
+                }
+                if (const auto g = helix::json_util::read_field<float>(*spool, "initial_g")) {
+                    firmware.total_weight_g = *g;
+                }
+            }
+        }
+        helix::ams::ingest(lane, firmware);
+        repaint_slot_from_lane(slot_index);
+    }
+    emit_event(EVENT_STATE_CHANGED);
+}
+
+std::string AmsBackendOpenAms::clear_spool_refusal(int /*slot_index*/) const {
+    return spoolman_component_ ? lv_tr("OpenAMS manages this spool's link") : std::string();
+}
+
+AmsError AmsBackendOpenAms::apply_edit_through_component(int slot_index, const SlotInfo& info) {
+    json params;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SlotInfo* slot = system_info_.get_slot_global(slot_index);
+        const AmsUnit* unit = nullptr;
+        for (const auto& u : system_info_.units) {
+            if (slot_index >= u.first_slot_global_index &&
+                slot_index < u.first_slot_global_index + u.slot_count) {
+                unit = &u;
+            }
+        }
+        if (!slot || !unit) {
             return AmsErrorHelper::invalid_slot(lane_noun(), slot_index,
                                                 system_info_.total_slots - 1);
         }
-        write_filament_fields(*slot, info);
+        // The component keeps a bay's spool in Spoolman and takes only what
+        // its edit endpoint names; anything else would have nowhere to live.
+        if (info.spool_name != slot->spool_name || info.color_name != slot->color_name ||
+            info.catalog_id != slot->catalog_id || info.spoolman_id != slot->spoolman_id) {
+            return AmsError(AmsResult::NOT_SUPPORTED,
+                            "openams_spoolman takes material, colour, vendor and weights only",
+                            lv_tr("OpenAMS keeps this spool in Spoolman, which takes only "
+                                  "material, color, brand and weight here"),
+                            lv_tr("Change the name or the linked spool in Spoolman."));
+        }
+        // The component names a unit by its devices key, which is the
+        // manager's unit name (display_name here; name is the numeric id).
+        params["unit"] = unit->display_name;
+        params["bay"] = slot->slot_index;
+        if (!info.material.empty() && info.material != slot->material) {
+            params["material"] = info.material;
+        }
+        if (helix::ams::is_declarable_color(info.color_rgb) && info.color_rgb != slot->color_rgb) {
+            params["color_hex"] = fmt::format("{:06x}", info.color_rgb & 0xFFFFFF);
+        }
+        if (!info.brand.empty() && info.brand != slot->brand) {
+            params["vendor"] = info.brand;
+        }
+        if (info.remaining_weight_g >= 0 && info.remaining_weight_g != slot->remaining_weight_g) {
+            params["remaining_weight"] = info.remaining_weight_g;
+        }
+        if (info.total_weight_g > 0 && info.total_weight_g != slot->total_weight_g) {
+            params["initial_weight"] = info.total_weight_g;
+        }
     }
-    emit_event(EVENT_SLOT_CHANGED, std::to_string(slot_index));
+    if (params.size() <= 2 || !client_) {
+        return AmsErrorHelper::success();
+    }
+    const helix::ams::LaneId lane = lane_id(slot_index);
+    auto token = lifetime_.token();
+    client_->send_jsonrpc(
+        "server.openams_spoolman.edit", params,
+        [this, token, lane](const json&) {
+            // The status notification the component sends with its answer is
+            // the echo. A field its spool summary does not restate (a weight
+            // it rounds, a vendor it normalises) is acknowledged by the answer.
+            token.defer("AmsBackendOpenAms::edit_accepted", [this, lane]() {
+                helix::ams::acknowledge_pending(lane);
+                query_component_status();
+            });
+        },
+        [this, token, lane, slot_index](const MoonrakerError& err) {
+            spdlog::warn("{} openams_spoolman refused the edit of slot {}: {}", backend_log_tag(),
+                         slot_index, err.message);
+            token.defer("AmsBackendOpenAms::edit_refused",
+                        [this, lane, slot_index, message = err.message]() {
+                            helix::ams::withdraw_pending(lane, message);
+                            repaint_slot_from_lane(slot_index);
+                            emit_event(kEventSlotChanged, std::to_string(slot_index));
+                        });
+        },
+        0, /*silent=*/true);
     return AmsErrorHelper::success();
 }
 
 void AmsBackendOpenAms::persist_slot_weight(int slot_index, float remaining_weight_g,
                                             float total_weight_g) {
-    const std::string tag = backend_log_tag();
-    std::lock_guard<std::mutex> lock(mutex_);
-    helix::ams::persist_override_weight(override_store_.get(), overrides_, slot_index,
-                                        remaining_weight_g, total_weight_g, tag);
+    if (!spoolman_component_) {
+        AmsSubscriptionBackend::persist_slot_weight(slot_index, remaining_weight_g, total_weight_g);
+    }
 }
 
 void AmsBackendOpenAms::persist_external_identity_impl(int slot_index,
                                                        const helix::ams::Observation& spoolman) {
-    const std::string tag = backend_log_tag();
-    std::lock_guard<std::mutex> lock(mutex_);
-    helix::ams::persist_override_external_identity(override_store_.get(), overrides_, slot_index,
-                                                   spoolman, tag);
+    if (!spoolman_component_) {
+        AmsSubscriptionBackend::persist_external_identity_impl(slot_index, spoolman);
+    }
 }
 
 void AmsBackendOpenAms::clear_slot_override(int slot_index) {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        clear_override_locked(slot_index, system_info_.get_slot_global(slot_index));
+    if (spoolman_component_) {
+        // Its lane_data is protected and the link is its own (the menu greys
+        // Clear with clear_spool_refusal()).
+        spdlog::info("{} Clear of slot {} skipped: openams_spoolman owns the link",
+                     backend_log_tag(), slot_index);
+        return;
     }
-    emit_event(EVENT_SLOT_CHANGED, std::to_string(slot_index));
+    AmsSubscriptionBackend::clear_slot_override(slot_index);
 }
-
 void AmsBackendOpenAms::clear_override_fields(SlotInfo& slot) const {
     AmsSubscriptionBackend::clear_override_fields(slot);
     slot.material.clear();
-    slot.color_rgb = AMS_DEFAULT_SLOT_COLOR;
+    slot.color_rgb = kAmsDefaultSlotColor;
     slot.multi_color_hexes.clear();
+    slot.color_mode.clear();
 }
 
 // ============================================================================
@@ -898,13 +1198,28 @@ AmsError AmsBackendOpenAms::can_set_tool_mapping(int /*tool_number*/, int /*slot
     return AmsErrorHelper::not_supported("OpenAMS tool mapping");
 }
 
-AmsError AmsBackendOpenAms::set_tool_mapping_impl(int tool_number, int slot_index) {
-    return can_set_tool_mapping(tool_number, slot_index);
+helix::FirmwareRouting AmsBackendOpenAms::firmware_default_routing() const {
+    return helix::FirmwareRouting::from_table(get_tool_mapping());
 }
 
-std::vector<int> AmsBackendOpenAms::get_tool_mapping() const {
+helix::printer::EndlessSpoolCapabilities AmsBackendOpenAms::get_endless_spool_capabilities() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return system_info_.tool_to_slot_map;
+    using namespace helix::printer;
+    // No groups reported yet (manager not ready, or API unsupported): the
+    // base defaults, Unsupported and nothing enabled.
+    if (!system_info_.endless_spool_groups_reported) {
+        return {};
+    }
+    return {.availability = EndlessSpoolAvailability::Available,
+            .enabled = system_info_.endless_spool_enabled ? EndlessSpoolEnabled::On
+                                                          : EndlessSpoolEnabled::Off,
+            .editability = EndlessSpoolEditability::ReadOnly,
+            .restriction = EndlessSpoolRestriction::FirmwareManaged};
+}
+
+helix::printer::EndlessSpoolConfig AmsBackendOpenAms::get_endless_spool_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return helix::printer::endless_spool_config_from_groups(system_info_.endless_spool_group_ids);
 }
 
 AmsError AmsBackendOpenAms::enable_bypass() {

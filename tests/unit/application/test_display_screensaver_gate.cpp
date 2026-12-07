@@ -1,11 +1,10 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#ifdef HELIX_ENABLE_SCREENSAVER
-
-#include "ui_update_queue.h"
+#if HELIX_ENABLE_SCREENSAVER
 
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "display_backend.h"
 #include "display_manager.h"
 #include "lvgl_test_fixture.h"
@@ -96,9 +95,7 @@ TEST_CASE_METHOD(
         printer_state.update_from_status(nlohmann::json{{"print_stats", {{"state", wire_state}}}});
         printer_state.print_state().set_print_start_state(helix::PrintStartPhase::IDLE, "", 0);
         process_lvgl(10);
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     };
 
     const helix::ui::SaverHost host = DisplayManager::screensaver_host(nullptr);

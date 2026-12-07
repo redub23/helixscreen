@@ -37,18 +37,25 @@
 // their portable, platform-free real .cpp files to app_srcs.txt instead. See
 // the report for details.
 
+#include "ui_calibration_routine_overlay.h"
 #include "ui_overlay_timelapse_install.h"
 #include "ui_overlay_timelapse_settings.h"
 #include "ui_overlay_timelapse_videos.h"
 #include "ui_panel_bed_mesh.h"
 #include "ui_panel_belt_tension.h"
+#include "ui_panel_calibration_pa.h"
 #include "ui_panel_calibration_pid.h"
 #include "ui_panel_calibration_tool_offset.h"
 #include "ui_panel_calibration_zoffset.h"
 #include "ui_panel_input_shaper.h"
+#include "ui_panel_motor_ripple.h"
 #include "ui_panel_screws_tilt.h"
+#include "ui_side_band.h"
+#include "ui_stepper_resonance_cal_modal.h"
 #include "ui_toast_manager.h"
+#include "ui_wizard_appearance.h"
 #include "ui_wizard_preferences.h"
+#include "ui_wizard_screen_power.h"
 
 #include "esp_attr.h"
 #include "esp_log.h"
@@ -60,20 +67,20 @@
 // Global-scope panel / overlay instance accessors (raw-storage references).
 // ===========================================================================
 
-// src/ui/ui_panel_bed_mesh.cpp (DEFINE_GLOBAL_PANEL)
+// src/ui/calibration/ui_panel_bed_mesh.cpp (DEFINE_GLOBAL_PANEL)
 BedMeshPanel& get_global_bed_mesh_panel() {
     alignas(BedMeshPanel) EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(BedMeshPanel)];
     return *reinterpret_cast<BedMeshPanel*>(storage);
 }
 
-// src/ui/ui_panel_calibration_pid.cpp
+// src/ui/calibration/ui_panel_calibration_pid.cpp
 PIDCalibrationPanel& get_global_pid_cal_panel() {
     alignas(PIDCalibrationPanel)
         EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(PIDCalibrationPanel)];
     return *reinterpret_cast<PIDCalibrationPanel*>(storage);
 }
 
-// src/ui/ui_overlay_timelapse_videos.cpp
+// src/ui/print/ui_overlay_timelapse_videos.cpp
 TimelapseVideosOverlay& get_global_timelapse_videos() {
     alignas(TimelapseVideosOverlay)
         EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(TimelapseVideosOverlay)];
@@ -84,11 +91,11 @@ TimelapseVideosOverlay& get_global_timelapse_videos() {
 // Global-scope free functions (no-op wiring).
 // ===========================================================================
 
-// src/ui/ui_overlay_timelapse_videos.cpp
-void init_global_timelapse_videos(IMoonrakerAPI*) {}
+// src/ui/print/ui_overlay_timelapse_videos.cpp
+void init_global_timelapse_videos(helix::IMoonrakerAPI*) {}
 void open_timelapse_videos() {}
 
-// src/ui/ui_overlay_timelapse_videos.cpp, helix::ui entry points. Kept code calls
+// src/ui/print/ui_overlay_timelapse_videos.cpp, helix::ui entry points. Kept code calls
 // both: ui_panel_history_list.cpp gates a row on the availability query and opens a
 // job's video from it. Returning false is what makes the row inert here.
 namespace helix::ui {
@@ -118,8 +125,10 @@ bool timelapse_viewer_available() {
 // nothing; install registers one event_cb for XML that is never created), so
 // the no-op bodies leave no binding unsatisfied.
 //
-// src/ui/ui_overlay_timelapse_install.cpp
-TimelapseInstallOverlay::TimelapseInstallOverlay(IMoonrakerAPI* api) : api_(api) {}
+// src/ui/print/ui_overlay_timelapse_install.cpp
+TimelapseInstallOverlay::TimelapseInstallOverlay(helix::IMoonrakerAPI* api) : api_(api) {}
+TimelapseInstallOverlay::~TimelapseInstallOverlay() = default;
+void TimelapseInstallOverlay::init_subjects() {}
 void TimelapseInstallOverlay::register_callbacks() {}
 lv_obj_t* TimelapseInstallOverlay::create(lv_obj_t*) {
     return nullptr;
@@ -132,11 +141,12 @@ TimelapseInstallOverlay& get_global_timelapse_install() {
     static TimelapseInstallOverlay overlay(nullptr);
     return overlay;
 }
-void init_global_timelapse_install(IMoonrakerAPI*) {}
+void init_global_timelapse_install(helix::IMoonrakerAPI*) {}
 void open_timelapse_install() {}
 
-// src/ui/ui_overlay_timelapse_settings.cpp
-TimelapseSettingsOverlay::TimelapseSettingsOverlay(IMoonrakerAPI* api) : api_(api) {}
+// src/ui/print/ui_overlay_timelapse_settings.cpp
+TimelapseSettingsOverlay::TimelapseSettingsOverlay(helix::IMoonrakerAPI* api) : api_(api) {}
+void TimelapseSettingsOverlay::init_subjects() {}
 void TimelapseSettingsOverlay::register_callbacks() {}
 lv_obj_t* TimelapseSettingsOverlay::create(lv_obj_t*) {
     return nullptr;
@@ -147,7 +157,7 @@ TimelapseSettingsOverlay& get_global_timelapse_settings() {
     static TimelapseSettingsOverlay overlay(nullptr);
     return overlay;
 }
-void init_global_timelapse_settings(IMoonrakerAPI*) {}
+void init_global_timelapse_settings(helix::IMoonrakerAPI*) {}
 void open_timelapse_settings() {}
 
 // src/printer/timelapse_state.cpp — the four subjects it registers are bound
@@ -161,10 +171,17 @@ TimelapseState& TimelapseState::instance() {
 }
 void TimelapseState::init_subjects(bool) {}
 void TimelapseState::reset() {}
+// Never set: discovery omits the plugin, so the timelapse frames gate never fires.
+void TimelapseState::record_print_as_hyperlapse(ITimelapseAPI&, lv_subject_t*,
+                                                const SubjectLifetime&) {}
+void TimelapseState::begin_print_without_timelapse(ITimelapseAPI&, lv_subject_t*,
+                                                   const SubjectLifetime&) {}
+void TimelapseState::start_ended_without_print() {}
+void TimelapseState::settle_mode_restore(ReportedPrintActivity) {}
 } // namespace helix
 
 // ===========================================================================
-// PIDCalibrationPanel member methods (src/ui/ui_panel_calibration_pid.cpp).
+// PIDCalibrationPanel member methods (src/ui/calibration/ui_panel_calibration_pid.cpp).
 // ===========================================================================
 
 void PIDCalibrationPanel::set_temp_control_panel(TemperatureService*) {}
@@ -178,20 +195,20 @@ void PIDCalibrationPanel::set_temp_control_panel(TemperatureService*) {}
 // MUST be global (not in namespace helix), or the mangled names won't match.
 // ===========================================================================
 
-// src/ui/ui_panel_input_shaper.cpp (DEFINE_GLOBAL_PANEL)
+// src/ui/calibration/ui_panel_input_shaper.cpp (DEFINE_GLOBAL_PANEL)
 InputShaperPanel& get_global_input_shaper_panel() {
     alignas(InputShaperPanel)
         EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(InputShaperPanel)];
     return *reinterpret_cast<InputShaperPanel*>(storage);
 }
 
-// src/ui/ui_panel_screws_tilt.cpp (DEFINE_GLOBAL_PANEL)
+// src/ui/calibration/ui_panel_screws_tilt.cpp (DEFINE_GLOBAL_PANEL)
 ScrewsTiltPanel& get_global_screws_tilt_panel() {
     alignas(ScrewsTiltPanel) EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(ScrewsTiltPanel)];
     return *reinterpret_cast<ScrewsTiltPanel*>(storage);
 }
 
-// src/ui/ui_panel_calibration_zoffset.cpp (DEFINE_GLOBAL_PANEL)
+// src/ui/calibration/ui_panel_calibration_zoffset.cpp (DEFINE_GLOBAL_PANEL)
 ZOffsetCalibrationPanel& get_global_zoffset_cal_panel() {
     alignas(ZOffsetCalibrationPanel)
         EXT_RAM_BSS_ATTR static unsigned char storage[sizeof(ZOffsetCalibrationPanel)];
@@ -207,39 +224,60 @@ static void esp32_staged_feature_row_cb(lv_event_t* /*e*/) {
     helix::ui::show_feature_unavailable_toast();
 }
 
-// src/ui/ui_panel_belt_tension.cpp
+// src/ui/calibration/ui_panel_belt_tension.cpp
 void init_belt_tension_row_handler() {
     lv_xml_register_event_cb(nullptr, "on_belt_tension_row_clicked", esp32_staged_feature_row_cb);
 }
 
-// src/ui/ui_panel_input_shaper.cpp
+// src/ui/calibration/ui_panel_input_shaper.cpp
 void init_input_shaper_row_handler() {
     lv_xml_register_event_cb(nullptr, "on_input_shaper_row_clicked", esp32_staged_feature_row_cb);
 }
 
-// src/ui/ui_panel_screws_tilt.cpp — the row shows only on printers with
+// src/ui/calibration/ui_panel_screws_tilt.cpp — the row shows only on printers with
 // screws_tilt_adjust (printer_has_screws_tilt), where a tap needs feedback.
 void init_screws_tilt_row_handler() {
     lv_xml_register_event_cb(nullptr, "on_screws_tilt_row_clicked", esp32_staged_feature_row_cb);
 }
 
-// src/ui/ui_panel_calibration_zoffset.cpp
+// src/ui/calibration/ui_panel_calibration_zoffset.cpp
 void init_zoffset_row_handler() {
     lv_xml_register_event_cb(nullptr, "on_zoffset_row_clicked", esp32_staged_feature_row_cb);
 }
 void init_zoffset_event_callbacks() {}
 
-// src/ui/ui_panel_calibration_tool_offset.cpp — same staged-row treatment: the
+// src/ui/calibration/ui_panel_calibration_tool_offset.cpp — same staged-row treatment: the
 // row's visibility already tracks a real capability (printer_has_tool_offset_cal
 // is written for real by the KEPT tool_offset_calibration::supported()), so on
 // hardware where it would show, the tap must still give feedback rather than
 // silently doing nothing.
 namespace helix::ui {
+// src/ui/calibration/ui_panel_motor_ripple.cpp — staged row: it tracks
+// printer_supports_ripple_check, written by the KEPT motor_ripple_view.
+void init_motor_ripple_row_handler() {
+    lv_xml_register_event_cb(nullptr, "on_motor_ripple_row_clicked", esp32_staged_feature_row_cb);
+}
+
 void init_tool_offset_row_handler() {
     lv_xml_register_event_cb(nullptr, "on_tool_offset_row_clicked", esp32_staged_feature_row_cb);
 }
 
-// src/ui/ui_panel_calibration_tool_offset.cpp (DEFINE_GLOBAL_PANEL) — the
+// src/ui/calibration/ui_stepper_resonance_cal_modal.cpp — same staged-row treatment: the
+// row tracks printer_has_stepper_resonance_cal, written by the KEPT
+// stepper_resonance_cal::resolve().
+void init_stepper_resonance_cal_row_handler() {
+    lv_xml_register_event_cb(nullptr, "on_stepper_resonance_cal_clicked",
+                             esp32_staged_feature_row_cb);
+}
+
+// src/ui/calibration/ui_calibration_routine_overlay.cpp: the same staged-row treatment.
+// The Calibration screen's routine tiles track cal_shown_<id>, written from the KEPT
+// calibration_routines table.
+void init_calibration_routine_handlers() {
+    lv_xml_register_event_cb(nullptr, "on_firmware_routine_clicked", esp32_staged_feature_row_cb);
+}
+
+// src/ui/calibration/ui_panel_calibration_tool_offset.cpp (DEFINE_GLOBAL_PANEL) — the
 // Controls-panel quick-access button (ui_panel_controls.cpp, KEPT) reaches
 // this the same way handle_calibration_zoffset() reaches
 // get_global_zoffset_cal_panel() above: only non-virtual access is safe on
@@ -251,27 +289,12 @@ ToolOffsetCalibrationPanel& get_global_tool_offset_cal_panel() {
 }
 } // namespace helix::ui
 
-// src/api/touch_calibration_wrapper.cpp is not in the cut, but the touch
-// calibration UI that drives it is (ui_touch_calibration_overlay.cpp,
-// touch_calibration_session.cpp). Both entry points below are the wrapper's
-// evdev-facing half: the raw reading only exists behind lv_evdev, and the ABS
-// range is what lv_evdev is programmed with. This board's touch driver is not
-// evdev, so there is no raw stage to read back and no range to store — the
-// degradation the header already specifies for a non-evdev backend.
+// src/platform/input/touch_calibration_wrapper.cpp is not in the cut. DisplayManager's
+// capture hook (display_manager.h, set_capture_active) still names its evdev range
+// latch, and DisplayManager's vtable references that override, so the symbol must exist.
+// This board's GT911 is not behind lv_evdev, so there is no range stage to hold still.
 namespace helix {
 
-// No evdev stage behind the pointer: report "no raw reading available", which
-// sends the calibration through its affine-only path.
-bool get_last_raw_touch(Point&) {
-    return false;
-}
-
-// Nothing consumes a stored range on this platform (load_touch_range() is only
-// called from the DRM/fbdev backends, both excluded), so persisting one would
-// write config nothing reads back.
-void save_touch_range(const TouchRangeSettings&) {}
-
-// No evdev range stage to hold still during a capture.
 void set_touch_capture_active(bool) {}
 
 // ===========================================================================
@@ -306,10 +329,97 @@ void MacroManager::remove_skips(SuccessCallback, ErrorCallback) {}
 
 } // namespace helix
 
-// The firmware runs no first-run wizard, so the registry's Preferences step
-// never runs; the accessor only has to resolve.
+// The firmware runs no first-run wizard, so the registry's Appearance, Screen & Power and
+// Preferences steps never run; the accessors only have to resolve.
 namespace helix::wizard {
+WizardAppearanceStep* get_wizard_appearance_step() {
+    return nullptr;
+}
 WizardPreferencesStep* get_wizard_preferences_step() {
     return nullptr;
 }
+WizardScreenPowerStep* get_wizard_screen_power_step() {
+    return nullptr;
+}
 } // namespace helix::wizard
+
+// The firmware cannot build these panels, so no owned calibration heat exists at shutdown.
+void BedMeshPanel::before_disconnect() {}
+void ZOffsetCalibrationPanel::before_disconnect() {}
+namespace helix::ui {
+void PACalibrationPanel::before_disconnect() {}
+} // namespace helix::ui
+
+// ===========================================================================
+// The ultrawide side band (HELIX_HAS_SIDE_BAND=0): the K-Touch panel is never
+// ultrawide. Controls, Filament, Motion and the AMS panels keep their calls;
+// here the band never shows, take_open_request() says nothing is hosted so
+// every overlay opens with its own tree, and the hosts' two subjects still
+// register at 0 for the XML that binds them.
+// ===========================================================================
+#if !HELIX_HAS_SIDE_BAND
+namespace helix::ui {
+bool side_band_shows(SideBandContent, bool, bool) {
+    return false;
+}
+std::unique_ptr<SideBandGuest> make_motion_side_band_guest() {
+    return nullptr;
+}
+std::unique_ptr<SideBandGuest> make_ams_side_band_guest() {
+    return nullptr;
+}
+SideBand::SideBand(SideBandContent content, std::unique_ptr<SideBandGuest> guest,
+                   const char* subject_name, const char* hosted_subject_name)
+    : content_(content), guest_(std::move(guest)), subject_name_(subject_name),
+      hosted_subject_name_(hosted_subject_name) {}
+SideBand::~SideBand() = default;
+void SideBand::init_subjects() {
+    if (subjects_initialized_) {
+        return;
+    }
+    UI_MANAGED_SUBJECT_INT(shows_subject_, 0, subject_name_, subjects_);
+    UI_MANAGED_SUBJECT_INT(hosted_subject_, 0, hosted_subject_name_, subjects_);
+    subjects_initialized_ = true;
+}
+void SideBand::deinit_subjects() {
+    if (!subjects_initialized_) {
+        return;
+    }
+    subjects_.deinit_all();
+    subjects_initialized_ = false;
+}
+void SideBand::bind(lv_obj_t*) {}
+void SideBand::on_host_activate() {}
+void SideBand::on_host_deactivate(DeactivateReason) {}
+bool SideBand::uses_full_width() const {
+    return false;
+}
+void SideBand::refresh() {}
+bool SideBand::take_open_request(SideBandContent) {
+    return false;
+}
+void SideBand::notify_released(SideBandContent) {}
+} // namespace helix::ui
+#endif // !HELIX_HAS_SIDE_BAND
+
+#if !HELIX_HAS_GCODE_VIEWER
+#include "ui_gcode_viewer.h"
+namespace helix::ui {
+bool gcode_viewer_park_handoff(lv_obj_t*, const std::string&, const std::string&) {
+    return false;
+}
+bool gcode_viewer_park_file_handoff(const std::string&, const std::string&) {
+    return false;
+}
+bool gcode_viewer_has_handoff() {
+    return false;
+}
+bool gcode_viewer_has_handoff_for(const std::string&) {
+    return false;
+}
+bool gcode_viewer_adopt_handoff(lv_obj_t*, const std::string&, std::string*) {
+    return false;
+}
+void gcode_viewer_discard_handoff() {}
+} // namespace helix::ui
+#endif // !HELIX_HAS_GCODE_VIEWER

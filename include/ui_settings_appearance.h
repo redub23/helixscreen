@@ -16,8 +16,9 @@
 
 #pragma once
 
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 #include "subject_managed_panel.h"
 #include "theme_loader.h"
 
@@ -25,6 +26,10 @@
 #include <vector>
 
 namespace helix::settings {
+
+/// Dark mode as the Appearance page's toggle sets it: stored, and the active
+/// theme re-applied in that mode. Main thread.
+void apply_dark_mode(bool enabled);
 
 class AppearanceSettingsOverlay : public OverlayBase {
   public:
@@ -34,10 +39,12 @@ class AppearanceSettingsOverlay : public OverlayBase {
     const char* xml_component() const override {
         return "settings_appearance_overlay";
     }
+    bool destroy_on_close() const override {
+        return true;
+    }
 
     void init_subjects() override;
     void register_callbacks() override;
-    void on_activate() override;
 
     //
     // === Theme explorer (called from the callback table) ===
@@ -62,17 +69,17 @@ class AppearanceSettingsOverlay : public OverlayBase {
     void apply_preview_palette_to_screen_popups();
 
   private:
-    void init_toolhead_style_dropdown();
-    void init_gcode_mode_dropdown();
     void init_theme_preset_dropdown(lv_obj_t* root);
 
     /// Theme Explorer overlay (primary - for browsing and selecting themes)
-    lv_obj_t* theme_explorer_overlay_{nullptr};
+    helix::ui::WidgetRef theme_explorer_overlay_;
 
     /// Tracks original theme index for Apply button state
     int original_theme_index_{-1};
     /// Snapshot of active theme when explorer opens (for revert on close)
     helix::ThemeData original_theme_;
+    /// Dark mode when the explorer opened; previews flip the live flag.
+    bool original_is_dark_{true};
     /// Current preview dark mode state
     bool preview_is_dark_{true};
     /// Cached theme list (populated when explorer opens, avoids re-parsing on every toggle)
@@ -83,7 +90,10 @@ class AppearanceSettingsOverlay : public OverlayBase {
     SubjectManager subjects_;
 
     /// Subject for theme Apply button disabled state (1=disabled, 0=enabled)
-    lv_subject_t theme_apply_disabled_subject_{};
+    helix::Subject theme_apply_disabled_subject_{};
+    /// 1 once a theme has been picked in the open explorer: its dark mode row
+    /// then shows even while the active theme has a single mode.
+    helix::Subject theme_explorer_picked_subject_{};
 };
 
 inline AppearanceSettingsOverlay& get_appearance_settings_overlay() {

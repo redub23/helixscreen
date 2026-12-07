@@ -8,20 +8,22 @@
  * @threading Public setters called from WebSocket; internal setters run on main thread
  * @gotchas Static string buffers; init subjects before XML; temps in decidegrees
  *
- * @see moonraker_client.cpp, ui_update_queue.h
+ * @see moonraker_client.cpp, core/update_queue.h
  */
 
 #include "printer_state.h"
-
-#include "ui_update_queue.h"
 
 #include "app_globals.h"
 #include "capability_overrides.h"
 #include "chamber_heater_assignment.h"
 #include "connection_state.h" // For ConnectionState enum
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
 #include "device_display_name.h"
+#include "enclosure_top.h"
 #include "hardware_validator.h"
-#include "i_moonraker_client.h" // for helix::CACHED_SNAPSHOT_MARKER
+#include "i_moonraker_client.h" // for helix::kCachedSnapshotMarker
 #include "json_utils.h"
 #include "lvgl.h"
 #include "lvgl/src/display/lv_display_private.h" // For rendering_in_progress check
@@ -30,11 +32,12 @@
 #include "plr_backend.h"
 #include "pre_print_preferences.h"
 #include "printer_cache_registry.h"
+#include "printer_discovery.h"
 #include "probe_sensor_manager.h"
 #include "runtime_config.h"
 #include "settings_manager.h"
-#include "static_subject_registry.h"
 #include "system/crash_handler.h"
+#include "timelapse_state.h"
 #include "unit_conversions.h"
 #include "z_offset_persistence.h"
 
@@ -87,7 +90,7 @@ const char* print_job_state_to_string(PrintJobState state) {
     case PrintJobState::COMPLETE:
         return "Complete";
     case PrintJobState::CANCELLED:
-        return "Cancelled";
+        return "Canceled";
     case PrintJobState::ERROR:
         return "Error";
     default:
@@ -104,27 +107,32 @@ using namespace helix;
 // ============================================================================
 
 PrinterState::PrinterState() {
-    // Load user-configured capability overrides from settings.json
     capability_overrides_.load_from_config();
+    capability_overrides_.bind_hardware(discovery_);
+    plugin_status_state_.set_locality_source(
+        [this] { return moonraker_locality() == helix::MoonrakerLocality::Local; });
 }
 
 PrinterState::~PrinterState() {
     // Backstop for the path that skips deinit_subjects() entirely: the subjects
     // are members, so they die with this object even though nothing called
-    // lv_subject_deinit() on them. Any ObserverGuard still holding one would
+    // reset() on them. Any ObserverGuard still holding one would
     // otherwise reset() against freed storage. Flipping costs nothing when
     // deinit_subjects() already ran — that installed a fresh token, and flipping
     // it just tells holders registered since then that the state is gone too.
     // Plain flip, no renewal: a dying object has no successor generation.
     subjects_.mark_subjects_dead();
-    unregister_static_deinit();
+    unregister_registry_callbacks();
 }
 
-void PrinterState::unregister_static_deinit() {
-    // The registered callback captures `this`; a per-test instance would leave it
-    // dangling in the process-wide registry.
+void PrinterState::unregister_registry_callbacks() {
+    // Both registered callbacks capture `this`; a per-test instance would leave them
+    // dangling in the process-wide registries.
     if (!StaticSubjectRegistry::is_destroyed()) {
-        StaticSubjectRegistry::instance().unregister("PrinterState");
+        StaticSubjectRegistry::instance().unregister("PrinterState", this);
+    }
+    if (!helix::PrinterCacheRegistry::is_destroyed()) {
+        helix::PrinterCacheRegistry::instance().unregister("PrinterState", this);
     }
 }
 
@@ -136,7 +144,7 @@ void PrinterState::deinit_subjects() {
     }
 
     spdlog::trace("[PrinterState] deinit_subjects: Deinitializing all subjects");
-    unregister_static_deinit();
+    unregister_registry_callbacks();
 
     // Expire any setter callbacks still queued on the UpdateQueue. They capture
     // `this` and touch the subjects torn down below (directly or through
@@ -144,18 +152,13 @@ void PrinterState::deinit_subjects() {
     // observer list (#1165, #1146).
     async_lifetime_.invalidate();
 
-    // Drop the per-printer cache invalidator registered by init_subjects(). It captures
-    // `this`, and the registry outlives non-singleton instances (test fixtures own their
-    // own PrinterState), so leaving it registered would hold a callback over freed memory.
-    helix::PrinterCacheRegistry::instance().unregister("PrinterState");
-
     // Signal death of EVERY subject below BEFORE anything is torn down. The
     // umbrella contract: this token covers the per-domain components too, whose
     // subjects die in the cascade below — BEFORE this manager's own
     // deinit_all() runs — so the flip cannot wait for it. Observers held by
     // objects that outlive this call — process-lifetime panel singletons, most
     // of all — check this token in ObserverGuard::reset() and skip
-    // lv_observer_remove() on observer nodes that lv_subject_deinit() is about
+    // lv_observer_delete() on observer nodes that reset() is about
     // to free. Flipping the bool (rather than only dropping the shared_ptr) is
     // what makes it work when a holder still has a copy. The later
     // subjects_.deinit_all() flips again; that lands on the renewed token,
@@ -172,16 +175,52 @@ void PrinterState::deinit_subjects() {
     calibration_state_.deinit_subjects();
     hardware_validation_state_.deinit_subjects();
     composite_visibility_state_.deinit_subjects();
+    chamber_air_state_.deinit_subjects();
     network_state_.deinit_subjects();
     versions_state_.deinit_subjects();
     excluded_objects_state_.deinit_subjects();
     profile_state_.deinit_subjects();
 
     // Deinit PrinterState's own subjects (multi-printer)
-    lv_subject_deinit(&active_printer_name_);
+    active_printer_name_.reset();
     subjects_.deinit_all();
 
     subjects_initialized_ = false;
+    clear_printer_data();
+}
+
+void PrinterState::clear_printer_data() {
+    fan_state_.set_tachometers({});
+    temperature_state_.set_chamber_sensor_name("");
+    temperature_state_.set_chamber_heater_name("");
+    temperature_state_.set_chamber_cooling_fan_name("");
+
+    excluded_objects_state_.clear_data();
+    motion_state_.clear_data();
+    capabilities_state_.clear_data();
+    calibration_state_.clear_data();
+    hardware_validation_state_.clear_data();
+    composite_visibility_state_.clear_data();
+    network_state_.clear_data();
+    print_domain_.clear_data();
+    versions_state_.clear_data();
+    plugin_status_state_.clear_data();
+    profile_state_.clear_data();
+
+    auto_detected_bed_moves_ = false;
+    macro_option_count_ = 0;
+    hidden_option_ids_.clear();
+    skip_gates_ = {};
+    is_paused_ = false;
+    last_kinematics_.clear();
+    discovery_ = helix::PrinterDiscovery();
+    network_state_.reset_klippy_state_freshness();
+
+    // The probe type override is the printer's, read from its database entry by
+    // set_printer_type_internal(). It is forgotten with the printer: the next
+    // printer's probe starts as STANDARD even when its own type is never set.
+    helix::sensors::ProbeSensorManager::instance().set_probe_type_override(
+        helix::sensors::ProbeSensorType::STANDARD);
 }
 
 void PrinterState::init_subjects(bool register_xml) {
@@ -205,22 +244,20 @@ void PrinterState::init_subjects(bool register_xml) {
 
     spdlog::trace("[PrinterState] Initializing subjects (register_xml={})", register_xml);
 
-    // Initialize temperature state component (extruder and bed temperatures)
     temperature_state_.init_subjects(register_xml);
 
-    // Initialize motion state component (position, speed/flow, z-offset)
     motion_state_.init_subjects(register_xml);
 
-    // Initialize fan state component (fan speed, multi-fan tracking)
     fan_state_.init_subjects(register_xml);
 
-    // Initialize print state component (progress, state, timing, layers, print start)
     print_domain_.init_subjects(register_xml);
 
     // Initialize capabilities state component (hardware capabilities, feature availability)
     capabilities_state_.init_subjects(register_xml);
 
-    // Initialize network state component (connection, klippy, nav buttons)
+    // Initialize network state component (connection, klippy, nav buttons).
+    // The locality verdict starts where its subject does.
+    moonraker_locality_.store(static_cast<int>(helix::MoonrakerLocality::Unknown));
     network_state_.init_subjects(register_xml);
 
     // Excluded objects state component (excluded_objects_version, excluded_objects set)
@@ -237,6 +274,7 @@ void PrinterState::init_subjects(bool register_xml) {
 
     // has_any_preprint_options aggregate (per-op can_show_* subjects retired)
     composite_visibility_state_.init_subjects(register_xml);
+    chamber_air_state_.init_subjects(register_xml);
 
     // Version subjects (for About section) - delegated to versions_state_ component
     versions_state_.init_subjects(register_xml);
@@ -254,8 +292,10 @@ void PrinterState::init_subjects(bool register_xml) {
     subjects_initialized_ = true;
 
     // Self-register cleanup — ensures deinit runs before lv_deinit()
-    StaticSubjectRegistry::instance().register_deinit("PrinterState",
-                                                      [this]() { deinit_subjects(); });
+    // Keyed by `this` as well as the name, like the cache invalidator below.
+    StaticSubjectRegistry::instance().register_deinit(
+        "PrinterState", [this]() { deinit_subjects(); }, StaticSubjectRegistry::Lifetime::Printer,
+        this);
 
     // Self-register per-printer cache invalidation. This object outlives every printer
     // switch, so anything cached from Config::df() or from the previous printer's status
@@ -265,14 +305,20 @@ void PrinterState::init_subjects(bool register_xml) {
     //  - exclude_object state is only refreshed by update_from_status() when the new
     //    printer reports an "exclude_object" object, so switching to a printer without
     //    [exclude_object] configured would keep the previous printer's objects on screen.
-    helix::PrinterCacheRegistry::instance().register_invalidator("PrinterState", [this]() {
-        // Only the override map is refreshed. The effective capability subjects are
-        // re-derived from set_hardware(discovery_, capability_overrides_) when the new
-        // printer's discovery lands; deriving them here would pair the new printer's
-        // overrides with the OLD printer's still-cached discovery_.
-        capability_overrides_.load_from_config();
-        excluded_objects_state_.clear_objects();
-    });
+    // Keyed by `this` as well as the name: a test's own PrinterState must neither replace
+    // the global instance's entry nor take it away when it dies.
+    helix::PrinterCacheRegistry::instance().register_invalidator(
+        "PrinterState",
+        [this]() {
+            // Only the override map is refreshed. The effective capability subjects are
+            // re-derived from set_hardware(discovery_, capability_overrides_) when the new
+            // printer's discovery lands; deriving them here would pair the new printer's
+            // overrides with the OLD printer's still-cached discovery_.
+            capability_overrides_.load_from_config();
+            excluded_objects_state_.clear_objects();
+            print_domain_.set_excluded_work_share(0.0);
+        },
+        this);
 
     spdlog::trace("[PrinterState] Subjects initialized and registered successfully");
 }
@@ -291,9 +337,17 @@ std::optional<StatusFrame> helix::parse_status_notification(const json& notifica
         frame.eventtime = (*params)[1].get<double>();
     }
     frame.from_cached_snapshot =
-        helix::json_util::safe_bool(notification, helix::CACHED_SNAPSHOT_MARKER);
-    frame.whole_objects = helix::json_util::safe_bool(notification, helix::WHOLE_OBJECTS_MARKER);
+        helix::json_util::safe_bool(notification, helix::kCachedSnapshotMarker);
+    frame.whole_objects = helix::json_util::safe_bool(notification, helix::kWholeObjectsMarker);
     return frame;
+}
+
+void PrinterState::apply_klippy_status(const json& webhooks, double eventtime,
+                                       bool from_cached_snapshot,
+                                       std::optional<uint64_t> frame_epoch) {
+    if (network_state_.apply_webhooks(webhooks, eventtime, from_cached_snapshot, frame_epoch)) {
+        calibration_state_.reset_klippy_volatile();
+    }
 }
 
 void PrinterState::update_from_status(const json& state, double eventtime,
@@ -330,6 +384,13 @@ void PrinterState::update_from_status(const json& state, double eventtime,
     merge_firmware_option_defaults(
         helix::preprint_prefs::read_persisted_defaults(discovery_, state));
 
+    // A removable enclosure top can come and go while connected; a frame that
+    // does not mention it keeps the last report.
+    if (auto fitted = helix::enclosure_top::fitted_from_status(discovery_, state)) {
+        capabilities_state_.set_enclosure_top_fitted(*fitted);
+    }
+    chamber_air_state_.apply(helix::chamber_air::read_status(discovery_, state));
+
     // Delegate print updates to print state component
     print_domain_.update_from_status(state, whole_objects);
 
@@ -344,17 +405,14 @@ void PrinterState::update_from_status(const json& state, double eventtime,
 
     // Extract kinematics type (determines if bed moves on Z or gantry moves)
     // This is not part of motion_state_ as it affects printer_bed_moves_ subject
-    if (state.contains("toolhead")) {
-        const auto& toolhead = state["toolhead"];
-        if (toolhead.contains("kinematics") && toolhead["kinematics"].is_string()) {
-            std::string kin = toolhead["kinematics"].get<std::string>();
-            set_kinematics(kin);
+    if (const auto* toolhead = json_util::find_member(state, "toolhead")) {
+        if (const auto kin = json_util::read_field<std::string>(*toolhead, "kinematics")) {
+            set_kinematics(*kin);
         }
 
         // Track active extruder from toolhead (for tool changers and multi-extruder setups)
-        if (toolhead.contains("extruder") && toolhead["extruder"].is_string()) {
-            std::string active_ext = toolhead["extruder"].get<std::string>();
-            temperature_state_.set_active_extruder(active_ext);
+        if (const auto active_ext = json_util::read_field<std::string>(*toolhead, "extruder")) {
+            temperature_state_.set_active_extruder(*active_ext);
         }
     }
 
@@ -362,20 +420,16 @@ void PrinterState::update_from_status(const json& state, double eventtime,
     fan_state_.update_from_status(state);
 
     excluded_objects_state_.update_from_status(state);
+    print_domain_.set_excluded_work_share(excluded_objects_state_.excluded_work_share());
 
     // Klippy state from webhooks (shutdown/error detection), gated on freshness.
     if (auto it = state.find("webhooks"); it != state.end()) {
-        if (network_state_.apply_webhooks(*it, eventtime, from_cached_snapshot, frame_epoch)) {
-            calibration_state_.reset_klippy_volatile();
-        }
+        apply_klippy_status(*it, eventtime, from_cached_snapshot, frame_epoch);
     }
 
     // Track Klipper pause_resume.is_paused (PAUSE/RESUME gcode state)
-    if (state.contains("pause_resume")) {
-        const auto& pr = state["pause_resume"];
-        if (pr.contains("is_paused") && pr["is_paused"].is_boolean()) {
-            is_paused_ = pr["is_paused"].get<bool>();
-        }
+    if (const auto* pr = json_util::find_member(state, "pause_resume")) {
+        is_paused_ = json_util::read_field<bool>(*pr, "is_paused").value_or(is_paused_);
     }
 
     // Delegate calibration updates (manual probe, motor state, firmware retraction)
@@ -407,9 +461,22 @@ void PrinterState::set_printer_connection_state(int state, const char* message) 
 }
 
 void PrinterState::set_moonraker_is_remote(bool remote) {
+    const auto locality =
+        remote ? helix::MoonrakerLocality::Remote : helix::MoonrakerLocality::Local;
+    moonraker_locality_.store(static_cast<int>(locality));
     // Thread-safe wrapper: defer LVGL subject updates to main thread
-    async_lifetime_.defer("PrinterState::set_moonraker_is_remote", [this, remote]() {
+    async_lifetime_.defer("PrinterState::set_moonraker_is_remote", [this, remote, locality]() {
         network_state_.set_moonraker_is_remote_internal(remote);
+        network_state_.set_moonraker_locality_internal(locality);
+        plugin_status_state_.on_locality_changed();
+    });
+}
+
+void PrinterState::clear_moonraker_locality() {
+    moonraker_locality_.store(static_cast<int>(helix::MoonrakerLocality::Unknown));
+    async_lifetime_.defer("PrinterState::clear_moonraker_locality", [this]() {
+        network_state_.set_moonraker_locality_internal(helix::MoonrakerLocality::Unknown);
+        plugin_status_state_.on_locality_changed();
     });
 }
 
@@ -432,16 +499,20 @@ void PrinterState::set_klippy_state_sync(KlippyState state) {
     set_klippy_state_internal(state);
 }
 
-void PrinterState::set_klippy_state_if_unseeded(KlippyState state) {
+void PrinterState::set_klippy_state_if_unseeded(KlippyState state,
+                                                const std::string& state_message) {
     // Deferred so the "has anything live landed?" check runs on the main thread,
     // in the same serialized order as the webhooks parse. Checking on the caller's
     // thread would race: a live frame could land between the check and the apply,
     // and printer.info's older answer would win anyway.
     async_lifetime_.defer("PrinterState::set_klippy_state_if_unseeded",
-                          [this, state]() { set_klippy_state_if_unseeded_internal(state); });
+                          [this, state, state_message]() {
+                              set_klippy_state_if_unseeded_internal(state, state_message);
+                          });
 }
 
-void PrinterState::set_klippy_state_if_unseeded_internal(KlippyState state) {
+void PrinterState::set_klippy_state_if_unseeded_internal(KlippyState state,
+                                                         const std::string& state_message) {
     if (network_state_.klippy_state_from_live()) {
         spdlog::debug("[PrinterState] Ignoring printer.info klippy state {} — a live state "
                       "has already been applied",
@@ -453,6 +524,9 @@ void PrinterState::set_klippy_state_if_unseeded_internal(KlippyState state) {
     // subscription snapshot that follows it on the same connection is strictly
     // newer, so it must still be allowed to correct this value.
     set_klippy_state_internal(state);
+    if (!state_message.empty()) {
+        network_state_.set_klippy_state_message(state_message, state);
+    }
 }
 
 void PrinterState::set_klippy_state_internal(KlippyState state) {
@@ -478,13 +552,30 @@ void PrinterState::update_nav_buttons_enabled() {
     network_state_.update_nav_buttons_enabled();
 }
 
+void PrinterState::set_led_override(OverrideState state) {
+    capability_overrides_.set_override(capability::LED, state);
+    if (!capability_overrides_.save_override_to_config(capability::LED)) {
+        spdlog::warn("[PrinterState] Could not save the led capability override");
+    }
+    capabilities_state_.set_led(discovery_, capability_overrides_);
+    spdlog::info("[PrinterState] led capability set to {}",
+                 CapabilityOverrides::state_to_string(state));
+}
+
+void PrinterState::apply_stepper_travel(const helix::StepperTravel& travel) {
+    BuildVolume volume = discovery_.build_volume();
+    travel.apply_to(volume);
+    discovery_.set_build_volume(volume);
+    spdlog::debug("[PrinterState] Build volume from stepper config: X[{:.0f},{:.0f}] "
+                  "Y[{:.0f},{:.0f}] Z[0,{:.0f}]",
+                  volume.x_min, volume.x_max, volume.y_min, volume.y_max, volume.z_max);
+}
+
 void PrinterState::set_hardware(helix::PrinterDiscovery hardware) {
     // Called directly from the main LVGL thread (hardware discovery callback).
     // No deferral needed — the caller is already inside a queue_update callback.
-    // Taken by value so we own a stable copy — the caller's source may alias
-    // api->hardware_ which can be written by other queued callbacks (#799).
-    static int s_set_hardware_n = 0;
-    long sh_n = static_cast<long>(++s_set_hardware_n);
+    // Taken by value so we own a stable copy: the caller's source may be discovery_
+    // itself, read through get_discovery() or IMoonrakerAPI::hardware() (#799).
     crash_handler::breadcrumb::note("disc", "sh_entry",
                                     static_cast<long>(hardware.macros().size()));
 
@@ -495,21 +586,32 @@ void PrinterState::set_hardware(helix::PrinterDiscovery hardware) {
     crash_handler::breadcrumb::note("disc", "sh_moved",
                                     static_cast<long>(discovery_.macros().size()));
 
-    // Pass auto-detected hardware to the override layer
-    crash_handler::breadcrumb::note("disc", "pre_co_set", sh_n);
-    capability_overrides_.set_hardware(discovery_);
-    crash_handler::breadcrumb::note("disc", "post_co_set", sh_n);
-
     // Delegate capability subject updates to capabilities_state_ component
     capabilities_state_.set_hardware(discovery_, capability_overrides_);
+    // Per-head Z offset storage changes what the tune hint can promise, and the
+    // probe, stepper_z's endstop and the kinematics pick the calibration
+    // strategy. A type resolved before this snapshot (the saved type at
+    // startup) is re-resolved against it.
+    profile_state_.set_z_offset_per_head(
+        helix::zoffset::firmware_applies_z_offset_per_head(discovery_));
+    profile_state_.set_z_homing(discovery_.z_position_endstop().has_value(),
+                                discovery_.kinematics());
+    if (!profile_state_.printer_type().empty()) {
+        set_printer_type_internal(profile_state_.printer_type());
+    }
+    chamber_air_state_.set_hardware(discovery_);
+    versions_state_.set_firmware_name_internal(discovery_.firmware_name());
+    print_domain_.set_layer_pause_state_object(helix::layer_pause::state_object(discovery_));
 
     // PLR resume-macro capability comes from the same snapshot, ahead of the
     // initial status dispatch that carries the interrupted flag; the offer
     // decision reads both, so the capability must land first.
     print_domain_.set_plr_resume_macro_present(helix::plr_resume_macro_present(discovery_));
+    print_domain_.set_plr_saved_file_gates_offer(helix::plr_saved_file_gates_offer(discovery_));
 
     // Fold the helper-macro install status in with the same snapshot.
     plugin_status_state_.set_helix_macros_base_status(MacroManager::evaluate_status(discovery_));
+    plugin_status_state_.set_signal_macro_scan(discovery_.signal_macro_scan());
 
     // Stored option settings belong to the machine that reported them. New
     // hardware starts from none: a self-storing firmware reports its own in the
@@ -578,10 +680,20 @@ void PrinterState::set_timelapse_available(bool available) {
     // Resynthesize the option set (timelapse is appended dynamically when
     // available) and recompute aggregate visibility — both must run on the
     // main thread.
-    async_lifetime_.defer("PrinterState::set_timelapse_available", [this]() {
+    async_lifetime_.defer("PrinterState::set_timelapse_available", [this, available]() {
+        // A plugin that went away takes its setting with it; the next printer's
+        // discovery seeds its own.
+        if (!available) {
+            profile_state_.set_timelapse_default_enabled(false);
+            composite_visibility_state_.set_timelapse_enabled(false);
+        }
         apply_dynamic_options();
         update_gcode_modification_visibility();
     });
+}
+
+void PrinterState::set_timelapse_mode(const std::string& mode) {
+    TimelapseState::instance().set_mode(mode);
 }
 
 void PrinterState::set_timelapse_default_enabled(bool enabled) {
@@ -590,6 +702,7 @@ void PrinterState::set_timelapse_default_enabled(bool enabled) {
     // resynthesis must run on the main thread (#1094).
     async_lifetime_.defer("PrinterState::set_timelapse_default_enabled", [this, enabled]() {
         profile_state_.set_timelapse_default_enabled(enabled);
+        composite_visibility_state_.set_timelapse_enabled(enabled);
         apply_dynamic_options();
         update_gcode_modification_visibility();
     });
@@ -616,7 +729,7 @@ void PrinterState::merge_firmware_option_defaults(std::map<std::string, bool> de
 }
 
 void PrinterState::set_helix_plugin_installed(bool installed) {
-    // Thread-safe: Use ui_queue_update to update LVGL subject from any thread
+    // Thread-safe: Use queue_update to update LVGL subject from any thread
     // We handle the async dispatch here because we need to update composite subjects after
     async_lifetime_.defer("PrinterState::set_helix_plugin_installed", [this, installed]() {
         plugin_status_state_.set_installed(installed);
@@ -626,17 +739,58 @@ void PrinterState::set_helix_plugin_installed(bool installed) {
     });
 }
 
+void PrinterState::set_helix_plugin_link_dir(const std::string& dir) {
+    async_lifetime_.defer("PrinterState::set_helix_plugin_link_dir",
+                          [this, dir]() { plugin_status_state_.set_link_dir(dir); });
+}
+
+void PrinterState::set_helix_plugin_version(const std::string& version) {
+    async_lifetime_.defer("PrinterState::set_helix_plugin_version",
+                          [this, version]() { plugin_status_state_.set_version(version); });
+}
+
+void PrinterState::set_helix_plugin_disabled(bool disabled) {
+    async_lifetime_.defer("PrinterState::set_helix_plugin_disabled",
+                          [this, disabled]() { plugin_status_state_.set_disabled(disabled); });
+}
+
+void PrinterState::set_helix_plugin_features(helix::PluginFeatureMap features,
+                                             helix::FeatureAnnounce announce) {
+    async_lifetime_.defer("PrinterState::set_helix_plugin_features",
+                          [this, features = std::move(features), announce]() mutable {
+                              plugin_status_state_.set_features(std::move(features), announce);
+                          });
+}
+
+void PrinterState::set_signal_migration_report(helix::signal_macros::SignalMigrationReport report) {
+    async_lifetime_.defer("PrinterState::set_signal_migration_report", [this, report]() {
+        plugin_status_state_.set_signal_migration_report(report);
+    });
+}
+
 void PrinterState::set_macro_option_count(size_t count) {
     macro_option_count_ = count;
     update_gcode_modification_visibility();
 }
 
+void PrinterState::set_hidden_option_ids(std::set<std::string> ids) {
+    hidden_option_ids_ = std::move(ids);
+}
+
 void PrinterState::update_gcode_modification_visibility() {
-    // Delegate to composite visibility component
+    // The card shows for rows that render: a declared option the detail view
+    // leaves out, or one whose required macro is missing, draws nothing.
+    size_t rendered_rows = 0;
+    for (const PrePrintOption& opt : profile_state_.pre_print_option_set().options) {
+        if (hidden_option_ids_.count(opt.id) == 0 && !is_macro_gate_closed(opt)) {
+            ++rendered_rows;
+        }
+    }
     bool plugin = plugin_status_state_.service_has_helix_plugin();
-    composite_visibility_state_.update_visibility(
-        plugin, capabilities_state_, profile_state_.pre_print_option_set().options.size(),
-        macro_option_count_);
+    composite_visibility_state_.update_visibility(plugin, capabilities_state_, rendered_rows,
+                                                  macro_option_count_);
+    composite_visibility_state_.set_timelapse_owner(
+        timelapse_owner(profile_state_.firmware_owns_timelapse(), timelapse_available()));
 }
 
 bool PrinterState::is_blocking_operation_active() {
@@ -656,7 +810,7 @@ bool PrinterState::is_blocking_operation_active() {
     //
     // Debounced, not the raw subject: the flag is equally true for a one-shot
     // housekeeping macro, and a printer with delayed_gcode loops would otherwise
-    // refuse a jog for ~7% of its idle life (bundle L53W5PKG).
+    // refuse a jog for ~7% of its idle life.
     if (!calibration_state_.idle_timeout_busy().blocking()) {
         return false;
     }
@@ -681,17 +835,27 @@ bool PrinterState::is_external_blocking_operation_active() {
     if (!is_blocking_operation_active()) {
         return false;
     }
-    // idle_timeout == "Printing" during any move, including our own jog. If the
-    // app has motion in flight, acked within the grace window, or started this
-    // busy episode itself, the busy-ness is self-inflicted: let discretionary
-    // gcode through so jogs don't self-block.
-    return !app_motion_activity_.recently_active() &&
-           !app_motion_activity_.owns_busy_episode(
-               calibration_state_.idle_timeout_busy().printing_since());
+    // idle_timeout == "Printing" during any move, including our own jog. When
+    // the app's jog started this busy episode the busy-ness is self-inflicted:
+    // let discretionary gcode through so jogs don't self-block. Recent or
+    // in-flight motion alone proves nothing: a jog that slipped into an external
+    // op before it settled would vouch for the next, and that one for the next.
+    return !app_motion_activity_.owns_busy_episode(
+        calibration_state_.idle_timeout_busy().printing_since());
+}
+
+bool PrinterState::is_busy_episode_app_initiated() {
+    IdleTimeoutBusy& busy = calibration_state_.idle_timeout_busy();
+    return busy.blocking() && app_command_episode_.owns(busy.printing_since());
+}
+
+bool PrinterState::z_offset_reference_is_probe() {
+    return capabilities_state_.has_probe() &&
+           profile_state_.z_offset_calibration_strategy() != ZOffsetCalibrationStrategy::ENDSTOP;
 }
 
 int PrinterState::get_configured_z_offset_microns() {
-    if (capabilities_state_.has_probe()) {
+    if (z_offset_reference_is_probe()) {
         // Probe printers: z_offset stored in ProbeSensorManager (already in microns)
         return lv_subject_get_int(
             helix::sensors::ProbeSensorManager::instance().get_probe_z_offset_subject());
@@ -712,6 +876,7 @@ void PrinterState::set_kinematics(const std::string& kinematics) {
     // Belt Tension compares the two CoreXY diagonals, so only a belt-path
     // kinematics gets the feature.
     capabilities_state_.set_supports_belt_compare(belt_path_kinematics(kinematics));
+    capabilities_state_.bump_hardware_generation();
 
     // Determine if the bed moves on Z based on kinematics type:
     // - CoreXY: bed typically moves on Z (Voron 0/Trident, Bambu, AD5M, etc.)
@@ -725,7 +890,6 @@ void PrinterState::set_kinematics(const std::string& kinematics) {
     bool has_qgl = lv_subject_get_int(capabilities_state_.subject(Capability::HasQgl)) != 0;
     auto_detected_bed_moves_ = is_corexy_family && !has_qgl;
 
-    // Apply with user override considered
     apply_effective_bed_moves();
 }
 
@@ -814,6 +978,18 @@ void PrinterState::set_z_offset_external_persistence_internal(const std::string&
     }
 }
 
+void PrinterState::set_z_position_endstop_known(bool numeric) {
+    async_lifetime_.defer("PrinterState::set_z_position_endstop_known",
+                          [this, numeric]() { set_z_position_endstop_known_internal(numeric); });
+}
+
+void PrinterState::set_z_position_endstop_known_internal(bool numeric) {
+    if (profile_state_.set_z_homing(numeric, discovery_.kinematics()) &&
+        !profile_state_.printer_type().empty()) {
+        set_printer_type_internal(profile_state_.printer_type());
+    }
+}
+
 void PrinterState::set_printer_type_internal(const std::string& type) {
     if (!profile_state_.set_printer_type(type, capabilities_state_.has_probe(),
                                          discovery_.has_exclude_object(), timelapse_available())) {
@@ -821,14 +997,12 @@ void PrinterState::set_printer_type_internal(const std::string& type) {
     }
     refresh_bed_drying_capability();
 
-    // Apply probe type override from database (e.g., prtouch_v2 for K1 series)
-    std::string probe_type_str = PrinterDetector::get_probe_type(type);
-    if (!probe_type_str.empty()) {
-        auto probe_type = helix::sensors::probe_type_from_string(probe_type_str);
-        if (probe_type != helix::sensors::ProbeSensorType::STANDARD) {
-            helix::sensors::ProbeSensorManager::instance().set_probe_type_override(probe_type);
-        }
-    }
+    // Probe type override from the database (e.g., prtouch_v2 for K1 series). A type
+    // without one sends STANDARD, which clears the previous printer's override.
+    const std::string probe_type_str = PrinterDetector::get_probe_type(type);
+    helix::sensors::ProbeSensorManager::instance().set_probe_type_override(
+        probe_type_str.empty() ? helix::sensors::ProbeSensorType::STANDARD
+                               : helix::sensors::probe_type_from_string(probe_type_str));
 
     // Update printer_has_purge_line_ based on the option set.
     // "priming" is the option id for purge/prime line in the database (also accept legacy
@@ -854,6 +1028,8 @@ void PrinterState::set_printer_type_internal(const std::string& type) {
 }
 
 void PrinterState::apply_dynamic_options() {
+    profile_state_.set_heat_soak_macro(
+        capability_overrides_.has_heat_soak() ? discovery_.heat_soak_macro() : std::string());
     profile_state_.apply_dynamic_options(
         discovery_.has_exclude_object(), timelapse_available(),
         helix::skip_wrappers::offerable(discovery_.skip_active(), skip_gates_));
@@ -868,6 +1044,6 @@ bool PrinterState::timelapse_available() {
 // ============================================================================
 
 void PrinterState::set_active_printer_name(const std::string& name) {
-    lv_subject_copy_string(&active_printer_name_, name.c_str());
+    lv_subject_set_string(&active_printer_name_, name.c_str());
     spdlog::debug("[PrinterState] Active printer name set to: '{}'", name);
 }

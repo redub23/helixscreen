@@ -219,7 +219,7 @@ bool bed_mesh_renderer_has_data(const bed_mesh_renderer_t* renderer);
  * The mesh bounds define where probing occurred (mesh is rendered within these).
  *
  * Call this AFTER set_mesh_data() to position the mesh correctly within the bed.
- * If not called, mesh bounds are used for both (legacy behavior).
+ * If not called, mesh bounds are used for both.
  *
  * @param renderer Renderer instance
  * @param bed_x_min Full bed minimum X coordinate
@@ -230,10 +230,13 @@ bool bed_mesh_renderer_has_data(const bed_mesh_renderer_t* renderer);
  * @param mesh_x_max Mesh probe area maximum X coordinate
  * @param mesh_y_min Mesh probe area minimum Y coordinate
  * @param mesh_y_max Mesh probe area maximum Y coordinate
+ * @param circular_bed Round bed (a delta's): the floor is the circle inscribed
+ *        in the bed bounds, and the walls stand at the bed edges
  */
 void bed_mesh_renderer_set_bounds(bed_mesh_renderer_t* renderer, double bed_x_min, double bed_x_max,
                                   double bed_y_min, double bed_y_max, double mesh_x_min,
-                                  double mesh_x_max, double mesh_y_min, double mesh_y_max);
+                                  double mesh_x_max, double mesh_y_min, double mesh_y_max,
+                                  bool circular_bed = false);
 
 /**
  * @brief Set camera rotation angles
@@ -404,7 +407,7 @@ bool bed_mesh_renderer_handle_touch(bed_mesh_renderer_t* renderer, int touch_x, 
 /**
  * @brief Colors needed for off-screen buffer rendering
  *
- * Must be populated on the main thread (where theme_manager_get_color is safe)
+ * Must be populated on the main thread (where theme colors are safe to read)
  * and passed to render_to_buffer which runs on a background thread.
  */
 struct bed_mesh_render_colors_t {

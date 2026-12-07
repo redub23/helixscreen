@@ -13,23 +13,28 @@
  * test_widget_catalog_categories.cpp and test_material_temps_chamber.cpp.
  */
 
+#include "ui_choice_subject.h"
+
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/job_queue_modal_test_access.h"
 #include "../test_helpers/power_device_widget_test_access.h"
 #include "../test_helpers/press_wash_probe.h"
 #include "device_display_name.h"
 #include "moonraker_types.h"
+#include "panel_widget_registry.h"
 #include "power_device_state.h"
 #include "power_device_widget.h"
 #include "theme_manager.h"
+#include "widget_resolution.h"
 
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 
 using namespace helix;
-using helix::test::has_clicked_handler;
+using helix::has_own_click_handler;
 using helix::test::paints_press_wash;
 using helix::test::row_with_label;
 
@@ -47,11 +52,11 @@ TEST_CASE_METHOD(LVGLUITestFixture, "Per-item list and picker rows press with th
     JobQueueModalTestAccess::register_callbacks();
 
     for (const char* component : {"printer_switch_row", "job_queue_row", "picker_option_row",
-                                  "picker_chip", "exclude_object_row"}) {
+                                  "choice_chip", "exclude_object_row"}) {
         INFO("component: " << component);
         lv_obj_t* row = create_row(test_screen(), component);
         REQUIRE(row != nullptr);
-        CHECK(lv_obj_has_flag(row, LV_OBJ_FLAG_CLICKABLE));
+        CHECK(lv_obj_is_clickable(row));
         CHECK(paints_press_wash(row));
     }
 }
@@ -60,22 +65,40 @@ TEST_CASE_METHOD(LVGLUITestFixture,
                  "A selected picker choice is primary-tinted at rest and still washes when pressed",
                  "[press_wash][1297]") {
     const lv_color_t primary = theme_manager_get_color("primary");
+    constexpr const char* kChoice = "press_wash_test_choice";
+    helix::ui::set_choice(kChoice, 3);
 
-    for (const char* component : {"picker_option_row", "picker_chip"}) {
+    // The list row, and the outlined chip the power device picker passes.
+    const std::vector<std::vector<const char*>> looks = {
+        {"picker_option_row"},
+        {"choice_chip", "idle_style", "outline_idle", "selected_style", "outline_selected"},
+    };
+    for (const auto& look : looks) {
+        const char* component = look[0];
         INFO("component: " << component);
-        const char* selected_attrs[] = {"selected", "true", nullptr};
-        lv_obj_t* selected = create_row(test_screen(), component, selected_attrs);
+        auto attrs_for = [&](const char* value) {
+            std::vector<const char*> attrs = {"selected_subject", kChoice, "selected_value", value};
+            attrs.insert(attrs.end(), look.begin() + 1, look.end());
+            attrs.push_back(nullptr);
+            return attrs;
+        };
+        auto selected_attrs = attrs_for("3");
+        lv_obj_t* selected = create_row(test_screen(), component, selected_attrs.data());
         REQUIRE(selected != nullptr);
-        REQUIRE(lv_obj_has_state(selected, LV_STATE_CHECKED));
         CHECK(lv_color_eq(lv_obj_get_style_bg_color(selected, LV_PART_MAIN), primary));
         CHECK(lv_obj_get_style_bg_opa(selected, LV_PART_MAIN) > LV_OPA_TRANSP);
         CHECK(paints_press_wash(selected));
 
-        const char* plain_attrs[] = {"selected", "false", nullptr};
-        lv_obj_t* plain = create_row(test_screen(), component, plain_attrs);
+        auto plain_attrs = attrs_for("4");
+        lv_obj_t* plain = create_row(test_screen(), component, plain_attrs.data());
         REQUIRE(plain != nullptr);
-        CHECK_FALSE(lv_obj_has_state(plain, LV_STATE_CHECKED));
         CHECK(lv_obj_get_style_bg_opa(plain, LV_PART_MAIN) == LV_OPA_TRANSP);
+
+        // The selection follows the subject: moving it lights the other row.
+        helix::ui::set_choice(kChoice, 4);
+        CHECK(lv_obj_get_style_bg_opa(selected, LV_PART_MAIN) == LV_OPA_TRANSP);
+        CHECK(lv_obj_get_style_bg_opa(plain, LV_PART_MAIN) > LV_OPA_TRANSP);
+        helix::ui::set_choice(kChoice, 3);
     }
 }
 
@@ -89,16 +112,16 @@ TEST_CASE_METHOD(LVGLUITestFixture, "A job queue row starts its job and its tras
 
     lv_obj_t* row = create_row(test_screen(), "job_queue_row");
     REQUIRE(row != nullptr);
-    CHECK(has_clicked_handler(row, start));
+    CHECK(has_own_click_handler(row, start));
 
     // The trash icon reads its job from the row it sits directly in, and stops
     // its own tap so removing a job never also starts it.
     lv_obj_t* trash = lv_obj_find_by_name(row, "job_delete");
     REQUIRE(trash != nullptr);
     CHECK(lv_obj_get_parent(trash) == row);
-    CHECK(has_clicked_handler(trash, remove));
-    CHECK(lv_obj_has_flag(trash, LV_OBJ_FLAG_CLICKABLE));
-    CHECK_FALSE(lv_obj_has_flag(trash, LV_OBJ_FLAG_EVENT_BUBBLE));
+    CHECK(has_own_click_handler(trash, remove));
+    CHECK(lv_obj_is_clickable(trash));
+    CHECK_FALSE(lv_obj_is_event_bubble(trash));
 }
 
 namespace {
@@ -106,6 +129,8 @@ namespace {
 class PowerPickerRowsFixture : public LVGLUITestFixture {
   public:
     PowerPickerRowsFixture() {
+        // The picker rows' click callback.
+        init_widget_registrations();
         PowerDeviceState::instance().set_devices({
             PowerDevice{"printer_psu", "gpio", "off", false},
             PowerDevice{"#2_psu", "gpio", "off", false},

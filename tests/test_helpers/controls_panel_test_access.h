@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h" // ObserverGuard, SubjectLifetime
 #include "ui_panel_controls.h"
+
+#include "core/observer_guard.h" // ObserverGuard, SubjectLifetime
 
 #include <string>
 #include <utility>
@@ -22,6 +23,17 @@ namespace helix::ui {
 // that the retained token copies observe subject death on rediscovery.
 struct ControlsPanelTestAccess {
     using SecondaryFanRow = ControlsPanel::SecondaryFanRow;
+
+    /// Subjects and observers without the XML tree: the nozzle row's logic.
+    static void init_and_observe(ControlsPanel& p) {
+        p.init_subjects();
+        p.register_observers();
+    }
+
+    /// Run the nozzle offset calibration dispatch, past the bed-clear confirm.
+    static void run_nozzle_offset_cal(ControlsPanel& p) {
+        p.run_nozzle_offset_cal();
+    }
 
     static std::vector<SecondaryFanRow>& rows(ControlsPanel& p) {
         return p.secondary_fan_rows_;
@@ -41,7 +53,7 @@ struct ControlsPanelTestAccess {
     static void set_rows(ControlsPanel& p, const std::vector<std::string>& object_names) {
         p.secondary_fan_rows_.clear();
         for (const auto& name : object_names) {
-            p.secondary_fan_rows_.push_back({name, nullptr});
+            p.secondary_fan_rows_.push_back({name, {}});
         }
     }
 
@@ -92,15 +104,6 @@ struct ControlsPanelTestAccess {
 
     static bool guard_active(ControlsPanel& p) {
         return p.operation_guard_.is_active();
-    }
-
-    // --- Target-edit keypad ceiling ------------------------------------------
-    //
-    // The three heater keypads derive their maximum from the shared
-    // keypad-ceiling authority; this lets a test ask the panel the same
-    // question the keypad will be shown with (#1619).
-    static int target_edit_max(ControlsPanel& p, helix::HeaterType type, int fallback_deg) {
-        return p.target_edit_max(type, fallback_deg);
     }
 };
 

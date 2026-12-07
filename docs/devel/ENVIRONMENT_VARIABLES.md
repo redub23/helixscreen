@@ -32,7 +32,7 @@ Only these keys are read; any other key is ignored with one logged warning per k
 `HELIX_ALSA_DEVICE`, `HELIX_AUTO_QUIT_MS`, `HELIX_AUTO_SCREENSHOT`, `HELIX_BACKLIGHT_DEVICE`,
 `HELIX_COLOR_SWAP_RB`, `HELIX_DEBUG`, `HELIX_DEBUG_TOUCH`, `HELIX_DIAGNOSTIC_UPLOADS`,
 `HELIX_DISABLE_AUTO_UPDATES`, `HELIX_DISPLAY_BACKEND`, `HELIX_DISPLAY_ROTATION`, `HELIX_DPI`,
-`HELIX_DRM_DEVICE`, `HELIX_FB_DEVICE`, `HELIX_GCODE_MODE`,
+`HELIX_DRM_DEVICE`, `HELIX_FB_DEVICE`, `HELIX_FIRMWARE_MANAGED`, `HELIX_GCODE_MODE`,
 `HELIX_GCODE_STREAMING`, `HELIX_KEYBOARD_DEVICE`, `HELIX_LOG_DEST`, `HELIX_LOG_FILE`,
 `HELIX_LOG_LEVEL`, `HELIX_MOUSE_DEVICE`, `HELIX_NICE`, `HELIX_NO_SPLASH`, `HELIX_PWM_SOUND`,
 `HELIX_REMOTE_CONTROL`, `HELIX_REMOTE_HTTP_TOKEN`, `HELIX_REMOTE_SOCKET`, `HELIX_REQUIRE_POINTER`, `HELIX_SCREEN_SIZE`, `HELIX_SCROLL_GUARD`,
@@ -111,7 +111,7 @@ Override the theme loaded from config. Useful for testing themes or taking scree
 |----------|-------|
 | **Values** | Theme filename without `.json` extension (e.g., `gruvbox`, `dracula`, `nord`) |
 | **Default** | Read from config (`/display/theme`) |
-| **File** | `src/ui/theme_manager.cpp` |
+| **File** | `src/ui/theme/theme_manager.cpp` |
 
 ```bash
 # Test Gruvbox theme
@@ -131,7 +131,7 @@ Resolve design-token lookups from the compiled token table (`src/generated/theme
 |----------|-------|
 | **Values** | `1`, `true`, `yes` or `on` uses the compiled table; any other value uses the live scanner |
 | **Default** | Unset - on for ESP32 builds (`ui_xml/` ships there as a read-only frogfs image) and cross-built release targets (`HELIX_RELEASE_BUILD`), off for native dev builds |
-| **File** | `src/ui/theme_token_table_runtime.cpp` |
+| **File** | `src/ui/theme/theme_token_table_runtime.cpp` |
 
 Set, the flag rule decides, so `HELIX_TOKEN_TABLE=0` forces the live scanner back on - useful on a device to confirm an edited `ui_xml/` token still parses, and the only way to move tokens there without a rebuild. A build can also flip its default on by defining `HELIX_TOKEN_TABLE_DEFAULT_ON`, which nothing needs now that release builds default on.
 
@@ -145,7 +145,7 @@ Override the automatic display backend detection.
 |----------|-------|
 | **Values** | `sdl`, `drm`, `fbdev`, `egl` |
 | **Default** | `fbdev` (CPU rendering, maximum compatibility) |
-| **File** | `src/api/display_backend.cpp`, `scripts/helix-launcher.sh#select_binary` |
+| **File** | `src/platform/display/display_backend.cpp`, `scripts/helix-launcher.sh#app_display_backend` |
 
 **Backend comparison:**
 
@@ -158,9 +158,11 @@ Override the automatic display backend detection.
 
 The `drm` backend uses DRM (Direct Rendering Manager) dumb buffers with a vsynced page flip, which avoids tearing that a plain memory copy can show. Rendering itself is CPU-based on both `drm` and `fbdev`. The `fbdev` backend is the safe default that works everywhere, including SPI displays that lack DRM support.
 
-`egl` is different in kind from the other three: it names a **separate binary**, `helix-screen-egl`, not a runtime switch inside one. Which of LVGL's two DRM drivers a binary carries is compiled in, so the launcher picks a binary rather than a mode. Setting `HELIX_DISPLAY_BACKEND=egl` tells `scripts/helix-launcher.sh` to run that binary without probing first; the launcher then exports `HELIX_DISPLAY_BACKEND=drm` for the app itself, because the EGL binary still presents through LVGL's DRM driver.
+`egl` is the DRM backend presenting through LVGL's EGL driver instead of dumb buffers. The Pi builds link both drivers into `helix-screen`, and the app picks one from this variable; a binary without the EGL path (x86, every single-binary platform) logs that and auto-detects. Setting `HELIX_DISPLAY_BACKEND=egl` tells `scripts/helix-launcher.sh` to take the EGL rung without probing first.
 
-Left unset, the launcher runs `helix-screen-egl --probe-egl` and takes the EGL rung only when that exits 0, which requires a hardware renderer — a context that resolves to llvmpipe is refused, since it would spend CPU to save CPU. A board whose probe declines steps down to `drm`, never straight to `fbdev`. See `docs/devel/GPU_ACCELERATION.md` for what the rung is worth per board.
+Left unset on a board with a `/dev/dri/card*`, the launcher runs `helix-screen --probe-egl` and exports `egl` only when that exits 0, which requires a hardware renderer — a context that resolves to llvmpipe is refused, since it would spend CPU to save CPU. A board whose probe declines steps down to `drm`, never straight to `fbdev`; a crash steps down one rung the same way (`egl` to `drm`, `drm` to `fbdev`). A build with no rungs answers the probe with 2 and auto-detects. See `docs/devel/GPU_ACCELERATION.md` for what the rung is worth per board.
+
+The Pi and x86 builds are one binary with no load-time dependency on libdrm, libinput, libEGL, libGLESv2 or libgbm: they load at runtime (`mk/implib.mk`, `include/gpu_libs.h`). On a system missing any of them, `drm` and `egl` report unavailable and the app falls back to `fbdev` in-process. `HELIX_DRI_DIR` replaces `/dev/dri` for the launcher's card check, for tests. The launcher stops an EGL probe that has not answered in 10 s, with `timeout` where it exists and its own deadline where BusyBox lacks it; `HELIX_EGL_PROBE_SECS` shortens that deadline, for tests.
 
 ```bash
 # Force SDL backend (useful for debugging on embedded systems)
@@ -200,7 +202,7 @@ Specify which DRM device to use when the DRM backend is active. Needed when mult
 |----------|-------|
 | **Values** | Device path (e.g., `/dev/dri/card0`, `/dev/dri/card1`) |
 | **Default** | `/dev/dri/card0` (auto-detect scans for first device with a connected display) |
-| **File** | `src/api/display_backend_drm.cpp` |
+| **File** | `src/platform/display/display_backend_drm.cpp` |
 
 ```bash
 # Use secondary GPU / display controller
@@ -224,7 +226,7 @@ Override automatic touch input device detection.
 |----------|-------|
 | **Values** | Device path (e.g., `/dev/input/event0`) |
 | **Default** | Auto-detect |
-| **Files** | `src/api/display_backend_fbdev.cpp`, `src/api/display_backend_drm.cpp` |
+| **Files** | `src/platform/display/display_backend_fbdev.cpp`, `src/platform/display/display_backend_drm.cpp` |
 
 ```bash
 # Specify touch device explicitly
@@ -239,14 +241,14 @@ Override automatic USB mouse device detection. When set, skips sysfs capability 
 |----------|-------|
 | **Values** | Device path (e.g., `/dev/input/event4`) |
 | **Default** | Auto-detect (scans for `REL_X` + `REL_Y` + `BTN_LEFT` capabilities) |
-| **Files** | `src/api/display_backend_drm.cpp`, `src/api/display_backend_fbdev.cpp` |
+| **Files** | `src/platform/display/display_backend_drm.cpp`, `src/platform/display/display_backend_fbdev.cpp` |
 
 ```bash
 # Specify mouse device explicitly
 HELIX_MOUSE_DEVICE=/dev/input/event4 ./build/bin/helix-screen
 ```
 
-**Auto-detection:** When unset, HelixScreen scans `/sys/class/input/event*/device/capabilities/` for devices with relative axes (`REL_X`, `REL_Y`) and a left mouse button (`BTN_LEFT`). Devices with absolute axes (`ABS_X`, `ABS_Y`) are skipped — those are touchscreens. The first matching device is used.
+**Auto-detection:** When unset, HelixScreen scans `/sys/class/input/event*/device/capabilities/` for devices with relative axes (`REL_X`, `REL_Y`) and a left mouse button (`BTN_LEFT`). Devices classified as touch panels are skipped, and the device must sit on the USB or Bluetooth bus, which leaves out SoC-integrated IR receivers and HDMI CEC virtual mice. The first matching device is used.
 
 **Mouse cursor:** When a mouse is detected (manually or via auto-detection), a 12px white circular cursor is displayed. The mouse works alongside the touchscreen — both are active simultaneously.
 
@@ -261,7 +263,7 @@ Override the ALSA PCM device used for UI sounds. The stock `default` resolves to
 | **Values** | ALSA PCM name (e.g., `plughw:CARD=vc4hdmi0,DEV=0`, `default`) |
 | **Default** | `default` |
 | **Precedence** | `HELIX_ALSA_DEVICE` env > `/sound/output_device` setting > `default` |
-| **File** | `src/system/alsa_device_enum.cpp` (`resolve_alsa_device`) |
+| **File** | `src/sound/alsa_device_enum.cpp` (`resolve_alsa_device`) |
 
 ```bash
 # Route UI sounds to an HDMI screen's built-in speaker
@@ -280,7 +282,7 @@ Override automatic USB keyboard device detection.
 |----------|-------|
 | **Values** | Device path (e.g., `/dev/input/event5`) |
 | **Default** | Auto-detect (scans for `KEY_A` capability) |
-| **Files** | `src/api/display_backend_drm.cpp`, `src/api/display_backend_fbdev.cpp` |
+| **Files** | `src/platform/display/display_backend_drm.cpp`, `src/platform/display/display_backend_fbdev.cpp` |
 
 ```bash
 # Specify keyboard device explicitly
@@ -297,7 +299,7 @@ Force a specific backlight control method, or disable backlight control entirely
 |----------|-------|
 | **Values** | `sysfs`, `allwinner`, `brightness`, or `"none"` to disable. Any other value (including a `/sys/...` device path) is ignored and falls back to auto-detection |
 | **Default** | Auto-detect |
-| **File** | `src/api/backlight_backend.cpp` |
+| **File** | `src/platform/display/backlight_backend.cpp` |
 
 ```bash
 # Disable backlight control (e.g., for external displays)
@@ -350,7 +352,7 @@ Reveal the **Screen Rotation** row in Settings → Display on an SDL desktop bui
 |----------|-------|
 | **Values** | `1` (show the row) |
 | **Default** | Unset (row hidden on SDL, always shown on fbdev/DRM) |
-| **Files** | `src/system/display_settings_manager.cpp`, `ui_xml/settings_display_overlay.xml` |
+| **Files** | `src/settings/display_settings_manager.cpp`, `ui_xml/settings_display_overlay.xml` |
 
 ```bash
 # Drive the rotation row on desktop
@@ -367,7 +369,7 @@ Force the rotation probe to run on next startup, even if it has already run or a
 |----------|-------|
 | **Values** | `1` (force probe) |
 | **Default** | Unset (probe only on first boot, fbdev only, no existing rotation) |
-| **Files** | `src/application/application.cpp`, `src/application/display_manager.cpp` |
+| **Files** | `src/application/application_display.cpp`, `src/application/display_manager.cpp` |
 
 ```bash
 # Test the rotation probe on SDL (desktop)
@@ -384,6 +386,8 @@ HELIX_FORCE_ROTATION_PROBE=1 ./build/bin/helix-screen
 - Saves the confirmed rotation to `/display/rotate` in `settings.json`
 - Sets `/display/rotation_probed` flag so it doesn't re-run on subsequent boots
 - Skips entirely if: rotation is already configured (config, env var, or CLI), or the probe has already run
+- Never shows on a board whose orientation is already known: the kernel's `panel_orientation`, else the board's mount (`upright_rotation` in `src/application/display_metrics.cpp#known_panel`; 270° on the K1, K1C and K1 Max), which applies only when the framebuffer is the geometry that mount was measured on (480x800 for the K1). That rotation is saved the same way, with no prompt
+- `HELIX_FORCE_ROTATION_PROBE=1` skips the board's mount, so the probe runs on a board that resolved wrongly. A kernel `panel_orientation` still applies
 - Runs after translations are loaded (Phase 8c) so probe strings are translatable via `lv_tr()`
 
 **The probe cannot be driven by `helix-screen ctl`.** It blocks in startup Phase 8b, and the
@@ -405,9 +409,9 @@ The name says size, but the value is a resolution: it selects the display mode, 
 |----------|-------|
 | **Values** | Named preset: `micro`, `tiny`, `small`, `medium`, `large`, `xlarge` — or custom `WxH` format (e.g., `480x400`, `1920x1080`) |
 | **Default** | Auto-detected from display hardware |
-| **File** | `src/system/cli_args.cpp#parse_screen_size_string` (reached from `src/application/application.cpp` via `EnvironmentConfig::get_screen_size()`) |
+| **File** | `src/application/cli_args.cpp#parse_screen_size_string` (reached from `src/application/application_bootstrap.cpp` via `EnvironmentConfig::get_screen_size()`) |
 | **Priority** | The `-s` command-line flag takes precedence over this variable |
-| **Case** | Case-insensitive: the value is lowercased before matching, which also normalises the separator, so `1920X1080` and `MEDIUM` parse (`src/system/cli_args.cpp#parse_screen_size_string/"helix::text_io::to_lower(size_str)"`) |
+| **Case** | Case-insensitive: the value is lowercased before matching, which also normalises the separator, so `1920X1080` and `MEDIUM` parse (`src/application/cli_args.cpp#parse_screen_size_string/"helix::text_io::to_lower(size_str)"`) |
 
 Named presets and their resolutions:
 
@@ -439,7 +443,7 @@ Size of LVGL's decoded-image cache. `0` (the built-in default) means no image is
 
 | Property | Value |
 |----------|-------|
-| **Values** | kilobytes of decoded-image cache; `0` or unset disables caching |
+| **Values** | kilobytes of decoded-image cache, at most `65536` (64 MB; larger values are capped with a warning); `0` or unset disables caching |
 | **Default** | `0` (K1 hook: `2048`) |
 | **File** | `src/application/display_manager.cpp#apply_image_cache_env`, exported by `assets/config/platform/hooks-k1.sh` |
 
@@ -447,13 +451,13 @@ Size of LVGL's decoded-image cache. `0` (the built-in default) means no image is
 
 > Changed in 1.1: the DPI drives the UI scale. In 1.0 it only reached LVGL's built-in padding.
 
-Override the panel's physical DPI. It replaces the measured DPI as input to `DisplayMetrics::resolve_dpi` (`include/display_metrics.h`), and `ui_scale_for_dpi` turns that into the UI scale: `1.0` at or below 225 DPI, then +0.0032118 per DPI, capped at `2.0` (`500` is about 1.88x). The scale never drops below `1.0`, so a low DPI cannot shrink the UI. A non-Automatic `/display/ui_scale_percent` setting overrides the DPI-derived scale.
+Override the panel's physical DPI. It replaces the measured DPI as input to `DisplayMetrics::resolve_dpi` (`include/display_metrics.h`), and `ui_scale_for_dpi` turns that into the UI scale: `1.0` at or below 225 DPI, then DPI / 225, capped at `2.0` (`405` is 1.8x). The scale never drops below `1.0`, so a low DPI cannot shrink the UI. A non-Automatic `/display/ui_scale_percent` setting overrides the DPI-derived scale.
 
 | Property | Value |
 |----------|-------|
 | **Values** | `50` – `500` |
 | **Default** | Auto-detected (falls back to `160` — the project's `LV_DPI_DEF` in `lv_conf.h`) |
-| **File** | `scripts/helix-launcher.sh`, `src/system/cli_args.cpp` |
+| **File** | `scripts/helix-launcher.sh`, `src/application/cli_args.cpp` |
 
 ```bash
 # Force 240 DPI (common for high-density small screens)
@@ -473,7 +477,7 @@ Override the automatic R/B channel swap detection for BGR framebuffers. The LVGL
 |----------|-------|
 | **Values** | `1` (force swap ON), `0` (force swap OFF) |
 | **Default** | Auto-detect from framebuffer vinfo |
-| **File** | `src/api/display_backend_fbdev.cpp` |
+| **File** | `src/platform/display/display_backend_fbdev.cpp` |
 
 ```bash
 # Force R/B swap for Allwinner R818 with BGR framebuffer
@@ -495,7 +499,7 @@ Select which monitor to use when running with SDL backend on multi-monitor syste
 |----------|-------|
 | **Values** | Display index (`0`, `1`, `2`, ...) |
 | **Default** | `0` (primary display) |
-| **File** | `src/application/application.cpp` (set via `setenv()` in `init_display()`, consumed by the SDL driver) |
+| **File** | `src/application/application_display.cpp` (set via `setenv()` in `init_display()`, consumed by the SDL driver) |
 
 ```bash
 # Run on second monitor
@@ -510,7 +514,7 @@ Position the SDL window at exact screen coordinates.
 |----------|-------|
 | **Values** | Pixel coordinates (integers) |
 | **Default** | Centered on selected display |
-| **File** | `src/application/application.cpp` (set via `setenv()` in `init_display()`, consumed by the SDL driver) |
+| **File** | `src/application/application_display.cpp` (set via `setenv()` in `init_display()`, consumed by the SDL driver) |
 
 ```bash
 # Position window at specific coordinates
@@ -542,7 +546,7 @@ Allow HelixScreen to start with no pointer input device. By default `DisplayMana
 |----------|-------|
 | **Values** | `0` or `false` drops the requirement. Any other value (or unset) keeps it. |
 | **Default** | Unset — a pointer device is required |
-| **File** | `src/application/application.cpp` (sets `DisplayManager::Config::require_pointer`) |
+| **File** | `src/application/application_display.cpp` (sets `DisplayManager::Config::require_pointer`) |
 
 ```bash
 # Boot on a machine with no touchscreen and no mouse
@@ -550,6 +554,16 @@ HELIX_REQUIRE_POINTER=0 ./build/bin/helix-screen -vv
 ```
 
 Note the asymmetry: only the literal strings `0` and `false` disable the requirement. `HELIX_REQUIRE_POINTER=no` leaves it enabled.
+
+### `HELIX_REMOTE_SCREEN`
+
+Set to `firmware` by a platform hook whose firmware serves the screen to browsers itself. The built-in screen server (`docs/devel/REMOTE_SCREEN.md`) then never starts and its Settings > Connection > Screen Sharing row stays hidden. `HELIX_REMOTE_SCREEN_FB0` implies the same.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `firmware`; anything else is ignored |
+| **Default** | Unset: the built-in server is available |
+| **File** | `src/application/remote_screen_service.cpp` (`remote_screen_firmware_provides`) |
 
 ### `HELIX_REMOTE_SCREEN_FB0`
 
@@ -574,7 +588,7 @@ Force the screensaver to start immediately instead of waiting for the idle timeo
 
 | Property | Value |
 |----------|-------|
-| **Values** | A saver name from `include/screensaver_registry.h#"SCREENSAVERS[]"` (`toasters`, `starfield`, `pipes`, `bounce`, `fireworks`), or `1` / any other value (uses the configured type, falling back to flying toasters) |
+| **Values** | A saver name from `include/screensaver_registry.h#"kScreensavers[]"` (`toasters`, `starfield`, `pipes`, `bounce`, `fireworks`, `logo`, `maze`, `hyperspace`, `flipclock`, `fireflies`, `aqua`, `highfly`), `random` (a random saver the board can run), or `1` / any other value (uses the configured type, falling back to flying toasters). A saver stored as too heavy for the board runs its fallback, as the idle screen would (`docs/devel/SCREENSAVERS.md` § "The gate") |
 | **Default** | Unset — normal idle-timeout behavior |
 | **File** | `src/application/display_manager.cpp`, names in `include/screensaver_registry.h` |
 
@@ -586,7 +600,7 @@ HELIX_SCREENSAVER_NOW=starfield ./build/bin/helix-screen --test -vv
 HELIX_SCREENSAVER_NOW=1 ./build/bin/helix-screen --test -vv
 ```
 
-Requires a build with `HELIX_ENABLE_SCREENSAVER` — the whole block is `#ifdef`-ed out otherwise, and the variable is then ignored.
+Requires a build with screensavers (`HELIX_ENABLE_SCREENSAVER` defined and non-zero; the ESP32 firmware defines it as 0). Without them the whole block is compiled out and the variable is ignored.
 
 ### `HELIX_REFR_PERIOD_MS`
 
@@ -627,14 +641,14 @@ Level 0 frame period of every screensaver, for manual testing: the saver draws a
 | **Values** | Whole milliseconds, `8` to `100`, or `0` to run savers at the global period |
 | **Default** | Unset: level 0 runs at 16 ms |
 | **Invalid** | Ignored with a warning |
-| **File** | `include/refresh_period_hold.h`, `src/ui/screensaver_manager.cpp`, `src/ui/screensaver_base.cpp` |
+| **File** | `include/refresh_period_hold.h`, `src/ui/screensaver/screensaver_manager.cpp`, `src/ui/screensaver/screensaver_base.cpp` |
 
 ```bash
 # Savers at the global period instead of 16 ms
 HELIX_SCREENSAVER_REFR_PERIOD_MS=0 HELIX_SCREENSAVER_NOW=1 ./build/bin/helix-screen --test -vv
 ```
 
-Requires a build with `HELIX_ENABLE_SCREENSAVER`.
+Requires a build with screensavers (`HELIX_ENABLE_SCREENSAVER` non-zero).
 
 ### `HELIX_SCREENSAVER_BUDGET_PCT`
 
@@ -645,30 +659,61 @@ Replaces the screensaver gate's CPU budget, as a whole percent of one core. Each
 | **Values** | Whole percent, `1` to `400` |
 | **Default** | Unset: the core-count budget |
 | **Invalid** | Anything else (`0`, `25%`, `-5`, empty) is ignored with a warning |
-| **File** | `include/screensaver_gate.h#saver_env_overrides`, `src/ui/screensaver_manager.cpp` |
+| **File** | `include/screensaver_gate.h#saver_env_overrides`, `src/ui/screensaver/screensaver_manager.cpp` |
 
 ```bash
 HELIX_SCREENSAVER_BUDGET_PCT=5 HELIX_SCREENSAVER_NOW=toasters ./build/bin/helix-screen --test -vv
 ```
 
-Requires a build with `HELIX_ENABLE_SCREENSAVER`.
+Requires a build with screensavers (`HELIX_ENABLE_SCREENSAVER` non-zero).
 
 ### `HELIX_SCREENSAVER_LEVEL`
 
-Runs every saver that starts at this quality level and turns the gate off for that run: no step-down and no stored level. Level 0 is the most expensive. A level past the saver's ladder is ignored with a warning, and the stored level is used. Read when a saver starts.
+Runs every saver that starts at this quality level and turns the gate off for that run: no step-down and no stored level. A saver stored as too heavy runs too, with no fallback, and the settings dropdown offers it. Level 0 is the most expensive. A level past the saver's ladder is ignored with a warning, and the stored level is used. Read when a saver starts.
 
 | Property | Value |
 |----------|-------|
 | **Values** | Whole level number, `0` to `99` |
 | **Default** | Unset: the stored level for this saver, app version and board |
 | **Invalid** | Ignored with a warning |
-| **File** | `include/screensaver_gate.h#saver_env_overrides`, `src/ui/screensaver_manager.cpp` |
+| **File** | `include/screensaver_gate.h#saver_env_overrides`, `src/ui/screensaver/screensaver_manager.cpp` |
 
 ```bash
 HELIX_SCREENSAVER_LEVEL=1 HELIX_SCREENSAVER_NOW=pipes ./build/bin/helix-screen --test -vv
 ```
 
-Requires a build with `HELIX_ENABLE_SCREENSAVER`.
+Requires a build with screensavers (`HELIX_ENABLE_SCREENSAVER` non-zero).
+
+### `HELIX_SAVER_PHASES`
+
+Logs where a running screensaver's frames spend their time: one WARN line every 120 frames with the frame rate, the main thread's share of one core, the mean milliseconds per frame in each phase, and how many times per second LVGL refreshed, rendered and flushed. The phases are the saver's whole frame and, for savers that time them (Aqua), its simulation, scene, resolve, upscale and overlay steps, then LVGL's refresh, its render and the display driver's flushes, and on the SDL software driver the flush's texture upload (`upload`), clear and copy (`copy`) and present (`present`). Off, it hooks no display event and each timed step costs one check of a flag read once; the SDL software driver reads the clock four times per presented frame either way. On Android, where the environment is hard to reach, the system property `debug.helix.saver_phases` does the same: `adb shell setprop debug.helix.saver_phases 1`, then restart the app. Read once, when the first saver starts.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` to log; anything else is off |
+| **Default** | Unset: off, unless the Android property is `1` |
+| **File** | `include/screensaver_phase_timing.h#saver_phase_timing_enabled`, `src/ui/screensaver/screensaver_phase_timing.cpp` |
+
+```bash
+HELIX_SAVER_PHASES=1 HELIX_SCREENSAVER_NOW=aqua HELIX_SCREENSAVER_LEVEL=0 ./build/bin/helix-screen --test -vv
+```
+
+Requires a build with screensavers (`HELIX_ENABLE_SCREENSAVER` non-zero).
+
+### `HELIX_GLASS`
+
+Forces the glass gate's verdict for this run. `1` makes the Glass Effects row show in Settings > Appearance and glass draw when it is switched on, even on a board that would fail (16 bpp, a limited tier, a software-rotated display) or whose probe failed; `0` hides the row and keeps the UI flat even where a probe passed. The stored probe record is neither read for the decision nor written. Read once, when the gate starts after boot.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` or `0` |
+| **Default** | Unset: the gate decides from the board and the probe stored at `/display/glass_probe` |
+| **Invalid** | Anything else is ignored with a warning |
+| **File** | `include/glass_gate.h#glass_env_force`, `src/ui/effects/glass_gate.cpp` |
+
+```bash
+HELIX_GLASS=1 HELIX_HEADLESS=1 SDL_VIDEODRIVER=dummy ./build/bin/helix-screen --test -vv
+```
 
 ### `HELIX_LOOP_MIN_SLEEP_MS`
 
@@ -683,20 +728,20 @@ Shortest sleep the main loop takes between `lv_timer_handler()` calls. The loop 
 
 ### `HELIX_EGL_VSYNC`
 
-EGL presentation mode on the DRM backend (`helix-screen-egl`). By default the flush waits for the in-flight flip, so every rendered frame reaches the screen; the cost is that the LVGL thread blocks for up to one refresh interval inside the flush. `0` turns the wait off: a frame finished while the previous page flip is still in flight then waits as pending, and the next frame replaces it before it is ever shown, so an animation can skip frames or leave its last frame unshown. Flips are latched to vblank either way, so neither mode tears.
+EGL presentation mode on the DRM backend (`HELIX_DISPLAY_BACKEND=egl`). By default the flush waits for the in-flight flip, so every rendered frame reaches the screen; the cost is that the LVGL thread blocks for up to one refresh interval inside the flush. `0` turns the wait off: a frame finished while the previous page flip is still in flight then waits as pending, and the next frame replaces it before it is ever shown, so an animation can skip frames or leave its last frame unshown. Flips are latched to vblank either way, so neither mode tears.
 
 | Property | Value |
 |----------|-------|
 | **Values** | `1` (wait for each flip), `0` (do not wait) |
 | **Default** | `1` |
 | **Invalid** | Any other value is ignored with a warning, and the default is kept |
-| **File** | `src/api/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-vsync.patch` |
+| **File** | `src/platform/display/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-vsync.patch` |
 
 The dumb-buffer DRM binary (`helix-screen`) already waits for every page flip; this variable does not affect it.
 
 ### `HELIX_EGL_PARTIAL_UPLOAD`
 
-How much of each frame the EGL presentation path (`helix-screen-egl`) copies into the display texture. By default only the areas LVGL flushed are uploaded. `0` uploads the whole buffer every frame, however little of it changed. The first frame, a frame into a recreated or resized texture, and the frame after pixels changed outside the flush path still upload the whole buffer: the flush callback put back after the splash or a panel power-off, and a color transform change.
+How much of each frame the EGL presentation path (`HELIX_DISPLAY_BACKEND=egl`) copies into the display texture. By default only the areas LVGL flushed are uploaded. `0` uploads the whole buffer every frame, however little of it changed. The first frame, a frame into a recreated or resized texture, and the frame after pixels changed outside the flush path still upload the whole buffer: the flush callback put back after the splash or a panel power-off, and a color transform change.
 
 Uploading a sub-rectangle needs `GL_UNPACK_ROW_LENGTH` (OpenGL ES 3, or `GL_EXT_unpack_subimage` on OpenGL ES 2). A GL driver without it keeps uploading whole frames and logs a warning. A driver may also make an upload wait while the previous frame still draws from the texture; `0` is the way out on such a driver.
 
@@ -705,24 +750,54 @@ Uploading a sub-rectangle needs `GL_UNPACK_ROW_LENGTH` (OpenGL ES 3, or `GL_EXT_
 | **Values** | `1` (flushed areas only), `0` (whole frames) |
 | **Default** | `1` |
 | **Invalid** | Any other value is ignored with a warning, and the default is kept |
-| **File** | `src/api/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-partial-upload.patch`; the decision is `lv_linux_drm_egl_upload_plan()` in `lib/lvgl/src/drivers/display/drm/lv_linux_drm_egl_upload.h` |
+| **File** | `src/platform/display/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-partial-upload.patch`; the decision is `lv_linux_drm_egl_upload_plan()` in `lib/lvgl/src/drivers/display/drm/lv_linux_drm_egl_upload.h` |
 
 A stale region after waking the panel or leaving the splash is the failure to look for, and only the panel shows it: `ctl screenshot` re-renders the widget tree instead of reading the texture.
 
 ### `HELIX_EGL_XRGB`
 
-Pixel format of the display on the EGL presentation path (`helix-screen-egl`). LVGL's 32 bpp format is XRGB8888, whose fourth byte LVGL leaves undefined, and this path would present that byte as alpha (`docs/devel/GPU_ACCELERATION.md` § "The alpha trap"). By default the display stays XRGB8888 and the display shader ignores the fourth byte, and LVGL then skips clearing each area before redrawing it. `0` switches the display to ARGB8888 so LVGL keeps the byte a real alpha instead.
+Pixel format of the display on the EGL presentation path (`HELIX_DISPLAY_BACKEND=egl`). LVGL's 32 bpp format is XRGB8888, whose fourth byte LVGL leaves undefined, and this path would present that byte as alpha (`docs/devel/GPU_ACCELERATION.md` § "The alpha trap"). By default the display stays XRGB8888 and the display shader ignores the fourth byte, and LVGL then skips clearing each area before redrawing it. `0` switches the display to ARGB8888 so LVGL keeps the byte a real alpha instead.
 
 | Property | Value |
 |----------|-------|
 | **Values** | `1` (keep XRGB8888), `0` (switch to ARGB8888) |
 | **Default** | `1` |
 | **Invalid** | Any other value is ignored with a warning, and the default is kept |
-| **File** | `src/api/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-xrgb-shader.patch` |
+| **File** | `src/platform/display/display_backend_drm.cpp` (EGL builds only), `patches/lvgl-egl-xrgb-shader.patch` |
 
 On aarch64, LVGL's NEON blends into an XRGB8888 destination write 0 into the fourth byte of every pixel they mix through a mask or partial opacity, fully covered pixels included (a plain full-opacity fill writes `0xFF`), so with the default that byte is 0 wherever anything was antialiased or masked and the shader has to ignore it outright. The C blends an x86 test build uses leave the byte alone, so only the device shows this. An ARGB8888 display (`0`) has the opposite trap: LVGL copies an XRGB8888 image or canvas into it byte for byte, so whatever the source's fourth byte holds, including the 0 those blends leave, arrives as alpha.
 
 A defect here is invisible to `ctl screenshot` for the same reason. Check the panel by eye: icons, borders and antialiased text must not turn black.
+
+### `HELIX_FBDEV_VSYNC`
+
+Vertical-blank wait on the framebuffer backend (`HELIX_DISPLAY_BACKEND=fbdev`). With `1`, each frame waits for the next vblank (`FBIO_WAITFORVSYNC`) before its first flush, so the panel is less likely to show half of one frame and half of the next. The cost is that the LVGL thread blocks for up to one refresh interval per frame. Off by default while hardware tests decide which panels gain from it. A framebuffer driver that rejects the ioctl logs one LVGL warning and the wait stays off for the rest of the run.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1`, `true`, `yes` or `on` (wait for vblank); anything else (no wait) |
+| **Default** | Off |
+| **Invalid** | Reads as off |
+| **File** | `src/platform/display/display_backend_fbdev.cpp`, `patches/lvgl-fbdev-vsync-runtime.patch` |
+
+```bash
+HELIX_FBDEV_VSYNC=1 ./bin/helix-screen -vv
+```
+
+### `HELIX_RENDER_SCALE`
+
+Render scale on the Linux framebuffer and DRM dumb-buffer backends, for development. LVGL lays the UI out at the native panel size divided by the scale, and every flush is upscaled (nearest pixel) and rotated into the framebuffer in one copy (`src/platform/render_scale.cpp`). A 1920x1200 panel at `150` lays out at 1280x800. Touch follows without configuration, since the evdev driver scales the digitizer's range to the smaller display. The persistent setting is `/display/render_scale` in `settings.json` (`0` automatic, or a percent from `100` to `400`); this variable overrides it. Both are read once at startup, so a change applies after a restart. Automatic is 1 on Linux. The EGL path ignores it with a warning. A stored touch calibration records the scale it was solved at (`/input/calibration/scale`) and is moved to the running scale, so the crash dialog (always native) and the app agree.
+
+| Property | Value |
+|----------|-------|
+| **Values** | A percent (`150`) or a factor (`1.5`), from 1 to 4 |
+| **Default** | Unset: `/display/render_scale`, else 1 |
+| **Invalid** | Ignored; the setting applies |
+| **File** | `src/application/display_manager.cpp`, `src/platform/display/display_backend_fbdev.cpp`, `src/platform/display/display_backend_drm.cpp`, `patches/lvgl-fbdev-render-scale.patch`, `patches/lvgl-drm-render-scale.patch` |
+
+```bash
+HELIX_RENDER_SCALE=150 ./bin/helix-screen -vv
+```
 
 ### `HELIX_HEADLESS`
 
@@ -759,7 +834,7 @@ RAM/core count suggests, or to check a branch you do not have hardware for.
 |----------|-------|
 | **Values** | `skirt` (hard-edged rim under each key), `emboss` (an edge on the key face, no shadow), `flat` (neither) |
 | **Default** | Auto — `emboss` on the `EMBEDDED` tier, `skirt` above it, `flat` on ESP32 builds |
-| **Files** | `include/ui_keycap_style.h`, `src/ui/ui_keycap_style.cpp`, `src/ui/ui_keyboard_manager.cpp` |
+| **Files** | `include/ui_keycap_style.h`, `src/ui/components/ui_keycap_style.cpp`, `src/ui/components/ui_keyboard_manager.cpp` |
 
 ```bash
 # A device where 30-plus per-key box shadows cost more than its tier implies
@@ -899,7 +974,7 @@ Press-debounce for the calibration wizard. **On by default.** The calibration st
 |----------|-------------|---------|
 | `HELIX_TOUCH_CAL_DEBOUNCE` | Capture-on-press / commit-on-release debounce. Set to `0` to opt out to the legacy sample-on-press path. | Enabled |
 
-**How it works:** `on_press()` captures the press point without sampling; `on_release()` commits it. A commit within **150 ms** (`REFRACTORY_MS`) of the previous committed sample is treated as bounce and dropped. A **600 ms** (`STALL_COMMIT_MS`) stall timer commits a pending press for controllers that never deliver a clean release, so calibration can never wedge. Setting `HELIX_TOUCH_CAL_DEBOUNCE=0` restores the exact legacy behavior — sample on every press, release is a no-op — for A/B testing on real hardware.
+**How it works:** `on_press()` captures the press point without sampling; `on_release()` commits it. A commit within **150 ms** (`kRefractoryMs`) of the previous committed sample is treated as bounce and dropped. A **600 ms** (`kStallCommitMs`) stall timer commits a pending press for controllers that never deliver a clean release, so calibration can never wedge. Setting `HELIX_TOUCH_CAL_DEBOUNCE=0` restores the exact legacy behavior — sample on every press, release is a no-op — for A/B testing on real hardware.
 
 **Composes with `HELIX_DEBUG_TOUCH`:** set both to capture the validation evidence in a debug bundle — `HELIX_DEBUG_TOUCH=1` logs one `[TouchDebug] sample N/3 …` line per recorded sample, and with debounce on you also get `[TouchDebug] dropped bounce sample, dt=…ms` for each collapsed burst press.
 
@@ -959,7 +1034,7 @@ Force the G-code preview rendering mode.
 |----------|-------|
 | **Values** | `2D`, `3D` |
 | **Default** | unset — Auto, which resolves to 3D on GLES-capable builds and 2D elsewhere |
-| **Files** | `include/gcode_render_mode_policy.h`, `src/ui/ui_gcode_viewer.cpp`, `src/ui/ui_panel_print_status.cpp` |
+| **Files** | `include/gcode_render_mode_policy.h`, `src/ui/gcode/ui_gcode_viewer.cpp`, `src/ui/print/ui_panel_print_status.cpp` |
 
 Only the exact strings `2D` and `3D` are honored — matching is case-sensitive, so
 `3d` is an unrecognized value. An unrecognized value resolves to 2D (the renderer
@@ -978,7 +1053,7 @@ Force the G-code memory safety check to fail, simulating a memory-constrained de
 |----------|-------|
 | **Values** | `1` (force failure), unset (normal behavior) |
 | **Default** | Unset (normal memory checking) |
-| **File** | `src/system/memory_utils.cpp` |
+| **File** | `src/diagnostics/memory_utils.cpp` |
 
 ```bash
 # Force memory check to fail - viewer falls back to thumbnail mode
@@ -1048,7 +1123,7 @@ forced comparison covers all of it; the device tier sets them independently.
 |----------|-------|
 | **Values** | `1` (force both on), `0` (force both off), unset (device tier decides) |
 | **Default** | Unconstrained: both on. Constrained: outline on, antialiasing off. |
-| **File** | `include/gcode_ssao_policy.h`, `src/ui/ui_gcode_viewer.cpp`, `src/rendering/gcode_layer_renderer.cpp` |
+| **File** | `include/gcode_ssao_policy.h`, `src/ui/gcode/ui_gcode_viewer.cpp`, `src/rendering/gcode_layer_renderer.cpp` |
 
 Only the exact strings `0` and `1` are honoured; anything else (including empty,
 `true`, `yes`) falls through to the tier.
@@ -1067,9 +1142,7 @@ HELIX_SSAO=0 ./build/bin/helix-screen --test --gcode-file model.gcode -vv &
 
 **Performance.** The outline pass is ~2 ms per cache revalidation, measured on a
 real AD5M. The antialiasing is not minimal:
-Wu's algorithm measures about **6.1x** the aliased rasterization cost
-(`tests/unit/test_gcode_raster_bench.cpp`, run with
-`./build/bin/helix-tests "[raster_bench]"`). On the 135,197-segment test plate
+Wu's algorithm measures about **6.1x** the aliased rasterization cost. On the 135,197-segment test plate
 that is roughly 29 ms aliased against 178 ms antialiased, and the adaptive
 controller settles at 49 layers per frame instead of 22 - so a preview appears
 about 2.2x faster with antialiasing off. That is why the constrained tier keeps
@@ -1087,7 +1160,7 @@ Force the bed mesh visualization to use 2D heatmap mode instead of 3D surface re
 |----------|-------|
 | **Values** | `1` (enable), unset (disable) |
 | **Default** | Off (3D surface when available) |
-| **File** | `src/ui/ui_bed_mesh.cpp` |
+| **File** | `src/ui/calibration/ui_bed_mesh.cpp` |
 
 ```bash
 # Force 2D heatmap visualization
@@ -1107,7 +1180,7 @@ Temporary override for the `sound.pwm_channel` setting, which names a passive bu
 | **Values** | `<chip>:<channel>`, e.g. `0:0` for `/sys/class/pwm/pwmchip0/pwm0` |
 | **Default** | unset |
 | **Precedence** | `HELIX_PWM_SOUND` env > `/sound/pwm_channel` setting > no named buzzer |
-| **File** | `src/system/pwm_sound_backend.cpp` (`PWMSoundBackend::resolve_channel`) |
+| **File** | `src/sound/pwm_sound_backend.cpp` (`PWMSoundBackend::resolve_channel`) |
 
 ```bash
 # Try a buzzer on pwmchip0/pwm0 for one run
@@ -1122,11 +1195,28 @@ Audible floor for one theme note on the PWM sysfs buzzer backend (ad5m/ad5m-br, 
 |----------|-------|
 | **Values** | milliseconds, clamped to 10-100; non-numeric or <= 0 keeps the default |
 | **Default** | `20` |
-| **File** | `src/system/pwm_sound_backend.cpp` (`PWMSoundBackend::initialize`) |
+| **File** | `src/sound/pwm_sound_backend.cpp` (`PWMSoundBackend::initialize`) |
 
 ```bash
 # Rig tuning: stretch the audible floor
 HELIX_PWM_MIN_NOTE_MS=35 ./build/bin/helix-screen
+```
+
+### `HELIX_PCM_PLAYER`
+
+The player the PCM pipe backend streams through (the unified MIPS build: a static binary that cannot open the K1's ALSA codec itself, so a child `aplay` reads raw S16 mono from a pipe). Unset, the backend takes the first executable of `/usr/bin/aplay`, `/usr/local/bin/aplay`, `/bin/aplay`, `/usr/sbin/aplay` and additionally requires a playback node (`pcmC*D*p`) under `/dev/snd`; a named path skips the `/dev/snd` check. Read once at backend probe (`SoundManager::create_backend()`); relaunch to change it. Set it in the shell that starts the binary: `helixscreen.env` does not reach it, because the launcher's allowlist admits no variable that names a program to run. To turn sound off on a device, use the `disable_sound` setting.
+
+| Property | Value |
+|----------|-------|
+| **Values** | a path to an `aplay`-compatible player; `0`, `off` or `no` disables the backend |
+| **Default** | unset |
+| **File** | `src/sound/pcm_pipe_sound_backend.cpp` (`PcmPipeSoundBackend::find_player`) |
+
+```bash
+# K1: play through a wrapper script instead of the stock aplay
+HELIX_PCM_PLAYER=/usr/data/aplay-wrapper.sh ./helix-screen
+# Keep the Sound row hidden even though aplay exists
+HELIX_PCM_PLAYER=0 ./helix-screen
 ```
 
 ### `HELIX_ALSA_KEEPALIVE`
@@ -1137,7 +1227,7 @@ Overrides the ALSA backend's idle-clock detection. Detection keeps the card cloc
 |----------|-------|
 | **Values** | `1`, `true`, `yes` or `on` keeps the clock alive; any other non-empty value parks it |
 | **Default** | unset - per-device detection |
-| **File** | `src/system/alsa_sound_backend.cpp`; detection in `include/alsa_clock_keepalive.h#device_needs_clock_keepalive` |
+| **File** | `src/sound/alsa_sound_backend.cpp`; detection in `include/alsa_clock_keepalive.h#device_needs_clock_keepalive` |
 
 ### `HELIX_JZ_*` (jz_pwm rig tuning)
 
@@ -1156,7 +1246,7 @@ Ear-sweep knobs for the AD5X jz_pwm backend's tracker voice path — one variabl
 
 | Property | Value |
 |----------|-------|
-| **File** | `src/system/jz_pwm_sound_backend.cpp` (`JzPwmSoundBackend::initialize`) |
+| **File** | `src/sound/jz_pwm_sound_backend.cpp` (`JzPwmSoundBackend::initialize`) |
 
 ---
 
@@ -1172,7 +1262,7 @@ The WiFi backend normally finds the control socket automatically: it auto-detect
 |----------|-------|
 | **Values** | Absolute directory path containing the per-interface socket (e.g. `wlan0`) |
 | **Default** | Unset — auto-detect + known fallbacks |
-| **File** | `src/api/wifi_backend_wpa_supplicant.cpp` |
+| **File** | `src/network/wifi_backend_wpa_supplicant.cpp` |
 
 ```bash
 # Point HelixScreen at a vendor's non-standard control socket directory
@@ -1196,7 +1286,35 @@ device deployment should ever need it.
 |----------|-------|
 | **Values** | Absolute directory path to use in place of `/sys/class/net` |
 | **Default** | Unset — the real `/sys/class/net` |
-| **File** | `src/api/wifi_backend_wpa_supplicant.cpp` |
+| **File** | `src/network/wifi_backend_wpa_supplicant.cpp` |
+
+### `HELIX_WPA_PROC_ROOT`
+
+Override the process table the wpa backend scans for a running
+`wpa_supplicant` (its `-O`, `-c` and `-i` arguments).
+
+Each `start()` walks every PID's `cmdline` several times. On a device that is
+a few hundred files; on a host carrying tens of thousands of processes, such as
+a container that never reaps its zombies, it is seconds, and `start()` gives
+initialization 5 s. The fake-supplicant unit tests
+(`tests/test_helpers/wpa_fake_supplicant.h`) pin it to an empty directory so
+their timing does not depend on the host. No device deployment should need it.
+
+| Property | Value |
+|----------|-------|
+| **Values** | Absolute directory path to use in place of `/proc` |
+| **Default** | Unset — the real `/proc` |
+| **File** | `src/network/wifi_backend_wpa_supplicant.cpp` |
+
+### `HELIX_WPA_SYS_ROOT`
+
+Override the sysfs tree the wpa backend reads when it resolves a WiFi interface (the rfkill switches' `soft` attribute). A test seam, like `HELIX_WPA_PROC_ROOT`; no device deployment should need it.
+
+| Property | Value |
+|----------|-------|
+| **Values** | Absolute directory path to use in place of `/sys` |
+| **Default** | Unset or empty: the real `/sys` |
+| **File** | `src/network/wifi_backend_wpa_supplicant.cpp` |
 
 ### `HELIX_NETD_SOCKET`
 
@@ -1213,7 +1331,7 @@ non-standard deployment or at a test double.
 |----------|-------|
 | **Values** | Absolute path to an AF_UNIX SOCK_STREAM socket |
 | **Default** | `/run/netd.sock` |
-| **File** | `src/api/netd_protocol.cpp` |
+| **File** | `src/network/netd_protocol.cpp` |
 
 ```bash
 # Run the app against a fake daemon on a dev box
@@ -1235,7 +1353,7 @@ the factory falls through to NetworkManager/wpa_supplicant.
 |----------|-------|
 | **Values** | Absolute path to an executable file |
 | **Default** | `/opt/config/mod/.bin/exec/netd` |
-| **File** | `src/api/netd_protocol.cpp` |
+| **File** | `src/network/netd_protocol.cpp` |
 
 ```bash
 # Force the netd backends active on a dev box by naming any executable
@@ -1244,11 +1362,15 @@ HELIX_NETD_BIN=/bin/true HELIX_NETD_SOCKET=/tmp/fake-netd.sock ./build/bin/helix
 
 Recovery-boot note: a boot that ships the daemon but runs the stock stack
 (the firmware's own netd-failure fallback, or a `SKIP_MOD_SOFT` boot) still
-selects the netd backends — the binary is present, so the probe commits.
-WiFi then reads unavailable until the daemon returns; Ethernet still shows
-kernel state (the netd ethernet backend falls back to the kernel reading
-when the daemon is unreachable). Point `HELIX_NETD_BIN` at a nonexistent
-path in `helixscreen.env` to make such a boot use the stock backends.
+selects the netd backends, because the binary is present and the probe commits.
+When the connect then finds no daemon socket, no netd process is running,
+and a running wpa_supplicant accepts a client on its control socket, WiFi
+falls back to the wpa_supplicant backend. With no
+supplicant running, WiFi reads unavailable until the daemon returns. Ethernet
+still shows kernel state (the netd ethernet backend falls back to the kernel
+reading when the daemon is unreachable). Point `HELIX_NETD_BIN` at a
+nonexistent path in `helixscreen.env` to make such a boot use the stock
+backends from the start.
 
 ---
 
@@ -1264,7 +1386,7 @@ Automatically quit the application after a specified duration.
 |----------|-------|
 | **Values** | `100` to `3600000` (milliseconds) |
 | **Default** | No timeout (run indefinitely) |
-| **File** | `src/config/environment_config.cpp` (surfaced via `src/application/application.cpp`) |
+| **File** | `src/core/environment_config.cpp` (surfaced via `src/application/application_bootstrap.cpp`) |
 
 ```bash
 # Quit after 5 seconds
@@ -1283,7 +1405,7 @@ Automatically capture a screenshot before quitting (use with `HELIX_AUTO_QUIT_MS
 |----------|-------|
 | **Values** | `1` (enable) |
 | **Default** | Disabled |
-| **File** | `src/config/environment_config.cpp` (surfaced via `src/application/application.cpp`) |
+| **File** | `src/core/environment_config.cpp` (surfaced via `src/application/application_bootstrap.cpp`) |
 
 ```bash
 # Automated screenshot capture (screenshot.sh drives helix-screen ctl end to end)
@@ -1298,7 +1420,7 @@ Enable frame counting and FPS reporting for performance testing.
 |----------|-------|
 | **Values** | Any value (presence enables) |
 | **Default** | Disabled |
-| **File** | `src/config/environment_config.cpp` (surfaced via `src/application/application.cpp`) |
+| **File** | `src/core/environment_config.cpp` (surfaced via `src/application/application_bootstrap.cpp`) |
 
 ```bash
 # Run performance benchmark
@@ -1319,13 +1441,13 @@ Auto-start X-axis input shaper calibration when the panel loads.
 |----------|-------|
 | **Values** | Any value (presence enables) |
 | **Default** | Disabled |
-| **File** | `src/ui/ui_panel_input_shaper.cpp` |
+| **File** | `src/ui/calibration/ui_panel_input_shaper.cpp` |
 
 ```bash
 # Test input shaper panel with auto-start (drive the UI with helix-screen ctl —
 # see docs/devel/HELIXCTL.md)
 INPUT_SHAPER_AUTO_START=1 ./build/bin/helix-screen --test &
-./build/bin/helix-screen ctl navigate advanced; ./build/bin/helix-screen ctl click row_input_shaping
+./build/bin/helix-screen ctl navigate advanced; ./build/bin/helix-screen ctl click row_calibration; ./build/bin/helix-screen ctl click cal_tile_input_shaper
 ```
 
 ### `SCREWS_AUTO_START`
@@ -1336,7 +1458,7 @@ Auto-start bed screw probing when the screws tilt panel loads.
 |----------|-------|
 | **Values** | Any value (presence enables) |
 | **Default** | Disabled |
-| **File** | `src/ui/ui_panel_screws_tilt.cpp` |
+| **File** | `src/ui/calibration/ui_panel_screws_tilt.cpp` |
 
 ```bash
 # Test screws panel with auto-start
@@ -1382,7 +1504,7 @@ constructor, so the suite never arms the mounter regardless of euid.
 |----------|-------|
 | **Values** | `0` (fallback mounting off), anything else or unset (on for root) |
 | **Default** | Enabled when running as root |
-| **File** | `src/api/usb_automount.cpp`, `include/usb_automount.h` |
+| **File** | `src/platform/usb/usb_automount.cpp`, `include/usb_automount.h` |
 
 ```bash
 # Leave USB mounting entirely to the platform's own mounter.
@@ -1396,13 +1518,13 @@ a device with no adapter: no system-bus connection is opened and no BlueZ pairin
 registered. A native build puts `libhelix-bluetooth.so` beside `helix-screen` and
 `helix-tests`, so a `--test` run leaves it unloaded unless this is `1`, and a desktop opening
 the Bluetooth settings never has its default agent taken. The unit-test binary pins `0` in
-its startup constructor. Decision: `src/system/bluetooth_loader.cpp#bluetooth_enabled`.
+its startup constructor. Decision: `src/label_printer/bluetooth_loader.cpp#bluetooth_enabled`.
 
 | Property | Value |
 |----------|-------|
 | **Values** | `0` (never load), `1` (load, `--test` included), anything else or unset (load except under `--test`) |
 | **Default** | Loaded in production, not loaded under `--test` |
-| **File** | `src/system/bluetooth_loader.cpp` |
+| **File** | `src/label_printer/bluetooth_loader.cpp` |
 
 ```bash
 # Exercise the real plugin from a mock run on a machine with an adapter.
@@ -1424,7 +1546,7 @@ tenth of a degree every sample, so a value hash never matches and nothing is eve
 |----------|-------|
 | **Values** | `0` (skip disabled, always render), anything else or unset (skip enabled) |
 | **Default** | Skip **enabled** |
-| **File** | `src/ui/ui_temp_graph.cpp`, `include/temp_graph_column_map.h` |
+| **File** | `src/ui/controls/ui_temp_graph.cpp`, `include/temp_graph_column_map.h` |
 
 ```bash
 # Baseline: every dirtied frame renders. Pair with -vv for the per-render timing.
@@ -1436,23 +1558,34 @@ skip ineffective, ~10ms after coalescing equal-height column runs, with ~47% of 
 outright. Most of the original cost was `lv_canvas_finish_layer()` rasterising 456 separate
 single-column fills, not the pixels themselves.
 
+### `HELIX_SWEEP_PREVIEW_OFF`
+
+Turn the live sweep preview off for one run: the Input Shaper panel and wizard step MEASURING
+charts and the Belt Tension chart draw nothing while the sweep runs, and the CSV curve appears
+at the end as it does without a stream. It exists for measuring what the preview costs on a
+board (the on/off CPU comparison in `BELT_TENSION.md` § Live preview), so it is a temporary
+override and not a setting. Logged once at info: `[LiveSweepPreview] HELIX_SWEEP_PREVIEW_OFF set`.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1`, `true`, `yes` or `on` (the `env_flag` set) |
+| **Default** | Unset, preview on wherever a stream is reachable |
+| **File** | `src/calibration/live_sweep_preview.cpp` (`LiveSweepPreview::arm`) |
+
 ### `HELIX_BELT_CAPTURE_DIR`
 
-Write every resolved pluck event from the live belt tuner (`BeltListenSession`) to disk, in the
-same format `tests/fixtures/belt_plucks/` already uses. Diagnostic only, for the reference-machine
-hardware pass: every threshold in `PluckDetector` and `pitch_estimator` was measured against a
-small, fixed capture set, and the algorithm has since been tuned against that same set. This is
-the instrument that collects the next round — a capture drops straight in as a new fixture with no
-conversion step.
+Write every resolved pluck event from the pluck belt tuner's `BeltListenSession` to disk, in the
+same format `tests/fixtures/belt_plucks/` already uses. Diagnostic only, for hardware sessions: the
+pluck engine's thresholds were set on two machines' captures, and this is the instrument that
+collects the next round. A capture drops straight in as a new fixture with no conversion step.
 
-Off unless set: unset costs nothing (no buffering, no allocation, no branch on the sample path) and
-a normal user run never writes these files. When set, each resolved event (accepted **and**
-rejected — a rejection is the case most worth diagnosing) writes the live detection window and,
-once one was extracted, the separate ring-down as two files, since conflating those two buffers is
-exactly the mistake `PluckDetector`'s doc comments exist to prevent. The quiet buffer a session
-learned its noise floor and quiet spectrum from is written once, alongside `learn_noise_floor()`.
-Filenames carry an incrementing sequence number so same-second events cannot collide:
-`event_0000_ACCEPTED_detection.csv` / `event_0000_ACCEPTED_ringdown.csv`, `quiet_0000_quiet.csv`.
+Off unless set: unset costs nothing and a normal user run never writes these files. When set, each
+resolved event (accepted **and** refused - a refusal is the case most worth diagnosing) writes the
+event (from before its onset to the end of its window) and, when the window was read, that window,
+as two files: the two are different buffers and a file always says which it holds. The quiet buffer
+the session learned its background from is written once, from `learn_background()`. Filenames carry
+an incrementing sequence number so same-second events cannot collide:
+`event_0000_ACCEPTED_event.csv` / `event_0000_ACCEPTED_ringdown.csv`, `quiet_0000_quiet.csv`.
 
 | Property | Value |
 |----------|-------|
@@ -1460,12 +1593,22 @@ Filenames carry an incrementing sequence number so same-second events cannot col
 | **Default** | Unset |
 | **File** | `include/belt_capture.h`, `src/calibration/belt_capture.cpp`, `src/calibration/belt_listen_session.cpp` |
 
+Belt Tension's pluck mode runs a `BeltListenSession`, so a pluck session on the screen writes
+here. The sweeps never pass through it.
+
+**Setting it on a device:** the launcher refuses directory keys from `helixscreen.env` (it
+names the refusal in `HELIX_ENV_LINES_SKIPPED`), so this variable comes from the service
+instead. With sudo: a drop-in, removed when done,
+
 ```bash
-mkdir -p /tmp/belt-captures
-HELIX_BELT_CAPTURE_DIR=/tmp/belt-captures ./build/bin/helix-screen --test -vv
-# ... drive the belt tuner (ctl navigate belt_tension, or physically pluck on real hardware) ...
-ls /tmp/belt-captures
+sudo mkdir -p /etc/systemd/system/helixscreen.service.d
+printf '[Service]\nEnvironment=HELIX_BELT_CAPTURE_DIR=%s/belt-captures\n' "$HOME" |
+  sudo tee /etc/systemd/system/helixscreen.service.d/belt-capture.conf
+sudo systemctl daemon-reload && sudo systemctl restart helixscreen
 ```
+
+or, until the next reboot, `sudo systemctl set-environment HELIX_BELT_CAPTURE_DIR=$HOME/belt-captures`
+and a restart (`unset-environment` undoes it).
 
 Each rendered file's header extends the existing `sample_rate_hz=` / `rms_over_noise_floor=` line
 with the verdict fields (`verdict=`, `onset_rise=`, `decay_end_ratio=`, `harmonic_concentration=`,
@@ -1508,7 +1651,7 @@ is refused, with a clear "unavailable in this build" message
 |----------|-------|
 | **Values** | `1` (force on), `0` (force off), unset (use build default) |
 | **Default** | **ON for official packaging builds** (`HELIX_PACKAGING=1` sets `ENABLE_DIAGNOSTIC_UPLOADS=yes`); **OFF for every other build**, including plain local `make` and cross builds |
-| **File** | `src/system/diag_upload_gate.cpp` |
+| **File** | `src/diagnostics/diag_upload_gate.cpp` |
 
 ```bash
 # A native dev run that should be able to upload:
@@ -1540,7 +1683,7 @@ the crash path would auto-file a live GitHub issue).
 |----------|-------|
 | **Values** | an `http://` URL |
 | **Default** | unset (the compiled-in `crash.helixscreen.org` endpoints) |
-| **File** | `src/system/debug_bundle_collector.cpp`, `src/system/crash_reporter.cpp` |
+| **File** | `src/diagnostics/debug_bundle_collector.cpp`, `src/diagnostics/crash_reporter.cpp` |
 
 ### `HELIX_HOT_RELOAD`
 
@@ -1550,7 +1693,7 @@ Enable XML hot reload for live UI editing. When enabled, a background thread pol
 |----------|-------|
 | **Values** | `0` (force off), `1` (force on), unset (use build default) |
 | **Default** | **ON for native builds** (no `HELIX_RELEASE_BUILD`); **OFF for cross-compiled release targets** (Pi, AD5M, K1, etc.) |
-| **File** | `src/system/runtime_config.cpp`, `src/application/xml_hot_reloader.cpp` |
+| **File** | `src/settings/runtime_config.cpp`, `src/application/xml_hot_reloader.cpp` |
 
 ```bash
 # Native dev build: hot reload is already ON by default — just run:
@@ -1564,7 +1707,7 @@ HELIX_HOT_RELOAD=0 ./build/bin/helix-screen --test -vv
 ```
 
 **How it works:**
-1. On startup, recursively scans `ui_xml/` and records file modification times (skips `translations/` and `.claude-recall/`)
+1. On startup, recursively scans `ui_xml/` and records file modification times (skips `translations/`)
 2. Every 500ms, checks all tracked XML files for mtime changes
 3. On change: reads the file and validates XML well-formedness on the polling thread (no LVGL state touched). If the file is mid-write (truncated, briefly empty during atomic rename) or has a syntax error, the reload is deferred — the existing UI stays live and the next poll retries. Mtime cache is not updated on failure.
 4. If valid: queues `lv_xml_component_unregister()` + `lv_xml_register_component_from_data()` on the LVGL main thread, then fires `NavigationManager::rebuild_active_views()` which tears down + recreates the active panel, all overlays, and the top modal.
@@ -1573,7 +1716,7 @@ HELIX_HOT_RELOAD=0 ./build/bin/helix-screen --test -vv
 **Limitations:**
 - **New files are not detected.** Only files present when the app starts are tracked. Adding a new XML file requires a restart.
 - **Component re-registration only.** If the XML change requires new subjects, callbacks, or C++ code, a full rebuild + restart is needed.
-- **`globals.xml`, `color_picker.xml` and `components/color_swatch_grid.xml` never reload.** Their registered scopes are extended from C++ after startup — `globals` owns every XML subject in the app plus the runtime theme constants, and unregistering it frees storage LVGL does not own. Editing them logs a warning and requires a restart.
+- **`globals.xml` never reloads.** Its registered scope is extended from C++ after startup: `globals` owns every XML subject in the app plus the runtime theme constants, and unregistering it frees storage LVGL does not own. Editing it logs a warning and requires a restart.
 - **Breakpoint overrides only reload the copy in effect.** A component with a `micro/` or `portrait/` variant exists as several files that all register under one name. Only the copy the active layout resolves to reloads; editing a shadowed copy logs at debug and takes effect on the next launch at that breakpoint.
 - **A rebuild reproduces the XML, not what C++ put in the tree.** Subject-bound content comes back on its own, and so does anything populated in `create()`/`setup()` or `on_activate()` — the rebuild re-runs both. Content a view populates from a *separate* entry point (a `show_for_*()`, a click handler) is not restored unless that view overrides `IPanelLifecycle::repopulate()`, which `rebuild()` calls once the new tree exists. `HomePanel`, `AmsEditOverlay` and `PrintSelectPanel` (which re-renders the file list it holds, #1616) do; a view that populates dropdown options or list rows from a click handler and does not override it will come back empty. See `include/panel_lifecycle.h`.
 - **Some transient state still resets.** Scroll position, the current carousel page and unsaved text typed into a field are not preserved. `AmsEditOverlay` restores its dropdowns from the working slot, so a vendor/type change made but not yet saved snaps back. Modals rebuild via `Modal::show(component_name)`, which drops any per-invocation attributes the original caller passed.
@@ -1592,13 +1735,13 @@ vim ui_xml/home_panel.xml
 
 ### `HELIX_FLOW_SEGMENT`
 
-Pin the filament-path animation to one segment so a single leg of the path can be inspected in isolation. Sets the active slot to 0 if none is set, forces `filament_segment` to the named value, and keeps a 30 ms repaint timer alive so the flow dots keep moving.
+Pin the filament-path animation to one segment so a single leg of the path can be inspected in isolation. Sets the active slot to 0 if none is set, forces `filament_segment` to the named value, and keeps a 30 ms repaint timer alive so the flow chevrons keep moving.
 
 | Property | Value |
 |----------|-------|
 | **Values** | `PREP`, `LANE`, `HUB`, `OUTPUT`, `TOOLHEAD`, `NOZZLE` (matched case-insensitively) |
 | **Default** | Unset — segment follows real AMS state |
-| **Files** | `src/ui/ui_filament_path_topology.cpp`, `src/ui/ui_filament_path_anim.cpp` |
+| **Files** | `src/ui/filament/ui_filament_path_topology.cpp`, `src/ui/filament/ui_filament_path_anim.cpp` |
 
 ```bash
 # Freeze the path at the hub leg with flow animation running
@@ -1609,6 +1752,19 @@ HELIX_FLOW_SEGMENT=HUB ./build/bin/helix-screen --test -vv &
 **Presence alone pins the animation on.** Independently of the value, `stop_flow_animation()` becomes a no-op whenever this variable is set — the flow never stops, even when the AMS state says it should. An *unrecognized* value therefore still disables the stop path and still spawns the repaint timer; it just leaves the segment alone.
 
 ---
+
+### `HELIX_UNIT_ART_FEEDER`
+
+Picks which baked drawing a filament unit that holds no spools (BMCU, MMX, 3MS, AD5X IFS)
+uses on the overview. Dev-only: read once at first use, not a setting.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `spools`, `stubs` |
+| **Default** | `spools`: 200 mm spools behind the body |
+
+`stubs` draws the body alone, framed to itself, with a coloured tube leaving each inlet. Any other
+value means `spools`.
 
 ## Debugging
 
@@ -1621,7 +1777,7 @@ Enable verbose subject debugging with stack traces. When LVGL subject type misma
 | **Values** | `1` (enable), unset (disable) |
 | **Default** | Disabled |
 | **CLI equivalent** | `--debug-subjects` |
-| **File** | `src/system/runtime_config.cpp` |
+| **File** | `src/settings/runtime_config.cpp` |
 
 ```bash
 # Enable via environment variable
@@ -1659,7 +1815,7 @@ Unified touch debugging variable that enables both touch point visualization and
 | **Values** | `1` (enable), unset (disable) |
 | **Default** | Disabled |
 | **CLI equivalent** | `--debug-touches` |
-| **Files** | `src/system/runtime_config.cpp`, `include/touch_calibration.h`, `src/ui/touch_calibration.cpp`, `src/ui/touch_calibration_panel.cpp`, `src/api/display_backend_fbdev.cpp` |
+| **Files** | `src/settings/runtime_config.cpp`, `include/touch_calibration.h`, `src/platform/input/touch_calibration.cpp`, `src/ui/calibration/touch_calibration_panel.cpp`, `src/platform/display/display_backend_fbdev.cpp` |
 | **Legacy alias** | `HELIX_DEBUG_TOUCHES` (still accepted) |
 
 ```bash
@@ -1719,6 +1875,26 @@ HELIX_CRASH_TEST=1 ./helix-screen -vv
 
 **Do not combine with `--test`.** The crash handler is *not* installed in test mode (crashes during development are deliberately not recorded), but this variable is checked unconditionally afterwards — so `--test` gives you a bare segfault with no crash report, which is not what you were trying to verify.
 
+### `HELIX_LVGL_THREAD_CHECK`
+
+What to do when an LVGL entry point is called from a thread other than the LVGL (main) thread. The checked entry points are every subject write (`lv_subject_set_int`/`_float`/`_pointer`/`_color`, `lv_subject_set_string`, `lv_subject_snprintf`) and `lv_subject_notify`, `lv_timer_create`/`lv_timer_delete` (which covers `lv_async_call` and `lv_obj_delete_async`), and `lv_obj_delete`/`lv_obj_clean`.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `off` (or `0`), `report`, `abort`; anything else keeps the default |
+| **Default** | `abort` under `--test` and in `helix-tests`; `off` otherwise |
+| **File** | `src/core/lvgl_thread_check.cpp` (hook), `patches/lvgl_thread_check_hook.patch` (call sites) |
+
+`report` writes one stderr block per distinct call site (the entry point, the thread's name and a backtrace) and an `[LvglThreadCheck]` error line to the log, then carries on. `abort` writes the first one and calls `abort()`, so the run fails at the call that crossed the thread.
+
+```bash
+# List every off-thread call site instead of stopping at the first
+HELIX_LVGL_THREAD_CHECK=report ./build/bin/helix-screen --test -vv
+HELIX_LVGL_THREAD_CHECK=report ./build/bin/helix-tests '[tag]'
+```
+
+The backtrace names only exported symbols; resolve the `(+0x...)` offsets against the same binary with `nm -C`. **Release builds compile the check out** of LVGL (`LV_HELIX_THREAD_CHECK` in `lv_conf.h` is unset under `HELIX_RELEASE_BUILD`, and the ESP32 firmware never sets it), so the variable does nothing on a shipped device.
+
 ### `HELIX_STRICT_OVERLAY_CHECK`
 
 Turn overlay-registration violations from a warning into a hard failure. Mirrors the `HELIX_STRICT_BG_THREAD_CHECK` machinery below: opt-in, dev/test only, compiled out of release builds.
@@ -1746,7 +1922,7 @@ Abort instead of merely warning when the L081 `cluster:pstat-async-delete` Mecha
 |----------|-------|
 | **Values** | `1`, `true`, `yes` or `on` enables; anything else leaves it off |
 | **Default** | Off for a plain run; `HelixTestFixture` opts in via `set_strict_bg_check(true)` |
-| **File** | `src/system/async_lifetime_guard.cpp` |
+| **File** | `src/settings/async_lifetime_guard.cpp` |
 
 ```bash
 # Abort on the first bg-thread anti-pattern hit
@@ -1755,7 +1931,7 @@ HELIX_STRICT_BG_THREAD_CHECK=1 ./build/bin/helix-screen --test -vv
 
 **Read once, at `set_main_thread_id()` time**, so setting it later in the process has no effect — the cost at fire time is a single cached read.
 
-**Release builds ignore the env var *and* compile out the abort branch.** Under `HELIX_RELEASE_BUILD` the detector still emits its telemetry anomaly and debug log, but never aborts: a Snapmaker U1 user (dev `6d10417c`, 2026-05-14) somehow had this set in their environment and hit a stray strict-mode abort (crash signature `307b6f48`). `set_strict_bg_check(true)` still flips the flag in any build — the release build simply has nothing to do with it. See `CLAUDE.md` § "Threading & Lifecycle".
+**Release builds ignore the env var *and* compile out the abort branch.** Under `HELIX_RELEASE_BUILD` the detector still emits its telemetry anomaly and debug log, but never aborts: a Snapmaker U1 user (dev `6d10417c`, 2026-05-14) somehow had this set in their environment and hit a stray strict-mode abort (crash signature `307b6f48`). `set_strict_bg_check(true)` still flips the flag in any build — the release build simply has nothing to do with it. See `.claude/rules/threading.md`.
 
 ---
 
@@ -1769,7 +1945,7 @@ Override the runtime asset directory. When set, the application `chdir()`s to th
 |----------|-------|
 | **Values** | Absolute path to directory containing `ui_xml/`, `assets/`, `config/` |
 | **Default** | Auto-detect from executable path |
-| **File** | `src/application/application.cpp` |
+| **File** | `src/application/application_bootstrap.cpp` |
 
 ```bash
 # Assets on a separate partition
@@ -1804,7 +1980,7 @@ Set the log verbosity level. Preferred over the legacy `HELIX_DEBUG` variable.
 |----------|-------|
 | **Values** | `trace`, `debug`, `info`, `warn`, `error`, `critical`, `off` |
 | **Default** | `warn` |
-| **File** | `scripts/helix-launcher.sh`, `src/system/cli_args.cpp`, `src/application/application.cpp` |
+| **File** | `scripts/helix-launcher.sh`, `src/application/cli_args.cpp`, `src/application/application_bootstrap.cpp` |
 
 ```bash
 # In helixscreen.env (persistent, recommended for deployed systems):
@@ -1930,8 +2106,8 @@ Detection only — nothing is killed. A deadlocked UI thread leaves the process 
 | Property | Value |
 |----------|-------|
 | **Values** | `0`–`3600` seconds. `0` disables detection. Out-of-range and unparseable values are ignored with a warning. |
-| **Default** | `60` (`MainLoopHangDetector::DEFAULT_THRESHOLD_MS`) |
-| **File** | `src/application/application.cpp` (wiring), `include/main_loop_heartbeat.h` (logic) |
+| **Default** | `60` (`MainLoopHangDetector::kDefaultThresholdMs`) |
+| **File** | `src/application/application_startup.cpp` (wiring), `include/main_loop_heartbeat.h` (logic) |
 
 ```bash
 # Trip it quickly while testing the detector
@@ -1951,9 +2127,9 @@ Read by `init_early()`, not by `init()`: the ring is allocated before the config
 
 | Property | Value |
 |----------|-------|
-| **Values** | Positive integer (message count). Zero, negative, and unparseable values are ignored. |
+| **Values** | Positive integer (message count). Zero, negative, and unparseable values are ignored. `helixscreen.env` takes `1`-`100000`. |
 | **Default** | Scales with total RAM: `clamp(total_ram_mb × 16, 2000, 20000)` |
-| **File** | `src/system/logging_init.cpp` (`ring_capacity_for_ram()`) |
+| **File** | `src/diagnostics/logging_init.cpp` (`ring_capacity_for_ram()`) |
 
 ```bash
 # Shrink the ring on a very tight device
@@ -1964,15 +2140,20 @@ HELIX_LOG_RING_LINES=500
 ```
 
 Capacity is derived from the machine rather than fixed, because the ring's useful
-size is "how far back can we see" and that should track the hardware. At roughly
-150 bytes per retained line the formula budgets ~0.24% of RAM:
+size is "how far back can we see" and that should track the hardware. The ring
+writes lines into an open 16 KB chunk and seals full chunks with LZ4 (about 3:1
+on device logs) into a pool of 56 bytes per line. Everything is allocated up
+front: the pool, the open chunk and the 16 KB LZ4 state, ~33 kB fixed plus 56
+bytes a line, so the formula budgets ~0.1% of RAM. Device logs seal at ~45
+bytes a line, so a full ring holds its line count. A line over 4 KB keeps its
+head and a ` [truncated]` marker.
 
 | Device | RAM | Lines | Ring RAM |
 |--------|-----|-------|----------|
-| AD5M | 107 MB | 2000 (floor) | ~300 KB |
-| CC1 | 128 MB | 2048 | ~300 KB |
-| AD5X | 473 MB | 7568 | ~1.1 MB |
-| Pi / CB1 | 2 GB+ | 20000 (cap) | ~2.9 MB |
+| AD5M | 107 MB | 2000 (floor) | ~150 KB |
+| CC1 | 128 MB | 2048 | ~150 KB |
+| AD5X | 473 MB | 7568 | ~470 KB |
+| Pi / CB1 | 2 GB+ | 20000 (cap) | ~1.2 MB |
 
 The 2000 floor is the historical fixed size, so no device regresses; it is also
 the fallback when RAM detection fails. Keyed on **total** RAM, not `MemAvailable`
@@ -1987,7 +2168,7 @@ Control whether the in-memory log ring captures at DEBUG level or matches the co
 |----------|-------|
 | **Values** | A value starting with `0`, `f`, `F`, `n`, or `N` disables. Anything else (including unset) enables. |
 | **Default** | Enabled — ring captures DEBUG regardless of the configured log level |
-| **File** | `src/system/logging_init.cpp` |
+| **File** | `src/diagnostics/logging_init.cpp` |
 
 ```bash
 # Ring matches the configured sink level instead of always capturing debug
@@ -2000,13 +2181,13 @@ The variable is read twice, because the ring is installed by `init_early()` and 
 
 ### `HELIX_LOG_ROTATE_BYTES` / `HELIX_LOG_ROTATE_FILES`
 
-Tune rotating-file-log sizing on constrained-flash platforms. Together they cap total log disk usage at roughly `BYTES × FILES`.
+Tune rotating-file-log sizing on constrained-flash platforms. Together they cap total log disk usage at roughly `kBytes × FILES`.
 
 | Property | Value |
 |----------|-------|
 | **Values** | Positive integers — bytes per file, and number of files retained. Zero and unparseable values fall back to the defaults. |
 | **Default** | `5242880` (5 MiB) × `3` files ≈ 15 MiB cap |
-| **File** | `src/system/logging_init.cpp` |
+| **File** | `src/diagnostics/logging_init.cpp` |
 
 ```bash
 # 1 MiB × 3 files — the CC1 / K1 / AD5M platform-hook setting
@@ -2084,7 +2265,7 @@ Why the launcher refused to evaluate `helixscreen.env` at all, as a classificati
 |----------|-------|
 | **Values** | `kind\|detail\|expected\|path`: kind is `mode`, `owner`, `chain` or `other`; detail is the offending uid (owner) or a short reason (other); expected is the chown target (owner only); a `chain` kind has no producer today (a symlink chain narrows the trusted owners and shows up as `owner`) but the app words it if one appears |
 | **Default** | Unset (no refusal, or no env file) |
-| **Files** | `scripts/helix-launcher.sh` (`helix_env_refuse`), `src/system/env_refusal_notice.cpp` (`parse_env_file_refused`, `env_refusal_copy`) |
+| **Files** | `scripts/helix-launcher.sh` (`helix_env_refuse`), `src/application/env_refusal_notice.cpp` (`parse_env_file_refused`, `env_refusal_copy`) |
 
 The launcher's log line keeps the full repair hint (`chown ... && chmod ...`); the toast carries only the command the kind needs. The toast is the channel's sticky form (`ui_notification_warning_sticky`): it stays on screen until the user closes it, because every setting in the file is being ignored. An unknown kind or missing field yields no notification rather than a broken one. Never set it by hand or in `helixscreen.env`: the launcher unsets both handoff variables before parsing, so an ambient value cannot forge a refusal notice. It inherits to `helix-screen` through the watchdog's `execv` like the rest of the environment.
 
@@ -2096,9 +2277,33 @@ The individual `helixscreen.env` lines the launcher refused, joined by `|` after
 |----------|-------|
 | **Values** | `label:reason` entries joined by `|` (reasons never contain the separator); first `:` splits label from reason, so a reason may itself hold colons |
 | **Default** | Unset (every line loaded, or the file refused outright; see `HELIX_ENV_FILE_REFUSED`) |
-| **Files** | `scripts/helix-launcher.sh` (`helix_env_note_skip`), `src/system/env_refusal_notice.cpp` (`parse_env_lines_skipped`) |
+| **Files** | `scripts/helix-launcher.sh` (`helix_env_note_skip`), `src/application/env_refusal_notice.cpp` (`parse_env_lines_skipped`) |
 
 The app parses this with a pure function that drops malformed entries rather than failing: the launcher owns the format, and a stray entry must not cost the boot. Observed in tests via `helix-launcher.sh --print-env HELIX_ENV_LINES_SKIPPED`, which runs the same parse the launch path does.
+
+### `HELIX_U1_ROOT_SSH_DOWN`
+
+Set to `1` by the Snapmaker U1 platform hook (`ensure_root_ssh`) when the stock firmware's Root access setting is on but `S50dropbear start --force` left no dropbear running. With the stock screen disabled SSH is how the user gets back to it, so the app shows a sticky warning at startup. The hook also logs the failure to syslog (`-t helixscreen`, `user.err`) and to the launcher log.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1`, or unset |
+| **Default** | Unset |
+| **Files** | `assets/config/platform/hooks-snapmaker-u1.sh` (`ensure_root_ssh`), `src/platform/u1_stock_screen.cpp` (`surface_root_ssh_down_from_hook`) |
+
+Only the launcher's own `platform_pre_start` call reaches `helix-screen`; it re-runs the check, so the variable is set only when dropbear is still down at that call.
+
+### `HELIX_U1_RESTORE_TRIGGER`
+
+The Snapmaker U1 restore-stock trigger file. The boot delegate the installer writes over `/etc/init.d/S99input-event-daemon` checks it at boot only (`start`, never a service restart): it removes the file, runs the uninstaller's restore from its overlay copy of `u1_stock_ui.sh` in /etc/helixscreen (re-enables `/usr/bin/gui`, puts back the boot launchers, drops `/oem/.debug` if our installer created it), logs to `printer_data/logs/helixscreen-restore-stock.log` and syslog, and does not start HelixScreen, so the stock screen comes up in that boot. On stock firmware the platform hook exports the path to the app, which is what shows **Settings > System > Restore Stock Screen**; that row refuses while a job holds the machine, writes the same file and reboots, and deletes the file again when the reboot does not dispatch.
+
+| Property | Value |
+|----------|-------|
+| **Values** | A file path |
+| **Default** | `/home/lava/printer_data/config/helixscreen-restore-stock` (Moonraker's config root, so Mainsail and Fluidd can create it) |
+| **Files** | `scripts/snapmaker-u1-setup-autostart.sh` (step 4c delegate), `assets/config/platform/hooks-snapmaker-u1.sh` (export), `scripts/lib/installer/u1_stock_ui.sh` (`u1_restore_stock_ui`), `src/platform/u1_stock_screen.cpp` (`restore_stock_screen_offered`) |
+
+Tests also set `HELIX_U1_RESTORE_LOG` and `HELIX_U1_ROOT` (a mock rootfs prefix for the delegate and `u1_restore_stock_ui`); boot runs with none of them set.
 
 ### `HELIX_SUPERVISED`
 
@@ -2108,7 +2313,7 @@ Marks that `helix-screen` is running under `helix-watchdog`. When an in-app acti
 |----------|-------|
 | **Values** | Any non-empty value (presence is the signal) |
 | **Default** | Unset — an unsupervised process re-execs itself on restart |
-| **Files** | `src/helix_watchdog.cpp` (sets it via `setenv` in the child before `execv`), `src/app_globals.cpp`, `src/system/update_checker.cpp` |
+| **Files** | `src/helix_watchdog.cpp` (sets it via `setenv` in the child before `execv`), `src/app_globals.cpp`, `src/update/update_checker.cpp` |
 
 Set automatically by the watchdog. You should not need to set it by hand — doing so on a genuinely unsupervised process turns "restart" into "quit and stay dead".
 
@@ -2132,7 +2337,7 @@ Standard systemd variable, set for every unit invocation. HelixScreen uses its p
 |----------|-------|
 | **Values** | Set by systemd (a 128-bit ID); the value is never parsed |
 | **Default** | Unset outside a systemd unit |
-| **Files** | `src/app_globals.cpp` (`app_request_restart_service()`), `src/system/update_checker.cpp` |
+| **Files** | `src/app_globals.cpp` (`app_request_restart_service()`), `src/update/update_checker.cpp` |
 
 ```
 [App Globals] Running under systemd - quitting for service restart
@@ -2160,6 +2365,27 @@ HELIX_GUI_PIDFILE=/var/run/gui.pid ./bin/helix-watchdog -- ./bin/helix-screen
 
 Exported by `assets/config/platform/hooks-cc1.sh`. A failed write logs `[Watchdog] Could not write GUI pidfile <path>` and is otherwise non-fatal.
 
+### `HELIX_FIRMWARE_MANAGED`
+
+Declare that the printer's firmware supervises HelixScreen (prestonbrown/helixscreen#2154): it owns the installed package and the host's Moonraker and Klipper configuration, and installs whatever components HelixScreen's features need. HelixScreen then only detects what is there and uses it.
+
+| Property | Value |
+|----------|-------|
+| **Values** | Truthy: `1`, `true`, `yes`, `on`. Anything else, or unset, leaves it off. |
+| **Default** | Unset: off. The variable is the whole contract; where the package lives is not, since a firmware may move it |
+| **File** | `src/platform/platform_info.cpp` (`helix::firmware_supervised()`) |
+
+Exported by the firmware's launch hook; it may also sit in `helixscreen.env`. While it holds, HelixScreen:
+
+- never runs an installer: the HelixPrint plugin's `install.sh` (install, uninstall, relink, Moonraker restart) and the timelapse clone, link and checkout repair all refuse (`src/update/helix_plugin_installer.cpp#run_install_script`, `src/update/local_plugin_installer.cpp#install_plugin_locally`, `src/update/local_plugin_installer.cpp#attach_checkout_to_branch`);
+- never writes under Moonraker's `config` root: uploads, deletes, copies, moves and directory changes there fail with `PERMISSION_DENIED` (`src/api/moonraker_api_internal.h#reject_supervised_config_write`), which covers the helper macros, the timelapse and Spoolman setup and AFC/IFS saves; the config editor refuses every edit on both routes before it writes (`src/klipper/klipper_config_editor.cpp#refuse_while_supervised`), as does the PLR mesh include, and Lua plugins cannot call `machine.update.*` (other than status and refresh) or change files there;
+- never syncs the `[update_manager helixscreen]` stanza, never runs `restore-user-config.sh` at boot, and does not update itself (an explicit `HELIX_DISABLE_AUTO_UPDATES=0`, a developer's override, still turns self-update back on);
+- hides what would only fail (the `firmware_supervised` subject): Setup Timelapse, the Advanced panel's plugin Install and Uninstall rows, Install and Update Helper Macros there and on the Material Z-offset screen, Spoolman setup, Change and Remove, the PLR mesh-include rows, the timelapse macro card and Input Shaper's Save, which says to set the values in the firmware instead. The probe's configuration rows still show their values but take no edit, with the same note, and heater calibration tunes the control the heater already uses rather than offering a switch between PID and MPC. Other plugin install offers open the install dialog, which explains that the plugin comes from the firmware.
+
+Without the variable, two older safety nets still recognise a firmware's own package where they can (`helix::board::firmware_manages_updates()`, today PAXX's `/oem/apps/helixscreen` on a Snapmaker U1): the in-app updater stays off and the HelixPrint plugin is not offered for install. Nothing else keys on the path.
+
+What the firmware provides instead: the HelixPrint plugin (`moonraker-plugin/helix_print.py` from the package, loaded the way it loads its other Moonraker components) with a `[helix_print]` section, the helper macro include if it wants the macro-backed features, and any Spoolman or timelapse configuration.
+
 ### `HELIX_DISABLE_AUTO_UPDATES`
 
 Declare that updates are managed externally, suppressing HelixScreen's in-app update flow. The firmware-facing opt-out — for images where the vendor ships HelixScreen as part of a larger update mechanism.
@@ -2168,7 +2394,7 @@ Declare that updates are managed externally, suppressing HelixScreen's in-app up
 |----------|-------|
 | **Values** | Truthy: `1`, `true`, `yes`, `on`. Falsy: `0`, `false`, `no`, `off`. Case-insensitive, surrounding whitespace trimmed. |
 | **Default** | Unset — defers to the platform (see below) |
-| **File** | `src/app_globals.cpp` (`updates_externally_managed()`), `src/system/platform_info.cpp` (the platform default) |
+| **File** | `src/app_globals.cpp` (`updates_externally_managed()`), `src/platform/platform_info.cpp` (the platform default) |
 
 ```bash
 # In helixscreen.env on a vendor image — suppress in-app updates:
@@ -2178,13 +2404,27 @@ HELIX_DISABLE_AUTO_UPDATES=1
 HELIX_DISABLE_AUTO_UPDATES=0
 ```
 
+While updates are managed externally, the app also leaves Moonraker's `[update_manager helixscreen]` stanza alone whatever its channel: the external updater owns that entry (`src/update/update_checker.cpp#sync_moonraker_channel_for`).
+
 **Set, it decides in either direction; unset, the platform does.** A truthy value suppresses and a falsy value force-enables, which is how a dev box overrides a platform that defaults to managed without a rebuild. An **empty** value counts as unset, not as falsy — `helixscreen.env` can export one, and reading it as an explicit "no" would silently re-enable self-update on a firmware-managed box.
 
-The platform default lives in `helix::platform_defaults_to_external_updates()` (`include/platform_info.h`), the single place any platform is named. It is currently true only for the **Snapmaker U1**, where PAXX Extended Firmware ships HelixScreen as a pinned, sha256-verified `extended-pkg` package in `/oem/apps/helixscreen` — self-updating there overwrites a package the firmware owns. The firmware hook exports `HELIX_DATA_DIR`/`HELIX_SUPERVISED` and friends but never this flag, so keying suppression on the flag alone left every U1 install checking for updates and raising the update modal.
+The platform default lives in `helix::platform_defaults_to_external_updates()` (`include/platform_info.h`), which asks the board module (`helix::board::firmware_manages_updates()`, `include/board_identity.h`), the single place any platform is named. It is true when the running binary is a firmware package's own, or cannot be shown to be ours while such a package exists ([UPDATE_SYSTEM.md](UPDATE_SYSTEM.md) has the rule): today a **Snapmaker U1** on PAXX Extended Firmware running the pinned, sha256-verified `extended-pkg` package in `/oem/apps/helixscreen`, where self-updating would overwrite a package the firmware owns. The firmware hook exports `HELIX_DATA_DIR`/`HELIX_SUPERVISED` and friends but never this flag. A U1 on stock firmware runs our installer's `/userdata/helixscreen` and self-updates.
 
 The result is cached in a function-local static on first call, so changing the environment mid-process has no effect.
 
-In-app updates are suppressed when *either* this flag is truthy *or* self-update is physically impossible (`self_update_supported()` tests write permission on the install root's parent, since the update renames the root). The whitespace trim exists because `helixscreen.env` values routinely carry a stray trailing space.
+In-app updates are suppressed when *either* this flag is truthy *or* self-update is physically impossible (`self_update_supported()` tests write permission on the install root's parent, since the update renames the root, then on the root itself, then whether root is reachable). The whitespace trim exists because `helixscreen.env` values routinely carry a stray trailing space.
+
+### `HELIX_FWUPDATE_UNVERIFIED_APPLY`
+
+Let Settings > Firmware Update install the printer's own firmware on a printer whose update path HelixScreen has read but never run (`Readiness::NeedsDeviceVerification` in `src/update/firmware_update.cpp`). Today that is only stock Snapmaker U1 firmware (`systemUpgrade.sh upgrade all`). For the person verifying that path on their own printer; firmware flashing can brick a printer.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` enables; anything else, or unset, leaves it off |
+| **Default** | Unset (off) |
+| **File** | `src/update/firmware_update.cpp` (`unverified_apply_allowed()`) |
+
+Moonraker `update_manager` entries on the same page need no flag.
 
 ---
 
@@ -2236,7 +2476,7 @@ XDG base directory specification for application data storage.
 |----------|-------|
 | **Values** | Directory path |
 | **Default** | `~/.local/share` |
-| **File** | `src/system/logging_init.cpp` |
+| **File** | `src/diagnostics/logging_init.cpp` |
 
 HelixScreen stores logs and data in `$XDG_DATA_HOME/helixscreen/`.
 
@@ -2248,7 +2488,7 @@ User home directory (standard Unix variable).
 |----------|-------|
 | **Values** | Directory path |
 | **Default** | (from system) |
-| **File** | `src/system/logging_init.cpp` |
+| **File** | `src/diagnostics/logging_init.cpp` |
 
 Used as fallback when `XDG_DATA_HOME` is not set.
 
@@ -2260,7 +2500,7 @@ Override the directory HelixScreen reads and writes its user configuration from 
 |----------|-------|
 | **Values** | Directory path (absolute recommended) |
 | **Default** | `config` (relative to the working directory, which `HELIX_DATA_DIR` may have changed) |
-| **File** | `src/application/data_root_resolver.cpp` (`get_user_config_dir()`) |
+| **File** | `src/core/data_root_resolver.cpp` (`get_user_config_dir()`) |
 
 ```bash
 # Yocto-style split layout: writable config away from a read-only data root
@@ -2317,7 +2557,7 @@ Standard XDG user cache base. Contributes the first entry to the cache-base cand
 |----------|-------|
 | **Values** | Directory path (empty is treated as unset) |
 | **Default** | Unset — falls back to `$HOME/.cache` |
-| **File** | `src/system/helix_paths.cpp` (`xdg_cache_bases()`) |
+| **File** | `src/core/helix_paths.cpp` (`xdg_cache_bases()`) |
 
 Sits at step 4 of the [`HELIX_CACHE_DIR`](#helix_cache_dir) resolution chain, so an explicit `HELIX_CACHE_DIR`, the `/cache/base_directory` config key, and any platform compile-time default all take precedence.
 
@@ -2329,15 +2569,15 @@ Standard temp-directory variables. All three are consulted, in that order, when 
 |----------|-------|
 | **Values** | Directory paths (empty values are skipped) |
 | **Default** | Unset — the install root and the standard temp locations are still probed |
-| **File** | `src/system/update_checker.cpp` (`UpdateChecker::get_download_path()`) |
+| **File** | `src/update/update_checker.cpp` (`UpdateChecker::get_download_path()`) |
 
 **The candidate with the most free space wins — not the first one.** The updater checks every candidate exhaustively so it does not fill a tiny tmpfs or crowd out gcode storage on an embedded device. Setting `TMPDIR` therefore *offers* a location rather than forcing one. Candidates, in the order they are collected:
 
-1. The install root and its parent (usually the largest dedicated partition on embedded devices — CC1 `/user-resource`, Snapmaker U1 `/opt/lava`, K1/K2 `/usr/data`)
+1. The install root and its parent (usually the largest dedicated partition on embedded devices: CC1 `/user-resource`, Snapmaker U1 `/userdata`, K1 `/usr/data`, K2 `/mnt/UDISK`)
 2. `TMPDIR`, `TMP`, `TEMP`
 3. `HOME`
 4. `/tmp`, `/var/tmp`, `/mnt/tmp`
-5. `/data`, `/mnt/data`
+5. `/data`, `/mnt/data`, `/usr/data`, `/root`, `/home/root`
 
 Not to be confused with `TMP_DIR` (underscore), the installer's staging variable — `update_checker.cpp` sets that one for `install.sh` and it is always a dot-prefixed subdirectory, never a bare mount point.
 
@@ -2349,7 +2589,7 @@ Standard executable search path. HelixScreen does not read it to find its own bi
 |----------|-------|
 | **Values** | Colon-separated directory list |
 | **Default** | If unset or empty in a forked child, it is set to `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin` |
-| **File** | `src/system/update_checker.cpp` |
+| **File** | `src/update/update_checker.cpp` |
 
 Systemd services can start with `PATH` cleared entirely. That breaks tools like `tar` and `gunzip`, which spawn their own subprocesses (`gzip`, `sh`) and need a working `PATH` to find them — and it breaks the `execvp()` lookup the updater relies on for BusyBox platforms. The fix is applied in the forked child only, so the parent's environment is untouched.
 
@@ -2361,7 +2601,7 @@ Standard OpenSSL CA-bundle overrides. They are the first choice for the CA store
 |----------|-------|
 | **Values** | Path to a CA bundle file / path to a directory of CA certs |
 | **Default** | Unset: `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`, then `<install>/certs/ca-certificates.crt` are probed in that order |
-| **File** | `src/system/tls_trust.cpp` (`find_ca_store()`, `trusted_request()`) |
+| **File** | `src/network/tls_trust.cpp` (`find_ca_store()`, `trusted_request()`) |
 
 ```bash
 # Point at a bundle on a device without one in the standard location
@@ -2370,7 +2610,7 @@ SSL_CERT_FILE=/usr/data/ca-certificates.crt ./build/bin/helix-screen
 
 The store is resolved on the first such request and logged as `[TLS] Verifying our servers against <path>`. Servers are checked for chain and hostname but not for validity dates, because printers often boot with a 1970 clock. A store that exists but cannot be loaded trusts nothing, so those requests fail with `[TLS] Certificate for '<host>' rejected: ...`. With no store at all the app logs a warning and connects unverified.
 
-Telemetry also refuses to send when no store is found: on devices with no CA bundle at all (AD5M stock firmware), glibc's NSS resolver can `SIGSEGV` during the SSL handshake. The check runs once and is cached, so setting the variable after startup does not re-enable sends.
+Telemetry also refuses to send when no store is found: on devices with no CA bundle at all (AD5M stock firmware), glibc's NSS resolver can `SIGSEGV` during the SSL handshake. The check runs once and is cached, so setting the variable after startup does not re-enable sends. On Android, telemetry, crash reports and debug bundle uploads go through the platform's own HTTPS stack, which needs no CA bundle on disk, so these variables do not apply to them and telemetry always has a transport (`src/diagnostics/ingest_client.cpp#transport_available`).
 
 ---
 
@@ -2402,7 +2642,22 @@ These are set at compile time to enable/disable features:
 
 ---
 
+## Build Make Variables
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `DBGLEVEL` | Debug info level (`-g<N>`) of every object; given on the command line or in the environment, it also sets the test binary's own objects | `2` |
+| `TEST_DBGLEVEL` | Debug info level of the test binary's own objects (`tests/`, mocks, fixtures, Catch2) when `DBGLEVEL` is not given | `1` |
+
 ## Shell Script Variables
+
+### Build Lock (`mk/build-lock.mk` + `scripts/build-lock.sh`)
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `HELIX_BUILD_LOCK` | `0` turns the build lock off, so a make never waits for another in the same tree | On where `flock(1)` exists |
+| `HELIX_BUILD_LOCK_TIMEOUT` | Whole seconds a make waits for a lock before it fails | `0` (waits) |
+| `HELIX_BUILD_LOCK_REPEAT` | Seconds between repeats of the waiting line | `300` |
 
 ### Screenshot Script (`scripts/screenshot.sh`)
 
@@ -2416,7 +2671,7 @@ These are set at compile time to enable/disable features:
 HELIX_SCREENSHOT_DISPLAY=0 HELIX_SCREENSHOT_OPEN=1 ./scripts/screenshot.sh helix-screen test-output
 ```
 
-### Logging Destination (`scripts/helix-launcher.sh` + `src/application/application.cpp`)
+### Logging Destination (`scripts/helix-launcher.sh` + `src/application/application_bootstrap.cpp`)
 
 Set these in `helixscreen.env`, which the launcher sources before it builds the command line, or export them from a `platform_pre_start` hook.
 
@@ -2425,6 +2680,7 @@ Set these in `helixscreen.env`, which the launcher sources before it builds the 
 | `HELIX_DEBUG` | Legacy debug switch; `1` adds `-vv` (debug-level logging). Launcher-only — the binary does not read it. Superseded by `HELIX_LOG_LEVEL`. | `0` |
 | `HELIX_LOG_DEST` | Log destination — same as `--log-dest`: `auto`, `journal`, `syslog`, `file`, `console`. | `auto` |
 | `HELIX_LOG_FILE` | Log file path — same as `--log-file`. Only meaningful once the destination resolves to `file`. | Unset |
+| `HELIX_LOG_ANOMALIES` | `1` also writes every LVGL-layer anomaly (`helix_lvgl_anomaly()`: null subjects, refused observers, `helix::Subject` misuse) to stderr as `[LvglAnomaly] <code>: <context>`, through its own logger, so it shows even where the default logger is silenced (the test binary). Telemetry rate-limits them, so this is the way to count them in a run. | Unset |
 
 **Usage Notes:**
 - `HELIX_LOG_DEST` / `HELIX_LOG_FILE` / `HELIX_LOG_LEVEL` are read **twice, independently**: the launcher turns them into `--log-dest=` / `--log-file=` / `--log-level=`, and `Application::init_logging()` reads them directly. The direct read is what makes them work under a systemd unit's `Environment=`, a hand-run binary, or a third-party init script that execs `helix-screen` without our launcher. `HELIX_DEBUG` is the exception: launcher-only.
@@ -2450,17 +2706,19 @@ Launcher-only knobs for splash handling, scheduling priority, and boot-time resp
 |----------|-------------|---------|
 | `HELIX_NO_SPLASH` | `1` disables the splash entirely — no `--splash-pid`, no `--splash-bin`, no heartbeat write. For debugging. | `0` |
 | `HELIX_NICE` | Nice value applied to the launcher (children inherit it) when co-hosted with Klipper/Moonraker. `0` disables the renice. | `10` |
-| `HELIX_OOM_SCORE_ADJ` | `oom_score_adj` that `helix-screen` applies to itself when co-hosted with Klipper/Moonraker, so the OOM killer takes the UI instead of Klipper. `0` disables. Clamped to the kernel's `[-1000, 1000]`. | `300` |
-| `HELIX_BOOT_RESPAWN_MAX` | Max boot-time respawns after an early death. `0` disables the self-heal. | `0` (disabled) |
-| `HELIX_BOOT_RESPAWN_WINDOW` | Seconds after launch within which a death counts as "lost the boot race" rather than a deliberate quit. | `25` |
-| `HELIX_BOOT_RESPAWN_DELAY` | Seconds to wait before each respawn. | `3` |
+| `HELIX_OOM_SCORE_ADJ` | `oom_score_adj` that `helix-screen` applies to itself when co-hosted with Klipper/Moonraker, so the OOM killer takes the UI instead of Klipper. `0` disables. Clamped to the kernel's `[-1000, 1000]`. | `300` below 512 MB of RAM, `100` from 512 MB (`helix_default_oom_score_adj`) |
+| `HELIX_BOOT_RESPAWN_MAX` | Max boot-time respawns after an early death, `0`-`10`. `0` disables the self-heal. | `0` (disabled) |
+| `HELIX_BOOT_RESPAWN_WINDOW` | Seconds after launch, `0`-`300`, within which a death counts as "lost the boot race" rather than a deliberate quit. | `25` |
+| `HELIX_BOOT_RESPAWN_DELAY` | Seconds to wait before each respawn, `0`-`60`. | `3` |
 
 **Usage Notes:**
 - The renice only happens when `helix_klipper_co_hosted` is true — a standalone display (remote Sonic Pad, dev workstation, kiosk pointed at a network printer) is never deprioritized. Raising nice is unprivileged, so it works as the non-root service user.
 - `helix_klipper_co_hosted` reads `/proc/<pid>/cmdline` directly rather than calling `pgrep`. `pgrep` is absent entirely on some BusyBox rootfs — Forge-X on the AD5M ships none — and the old socket fallback checked only `/tmp/klippy_uds` and `/tmp/moonraker.sock`, which Forge-X does not use (its klippy socket is `/tmp/uds`). Both probes missed there, so the UI ran at nice 0 against Klipper on exactly the boards this protects. `HELIX_PROC_ROOT` overrides the scan root for tests.
-- The co-host patterns match the klippy.py and moonraker.py script names, plus `moonraker-env` and `-m moonraker`. They are deliberately narrow: a bare `moonraker` would also match a standalone kiosk started as `helix-screen --moonraker ws://host:7125`, which must stay at nice 0.
+- The co-host patterns match the klippy.py and moonraker.py script names, plus `moonraker-env` and `-m moonraker`, and RustiCC's Rust replacements on the CC1, `rusticc` and `moonruster` (by path or bare name, never as a substring of an argument). They are deliberately narrow: a bare `moonraker` would also match a standalone kiosk started as `helix-screen --moonraker ws://host:7125`, which must stay at nice 0. The socket fallback checks `/tmp/klippy_uds`, `/tmp/moonraker.sock`, RustiCC's `/run/moonraker.sock` and Forge-X's `/tmp/uds`.
+- The renice covers the whole process. Independently of it, the G-code preview's background workers (index scan, ghost pass, prefetch, viewer build) lower their own threads to nice 19 through `helix::make_background_thread` (`include/helix_thread.h`), so they yield to the UI and to Klipper even on a stack the launcher does not recognise.
 - `HELIX_OOM_SCORE_ADJ` is **exported** by the launcher, not applied by it. `oom_score_adj` is inherited across `fork` and preserved across `exec`, so setting it in the launcher would mark the launcher shell and `helix-watchdog` too — and killing the watchdog is what stops `helix-screen` from coming back. `helix-screen` writes it to `/proc/self/oom_score_adj` instead. Raising the value is unprivileged; only lowering it below 0 needs `CAP_SYS_RESOURCE`.
 - Measured on an AD5M (110 MB total, Forge-X 1.4.0): every process sat at `oom_score_adj` 0, leaving the OOM kill order Moonraker (score 156), Klipper (92), `helix-screen` (69) — exactly backwards, since `helix-screen` is the only one with a supervisor behind it.
+- From 512 MB of RAM the default is `+100`: there `helix-screen` is a few percent of memory, and an OOM kill is usually a high-order kernel allocation that killing a 30 MB process cannot satisfy (#2259). The kernel counts adj/1000 of RAM on top of a process's resident size, so on a ~1 GB board +100 makes a 30 MB `helix-screen` count as about 130 MB: behind a 150 MB Moonraker, still ahead of a 90 MB Klipper. The launcher logs the value it chose with the board's MemTotal.
 - The boot-respawn self-heal exists for firmwares that send `helix-screen` a single SIGTERM during a busy boot. `helix-screen` handles SIGTERM with a fast `_exit(0)` expecting a supervisor to restart it — on an unsupervised SysV boot (no `helix-watchdog`; BusyBox init does not respawn S99 children) that one signal is permanent. On the Snapmaker U1 that also strands the device off-network, since `helix-screen` owns the WiFi association.
 - A boot-time SIGTERM and a deliberate user quit both exit 0, so they are told apart by **uptime**: a process that dies inside `HELIX_BOOT_RESPAWN_WINDOW` seconds of launch is presumed to have lost the boot race. Opted into by the Snapmaker U1 platform hook.
 - A real `init stop` kills the launcher itself (its cleanup trap sets `HELIX_SHUTTING_DOWN`), so the respawn loop never fires for an intentional stop.
@@ -2482,9 +2740,45 @@ Tells `install.sh` that it was spawned by HelixScreen's in-app update rather tha
 |----------|-------|
 | **Values** | `1` (the installer tests for exactly this) |
 | **Default** | Unset — a normal user-initiated install |
-| **Files** | `src/system/update_checker.cpp` (sets it via `setenv` in the forked child before `execv`), `scripts/lib/installer/common.sh` (`_is_self_update()`) |
+| **Files** | `src/update/update_checker.cpp` (sets it via `setenv` in the forked child before `execv`), `scripts/lib/installer/common.sh` (`_is_self_update()`) |
 
 Set automatically — never by hand. Installer modules (`service.sh`, `competing_uis.sh`) branch on `_is_self_update()` to skip `stop_service`/`start_service` on SysV, because the watchdog handles the restart. The same fork also sets `TMP_DIR` to an app-validated staging directory when that directory's parent is writable, otherwise leaving the installer to probe for one.
+
+### `HELIX_APP_PLATFORM`
+
+The platform key of the HelixScreen build that spawned `install.sh` for an in-app update (`pi`, `pi32`, `x86`, ...). The installer takes it only when `detect_platform()` answers `unsupported`, which covers a host the build already runs on but that has none of the markers detection looks for (Arch Linux ARM: no Debian `os-release`, no `dpkg`, no SBC home).
+
+| Property | Value |
+|----------|-------|
+| **Values** | A platform key from `helix::platform::current_key()` |
+| **Default** | Unset, so a manual install relies on detection alone |
+| **Files** | `src/update/update_checker.cpp` (sets it in the forked child), `scripts/lib/installer/platform.sh` (`platform_hint()`), `scripts/lib/installer/main.sh` (applies and logs it) |
+
+Set automatically, never by hand. A platform detection finds always wins, so an Artillery M1 running the `pi` build keeps its `m1` hooks. Only the generic-host keys are taken (`pi` and `pi32` on aarch64, `pi32` on armv7l, `x86` and `x86-desktop` on x86_64); any other key is logged and ignored. An app too old to set it still sets `HELIX_SELF_UPDATE=1`; the installer then takes the build the `--local` package names in its own `<package>/release_info.json`, only `helixscreen-pi.zip` or `helixscreen-pi32.zip`, and only when its `helix-screen` binary's ELF header agrees (`package_build_platform()`).
+
+### `HELIX_ROLLBACK_DIR`
+
+Where `helix-launcher.sh`'s automatic-update rollback guard and the app exchange their marker files (`update_rollback.armed`, `.healthy`, `.request`, `.result`). The launcher exports it only when `helix-watchdog` is present; its absence tells the app that no guard is listening, so Install overnight is not offered (UPDATE_SYSTEM.md § "Automatic Updates and Rollback").
+
+| Property | Value |
+|----------|-------|
+| **Values** | A writable directory |
+| **Default** | `<install parent>/.helixscreen/rollback-<install dir name>`, set by the launcher, so installs side by side never share markers |
+| **Files** | `scripts/helix-launcher.sh`, `src/update/update_rollback.cpp`, `src/helix_watchdog.cpp` |
+
+### `HELIX_ROLLBACK_WINDOW`, `HELIX_ROLLBACK_POLL`, `HELIX_ROLLBACK_MAX_STARTS`, `HELIX_ROLLBACK_MAX_STOPS`
+
+The launcher's rollback guard: seconds a newly installed version has to report healthy (default 600), seconds between checks (default 5), guarded starts before it restores the previous version without trying again (default 3), and recorded stops that give their guarded start back (default 10; later stops count as starts). Read from the launcher's environment only; `helixscreen.env` cannot set them.
+
+### `HELIX_UPDATE_KEEP_PREVIOUS`, `HELIX_UPDATE_PREVIOUS_FILE`, `HELIX_UPDATE_SWAPPED_FILE`
+
+Set by the app's automatic install for `install.sh`: keep the previous install at `<install>.old` and write `previous_dir=<path>` to `HELIX_UPDATE_PREVIOUS_FILE` when the install finishes, or refuse an update that cannot keep it. `HELIX_UPDATE_SWAPPED_FILE` gets the same `previous_dir=<path>` the moment the swap makes the new tree live, so an install that fails after that point still restarts under the rollback guard. Never set by hand.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1`; a file path; a file path |
+| **Default** | Unset |
+| **Files** | `src/update/update_checker.cpp`, `scripts/lib/installer/release.sh` (`_keep_previous_requested`, `cleanup_old_install`, `extract_release`) |
 
 ---
 

@@ -6,18 +6,19 @@
 // print-select file metadata, each re-rendered on a live language switch.
 
 #include "ui_panel_filament.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/print_select_panel_fixture.h"
 #include "../test_helpers/print_select_panel_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
 #include "ams_state.h"
 #include "config.h"
+#include "core/temperature_units.h"
+#include "core/update_queue.h"
 #include "format_utils.h"
 #include "hardware_validator.h"
 #include "helix-xml/src/xml/lv_xml.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "i18n_plural.h"
+#include "lvgl.h"
 #include "printer_state.h"
 #include "system_settings_manager.h"
 #include "tool_state.h"
@@ -35,7 +36,7 @@ using namespace helix;
 namespace {
 
 void drain_all() {
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 }
 
 std::string subject_text(lv_subject_t* subject) {
@@ -78,10 +79,10 @@ TEST_CASE_METHOD(RussianFixture, "Discovered fan names re-translate; a user's ow
 TEST_CASE_METHOD(RussianFixture, "Hardware-health texts re-translate from the stored result",
                  "[i18n][hardware]") {
     HardwareValidationResult result;
-    result.newly_discovered.push_back(
-        HardwareIssue::info("fan_generic a", HardwareType::FAN, "Fan available"));
-    result.newly_discovered.push_back(
-        HardwareIssue::info("fan_generic b", HardwareType::FAN, "Fan available"));
+    result.expected_missing.push_back(
+        HardwareIssue::warning("fan_generic a", HardwareType::FAN, "Not found"));
+    result.expected_missing.push_back(
+        HardwareIssue::warning("fan_generic b", HardwareType::FAN, "Not found"));
     state().hardware_validation_state().set_hardware_validation_result(result);
     REQUIRE(subject_text(state().hardware_validation_state().get_hardware_issues_label_subject()) ==
             "2 Hardware Issues");
@@ -123,8 +124,8 @@ TEST_CASE_METHOD(RussianFixture, "FilamentPanel re-formats its status and safety
     int min_temp = 0;
     REQUIRE(std::sscanf(safety_en.c_str(), "Heat to at least %d", &min_temp) == 1);
     char want[256];
-    std::snprintf(want, sizeof(want), lv_tr("Heat to at least %d°C for filament operations"),
-                  min_temp);
+    std::snprintf(want, sizeof(want), lv_tr("Heat to at least %s for filament operations"),
+                  helix::units::format_display_temp(min_temp).c_str());
     REQUIRE(std::string(want) != safety_en);
     CHECK(subject_text(safety) == want); // whole, not cut off mid-character
 
@@ -142,7 +143,7 @@ TEST_CASE_METHOD(PrintSelectPanelFixture,
 
     FileMetadata meta;
     meta.filename = fetched.name();
-    meta.layer_count = 50;
+    meta.estimated_time = 50 * 60;
     PrintSelectPanelTestAccess::apply_metadata(*panel_, fetched.name(), meta);
     drain();
 
@@ -152,20 +153,20 @@ TEST_CASE_METHOD(PrintSelectPanelFixture,
     const PrintFileData* blank = PrintSelectPanelTestAccess::find_file(*panel_, pending.name());
     REQUIRE(row != nullptr);
     REQUIRE(blank != nullptr);
-    REQUIRE(row->layer_count_str == "50 layers");
+    const std::string english = row->print_time_str;
+    REQUIRE(english.find("min") != std::string::npos);
     REQUIRE_FALSE(blank->metadata_fetched);
-    REQUIRE(blank->layer_count_str.empty());
+    REQUIRE(blank->print_time_str.empty());
 
     SystemSettingsManager::instance().set_language("ru");
     drain();
 
-    char want[64];
-    std::snprintf(want, sizeof(want), lv_tr("%u layers"), 50u);
-    REQUIRE(std::string(want) != "50 layers");
     row = PrintSelectPanelTestAccess::find_file(*panel_, fetched.name());
     blank = PrintSelectPanelTestAccess::find_file(*panel_, pending.name());
-    CHECK(row->layer_count_str == want);
-    CHECK(blank->layer_count_str.empty());
+    CHECK_FALSE(row->print_time_str.empty());
+    CHECK(row->print_time_str != english);
+    CHECK(row->print_time_str.find("мин") != std::string::npos);
+    CHECK(blank->print_time_str.empty());
 
     SystemSettingsManager::instance().set_language("en");
     drain();

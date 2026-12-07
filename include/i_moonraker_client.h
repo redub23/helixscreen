@@ -4,12 +4,12 @@
 #pragma once
 
 #include "connection_state.h"
+#include "helix_shared_callback.h"
 #include "json_fwd.h"
 #include "moonraker_error.h"
 #include "moonraker_events.h"          // for helix::MoonrakerEventCallback
 #include "moonraker_request_tracker.h" // for helix::RequestId
 #include "moonraker_types.h"           // for ::GcodeStoreEntry
-#include "printer_discovery.h"         // for helix::PrinterDiscovery
 
 #include <cstdint>
 #include <functional>
@@ -22,6 +22,10 @@ namespace helix {
 
 using ::json; // Make global json alias visible in this namespace
 
+// hardware() returns a PrinterDiscovery by value, and a declaration may return an
+// incomplete type: a caller that reads the snapshot includes printer_discovery.h itself.
+class PrinterDiscovery;
+
 /**
  * @brief Unique identifier for notification subscriptions
  *
@@ -31,7 +35,7 @@ using ::json; // Make global json alias visible in this namespace
 using SubscriptionId = uint64_t;
 
 /** @brief Invalid subscription ID constant */
-inline constexpr SubscriptionId INVALID_SUBSCRIPTION_ID = 0;
+inline constexpr SubscriptionId kInvalidSubscriptionId = 0;
 
 /**
  * @brief Marker key stamped onto a synthetic notify_status_update built from a
@@ -45,7 +49,7 @@ inline constexpr SubscriptionId INVALID_SUBSCRIPTION_ID = 0;
  * else ignores it. Absent on live frames and on the mock's own synthetic
  * dispatches, which ARE the current truth for their session.
  */
-inline constexpr const char* CACHED_SNAPSHOT_MARKER = "_helix_cached_snapshot";
+inline constexpr const char* kCachedSnapshotMarker = "_helix_cached_snapshot";
 
 /**
  * @brief Marker key stamped onto a synthetic notify_status_update whose payload
@@ -58,27 +62,13 @@ inline constexpr const char* CACHED_SNAPSHOT_MARKER = "_helix_cached_snapshot";
  * discovery subscription replay (also a cached snapshot) and by a subscription
  * refresh (current, so not a cached snapshot).
  */
-inline constexpr const char* WHOLE_OBJECTS_MARKER = "_helix_whole_objects";
+inline constexpr const char* kWholeObjectsMarker = "_helix_whole_objects";
 
-/**
- * @brief Wrap a raw status object as the notify_status_update a client dispatches
- *
- * The inverse of parse_status_notification() (printer_state.h). A synthetic
- * dispatch is not a Klipper frame, so its eventtime is 0.0 ("untimestamped") and
- * provenance travels in the markers instead of being inferred from the clock.
- */
-inline json make_status_notification(const json& status, bool from_cached_snapshot,
-                                     bool whole_objects) {
-    json notification = {{"method", "notify_status_update"},
-                         {"params", json::array({status, 0.0})}}; // [status, eventtime]
-    if (from_cached_snapshot) {
-        notification[CACHED_SNAPSHOT_MARKER] = true;
-    }
-    if (whole_objects) {
-        notification[WHOLE_OBJECTS_MARKER] = true;
-    }
-    return notification;
-}
+/// Discovery finished: the hardware, the subscription response's status, and the
+/// generation the client gave that snapshot, which its replay presents
+/// (IMoonrakerClient::replay_status_snapshot). 0 from a client that does not track it.
+using DiscoveryCompleteCallback = std::function<void(
+    const PrinterDiscovery&, const nlohmann::json& initial_status, uint64_t status_generation)>;
 
 /**
  * @brief Abstract interface for the Moonraker WebSocket + JSON-RPC transport layer.
@@ -87,8 +77,8 @@ inline json make_status_notification(const json& status, bool from_cached_snapsh
  * transport should depend on this interface rather than the concrete MoonrakerClient.
  * The concrete class inherits this interface (alongside hv::WebSocketClient).
  *
- * This interface IS the complete consumer contract for MoonrakerClient (Plan 3 Task 2,
- * docs/devel/specs/2026-06-10-esp32-*): every method a consumer (MoonrakerAPI, UI code,
+ * This interface IS the complete consumer contract for MoonrakerClient
+ * (docs/devel/specs/2026-06-10-esp32-*): every method a consumer (MoonrakerAPI, UI code,
  * platform client factories) calls on MoonrakerClient is declared here. Only
  * hv::WebSocketClient itself and protected/private implementation details remain on
  * the concrete class.
@@ -97,13 +87,11 @@ class IMoonrakerClient {
   public:
     virtual ~IMoonrakerClient() = default;
 
-    // ========================================================================
     // Connection Lifecycle
-    // ========================================================================
 
     /// @brief Connect to Moonraker WebSocket server
-    virtual int connect(const char* url, std::function<void()> on_connected,
-                        std::function<void()> on_disconnected) = 0;
+    virtual int connect(const char* url, helix::SharedCallback<void()> on_connected,
+                        helix::SharedCallback<void()> on_disconnected) = 0;
 
     /// @brief Disconnect from Moonraker WebSocket server
     virtual void disconnect() = 0;
@@ -120,9 +108,16 @@ class IMoonrakerClient {
     /// re-installs its own reconnect settings, regardless of this flag.
     virtual void set_auto_reconnect(bool enabled) = 0;
 
-    // ========================================================================
+    /// @brief Why the last connect() attempt failed before it ever opened
+    ///
+    /// Valid once on_disconnected has fired for an attempt that never connected;
+    /// connect() resets it. A transport that cannot read the socket's cause
+    /// reports Unknown, which is why this one has a body.
+    virtual ConnectFailureKind last_connect_failure() const {
+        return ConnectFailureKind::Unknown;
+    }
+
     // JSON-RPC Protocol
-    // ========================================================================
 
     /// @brief Send JSON-RPC request without parameters
     virtual int send_jsonrpc(const std::string& method) = 0;
@@ -132,7 +127,7 @@ class IMoonrakerClient {
 
     /// @brief Send JSON-RPC request with one-time response callback
     virtual RequestId send_jsonrpc(const std::string& method, const json& params,
-                                   std::function<void(const json&)> cb) = 0;
+                                   helix::SharedCallback<void(const json&)> cb) = 0;
 
     /// @brief Send JSON-RPC request with success and error callbacks
     /// @param intent Explicit error-reporting intent (include/rpc_error_policy.h),
@@ -141,9 +136,9 @@ class IMoonrakerClient {
     ///        and the presence of @p error_cb.
     virtual RequestId
     send_jsonrpc(const std::string& method, const json& params,
-                 std::function<void(const json&)> success_cb,
-                 std::function<void(const MoonrakerError&)> error_cb, uint32_t timeout_ms = 0,
-                 bool silent = false,
+                 helix::SharedCallback<void(const json&)> success_cb,
+                 helix::SharedCallback<void(const MoonrakerError&)> error_cb,
+                 uint32_t timeout_ms = 0, bool silent = false,
                  std::optional<helix::rpc_error_policy::CallerIntent> intent = std::nullopt) = 0;
 
     /// @brief Send G-code script command
@@ -152,20 +147,19 @@ class IMoonrakerClient {
     /// @brief Fetch G-code command history from Moonraker
     virtual void
     get_gcode_store(int count, std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
-                    std::function<void(const MoonrakerError&)> on_error) = 0;
+                    helix::SharedCallback<void(const MoonrakerError&)> on_error) = 0;
 
     /// @brief Fetch cached temperature history from Moonraker (server.temperature_store)
-    virtual void get_temperature_store(std::function<void(const TemperatureStore&)> on_success,
-                                       std::function<void(const MoonrakerError&)> on_error) = 0;
+    virtual void
+    get_temperature_store(std::function<void(const TemperatureStore&)> on_success,
+                          helix::SharedCallback<void(const MoonrakerError&)> on_error) = 0;
 
-    // ========================================================================
     // Discovery
-    // ========================================================================
 
     /// @brief Perform printer auto-discovery sequence
     virtual void
-    discover_printer(std::function<void()> on_complete,
-                     std::function<void(const std::string& reason)> on_error = nullptr) = 0;
+    discover_printer(helix::SharedCallback<void()> on_complete,
+                     helix::SharedCallback<void(const std::string& reason)> on_error = nullptr) = 0;
 
     /// @brief Get discovered hardware data
     virtual PrinterDiscovery hardware() const = 0;
@@ -176,23 +170,26 @@ class IMoonrakerClient {
     /// @brief Clear all cached discovery data
     virtual void clear_discovery_cache() = 0;
 
+    /// @brief Extruders every later discovery leaves out of the tools (the user marked
+    ///        them Not a tool). Main thread, before connect; discovery's parse on the
+    ///        WebSocket thread reads it under the discovery lock. Survives
+    ///        clear_discovery_cache(), so a reconnect honors it.
+    virtual void set_non_tool_extruders(std::vector<std::string> names) = 0;
+
     /// @brief Set callback for hardware discovery (early phase, before full subscription)
     virtual void
     set_on_hardware_discovered(std::function<void(const helix::PrinterDiscovery&)> cb) = 0;
 
     /// @brief Set callback for printer discovery completion
-    virtual void set_on_discovery_complete(
-        std::function<void(const helix::PrinterDiscovery&, const json& initial_status)> cb) = 0;
+    virtual void set_on_discovery_complete(DiscoveryCompleteCallback cb) = 0;
 
     /// @brief Set callback for bed mesh updates received via WebSocket
-    virtual void set_bed_mesh_callback(std::function<void(const json&)> callback) = 0;
+    virtual void set_bed_mesh_callback(helix::SharedCallback<void(const json&)> callback) = 0;
 
-    // ========================================================================
     // Subscriptions & Method Callbacks
-    // ========================================================================
 
     /// @brief Register callback for status update notifications
-    virtual SubscriptionId register_notify_update(std::function<void(const json&)> cb) = 0;
+    virtual SubscriptionId register_notify_update(helix::SharedCallback<void(const json&)> cb) = 0;
 
     /// @brief Unsubscribe from status update notifications
     virtual bool unsubscribe_notify_update(SubscriptionId id) = 0;
@@ -200,7 +197,7 @@ class IMoonrakerClient {
     /// @brief Register persistent callback for specific notification methods
     virtual void register_method_callback(const std::string& method,
                                           const std::string& handler_name,
-                                          std::function<void(const json&)> cb) = 0;
+                                          helix::SharedCallback<void(const json&)> cb) = 0;
 
     /// @brief Unregister a method callback by handler name
     virtual bool unregister_method_callback(const std::string& method,
@@ -215,15 +212,25 @@ class IMoonrakerClient {
     /// @param status Raw status object to fan out
     /// @param from_cached_snapshot true when `status` was captured earlier and is
     ///        being replayed (the discovery subscription response). Stamps
-    ///        CACHED_SNAPSHOT_MARKER on the synthetic notification so liveness-
+    ///        kCachedSnapshotMarker on the synthetic notification so liveness-
     ///        sensitive consumers can refuse to regress on it. Defaults to false:
     ///        a dispatch that reflects the caller's current view — including every
     ///        mock-driven state change — is live.
     /// @param whole_objects true when `status` is a subscription response, carrying
     ///        every field of each object instead of only the changed ones. Stamps
-    ///        WHOLE_OBJECTS_MARKER.
+    ///        kWholeObjectsMarker.
     virtual void dispatch_status_update(const json& status, bool from_cached_snapshot = false,
                                         bool whole_objects = false) = 0;
+
+    /// @brief Replay the discovery subscription snapshot of @p generation
+    ///
+    /// A client that tracks the live frames since the snapshot was captured drops the
+    /// fields they wrote, and drops a snapshot a newer one has superseded. The default
+    /// replays it whole.
+    virtual void replay_status_snapshot(const json& status, uint64_t generation) {
+        (void)generation;
+        dispatch_status_update(status, /*from_cached_snapshot=*/true, /*whole_objects=*/true);
+    }
 
     /// @brief Objects merged into every printer.objects.subscribe the discovery sequence sends
     ///
@@ -250,16 +257,14 @@ class IMoonrakerClient {
     /// nothing; the next connection's discovery subscribes the current extras.
     virtual void refresh_subscription() = 0;
 
-    // ========================================================================
     // Connection State & Observers
-    // ========================================================================
 
     /// @brief Get current connection state
     virtual ConnectionState get_connection_state() const = 0;
 
     /// @brief Register an additional on-connected observer
     virtual void add_connected_observer(const std::string& handler_name,
-                                        std::function<void()> cb) = 0;
+                                        helix::SharedCallback<void()> cb) = 0;
 
     /// @brief Remove a previously-registered on-connected observer
     virtual bool remove_connected_observer(const std::string& handler_name) = 0;
@@ -267,9 +272,7 @@ class IMoonrakerClient {
     /// @brief Force full reconnection with complete state reset
     virtual void force_reconnect() = 0;
 
-    // ========================================================================
     // Events & Modal Suppression
-    // ========================================================================
 
     /// @brief Register callback for transport events
     virtual void register_event_handler(MoonrakerEventCallback cb) = 0;
@@ -280,16 +283,12 @@ class IMoonrakerClient {
     /// @brief Check if disconnect modal is currently suppressed
     virtual bool is_disconnect_modal_suppressed() const = 0;
 
-    // ========================================================================
     // Request Management
-    // ========================================================================
 
     /// @brief Cancel a pending JSON-RPC request
     virtual bool cancel_request(RequestId id) = 0;
 
-    // ========================================================================
     // Owner Wiring & Configuration
-    // ========================================================================
 
     /// @brief Set callback for connection state changes
     virtual void
@@ -309,16 +308,18 @@ class IMoonrakerClient {
     /// @brief Process timeout checks for pending requests
     virtual void process_timeouts() = 0;
 
-    // ========================================================================
     // Simulation Hooks (for testing)
-    // ========================================================================
 
     /// @brief Toggle filament runout simulation (no-op in production)
     virtual void toggle_filament_runout_simulation() = 0;
 
-    // ========================================================================
+    /// @brief A config file the mock file API just wrote (no-op in production).
+    /// The mock client reads it at its next simulated restart, as Klipper
+    /// reads its config files when it starts.
+    virtual void simulate_config_file_written(const std::string& /*path*/,
+                                              const std::string& /*content*/) {}
+
     // Lifetime Guard (for SubscriptionGuard)
-    // ========================================================================
 
     /// @brief Get lifetime guard for safe destructor-aware captures
     virtual std::weak_ptr<bool> lifetime_weak() const = 0;

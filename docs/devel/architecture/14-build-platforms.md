@@ -14,7 +14,7 @@ the matrix; [`BUILD_SYSTEM.md`](../BUILD_SYSTEM.md) is the reference manual.
 flowchart TB
     subgraph hosts["Where the build runs"]
         DEV["Dev workstation<br/>PLATFORM_TARGET=native (SDL)"]
-        DOCKER["Per-target Docker images<br/>pi-docker, ad5m-docker, k2-docker, ..."]
+        DOCKER["Per-target Docker images<br/>pi-docker, armv7-docker, k2-docker, ..."]
         REMOTE["Build host<br/>remote-pi / remote-test / pi-test"]
         THOST["Test host (Docker)<br/>scripts/test-host-run.sh"]
     end
@@ -22,22 +22,22 @@ flowchart TB
     subgraph mk["Makefile + mk/*.mk"]
         CROSS["mk/cross.mk<br/>PLATFORM_TARGET to toolchain,<br/>flags, backend, feature gates"]
         PATCHES["mk/patches.mk<br/>patches/ onto lib/lvgl, lib/libhv, lib/lua"]
-        RULES["mk/rules.mk<br/>all: apply-patches, fonts,<br/>splash, link, strip"]
+        kRules["mk/rules.mk<br/>all: apply-patches, fonts,<br/>splash, link, strip"]
         TESTS["mk/tests.mk<br/>helix-tests + Catch2 shards"]
     end
 
     BIN["build/TARGET/bin/helix-screen<br/>DRM / fbdev / SDL auto-detect at runtime"]
     TESTBIN["build/bin/helix-tests"]
     DEPLOY["deploy-pi / deploy-ad5m / deploy-cc1 / ..."]
-    DEVICES["Ships on: K1 series, K2, AD5M, AD5X, Creator 5 Pro, CC1,<br/>Snapmaker U1, Pi, QIDI Q2/Max 4, Sonic Pad,<br/>x86 SBCs; Yocto recipe; Android APK"]
+    DEVICES["Ships on: K1 series, K2, AD5M, AD5X, Creator 5 Pro, CC1,<br/>Snapmaker U1, Pi, QIDI Q2/Max 4, Sonic Pad,<br/>x86 SBCs, Linux desktops; Yocto recipe; Android APK"]
     ESP["firmware/helixscreen-esp32<br/>ESP-IDF build, BTT K-Touch"]
 
     DEV --> CROSS
     DOCKER --> CROSS
     REMOTE --> CROSS
-    CROSS --> RULES
-    PATCHES --> RULES
-    RULES --> BIN
+    CROSS --> kRules
+    PATCHES --> kRules
+    kRules --> BIN
     CROSS --> TESTS
     TESTS --> TESTBIN
     THOST --> TESTS
@@ -59,7 +59,7 @@ flowchart TB
 | [`scripts/helix-claim`](../../../scripts/helix-claim) | `helix-claim jobs` is the default `-j` for make, the test sweep and the commit hook; the rest of the script is the cross-session claim registry |
 | [`scripts/test-host-run.sh`](../../../scripts/test-host-run.sh) | Runs mutation, ASAN/TSan and the unit sweep in a Docker container on the test host named in `~/.config/helixscreen/build-hosts.env` |
 | [`scripts/quality-checks.sh`](../../../scripts/quality-checks.sh) / [`scripts/qc/`](../../../scripts/qc/) | The commit and CI gate: one `scripts/qc/<gate>.sh` file per check |
-| [`src/api/display_backend.cpp`](../../../src/api/display_backend.cpp) | `DisplayBackend` factory and the runtime DRM→fbdev→SDL auto-detect |
+| [`src/platform/display/display_backend.cpp`](../../../src/platform/display/display_backend.cpp) | `DisplayBackend` factory and the runtime DRM→fbdev→SDL auto-detect |
 | `firmware/helixscreen-esp32/` | ESP-IDF port for the BTT K-Touch (ESP32-S3); `size_budget.json` holds its image and internal-DRAM ceilings |
 | [`scripts/check_esp32_app_srcs.py`](../../../scripts/check_esp32_app_srcs.py) / [`check_esp32_xml_bindings.py`](../../../scripts/check_esp32_xml_bindings.py) / [`check_esp32_size.py`](../../../scripts/check_esp32_size.py) | The three gates that keep a desktop change from breaking the firmware |
 
@@ -73,7 +73,7 @@ actually trips on.
 ### One Makefile, three build verbs
 
 `make -j` and `make test` build disjoint artifacts. `make -j` (the default `all`
-target, [`mk/rules.mk#"all: apply-patches generate-fonts $(TRANS_XML) splash watchdog $(TARGET) $(FBDEV_TARGET) verify-fbdev strip-both $(EGL_RUNG_GOALS) bluetooth-plugin"`](../../../mk/rules.mk)) builds **only** `helix-screen`: patches, generated fonts, translations,
+target, [`mk/rules.mk#"all: apply-patches generate-fonts $(TRANS_XML) splash watchdog $(TARGET) strip"`](../../../mk/rules.mk)) builds **only** `helix-screen`: patches, generated fonts, translations,
 splash, watchdog, the binary, stripping, and the optional Bluetooth plugin. `make test`
 ([`mk/tests.mk#test`](../../../mk/tests.mk)) builds **only** `helix-tests`; `make unit-sweep` builds it and
 runs it as Catch2 shards, three per slot of `helix-claim jobs`, with the `~[.] ~[slow]` filter, and `make full-test-run`
@@ -98,7 +98,7 @@ dependency-free first phase alone, then re-invokes itself: as it is when a jobse
 (an explicit `-jN`, or the jobpool shim), otherwise with the `-j` from `scripts/helix-claim jobs`, which is also
 what a bare unlimited `-j` is rewritten to. So parallelism never crushes the machine. And a `build/.build-target` marker auto-cleans when the architecture or the compiler changes
 ([`mk/rules.mk#TOOLCHAIN_MARKER`](../../../mk/rules.mk)), so you cannot mix ARM and x86 objects in the one shared native `build/` dir -
-cross builds are already isolated (`build/pi/`, `build/ad5m/`, ... via `BUILD_SUBDIR`,
+cross builds are already isolated (`build/pi/`, `build/armv7/`, ... via `BUILD_SUBDIR`,
 [`mk/cross.mk`](../../../mk/cross.mk)). `make help` prints the target menu; `make help-all` adds the test, cross, and
 remote groups.
 
@@ -114,10 +114,10 @@ font tiers, and `-DHELIX_HAS_*` / `-DHELIX_PLATFORM_*` gates that code checks at
 | `pi`, `pi-fbdev`, `pi-both` | Raspberry Pi aarch64 | DRM / fbdev | `-both` compiles once, links DRM + fbdev ([`mk/pi-dual-link.mk`](../../../mk/pi-dual-link.mk)) |
 | `pi32` (+`-fbdev`/`-both`) | Pi armhf, **Sonic Pad** | DRM / fbdev | Same binary serves any armhf Debian-ish box |
 | `x86`, `x86-fbdev`, `x86-both` | x86_64 Debian SBCs | DRM / fbdev | Built in a Bullseye container for glibc 2.31 compat |
-| `ad5m`, `ad5m-br` | FlashForge AD5M (armv7) | fbdev | Fully static; ships as a ready-made firmware image (Forge-X fork); `-br` is the buildroot variant built inside AD5M Klipper Mod ([`printers/FLASHFORGE_AD5M_SUPPORT.md`](../printers/FLASHFORGE_AD5M_SUPPORT.md)) |
+| `x86-desktop` | x86_64 Linux desktops | SDL | A window beside the user's desktop, released and installed per user; same Bullseye container, static SDL2 from `lib/sdl2`, its own compile since `LV_USE_SDL` changes every LVGL object ([`../BUILD_SYSTEM.md`](../BUILD_SYSTEM.md#x86_64-linux-desktop-x86-desktop)) |
+| `ad5m`, `ad5m-br` | FlashForge AD5M (armv7) | fbdev | Fully static; release tarballs installed onto Forge-X, Klipper Mod or ZMOD; `-br` is the buildroot variant built inside AD5M Klipper Mod ([`printers/FLASHFORGE_AD5M_SUPPORT.md`](../printers/FLASHFORGE_AD5M_SUPPORT.md)) |
 | `cc1` | Elegoo Centauri Carbon (armv7) | fbdev | Static, tested; also the fallback binary for old-glibc armv7 boxes generally |
 | `mips` (also spelled `k1`, `ad5x`; `make creator5` builds it) | Creality K1 series, FlashForge AD5X, FlashForge Creator 5 Pro (Ingenic MIPS32) | fbdev | One static musl binary for all three boards, built at the shared `mips32r2` + `-mnan=2008 -mfp64` ABI; the board is told apart at runtime |
-| `k1-dynamic` | Creality K1 series (MIPS32) | fbdev | Mixed static/dynamic against the device's glibc and GCC 7 libstdc++ |
 | `k2` | Creality K2 series (armv7, Tina Linux) | fbdev | Static musl on a glibc rootfs; tested on K2 Plus |
 | `snapmaker-u1` | Snapmaker U1 (aarch64, Debian) | DRM | Tested; DRM keepalive holds the CRTC across stock-UI takeover |
 | `yocto` | Any Yocto/BSP build (ships in OpenCentauri COSMOS) | fbdev | Bitbake supplies toolchain + all vendored libs |
@@ -129,15 +129,34 @@ binary (the installer detects the SBC), and the Sonic Pad installs the `pi32` bi
 [SonicPad-Debian](../../user/INSTALL.md) (32-bit armhf userspace on an Allwinner H616). fbdev and
 evdev are the shipping path for K1/K2/AD5M/AD5X/CC1 and the input path on every non-SDL target. Display-backend choice is compile-time *inclusion*
 ([`mk/display-lib.mk`](../../../mk/display-lib.mk): fbdev+DRM always on Linux, SDL when `ENABLE_SDL`) but runtime *selection*:
-`DisplayBackend::create_auto()` probes DRM, then fbdev, then SDL ([`src/api/display_backend.cpp#create_auto`](../../../src/api/display_backend.cpp)),
+`DisplayBackend::create_auto()` probes DRM, then fbdev, then SDL ([`src/platform/display/display_backend.cpp#create_auto`](../../../src/platform/display/display_backend.cpp)),
 which is what lets one binary cover a device family.
 
 The per-target gates are where devices differ in features, not just flags: font tiers scale the
 compiled font payload from `micro tiny` (cc1, yocto, both 112MB RAM) to `all` (pi, x86); the label-printer,
 CFS, and IFS gates are off on AD5M ([`mk/cross.mk`](../../../mk/cross.mk)). Sound is gated in the top-level `Makefile`
-(`Makefile#"HELIX_HAS_SOUND:   Pi"`): full, with the tracker player, on Pi, x86, native and the unified MIPS build;
-tone-only on AD5M; compiled out on K2, CC1, k1-dynamic, the Snapmaker U1 and Yocto. The camera gate,
+(`Makefile#"HELIX_HAS_SOUND:   Pi"`): full, with the tracker player, on Pi, x86, x86-desktop, native and the unified MIPS build;
+tone-only on AD5M; compiled out on K2, CC1, the Snapmaker U1 and Yocto. The camera gate,
 `HELIX_HAS_CAMERA`, is derived from the platform defines in `lv_conf.h` rather than set in `mk/cross.mk`.
+
+### Board identity
+
+A platform key names a *build*; a board is the printer that build is running on. The unified
+`mips` build serves the K1 series, the AD5X, the Creator 5 and the Creator 5 Pro, so the key
+alone cannot answer a board question. [`include/board_identity.h`](../../../include/board_identity.h)
+is the one place that does: `helix::board::current()` resolves the platform key plus, for `mips`
+only, the FlashForge machine id and mod-tree probe, caches the answer, and `board::info(board)` returns
+the row of per-board facts (camera probing, the jz_pwm piezo, reduced effects, backlight re-assert,
+firmware-owned updates, legacy release asset). Capability modules that own large per-board data
+key their own tables on `board::Board` the same way: touch fits
+(`src/platform/input/touch_calibration.cpp#factory_touch_fit`), panel geometry
+(`src/application/display_metrics.cpp`) and cache rungs
+(`src/settings/helix_cache_dir.cpp#board_cache_candidates`). Generic code asks the board; it never
+tests a `HELIX_PLATFORM_*` macro or probes the filesystem for a vendor. A new board is one enum
+value and one row. `scripts/check_vendor_branches.py` is the ratchet that enforces it.
+
+Tests set a board with `helix::test::ScopedBoard` (`tests/test_helpers/scoped_board.h`);
+`HelixTestFixture::reset_all()` clears any override so it cannot leak into the next case.
 
 ### The ESP32 firmware: a curated subset with its own gates
 
@@ -159,9 +178,9 @@ build, flash and debugging guide.
 Two independent choices, easy to conflate:
 
 - The **display backend** decides how finished pixels reach the panel: fbdev, DRM/KMS dumb buffers,
-  DRM through EGL/GBM, SDL. Chosen at runtime by [`src/api/display_backend.cpp#create_auto`](../../../src/api/display_backend.cpp);
-  the EGL presentation path is a separate binary, `helix-screen-egl`, that the Pi targets link beside the
-  DRM one ([`mk/egl-link.mk`](../../../mk/egl-link.mk)).
+  DRM through EGL/GBM, SDL. Chosen at runtime by [`src/platform/display/display_backend.cpp#create_auto`](../../../src/platform/display/display_backend.cpp);
+  on the Pi targets the DRM binary links the EGL presentation path beside dumb buffers and takes it for
+  `HELIX_DISPLAY_BACKEND=egl` ([`mk/egl-link.mk`](../../../mk/egl-link.mk)).
 - The **draw unit** decides what rasterizes widgets: `lv_draw_sw`, `lv_draw_opengles`,
   `lv_draw_nanovg`, `vg_lite`. Chosen at compile time by the `LV_USE_DRAW_*` switches in
   `lv_conf.h`.
@@ -169,7 +188,10 @@ Two independent choices, easy to conflate:
 **Every target draws with `lv_draw_sw`.** No GPU draw unit is compiled in on any platform, so
 rasterization is CPU work everywhere, including the Pi. GLES on Pi and x86 belongs to the 3D
 G-code viewer ([`src/rendering/gcode_gles_renderer.cpp`](../../../src/rendering/gcode_gles_renderer.cpp)),
-which owns a private EGL context and no part of the LVGL pipeline. The EGL display backend accelerates
+which owns a private GL context (EGL on DRM builds, SDL's on SDL builds) and no part of the LVGL
+pipeline. SDL builds resolve its GLES2 entry points at runtime
+([`include/gles2_loader.h`](../../../include/gles2_loader.h)) rather than linking `libGLESv2`,
+so a desktop without GLES still starts and the viewer draws in 2D. The EGL display backend accelerates
 only *presentation*; drawing follows the draw unit, not the backend. [`../GPU_ACCELERATION.md`](../GPU_ACCELERATION.md) has the measured
 numbers per board.
 
@@ -225,15 +247,15 @@ Cursor direction is judged with the picture upright, the way a rotated install i
 lv_evdev bounds a relative position by the unrotated display, which at 90 and 270 is not the
 picture, so the hook reads the position before that bound and bounds it by the picture instead.
 
-On the EGL binary every nonzero angle takes the GPU strategy. Otherwise 90 and 270 never go to the plane,
+On the EGL path every nonzero angle takes the GPU strategy. Otherwise 90 and 270 never go to the plane,
 whatever its mask advertises: the plane is programmed at the panel's own width and height and LVGL keeps laying
-out unrotated ([`src/api/drm_rotation_strategy.cpp#choose_drm_rotation_strategy`](../../../src/api/drm_rotation_strategy.cpp)).
+out unrotated ([`src/platform/display/drm_rotation_strategy.cpp#choose_drm_rotation_strategy`](../../../src/platform/display/drm_rotation_strategy.cpp)).
 A board whose plane cannot carry the angle falls to the fbdev backend.
 
-**A panel needing 90 or 270 belongs on the EGL binary where the board has a GPU, else on the fbdev binary.** Pi targets ship
-`helix-screen` for DRM, `helix-screen-fbdev` ([`mk/pi-dual-link.mk`](../../../mk/pi-dual-link.mk)) and
-`helix-screen-egl`, with [`scripts/helix-launcher.sh`](../../../scripts/helix-launcher.sh)
-selecting between them (EGL only when `--probe-egl` finds a real GPU) and falling back on a DRM crash. Forcing the fbdev binary is
+**A panel needing 90 or 270 belongs on the EGL path where the board has a GPU, else on fbdev.** Pi and x86 targets ship
+one `helix-screen` carrying all three rungs (EGL, DRM dumb buffers, fbdev), with no load-time dependency on the GPU
+libraries ([`mk/implib.mk`](../../../mk/implib.mk)), and [`scripts/helix-launcher.sh`](../../../scripts/helix-launcher.sh)
+choosing the rung (EGL only when `--probe-egl` finds a real GPU) and stepping down one rung on a crash. Forcing fbdev is
 `HELIX_DISPLAY_BACKEND=fbdev`.
 
 ### Patches: forked fixes, stamp-applied
@@ -292,7 +314,7 @@ variants), with `pi-test` doing the full build + deploy + run cycle and `remote-
 `remote-native` / `remote-test` ([`mk/remote.mk`](../../../mk/remote.mk)) building on a fast remote host, which
 clones from GitHub and receives only a patch of your local delta, and fetching the binaries back;
 Docker wrappers
-(`pi-docker`, `ad5m-docker`, ...) remove the local-toolchain requirement. Beyond the Makefile three
+(`pi-docker`, `armv7-docker`, ...) remove the local-toolchain requirement. Beyond the Makefile three
 packaging pipelines exist: a Yocto recipe in OpenCentauri COSMOS ([`printers/ELEGOO_CENTAURI_CARBON_YOCTO.md`](../printers/ELEGOO_CENTAURI_CARBON_YOCTO.md)), an Android build
 whose CI job attaches signed APKs and an AAB to every release ([`ANDROID_PLAY_STORE.md`](../ANDROID_PLAY_STORE.md)), and the
 end-user installer - modular POSIX shell with KIAUH and Moonraker-updater integration
@@ -310,11 +332,11 @@ end-user installer - modular POSIX shell with KIAUH and Moonraker-updater integr
 - **Generated assets regenerate; don't hand-edit them.** New icons mean [`include/ui_icon_codepoints.h`](../../../include/ui_icon_codepoints.h) plus `make regen-fonts` plus a rebuild; user-facing strings flow through `make translation-sync` / `make translations`. If a font or translation "won't update", you are probably editing the generated file.
 - **There is no `sonicpad` target.** The Sonic Pad runs the `pi32` binary on SonicPad-Debian; QIDI runs the `pi` binary. Device support is often a release-artifact question, not a new-platform question - check what the installer auto-detects before adding a target.
 - **Feature availability differs per target by design.** Before debugging "missing" sound, label printing, or a dev panel on a device build, check the target's gates in [`mk/cross.mk`](../../../mk/cross.mk) and the top-level `Makefile` (sound, dev panels, remote control); `HELIX_HAS_SOUND`, `HELIX_HAS_LABEL_PRINTER`, `ENABLE_DEV_PANELS` and friends are compile-time, not runtime settings.
-- **Embedded-only code paths are invisible on the desktop build.** `LV_USE_EVDEV` is 1 only when the display backend is fbdev or DRM (`lv_conf.h#"#define LV_USE_EVDEV    1"`), so an evdev (or other embedded-driver) change is never exercised by `native` - a non-SDL build such as `PLATFORM_TARGET=x86-fbdev` is the cheapest way to exercise it on a dev box.
+- **Embedded-only code paths are invisible on the desktop build.** `LV_USE_EVDEV` is 1 only when the display backend is fbdev or DRM (`lv_conf.h#"#define LV_USE_EVDEV 1"`), so an evdev (or other embedded-driver) change is never exercised by `native` - a non-SDL build such as `PLATFORM_TARGET=x86-fbdev` is the cheapest way to exercise it on a dev box.
 
 ## Going deeper
 
-- [`../BUILD_SYSTEM.md`](../BUILD_SYSTEM.md) - the reference manual: full target specifications, Docker image architecture, deploy and logging-on-target recipes, worktree and ccache detail, GCC 7.5 compatibility notes.
+- [`../BUILD_SYSTEM.md`](../BUILD_SYSTEM.md) - the reference manual: full target specifications, Docker image architecture, deploy and logging-on-target recipes, worktree and ccache detail.
 - [`patches/README.md`](../../../patches/README.md) - every patch's purpose and files, upstream PR status (a patch is droppable only when its PR is *merged*), and the pristine-file method for regenerating a patch whose file is shared.
 - [`../printers/CREALITY_K1_SUPPORT.md`](../printers/CREALITY_K1_SUPPORT.md) (and the K2, AD5X, QIDI, Snapmaker U1 siblings) - per-device hardware notes, firmware requirements, tested models.
 - [`../printers/FLASHFORGE_AD5M_SUPPORT.md`](../printers/FLASHFORGE_AD5M_SUPPORT.md) - the AD5M targets, including the native package built inside the AD5M Klipper Mod firmware.
@@ -330,12 +352,12 @@ Read in this order; about 25 minutes total.
 1. `Makefile#"CRITICAL: Always use 'make'"` - the header contract: always `make`, never invoke the compiler directly, and what the build system handles for you.
 2. `mk/rules.mk#"Phase 1: Check for unlimited -j"` - the two-phase `all` target: toolchain check, then re-invocation under a bounded `-j`; then `mk/rules.mk#"$(TARGET) $(FBDEV_TARGET)"` for what a build actually gates on (`apply-patches` first).
 3. [`mk/rules.mk#TOOLCHAIN_MARKER`](../../../mk/rules.mk) - the `.build-target` target-and-compiler marker and auto-clean.
-4. [`mk/tests.mk#test`](../../../mk/tests.mk) - the `test` (build-only) vs `test-run` (parallel shards) split, and the `~[.] ~[slow]` filter convention.
-5. [`mk/cross.mk`](../../../mk/cross.mk) - the commented platform menu; then `mk/cross.mk#"$(PLATFORM_TARGET),pi)"` (pi: DRM+GLES, all font tiers) against `mk/cross.mk#"else ifeq ($(PLATFORM_TARGET),ad5m)"` (ad5m: `-Os -flto -static`, label-printer gate off, trimmed fonts) to see how far the knobs turn.
+4. [`mk/tests.mk#test`](../../../mk/tests.mk) - the `test` (build-only) vs `unit-sweep` (parallel shards) split, and the `~[.] ~[slow]` filter convention.
+5. [`mk/cross.mk`](../../../mk/cross.mk) - the commented platform menu; then `mk/cross.mk#"$(PLATFORM_TARGET),pi)"` (pi: DRM+GLES, all font tiers) against `mk/cross.mk#"else ifneq ($(filter armv7 ad5m cc1"` (ad5m: `-Os -flto -static`, label-printer gate off, trimmed fonts) to see how far the knobs turn.
 6. [`mk/cross.mk`](../../../mk/cross.mk) - the `native` block: SDL backend, and why dev conveniences live here rather than in cross builds.
 7. `Makefile#"ENABLE_REMOTE_CONTROL ?= no"` - `ENABLE_REMOTE_CONTROL`'s developer-on / packaging-off wiring, keyed on `HELIX_PACKAGING`; `Makefile#"ENABLE_DEV_PANELS ?= yes"` shows the simpler native-only shape for dev panels.
 8. [`mk/display-lib.mk`](../../../mk/display-lib.mk) - compile-time backend inclusion per OS (Darwin gets SDL only; Linux always gets fbdev+DRM).
-9. [`src/api/display_backend.cpp#create_auto`](../../../src/api/display_backend.cpp) - `create_auto()`'s DRM→fbdev→SDL probe: the runtime half of the backend story.
+9. [`src/platform/display/display_backend.cpp#create_auto`](../../../src/platform/display/display_backend.cpp) - `create_auto()`'s DRM→fbdev→SDL probe: the runtime half of the backend story.
 10. [`mk/patches.mk`](../../../mk/patches.mk) - the stamp recipe: wiring check both directions, then apply-if-needed; skim a few apply blocks to see the sentinel patterns.
 11. `patches/lvgl-evdev-protocol-a.patch` - a small, real patch that ships on every evdev device and is upstream as PR #9829.
 12. [`mk/cross.mk`](../../../mk/cross.mk) - the `.PHONY` roster of convenience, Docker, and deploy targets; then `mk/cross.mk#help-cross` is the help text that renders the same menu for humans.

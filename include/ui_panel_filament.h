@@ -5,21 +5,28 @@
 
 #include "ui_ams_edit_overlay.h"
 #include "ui_filament_catalog_picker.h"
-#include "ui_heater_config.h"
-#include "ui_observer_guard.h"
 #include "ui_panel_base.h"
+#include "ui_side_band.h"
 #include "ui_widget_ref.h"
 
 #include "active_material_provider.h"
 #include "async_lifetime_guard.h"
 #include "config.h"
+#include "core/observer_guard.h"
+#include "core/operation_timeout_guard.h"
+#include "core/subject.h"
+#include "core/timer_guard.h"
+#include "filament_motion.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_execute.h"
+#include "filament_op_heater.h"
+#include "heater_type.h"
 #include "macro_param_modal.h"
 #include "moonraker_types.h"
-#include "operation_timeout_guard.h"
 #include "standard_macros.h"
 #include "subject_managed_panel.h"
+#include "target_tool.h"
+#include "target_tool_selection.h"
 #include "ui/temperature_observer_bundle.h"
 
 #include <array>
@@ -86,8 +93,8 @@ struct FilamentPanelOutcome {
     bool guard_armed = false;
 
     /// Send the user to the AMS panel to pick a slot. FilamentRefusal::SelectSlot
-    /// only -- AlreadyMounted has nothing left to pick, and BypassLoaded needs a
-    /// hand at the toolhead rather than a different lane.
+    /// only -- BypassLoaded needs a hand at the toolhead rather than a
+    /// different lane.
     bool navigate_to_ams = false;
 
     /// arm_manual_pull_prompt() runs before dispatch -- nothing reels this spool
@@ -99,6 +106,10 @@ struct FilamentPanelOutcome {
     /// no toast. Severity stays at the call site: the load refusals are INFO, the
     /// unload refusal is a WARNING.
     std::string toast;
+
+    /// FilamentRefusal::BackendRefused only: the backend's error, shown through
+    /// notify_ams_warning() like every other surface's, in place of @c toast.
+    helix::AmsError backend_refusal{};
 };
 
 /// FilamentPanel::execute_load() from the plan onward, minus the dispatch.
@@ -149,13 +160,17 @@ class FilamentPanel : public PanelBase {
     friend struct helix::ui::FilamentPanelTestAccess;
 
   public:
+    /// How long a filament operation may run before the panel gives up on it
+    /// (a purge or extrude at a slow feedrate).
+    static constexpr uint32_t kOperationTimeoutMs = 120000;
+
     /**
      * @brief Construct FilamentPanel with injected dependencies
      *
      * @param printer_state Reference to helix::PrinterState
      * @param api Pointer to IMoonrakerAPI (for future temp commands)
      */
-    FilamentPanel(helix::PrinterState& printer_state, IMoonrakerAPI* api);
+    FilamentPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
 
     ~FilamentPanel() override;
 
@@ -179,6 +194,18 @@ class FilamentPanel : public PanelBase {
      * Must be called BEFORE lv_deinit() to avoid dangling observer references.
      */
     void deinit_subjects();
+
+    void on_activate() override;
+
+    /// On ultrawide the AMS panel can fill the side band beside the content.
+    [[nodiscard]] bool uses_full_content_width() const override {
+        return side_band_.uses_full_width();
+    }
+
+    /// The ultrawide side band hosting the AMS panel.
+    helix::ui::SideBand& side_band() {
+        return side_band_;
+    }
 
     /**
      * @brief Fail the visibly-running filament operation because Klipper does not
@@ -231,6 +258,11 @@ class FilamentPanel : public PanelBase {
     /// XML <if> rebuild. Registration order is load-bearing — see the .cpp.
     void setup_orientation_rewire_observer();
 
+    /// Owns the ui_breakpoint observer that calls bind_widgets() after the
+    /// Material and Operations cards' <if> rebuilds. Re-registered after every
+    /// orientation flip, which re-creates those <if>s; see the .cpp.
+    void observe_breakpoint_rebuilds();
+
     /// Creates the mini combined graph and the open-overlay click wiring in
     /// the current tree's temp_graph_container. Idempotent per container.
     void setup_temp_graph();
@@ -239,7 +271,8 @@ class FilamentPanel : public PanelBase {
     /// is at least kPortraitGraphMinHeight tall; otherwise the card stays in
     /// the flex flow as an invisible spacer so the column's slack lands
     /// between the material grid and the Operations divider, keeping the
-    /// multi-filament strip pinned to the bottom. Runs on the column's
+    /// multi-filament strip pinned to the bottom (with several heads, which
+    /// have no strip, the XML takes the card out of the column). Runs on the column's
     /// LV_EVENT_LAYOUT_CHANGED; the remainder is measured without the graph,
     /// so re-styling the card cannot change the answer.
     void fit_portrait_graph(lv_obj_t* column);
@@ -258,6 +291,10 @@ class FilamentPanel : public PanelBase {
     const char* get_name() const override {
         return "Filament Panel";
     }
+
+    /// Publishes filament_on_page, which filament_panel.xml binds to tighten its
+    /// spacing on a home full page.
+    void on_lent_to_page(bool on_page) override;
     const char* get_xml_component_name() const override {
         return "filament_panel";
     }
@@ -305,24 +342,9 @@ class FilamentPanel : public PanelBase {
     /**
      * @brief Check if extrusion operations are safe
      *
-     * @return true if nozzle is at or above MIN_EXTRUSION_TEMP (170°C)
+     * @return true if nozzle is at or above kMinExtrusionTemp (170°C)
      */
     bool is_extrusion_allowed() const;
-
-    /**
-     * @brief Must this panel heat the nozzle before dispatching @p plan?
-     *
-     * The temperature gate (is_extrusion_allowed()) answers whether extrusion is
-     * safe RIGHT NOW; this answers the narrower question the Load and Unload
-     * buttons actually ask, which also depends on whether the thing about to run
-     * heats the hotend for us. Extrude / Purge / Retract keep asking the gate
-     * directly: nothing downstream of those heats, so a cold nozzle there always
-     * means preheat.
-     *
-     * @param plan The plan about to be dispatched — see preheat_skip_reason().
-     * @param slot Which StandardMacros slot @p plan resolves against.
-     */
-    bool needs_ui_preheat(const helix::ui::FilamentOpPlan& plan, StandardMacroSlot slot) const;
 
     /**
      * @brief Take the nozzle limits from the printer's safety limits
@@ -332,10 +354,6 @@ class FilamentPanel : public PanelBase {
      * temperature::extrusion_floor_c().
      */
     void set_limits(const SafetyLimits& limits);
-
-    /// Keypad ceiling for one heater, preferring the printer's configured
-    /// max_temp over the compiled-in fallback (prestonbrown/helixscreen#1355).
-    float keypad_max_for(helix::HeaterType type, int fallback_deg);
 
     /**
      * @brief Set TemperatureService for combined temperature graph
@@ -362,8 +380,17 @@ class FilamentPanel : public PanelBase {
     /**
      * @brief Handle a long-press on a preset button: opens the material picker
      * @param slot Preset slot index that was long-pressed
+     * @return true when the picker opened, so the hold ends its press
      */
-    void handle_preset_longpress(int slot);
+    bool handle_preset_longpress(int slot);
+
+    /// Opens the preset slot's material in Material Temperatures, on @p screen,
+    /// from the macro row the hold's picker offers.
+    void open_preset_macro(lv_obj_t* screen, int slot);
+
+    /// Opens the keypad that sets length button @p index's length.
+    /// @return true when the keypad opened, so the hold ends its press
+    bool handle_extrude_length_longpress(int index);
 
   private:
     //
@@ -371,38 +398,31 @@ class FilamentPanel : public PanelBase {
     //
 
     SubjectManager subjects_;
-    lv_subject_t temp_display_subject_{};
-    lv_subject_t status_subject_{};
-    lv_subject_t material_selected_subject_{};
-    lv_subject_t extrusion_allowed_subject_{};
-    lv_subject_t safety_warning_visible_subject_{};
-    lv_subject_t warning_temps_subject_{};
-    lv_subject_t
+    helix::Subject temp_display_subject_{};
+    helix::Subject status_subject_{};
+    helix::Subject material_selected_subject_{};
+    helix::Subject extrusion_allowed_subject_{};
+    helix::Subject safety_warning_visible_subject_{};
+    helix::Subject warning_temps_subject_{};
+    helix::Subject
         safety_warning_text_subject_{}; ///< "Heat to at least X°C to load/unload" with dynamic temp
-    lv_subject_t material_nozzle_temp_subject_{};
-    lv_subject_t material_bed_temp_subject_{};
+    helix::Subject material_nozzle_temp_subject_{};
+    helix::Subject material_bed_temp_subject_{};
 
-    // Nozzle label (dynamic: "Nozzle" or "Nozzle N" for multi-tool)
-    lv_subject_t nozzle_label_subject_{};
-    char nozzle_label_buf_[32] = {};
     ObserverGuard active_tool_observer_;
     ObserverGuard language_observer_;
-    void update_nozzle_label();
+    ObserverGuard temp_unit_observer_; ///< re-formats temperature text on a °C/°F switch
 
-    // Tool selector caption (the active backend's noun: "Tool", "Toolhead").
     // The closed dropdown's own text is owned by sync_tool_dropdown_text().
-    lv_subject_t tool_noun_subject_{};
-    char tool_noun_buf_[32] = {};
-    void update_tool_noun();
-    void sync_tool_dropdown_text();
+    helix::Subject target_tool_action_subject_{};
+    helix::ui::ToolArrivalWait tool_arrival_;
 
-    // Left card temperature subjects (current and target for nozzle/bed)
-    lv_subject_t nozzle_current_subject_{};
-    lv_subject_t nozzle_target_subject_{};
-    lv_subject_t bed_current_subject_{};
-    lv_subject_t bed_target_subject_{};
-    lv_subject_t chamber_current_subject_{};
-    lv_subject_t chamber_target_subject_{};
+    // Clean beside Load/Unload/Purge: 1 while the CleanNozzle macro slot
+    // resolves to something this printer runs, re-read whenever StandardMacros
+    // re-resolves its slots.
+    helix::Subject clean_nozzle_shown_subject_{};
+    ObserverGuard macros_version_observer_;
+    helix::ui::WidgetRef clean_nozzle_confirmation_;
 
     // Operation state
     OperationTimeoutGuard operation_guard_;
@@ -411,11 +431,11 @@ class FilamentPanel : public PanelBase {
     // tool: Load disabled when that tool is already loaded; Unload + Purge
     // disabled when it is NOT loaded. Re-evaluated on tool-selector change and
     // when live AMS state changes (observers below).
-    lv_subject_t load_disabled_subject_{};    ///< 1 = Load button disabled
-    lv_subject_t unload_disabled_subject_{};  ///< 1 = Unload/Purge buttons disabled
-    ObserverGuard ams_loaded_observer_;       ///< Re-eval gating on live load change
-    ObserverGuard ams_current_slot_observer_; ///< Re-eval gating on active-slot change
-    ObserverGuard print_active_observer_;     ///< Re-eval gating on print start/pause/end
+    helix::Subject load_disabled_subject_{};   ///< 1 = Load button disabled
+    helix::Subject unload_disabled_subject_{}; ///< 1 = Unload/Purge buttons disabled
+    ObserverGuard ams_loaded_observer_;        ///< Re-eval gating on live load change
+    ObserverGuard ams_current_slot_observer_;  ///< Re-eval gating on active-slot change
+    ObserverGuard print_active_observer_;      ///< Re-eval gating on print start/pause/end
     void update_filament_op_buttons(); ///< Recompute Load/Unload/Purge gating from live state
 
     // Single source of truth for which global AMS slot the Load/Unload/gating
@@ -423,19 +443,49 @@ class FilamentPanel : public PanelBase {
     // Returns -1 when there is no AMS backend or no resolvable slot.
     int selected_op_slot() const;
 
+    /// The tool the panel aims at (TargetToolSelection over ToolState's tools).
+    [[nodiscard]] int target_tool() const;
+    /// The target tool's Klipper extruder ("extruder" when it names none).
+    [[nodiscard]] std::string target_extruder_name() const;
+    /// Point the nozzle current/target observers at the target tool's extruder.
+    void repoint_nozzle_observers();
+    /// Bring the selector, nozzle label, temperature card and op gating to the
+    /// target tool after it moved.
+    void sync_target_tool_ui();
+    /// The Pick up / Park button beside the tool selector.
+    void handle_target_tool_action();
+    /// Drops a pickup's waiting step when the panel leaves the screen.
+    void on_deactivating(DeactivateReason reason) override;
+    helix::ui::SideBand side_band_{helix::ui::SideBandContent::Ams,
+                                   helix::ui::make_ams_side_band_guest(), "filament_side_band",
+                                   "ams_in_side_band"};
+    /// Whether the target is the tool on the carriage (by tool index).
+    [[nodiscard]] bool target_is_mounted() const;
+    /// Whether the target is a different head from the one on the carriage.
+    [[nodiscard]] bool target_needs_pickup() const;
+    /// Withdraw a step waiting on a pickup, with a toast, when one is armed.
+    void drop_pending_pickup(const char* why);
+    /// The preset's nozzle (target tool), bed and chamber targets.
+    void send_preset_targets();
+    /// Pick the target up, then run @p then once ToolState reports it mounted.
+    /// A declined, failed or timed-out change runs nothing.
+    void with_target_mounted(std::function<void()> then);
+    /// Publish what the Pick up / Park button offers for the current target.
+    void update_target_tool_action();
+
     // Cooldown button visibility (1 when nozzle target > 0, 0 otherwise)
-    lv_subject_t nozzle_heating_subject_{};
+    helix::Subject nozzle_heating_subject_{};
 
     // Portrait spacer state (1 = the graph card is an invisible spacer and the
     // strip button stands in for it). C++ decides via fit_portrait_graph();
     // the XML bindings on the card, its container and btn_temp_graph draw it.
-    lv_subject_t graph_spacer_subject_{};
+    helix::Subject graph_spacer_subject_{};
+    /// 1 while the tree is lent to a home full page (on_lent_to_page()).
+    helix::Subject on_page_subject_{};
 
     // Extrude length button active subjects (boolean: 0=inactive, 1=active)
     // Using separate subjects because bind_style doesn't work with multiple ref_values
-    lv_subject_t extrude_length_5mm_active_subject_{};
-    lv_subject_t extrude_length_10mm_active_subject_{};
-    lv_subject_t extrude_length_25mm_active_subject_{};
+    helix::Subject extrude_length_index_subject_{}; ///< which length button is chosen
 
     // Per-op button feedback state (int: 0=idle, 1=busy/spinner, 2=done/check).
     // Drives ui_button bind_op_state so the triggering button shows on-button
@@ -443,11 +493,11 @@ class FilamentPanel : public PanelBase {
     // a time. A pending revert timer resets the active op back to idle after the
     // brief "done" checkmark.
     enum class FilamentOp { Load, Unload, Purge, Extrude, Retract };
-    lv_subject_t op_load_state_subject_{};
-    lv_subject_t op_unload_state_subject_{};
-    lv_subject_t op_purge_state_subject_{};
-    lv_subject_t op_extrude_state_subject_{};
-    lv_subject_t op_retract_state_subject_{};
+    helix::Subject op_load_state_subject_{};
+    helix::Subject op_unload_state_subject_{};
+    helix::Subject op_purge_state_subject_{};
+    helix::Subject op_extrude_state_subject_{};
+    helix::Subject op_retract_state_subject_{};
     lv_timer_t* op_revert_timer_ = nullptr; ///< shared one-shot timer (min-spinner delay / revert)
     FilamentOp op_revert_target_ = FilamentOp::Load; ///< which op the timer resets
     std::optional<FilamentOp> op_in_flight_; ///< op driven by run_filament_macro (one at a time)
@@ -463,10 +513,24 @@ class FilamentPanel : public PanelBase {
     /// fail_op_on_unknown_command().
     std::optional<FilamentOp> op_aborted_;
     uint32_t op_busy_started_tick_ = 0; ///< lv_tick when busy began (min-spinner floor)
-    bool backend_op_active_ = false;    ///< true while an AMS-backend op awaits ams_action IDLE
+
+    /// The manual move running (helix::FilamentMotion), published as
+    /// "filament_manual_motion" for the motion glyph and the AMS path canvas.
+    helix::Subject manual_motion_subject_{};
+    /// One-shot timer for the move's own duration (Klipper answers a G1 once
+    /// queued). The guard neuters it on reset and on destruction.
+    helix::ui::LvglTimerGuard motion_timer_;
+    bool motion_rpc_pending_ = false; ///< the move's G1 has not answered yet
+
+    /// Show @p motion for the move about to be sent, timed by its length and speed.
+    void begin_manual_motion(helix::FilamentMotion motion, int speed_mm_s);
+    /// The move's G1 answered: the motion ends now if its duration already ran out.
+    void manual_motion_answered();
+    /// End the motion display immediately (failure, timeout, teardown).
+    void end_manual_motion();
+    bool backend_op_active_ = false; ///< true while an AMS-backend op awaits ams_action IDLE
     /// This load takes the macro tier on an unhomed toolhead, so execute_load()
-    /// homes right before the macro is sent. Cleared there and wherever the load
-    /// is abandoned.
+    /// homes right before the macro is sent, after any preheat. Consumed there.
     bool home_before_load_macro_ = false;
 
     lv_subject_t* op_state_subject(FilamentOp op);
@@ -477,11 +541,14 @@ class FilamentPanel : public PanelBase {
     void enter_op_done_state(FilamentOp op);     ///< main-thread: → done + arm revert timer
     void schedule_op_timer(uint32_t delay_ms, lv_timer_cb_t cb); ///< (re)arm shared op timer
     void cancel_op_revert_timer();
-    void begin_operation_guard();    ///< arm operation_guard_ with the shared timeout handler
+    /// Arm operation_guard_ with the shared timeout handler.
+    void begin_operation_guard(uint32_t timeout_ms = kOperationTimeoutMs);
+    /// Whether the purge started before its preamble is still the op on screen.
+    [[nodiscard]] bool purge_still_running() const;
     void handle_operation_timeout(); ///< main-thread: toast + tear down the stalled op
 
     // Extrude length state
-    int extrude_length_ = 10; // Default 10mm
+    int extrude_length_index_ = 1; ///< length button chosen; its length is a setting
 
     // Preset slot identity and the name/temps label subjects now live in
     // helix::presets (include/preset_materials.h). They used to be panel-scoped
@@ -499,12 +566,6 @@ class FilamentPanel : public PanelBase {
     char safety_warning_text_buf_[128]; ///< "Heat to at least X°C for filament operations"
     char material_nozzle_buf_[16];
     char material_bed_buf_[16];
-    char nozzle_current_buf_[16];
-    char nozzle_target_buf_[16];
-    char bed_current_buf_[16];
-    char bed_target_buf_[16];
-    char chamber_current_buf_[16] = {};
-    char chamber_target_buf_[16] = {};
 
     //
     // === Instance State ===
@@ -526,12 +587,8 @@ class FilamentPanel : public PanelBase {
     int min_extrude_temp_ = 170; ///< Klipper's min_extrude_temp (default 170°C)
     SafetyLimits limits_;        ///< As set_limits() last received them, for per-extruder lookups
 
-    // Auto-preheat state for filament operations
-    enum class PreheatOp { NONE, LOAD, UNLOAD, EXTRUDE, RETRACT, PURGE };
-    static const char* preheat_op_name(PreheatOp op);
-    PreheatOp pending_preheat_op_ = PreheatOp::NONE;
-    int pending_preheat_target_ = 0; ///< Target temp in °C for pending preheat
-    int prior_nozzle_target_ = 0; ///< Nozzle target before preheat (0 = was off → cool down after)
+    /// The lane the user named for this unload; consumed by execute_unload().
+    std::optional<int> chosen_unload_lane_;
 
     // Filament macros now resolved via StandardMacros singleton (load, unload, purge)
 
@@ -539,23 +596,33 @@ class FilamentPanel : public PanelBase {
     // Action buttons (btn_load_, btn_unload_, btn_purge_) - disabled state managed by XML bindings
     lv_obj_t* safety_warning_ = nullptr;
     lv_obj_t* status_icon_ = nullptr;
-    lv_obj_t* preset_buttons_[4] = {nullptr};
 
-    // Dynamic spool preset button (shown when active material != standard preset)
-    lv_obj_t* spool_preset_row_ = nullptr;
-    lv_obj_t* spool_preset_button_ = nullptr;
-    lv_obj_t* spool_preset_label_ = nullptr;
-    lv_obj_t* spool_preset_temps_ = nullptr;
+    // The preset buttons and the spool's own (shown when the active material
+    // matches no preset) live in <if>s that rebuild them, so they are found
+    // in the live tree on every use, never kept.
+    [[nodiscard]] lv_obj_t* preset_button(int slot) const;
+    [[nodiscard]] lv_obj_t* spool_preset_button() const;
+    /// The material the spool preset was tapped for while it shows; empty
+    /// when it is not the selection. Rebuilt buttons get their highlight from it.
+    std::string spool_preset_chosen_;
+    void apply_spool_preset_checked();
     std::optional<helix::ActiveMaterial> cached_active_material_;
-
-    // Temperature labels for color updates (4-state heating color)
-    lv_obj_t* nozzle_current_label_ = nullptr;
-    lv_obj_t* bed_current_label_ = nullptr;
-    lv_obj_t* chamber_current_label_ = nullptr;
-
+    // 1 while the spool's material is novel enough to earn its own preset
+    // button; the button's two lines bind the name and the temperatures.
+    helix::Subject spool_preset_shown_subject_{};
+    helix::Subject spool_preset_name_subject_{};
+    char spool_preset_name_buf_[64] = {};
+    helix::Subject spool_preset_temps_subject_{};
+    char spool_preset_temps_buf_[32] = {};
+    helix::Subject spool_preset_nozzle_temp_subject_{};
+    char spool_preset_nozzle_temp_buf_[16] = {};
+    // 1 while the spool's material names a macro: the mark on its preset.
+    helix::Subject spool_preset_has_macro_subject_{};
+    // 1 while the spool preset's name fits beside its macro mark, as the button is laid out.
+    helix::Subject spool_preset_mark_beside_name_subject_{};
     // Warning dialogs for filament sensor integration
-    lv_obj_t* load_warning_dialog_ = nullptr;
-    lv_obj_t* unload_warning_dialog_ = nullptr;
+    helix::ui::WidgetRef load_warning_dialog_;
+    helix::ui::WidgetRef unload_warning_dialog_;
 
     // Temperature graph (managed by TemperatureService)
     TemperatureService* temp_control_panel_ = nullptr;
@@ -580,29 +647,49 @@ class FilamentPanel : public PanelBase {
     // Spool card widgets — serves both Multi-Filament (AMS/multi-tool) and
     // External Spool presentations; C++ swaps the visible rows.
     lv_obj_t* spool_card_ = nullptr;
-    lv_obj_t* spool_card_header_row_ = nullptr;
-    lv_obj_t* extruder_selector_group_ = nullptr;
-    lv_obj_t* extruder_dropdown_ = nullptr;
-    lv_obj_t* btn_manage_slots_ = nullptr;
-    lv_obj_t* ams_manage_row_ = nullptr;
+    /// Extrude/retract speed presets beside the length choice. It edits
+    /// SettingsManager's extrude_speed, the value Machine Limits also sets.
+    helix::ui::WidgetRef extrude_speed_dropdown_;
+    ObserverGuard extrude_speed_observer_;
+    /// Re-finds extrude_speed_dropdown_ when the heads count moves it.
+    ObserverGuard speed_dropdown_rewire_observer_;
+    void bind_extrude_speed_dropdown();
+    void observe_speed_dropdown_moves();
+    /// A preset's macro mark takes room without resizing any widget, and a
+    /// temperature line already hidden resizes for nothing: so each of a
+    /// preset's data subjects re-measures its own button. Per preset: has-macro,
+    /// name, temperatures, nozzle.
+    ObserverGuard preset_fit_observers_[4][4]{};
+    ObserverGuard spool_fit_observers_[4]{};
+    void observe_preset_data();
+    // 1 with no AMS and one head: the card shows the external spool row in
+    // place of the AMS row, centered, without its header.
+    helix::Subject external_spool_mode_subject_{};
     ObserverGuard tools_version_observer_;
+    ObserverGuard klippy_observer_;
+    // The shared target tool (TargetTool), and its nozzle's reading.
+    ObserverGuard target_tool_observer_;
+    ObserverGuard target_nozzle_temp_observer_;
+    ObserverGuard target_nozzle_target_observer_;
 
-    void populate_extruder_dropdown();
     void update_multi_filament_card_visibility();
     void apply_left_column_sizing(bool external_spool_mode);
-    void handle_extruder_changed();
 
     // External spool display (no-AMS mode)
-    lv_obj_t* external_spool_row_ = nullptr;
     lv_obj_t* external_spool_container_ = nullptr;
     lv_obj_t* external_spool_canvas_ = nullptr;
     // The container the spool canvas was last created in; same rebind guard
     // as temp_graph_container_wired_.
     helix::ui::WidgetRef external_spool_container_wired_;
-    lv_obj_t* external_spool_material_label_ = nullptr;
-    lv_obj_t* external_spool_color_label_ = nullptr;
+    // 1 while a spool is assigned; with none the row shows its own
+    // translated "No spool assigned" / "Tap to assign" lines instead.
+    helix::Subject external_spool_assigned_subject_{};
+    helix::Subject external_spool_material_subject_{};
+    char external_spool_material_buf_[96] = {};
+    helix::Subject external_spool_detail_subject_{};
+    char external_spool_detail_buf_[64] = {};
     ObserverGuard external_spool_observer_;
-    lv_subject_t card_title_subject_{};
+    helix::Subject card_title_subject_{};
     char card_title_buf_[32] = {};
 
     void setup_external_spool_display();
@@ -617,6 +704,7 @@ class FilamentPanel : public PanelBase {
     ObserverGuard ams_action_observer_; ///< Ends operation guard when AMS action returns to idle
     ObserverGuard
         orientation_observer_; ///< Rebinds widgets after the portrait/landscape <if> rebuild
+    ObserverGuard breakpoint_observer_; ///< Rebinds widgets after the ui_breakpoint <if> rebuilds
 
     //
     // === Private Helpers ===
@@ -655,39 +743,37 @@ class FilamentPanel : public PanelBase {
     /// updates the plain type (reassign_preset), attaches the exact branded product
     /// (set_preset_filament), then refreshes labels/temps/highlight to reflect it.
     void apply_preset_pick(int slot, const helix::printer::EffectiveFilament& ef);
-    void update_all_temps();       ///< Unified handler for temp observer bundle
-    void defer_temps_update();     ///< Queues update_all_temps() behind the cached values
-    void check_pending_preheat();  ///< Called from update_all_temps()
-    void cancel_pending_preheat(); ///< Reset preheat state + notify
-    struct PreheatTempResult {
-        int temp = 0;
-        std::string material_name;
-    };
-    /// Nozzle preheat target for an op acting on @p target_slot.
-    /// Priority: that slot > external spool (only when the slot names nothing) >
-    /// the panel's material preset > min_extrude_temp_. The first two tiers are
-    /// helix::ui::resolve_load_preheat_material(), shared with the AMS sidebar.
-    PreheatTempResult resolve_preheat_temp(int target_slot) const;
-    /// resolve_preheat_temp() without the min_extrude_temp_ tail: nullopt when no
-    /// slot, external spool or preset names a material.
-    std::optional<PreheatTempResult> resolve_material_preheat_temp(int target_slot) const;
+    void update_all_temps();   ///< Unified handler for temp observer bundle
+    void defer_temps_update(); ///< Queues update_all_temps() behind the cached values
+    /// A tap on any op button while this panel's own preheat waits withdraws it.
+    /// True when one did; a preheat another surface asked for is left to the
+    /// heater, which the tap's own request replaces.
+    bool cancel_pending_preheat();
+    /// The panel's material preset, offered to FilamentOpHeater as the material
+    /// to heat for when neither the lane nor the external spool names one.
+    std::optional<helix::ui::PreheatTarget> preset_preheat_material() const;
+    /// Heat for @p op as FilamentOpHeater decides, then run @p execute.
+    void run_after_preheat(helix::ui::FilamentHeatOp op, void (FilamentPanel::*execute)());
+    /// The heater's ticket for the extrude / retract / purge in flight, so its
+    /// success cools down what the heater heated for it. 0 for none.
+    helix::ui::FilamentOpTicket op_heat_ticket_ = 0;
+    /// That op succeeded: hand its ticket back to the heater.
+    void heat_op_succeeded();
+    /// That op failed: the heater forgets its ticket and leaves the nozzle hot.
+    void heat_op_failed();
     /// Nozzle-temperature parameter values for @p op's macro, from the live target of
-    /// the extruder the op heats and the material resolve_material_preheat_temp()
-    /// names, held above that extruder's extrusion minimum and at most its max_temp
-    /// (helix::ui::resolve_op_nozzle(), helix::ui::nozzle_temp_prefill()).
+    /// the extruder the op heats and the material it heats for
+    /// (helix::ui::preheat_material_for_op(), the panel's preset as the fallback), held above that
+    /// extruder's extrusion minimum and at most its max_temp (helix::ui::resolve_op_nozzle(),
+    /// helix::ui::nozzle_temp_prefill()).
     std::map<std::string, std::string> macro_temp_prefill(helix::ui::FilamentMacroOp op) const;
     /// Which slot's material a given op should heat for. Load/Unload follow the
     /// dropdown selection (selected_op_slot); Extrude/Retract/Purge follow the
     /// LOADED lane, since they push what is already in the melt zone.
-    int preheat_slot_for_op(PreheatOp op) const;
-    /// The material @p target_slot names, else the external spool's
-    /// (helix::ui::resolve_load_preheat_material()). No panel preset tail.
-    std::optional<PreheatTempResult> slot_preheat_material(int target_slot) const;
+    int preheat_slot_for_op(helix::ui::FilamentHeatOp op) const;
     /// Whether every slot a cold-nozzle op would preheat for names a material:
     /// the selected slot (Load/Unload) and the loaded lane (Purge/Extrude/Retract).
     bool has_known_op_material() const;
-    void start_preheat_for_op(PreheatOp op); ///< Resolve temp, heat, set pending state
-    void restore_heater_after_preheat();     ///< Cool down if heater was off before preheat
 
     //
     // === Instance Handlers ===
@@ -696,34 +782,39 @@ class FilamentPanel : public PanelBase {
     void handle_preset_button(int material_id);
     void handle_spool_preset_button();
     void update_spool_preset();
-    void handle_nozzle_temp_tap();
-    void handle_bed_temp_tap();
-    void handle_chamber_temp_tap();
-    void handle_custom_chamber_confirmed(float value);
-    void handle_custom_nozzle_confirmed(float value);
-    void handle_custom_bed_confirmed(float value);
+    /// The novel spool's "210 / 60°C", and "210°C" for a button too narrow for both.
+    void publish_spool_preset_temps();
+    /// Whether the novel spool's material names a macro, for the mark on its preset.
+    void publish_spool_preset_has_macro();
+    /// Send nozzle_target_ through TemperatureController; a refusal or failure
+    /// puts the printer's real target back on screen.
+    void send_nozzle_target();
+    /// Show the printer's own nozzle target in place of a request it did not take.
+    void show_printer_nozzle_target();
     void handle_load_button();
-    void handle_unload_button();
+    /// @param chosen_lane the lane the user named as the one in the toolhead,
+    ///        when the backend could not (see helix::ui::choose_unload_lane)
+    void handle_unload_button(std::optional<int> chosen_lane = std::nullopt);
     void handle_extrude_button();
     void handle_purge_button();
+    void handle_clean_nozzle_button();
+    void sync_clean_nozzle_shown();
     void handle_retract_button();
-    void handle_extrude_length_select(int amount);
+    void handle_extrude_length_select(int index);
+    /// The chosen length button's length in mm.
+    [[nodiscard]] int extrude_length_mm() const;
+    /// Shows the setting's current speed on the dropdown, a preset or not.
+    void sync_extrude_speed_dropdown();
     void handle_cooldown();
     void update_material_temp_display();
-    void update_chamber_temp_display();
-    void update_left_card_temps();
     void update_status_icon_for_state();
-    static constexpr uint32_t OPERATION_TIMEOUT_MS =
-        120000; // 2 min — purge/extrude at slow feedrate
 
     // Filament sensor warning helpers
     void show_load_warning();
     void show_unload_warning();
     /// The Load / Unload plan for the current dropdown selection, against live
-    /// backend state. Computed rather than stashed: the preheat decision and the
-    /// dispatch are separated by a heat cycle the firmware can change state
-    /// during, so each asks fresh — the same reason
-    /// AmsOperationSidebar::check_pending_load() re-plans after its preheat.
+    /// backend state. Computed rather than stashed: the dispatch can follow a heat
+    /// cycle the firmware changes state during, so each asks fresh.
     [[nodiscard]] helix::ui::FilamentOpPlan current_load_plan() const;
 
     /// An unload plan and the loaded answer it was built from, which the
@@ -758,15 +849,10 @@ class FilamentPanel : public PanelBase {
     void execute_extrude();
     void execute_retract();
     void execute_purge();
+    /// Settle the Purge button and report @p error (main thread).
+    void purge_failed(const MoonrakerError& error);
     void run_filament_macro(const std::string& macro_name, const std::string& op_label,
                             const helix::MacroParamResult& params);
-
-    int current_extruder_target() const;
-    void snapshot_prior_heater_target();
-
-    // Keypad callback bridges (different signature - not LVGL events)
-    static void custom_nozzle_keypad_cb(float value, void* user_data);
-    static void custom_bed_keypad_cb(float value, void* user_data);
 };
 
 // Global instance accessor (needed by main.cpp)

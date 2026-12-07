@@ -26,7 +26,7 @@ namespace {
 
 /// Captured from a stock Creality K2 Plus (192.168.30.196) on 2026-08-14.
 /// Its moonraker.conf lives in /usr/share/moonraker, i.e. under no root at all.
-const char* K2_ROOTS = R"({"result":[
+const char* kK2Roots = R"({"result":[
   {"name":"config","path":"/mnt/UDISK/printer_data/config","permissions":"rw"},
   {"name":"logs","path":"/mnt/UDISK/printer_data/logs","permissions":"r"},
   {"name":"gcodes","path":"/mnt/UDISK/printer_data/gcodes","permissions":"rw"},
@@ -36,7 +36,7 @@ const char* K2_ROOTS = R"({"result":[
 
 /// Captured from a stock Creality K1C (192.168.30.182) on 2026-08-14 — the
 /// working control, where moonraker.conf IS under the config root.
-const char* K1_ROOTS = R"({"result":[
+const char* kK1Roots = R"({"result":[
   {"name":"config","path":"/usr/data/printer_data/config","permissions":"rw"},
   {"name":"logs","path":"/usr/data/printer_data/logs","permissions":"r"},
   {"name":"gcodes","path":"/usr/data/printer_data/gcodes","permissions":"rw"}
@@ -45,7 +45,7 @@ const char* K1_ROOTS = R"({"result":[
 } // namespace
 
 TEST_CASE("parse_file_roots reads the K2's config root", "[file_roots]") {
-    auto roots = parse_file_roots(json::parse(K2_ROOTS));
+    auto roots = parse_file_roots(json::parse(kK2Roots));
 
     REQUIRE(roots.size() == 5);
     CHECK(roots[0].name == "config");
@@ -55,14 +55,14 @@ TEST_CASE("parse_file_roots reads the K2's config root", "[file_roots]") {
 }
 
 TEST_CASE("parse_file_roots reads the K1's config root", "[file_roots]") {
-    auto roots = parse_file_roots(json::parse(K1_ROOTS));
+    auto roots = parse_file_roots(json::parse(kK1Roots));
 
     REQUIRE(roots.size() == 3);
     CHECK(writable_root_path(roots, "config") == "/usr/data/printer_data/config");
 }
 
 TEST_CASE("a root with permissions \"r\" is not writable", "[file_roots]") {
-    auto roots = parse_file_roots(json::parse(K2_ROOTS));
+    auto roots = parse_file_roots(json::parse(kK2Roots));
 
     REQUIRE(roots.size() == 5);
     CHECK(roots[1].name == "logs");
@@ -74,13 +74,13 @@ TEST_CASE("a root with permissions \"r\" is not writable", "[file_roots]") {
 }
 
 TEST_CASE("writable_root_path finds the config root on the K2", "[file_roots]") {
-    auto roots = parse_file_roots(json::parse(K2_ROOTS));
+    auto roots = parse_file_roots(json::parse(kK2Roots));
     CHECK(writable_root_path(roots, "config") == "/mnt/UDISK/printer_data/config");
     CHECK(writable_root_path(roots, "gcodes") == "/mnt/UDISK/printer_data/gcodes");
 }
 
 TEST_CASE("writable_root_path returns empty for a root that is not there", "[file_roots]") {
-    auto roots = parse_file_roots(json::parse(K1_ROOTS));
+    auto roots = parse_file_roots(json::parse(kK1Roots));
     CHECK(writable_root_path(roots, "timelapse").empty());
     CHECK(writable_root_path(roots, "").empty());
 }
@@ -123,43 +123,18 @@ TEST_CASE("a root with no permissions field is not assumed writable", "[file_roo
     CHECK(writable_root_path(roots, "config").empty());
 }
 
-// ============================================================================
 // The RPC wiring itself
 //
 // parse_file_roots() being correct proves nothing if get_file_roots() asks for
 // the wrong method — Moonraker answers an unknown method with an error, so the
 // failure would look exactly like "this firmware has no roots endpoint" and the
-// K2 would quietly fall back to today's broken behaviour.
-// ============================================================================
+// K2 would quietly fall back to its pre-roots behavior.
 
-#include "moonraker_client_mock.h"
-
-namespace {
-
-/// Answers one RPC with a canned payload and remembers what was asked.
-class RootsClient : public MoonrakerClientMock {
-  public:
-    helix::RequestId send_jsonrpc(
-        const std::string& method, const json& params, std::function<void(const json&)> success_cb,
-        std::function<void(const MoonrakerError&)> error_cb, uint32_t timeout_ms = 0,
-        bool silent = false,
-        std::optional<helix::rpc_error_policy::CallerIntent> intent = std::nullopt) override {
-        last_method = method;
-        if (method == "server.files.roots" && success_cb) {
-            success_cb(json::parse(K2_ROOTS));
-            return 1;
-        }
-        return MoonrakerClientMock::send_jsonrpc(method, params, success_cb, error_cb, timeout_ms,
-                                                 silent, intent);
-    }
-
-    std::string last_method;
-};
-
-} // namespace
+#include "../fake_moonraker_client.h"
 
 TEST_CASE("get_file_roots asks Moonraker for server.files.roots", "[file_roots]") {
-    RootsClient client;
+    helix::test::FakeMoonrakerClient client;
+    client.respond_to("server.files.roots", json::parse(kK2Roots));
     MoonrakerFileAPI files(client);
 
     std::vector<FileRoot> got;
@@ -167,7 +142,7 @@ TEST_CASE("get_file_roots asks Moonraker for server.files.roots", "[file_roots]"
     files.get_file_roots([&got](const std::vector<FileRoot>& r) { got = r; },
                          [&errored](const MoonrakerError&) { errored = true; });
 
-    CHECK(client.last_method == "server.files.roots");
+    CHECK(client.rpc_count("server.files.roots") == 1);
     CHECK_FALSE(errored);
     REQUIRE(got.size() == 5);
     CHECK(helix::writable_root_path(got, "config") == "/mnt/UDISK/printer_data/config");

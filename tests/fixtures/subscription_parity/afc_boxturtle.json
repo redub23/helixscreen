@@ -1,0 +1,259 @@
+{
+  "AFC": [
+    "connected",
+    "bypass_state",
+    "quiet_mode",
+    "current_load",
+    "current_lane",
+    "current_state",
+    "current_tool",
+    "current_toolchange",
+    "error_state",
+    "filament_loaded",
+    "lane_loaded",
+    "led_state",
+    "message",
+    "name",
+    "number_of_toolchanges",
+    "num_extruders",
+    "status",
+    "system",
+    "tool_sensor_after_extruder",
+    "tool_stn",
+    "tool_stn_unload",
+    "type",
+    "units",
+    "lanes",
+    "hubs",
+    "extruders",
+    "buffers",
+    "maps",
+    "next_lane",
+    "multiple_tool_mapping",
+    "position_saved",
+    "spoolman",
+    "version"
+  ],
+  "AFC_BoxTurtle Turtle_1": [
+    "lanes",
+    "extruders",
+    "hubs",
+    "buffers",
+    "cfs",
+    "ace_dryer",
+    "ace_dryer_target",
+    "ace_dryer_remain",
+    "ace_dryer_duration",
+    "ace_temp",
+    "ace_humidity",
+    "ace_slots",
+    "ace_status",
+    "ace_action"
+  ],
+  "AFC_buffer Turtle_1": [
+    "state",
+    "distance_to_fault",
+    "error_sensitivity",
+    "fault_detection_enabled",
+    "lanes",
+    "active_lane",
+    "fault_timer",
+    "multiplier",
+    "multiplier_high",
+    "multiplier_low",
+    "rotation_distance",
+    "set_point",
+    "smoothed_fps"
+  ],
+  "AFC_extruder extruder": [
+    "extruder_name",
+    "is_standalone",
+    "lane_loaded",
+    "next_pickup",
+    "on_shuttle",
+    "status",
+    "tool_end",
+    "tool_end_status",
+    "tool_start",
+    "tool_start_status"
+  ],
+  "AFC_hub Turtle_1": [
+    "state",
+    "afc_bowden_length",
+    "cut"
+  ],
+  "AFC_stepper lane1": [
+    "bed_temp",
+    "buffer_status",
+    "color",
+    "current_map",
+    "dist_hub",
+    "endstops",
+    "extruder",
+    "extruder_temp",
+    "filament_name",
+    "filament_status",
+    "filament_status_led",
+    "hub",
+    "initial_weight",
+    "lane",
+    "load",
+    "loaded_to_hub",
+    "map",
+    "material",
+    "multi_color_hexes",
+    "prep",
+    "remember_spool",
+    "runout_lane",
+    "selector",
+    "spool_id",
+    "spool_vendor",
+    "status",
+    "td1_color",
+    "td1_scan_time",
+    "td1_td",
+    "tool_loaded",
+    "vendor_name",
+    "weight"
+  ],
+  "AFC_stepper lane2": [
+    "bed_temp",
+    "buffer_status",
+    "color",
+    "current_map",
+    "dist_hub",
+    "endstops",
+    "extruder",
+    "extruder_temp",
+    "filament_name",
+    "filament_status",
+    "filament_status_led",
+    "hub",
+    "initial_weight",
+    "lane",
+    "load",
+    "loaded_to_hub",
+    "map",
+    "material",
+    "multi_color_hexes",
+    "prep",
+    "remember_spool",
+    "runout_lane",
+    "selector",
+    "spool_id",
+    "spool_vendor",
+    "status",
+    "td1_color",
+    "td1_scan_time",
+    "td1_td",
+    "tool_loaded",
+    "vendor_name",
+    "weight"
+  ],
+  "bed_mesh": [
+    "profile_name",
+    "probed_matrix",
+    "mesh_min",
+    "mesh_max",
+    "mesh_params",
+    "profiles"
+  ],
+  "display_status": [
+    "message",
+    "progress"
+  ],
+  "exclude_object": [
+    "objects",
+    "excluded_objects",
+    "current_object"
+  ],
+  "extruder": [
+    "temperature",
+    "target",
+    "power",
+    "nozzle_diameter",
+    "nozzle_volume_type",
+    "pressure_advance",
+    "pressure_advance_model",
+    "linear_advance",
+    "nonlinear_offset",
+    "linearization_velocity",
+    "time_offset",
+    "smooth_time"
+  ],
+  "fan": [
+    "speed",
+    "rpm"
+  ],
+  "gcode_macro START_PRINT": [
+    "preparation_done"
+  ],
+  "gcode_macro _HELIX_STATE": [
+    "print_started"
+  ],
+  "gcode_macro _START_PRINT": [
+    "print_started"
+  ],
+  "gcode_move": [
+    "gcode_position",
+    "speed",
+    "speed_factor",
+    "extrude_factor",
+    "homing_origin"
+  ],
+  "heater_bed": [
+    "temperature",
+    "target",
+    "power"
+  ],
+  "idle_timeout": [
+    "state"
+  ],
+  "manual_probe": [
+    "is_active",
+    "z_position"
+  ],
+  "motion_report": [
+    "live_position",
+    "live_velocity",
+    "live_extruder_velocity"
+  ],
+  "pause_resume": [
+    "is_paused"
+  ],
+  "print_stats": [
+    "state",
+    "filename",
+    "filament_used",
+    "print_duration",
+    "total_duration",
+    "estimated_time",
+    "info",
+    "message",
+    "power_loss"
+  ],
+  "stepper_enable": [
+    "steppers"
+  ],
+  "toolhead": [
+    "position",
+    "homed_axes",
+    "kinematics",
+    "extruder",
+    "max_velocity",
+    "axis_minimum",
+    "axis_maximum"
+  ],
+  "virtual_sdcard": [
+    "progress",
+    "layer",
+    "layer_count",
+    "is_active",
+    "file_position",
+    "file_path"
+  ],
+  "webhooks": [
+    "state",
+    "state_message"
+  ]
+}

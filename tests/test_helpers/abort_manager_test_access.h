@@ -7,6 +7,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <chrono>
 #include <mutex>
 #include <string>
 
@@ -31,6 +32,7 @@ class AbortManagerTestAccess {
         m.cancel_state_observer_.reset();
         m.abort_state_ = AbortManager::State::IDLE;
         m.escalation_level_ = 0;
+        m.heater_interrupt_sent_ms_ = 0;
         m.shutdown_recovery_in_progress_ = false;
         m.seen_shutdown_during_reconnect_ = false;
         {
@@ -40,7 +42,7 @@ class AbortManagerTestAccess {
         if (m.subjects_initialized_) {
             lv_subject_set_int(&m.abort_state_subject_,
                                static_cast<int>(AbortManager::State::IDLE));
-            lv_subject_copy_string(&m.progress_message_subject_, "");
+            lv_subject_set_string(&m.progress_message_subject_, "");
             m.update_visibility();
         }
     }
@@ -77,8 +79,17 @@ class AbortManagerTestAccess {
         m.on_estop_sent();
     }
 
-    static void on_restart_sent(AbortManager& m) {
-        m.on_restart_sent();
+    static void on_restart_sent(AbortManager& m,
+                                RecoveryOutcome outcome = RecoveryOutcome::RESTART_ISSUED) {
+        m.on_restart_sent(outcome);
+    }
+
+    static void send_firmware_restart(AbortManager& m) {
+        m.send_firmware_restart();
+    }
+
+    static lv_timer_t* restart_timer(AbortManager& m) {
+        return m.restart_timer_.get();
     }
 
     static void on_klippy_ready(AbortManager& m) {
@@ -92,6 +103,14 @@ class AbortManagerTestAccess {
 
     static void on_klippy_state_change(AbortManager& m, KlippyState state) {
         m.on_klippy_state_changed(state);
+    }
+
+    /// Record a HEATER_INTERRUPT sent @p ago_ms before now, as try_heater_interrupt() does.
+    static void mark_heater_interrupt_sent(AbortManager& m, int64_t ago_ms = 0) {
+        m.heater_interrupt_sent_ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count() -
+                                      ago_ms;
     }
 
     static void set_heater_interrupt_support(AbortManager& m,

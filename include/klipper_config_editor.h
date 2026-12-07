@@ -3,7 +3,12 @@
 
 #pragma once
 
+#include "async_lifetime_guard.h"
+#include "helix_shared_callback.h"
+#include "klippy_state.h"
+
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <future>
 #include <map>
@@ -14,7 +19,12 @@
 #include <string>
 #include <vector>
 
+#include "hv/json.hpp" // JSON_HPP_OK: edits held by value
+
+namespace helix {
 class IMoonrakerAPI;
+enum class PluginFeatureState;
+} // namespace helix
 struct MoonrakerError;
 
 namespace helix::system {
@@ -51,7 +61,10 @@ struct SectionLocation {
 };
 
 struct ConfigEdit {
-    enum class Type { SET_VALUE, ADD_KEY, REMOVE_KEY };
+    /// SET_VALUE needs the key; ADD_KEY sets or adds it; ADD_IF_ABSENT adds it
+    /// only where the section does not already name it, so a value the user
+    /// chose survives; REMOVE_KEY of an absent key is skipped.
+    enum class Type { SET_VALUE, ADD_KEY, ADD_IF_ABSENT, REMOVE_KEY };
     Type type;
     std::string key;
     std::string value; // ignored for REMOVE_KEY
@@ -62,8 +75,125 @@ struct ConfigEdit {
 /// empty list is false — it asserts nothing about any section.
 bool all_add_key(const std::vector<ConfigEdit>& edits);
 
+/// The config-root directory HelixScreen's config backups live in, each at its
+/// file's own relative path. Klipper's include globs never match a dot
+/// directory, so no [include dir/*] reads a backup as config.
+inline constexpr const char* kConfigBackupDir = ".helix_backups";
+
+/// Where the file-API path backs config file @p file up:
+/// .helix_backups/<file>.helix_backup.
+std::string config_backup_path(const std::string& file);
+
+/// The config file a config_backup_path() names; nullopt for any other path.
+std::optional<std::string> config_backup_original(const std::string& path);
+
+/// The file a file-API edit list for @p section goes to: the file of the
+/// section's last definition in @p section_map, else the root (printer.cfg)
+/// when no file defines the section and every edit is ADD_KEY. An ADD_KEY of
+/// an option only the root's SAVE_CONFIG block defines also goes to the root:
+/// Klipper's SAVE_CONFIG comments out a root definition of an option it saves,
+/// but refuses one in an included file. Empty when no file can take the list.
+std::string config_edit_target_file(const std::map<std::string, SectionLocation>& section_map,
+                                    const std::string& root_content, const std::string& section,
+                                    const std::vector<ConfigEdit>& edits);
+
+/// A value a safe edit expects Klipper's configfile.settings to hold once the
+/// restart is done. A restart that leaves it otherwise failed the edit: the
+/// value was shadowed (a SAVE_CONFIG copy on a build that lets the block win)
+/// or the restart never happened.
+struct ExpectedSetting {
+    std::string section;
+    std::string option;
+    std::string value;
+};
+
+/// Whether configfile.settings @p settings holds every @p expected value.
+/// Klipper keys settings by lowercased section and option; a string compares
+/// ignoring case, a number by value. On false, @p mismatch (when given) says
+/// which value is off.
+bool settings_hold(const nlohmann::json& settings, const std::vector<ExpectedSetting>& expected,
+                   std::string* mismatch = nullptr);
+
+/// What the FIRMWARE_RESTART monitor makes of one printer.info poll.
+enum class RestartVerdict {
+    Waiting, ///< poll again
+    Ready,   ///< Klippy is ready on the restarted config
+    Failed,  ///< the restart left Klippy in error, or not ready in time
+};
+
+/// The FIRMWARE_RESTART monitor's memory across polls. Right after the restart
+/// is accepted, printer.info can still answer with the old Klippy's state, so
+/// a READY or ERROR counts only once a poll has seen the restart (Klippy
+/// starting, or Moonraker without a Klippy) or `settle_ms` have passed.
+struct RestartWatch {
+    int settle_ms = 2000;
+    /// How long Klippy has to reach READY or ERROR.
+    int timeout_ms = 15000;
+    /// Extra time a Klippy still starting up (or still away) is given past the
+    /// timeout: a slow MCU handshake is not a failed config.
+    int startup_allowance_ms = 15000;
+    bool saw_restart = false;
+};
+
+/// The watch a monitor with @p restart_timeout_ms starts from.
+RestartWatch restart_watch_for(int restart_timeout_ms);
+
+/// Judge one poll @p elapsed_ms after the restart was accepted. @p state is
+/// nullopt when Moonraker has no Klippy ("disconnected") or did not answer.
+RestartVerdict judge_restart_poll(RestartWatch& watch, std::optional<KlippyState> state,
+                                  int elapsed_ms);
+
+/// The HelixPrint plugin feature that reads and writes the config
+/// (server.helix.config / server.helix.config_edit), and the contract this
+/// editor speaks.
+inline constexpr const char* kConfigEditFeature = "config_edit";
+// Contract 2 reads `edits` as the objects this editor sends; a contract-1
+// plugin reads them with Moonraker's get_list and refuses every call (#2144).
+inline constexpr int kConfigEditFeatureMinVersion = 2;
+
+/// Who writes a config edit: the plugin, atomically and in the file and line
+/// that define each option, or the screen over Moonraker's file API.
+enum class ConfigEditRoute { Plugin, FileApi };
+
+/// The route for plugin_feature(kConfigEditFeature, kConfigEditFeatureMinVersion).
+ConfigEditRoute config_edit_route(PluginFeatureState state);
+
+/// What the plugin path makes of an edit list, given the plugin's read of the
+/// section (a server.helix.config result).
+struct PluginConfigEditPlan {
+    enum class Kind {
+        Edits,   ///< send `edits` to server.helix.config_edit
+        FileApi, ///< an option lives in the SAVE_CONFIG block: the file path serves it
+        Error,   ///< the list cannot apply; `error` says why
+    };
+    Kind kind = Kind::Error;
+    nlohmann::json edits = nlohmann::json::array();
+    std::string error;
+};
+
+/// The server.helix.config_edit edit list for @p edits on @p section, each
+/// carrying the value it expects to replace, read from @p config. Mirrors
+/// apply_edits(): SET_VALUE needs the key, ADD_KEY sets or adds, ADD_IF_ABSENT
+/// adds only an absent key, REMOVE_KEY of an absent key is skipped, and only an
+/// all-ADD_KEY list may create a section.
+PluginConfigEditPlan plan_plugin_config_edits(const std::string& section,
+                                              const std::vector<ConfigEdit>& edits,
+                                              const nlohmann::json& config);
+
+/// The backups a server.helix.config_edit result names, as
+/// (backup path, file path) pairs relative to the config root.
+std::vector<std::pair<std::string, std::string>>
+plugin_config_edit_backups(const nlohmann::json& result);
+
 class KlipperConfigEditor {
   public:
+    using FeatureStateSource = helix::SharedCallback<PluginFeatureState()>;
+    /// Why a Klipper restart must not go out now (an untranslated TR_NOOP tag), or
+    /// nullptr when it may. See helix::api::restart_refusal_reason().
+    using RestartRefusalSource = helix::SharedCallback<const char*()>;
+
+    KlipperConfigEditor();
+
     /// Cancels any in-flight FIRMWARE_RESTART health monitor and waits for it to
     /// unwind. The monitor polls on an HttpExecutor::fast() worker while holding
     /// `this` and the IMoonrakerAPI by reference, and this editor is a member of
@@ -72,9 +202,9 @@ class KlipperConfigEditor {
     /// workers stop. Without this join the monitor keeps polling a freed editor.
     ~KlipperConfigEditor();
 
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const std::string& error)>;
-    using SectionMapCallback = std::function<void(std::map<std::string, SectionLocation>)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const std::string& error)>;
+    using SectionMapCallback = helix::SharedCallback<void(std::map<std::string, SectionLocation>)>;
 
     static ConfigStructure parse_structure(const std::string& content);
 
@@ -129,14 +259,14 @@ class KlipperConfigEditor {
                     const std::string& new_value, SuccessCallback on_success,
                     ErrorCallback on_error);
 
-    /// Create backup of a config file (file.cfg -> file.cfg.helix_backup)
+    /// Create backup of a config file at config_backup_path()
     void backup_file(IMoonrakerAPI& api, const std::string& file_path, SuccessCallback on_success,
                      ErrorCallback on_error);
 
-    /// Restore all .helix_backup files to their original names
+    /// Copy every config_backup_path() backup back over its file
     void restore_backups(IMoonrakerAPI& api, SuccessCallback on_complete, ErrorCallback on_error);
 
-    /// Delete all .helix_backup files (cleanup after successful edit)
+    /// Delete every config_backup_path() backup (cleanup after successful edit)
     void cleanup_backups(IMoonrakerAPI& api, SuccessCallback on_complete);
 
     /// Get cached section map from last load_config_files() call
@@ -144,6 +274,31 @@ class KlipperConfigEditor {
 
     /// Get cached file content by path
     std::optional<std::string> get_cached_file(const std::string& path) const;
+
+    /// Where the editor reads the config_edit feature's state. The default
+    /// reads PrinterState, which only the main thread may do: from any other
+    /// thread it answers Absent.
+    void set_feature_state_source(FeatureStateSource source);
+
+    /// Where the editor asks whether its restart may go out. It asks at the entry of
+    /// every edit, before anything is read or written, and again on the main thread
+    /// right before the restart: a print that started in between puts the edit back
+    /// and reports the refusal. The send layer refuses only the spool latch, so a
+    /// recovery restart is never blocked. The default asks the app's PrinterState and
+    /// must run on the main thread; elsewhere it refuses.
+    void set_restart_refusal_source(RestartRefusalSource source);
+
+    /// How often the FIRMWARE_RESTART health monitor polls Klippy's state and
+    /// the cancel flag. A monitor already running keeps the interval it started with.
+    void set_restart_poll_interval(std::chrono::milliseconds interval) {
+        restart_poll_interval_ = interval;
+    }
+
+    /// The toast that announces the editor's FIRMWARE_RESTART, untranslated
+    /// English. Empty, the default, shows the generic "Firmware restarting...".
+    void set_restart_announcement(std::string message) {
+        restart_announcement_ = std::move(message);
+    }
 
     /// Perform a safe config edit: edit value, restart firmware, monitor health.
     /// If Klipper fails to restart within the timeout, auto-restore backups
@@ -166,12 +321,83 @@ class KlipperConfigEditor {
                                            const std::vector<ConfigEdit>& edits) const;
 
     /// Safe multi-edit: load config, apply edits, backup, upload, restart, monitor health.
-    /// If Klipper fails to restart, auto-restore backups.
+    /// Success means Klippy came back READY on the new config and configfile.settings
+    /// holds every @p expected value; anything else (an ERROR, no READY in time, an
+    /// expected value that did not take) restores the backups, restarts again and
+    /// reports why through @p on_error.
+    /// With the plugin's config_edit feature ready, the plugin writes the edits
+    /// instead (config_edit_route()), and the restart and revert are the same.
+    /// Call safe_multi_edit() and safe_edit_value() from the main thread.
     void safe_multi_edit(IMoonrakerAPI& api, const std::string& section,
                          const std::vector<ConfigEdit>& edits, SuccessCallback on_success,
-                         ErrorCallback on_error, int restart_timeout_ms = 15000);
+                         ErrorCallback on_error, int restart_timeout_ms = 15000,
+                         std::vector<ExpectedSetting> expected = {});
 
   private:
+    /// How a restart that Klipper does not survive is undone, and what a
+    /// restart it survives cleans up.
+    struct RestartRecovery {
+        helix::SharedCallback<void(IMoonrakerAPI&, SuccessCallback, ErrorCallback)> restore;
+        helix::SharedCallback<void(IMoonrakerAPI&, SuccessCallback)> cleanup;
+    };
+
+    /// The file-API route: load, apply, back up, upload, then restart.
+    void file_api_multi_edit(IMoonrakerAPI& api, const std::string& section,
+                             const std::vector<ConfigEdit>& edits, SuccessCallback on_success,
+                             ErrorCallback on_error, int restart_timeout_ms,
+                             std::vector<ExpectedSetting> expected);
+
+    /// The plugin route: read the section, write through
+    /// server.helix.config_edit, then restart. Falls back to the file route
+    /// when the plugin cannot serve the list.
+    void plugin_multi_edit(IMoonrakerAPI& api, const std::string& section,
+                           const std::vector<ConfigEdit>& edits, SuccessCallback on_success,
+                           ErrorCallback on_error, int restart_timeout_ms,
+                           std::vector<ExpectedSetting> expected);
+
+    /// Send FIRMWARE_RESTART and watch Klipper come back (judge_restart_poll());
+    /// @p recovery undoes the edit when it does not come back READY with every
+    /// @p expected setting within @p restart_timeout_ms.
+    void restart_and_monitor(IMoonrakerAPI& api, RestartRecovery recovery,
+                             SuccessCallback on_success, ErrorCallback on_error,
+                             int restart_timeout_ms, std::vector<ExpectedSetting> expected);
+
+    /// restart_and_monitor() after its main-thread check: announce, restart, watch.
+    void send_restart_and_monitor(IMoonrakerAPI& api, RestartRecovery recovery,
+                                  SuccessCallback on_success, ErrorCallback on_error,
+                                  int restart_timeout_ms, std::vector<ExpectedSetting> expected);
+
+    ConfigEditRoute route() const;
+
+    /// Undo an edit whose restart failed: restore through @p recovery, restart
+    /// again, and report @p problem with what the undo did. Any thread.
+    static void revert_after_failed_restart(IMoonrakerAPI& api, const RestartRecovery& recovery,
+                                            ErrorCallback on_error, const std::string& problem);
+
+    /// Undo by copying each .helix_backup over its file; clean up by deleting them.
+    RestartRecovery file_api_recovery();
+
+    /// Copy each (backup, file) pair the plugin reported back over its file.
+    static void
+    restore_plugin_backups(IMoonrakerAPI& api,
+                           const std::vector<std::pair<std::string, std::string>>& backups,
+                           SuccessCallback on_complete, ErrorCallback on_error);
+
+    FeatureStateSource feature_state_source_;
+    RestartRefusalSource restart_refusal_source_;
+    /// Expires with the editor. lifetime_token_ is taken once, on the constructing
+    /// (main) thread, so worker-thread callbacks defer through it and never touch
+    /// lifetime_ itself.
+    AsyncLifetimeGuard lifetime_;
+    LifetimeToken lifetime_token_;
+
+    /// True, after reporting it through @p on_error, while a restart is refused.
+    bool refuse_while_restart_blocked(const std::string& section,
+                                      const ErrorCallback& on_error) const;
+
+    std::chrono::milliseconds restart_poll_interval_{500};
+    std::string restart_announcement_;
+
     /// Remember a freshly submitted health monitor so the destructor can wait
     /// for it, and drop the futures of monitors that have already finished.
     void track_restart_monitor(std::future<void> monitor);

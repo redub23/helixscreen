@@ -81,6 +81,7 @@ def infer_type_from_value_parser(func_call: str, widget_context: str = "") -> di
         "lv_xml_base_dir_to_enum": "base_dir",
         "lv_xml_text_align_to_enum": "text_align",
         "lv_xml_text_decor_to_enum": "text_decor",
+        "lv_xml_text_leading_trim_to_enum": "text_leading_trim",
         "lv_xml_scroll_snap_to_enum": "scroll_snap",
         "lv_xml_scrollbar_mode_to_enum": "scrollbar_mode",
         "lv_xml_grad_dir_to_enum": "grad_dir",
@@ -378,6 +379,7 @@ def parse_global_enum_converters(source: str) -> dict[str, list[str]]:
         "lv_xml_base_dir_to_enum": "base_dir",
         "lv_xml_text_align_to_enum": "text_align",
         "lv_xml_text_decor_to_enum": "text_decor",
+        "lv_xml_text_leading_trim_to_enum": "text_leading_trim",
         "lv_xml_scroll_snap_to_enum": "scroll_snap",
         "lv_xml_scrollbar_mode_to_enum": "scrollbar_mode",
         "lv_xml_flex_flow_to_enum": "flex_flow",
@@ -619,6 +621,7 @@ def extract_schema(xml_src_dir: Path) -> dict[str, Any]:
     # Map parser file -> widget name -> apply function name
     widget_parser_map: dict[str, list[tuple[str, str]]] = {
         "lv_xml_label_parser.c": [("lv_label", "lv_xml_label_apply")],
+        "lv_xml_responsive_grid_parser.c": [("responsive_grid", "lv_xml_responsive_grid_apply")],
         "lv_xml_button_parser.c": [("lv_button", "lv_xml_button_apply")],
         "lv_xml_image_parser.c": [("lv_image", "lv_xml_image_apply")],
         "lv_xml_bar_parser.c": [("lv_bar", "lv_xml_bar_apply")],
@@ -1072,11 +1075,11 @@ def _extract_obj_special_elements(schema: dict[str, Any]) -> None:
 #   "lv_textarea" -> inherits lv_textarea (via lv_xml_textarea_apply)
 
 CPP_WIDGET_FILES: dict[str, dict[str, Any]] = {
-    "ui_icon.cpp": {
+    "components/ui_icon.cpp": {
         "widgets": ["icon"],
         "inherits": "lv_obj",
     },
-    "ui_text.cpp": {
+    "components/ui_text.cpp": {
         "widgets": [
             "text_heading",
             "text_body",
@@ -1091,14 +1094,15 @@ CPP_WIDGET_FILES: dict[str, dict[str, Any]] = {
             "stroke_color": {"type": "color"},
             "stroke_opa": {"type": "opa"},
             "text_transform": {"type": "enum", "enum": "text_transform"},
+            "max_lines": {"type": "int"},
         },
     },
-    "ui_text.cpp:text_button": {
+    "components/ui_text.cpp:text_button": {
         "widgets": ["text_button"],
         "inherits": "lv_label",
         "extra_attrs": {},
     },
-    "ui_button.cpp": {
+    "components/ui_button.cpp": {
         "widgets": ["ui_button"],
         "inherits": "lv_obj",
         "extra_attrs": {
@@ -1109,30 +1113,33 @@ CPP_WIDGET_FILES: dict[str, dict[str, Any]] = {
             "icon": {"type": "string"},
             "icon_size": {"type": "enum", "enum": "icon_size"},
             "icon_position": {"type": "enum", "enum": "icon_position"},
+            "icon_fit": {"type": "enum", "enum": "icon_fit"},
             "layout": {"type": "enum", "enum": "button_layout"},
             "bind_text": {"type": "string"},
             "bind_icon": {"type": "string"},
             "bind_op_state": {"type": "string"},
             "long_mode": {"type": "enum", "enum": "label_long_mode"},
+            "label_align": {"type": "enum", "enum": "button_label_align"},
             "label_hidden_if_bp_eq": {"type": "int"},
             "label_hidden_subject": {"type": "string"},
             "label_hidden_if_eq": {"type": "int"},
+            "label_hidden_cond": {"type": "string"},
             "bind_text-fmt": {"type": "string"},
             "text-fmt": {"type": "string"},
         },
     },
-    "ui_card.cpp": {
+    "components/ui_card.cpp": {
         "widgets": ["ui_card"],
         "inherits": "lv_obj",
     },
-    "ui_spinner.cpp": {
+    "components/ui_spinner.cpp": {
         "widgets": ["spinner"],
         "inherits": "lv_obj",
         "extra_attrs": {
             "size": {"type": "enum", "enum": "spinner_size"},
         },
     },
-    "ui_text_input.cpp": {
+    "components/ui_text_input.cpp": {
         "widgets": ["text_input"],
         "inherits": "lv_textarea",
         "extra_attrs": {
@@ -1146,7 +1153,7 @@ CPP_WIDGET_FILES: dict[str, dict[str, Any]] = {
             "clear_callback": {"type": "string"},
         },
     },
-    "ui_switch.cpp": {
+    "components/ui_switch.cpp": {
         "widgets": ["ui_switch"],
         "inherits": "lv_obj",
         "extra_attrs": {
@@ -1163,85 +1170,81 @@ CPP_WIDGET_FILES: dict[str, dict[str, Any]] = {
 # C++ files that are simpler — they only call lv_xml_obj_apply and have
 # no custom attributes beyond what we parse from their source.
 CPP_SIMPLE_WIDGETS: dict[str, dict[str, Any]] = {
-    "ui_carousel.cpp": {
+    "components/ui_carousel.cpp": {
         "widgets": ["ui_carousel"],
         "inherits": "lv_obj",
     },
-    "ui_dialog.cpp": {
+    "components/ui_dialog.cpp": {
         "widgets": ["ui_dialog"],
         "inherits": "lv_obj",
     },
-    "ui_gradient_canvas.cpp": {
+    "components/ui_gradient_canvas.cpp": {
         "widgets": ["ui_gradient_canvas"],
         "inherits": "lv_obj",
     },
-    "ui_hsv_picker.cpp": {
+    "components/ui_hsv_picker.cpp": {
         "widgets": ["ui_hsv_picker"],
         "inherits": "lv_obj",
     },
-    "ui_markdown.cpp": {
+    "components/ui_markdown.cpp": {
         "widgets": ["ui_markdown"],
         "inherits": "lv_obj",
     },
-    "ui_confetti.cpp": {
+    "components/ui_confetti.cpp": {
         "widgets": ["ui_confetti"],
         "inherits": "lv_obj",
     },
-    "ui_notification_badge.cpp": {
+    "notify/ui_notification_badge.cpp": {
         "widgets": ["notification_badge"],
         "inherits": "lv_obj",
     },
-    "ui_severity_card.cpp": {
+    "components/ui_severity_card.cpp": {
         "widgets": ["severity_card"],
         "inherits": "lv_obj",
     },
-    "ui_status_pill.cpp": {
-        "widgets": ["status_pill"],
-        "inherits": "lv_obj",
-    },
-    "ui_temp_display.cpp": {
+    "controls/ui_temp_display.cpp": {
         "widgets": ["temp_display"],
         "inherits": "lv_obj",
     },
-    "ui_gcode_viewer.cpp": {
+    "gcode/ui_gcode_viewer.cpp": {
         "widgets": ["gcode_viewer"],
         "inherits": "lv_obj",
     },
-    "ui_bed_mesh.cpp": {
+    "calibration/ui_bed_mesh.cpp": {
         "widgets": ["bed_mesh"],
         "inherits": "lv_obj",
     },
-    "ui_ams_slot.cpp": {
+    "filament/ui_ams_slot.cpp": {
         "widgets": ["ams_slot"],
         "inherits": "lv_obj",
     },
-    "ui_ams_mini_status.cpp": {
+    "filament/ui_ams_mini_status.cpp": {
         "widgets": ["ams_mini_status"],
         "inherits": "lv_obj",
         "extra_attrs": {
             "card": {"type": "bool"},
         },
     },
-    "ui_spool_canvas.cpp": {
+    "filament/ui_spool_canvas.cpp": {
         "widgets": ["spool_canvas"],
         "inherits": "lv_obj",
         "extra_attrs": {
             "size": {"type": "int"},
         },
     },
-    "ui_filament_path_canvas.cpp": {
+    "filament/ui_filament_path_canvas.cpp": {
         "widgets": ["filament_path_canvas"],
         "inherits": "lv_obj",
     },
-    "ui_system_path_canvas.cpp": {
+    "filament/ui_system_path_canvas.cpp": {
         "widgets": ["system_path_canvas"],
         "inherits": "lv_obj",
     },
-    "ui_endless_spool_arrows.cpp": {
+    "filament/ui_endless_spool_arrows.cpp": {
         "widgets": ["endless_spool_arrows"],
         "inherits": "lv_obj",
     },
-    "ui_split_button.cpp": {
+    "components/ui_split_button.cpp": {
         "widgets": ["ui_split_button"],
         "inherits": "lv_obj",
         "extra_attrs": {
@@ -1254,7 +1257,7 @@ CPP_SIMPLE_WIDGETS: dict[str, dict[str, Any]] = {
             "selected": {"type": "int"},
         },
     },
-    "ui_z_offset_indicator.cpp": {
+    "calibration/ui_z_offset_indicator.cpp": {
         "widgets": ["z_offset_indicator"],
         "inherits": "lv_obj",
     },
@@ -1298,8 +1301,8 @@ def _infer_cpp_attr_type(source: str, attr_name: str) -> dict[str, Any]:
     # Boolean attrs
     bool_attrs = {
         "focusable", "show_clear_button", "multiline", "dither",
-        "show_selection", "show_target", "show_indicators", "wrap",
-        "bypass_active", "show_bypass", "hub_only", "hide_target_when_off",
+        "show_selection", "show_target", "show_indicators", "wrap", "bubble_events",
+        "bypass_active", "show_bypass", "hide_target_when_off",
     }
     if attr_name in bool_attrs:
         return {"type": "bool"}
@@ -1457,7 +1460,9 @@ def _add_cpp_enums(schema: dict[str, Any]) -> None:
         ],
         "icon_size": ["xs", "sm", "md", "lg", "xl"],
         "icon_position": ["left", "right", "top", "bottom"],
+        "icon_fit": ["auto", "icon"],
         "button_layout": ["row", "column"],
+        "button_label_align": ["start", "center"],
         "spinner_size": ["xs", "sm", "md", "lg"],
         "switch_size": ["tiny", "small", "medium", "large"],
         "switch_orientation": ["horizontal", "vertical", "auto"],
@@ -1476,7 +1481,7 @@ def _add_cpp_enums(schema: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 # Responsive suffixes used by the theme system
-# Must mirror skip_suffixes in src/ui/theme_manager.cpp:793
+# Must mirror skip_suffixes in src/ui/theme/theme_manager.cpp:793
 _RESPONSIVE_SUFFIXES = [
     "_micro", "_tiny", "_small", "_medium", "_large", "_xlarge", "_xxlarge",
 ]

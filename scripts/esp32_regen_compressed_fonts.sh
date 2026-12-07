@@ -19,7 +19,7 @@
 #   (firmware/helixscreen-esp32/components/helixcore/CMakeLists.txt) at these
 #   files instead of the desktop assets/fonts/*.c originals.
 #
-# Symbol names, glyph sets, sizes, and bpp are IDENTICAL to the desktop
+# Symbol names, glyph sets (bar the ranges noted below), sizes, and bpp match the desktop
 # originals so the firmware externs/aliases resolve unchanged. Const-ness of
 # the top-level `lv_font_t <name>` symbol is also matched to the desktop
 # originals AND to the firmware externs in
@@ -59,6 +59,7 @@ FONT_MONO=assets/fonts/SourceCodePro-Regular.ttf
 FONT_CJK_SC=assets/fonts/NotoSansCJKsc-Regular.otf
 FONT_CJK_JP=assets/fonts/NotoSansCJKjp-Regular.otf
 FONT_MDI=assets/fonts/materialdesignicons-webfont.ttf
+FONT_CUSTOM=assets/fonts/helix-custom-icons.ttf
 
 # CJK font download URLs (Google Noto CJK releases) - matches regen_text_fonts.sh
 CJK_SC_URL="https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"
@@ -90,10 +91,15 @@ if [ ! -f "$FONT_CJK_SC" ] || [ ! -f "$FONT_CJK_JP" ]; then
 fi
 
 # --- Ranges (verbatim from regen_text_fonts.sh / regen_mdi_fonts.sh) ---------
+# Except the eighth fractions (0x215B-0x215E): only the Belt Tension panel
+# draws them, and the firmware does not build it.
 
 # Wizard welcome page CJK codepoints - always compiled into the .c fonts.
 # 欢迎！中文ようこそ！日本語
 WIZARD_CJK="0x3046,0x3053,0x305d,0x3088,0x4e2d,0x6587,0x65e5,0x672c,0x6b22,0x8a9e,0x8fce,0xff01"
+
+# Symbols Noto Sans lacks, taken from the CJK SC font: U+2605 black star.
+CJK_FALLBACK_SYMBOLS="0x2605"
 
 # Unicode ranges for Latin/Cyrillic (Noto text faces + Source Code Pro)
 UNICODE_RANGES=""
@@ -108,14 +114,12 @@ UNICODE_RANGES+=",0x2026"        # Ellipsis
 UNICODE_RANGES+=",0x20AC"        # Euro sign
 UNICODE_RANGES+=",0x2122"        # Trademark
 
-# MDI icon codepoints (0xF0000 range): read from regen_mdi_fonts.sh, the list
-# the desktop fonts and include/ui_icon_codepoints.h are validated against, so
-# a glyph added there reaches the firmware faces on the next regen.
-MDI_ICONS="$(sed -n 's/^MDI_ICONS+\?="\([^"]*\)".*/\1/p' scripts/regen_mdi_fonts.sh | tr -d '\n')"
-if [ -z "$MDI_ICONS" ]; then
-    echo "ERROR: no MDI_ICONS read from scripts/regen_mdi_fonts.sh" >&2
-    exit 1
-fi
+# Icon codepoints: the same list the desktop faces carry (regen_mdi_fonts.sh),
+# computed from include/ui_icon_codepoints.h and the ICON_* macros in
+# include/ui_fonts.h, so a glyph added there reaches the firmware faces on the
+# next regen. The generator fails rather than print an empty list.
+MDI_ICONS="$(python3 scripts/mdi_icon_codepoints.py --mdi)"
+CUSTOM_ICONS="$(python3 scripts/mdi_icon_codepoints.py --custom)"
 
 # --- Const-strip helper (Linux sed) ------------------------------------------
 # Applied ONLY to the Noto text faces, matching regen_text_fonts.sh and the
@@ -141,7 +145,7 @@ gen_noto() { # <src_ttf> <size> <outname> [bin]
     echo "  $name (compressed) -> $out"
     lv_font_conv \
         --font "$src"        --size "$size" --range "$UNICODE_RANGES" \
-        --font "$FONT_CJK_SC" --size "$size" --range "$WIZARD_CJK" \
+        --font "$FONT_CJK_SC" --size "$size" --range "$WIZARD_CJK,$CJK_FALLBACK_SYMBOLS" \
         --font "$FONT_CJK_JP" --size "$size" --range "$WIZARD_CJK" \
         --bpp 4 --format lvgl \
         -o "$out"
@@ -150,7 +154,7 @@ gen_noto() { # <src_ttf> <size> <outname> [bin]
         echo "  $name (compressed) -> $OUT_DIR/$name.bin  [frogfs twin]"
         lv_font_conv \
             --font "$src"        --size "$size" --range "$UNICODE_RANGES" \
-            --font "$FONT_CJK_SC" --size "$size" --range "$WIZARD_CJK" \
+            --font "$FONT_CJK_SC" --size "$size" --range "$WIZARD_CJK,$CJK_FALLBACK_SYMBOLS" \
             --font "$FONT_CJK_JP" --size "$size" --range "$WIZARD_CJK" \
             --bpp 4 --format bin \
             -o "$OUT_DIR/$name.bin"
@@ -194,6 +198,7 @@ gen_mdi() { # <size> [bin]
     lv_font_conv \
         --font "$FONT_MDI" --size "$size" --bpp 4 --format lvgl \
         --range "$MDI_ICONS" \
+        --font "$FONT_CUSTOM" --range "$CUSTOM_ICONS" \
         -o "$out"
     sed -i 's/^const lv_font_t /lv_font_t /' "$out"
     if [ "$emit_bin" = "bin" ]; then
@@ -201,6 +206,7 @@ gen_mdi() { # <size> [bin]
         lv_font_conv \
             --font "$FONT_MDI" --size "$size" --bpp 4 --format bin \
             --range "$MDI_ICONS" \
+            --font "$FONT_CUSTOM" --range "$CUSTOM_ICONS" \
             -o "$OUT_DIR/mdi_icons_$size.bin"
     fi
 }

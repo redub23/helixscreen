@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "ui_obj_flags.h"
+
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
 #include "panel_widget.h"
@@ -29,7 +31,22 @@ namespace helix {
 /// without this.
 struct HarnessConfig {
     nlohmann::json value;
+    /// Leave the tile for create_tile(), so several widgets can exist before any
+    /// tile is parsed, the order PanelWidgetManager builds a page in.
+    bool defer_tile = false;
 };
+
+/// Every box from @p w_from x @p h_from to @p w_to x @p h_to, a pixel apart. Hold one
+/// axis (from == to) to sweep the other.
+inline std::vector<std::pair<int, int>> box_sweep(int w_from, int w_to, int h_from, int h_to) {
+    std::vector<std::pair<int, int>> boxes;
+    for (int w = w_from; w <= w_to; ++w) {
+        for (int h = h_from; h <= h_to; ++h) {
+            boxes.emplace_back(w, h);
+        }
+    }
+    return boxes;
+}
 
 /// The XML-component + resize half of a harness, without the widget instance.
 ///
@@ -77,7 +94,37 @@ class PanelWidgetHarnessBase {
         return obj_;
     }
 
+    /// Each of @p boxes, as "WxH", whose drawn parts change when it is decided a second
+    /// time. A verdict that reads the parts the last one left visible settles only there.
+    std::vector<std::string> unsettled_boxes(const std::vector<std::pair<int, int>>& boxes) {
+        std::vector<std::string> unsettled;
+        for (const auto& [w, h] : boxes) {
+            resize(1, 1, w, h);
+            const std::string first = drawn_parts(obj_);
+            resize(1, 1, w, h);
+            if (drawn_parts(obj_) != first) {
+                unsettled.push_back(std::to_string(w) + "x" + std::to_string(h));
+            }
+        }
+        return unsettled;
+    }
+
   protected:
+    /// The names of @p obj's drawn descendants, depth first.
+    static std::string drawn_parts(lv_obj_t* obj) {
+        std::string parts;
+        const uint32_t count = lv_obj_get_child_count(obj);
+        for (uint32_t i = 0; i < count; ++i) {
+            lv_obj_t* child = lv_obj_get_child(obj, static_cast<int32_t>(i));
+            if (lv_obj_is_hidden(child))
+                continue;
+            if (const char* name = lv_obj_get_name(child))
+                parts.append(name).append(" ");
+            parts += drawn_parts(child);
+        }
+        return parts;
+    }
+
     /// Resolve the component name from the widget, build it from XML, and
     /// attach. From the widget, not "panel_widget_" + id(): fan_stack selects
     /// between stack and carousel components, and favorite_macro's id carries
@@ -113,6 +160,7 @@ class PanelWidgetHarnessBase {
                 sizing->set_cell_metrics(cell_metrics_);
             }
         }
+        helix::ui::obj_set_flags(obj_, kPanelWidgetTileFlag, true);
         widget.attach_tile(obj_, screen);
         return true;
     }
@@ -153,6 +201,12 @@ template <typename W> class PanelWidgetHarness : public PanelWidgetHarnessBase {
     PanelWidgetHarness(lv_obj_t* screen, HarnessConfig config, Args&&... args)
         : widget_(std::forward<Args>(args)...) {
         widget_.set_config(config.value);
+        if (!config.defer_tile) {
+            create_and_attach(screen, widget_);
+        }
+    }
+
+    void create_tile(lv_obj_t* screen) {
         create_and_attach(screen, widget_);
     }
 
@@ -218,6 +272,13 @@ class RegistryWidgetHarness : public PanelWidgetHarnessBase {
     /// False when the XML component could not be built at all.
     bool created() const {
         return created_;
+    }
+
+    /// What the grid does once the tile is on screen; a no-op for a pure-XML widget.
+    void activate() {
+        if (owned_) {
+            owned_->on_activate();
+        }
     }
 
   private:
@@ -389,13 +450,13 @@ inline void check_text(lv_obj_t* o, const std::string& path, OverflowReport& r) 
 
 inline void walk(lv_obj_t* o, const std::string& path, const OverflowExceptions& ex,
                  OverflowReport& r) {
-    if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+    if (lv_obj_is_hidden(o)) {
         return; // Not rendered, so nothing to clip.
     }
 
     const char* name = lv_obj_get_name(o);
-    const bool scroll_exempt = lv_obj_has_flag(o, LV_OBJ_FLAG_SCROLLABLE) &&
-                               lv_obj_get_scroll_dir(o) != LV_DIR_NONE && ex.exempts(name);
+    const bool scroll_exempt =
+        lv_obj_is_scrollable(o) && lv_obj_get_scroll_dir(o) != LV_DIR_NONE && ex.exempts(name);
     if (scroll_exempt) {
         r.skipped.push_back(path + " (named scrollable exception)");
         return;
@@ -417,8 +478,13 @@ inline void walk(lv_obj_t* o, const std::string& path, const OverflowExceptions&
 
     // Content that the layout kept inside the box by shifting it: the children
     // are all in bounds, and the box still cannot show them all at once.
-    const int32_t sb = lv_obj_get_scroll_bottom(o);
-    const int32_t sr = lv_obj_get_scroll_right(o);
+    // An image reports its source's natural size as its self size whatever its box
+    // draws, so a thumbnail scaled to fit (inner_align contain) still shows as scrollable. Its
+    // box is still held to the parent by the geometry check below.
+    const bool is_image = lv_obj_check_type(o, &lv_image_class) &&
+                          lv_image_get_inner_align(o) == LV_IMAGE_ALIGN_CONTAIN;
+    const int32_t sb = is_image ? 0 : lv_obj_get_scroll_bottom(o);
+    const int32_t sr = is_image ? 0 : lv_obj_get_scroll_right(o);
     if (sb > 0) {
         r.findings.push_back(
             {OverflowKind::Scroll, path, "scroll_bottom " + std::to_string(sb) + "px"});
@@ -437,7 +503,7 @@ inline void walk(lv_obj_t* o, const std::string& path, const OverflowExceptions&
     const uint32_t n = lv_obj_get_child_count(o);
     for (uint32_t i = 0; i < n; ++i) {
         lv_obj_t* c = lv_obj_get_child(o, i);
-        if (lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) {
+        if (lv_obj_is_hidden(c)) {
             continue;
         }
         const std::string cpath = obj_path(path, c, static_cast<int>(i));

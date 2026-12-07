@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "core/file_io.h"
 #include "helix_fs.h"
 #include "test_helpers/unique_temp_dir.h"
-#include "text_io.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -86,15 +86,49 @@ const std::vector<std::string> kPaths = {
 
 } // namespace
 
+namespace {
+// POSIX leaves a leading run of two or more slashes implementation-defined, and libc++
+// and libstdc++ disagree on these inputs (libc++ keeps the run in parent_path and
+// collapses it in lexically_normal). helix::fs follows libstdc++, the Linux target, so
+// these inputs are pinned to literal values instead of compared against the std::
+// result of whichever library builds the test.
+struct LeadingSlashRunCase {
+    const char* path;
+    const char* parent;
+    const char* normal;
+};
+const LeadingSlashRunCase kLeadingSlashRuns[] = {
+    {"//", "//", "//"},
+    {"///", "///", "///"},
+    {"///a", "/", "/a"},
+    {"//a", "/", "/a"},
+};
+
+bool has_leading_slash_run(std::string_view p) {
+    return p.size() >= 2 && p[0] == '/' && p[1] == '/';
+}
+} // namespace
+
 TEST_CASE("helix::fs path helpers agree with std::filesystem::path", "[helix_fs]") {
     for (const std::string& p : kPaths) {
         CAPTURE(p);
         const sfs::path sp(p);
         CHECK(hfs::filename(p) == sp.filename().string());
-        CHECK(hfs::parent_path(p) == sp.parent_path().string());
         CHECK(hfs::stem(p) == sp.stem().string());
         CHECK(hfs::extension(p) == sp.extension().string());
+        if (has_leading_slash_run(p)) {
+            continue; // pinned in the next case
+        }
+        CHECK(hfs::parent_path(p) == sp.parent_path().string());
         CHECK(hfs::lexically_normal(p) == sp.lexically_normal().string());
+    }
+}
+
+TEST_CASE("helix::fs parent_path and lexically_normal pin leading slash runs", "[helix_fs]") {
+    for (const LeadingSlashRunCase& c : kLeadingSlashRuns) {
+        CAPTURE(c.path);
+        CHECK(hfs::parent_path(c.path) == c.parent);
+        CHECK(hfs::lexically_normal(c.path) == c.normal);
     }
 }
 
@@ -184,6 +218,26 @@ TEST_CASE("helix::fs remove distinguishes absent from failed", "[helix_fs]") {
     CHECK_FALSE(hfs::remove(d.at("full")));
     CHECK(errno != ENOENT);
     CHECK(sfs::exists(d.at("full/x")));
+}
+
+TEST_CASE("helix::fs remove_all removes a tree and never follows a symlink out of it",
+          "[helix_fs]") {
+    ScratchDir d;
+    sfs::create_directories(d.at("outside"));
+    touch(d.at("outside/keep"));
+    sfs::create_directories(d.at("tree/a/b"));
+    touch(d.at("tree/top"));
+    touch(d.at("tree/a/b/deep"));
+    REQUIRE(::symlink(d.at("outside").c_str(), d.at("tree/a/link").c_str()) == 0);
+
+    CHECK(hfs::remove_all(d.at("tree")));
+    CHECK_FALSE(sfs::exists(d.at("tree")));
+    CHECK(sfs::exists(d.at("outside/keep")));
+
+    CHECK(hfs::remove_all(d.at("tree"))); // already gone
+    touch(d.at("file"));
+    CHECK(hfs::remove_all(d.at("file")));
+    CHECK_FALSE(sfs::exists(d.at("file")));
 }
 
 TEST_CASE("helix::fs rename replaces an existing target", "[helix_fs]") {

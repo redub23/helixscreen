@@ -32,10 +32,11 @@
  */
 
 #include "active_material_provider.h"
-#include "test_helpers/afc_test_access.h"
 #include "ams_backend_afc.h"
 #include "ams_types.h"
+#include "core/update_queue.h"
 #include "filament_database.h"
+#include "test_helpers/afc_test_access.h"
 
 #include <string>
 #include <vector>
@@ -52,6 +53,11 @@ namespace helix {
 /// test does, and exposes the version member the readers under test write.
 class AfcStatusFieldHelper : public AmsBackendAfc {
   public:
+    // A message frame queues its toast decision for the main thread.
+    ~AfcStatusFieldHelper() override {
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
     AfcStatusFieldHelper() : AmsBackendAfc(nullptr, nullptr) {
         std::vector<std::string> names{"lane1", "lane2"};
         AfcTestAccess::initialize_slots(*this, names);
@@ -215,11 +221,10 @@ TEST_CASE("the status version is adopted once upstream emits it", "[ams][afc][11
     CHECK(afc.version() == "1.2.1");
 }
 
-// #808 is unimplemented on every branch, so the vendor reader only ever sees a
-// missing key. It must not touch slot.brand in that case — and must not treat an
-// empty value as a clear either, since a wiped brand is unrecoverable on the
-// lane_data path.
-TEST_CASE("the vendor reader neither invents nor wipes a brand", "[ams][afc][1175]") {
+// A missing vendor key is a delta that left the vendor alone; an empty one is
+// AFC stating the lane has none.
+TEST_CASE("the vendor reader keeps a brand through silence and clears it on empty",
+          "[ams][afc][1175]") {
     AfcStatusFieldHelper afc;
 
     afc.feed_lane({{"material", "PETG"}});
@@ -229,9 +234,9 @@ TEST_CASE("the vendor reader neither invents nor wipes a brand", "[ams][afc][117
     afc.feed_lane({{"spool_vendor", "Polymaker"}});
     REQUIRE(afc.get_slot_info(0).brand == "Polymaker");
 
-    afc.feed_lane({{"spool_vendor", ""}});
-    CHECK(afc.get_slot_info(0).brand == "Polymaker");
-
     afc.feed_lane({{"material", "PLA"}});
     CHECK(afc.get_slot_info(0).brand == "Polymaker");
+
+    afc.feed_lane({{"spool_vendor", ""}});
+    CHECK(afc.get_slot_info(0).brand.empty());
 }

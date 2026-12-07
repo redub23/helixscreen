@@ -20,8 +20,9 @@
 
 #include "ui_modal.h"
 
+#include "board_identity.h"
 #include "config.h"
-#include "data_root_resolver.h"
+#include "core/data_root_resolver.h"
 #include "i_moonraker_api.h"
 #include "i_moonraker_client.h"
 #ifdef HELIX_ENABLE_MOCKS
@@ -29,14 +30,17 @@
 // set_moonraker_client().
 #include "moonraker_client_mock.h"
 #endif
+#include "core/static_subject_registry.h"
+#include "core/subject.h"
 #include "env_knobs.h"
 #include "panel_widget_manager.h"
 #include "platform_capabilities.h"
 #include "platform_info.h"
 #include "printer_state.h"
-#include "static_subject_registry.h"
+#include "system/child_process.h"
 #include "system/helix_paths.h"
 #include "temperature_controller.h"
+#include "u1_stock_screen.h"
 
 #include <spdlog/spdlog.h>
 
@@ -77,13 +81,18 @@ static TemperatureHistoryManager* g_temp_history_manager = nullptr;
 
 // Global reactive subjects with RAII cleanup
 static SubjectManager g_subjects;
-static lv_subject_t g_notification_subject;
-static lv_subject_t g_show_beta_features_subject;
-static lv_subject_t g_home_edit_mode_subject;
-static lv_subject_t g_platform_extras_subject;
-static lv_subject_t g_host_power_supported_subject;
-static lv_subject_t g_platform_tier_subject;
-static lv_subject_t g_wizard_active_subject;
+static helix::Subject g_notification_subject;
+static helix::Subject g_show_beta_features_subject;
+static helix::Subject g_home_edit_mode_subject;
+static helix::Subject g_home_edit_page_deletable_subject;
+static helix::Subject g_platform_extras_subject;
+static helix::Subject g_host_power_supported_subject;
+static helix::Subject g_camera_supported_subject;
+static helix::Subject g_console_supported_subject;
+static helix::Subject g_host_terminal_supported_subject;
+static helix::Subject g_u1_restore_stock_offered_subject;
+static helix::Subject g_platform_tier_subject;
+static helix::Subject g_wizard_active_subject;
 
 // Application quit flag. Set from signal handlers and from worker threads
 // (remote control, update checks) and read by the main loop, so it must be a
@@ -181,12 +190,19 @@ PrinterState& get_printer_state() {
     return instance;
 }
 
-lv_subject_t& get_notification_subject() {
+// The subjects above are constructed before lv_init(), so their nodes exist only from
+// app_globals_init_subjects() on; these getters are valid from then.
+helix::Subject& get_notification_subject() {
     return g_notification_subject;
 }
 
-lv_subject_t& get_home_edit_mode_subject() {
+helix::Subject& get_home_edit_mode_subject() {
     return g_home_edit_mode_subject;
+}
+
+// NAMESPACE_OK: definition of a file-scope declaration in app_globals.h
+helix::Subject& get_home_edit_page_deletable_subject() {
+    return g_home_edit_page_deletable_subject;
 }
 
 // NAMESPACE_OK: definition of a file-scope declaration in app_globals.h
@@ -194,7 +210,7 @@ SubjectLifetime get_app_globals_subjects_lifetime() {
     return g_subjects.get_subjects_lifetime();
 }
 
-lv_subject_t& get_wizard_active_subject() {
+helix::Subject& get_wizard_active_subject() {
     return g_wizard_active_subject;
 }
 
@@ -210,18 +226,20 @@ void app_globals_init_subjects() {
     // Initialize notification subject (stores NotificationData pointer)
     // Note: Not using UI_MANAGED_SUBJECT_POINTER because this subject is accessed
     // programmatically via get_notification_subject(), not through XML bindings
-    lv_subject_init_pointer(&g_notification_subject, nullptr);
+    g_notification_subject.init_pointer(nullptr);
     g_subjects.register_subject(&g_notification_subject);
 
     // Initialize beta features visibility subject (config-driven, used by multiple panels)
     Config* config = Config::get_instance();
     bool beta_enabled = config->is_beta_features_enabled();
-    lv_subject_init_int(&g_show_beta_features_subject, beta_enabled ? 1 : 0);
+    g_show_beta_features_subject.init_int(beta_enabled ? 1 : 0);
     g_subjects.publish("show_beta_features", &g_show_beta_features_subject);
 
     // Initialize home edit mode subject (controls navbar done button visibility)
-    lv_subject_init_int(&g_home_edit_mode_subject, 0);
+    g_home_edit_mode_subject.init_int(0);
     g_subjects.publish("home_edit_mode", &g_home_edit_mode_subject);
+    g_home_edit_page_deletable_subject.init_int(0);
+    g_subjects.publish("home_edit_page_deletable", &g_home_edit_page_deletable_subject);
 
     // Platform-availability gate for excluded v1 (ESP32 / K-Touch) hardware
     // features whose affordances are XML-declarative and cannot be hidden from a
@@ -234,9 +252,9 @@ void app_globals_init_subjects() {
     // app_globals_deinit_subjects() (registered with StaticSubjectRegistry above)
     // deinits before lv_deinit().
 #if defined(HELIX_PLATFORM_ESP32)
-    lv_subject_init_int(&g_platform_extras_subject, 0);
+    g_platform_extras_subject.init_int(0);
 #else
-    lv_subject_init_int(&g_platform_extras_subject, 1);
+    g_platform_extras_subject.init_int(1);
 #endif
     g_subjects.publish("platform_extras_available", &g_platform_extras_subject);
 
@@ -247,9 +265,34 @@ void app_globals_init_subjects() {
     // change mid-run). XML gates via:
     //   <bind_flag_if_eq subject="platform_host_power_supported" flag="hidden" ref_value="0"/>
     // and the shutdown home widget's hardware gate reads it by name.
-    lv_subject_init_int(&g_host_power_supported_subject,
-                        helix::platform_host_power_supported() ? 1 : 0);
+    g_host_power_supported_subject.init_int(helix::platform_host_power_supported() ? 1 : 0);
     g_subjects.publish("platform_host_power_supported", &g_host_power_supported_subject);
+
+    // Whether this build can show a camera at all. HELIX_HAS_CAMERA (lv_conf.h)
+    // compiles the camera view out of the low-RAM printer-embedded builds, where
+    // a webcam Moonraker reports must still not offer a camera entry point. XML
+    // gates via:
+    //   <bind_flag_if_eq subject="platform_camera_supported" flag="hidden" ref_value="0"/>
+    g_camera_supported_subject.init_int(HELIX_HAS_CAMERA ? 1 : 0);
+    g_subjects.publish("platform_camera_supported", &g_camera_supported_subject);
+
+    // Whether this build has the G-code console (HELIX_HAS_CONSOLE, off in the K-Touch
+    // feature profile). XML gates via:
+    //   <bind_flag_if_eq subject="platform_console_supported" flag="hidden" ref_value="0"/>
+    g_console_supported_subject.init_int(HELIX_HAS_CONSOLE ? 1 : 0);
+    g_subjects.publish("platform_console_supported", &g_console_supported_subject);
+
+    // Whether the Host Terminal can run here (helix::platform_host_terminal_supported()).
+    // Its Advanced rows bind hidden on 0, whatever the opt-in setting says.
+    g_host_terminal_supported_subject.init_int(helix::platform_host_terminal_supported() ? 1 : 0);
+    g_subjects.publish("platform_host_terminal_supported", &g_host_terminal_supported_subject);
+
+    // Whether Settings > System offers Restore Stock Screen
+    // (helix::u1::restore_stock_screen_offered(): a stock-firmware Snapmaker U1).
+    g_u1_restore_stock_offered_subject.init_int(
+        helix::u1::restore_stock_screen_offered(std::getenv(helix::u1::kRestoreTriggerEnv)) ? 1
+                                                                                            : 0);
+    g_subjects.publish("u1_restore_stock_offered", &g_u1_restore_stock_offered_subject);
 
     // Hardware tier (helix::PlatformTier as an int: 0 EMBEDDED, 1 BASIC,
     // 2 STANDARD), the same classification that turns animations off. XML
@@ -257,14 +300,13 @@ void app_globals_init_subjects() {
     //   <bind_style_if_lt name="..." subject="platform_tier" ref_value="2"/>
     static_assert(static_cast<int>(PlatformTier::STANDARD) == 2,
                   "XML binds platform_tier < 2 as the limited tiers");
-    lv_subject_init_int(&g_platform_tier_subject,
-                        static_cast<int>(PlatformCapabilities::detect().tier));
+    g_platform_tier_subject.init_int(static_cast<int>(PlatformCapabilities::detect().tier));
     g_subjects.publish("platform_tier", &g_platform_tier_subject);
 
     // Initialize wizard-active subject (observable mirror of is_wizard_active()).
     // Seed from the current flag so it is correct even when set_wizard_active()
     // ran before this init. Not XML-bound — observed programmatically only.
-    lv_subject_init_int(&g_wizard_active_subject, g_wizard_active ? 1 : 0);
+    g_wizard_active_subject.init_int(g_wizard_active ? 1 : 0);
     g_subjects.register_subject(&g_wizard_active_subject);
 
     // Initialize modal dialog subjects (for modal_dialog.xml binding)
@@ -276,6 +318,26 @@ void app_globals_init_subjects() {
     StaticSubjectRegistry::instance().register_deinit("AppGlobals", app_globals_deinit_subjects);
 
     spdlog::trace("[App Globals] Global subjects initialized");
+}
+
+void helix::reset_app_globals_subject_values_for_test() {
+    if (!g_subjects_initialized) {
+        app_globals_init_subjects();
+        return;
+    }
+    // Startup values of the subjects a session mutates; the platform gates are
+    // constants of the build and never move.
+    // The wizard callbacks capture their owners; one left set would call into a
+    // dead object from a later case's cancel or completion.
+    g_wizard_completion_cb = nullptr;
+    g_wizard_cancel_cb = nullptr;
+    g_wizard_active = false;
+    lv_subject_set_int(&g_wizard_active_subject, 0);
+    lv_subject_set_int(&g_home_edit_mode_subject, 0);
+    lv_subject_set_int(&g_home_edit_page_deletable_subject, 0);
+    lv_subject_set_int(&g_show_beta_features_subject,
+                       Config::get_instance()->is_beta_features_enabled() ? 1 : 0);
+    lv_subject_set_pointer(&g_notification_subject, nullptr);
 }
 
 void app_globals_deinit_subjects() {
@@ -436,16 +498,23 @@ std::function<void()> get_wizard_cancel_callback() {
 // CACHE DIRECTORY HELPER
 // ============================================================================
 //
-// The resolution cascade lives in src/system/helix_cache_dir.cpp so the test
-// binary can link it — app_globals.o is excluded from that link (mk/tests.mk)
-// and the cascade was being stubbed out from under the tests. Declarations are
-// still in app_globals.h.
+// The resolution cascade itself lives in src/settings/helix_cache_dir.cpp;
+// its declarations are in app_globals.h.
 
 std::string app_get_install_root() {
     static const std::string cached = []() {
-        return helix::resolve_data_root_from_exe(g_executable_path);
+        return helix::board::resolve_install_root(g_executable_path);
     }();
     return cached;
+}
+
+std::string helix::writable_install_root(const std::string& install_root) {
+    return platform_defaults_to_external_updates() ? std::string() : install_root;
+}
+
+// NAMESPACE_OK: app_get_* path accessor, alongside its siblings
+std::string app_get_writable_install_root() {
+    return helix::writable_install_root(app_get_install_root());
 }
 
 std::string app_get_cache_dir() {
@@ -526,8 +595,9 @@ bool updates_externally_managed() {
 // from the main thread during startup, so poll for the child instead of a
 // blocking waitpid() and treat "still running at the deadline" as no.
 static bool probe_passwordless_sudo() {
-    constexpr int TIMEOUT_MS = 2000;
-    constexpr int POLL_INTERVAL_MS = 20;
+    constexpr auto kTimeout = std::chrono::milliseconds(2000);
+    constexpr auto kPollInterval = std::chrono::milliseconds(20);
+    constexpr auto kTermGrace = std::chrono::milliseconds(100);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -555,23 +625,20 @@ static bool probe_passwordless_sudo() {
         _exit(127); // no sudo binary
     }
 
-    for (int waited_ms = 0; waited_ms < TIMEOUT_MS; waited_ms += POLL_INTERVAL_MS) {
-        int status = 0;
-        const pid_t done = waitpid(pid, &status, WNOHANG);
-        if (done == pid) {
-            return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        }
-        if (done < 0) {
-            return false; // child vanished (SIGCHLD reaped elsewhere) — assume no
-        }
-        usleep(POLL_INTERVAL_MS * 1000);
+    const ChildWaitResult wait = terminate_and_reap(
+        pid, std::chrono::steady_clock::now() + kTimeout, kTermGrace, kPollInterval);
+    if (wait.outcome == ChildWaitOutcome::TimedOut) {
+        spdlog::warn("[Updates] sudo probe did not finish in {}ms — assuming no escalation",
+                     kTimeout.count());
     }
+    return wait.outcome == ChildWaitOutcome::Exited && wait.exit_code() == 0;
+}
 
-    spdlog::warn("[Updates] sudo probe did not finish in {}ms — assuming no escalation",
-                 TIMEOUT_MS);
-    kill(pid, SIGKILL);
-    waitpid(pid, nullptr, 0);
-    return false;
+static bool (*g_escalation_probe)() = probe_passwordless_sudo;
+
+// NAMESPACE_OK: definition of a file-scope declaration in app_globals.h
+void set_root_escalation_probe(bool (*probe)()) {
+    g_escalation_probe = probe ? probe : probe_passwordless_sudo;
 }
 
 bool root_escalation_available() {
@@ -579,7 +646,7 @@ bool root_escalation_available() {
         if (geteuid() == 0) {
             return true; // already root — every embedded platform runs this way
         }
-        const bool ok = probe_passwordless_sudo();
+        const bool ok = g_escalation_probe();
         spdlog::info("[Updates] Passwordless sudo {}", ok ? "available" : "unavailable");
         return ok;
     }();

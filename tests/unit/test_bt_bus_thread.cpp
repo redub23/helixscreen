@@ -87,20 +87,20 @@ TEST_CASE("BusThread serializes interleaved work", "[bt][slow]") {
     std::atomic<int> max_concurrent{0};
     std::atomic<int> completed{0};
 
-    constexpr int THREADS = 3;
-    constexpr int PER_THREAD = 20;
+    constexpr int kThreads = 3;
+    constexpr int kPerThread = 20;
 
     std::vector<std::thread> submitters;
-    submitters.reserve(THREADS);
+    submitters.reserve(kThreads);
 
     // Collect futures on the main thread to avoid racing on a shared container.
     std::mutex futures_mu;
     std::vector<std::future<void>> futures;
-    futures.reserve(THREADS * PER_THREAD);
+    futures.reserve(kThreads * kPerThread);
 
-    for (int t = 0; t < THREADS; ++t) {
+    for (int t = 0; t < kThreads; ++t) {
         submitters.emplace_back([&] {
-            for (int i = 0; i < PER_THREAD; ++i) {
+            for (int i = 0; i < kPerThread; ++i) {
                 auto fut = bt.submit([&](sd_bus*) {
                     int now = in_flight.fetch_add(1) + 1;
                     int prev_max = max_concurrent.load();
@@ -129,7 +129,7 @@ TEST_CASE("BusThread serializes interleaved work", "[bt][slow]") {
         REQUIRE_NOTHROW(f.get());
     }
 
-    REQUIRE(completed.load() == THREADS * PER_THREAD);
+    REQUIRE(completed.load() == kThreads * kPerThread);
     REQUIRE(max_concurrent.load() == 1);
     REQUIRE(in_flight.load() == 0);
 
@@ -140,11 +140,17 @@ TEST_CASE("BusThread stop breaks pending futures", "[bt][slow]") {
     BusThread t(nullptr);
     t.start();
 
-    auto slow = t.submit([](sd_bus*) { std::this_thread::sleep_for(100ms); });
+    std::promise<void> started;
+    auto slow_running = started.get_future();
+    auto slow = t.submit([&started](sd_bus*) {
+        started.set_value();
+        std::this_thread::sleep_for(100ms);
+    });
     auto pending = t.submit([](sd_bus*) {});
     // stop() runs while the worker is still inside the slow item; pending stays queued
-    // and gets its promise broken in stop()'s post-join drain.
-    std::this_thread::sleep_for(10ms); // ensure worker has picked up slow
+    // and gets its promise broken in stop()'s post-join drain. A worker that has not
+    // dequeued slow yet when stop() lands breaks slow's promise too.
+    slow_running.wait();
     t.stop();
 
     REQUIRE_NOTHROW(slow.get());
@@ -162,22 +168,22 @@ TEST_CASE("BusThread start is idempotent", "[bt][slow]") {
 
 TEST_CASE("BusThread concurrent start+submit: on_thread never races thread_id_",
           "[bt][bus_thread][slow]") {
-    // Regression: thread_id_ used to be written by the parent after std::thread
-    // construction, so the worker's first on_thread() check could race with a
-    // submit() from another thread calling on_thread() via run_sync(). Here we
+    // If the parent wrote thread_id_ after std::thread construction, the
+    // worker's first on_thread() check could race with a submit() from another
+    // thread calling on_thread() via run_sync(). Here we
     // start the thread and immediately submit work items whose body reads
-    // on_thread() — with the fix (worker publishes its own id before loop()),
+    // on_thread(); the worker publishes its own id before loop(), so
     // every work item sees on_thread() == true.
     for (int iter = 0; iter < 20; ++iter) {
         BusThread bt(nullptr);
         std::atomic<bool> go{false};
-        constexpr int SUBMITTERS = 4;
+        constexpr int kSubmitters = 4;
         std::vector<std::thread> threads;
         std::atomic<int> on_thread_true{0};
         std::atomic<int> on_thread_total{0};
         std::mutex fm;
         std::vector<std::future<void>> futs;
-        for (int i = 0; i < SUBMITTERS; ++i) {
+        for (int i = 0; i < kSubmitters; ++i) {
             threads.emplace_back([&] {
                 while (!go.load()) { /* spin */
                 }
@@ -197,8 +203,8 @@ TEST_CASE("BusThread concurrent start+submit: on_thread never races thread_id_",
         for (auto& f : futs)
             REQUIRE_NOTHROW(f.get());
         bt.stop();
-        REQUIRE(on_thread_total.load() == SUBMITTERS);
-        REQUIRE(on_thread_true.load() == SUBMITTERS);
+        REQUIRE(on_thread_total.load() == kSubmitters);
+        REQUIRE(on_thread_true.load() == kSubmitters);
     }
 }
 
@@ -214,9 +220,9 @@ TEST_CASE("BusThread submit racing with stop: no orphan tasks", "[bt][bus_thread
         std::vector<std::future<void>> futs;
         std::mutex fm;
         std::atomic<bool> go{false};
-        constexpr int SUBMITTERS = 3;
+        constexpr int kSubmitters = 3;
         std::vector<std::thread> threads;
-        for (int i = 0; i < SUBMITTERS; ++i) {
+        for (int i = 0; i < kSubmitters; ++i) {
             threads.emplace_back([&] {
                 while (!go.load()) { /* spin */
                 }
@@ -249,9 +255,9 @@ TEST_CASE("BusThread submit racing with stop: no orphan tasks", "[bt][bus_thread
 }
 
 TEST_CASE("BusThread post-loop drain breaks promises before destructor", "[bt][bus_thread][slow]") {
-    // Regression for the sd_bus_process error-exit orphan-task leak: when
-    // loop() exits early (error path), queued items used to sit in the queue
-    // until ~BusThread, hanging callers blocked on .get(). With the post-loop
+    // sd_bus_process error-exit orphan tasks: when loop() exits early (error
+    // path), queued items must not sit in the queue until ~BusThread, hanging
+    // callers blocked on .get(). With the post-loop
     // drain in loop(), every future resolves promptly when the loop exits —
     // we don't need the destructor to run.
     //

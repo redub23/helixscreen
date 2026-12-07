@@ -5,6 +5,7 @@
 
 #include "bed_mesh_renderer.h"
 
+#include "bed_grid.h"
 #include "bed_mesh_buffer.h"
 #include "bed_mesh_coordinate_transform.h"
 #include "bed_mesh_geometry.h"
@@ -29,24 +30,17 @@ using namespace helix;
 #include <thread>
 #include <vector>
 
-// ============================================================================
 // Constants
-// ============================================================================
 
 namespace {
 
-// Use the default angles from the public header (bed_mesh_renderer.h)
-// This ensures consistency between the renderer and any code that reads those constants
-
 // Canvas rendering
-constexpr double CANVAS_PADDING_FACTOR = 0.98; // Margin for axis labels and tick marks at edges
-constexpr double INITIAL_FOV_SCALE = 150.0;    // Starting point for auto-scale (gets adjusted)
+constexpr double kCanvasPaddingFactor = 0.98; // Margin for axis labels and tick marks at edges
+constexpr double kInitialFovScale = 150.0;    // Starting point for auto-scale (gets adjusted)
 
 } // anonymous namespace
 
-// ============================================================================
 // Helper Function Forward Declarations
-// ============================================================================
 static void compute_mesh_bounds(bed_mesh_renderer_t* renderer);
 static double compute_dynamic_z_scale(double z_range);
 static void update_trig_cache(bed_mesh_view_state_t* view_state);
@@ -57,11 +51,11 @@ static void project_and_cache_quads(bed_mesh_renderer_t* renderer, int canvas_wi
 static void compute_projected_mesh_bounds(const bed_mesh_renderer_t* renderer, int* out_min_x,
                                           int* out_max_x, int* out_min_y, int* out_max_y);
 static void compute_centering_offset(int mesh_min_x, int mesh_max_x, int mesh_min_y, int mesh_max_y,
-                                     int layer_offset_x, int layer_offset_y, int canvas_width,
-                                     int canvas_height, int* out_offset_x, int* out_offset_y);
+                                     int canvas_width, int canvas_height, int* out_offset_x,
+                                     int* out_offset_y);
 static void calibrate_fov_scale(bed_mesh_renderer_t* renderer, int canvas_width, int canvas_height);
 static void compute_initial_centering(bed_mesh_renderer_t* renderer, int canvas_width,
-                                      int canvas_height, int layer_offset_x, int layer_offset_y);
+                                      int canvas_height);
 static void prepare_render_frame(bed_mesh_renderer_t* renderer, int canvas_width, int canvas_height,
                                  int layer_offset_x, int layer_offset_y);
 
@@ -82,9 +76,7 @@ static bool is_fps_below_threshold(const bed_mesh_renderer_t* renderer, float mi
 static void render_2d_heatmap_to_buffer(helix::mesh::PixelBuffer& buf,
                                         const bed_mesh_renderer_t* renderer);
 
-// ============================================================================
 // Public API Implementation
-// ============================================================================
 
 bed_mesh_renderer_t* bed_mesh_renderer_create(void) {
     bed_mesh_renderer_t* renderer = new (std::nothrow) bed_mesh_renderer_t;
@@ -93,10 +85,8 @@ bed_mesh_renderer_t* bed_mesh_renderer_create(void) {
         return nullptr;
     }
 
-    // Initialize state machine
     renderer->state = RendererState::UNINITIALIZED;
 
-    // Initialize mesh data
     renderer->rows = 0;
     renderer->cols = 0;
     renderer->mesh_min_z = 0.0;
@@ -120,17 +110,19 @@ bed_mesh_renderer_t* bed_mesh_renderer_create(void) {
     renderer->mesh_area_max_y = 0.0;
     renderer->has_mesh_bounds = false;
 
-    // Initialize computed geometry parameters
     renderer->bed_center_x = 0.0;
     renderer->bed_center_y = 0.0;
     renderer->coord_scale = 1.0;
     renderer->geometry_computed = false;
+    renderer->circular_bed = false;
 
     // Default view state (Mainsail-style: looking from front-right toward back-left)
+    // Use the default angles from the public header (bed_mesh_renderer.h)
+    // This ensures consistency between the renderer and any code that reads those constants
     renderer->view_state.angle_x = BED_MESH_DEFAULT_ANGLE_X;
     renderer->view_state.angle_z = BED_MESH_DEFAULT_ANGLE_Z;
     renderer->view_state.z_scale = BED_MESH_DEFAULT_Z_SCALE;
-    renderer->view_state.fov_scale = INITIAL_FOV_SCALE;
+    renderer->view_state.fov_scale = kInitialFovScale;
     renderer->view_state.camera_distance = 1000.0; // Default, recomputed when mesh data is set
     renderer->view_state.is_dragging = false;
 
@@ -178,7 +170,6 @@ bool bed_mesh_renderer_set_mesh_data(bed_mesh_renderer_t* renderer, const float*
 
     spdlog::debug("[Bed Mesh Renderer] Setting mesh data: {}x{} points", rows, cols);
 
-    // Allocate storage
     renderer->mesh.clear();
     renderer->mesh.resize(static_cast<size_t>(rows));
     for (int row = 0; row < rows; row++) {
@@ -194,10 +185,8 @@ bool bed_mesh_renderer_set_mesh_data(bed_mesh_renderer_t* renderer, const float*
     renderer->has_mesh_data = true;
     helix::MemoryMonitor::log_now("bed_mesh_data_set");
 
-    // Compute bounds
     compute_mesh_bounds(renderer);
 
-    // If auto color range, update it
     if (renderer->auto_color_range) {
         renderer->color_min_z = renderer->mesh_min_z;
         renderer->color_max_z = renderer->mesh_max_z;
@@ -224,8 +213,8 @@ bool bed_mesh_renderer_set_mesh_data(bed_mesh_renderer_t* renderer, const float*
         "[Bed Mesh Renderer] Camera distance: {:.1f} (mesh_diagonal={:.1f}, perspective={:.2f})",
         renderer->view_state.camera_distance, mesh_diagonal, BED_MESH_PERSPECTIVE_STRENGTH);
 
-    // Pre-generate geometry quads (constant for this mesh data)
-    // Previously regenerated every frame (wasteful!) - now only on data change
+    // Pre-generate geometry quads: constant for this mesh data, so they are
+    // regenerated only on a data change, never per frame
     spdlog::debug("[MESH_DATA] Initial quad generation with z_scale={:.2f}",
                   renderer->view_state.z_scale);
     helix::mesh::generate_mesh_quads(renderer);
@@ -286,10 +275,12 @@ void bed_mesh_renderer_apply_two_finger(bed_mesh_renderer_t* renderer, double pa
 
 void bed_mesh_renderer_set_bounds(bed_mesh_renderer_t* renderer, double bed_x_min, double bed_x_max,
                                   double bed_y_min, double bed_y_max, double mesh_x_min,
-                                  double mesh_x_max, double mesh_y_min, double mesh_y_max) {
+                                  double mesh_x_max, double mesh_y_min, double mesh_y_max,
+                                  bool circular_bed) {
     if (!renderer) {
         return;
     }
+    renderer->circular_bed = circular_bed;
 
     // Set bed bounds (full print bed area - used for grid/walls)
     renderer->bed_min_x = bed_x_min;
@@ -304,18 +295,17 @@ void bed_mesh_renderer_set_bounds(bed_mesh_renderer_t* renderer, double bed_x_mi
     renderer->mesh_area_max_y = mesh_y_max;
     renderer->has_mesh_bounds = true;
 
-    // Compute derived geometry parameters
     renderer->bed_center_x = (bed_x_min + bed_x_max) / 2.0;
     renderer->bed_center_y = (bed_y_min + bed_y_max) / 2.0;
 
     // Compute scale factor: normalize larger bed dimension to target world size
-    // Target world size matches the old BED_MESH_SCALE-based sizing (~200 world units)
-    constexpr double TARGET_WORLD_SIZE = 200.0;
+    // Target world size matches the BED_MESH_SCALE-based index sizing (~200 world units)
+    constexpr double kTargetWorldSize = 200.0;
     double bed_size_x = bed_x_max - bed_x_min;
     double bed_size_y = bed_y_max - bed_y_min;
     double larger_dimension = std::max(bed_size_x, bed_size_y);
     renderer->coord_scale =
-        helix::mesh::compute_bed_scale_factor(larger_dimension, TARGET_WORLD_SIZE);
+        helix::mesh::compute_bed_scale_factor(larger_dimension, kTargetWorldSize);
     renderer->geometry_computed = true;
 
     spdlog::debug("[Bed Mesh Renderer] Set bounds: bed [{:.1f}, {:.1f}] x [{:.1f}, {:.1f}], mesh "
@@ -330,7 +320,7 @@ void bed_mesh_renderer_set_bounds(bed_mesh_renderer_t* renderer, double bed_x_mi
 
     // Reset FOV scale and centering to trigger auto-calibration on next render
     // This ensures the view zooms to fit the new bed bounds
-    renderer->view_state.fov_scale = INITIAL_FOV_SCALE;
+    renderer->view_state.fov_scale = kInitialFovScale;
     renderer->view_state.center_offset_x = 0;
     renderer->view_state.center_offset_y = 0;
     renderer->initial_centering_computed = false;
@@ -338,7 +328,6 @@ void bed_mesh_renderer_set_bounds(bed_mesh_renderer_t* renderer, double bed_x_mi
     // Bounds changes require regenerating quads with new coord_scale and centers
     if (renderer->state == RendererState::READY_TO_RENDER ||
         renderer->state == RendererState::MESH_LOADED) {
-        // Regenerate quads with new coordinate transform
         helix::mesh::generate_mesh_quads(renderer);
         renderer->state = RendererState::MESH_LOADED;
     }
@@ -358,9 +347,7 @@ void bed_mesh_renderer_set_dragging(bed_mesh_renderer_t* renderer, bool is_dragg
     renderer->view_state.is_dragging = is_dragging;
 }
 
-// ============================================================================
 // Rendering (no LVGL calls - runs on the render thread)
-// ============================================================================
 
 bool bed_mesh_renderer_render_to_buffer(bed_mesh_renderer_t* renderer,
                                         helix::mesh::PixelBuffer& buffer,
@@ -370,7 +357,6 @@ bool bed_mesh_renderer_render_to_buffer(bed_mesh_renderer_t* renderer,
         return false;
     }
 
-    // State validation
     if (renderer->state == RendererState::UNINITIALIZED) {
         spdlog::debug("[Bed Mesh Renderer] render_to_buffer: no mesh data (UNINITIALIZED)");
         return false;
@@ -447,15 +433,12 @@ bool bed_mesh_renderer_render_to_buffer(bed_mesh_renderer_t* renderer,
                   ms_total, ms_prepare, ms_surface, ms_decorations,
                   calculate_average_fps(renderer));
 
-    // State transition
     if (renderer->state == RendererState::MESH_LOADED) {
         renderer->state = RendererState::READY_TO_RENDER;
     }
 
     return true;
 }
-
-// Helper function implementations
 
 static void compute_mesh_bounds(bed_mesh_renderer_t* renderer) {
     if (!renderer || !renderer->has_mesh_data) {
@@ -482,10 +465,8 @@ static void compute_mesh_bounds(bed_mesh_renderer_t* renderer) {
 }
 
 static double compute_dynamic_z_scale(double z_range) {
-    // Compute scale to amplify Z range to target height
     double z_scale = BED_MESH_DEFAULT_Z_TARGET_HEIGHT / z_range;
 
-    // Clamp to valid range
     z_scale = std::max(BED_MESH_MIN_Z_SCALE, std::min(BED_MESH_MAX_Z_SCALE, z_scale));
 
     return z_scale;
@@ -494,7 +475,7 @@ static double compute_dynamic_z_scale(double z_range) {
 /**
  * Update cached trigonometric values when angles change
  * Call this once per frame before projection loop to eliminate redundant trig computations
- * @param view_state Mutable view state to update (const-cast required)
+ * @param view_state Mutable view state to update
  */
 static inline void update_trig_cache(bed_mesh_view_state_t* view_state) {
     // Angle conversion for looking DOWN at the bed from above:
@@ -536,8 +517,6 @@ static void project_and_cache_vertices(bed_mesh_renderer_t* renderer, int canvas
         renderer->projected_screen_y.resize(static_cast<size_t>(renderer->rows));
     }
 
-    // Use cached z_center (computed once in compute_mesh_bounds)
-
     // Project all vertices once (projection handles centering internally)
     for (int row = 0; row < renderer->rows; row++) {
         if (renderer->projected_screen_x[static_cast<size_t>(row)].size() !=
@@ -569,11 +548,12 @@ static void project_and_cache_vertices(bed_mesh_renderer_t* renderer, int canvas
                 world_y = helix::mesh::printer_y_to_world_y(printer_y, renderer->bed_center_y,
                                                             renderer->coord_scale);
             } else {
-                // Legacy: Index-based coordinates
+                // Bed geometry not computed: index-based coordinates
                 world_x = helix::mesh::mesh_col_to_world_x(col, renderer->cols, BED_MESH_SCALE);
                 world_y = helix::mesh::mesh_row_to_world_y(row, renderer->rows, BED_MESH_SCALE);
             }
 
+            // Use cached z_center (computed once in compute_mesh_bounds)
             double world_z = helix::mesh::mesh_z_to_world_z(
                 renderer->mesh[static_cast<size_t>(row)][static_cast<size_t>(col)],
                 renderer->cached_z_center, renderer->view_state.z_scale);
@@ -587,7 +567,6 @@ static void project_and_cache_vertices(bed_mesh_renderer_t* renderer, int canvas
             renderer->projected_screen_y[static_cast<size_t>(row)][static_cast<size_t>(col)] =
                 projected.screen_y;
 
-            // DEBUG: Log sample point (center of mesh)
             if (row == renderer->rows / 2 && col == renderer->cols / 2) {
                 spdlog::debug("[Bed Mesh Renderer] [GRID_VERTEX] mesh[{},{}] -> "
                               "world({:.2f},{:.2f},{:.2f}) -> screen({},{})",
@@ -602,8 +581,8 @@ static void project_and_cache_vertices(bed_mesh_renderer_t* renderer, int canvas
  * @brief Project all quad vertices to screen space and cache results
  *
  * Computes screen coordinates and depths for all vertices of all quads in a single pass.
- * This eliminates redundant projections - previously each quad was projected 3 times:
- * once for depth sorting, once for bounds tracking, and once during rendering.
+ * Depth sorting, bounds tracking and rendering all read this cache, so each quad
+ * is projected once per view change instead of three times.
  *
  * Must be called whenever view state changes (rotation, FOV, centering offset).
  *
@@ -662,14 +641,14 @@ static void project_and_cache_quads(bed_mesh_renderer_t* renderer, int canvas_wi
 /**
  * @brief Compute 2D bounding box of projected mesh points
  *
- * Scans all cached projected_points to find min/max X and Y coordinates in screen space.
+ * Scans all cached projected_points to find min/max X and Y coordinates in canvas space.
  * Used for FOV scaling and centering calculations.
  *
  * @param renderer Renderer with projected_points cache populated
- * @param[out] out_min_x Minimum screen X coordinate
- * @param[out] out_max_x Maximum screen X coordinate
- * @param[out] out_min_y Minimum screen Y coordinate
- * @param[out] out_max_y Maximum screen Y coordinate
+ * @param[out] out_min_x Minimum canvas X coordinate
+ * @param[out] out_max_x Maximum canvas X coordinate
+ * @param[out] out_min_y Minimum canvas Y coordinate
+ * @param[out] out_max_y Maximum canvas Y coordinate
  */
 static void compute_projected_mesh_bounds(const bed_mesh_renderer_t* renderer, int* out_min_x,
                                           int* out_max_x, int* out_min_y, int* out_max_y) {
@@ -701,26 +680,24 @@ static void compute_projected_mesh_bounds(const bed_mesh_renderer_t* renderer, i
 }
 
 /**
- * @brief Compute centering offset to center mesh in layer
+ * @brief Compute centering offset to center mesh in canvas
  *
- * Compares mesh bounding box center (in screen space) to layer center
- * (in screen space) and returns offset needed to align them.
+ * Compares mesh bounding box center (in canvas space) to canvas center
+ * (canvas_width / 2, canvas_height / 2) and returns offset needed to align them.
  *
- * COORDINATE SPACE: All inputs and outputs are in SCREEN SPACE (absolute pixels).
+ * COORDINATE SPACE: All inputs and outputs are in CANVAS SPACE (pixels relative to
+ * the canvas origin, not screen space).
  *
- * @param mesh_min_x Minimum projected mesh X (screen space)
- * @param mesh_max_x Maximum projected mesh X (screen space)
- * @param mesh_min_y Minimum projected mesh Y (screen space)
- * @param mesh_max_y Maximum projected mesh Y (screen space)
- * @param layer_offset_x Layer's screen position X (from clip_area->x1)
- * @param layer_offset_y Layer's screen position Y (from clip_area->y1)
+ * @param mesh_min_x Minimum projected mesh X (canvas space)
+ * @param mesh_max_x Maximum projected mesh X (canvas space)
+ * @param mesh_min_y Minimum projected mesh Y (canvas space)
+ * @param mesh_max_y Maximum projected mesh Y (canvas space)
  * @param canvas_width Layer width in pixels
  * @param canvas_height Layer height in pixels
  * @param[out] out_offset_x Horizontal centering offset
  * @param[out] out_offset_y Vertical centering offset
  */
 static void compute_centering_offset(int mesh_min_x, int mesh_max_x, int mesh_min_y, int mesh_max_y,
-                                     int /*layer_offset_x*/, int /*layer_offset_y*/,
                                      int canvas_width, int canvas_height, int* out_offset_x,
                                      int* out_offset_y) {
     // Calculate centers in CANVAS space (not screen space)
@@ -731,7 +708,6 @@ static void compute_centering_offset(int mesh_min_x, int mesh_max_x, int mesh_mi
     int canvas_center_x = canvas_width / 2;
     int canvas_center_y = canvas_height / 2;
 
-    // Offset needed to move mesh center to canvas center (canvas-relative coords)
     *out_offset_x = canvas_center_x - mesh_center_x;
     *out_offset_y = canvas_center_y - mesh_center_y;
 
@@ -746,7 +722,7 @@ static void compute_centering_offset(int mesh_min_x, int mesh_max_x, int mesh_mi
  *
  * Computes a scale factor that ensures the projected mesh and reference walls
  * fit within the canvas with appropriate padding. Only runs on first render
- * (when fov_scale equals INITIAL_FOV_SCALE).
+ * (when fov_scale equals kInitialFovScale).
  *
  * @param renderer Renderer instance with mesh data
  * @param canvas_width Canvas width in pixels
@@ -754,10 +730,8 @@ static void compute_centering_offset(int mesh_min_x, int mesh_max_x, int mesh_mi
  */
 static void calibrate_fov_scale(bed_mesh_renderer_t* renderer, int canvas_width,
                                 int canvas_height) {
-    // Project all mesh vertices with initial scale to get actual bounds
     project_and_cache_vertices(renderer, canvas_width, canvas_height);
 
-    // Compute actual projected bounds using helper function
     int min_x, max_x, min_y, max_y;
     compute_projected_mesh_bounds(renderer, &min_x, &max_x, &min_y, &max_y);
 
@@ -807,43 +781,39 @@ static void calibrate_fov_scale(bed_mesh_renderer_t* renderer, int canvas_width,
     // Calculate scale needed to fit projected bounds into canvas
     int projected_width = max_x - min_x;
     int projected_height = max_y - min_y;
-    double scale_x = (canvas_width * CANVAS_PADDING_FACTOR) / projected_width;
-    double scale_y = (canvas_height * CANVAS_PADDING_FACTOR) / projected_height;
+    double scale_x = (canvas_width * kCanvasPaddingFactor) / projected_width;
+    double scale_y = (canvas_height * kCanvasPaddingFactor) / projected_height;
     double scale_factor = std::min(scale_x, scale_y);
 
     spdlog::info("[Bed Mesh Renderer] [FOV] Canvas: {}x{}, Projected (incl walls): {}x{}, "
                  "Padding: {:.2f}, Scale: {:.2f}",
                  canvas_width, canvas_height, projected_width, projected_height,
-                 CANVAS_PADDING_FACTOR, scale_factor);
+                 kCanvasPaddingFactor, scale_factor);
 
     // Apply scale (only once, not every frame)
     renderer->view_state.fov_scale *= scale_factor;
     spdlog::info("[Bed Mesh Renderer] [FOV] Final fov_scale: {:.2f} (initial {} * scale {:.2f})",
-                 renderer->view_state.fov_scale, INITIAL_FOV_SCALE, scale_factor);
+                 renderer->view_state.fov_scale, kInitialFovScale, scale_factor);
 }
 
 /**
  * @brief Compute initial centering offset for mesh in canvas
  *
  * Calculates the offset needed to center the projected mesh within the canvas.
- * Only runs on first render (when center_offset_x/y are both 0).
+ * prepare_render_frame() calls it only while renderer->initial_centering_computed
+ * is false, then sets the flag; bed_mesh_renderer_set_bounds() clears the flag.
  *
  * @param renderer Renderer instance with mesh data
  * @param canvas_width Canvas width in pixels
  * @param canvas_height Canvas height in pixels
- * @param layer_offset_x Layer's screen position X (from clip area)
- * @param layer_offset_y Layer's screen position Y (from clip area)
  */
 static void compute_initial_centering(bed_mesh_renderer_t* renderer, int canvas_width,
-                                      int canvas_height, int layer_offset_x, int layer_offset_y) {
-    // Compute bounds with current projection
+                                      int canvas_height) {
     int inner_min_x, inner_max_x, inner_min_y, inner_max_y;
     compute_projected_mesh_bounds(renderer, &inner_min_x, &inner_max_x, &inner_min_y, &inner_max_y);
 
-    // Calculate centering offset using helper function
-    compute_centering_offset(inner_min_x, inner_max_x, inner_min_y, inner_max_y, layer_offset_x,
-                             layer_offset_y, canvas_width, canvas_height,
-                             &renderer->view_state.center_offset_x,
+    compute_centering_offset(inner_min_x, inner_max_x, inner_min_y, inner_max_y, canvas_width,
+                             canvas_height, &renderer->view_state.center_offset_x,
                              &renderer->view_state.center_offset_y);
 
     spdlog::debug("[Bed Mesh Renderer] [CENTER] Computed centering offset: ({}, {})",
@@ -874,11 +844,9 @@ static void prepare_render_frame(bed_mesh_renderer_t* renderer, int canvas_width
         // Flat mesh, use default scale
         new_z_scale = BED_MESH_DEFAULT_Z_SCALE;
     } else {
-        // Compute dynamic scale to fit mesh in reasonable height
         new_z_scale = compute_dynamic_z_scale(z_range);
     }
 
-    // Only regenerate quads if z_scale changed
     if (renderer->view_state.z_scale != new_z_scale) {
         spdlog::debug(
             "[Bed Mesh Renderer] [Z_SCALE] Changing z_scale from {:.2f} to {:.2f} (z_range={:.4f})",
@@ -893,12 +861,11 @@ static void prepare_render_frame(bed_mesh_renderer_t* renderer, int canvas_width
                       renderer->view_state.z_scale, z_range);
     }
 
-    // Update cached trigonometric values (avoids recomputing sin/cos for every vertex)
     update_trig_cache(&renderer->view_state);
 
     // Compute FOV scale ONCE on first render (when fov_scale is still at default)
     // This prevents grow/shrink effect when rotating - scale stays constant
-    if (renderer->view_state.fov_scale == INITIAL_FOV_SCALE) {
+    if (renderer->view_state.fov_scale == kInitialFovScale) {
         calibrate_fov_scale(renderer, canvas_width, canvas_height);
     }
 
@@ -912,8 +879,7 @@ static void prepare_render_frame(bed_mesh_renderer_t* renderer, int canvas_width
     // Use dedicated flag instead of checking offset==(0,0) since (0,0) can be a valid computed
     // offset
     if (!renderer->initial_centering_computed) {
-        compute_initial_centering(renderer, canvas_width, canvas_height, layer_offset_x,
-                                  layer_offset_y);
+        compute_initial_centering(renderer, canvas_width, canvas_height);
         renderer->initial_centering_computed = true;
     }
 
@@ -927,9 +893,7 @@ static void prepare_render_frame(bed_mesh_renderer_t* renderer, int canvas_width
     project_and_cache_vertices(renderer, canvas_width, canvas_height);
 }
 
-// ============================================================================
 // Quad, surface and decorations
-// ============================================================================
 
 /**
  * @brief Render a single quad into a pixel buffer using cached screen coordinates
@@ -974,13 +938,11 @@ static void render_quad_to_buffer(helix::mesh::PixelBuffer& buf, const bed_mesh_
 static void render_mesh_surface_to_buffer(helix::mesh::PixelBuffer& buf,
                                           bed_mesh_renderer_t* renderer, int canvas_width,
                                           int canvas_height) {
-    // Project all quad vertices and cache screen coordinates + depths
     project_and_cache_quads(renderer, canvas_width, canvas_height);
 
     // Sort quads by depth (painter's algorithm - furthest first)
     helix::mesh::sort_quads_by_depth(renderer->quads);
 
-    // Render quads using cached screen coordinates
     bool use_gradient = !renderer->view_state.is_dragging;
     for (const auto& quad : renderer->quads) {
         render_quad_to_buffer(buf, quad, use_gradient);
@@ -998,17 +960,11 @@ static void render_decorations_to_buffer(helix::mesh::PixelBuffer& buf,
                                          bed_mesh_renderer_t* renderer, int canvas_width,
                                          int canvas_height, uint8_t grid_r, uint8_t grid_g,
                                          uint8_t grid_b) {
-    // Render wireframe grid on top of mesh surface
     helix::mesh::render_grid_lines(buf, renderer, canvas_width, canvas_height, grid_r, grid_g,
                                    grid_b);
-
-    // Note: axis labels and numeric tick labels are skipped for buffer rendering.
-    // They require LVGL's font engine and will be composited on the main thread.
 }
 
-// ============================================================================
 // Adaptive Render Mode (FPS-based 3D/2D switching)
-// ============================================================================
 
 /**
  * @brief Record frame time for FPS tracking
@@ -1045,6 +1001,42 @@ static bool is_fps_below_threshold(const bed_mesh_renderer_t* renderer, float mi
            calculate_average_fps(renderer) < min_fps;
 }
 
+namespace {
+
+/// Heatmap pixels <-> printer mm over the mesh area, for a round bed's circle.
+struct HeatmapBedMap {
+    const bed_mesh_renderer_t* r;
+    const helix::mesh::HeatmapLayout& l;
+    double mm_per_px_x() const {
+        return (r->mesh_area_max_x - r->mesh_area_min_x) / (l.cells_x * l.cell_w);
+    }
+    double mm_per_px_y() const {
+        return (r->mesh_area_max_y - r->mesh_area_min_y) / (l.cells_y * l.cell_h);
+    }
+    helix::BedPoint to_mm(double px, double py) const {
+        return {r->mesh_area_min_x + (px - l.grid_x) * mm_per_px_x(),
+                r->mesh_area_min_y + (py - l.grid_y) * mm_per_px_y()};
+    }
+    std::pair<int, int> to_px(const helix::BedPoint& p) const {
+        return {
+            static_cast<int>(std::lround(l.grid_x + (p.x - r->mesh_area_min_x) / mm_per_px_x())),
+            static_cast<int>(std::lround(l.grid_y + (p.y - r->mesh_area_min_y) / mm_per_px_y()))};
+    }
+    helix::RoundBed circle() const {
+        return helix::inscribed_round_bed(r->mesh_area_min_x, r->mesh_area_max_x,
+                                          r->mesh_area_min_y, r->mesh_area_max_y);
+    }
+};
+
+/// The 2D heatmap shows a round bed's mesh only inside its circle.
+bool heatmap_is_round(const bed_mesh_renderer_t* renderer) {
+    return renderer->circular_bed && renderer->has_mesh_bounds &&
+           renderer->mesh_area_max_x > renderer->mesh_area_min_x &&
+           renderer->mesh_area_max_y > renderer->mesh_area_min_y;
+}
+
+} // namespace
+
 /**
  * @brief Render mesh as 2D heatmap with triangle-based color blending
  *
@@ -1072,6 +1064,24 @@ static void render_2d_heatmap_to_buffer(helix::mesh::PixelBuffer& buf,
                              (c1.blue + c2.blue + c3.blue) / 3);
     };
 
+    const bool round = heatmap_is_round(renderer);
+    const HeatmapBedMap map{renderer, l};
+    const helix::RoundBed circle = round ? map.circle() : helix::RoundBed{};
+    auto fill = [&](int x1, int y1, int x2, int y2, int x3, int y3, lv_color_t color) {
+        if (!round) {
+            helix::mesh::fill_triangle_solid(buf, x1, y1, x2, y2, x3, y3, color);
+            return;
+        }
+        const auto poly = helix::clip_to_round_bed(
+            {map.to_mm(x1, y1), map.to_mm(x2, y2), map.to_mm(x3, y3)}, circle);
+        for (size_t i = 1; i + 1 < poly.size(); i++) {
+            const auto [ax, ay] = map.to_px(poly[0]);
+            const auto [bx, by] = map.to_px(poly[i]);
+            const auto [cx, cy] = map.to_px(poly[i + 1]);
+            helix::mesh::fill_triangle_solid(buf, ax, ay, bx, by, cx, cy, color);
+        }
+    };
+
     for (int row = 0; row < l.cells_y; row++) {
         const auto& top = renderer->mesh[static_cast<size_t>(row)];
         const auto& bottom = renderer->mesh[static_cast<size_t>(row + 1)];
@@ -1094,21 +1104,15 @@ static void render_2d_heatmap_to_buffer(helix::mesh::PixelBuffer& buf,
             int x_mid = (x_left + x_right) / 2;
             int y_mid = (y_top + y_bottom) / 2;
 
-            helix::mesh::fill_triangle_solid(buf, x_left, y_top, x_right, y_top, x_mid, y_mid,
-                                             blend(c_tl, c_tr, c_center));
-            helix::mesh::fill_triangle_solid(buf, x_right, y_top, x_right, y_bottom, x_mid, y_mid,
-                                             blend(c_tr, c_br, c_center));
-            helix::mesh::fill_triangle_solid(buf, x_right, y_bottom, x_left, y_bottom, x_mid, y_mid,
-                                             blend(c_br, c_bl, c_center));
-            helix::mesh::fill_triangle_solid(buf, x_left, y_bottom, x_left, y_top, x_mid, y_mid,
-                                             blend(c_bl, c_tl, c_center));
+            fill(x_left, y_top, x_right, y_top, x_mid, y_mid, blend(c_tl, c_tr, c_center));
+            fill(x_right, y_top, x_right, y_bottom, x_mid, y_mid, blend(c_tr, c_br, c_center));
+            fill(x_right, y_bottom, x_left, y_bottom, x_mid, y_mid, blend(c_br, c_bl, c_center));
+            fill(x_left, y_bottom, x_left, y_top, x_mid, y_mid, blend(c_bl, c_tl, c_center));
         }
     }
 }
 
-// ============================================================================
 // Public API: Render Mode Control
-// ============================================================================
 
 void bed_mesh_renderer_set_render_mode(bed_mesh_renderer_t* renderer, BedMeshRenderMode mode) {
     if (!renderer)
@@ -1158,7 +1162,6 @@ void bed_mesh_renderer_evaluate_render_mode(bed_mesh_renderer_t* renderer) {
     spdlog::debug("[Bed Mesh Renderer] Evaluating render mode: {} FPS samples, avg={:.1f} FPS",
                   renderer->fps_sample_count, calculate_average_fps(renderer));
 
-    // Check if we have enough samples and FPS is below threshold
     if (is_fps_below_threshold(renderer, BED_MESH_FPS_THRESHOLD)) {
         if (!renderer->using_2d_fallback) {
             renderer->using_2d_fallback = true;
@@ -1169,9 +1172,7 @@ void bed_mesh_renderer_evaluate_render_mode(bed_mesh_renderer_t* renderer) {
     // Note: We don't auto-upgrade back to 3D (user must explicitly request via settings)
 }
 
-// ============================================================================
 // Public API: Touch Handling for 2D Mode
-// ============================================================================
 
 bool bed_mesh_renderer_handle_touch(bed_mesh_renderer_t* renderer, int touch_x, int touch_y,
                                     const helix::mesh::HeatmapLayout& l) {
@@ -1183,7 +1184,6 @@ bool bed_mesh_renderer_handle_touch(bed_mesh_renderer_t* renderer, int touch_x, 
         return false;
     }
 
-    // Convert touch to cell coordinates
     int col = (touch_x - l.grid_x) / l.cell_w;
     int row = (touch_y - l.grid_y) / l.cell_h;
 
@@ -1194,7 +1194,17 @@ bool bed_mesh_renderer_handle_touch(bed_mesh_renderer_t* renderer, int touch_x, 
         return false;
     }
 
-    // Store touched cell info
+    // A round bed has no reading outside its circle.
+    if (heatmap_is_round(renderer)) {
+        const HeatmapBedMap map{renderer, l};
+        const auto p = map.to_mm(touch_x, touch_y);
+        const auto c = map.circle();
+        if (std::hypot(p.x - c.cx, p.y - c.cy) > c.r) {
+            renderer->touch_valid = false;
+            return false;
+        }
+    }
+
     // Cell (row, col) has its top-left corner at mesh point (row, col),
     // so cell indices directly map to mesh array indices for the corner Z value
     renderer->touched_row = row;
@@ -1212,9 +1222,7 @@ void bed_mesh_renderer_clear_touch(bed_mesh_renderer_t* renderer) {
     renderer->touch_valid = false;
 }
 
-// ============================================================================
 // Public API: Zero Reference Plane
-// ============================================================================
 
 void bed_mesh_renderer_set_zero_plane_visible(bed_mesh_renderer_t* renderer, bool visible) {
     if (!renderer)

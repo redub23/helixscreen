@@ -6,26 +6,26 @@
  * @brief PowerPanel must not touch its widget tree after that tree is deleted
  *
  * PowerPanel caches raw pointers into a widget tree whose lifetime it does not
- * own, and both of its rebuild producers (populate_device_list() from the
- * get_power_devices reply, handle_chip_clicked() from a chip tap) hand the
- * rebuild to the UpdateQueue. AsyncLifetimeGuard guards `this`; nothing guarded
- * the tree. Deleting the tree between "queued" and "drained" left every cached
- * pointer dangling and the null checks satisfied, so the deferred rebuild ran
- * safe_clean_children() and create_led_chip() on freed memory (#776 family).
+ * own, and populate_device_list() (the get_power_devices reply) hands the chip
+ * rebuild to the UpdateQueue; a chip tap only republishes the chips' subjects. AsyncLifetimeGuard
+ * guards `this`; nothing guarded the tree. Deleting the tree between "queued" and "drained" left
+ * every cached pointer dangling and the null checks satisfied, so the deferred rebuild ran
+ * safe_clean_children() and the chip creation on freed memory (#776 family).
  *
  * These tests reproduce that ordering directly: populate, delete the tree, then
  * drain.
  */
 
 #include "ui_panel_power.h"
-#include "ui_update_queue.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/power_panel_test_access.h"
+#include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl/lvgl.h"
 #include "moonraker_types.h"
 #include "printer_state.h"
+#include "theme_manager.h"
 
 #include <memory>
 #include <vector>
@@ -68,7 +68,6 @@ class PowerPanelTeardownFixture : public LVGLUITestFixture {
         // would pass for the wrong reason (null pointers are already safe).
         REQUIRE(PowerPanelTestAccess::chip_container(*panel_) != nullptr);
         REQUIRE(PowerPanelTestAccess::device_list_container(*panel_) != nullptr);
-        REQUIRE(PowerPanelTestAccess::empty_state_container(*panel_) != nullptr);
     }
 
     ~PowerPanelTeardownFixture() override {
@@ -126,7 +125,6 @@ TEST_CASE_METHOD(PowerPanelTeardownFixture,
 
     CHECK(PowerPanelTestAccess::chip_container(panel()) == nullptr);
     CHECK(PowerPanelTestAccess::device_list_container(panel()) == nullptr);
-    CHECK(PowerPanelTestAccess::empty_state_container(panel()) == nullptr);
     CHECK(PowerPanelTestAccess::cached_overlay(panel()) == nullptr);
     CHECK(PowerPanelTestAccess::device_row_count(panel()) == 0);
 }
@@ -140,9 +138,9 @@ TEST_CASE_METHOD(PowerPanelTeardownFixture,
     // Tree dies while the rebuild is still sitting in the queue.
     delete_widget_tree();
 
-    // Pre-fix this drain ran populate_device_chips_impl() on the freed
+    // Unguarded, this drain would run populate_device_chips_impl() on the freed
     // container: safe_clean_children() -> lv_obj_update_layout(), then
-    // create_led_chip() -> lv_button_create() -> lv_obj_get_screen(). SIGSEGV.
+    // lv_xml_create() of each chip -> lv_obj_get_screen(). SIGSEGV.
     UpdateQueue::instance().drain();
 
     CHECK(PowerPanelTestAccess::chip_container(panel()) == nullptr);
@@ -154,7 +152,7 @@ TEST_CASE_METHOD(PowerPanelTeardownFixture,
     PowerPanelTestAccess::populate_device_list(panel(), sample_devices());
     UpdateQueue::instance().drain(); // settle the initial build
 
-    // The second producer: a chip tap re-queues the rebuild.
+    // A chip tap after the tree is built, then the tree dies before the drain.
     PowerPanelTestAccess::handle_chip_clicked(panel(), "led_strip");
 
     delete_widget_tree();
@@ -164,12 +162,36 @@ TEST_CASE_METHOD(PowerPanelTeardownFixture,
 }
 
 TEST_CASE_METHOD(PowerPanelTeardownFixture,
+                 "A power device chip tap toggles that chip's light in place",
+                 "[power][choice_chip]") {
+    PowerPanelTestAccess::populate_device_list(panel(), sample_devices());
+    UpdateQueue::instance().drain();
+
+    lv_obj_t* container = PowerPanelTestAccess::chip_container(panel());
+    REQUIRE(lv_obj_get_child_count(container) == 3);
+    lv_obj_t* chip = lv_obj_get_child(container, 1); // led_strip
+    const lv_color_t primary = theme_manager_get_color("primary");
+    auto lit = [&] { return lv_color_eq(lv_obj_get_style_bg_color(chip, LV_PART_MAIN), primary); };
+
+    const bool before = lit();
+    PowerPanelTestAccess::handle_chip_clicked(panel(), "led_strip");
+    UpdateQueue::instance().drain();
+    // The same chip, not a rebuilt one, follows its subject.
+    REQUIRE(lv_obj_get_child(container, 1) == chip);
+    CHECK(lit() != before);
+
+    PowerPanelTestAccess::handle_chip_clicked(panel(), "led_strip");
+    UpdateQueue::instance().drain();
+    CHECK(lit() == before);
+}
+
+TEST_CASE_METHOD(PowerPanelTeardownFixture,
                  "PowerPanel device-list reply after teardown is a no-op",
                  "[power][teardown][uaf]") {
     delete_widget_tree();
 
     // populate_device_list() is what the get_power_devices reply defers to. It
-    // dereferences device_list_container_/empty_state_container_ and runs
+    // dereferences device_list_container_ and runs
     // clear_device_list() over device_rows_ — all stale after the delete.
     PowerPanelTestAccess::populate_device_list(panel(), sample_devices());
     UpdateQueue::instance().drain();
@@ -284,4 +306,21 @@ TEST_CASE_METHOD(PowerPanelTeardownFixture,
     delete_widget_tree();
     process_lvgl(50);
     SUCCEED("widget tree torn down after the panel without touching freed memory");
+}
+
+TEST_CASE_METHOD(PowerPanelTeardownFixture,
+                 "A rebuilt PowerPanel tree shows no empty state until its fetch answers",
+                 "[power][teardown]") {
+    // The last tree heard "no devices".
+    lv_subject_t* has_devices = lv_xml_get_subject(nullptr, "power_has_devices");
+    REQUIRE(has_devices != nullptr);
+    lv_subject_set_int(has_devices, 0);
+    REQUIRE_FALSE(lv_obj_is_hidden(lv_obj_find_by_name(root(), "empty_state")));
+    delete_widget_tree();
+
+    auto* rebuilt = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "power_panel", nullptr));
+    REQUIRE(rebuilt != nullptr);
+    panel().setup(rebuilt, test_screen());
+    CHECK(lv_obj_is_hidden(lv_obj_find_by_name(rebuilt, "empty_state")));
+    destroy_panel();
 }

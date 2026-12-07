@@ -1,0 +1,46 @@
+dependencies:
+  espressif/esp_lcd_touch:
+    component_hash: 3f85a7d95af876f1a6ecca8eb90a81614890d0f03a038390804e5a77e2caf862
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4.2'
+    source:
+      registry_url: https://components.espressif.com
+      type: service
+    version: 1.2.1
+  espressif/esp_lcd_touch_gt911:
+    component_hash: 737bdf29e0823eacf041381e81db2aaf5d378f3b5417df7f415f83319e3e790b
+    dependencies:
+    - name: espressif/esp_lcd_touch
+      registry_url: https://components.espressif.com
+      require: public
+      version: ^1.2.0
+    - name: idf
+      require: private
+      version: '>=5.2'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.2.1
+  idf:
+    source:
+      type: idf
+    version: 5.5.5
+  jkent/frogfs:
+    component_hash: 8ab64be64b00eabe8afaa2bdb6ab0229be4ece83f549b3deed56c32ce26b2fd5
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 5.5.1
+direct_dependencies:
+- espressif/esp_lcd_touch_gt911
+- idf
+- jkent/frogfs
+manifest_hash: 98fe08a3a7f6e9db9cd8b01bf59590dc1bedcd43c3943accbaa8c140bb26c899
+target: esp32s3
+version: 2.0.0

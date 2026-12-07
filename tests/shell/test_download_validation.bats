@@ -25,6 +25,7 @@ source_installer_modules() {
 
 setup() {
     source tests/shell/helpers.bash
+    skip_line_tracking
     export GITHUB_REPO="prestonbrown/helixscreen"
 
     source_installer_modules
@@ -246,6 +247,91 @@ MOCK
 
     run download_file "http://example.com/test" "$BATS_TEST_TMPDIR/nonexistent/dir/test.tar.gz"
     [ "$status" -ne 0 ]
+}
+
+# A curl stand-in shaped like libhv's example client, which Creality K1 firmware
+# ships as /usr/bin/curl: it answers --version with "curl version 1.0.0" and
+# rejects the flags the installer passes. Records every non-version call.
+make_libhv_curl_bin() {
+    local bin="$BATS_TEST_TMPDIR/libhv_curl_bin"
+    mkdir -p "$bin"
+    cat > "$bin/curl" << MOCK
+#!/bin/sh
+case "\$1" in
+    --version|-V) echo "curl version 1.0.0"; exit 0 ;;
+esac
+echo "\$*" >> "$BATS_TEST_TMPDIR/libhv_curl_calls"
+case "\$1" in
+    -*) echo "curl: invalid option -- '\${1#-}'" >&2; exit 1 ;;
+esac
+exit 0
+MOCK
+    cat > "$bin/wget" << 'MOCK'
+#!/bin/sh
+dest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -O) dest="$2"; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ -n "$dest" ] && echo "wget content" > "$dest"
+exit 0
+MOCK
+    chmod +x "$bin/curl" "$bin/wget"
+    echo "$bin"
+}
+
+@test "_has_real_curl: rejects a libhv-style curl that answers to the name" {
+    local bin
+    bin=$(make_libhv_curl_bin)
+    run env PATH="$bin:/usr/bin:/bin" /bin/bash -c "
+        source tests/shell/helpers.bash
+        unset _HELIX_RELEASE_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED _PY_BIN _PY_PROBED _REAL_CURL
+        source scripts/lib/installer/common.sh
+        source scripts/lib/installer/host_profile.sh
+        source scripts/lib/installer/release.sh
+        _has_real_curl
+    "
+    [ "$status" -ne 0 ]
+}
+
+@test "_has_real_curl: accepts curl proper" {
+    local bin="$BATS_TEST_TMPDIR/real_curl_bin"
+    mkdir -p "$bin"
+    cat > "$bin/curl" << 'MOCK'
+#!/bin/sh
+for a in "$@"; do
+    [ "$a" = "--version" ] && { echo "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0"; echo "Protocols: http https"; exit 0; }
+done
+exit 2
+MOCK
+    chmod +x "$bin/curl"
+    run env PATH="$bin:/usr/bin:/bin" /bin/bash -c "
+        source tests/shell/helpers.bash
+        unset _HELIX_RELEASE_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED _PY_BIN _PY_PROBED _REAL_CURL
+        source scripts/lib/installer/common.sh
+        source scripts/lib/installer/host_profile.sh
+        source scripts/lib/installer/release.sh
+        _has_real_curl
+    "
+    [ "$status" -eq 0 ]
+}
+
+@test "download_file: a libhv-style curl falls through to wget" {
+    local bin
+    bin=$(make_libhv_curl_bin)
+    run env PATH="$bin:/usr/bin:/bin" /bin/bash -c "
+        source tests/shell/helpers.bash
+        unset _HELIX_RELEASE_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED _PY_BIN _PY_PROBED _REAL_CURL
+        source scripts/lib/installer/common.sh
+        source scripts/lib/installer/host_profile.sh
+        source scripts/lib/installer/release.sh
+        download_file 'http://example.com/test' '$TMP_DIR/libhv_curl_test.tar.gz'
+    "
+    [ "$status" -eq 0 ]
+    grep -q "wget content" "$TMP_DIR/libhv_curl_test.tar.gz"
+    [ ! -e "$BATS_TEST_TMPDIR/libhv_curl_calls" ]
 }
 
 @test "download_file: uses wget when curl not in PATH" {
@@ -506,7 +592,7 @@ PY
     # (See also the AD5M case below: python present but built without zlib.)
     local bin="$BATS_TEST_TMPDIR/nopy"
     make_fake_unzip "$bin" busybox131
-    for t in dd du cut sed grep head basename; do
+    for t in dd du wc cut sed grep head basename; do
         real=$(command -v "$t" 2>/dev/null) && ln -sf "$real" "$bin/$t"
     done
     ln -sf /bin/sh "$bin/sh"
@@ -543,7 +629,7 @@ PY
     # another, so the check must degrade to the structural probe instead.
     local bin="$BATS_TEST_TMPDIR/nozlib"
     make_fake_unzip "$bin" busybox131
-    for t in dd du cut sed grep head basename; do
+    for t in dd du wc cut sed grep head basename; do
         real=$(command -v "$t" 2>/dev/null) && ln -sf "$real" "$bin/$t"
     done
     ln -sf /bin/sh "$bin/sh"
@@ -588,7 +674,7 @@ MOCK
 @test "validate_archive: errors when neither python nor unzip can validate" {
     local bin="$BATS_TEST_TMPDIR/notools"
     mkdir -p "$bin"
-    for t in dd du cut sed grep head basename; do
+    for t in dd du wc cut sed grep head basename; do
         real=$(command -v "$t" 2>/dev/null) && ln -sf "$real" "$bin/$t"
     done
     ln -sf /bin/sh "$bin/sh"
@@ -1065,7 +1151,7 @@ MANIFEST_WITH_HASHES='{
 # --version pinned from another channel is verified against the one listing it.
 _channel_manifests() {
     STABLE_M='{"version": "1.0.3", "assets": {"pi": {"zip_sha256": "aaaa"}}}'
-    BETA_M='{"version": "1.1.0-beta.4", "assets": {"pi": {"zip_sha256": "bbbb"}}}'
+    BETA_M='{"version": "1.1.0-beta.4", "assets": {"pi": {"sha256": "dddd", "zip_sha256": "bbbb"}}}'
     R2_CHANNEL=stable
     _R2_MANIFEST=""
     serve_manifest() {
@@ -1262,7 +1348,7 @@ $unwired"
 }
 
 @test "parse_tarball_version survives a hyphenated platform name" {
-    for plat in snapmaker-u1 android-arm64 android-universal k1-dynamic; do
+    for plat in snapmaker-u1 android-arm64 android-universal x86-desktop; do
         run parse_tarball_version "helixscreen-${plat}-v0.99.118.tar.gz"
         [ "$output" = "v0.99.118" ] || fail "$plat lost its version: [$output]"
     done
@@ -1289,4 +1375,165 @@ $unwired"
 @test "parse_tarball_version prints nothing for the unversioned zip layout" {
     run parse_tarball_version "helixscreen-pi.zip"
     [ -z "$output" ] || fail "expected empty, got [$output]"
+}
+
+# The plain-HTTP mirror (server/dl-worker) serves the release zip and, for
+# releases from before the zip-only ones, the tarball. Asked zip first.
+_record_candidates() {
+    R2_CHANNEL=beta
+    _R2_MANIFEST='{"version": "1.1.0-rc.3", "assets": {"ad5m": {"zip_sha256": "zzzz", "sha256": "cccc"}}}'
+    _R2_MANIFEST_TRANSPORT=http
+    _ensure_manifest() { return 0; }
+    _try_download_candidate() {
+        echo "CANDIDATE $1"
+        case "$1" in
+            "${HTTP_BASE_URL}"/*.zip) : > "$2"; return 0 ;;
+        esac
+        return 1
+    }
+}
+
+@test "download_release: asks the plain-HTTP mirror for the zip before the tarball" {
+    _record_candidates
+    check_https_capability() { return 0; }
+    # A mirror without the zip (an older release) still yields the tarball.
+    _try_download_candidate() {
+        echo "CANDIDATE $1"
+        case "$1" in
+            "${HTTP_BASE_URL}"/*.tar.gz) : > "$2"; return 0 ;;
+        esac
+        return 1
+    }
+
+    run download_release "v1.1.0-rc.3" "ad5m"
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | grep "^CANDIDATE ${HTTP_BASE_URL}")" = \
+      "CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m.zip
+CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m-v1.1.0-rc.3.tar.gz" ]
+}
+
+@test "download_release: a host without HTTPS asks the plain-HTTP zip first" {
+    # BusyBox wget on the AD5M fails every https:// URL ("not an http or ftp
+    # url"), so the CDN and GitHub candidates only cost time and log noise.
+    _record_candidates
+    check_https_capability() { return 1; }
+
+    run download_release "v1.1.0-rc.3" "ad5m"
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | grep '^CANDIDATE ')" = \
+      "CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m.zip" ]
+    lacks "trying GitHub" "$output"
+}
+
+@test "download_release: a failed HTTPS probe still tries the CDN after the mirror" {
+    # The probe tests github.com; a host that cannot reach GitHub may still
+    # reach the CDN, and a version with no published hash needs HTTPS.
+    _record_candidates
+    check_https_capability() { return 1; }
+    _try_download_candidate() {
+        echo "CANDIDATE $1"
+        case "$1" in
+            "${R2_BASE_URL}"/*.zip) : > "$2"; return 0 ;;
+        esac
+        return 1
+    }
+
+    run download_release "v1.1.0-rc.3" "ad5m"
+    [ "$status" -eq 0 ]
+    [ "$(echo "$output" | grep '^CANDIDATE ' | head -1)" = \
+      "CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m.zip" ]
+    contains "from CDN" "$output"
+}
+
+# --- Zip-only releases ----------------------------------------------------
+
+@test "_try_download_candidate: accepts an intact zip when unzip rejects -t (BusyBox 1.31 / K1)" {
+    # Releases ship only zips, so a download check that trips over BusyBox's
+    # missing -t leaves a K1 or AD5M with nothing it can install.
+    local bin="$BATS_TEST_TMPDIR/bb131"
+    make_fake_unzip "$bin" busybox131
+    create_valid_zip "$BATS_TEST_TMPDIR/genuine.zip"
+    export FAKE_BODY="$BATS_TEST_TMPDIR/genuine.zip"
+
+    run env PATH="$bin:$PATH" /bin/bash -c '
+        source tests/shell/helpers.bash
+        unset _HELIX_RELEASE_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED _PY_BIN _PY_PROBED
+        source scripts/lib/installer/common.sh
+        source scripts/lib/installer/host_profile.sh
+        source scripts/lib/installer/release.sh
+        download_file() { cp "$FAKE_BODY" "$2"; }
+        _try_download_candidate "https://cdn.example/x.zip" "$1" https "$(_sha256_file "$FAKE_BODY")"
+    ' _ "$TMP_DIR/dl.zip"
+    [ "$status" -eq 0 ]
+}
+
+@test "_try_download_candidate: rejects a CRC-corrupt zip" {
+    create_crc_corrupt_zip "$BATS_TEST_TMPDIR/crc.zip"
+    download_file() { cp "$BATS_TEST_TMPDIR/crc.zip" "$2"; }
+    run _try_download_candidate "https://cdn.example/x.zip" "$TMP_DIR/dl.zip" https ""
+    [ "$status" -ne 0 ]
+}
+
+@test "download_release: an HTTPS-incapable host gets the zip from the plain-HTTP mirror" {
+    create_valid_zip "$BATS_TEST_TMPDIR/genuine.zip"
+    local sha
+    sha=$(_sha256_file "$BATS_TEST_TMPDIR/genuine.zip")
+    _R2_MANIFEST="{
+        \"version\": \"9.9.9\",
+        \"assets\": {
+            \"ad5m\": {
+                \"url\": \"https://cdn.example/releases/v9.9.9/helixscreen-ad5m.zip\",
+                \"sha256\": \"$sha\",
+                \"zip_url\": \"https://cdn.example/releases/v9.9.9/helixscreen-ad5m.zip\",
+                \"zip_sha256\": \"$sha\"
+            }
+        }
+    }"
+    _R2_MANIFEST_TRANSPORT="http"
+    _ensure_manifest() { return 0; }
+    check_https_capability() { return 1; }
+    download_file() { return 1; }
+    download_file_http() {
+        echo "HTTP GET $1"
+        case "$1" in
+            *.zip) cp "$BATS_TEST_TMPDIR/genuine.zip" "$2" ;;
+            *) return 1 ;;
+        esac
+    }
+
+    run download_release "v9.9.9" "ad5m"
+    [ "$status" -eq 0 ]
+    contains "HTTP GET ${HTTP_BASE_URL}/releases/v9.9.9/helixscreen-ad5m.zip" "$output"
+    contains "via HTTP" "$output"
+    # The zip answered first, so the mirror was never asked for a tarball.
+    lacks ".tar.gz" "$output"
+}
+
+@test "_release_candidates: a zip-only manifest gives the tar.gz candidates no url or hash of the zip" {
+    # The manifest's url/sha256 mirror the zip. Read as a tarball they would
+    # stage the zip under a .tar.gz name and fail gunzip after a full download.
+    _R2_MANIFEST='{"version": "9.9.9", "assets": {"pi": {
+        "url": "https://cdn.example/releases/v9.9.9/helixscreen-pi.zip", "sha256": "zzzz",
+        "zip_url": "https://cdn.example/releases/v9.9.9/helixscreen-pi.zip", "zip_sha256": "zzzz"}}}'
+    _ensure_manifest() { return 0; }
+    local zip_filename tar_filename zip_r2 tar_r2 zip_gh tar_gh zip_http tar_http
+    local zip_sha tar_sha manifest_ok
+    _release_candidates "v9.9.9" "pi"
+    [ "$zip_sha" = "zzzz" ]
+    [ -z "$tar_sha" ] || fail "tar_sha took the zip's hash: $tar_sha"
+    [ "$tar_r2" = "${R2_BASE_URL}/releases/v9.9.9/helixscreen-pi-v9.9.9.tar.gz" ] || fail "tar_r2: $tar_r2"
+    [ "$tar_http" = "${HTTP_BASE_URL}/releases/v9.9.9/helixscreen-pi-v9.9.9.tar.gz" ] || fail "tar_http: $tar_http"
+    [ "$zip_http" = "${HTTP_BASE_URL}/releases/v9.9.9/helixscreen-pi.zip" ] || fail "zip_http: $zip_http"
+}
+
+@test "_release_candidates: a manifest that lists a tarball still hands it its hash" {
+    _R2_MANIFEST='{"version": "9.9.9", "assets": {"pi": {
+        "url": "https://cdn.example/releases/v9.9.9/helixscreen-pi-v9.9.9.tar.gz", "sha256": "tttt",
+        "zip_url": "https://cdn.example/releases/v9.9.9/helixscreen-pi.zip", "zip_sha256": "zzzz"}}}'
+    _ensure_manifest() { return 0; }
+    local zip_filename tar_filename zip_r2 tar_r2 zip_gh tar_gh zip_http tar_http
+    local zip_sha tar_sha manifest_ok
+    _release_candidates "v9.9.9" "pi"
+    [ "$tar_sha" = "tttt" ]
+    [ "$tar_r2" = "https://cdn.example/releases/v9.9.9/helixscreen-pi-v9.9.9.tar.gz" ]
 }

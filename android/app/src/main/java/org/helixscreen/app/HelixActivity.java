@@ -1,10 +1,15 @@
 package org.helixscreen.app;
 
+import android.annotation.TargetApi;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -15,11 +20,24 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.util.Scanner;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+
+import com.google.android.gms.tasks.Tasks;
+import com.google.android.play.core.appupdate.AppUpdateInfo;
+import com.google.android.play.core.appupdate.AppUpdateManager;
+import com.google.android.play.core.appupdate.AppUpdateManagerFactory;
+import com.google.android.play.core.appupdate.AppUpdateOptions;
+import com.google.android.play.core.install.model.AppUpdateType;
+import com.google.android.play.core.install.model.UpdateAvailability;
 
 import org.helixscreen.app.BuildConfig;
 import org.libsdl.app.SDLActivity;
@@ -33,7 +51,7 @@ import org.libsdl.app.SDLActivity;
  *   - API 30+: Uses WindowInsetsController with transient gesture bars.
  *     System edge-swipe reveals translucent bars that auto-fade. Our explicit
  *     show/hide via the custom swipe gesture uses the 3-second auto-hide timer.
- *   - API 28-29: Uses legacy setSystemUiVisibility with non-sticky IMMERSIVE
+ *   - API 24-29: Uses legacy setSystemUiVisibility with non-sticky IMMERSIVE
  *     flags so the hidden state persists across taps.
  *   - Reveal gesture: a swipe that starts within EDGE_ZONE_DP of the bottom
  *     edge and travels upward more than SWIPE_THRESHOLD_DP shows the nav bar.
@@ -92,12 +110,28 @@ public class HelixActivity extends SDLActivity {
     private static volatile boolean sKeepScreenOn = true;
 
     /**
+     * True while a kiosk sleep wants the backlight at its minimum. Static and
+     * re-applied from {@link #onResume} for the same reason as {@link #sKeepScreenOn}.
+     */
+    private static volatile boolean sWindowDim = false;
+
+    /**
+     * Minimum window brightness override that keeps the panel on. 0.0f
+     * (BRIGHTNESS_OVERRIDE_OFF) can switch the backlight off entirely on some
+     * devices, which risks losing touch; a small positive value never does.
+     */
+    private static final float DIM_BRIGHTNESS = 0.01f;
+
+    /**
      * Incremented on every {@link #onResume}. Native code samples this when it
      * releases the screen lock and again while idle: a change means the app was
      * paused and resumed (i.e. the panel powered off and came back), which is the
      * only "wake" signal available when the user never touches our surface.
      */
     private static volatile int sResumeSeq = 0;
+
+    /** Keeps printer traffic on the connected Wi-Fi; see {@link WifiBinder}. */
+    private WifiBinder mWifiBinder;
 
     private final Handler mHideHandler = new Handler(Looper.getMainLooper());
     private final Runnable mHideRunnable = new Runnable() {
@@ -209,7 +243,7 @@ public class HelixActivity extends SDLActivity {
     }
 
     /**
-     * API 28-29: legacy setSystemUiVisibility path.
+     * API 24-29: legacy setSystemUiVisibility path.
      * Uses non-sticky IMMERSIVE so HIDE_NAVIGATION persists across taps.
      */
     @SuppressWarnings("deprecation")
@@ -317,7 +351,9 @@ public class HelixActivity extends SDLActivity {
      * bottom swipe, etc. Our own touch handler doesn't see these because
      * the system consumes the gesture. Without this hook, mNavBarVisible
      * stays out of sync and the 3-second auto-hide timer is never scheduled.
+     * API 30+ only: onAttachedToWindow() is the one caller and checks it.
      */
+    @TargetApi(30)
     private void installNavbarInsetListener() {
         getWindow().getDecorView().setOnApplyWindowInsetsListener((v, insets) -> {
             boolean navVisibleNow =
@@ -371,6 +407,24 @@ public class HelixActivity extends SDLActivity {
     }
 
     @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        // A dim left by a native exit that skipped its wake must not return on this launch.
+        sWindowDim = false;
+        mWifiBinder = new WifiBinder(this);
+        mWifiBinder.start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mWifiBinder != null) {
+            mWifiBinder.stop();
+            mWifiBinder = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         // A resume means the panel is on again — the signal native code uses to
@@ -379,6 +433,7 @@ public class HelixActivity extends SDLActivity {
         // Android may have recreated the window with default flags, so re-apply
         // the desired keep-screen-on state. We are already on the UI thread here.
         applyKeepScreenOn();
+        applyWindowDim();
         // SDL's COMMAND_CHANGE_WINDOW_STYLE handler applies immersive-sticky
         // flags asynchronously on the main thread during startup.  Post our
         // reapply to run after those messages drain so we win the race.
@@ -408,7 +463,7 @@ public class HelixActivity extends SDLActivity {
     }
 
     /**
-     * Legacy visibility change listener for API 28-29.
+     * Legacy visibility change listener for API 24-29.
      * On API 30+ the WindowInsetsController manages bar state directly, so
      * this callback fires but we rely on our own mNavBarVisible tracking.
      */
@@ -496,6 +551,53 @@ public class HelixActivity extends SDLActivity {
     }
 
     /**
+     * True when kiosk mode is on: the KioskHome alias is enabled. Cheap enough to
+     * read at every sleep entry.
+     */
+    public static boolean isKioskMode() {
+        final android.content.Context ctx = SDLActivity.getContext();
+        if (ctx == null) return false;
+        try {
+            return ctx.getPackageManager().getComponentEnabledSetting(
+                    new android.content.ComponentName(ctx, "org.helixscreen.app.KioskHome"))
+                    == PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+        } catch (RuntimeException e) {
+            Log.w("HelixScreen", "isKioskMode failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * Drop the window brightness override to its minimum (true) or restore the
+     * system brightness (false). Used by kiosk sleep, where the panel stays on so
+     * touch keeps working.
+     */
+    public static void setWindowDim(final boolean dim) {
+        sWindowDim = dim;
+
+        final android.content.Context ctx = SDLActivity.getContext();
+        if (!(ctx instanceof HelixActivity)) return;
+        final HelixActivity helix = (HelixActivity) ctx;
+        helix.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                helix.applyWindowDim();
+            }
+        });
+    }
+
+    /** Push {@link #sWindowDim} onto the window. UI thread only. */
+    private void applyWindowDim() {
+        Window window = getWindow();
+        if (window == null) return;
+        WindowManager.LayoutParams lp = window.getAttributes();
+        lp.screenBrightness = sWindowDim
+                ? DIM_BRIGHTNESS
+                : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+        window.setAttributes(lp);
+    }
+
+    /**
      * Number of times {@link #onResume} has run. Read from native code to detect a
      * pause/resume cycle without a touch event. See {@link #sResumeSeq}.
      */
@@ -572,6 +674,101 @@ public class HelixActivity extends SDLActivity {
     }
 
     // =========================================================================
+    // JNI Play update bridge, called from native update checker and About panel
+    // =========================================================================
+
+    private static final int PLAY_UPDATE_REQUEST_CODE = 0x4855;
+
+    /** True when Play reports an update this install can take now. */
+    private static boolean playOffersUpdate(AppUpdateInfo info) {
+        int availability = info.updateAvailability();
+        return availability == UpdateAvailability.UPDATE_AVAILABLE
+                || availability == UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS;
+    }
+
+    /**
+     * Ask Google Play whether it will serve this device an update. Blocks for up
+     * to timeoutSec, so native code calls it from its update-checker worker
+     * thread; Tasks.await refuses to run on the main thread.
+     *
+     * @return the available versionCode, 0 when Play has no update for this
+     *         device, or -1 when Play could not be asked
+     */
+    public static long queryPlayUpdate(int timeoutSec) {
+        try {
+            Context ctx = SDLActivity.getContext();
+            if (ctx == null) {
+                Log.i("HelixPlayUpdate", "No context for the Play query");
+                return -1;
+            }
+            AppUpdateManager manager = AppUpdateManagerFactory.create(ctx);
+            AppUpdateInfo info =
+                    Tasks.await(manager.getAppUpdateInfo(), timeoutSec, TimeUnit.SECONDS);
+            Log.i("HelixPlayUpdate", "Play availability " + info.updateAvailability()
+                    + ", versionCode " + info.availableVersionCode());
+            return playOffersUpdate(info) ? info.availableVersionCode() : 0;
+        } catch (Exception e) {
+            Log.i("HelixPlayUpdate", "Play query failed: " + errorText(e));
+            return -1;
+        }
+    }
+
+    /**
+     * Start Play's immediate in-app update flow. Play runs the download, install
+     * and restart in its own full-screen UI, so nothing here has to track
+     * progress or finish the install. When Play cannot start the flow, the Play
+     * listing opens instead (marketUrl, or webUrl when no app handles it).
+     *
+     * @return false when there is no activity to start anything from
+     */
+    public static boolean startPlayUpdate(final String marketUrl, final String webUrl) {
+        final Context ctx = SDLActivity.getContext();
+        if (!(ctx instanceof HelixActivity)) return false;
+        final HelixActivity helix = (HelixActivity) ctx;
+        helix.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                final AppUpdateManager manager = AppUpdateManagerFactory.create(helix);
+                manager.getAppUpdateInfo()
+                        .addOnSuccessListener(info -> {
+                            try {
+                                if (playOffersUpdate(info)
+                                        && info.isUpdateTypeAllowed(AppUpdateType.IMMEDIATE)
+                                        && manager.startUpdateFlowForResult(info, helix,
+                                                AppUpdateOptions.defaultOptions(
+                                                        AppUpdateType.IMMEDIATE),
+                                                PLAY_UPDATE_REQUEST_CODE)) {
+                                    return;
+                                }
+                                Log.i("HelixPlayUpdate", "Play update flow unavailable"
+                                        + " (availability " + info.updateAvailability() + ")");
+                            } catch (Exception e) {
+                                Log.i("HelixPlayUpdate", "Play update flow failed: " + errorText(e));
+                            }
+                            openPlayListing(helix, marketUrl, webUrl);
+                        })
+                        .addOnFailureListener(e -> {
+                            Log.i("HelixPlayUpdate", "Play query failed: " + errorText(e));
+                            openPlayListing(helix, marketUrl, webUrl);
+                        });
+            }
+        });
+        return true;
+    }
+
+    private static void openPlayListing(Context ctx, String marketUrl, String webUrl) {
+        try {
+            ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(marketUrl)));
+        } catch (ActivityNotFoundException e) {
+            try {
+                ctx.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(webUrl)));
+            } catch (ActivityNotFoundException e2) {
+                Log.w("HelixPlayUpdate", "No app opens the Play listing");
+            }
+        }
+    }
+
+    // =========================================================================
     // JNI HTTPS bridge — called from native crash reporter
     // =========================================================================
 
@@ -595,11 +792,16 @@ public class HelixActivity extends SDLActivity {
      * indistinguishable from having no network at all. Every body-read failure
      * is absorbed here and reported as an empty body, leaving the status intact.
      *
-     * @param conn    Connection whose response has already been read
-     * @param status  Status code from conn.getResponseCode()
-     * @return        Response body, or "" when there is none to read
+     * @param conn      Connection whose response has already been read
+     * @param status    Status code from conn.getResponseCode()
+     * @param maxBytes  Largest body read
+     * @return          Response body, "" when there is none to read, or null when
+     *                  its Content-Length or its bytes pass maxBytes
      */
-    private static String readResponseBody(HttpURLConnection conn, int status) {
+    private static String readResponseBody(HttpURLConnection conn, int status, int maxBytes) {
+        if (conn.getContentLengthLong() > maxBytes) {
+            return null;
+        }
         InputStream in = null;
         try {
             in = (status >= 200 && status < 400) ? conn.getInputStream() : conn.getErrorStream();
@@ -609,9 +811,17 @@ public class HelixActivity extends SDLActivity {
         if (in == null) {
             return "";
         }
-        try (Scanner s = new Scanner(in, "UTF-8")) {
-            s.useDelimiter("\\A");
-            return s.hasNext() ? s.next() : "";
+        try (InputStream body = in) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] chunk = new byte[16384];
+            int n;
+            while ((n = body.read(chunk)) != -1) {
+                if (n > maxBytes - out.size()) {
+                    return null;
+                }
+                out.write(chunk, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
         } catch (Exception e) {
             Log.w("HelixHTTPS", "response body read failed: " + e.getMessage());
             return "";
@@ -626,10 +836,13 @@ public class HelixActivity extends SDLActivity {
      * @param userAgent   User-Agent header value
      * @param accept      Accept header value (may be empty)
      * @param timeoutSec  Connection + read timeout in seconds
+     * @param maxBytes    Largest body read; a larger one, declared or received, fails
      * @return            "STATUS_CODE\nRESPONSE_BODY" on success,
-     *                    "0\nERROR_MESSAGE" on failure
+     *                    "0\nERROR_MESSAGE" on failure,
+     *                    "-1\nERROR_MESSAGE" for a body over maxBytes
      */
-    public static String httpsGet(String url, String userAgent, String accept, int timeoutSec) {
+    public static String httpsGet(String url, String userAgent, String accept, int timeoutSec,
+                                  int maxBytes) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
@@ -642,11 +855,83 @@ public class HelixActivity extends SDLActivity {
             }
 
             int status = conn.getResponseCode();
-            return status + "\n" + readResponseBody(conn, status);
+            String body = readResponseBody(conn, status, maxBytes);
+            if (body == null) {
+                Log.w("HelixHTTPS", "GET body over " + maxBytes + " bytes");
+                return "-1\nresponse body over " + maxBytes + " bytes";
+            }
+            return status + "\n" + body;
         } catch (Exception e) {
             Log.w("HelixHTTPS", "GET failed: " + errorText(e));
             return "0\n" + errorText(e);
         } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** Aborts a request at its deadline by disconnecting it from outside. */
+    private static final ScheduledExecutorService HTTP_DEADLINES =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "HelixHttpDeadline");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * HTTP(S) GET returning the raw response bytes, for binary bodies such as a
+     * camera snapshot JPEG that cannot round-trip through a Java String.
+     *
+     * timeoutSec bounds the whole request. Connect and read timeouts apply per
+     * phase and per read, so a disconnect scheduled at the deadline also stops a
+     * slow handshake or a server trickling bytes.
+     *
+     * @return The body of a 2xx response no larger than maxBytes, or null on any
+     *         other status, an oversized body, the deadline, or a failure
+     */
+    public static byte[] httpsGetBytes(String url, String userAgent, int timeoutSec,
+                                       int maxBytes) {
+        final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSec);
+        HttpURLConnection conn = null;
+        ScheduledFuture<?> abort = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            abort = HTTP_DEADLINES.schedule(conn::disconnect, timeoutSec, TimeUnit.SECONDS);
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(timeoutSec * 1000);
+            conn.setReadTimeout(timeoutSec * 1000);
+            conn.setRequestProperty("User-Agent", userAgent);
+
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                Log.w("HelixHTTPS", "GET bytes answered " + status);
+                return null;
+            }
+            if (conn.getContentLengthLong() > maxBytes) {
+                Log.w("HelixHTTPS", "GET bytes body over " + maxBytes + " bytes");
+                return null;
+            }
+            try (InputStream in = conn.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] chunk = new byte[16384];
+                int n;
+                while ((n = in.read(chunk)) != -1) {
+                    if (out.size() + n > maxBytes) {
+                        Log.w("HelixHTTPS", "GET bytes body over " + maxBytes + " bytes");
+                        return null;
+                    }
+                    if (System.nanoTime() > deadline) {
+                        Log.w("HelixHTTPS", "GET bytes passed its " + timeoutSec + "s deadline");
+                        return null;
+                    }
+                    out.write(chunk, 0, n);
+                }
+                return out.toByteArray();
+            }
+        } catch (Exception | OutOfMemoryError e) {
+            Log.w("HelixHTTPS", "GET bytes failed: " + e);
+            return null;
+        } finally {
+            if (abort != null) abort.cancel(false);
             if (conn != null) conn.disconnect();
         }
     }
@@ -677,7 +962,8 @@ public class HelixActivity extends SDLActivity {
                 os.write(body);
             }
             int status = conn.getResponseCode();
-            return status + "\n" + readResponseBody(conn, status);
+            String reply = readResponseBody(conn, status, Integer.MAX_VALUE);
+            return status + "\n" + (reply == null ? "" : reply);
         } catch (Exception e) {
             Log.w("HelixHTTPS", "POST binary failed: " + errorText(e));
             return "0\n" + errorText(e);

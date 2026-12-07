@@ -4,6 +4,10 @@
 #include "subject_initializer.h"
 
 #include "ui_bed_drying_modal.h"
+#include "ui_calibration_hub_overlay.h"
+#include "ui_calibration_routine_overlay.h"
+#include "ui_calibration_run_overlay.h"
+#include "ui_chamber_air_notices.h"
 #include "ui_component_keypad.h"
 #include "ui_emergency_stop.h"
 #include "ui_error_reporting.h"
@@ -18,6 +22,7 @@
 #include "ui_panel_advanced.h"
 #include "ui_panel_bed_mesh.h"
 #include "ui_panel_belt_tension.h"
+#include "ui_panel_calibration_pa.h"
 #include "ui_panel_calibration_pid.h"
 #include "ui_panel_calibration_tool_offset.h"
 #include "ui_panel_calibration_zoffset.h"
@@ -29,14 +34,20 @@
 #include "ui_panel_home.h"
 #include "ui_panel_input_shaper.h"
 #include "ui_panel_motion.h"
+#include "ui_panel_motor_ripple.h"
 #include "ui_panel_print_select.h"
 #include "ui_panel_print_status.h"
 #include "ui_panel_screws_tilt.h"
 #include "ui_panel_settings.h"
 #include "ui_panel_spoolman.h"
+#include "ui_print_completion_modal.h"
 #include "ui_printer_status_icon.h"
 #include "ui_probe_overlay.h"
-#include "ui_update_queue.h"
+#include "ui_settings_display.h"
+#if !defined(HELIX_PLATFORM_ESP32)
+#include "ui_settings_firmware_update.h"
+#endif
+#include "ui_stepper_resonance_cal_modal.h"
 #include "ui_wizard.h"
 
 #include "abort_manager.h"
@@ -44,28 +55,53 @@
 #include "ams_state.h"
 #include "app_globals.h"
 #include "bed_drying_controller.h"
+#include "bed_mesh_state.h"
+#include "chamber_stall_prompt.h"
+#include "cold_pull_runner.h"
+#if !defined(HELIX_PLATFORM_ESP32)
+#include "tip_forming_runner.h"
+#endif
+#include "core/update_queue.h"
+#include "filament_accounting_controller.h"
 #include "filament_catalog.h"
 #include "filament_database.h"
+#include "filament_op_heater.h"
 #include "filament_variants.h"
+#include "led/ui_led_control_overlay.h"
 #include "lock_manager.h"
 #include "lvgl/lvgl.h"
 #include "material_settings_manager.h"
+#include "material_z_offset_state.h"
 #include "panel_widget_manager.h"
 #include "plr_offer_controller.h"
+#include "plugin_status_refresh.h"
+#include "post_op_cooldown_manager.h"
 #include "preset_materials.h"
 #include "print_completion.h"
 #include "print_control_buttons.h"
+#include "print_photos_controller.h"
 #include "print_start_navigation.h"
+#include "printer_image_manager.h"
 #include "printer_state.h"
 #include "runtime_config.h"
-#include "sensor_managers.h"
+#include "sensor_manager.h"
 #include "settings_manager.h"
 #include "spoolman_manager.h"
 #include "standard_macros.h"
+#include "standing_print_options_controller.h"
+#include "theme_palette_publisher.h"
+#if HELIX_HAS_CAMERA
+#include "camera_frame.h"
+#endif
+#include "ui_overlay_temp_graph.h"
+
 #include "system/telemetry_manager.h"
+#include "target_tool.h"
 #include "temperature_controller.h"
 #include "temperature_service.h"
 #include "timelapse_state.h"
+#include "tool_heads_model.h"
+#include "tool_picker.h"
 #include "tool_state.h"
 #include "usb_manager.h"
 #include "xml_registration.h"
@@ -77,15 +113,56 @@
 #include <memory>
 
 SubjectInitializer::SubjectInitializer() = default;
-SubjectInitializer::~SubjectInitializer() = default;
+// PanelWidgetManager outlives this object, and the next printer's widget subjects read
+// their shared resources before that printer's SubjectInitializer registers its own, so a
+// slot left naming an object freed here is dereferenced on every printer switch.
+SubjectInitializer::~SubjectInitializer() {
+    auto& widgets = helix::PanelWidgetManager::instance();
+    widgets.unregister_shared_resource<helix::IMoonrakerAPI>(m_registered_api);
+    widgets.unregister_shared_resource<TemperatureService>(m_temp_control_panel.get());
+    widgets.unregister_shared_resource<helix::BedDryingController>(m_bed_drying.get());
+    widgets.unregister_shared_resource<helix::TemperatureController>(m_temp_controller.get());
+    widgets.unregister_shared_resource<helix::ui::FilamentOpHeater>(m_filament_op_heater.get());
+    widgets.unregister_shared_resource<helix::ui::ColdPullRunner>(m_cold_pull_runner.get());
+#if !defined(HELIX_PLATFORM_ESP32)
+    widgets.unregister_shared_resource<helix::ui::TipFormRunner>(m_tip_form_runner.get());
+#endif
+}
+
+void SubjectInitializer::before_disconnect() {
+    if (m_cold_pull_runner) {
+        m_cold_pull_runner->before_disconnect();
+    }
+#if !defined(HELIX_PLATFORM_ESP32)
+    if (m_tip_form_runner) {
+        m_tip_form_runner->before_disconnect();
+    }
+#endif
+    if (m_filament_op_heater) {
+        m_filament_op_heater->before_disconnect();
+    }
+    if (auto* pa_panel = helix::lazy_global_if_exists<helix::ui::PACalibrationPanel>()) {
+        pa_panel->before_disconnect();
+    }
+    if (auto* mesh_panel = helix::lazy_global_if_exists<BedMeshPanel>()) {
+        mesh_panel->before_disconnect();
+    }
+    if (auto* zoffset_panel = helix::lazy_global_if_exists<ZOffsetCalibrationPanel>()) {
+        zoffset_panel->before_disconnect();
+    }
+    if (auto* led_overlay = helix::lazy_global_if_exists<helix::led::LedControlOverlay>()) {
+        led_overlay->before_disconnect();
+    }
+    PostOpCooldownManager::instance().flush_before_disconnect();
+}
 
 void SubjectInitializer::init_core_and_state() {
     spdlog::debug("[SubjectInitializer] Initializing core and state subjects...");
 
-    // Phase 1: Core subjects (must be first)
+    // Core subjects: must be first.
     init_core_subjects();
 
-    // Phase 2: PrinterState subjects (panels depend on these)
+    // PrinterState subjects: panels depend on these.
     init_printer_state_subjects();
 
     // Settings subjects next: panels built from here on observe the language
@@ -109,15 +186,20 @@ void SubjectInitializer::init_core_and_state() {
     // warm_orca_tables() above — see FILAMENT_MANAGEMENT.md § "User overlay format".
     filament::merge_user_orca_overrides(helix::printer::FilamentCatalog::load_user_orca_type_map());
 
-    // Phase 3: AMS and filament sensor subjects
     init_ams_subjects();
 
     // Z-offset save availability. Derived from PrinterState's strategy and
     // machine-wide offset plus ToolState's per-tool dirty flag, so it registers
     // after all three, and before any panel XML binds the name.
+    helix::material_zoffset::MaterialZOffsetState::instance().init_subjects();
     helix::zoffset::init_save_available_subject();
+    helix::zoffset::init_step_index_subject();
 
-    // Phase 4: Navigation subjects — MUST register AFTER PrinterState/AmsState
+    // The active bed mesh's stats, read by BedMeshPanel's XML and the home tile. They
+    // exist from here, so neither depends on the panel having been opened.
+    helix::BedMeshState::instance().init_subjects();
+
+    // Navigation subjects: MUST register AFTER PrinterState/AmsState
     // so that in reverse deinit order, NavigationManager cleans up its observers
     // on PrinterState subjects BEFORE PrinterState deinits those subjects.
     NavigationManager::instance().init();
@@ -125,25 +207,23 @@ void SubjectInitializer::init_core_and_state() {
     spdlog::debug("[SubjectInitializer] Core and state subjects initialized");
 }
 
-void SubjectInitializer::init_panels(IMoonrakerAPI* api,
+void SubjectInitializer::init_panels(helix::IMoonrakerAPI* api,
                                      const RuntimeConfig& /* runtime_config */) {
     spdlog::debug("[SubjectInitializer] Initializing panel subjects (api={})...",
                   api ? "valid" : "nullptr");
 
-    // Phase 4: Panel subjects
     init_panel_subjects(api);
 }
 
-void SubjectInitializer::init_post(const RuntimeConfig& runtime_config) {
+void SubjectInitializer::init_post(helix::IMoonrakerAPI* api, const RuntimeConfig& runtime_config) {
     spdlog::debug("[SubjectInitializer] Initializing post-panel subjects...");
 
-    // Phase 5: Observers (depend on subjects being ready)
-    init_observers();
+    // Observers depend on the subjects being ready.
+    init_observers(api);
 
-    // Phase 6: Utility subjects
     init_utility_subjects();
 
-    // Phase 7: USB manager (needs notification system)
+    // The USB manager needs the notification system.
     init_usb_manager(runtime_config);
 
     m_initialized = true;
@@ -156,6 +236,8 @@ void SubjectInitializer::init_core_subjects() {
     PrinterStatusIcon::instance().init_subjects();  // Printer icon state
     helix::ui::notification_init_subjects();        // Notification badge subjects
     helix::LockManager::instance().init_subjects(); // Lock screen pin_set subject
+    // HomePanel observes it from its constructor, which runs in init_panels().
+    helix::PrinterImageManager::instance().init_subjects();
 
     // Quick-preset material name/temperature subjects. MUST be here in core
     // init: the filament panel, the three temp panels and the temp graph
@@ -193,6 +275,15 @@ void SubjectInitializer::init_ams_subjects() {
     // Note: In mock mode, init_subjects() also creates the mock backend internally
     helix::AmsState::instance().init_subjects(true);
 
+    // The target tool every temperature and filament surface aims at, and the
+    // per-head data its tool choosers draw, exist with or without a Home
+    // widget or a panel.
+    helix::ui::TargetTool::instance().attach(get_printer_state());
+    helix::ui::ToolHeadsModel::instance().attach(get_printer_state());
+    helix::ui::ToolPicker::init_subjects();
+    helix::settings::init_screensaver_row_subjects(); // Settings > Display, setup wizard
+    helix::ui::register_heater_row_callbacks();
+
     // Initialize SpoolmanManager AFTER AmsState (it reads slot data from AmsState)
     SpoolmanManager::instance().init_subjects();
 
@@ -202,10 +293,16 @@ void SubjectInitializer::init_ams_subjects() {
 
     // Initialize sensor manager subjects BEFORE panels so XML bindings can work
     // Note: Each manager self-registers cleanup with StaticSubjectRegistry in init_subjects()
-    helix::sensors::for_each_sensor_manager([](auto& m) { m.init_subjects(); });
+    for (auto* m : helix::sensors::sensor_managers()) {
+        m->init_subjects();
+    }
+
+    // The clog meter falls back to a filament motion sensor, whose subjects
+    // exist only from here.
+    helix::AmsState::instance().install_motion_sensor_observer();
 }
 
-void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
+void SubjectInitializer::init_panel_subjects(helix::IMoonrakerAPI* api) {
     spdlog::trace("[SubjectInitializer] Initializing panel subjects");
 
     // Initialize widget-owned subjects before any panel XML is created.
@@ -237,8 +334,8 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     // SpoolmanPanel uses lazy initialization via get_global_spoolman_panel()
     // and is initialized on first access in AdvancedPanel::handle_spoolman_clicked()
 
-    // HistoryDashboardPanel is now lazy-initialized (OverlayBase pattern)
-    // HistoryListPanel is now lazy-initialized by HistoryDashboardPanel (OverlayBase pattern)
+    // HistoryDashboardPanel is lazy-initialized (OverlayBase pattern)
+    // HistoryListPanel is lazy-initialized by HistoryDashboardPanel (OverlayBase pattern)
 
     // Timelapse state (event-driven, not a panel)
     helix::TimelapseState::instance().init_subjects();
@@ -263,7 +360,7 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     init_global_retraction_settings(api);
     get_global_retraction_settings().init_subjects();
 
-    // ConsolePanel is now lazy-initialized by AdvancedPanel (OverlayBase pattern)
+    // ConsolePanel is lazy-initialized by AdvancedPanel (OverlayBase pattern)
 
     // Row handlers for advanced features
     init_screws_tilt_row_handler();
@@ -271,14 +368,21 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     init_belt_tension_row_handler();
     init_zoffset_row_handler();
     helix::ui::init_tool_offset_row_handler();
+    helix::ui::init_stepper_resonance_cal_row_handler();
+    helix::ui::init_calibration_routine_handlers();
+    helix::ui::init_motor_ripple_row_handler();
+    helix::ui::init_calibration_hub_row_handler();
+#if !defined(HELIX_PLATFORM_ESP32)
+    // The guided run drives the calibration panels, none in the ESP32 cut.
+    helix::ui::init_calibration_run_handlers();
+#endif
     init_zoffset_event_callbacks();
     init_probe_row_handler();
+    helix::ui::init_chamber_air_notices();
 
     // Wizard and keypad — cleanup self-registered inside init_subjects()
     ui_wizard_init_subjects();
     ui_keypad_init_subjects();
-
-    // PrinterStatusIcon and StatusBar subjects — cleanup self-registered inside init_subjects()
 
     // Note: PrintSelectPanel registers its own deinit+destroy callback in get_print_select_panel()
     m_print_select_panel = get_print_select_panel(get_printer_state(), api);
@@ -286,7 +390,7 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     if (api)
         m_print_select_panel->set_api(api);
 
-    // Shared print-control buttons own the renamed pause/resume/stop subjects +
+    // Shared print-control buttons own the pause/resume/stop subjects +
     // shared callbacks; register before the print-status panel (and any home
     // widget) XML binds them.
     auto& print_controls = helix::ui::PrintControlButtons::instance();
@@ -312,6 +416,7 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     // (LoadProhibited). Nothing on ESP navigates to them; skip boot init.
     // m_bed_mesh_panel stays nullptr — its getter is never called on ESP.
     m_bed_mesh_panel = &get_global_bed_mesh_panel();
+    m_bed_mesh_panel->set_api(api);
     m_bed_mesh_panel->init_subjects();
 
     // Panel initialization via global instances
@@ -321,10 +426,54 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     get_global_zoffset_cal_panel().init_subjects();
 #endif
 
+    init_temperature_control(api);
+
+    // Inject TemperatureService into dependent panels
+    // (HomePanel widgets get it via PanelWidgetManager::shared_resource<TemperatureService>())
+    get_global_print_status_panel().set_temp_control_panel(m_temp_control_panel.get());
+    get_global_filament_panel().set_temp_control_panel(m_temp_control_panel.get());
+    get_global_pid_cal_panel().set_temp_control_panel(m_temp_control_panel.get());
+
+    // E-Stop overlay — cleanup self-registered inside init_subjects()
+    EmergencyStopOverlay::instance().init_subjects();
+
+    // AbortManager subjects — cleanup self-registered inside init_subjects()
+    helix::AbortManager::instance().init_subjects();
+
+    // ActivePrintMediaManager needs API for thumbnail loading
+    if (api) {
+        helix::get_active_print_media_manager().set_api(api);
+    }
+}
+
+void SubjectInitializer::init_temperature_control(helix::IMoonrakerAPI* api) {
     // TemperatureController (owned by SubjectInitializer — stateless wiring, no subjects)
     m_temp_controller = std::make_unique<helix::TemperatureController>(get_printer_state(), api);
     helix::PanelWidgetManager::instance().register_shared_resource<helix::TemperatureController>(
         m_temp_controller.get());
+
+    // The nozzle heat around every filament op. Here, not on a panel: the
+    // surface that asks (a tile's dialog) is often gone before the nozzle is hot.
+    m_filament_op_heater = std::make_unique<helix::ui::FilamentOpHeater>(
+        get_printer_state(), helix::ui::FilamentOpHeater::Clock{},
+        helix::ui::FilamentOpHeater::config_material_store());
+    helix::PanelWidgetManager::instance().register_shared_resource<helix::ui::FilamentOpHeater>(
+        m_filament_op_heater.get());
+
+    // The guided cold pull: here for the same reason, the overlay can close while
+    // the nozzle is hot.
+    m_cold_pull_runner = std::make_unique<helix::ui::ColdPullRunner>(get_printer_state());
+    m_cold_pull_runner->init_subjects();
+    helix::PanelWidgetManager::instance().register_shared_resource<helix::ui::ColdPullRunner>(
+        m_cold_pull_runner.get());
+    helix::ui::register_cold_pull_flow();
+#if !defined(HELIX_PLATFORM_ESP32)
+    // The tip forming tuner (#2187): here for the same reason, a pass outlives the overlay.
+    m_tip_form_runner = std::make_unique<helix::ui::TipFormRunner>(get_printer_state());
+    m_tip_form_runner->init_subjects();
+    helix::PanelWidgetManager::instance().register_shared_resource<helix::ui::TipFormRunner>(
+        m_tip_form_runner.get());
+#endif
 
     // Drying on the heated bed (prestonbrown/helixscreen#1730). restore() brings
     // back a persisted spools-on-the-bed latch before any panel can move the
@@ -358,36 +507,21 @@ void SubjectInitializer::init_panel_subjects(IMoonrakerAPI* api) {
     m_temp_control_panel->set_controller(m_temp_controller.get());
     m_temp_control_panel->init_subjects();
 
-    // Inject TemperatureService into dependent panels
-    // (HomePanel widgets get it via PanelWidgetManager::shared_resource<TemperatureService>())
-    get_global_controls_panel().set_temp_control_panel(m_temp_control_panel.get());
-    get_global_print_status_panel().set_temp_control_panel(m_temp_control_panel.get());
-    get_global_filament_panel().set_temp_control_panel(m_temp_control_panel.get());
-    get_global_pid_cal_panel().set_temp_control_panel(m_temp_control_panel.get());
-
     // Register shared resources on PanelWidgetManager for self-registered widget factories
     helix::PanelWidgetManager::instance().register_shared_resource<TemperatureService>(
         m_temp_control_panel.get());
     if (api) {
-        helix::PanelWidgetManager::instance().register_shared_resource<IMoonrakerAPI>(api);
-    }
-
-    // E-Stop overlay — cleanup self-registered inside init_subjects()
-    EmergencyStopOverlay::instance().init_subjects();
-
-    // AbortManager subjects — cleanup self-registered inside init_subjects()
-    helix::AbortManager::instance().init_subjects();
-
-    // ActivePrintMediaManager needs API for thumbnail loading
-    if (api) {
-        helix::get_active_print_media_manager().set_api(api);
+        helix::PanelWidgetManager::instance().register_shared_resource<helix::IMoonrakerAPI>(api);
+        m_registered_api = api;
     }
 }
 
-void SubjectInitializer::init_observers() {
+void SubjectInitializer::init_observers(helix::IMoonrakerAPI* api) {
     spdlog::trace("[SubjectInitializer] Initializing observers");
 
-    // Print completion notification observer
+    // Print completion notification observer; the dialog's subjects exist
+    // before any print can end.
+    helix::init_print_completion_subjects();
     m_observers.push_back(helix::init_print_completion_observer());
     m_observers.push_back(helix::init_preparing_exit_observer());
 
@@ -395,13 +529,45 @@ void SubjectInitializer::init_observers() {
     m_observers.push_back(helix::init_print_start_navigation_observer());
 
     // Power-loss-recovery offer controller. Registered unconditionally — the
-    // pure plr_should_offer() self-guards non-Snapmaker printers (pl_env_valid
-    // stays false on every other backend). Owns its own observers; RAII cleanup
-    // on SubjectInitializer teardown.
+    // pure plr_should_offer() self-guards printers without a recovery backend.
+    // Owns its own observers; RAII cleanup on SubjectInitializer teardown.
     m_plr_offer_controller = std::make_unique<helix::ui::PlrOfferController>();
 
+    // A print held by a chamber wait while the chamber heater is not heating
+    // gets a prompt with a way out; a rejection outside a print gets a toast.
+    m_chamber_stall_prompt = std::make_unique<helix::ui::ChamberStallPrompt>();
+
+    // Standing print options: kept in Moonraker for the plugin's print hooks,
+    // and sent by this screen at a foreign job start when the plugin cannot.
+    m_standing_print_options = std::make_unique<helix::StandingPrintOptionsController>(api);
+
+    // The theme palette in Moonraker, for a companion display matching this screen.
+    m_theme_palette_publisher = std::make_unique<helix::ThemePalettePublisher>(api);
+    m_theme_palette_publisher->start();
+
+    // Filament accounting: the spool map the plugin switches the active spool
+    // from, and this screen's switch at a tool change when the plugin cannot.
+    m_filament_accounting = std::make_unique<helix::FilamentAccountingController>();
+
+    // The plugin's feature map, read again at each job start and on the
+    // plugin's word, so every plugin-or-fallback choice reads it current.
+    m_plugin_status_refresh = std::make_unique<helix::PluginStatusRefresh>();
+
+    // Camera photos in history, taken by this screen when the plugin cannot.
+    // A build without a camera has no snapshot to take, so the plugin takes
+    // every photo and there is nothing for a controller here to do.
+#if HELIX_HAS_CAMERA
+    m_print_photos =
+        std::make_unique<helix::PrintPhotosController>(helix::live_camera_sources().fetch);
+#endif
+
     // Print outcome telemetry observer (records anonymous print stats when telemetry enabled)
-    m_observers.push_back(TelemetryManager::instance().init_print_outcome_observer());
+    for (auto& guard : TelemetryManager::instance().init_print_outcome_observer()) {
+        m_observers.push_back(std::move(guard));
+    }
+    for (auto& guard : TelemetryManager::instance().init_filament_op_observer()) {
+        m_observers.push_back(std::move(guard));
+    }
 
     // Panel usage tracking for telemetry
     // Note: Uses raw ObserverGuard rather than observe<int> because there's no
@@ -448,7 +614,7 @@ void SubjectInitializer::init_observers() {
         auto& ps = get_printer_state();
 
         // Connection state observer — safe without mutex because these subjects
-        // are only updated via ui_queue_update() (fires on LVGL/main thread).
+        // are only updated via queue_update() (fires on LVGL/main thread).
         auto* conn_subject = ps.network_state().get_printer_connection_state_subject();
         if (conn_subject) {
             m_observers.push_back(ObserverGuard(
@@ -499,9 +665,9 @@ void SubjectInitializer::init_usb_manager(const RuntimeConfig& runtime_config) {
             (void)drive;
 
             // Suppress toast for drives detected within 3 seconds of startup
-            constexpr auto GRACE_PERIOD = std::chrono::seconds(3);
+            constexpr auto kGracePeriod = std::chrono::seconds(3);
             auto now = std::chrono::steady_clock::now();
-            bool within_grace_period = (now - usb_setup_time) < GRACE_PERIOD;
+            bool within_grace_period = (now - usb_setup_time) < kGracePeriod;
 
             if (event == UsbEvent::DRIVE_INSERTED) {
                 if (!within_grace_period) {
@@ -544,6 +710,16 @@ void SubjectInitializer::init_usb_manager(const RuntimeConfig& runtime_config) {
         }
         // Also provide USB manager to printer image overlay
         helix::settings::get_printer_image_overlay().set_usb_manager(m_usb_manager.get());
+#if !defined(HELIX_PLATFORM_ESP32)
+        helix::settings::get_firmware_update_overlay().set_image_roots(
+            [usb = m_usb_manager.get()]() {
+                std::vector<std::string> roots;
+                for (const auto& drive : usb->get_drives()) {
+                    roots.push_back(drive.mount_path);
+                }
+                return roots;
+            });
+#endif
     } else {
         spdlog::info(
             "[SubjectInitializer] USB Manager not started (not available on this platform)");

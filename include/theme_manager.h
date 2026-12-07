@@ -22,7 +22,7 @@
 #include "theme_loader.h"
 
 // ============================================================================
-// Table-Driven Style System Types (ThemeManager refactor Phase 1)
+// Table-Driven Style System Types
 // ============================================================================
 
 /// Style roles - each represents a semantic style in the theme system.
@@ -98,6 +98,11 @@ struct ThemePalette {
     int shadow_width = 0;
     int shadow_opa = 0;
     int shadow_offset_y = 2;
+    /// Glass appearance: the shared styles carry glass shadows and rims. Set by ThemeManager
+    /// from set_glass(), never by a theme file.
+    bool glass = false;
+    /// Whether this palette is applied in dark mode. Set by ThemeManager; only glass reads it.
+    bool dark = true;
 };
 
 namespace helix {
@@ -201,6 +206,7 @@ struct StyleEntry {
 };
 
 #include <array>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -237,6 +243,14 @@ class ThemeManager {
     /// Toggle between dark and light mode
     void toggle_dark_mode() {
         set_dark_mode(!dark_mode_);
+    }
+
+    /// Turn the glass appearance's style half on or off and re-apply the current palette.
+    /// Survives set_dark_mode(), set_palettes() and previews.
+    void set_glass(bool on);
+
+    bool is_glass() const {
+        return glass_;
     }
 
     /// Set both light and dark palettes (for theme loading)
@@ -281,6 +295,7 @@ class ThemeManager {
     bool initialized_ = false;
     bool dark_mode_ = true;
     bool previewing_ = false;
+    bool glass_ = false;
 
     void register_style_configs();
     void apply_palette(const ThemePalette& palette);
@@ -299,27 +314,14 @@ class ThemeManager {
 // Responsive breakpoints — authoritative definition lives in ui_breakpoint.h
 #include "ui_breakpoint.h"
 
-// Screen size presets for CLI (-s flag) — named to match responsive breakpoints
-#define UI_SCREEN_MICRO_W 480
-#define UI_SCREEN_MICRO_H 272
-#define UI_SCREEN_TINY_W 480
-#define UI_SCREEN_TINY_H 320
-#define UI_SCREEN_SMALL_W 480
-#define UI_SCREEN_SMALL_H 400
-#define UI_SCREEN_MEDIUM_W 800
-#define UI_SCREEN_MEDIUM_H 480
-#define UI_SCREEN_LARGE_W 1024
-#define UI_SCREEN_LARGE_H 600
-#define UI_SCREEN_XLARGE_W 1280
-#define UI_SCREEN_XLARGE_H 720
+// Screen size presets for CLI (-s flag) live with the tiers in core/breakpoint.h.
 
 // Spacing tokens (read with theme_manager_get_spacing()):
 //   space_xxs, space_xs, space_sm, space_md, space_lg, space_xl
 //
 // The values are NOT listed here on purpose. They live in ui_xml/globals.xml as
-// <px name="space_*_<tier>"> and a copy in this header drifts silently: the list
-// that used to sit here named three tiers of the seven that exist, so the value
-// it gave for a 480x272 screen was wrong by more than half.
+// <px name="space_*_<tier>"> and a copy in this header drifts silently, giving
+// wrong values for whichever tiers it misses.
 //
 // Tiers come from breakpoint_for() in include/ui_breakpoint.h - micro, tiny,
 // small, medium, large, xlarge, xxlarge - keyed on the SMALLER screen dimension,
@@ -351,6 +353,20 @@ class ThemeManager {
  */
 void theme_manager_init(lv_display_t* display, bool use_dark_mode);
 
+namespace helix {
+/**
+ * @brief Bring up the subjects the theme publishes, without registering any token
+ *
+ * The theme change generation, ui_breakpoint, ui_breakpoint_v, ui_is_portrait and
+ * ui_is_ultrawide, from @p display's geometry. theme_manager_init() publishes them
+ * this way; code binds them at any time after startup, so a process that has not run
+ * theme_manager_init() (a test case) calls this to have them live.
+ *
+ * @param display LVGL display the layout subjects are derived from
+ */
+void theme_manager_init_subjects(lv_display_t* display);
+} // namespace helix
+
 /**
  * @brief How many times theme_manager_init() performed a full rebuild
  *
@@ -359,6 +375,14 @@ void theme_manager_init(lv_display_t* display, bool use_dark_mode);
  */
 // NAMESPACE_OK: joins the global theme_manager_init/deinit family
 int theme_manager_full_init_count();
+
+/**
+ * @brief Whether theme_manager_init(@p display, @p use_dark_mode) would take its
+ * repeat guard: the theme is initialized for this display, at this size, in this
+ * mode, with its subjects live and a theme applied, so the call would register nothing.
+ */
+// NAMESPACE_OK: joins the global theme_manager_init/deinit family
+bool theme_manager_init_is_current(lv_display_t* display, bool use_dark_mode);
 
 /**
  * @brief Deinitialize the theme subjects, after the XML engine is gone
@@ -395,6 +419,37 @@ void theme_manager_deinit();
  *         (min dimension 272, so "_micro") is a tier of its own.
  */
 const char* theme_manager_get_breakpoint_suffix(int32_t resolution);
+
+/**
+ * @brief Make the XML engine's lengths follow the UI scale.
+ *
+ * Two hooks. Every `<px>` const a component declares (globals.xml's included)
+ * scales as the component registers: a component's consts shadow the scaled
+ * copies the theme registers, so without it they stay at their authored size
+ * while the fonts beside them grow. And every literal length an element or a
+ * `<style>` writes (`width="240"`, `style_pad_all="12"`) scales as it is parsed;
+ * which attributes are lengths is the engine's table (lv_xml_px_scale.h). The
+ * scale is read at each registration and parse; call this once before
+ * globals.xml registers.
+ */
+namespace helix {
+void install_xml_px_scale();
+
+/// An authored pixel length at the UI scale now in force
+/// (DisplayMetrics::scaled_px() at DisplayMetrics::active_scale()): the
+/// rounding every token and XML literal goes through, for a C++ layout
+/// constant that has to grow with them.
+int32_t ui_px(int32_t authored_px);
+
+/// A theme's surface corner radius (cards, dialogs, inputs) for its
+/// BorderRadiusSizes index, at @p display's tier and the UI scale; nullptr is
+/// the default display.
+int theme_border_radius_px(lv_display_t* display, int size_index);
+
+/// The same for a button, whose largest size is the pill sentinel (9999),
+/// which is not a length and is returned as is.
+int theme_button_radius_px(lv_display_t* display, int size_index);
+} // namespace helix
 
 /**
  * @brief Return the smaller dimension of the display (width or height).
@@ -458,6 +513,42 @@ bool theme_manager_token_uses_vertical_axis(const char* base_name);
  */
 std::unordered_map<std::string, std::string> theme_manager_resolve_px_tokens(lv_display_t* display);
 
+namespace helix {
+
+/// The seven per-tier tables of one set of px constants, keyed by base name
+/// (`space_md` for `space_md_small`).
+struct PxTierTables {
+    std::unordered_map<std::string, std::string> micro, tiny, small, medium, large, xlarge, xxlarge;
+};
+
+/**
+ * @brief One constant's value for one tier suffix, with the ladder's fallbacks
+ *
+ * The optional tiers fall back inwards to the required triplet: _micro to _tiny
+ * then _small, _tiny to _small, _xlarge to _large, _xxlarge to _xlarge then
+ * _large. The caller guarantees @p base has the _small/_medium/_large triplet.
+ */
+const std::string& theme_manager_pick_px_tier(const PxTierTables& tables, const std::string& base,
+                                              const char* suffix);
+
+/**
+ * @brief Resolve every complete triplet in @p tables for @p display, DPI-scaled
+ *
+ * @p app_tokens selects the app's per-token axis policy (nav_width's own ladder,
+ * the vertical-axis tokens); without it every constant follows the cramped
+ * axis, which is what plugin constants use. Constants missing the triplet are
+ * left out.
+ */
+std::unordered_map<std::string, std::string>
+theme_manager_resolve_px_tables(const PxTierTables& tables, lv_display_t* display, bool app_tokens);
+
+/// Runs @p hook with the display at the end of every
+/// theme_manager_refresh_layout_constants(). Returns an id for removal.
+int theme_manager_add_layout_refresh_hook(std::function<void(lv_display_t*)> hook);
+void theme_manager_remove_layout_refresh_hook(int id);
+
+} // namespace helix
+
 /**
  * @brief Register responsive spacing tokens (space_* system)
  *
@@ -479,14 +570,41 @@ void theme_manager_register_responsive_spacing(lv_display_t* display);
  * to override previously-registered values.
  *
  * @param display LVGL display instance
+ * @return true when a px token or a breakpoint moved: widgets built before the
+ *         refresh still carry the old values. The overlay widths, which follow
+ *         every pixel, do not count.
  */
-void theme_manager_refresh_layout_constants(lv_display_t* display);
+bool theme_manager_refresh_layout_constants(lv_display_t* display);
 
 /**
- * @brief Republish the ui_is_portrait subject from the override-aware source.
+ * @brief The resolution the responsive state (px tokens, layout subjects, font
+ * tier, switch presets, layout hooks) was last resolved for
  *
- * ui_is_portrait must follow LayoutManager::type() so a --layout override and
- * the XML that branches on it agree. LayoutManager isn't constructed until
+ * Set by theme_manager_register_responsive_spacing() and
+ * theme_manager_refresh_layout_constants().
+ *
+ * No production code reads it; it costs 12 bytes. The test fixture does: a
+ * case that resizes the display, refreshes and then restores only the pixels
+ * leaves the tokens resolved for its size, and at the same tier nothing else
+ * the fixture can read tells it so.
+ *
+ * @return false when nothing has resolved it yet; @p w and @p h are then untouched
+ */
+bool theme_manager_layout_resolution(int32_t* w, int32_t* h);
+
+/**
+ * @brief Re-point the theme's default text font at the display's breakpoint
+ *
+ * Labels without a font of their own inherit it. Called by
+ * theme_manager_refresh_layout_constants() once the tier's fonts are registered.
+ */
+void theme_manager_refresh_base_font(lv_display_t* display); // NAMESPACE_OK: theme_manager C API
+
+/**
+ * @brief Republish ui_is_portrait and ui_is_ultrawide from the override-aware source.
+ *
+ * Both must follow LayoutManager::type() so a --layout override and the XML
+ * that branches on them agree. LayoutManager isn't constructed until
  * Phase 8b, so the startup seed (theme_manager_init) still uses
  * detect_layout_type(); once LayoutManager is up, call this to publish the
  * override-aware value. theme_manager_refresh_layout_constants() also calls it
@@ -579,7 +697,8 @@ bool theme_manager_supports_light_mode();
 /**
  * @brief Apply theme with specified dark mode setting
  *
- * Unified function for ALL live theme changes. Replaces both toggle and preview.
+ * Unified function for ALL live theme changes, and it ends any preview;
+ * theme_manager_preview() runs the same apply marked as a preview.
  * Sets active theme + dark mode, rebuilds palettes, re-registers XML constants,
  * refreshes widget tree, and fires theme change notification.
  *
@@ -587,6 +706,27 @@ bool theme_manager_supports_light_mode();
  * @param dark_mode Whether to use dark mode
  */
 void theme_manager_apply_theme(const helix::ThemeData& theme, bool dark_mode);
+
+namespace helix {
+
+/**
+ * @brief Whether the theme on screen is a preview the user has not applied
+ *
+ * theme_manager_preview() starts one; theme_manager_apply_theme() and
+ * theme_end_preview() end it.
+ */
+bool theme_preview_active();
+
+/**
+ * @brief Keep the previewed theme as the applied one
+ *
+ * Ends the preview without re-applying, and fires the theme change
+ * notification so listeners that ignore previews see the result. Does
+ * nothing when no preview is on screen.
+ */
+void theme_end_preview();
+
+} // namespace helix
 
 /**
  * @brief Get the theme change notification subject
@@ -625,19 +765,17 @@ lv_subject_t* theme_manager_get_breakpoint_subject();
 void theme_manager_notify_change();
 
 /**
- * @brief Preview theme colors (delegates to theme_manager_apply_theme)
+ * @brief Show a theme the user is trying out, in the current mode
  *
- * @deprecated Use theme_manager_apply_theme() directly. This wrapper exists
- * for backward compatibility with existing callers.
+ * Applies it as theme_manager_apply_theme() does but marks it a preview
+ * (helix::theme_preview_active()) until it is applied or ended.
  *
  * @param theme Theme data to preview
  */
 void theme_manager_preview(const helix::ThemeData& theme);
 
 /**
- * @brief Preview theme colors with explicit dark mode
- *
- * @deprecated Use theme_manager_apply_theme() directly.
+ * @brief Show a theme the user is trying out, in the given mode
  *
  * @param theme Theme data to preview
  * @param is_dark Whether to preview in dark mode
@@ -753,6 +891,10 @@ double contrast_ratio(lv_color_t a, lv_color_t b);
 /// Contrast a field outline must reach on every surface a field can sit on:
 /// WCAG 1.4.11 non-text contrast for a component boundary.
 inline constexpr double kFieldOutlineContrastThreshold = 3.0;
+
+/// Contrast a chart's data curve must reach on its plot: WCAG 1.4.11 non-text
+/// contrast for a graphical object.
+inline constexpr double kChartCurveContrastThreshold = 3.0;
 
 /// Outline colour for unfilled input fields. Starts from the palette's
 /// text_subtle and shifts it the least amount needed to clear 3:1 against the
@@ -958,6 +1100,42 @@ bool is_icon_font(const lv_font_t* font);
  */
 void ui_set_overlay_geometry(lv_obj_t* obj, bool is_destination);
 
+namespace helix {
+/**
+ * @brief The content width cap for @p obj's screen (content_max_width const)
+ *
+ * Falls back to content_max_width() of the screen height when the theme
+ * has not registered the const yet. See include/content_width_cap.h.
+ */
+int32_t live_content_max_width(lv_obj_t* obj);
+
+/**
+ * @brief The style that marks a view's chrome for the content cap
+ *
+ * Chrome is a header or footer that spans the whole view while the content
+ * between them is capped. A component declares the role in XML with
+ * <style name="styles.cap_chrome"/>; header_bar and the setup wizard's header and
+ * footer do. Null before ui_xml/styles.xml is registered.
+ */
+const lv_style_t* cap_chrome_style();
+
+/// The right padding @p root was built with: what apply_content_cap() adds to.
+int32_t content_cap_base_pad(lv_obj_t* root);
+
+/**
+ * @brief Cap a view's content at content_max_width, kept at its leading edge
+ *
+ * The one place the cap is written, for overlays, the main panel container
+ * and the wizard alike. @p root keeps its full width, so an overlay still
+ * occludes the backdrop, and whatever overshoots the cap becomes extra right
+ * padding on top of @p base_pad_right (content_cap_base_pad() of the freshly
+ * built root, remembered by the caller so a resize can shrink or remove the
+ * overflow). Direct children carrying cap_chrome_style() keep the full width.
+ * With @p capped false the root and its chrome return to their built geometry.
+ */
+void apply_content_cap(lv_obj_t* root, int32_t base_pad_right, bool capped);
+} // namespace helix
+
 /**
  * @brief Get spacing value from unified space_* system
  *
@@ -1060,6 +1238,15 @@ void theme_manager_parse_xml_file_for_suffix(
  */
 std::vector<std::string> theme_manager_find_xml_files(const char* directory,
                                                       bool recursive = false);
+
+/**
+ * @brief How many times token discovery has parsed an XML file's contents
+ *
+ * Discovery reuses a file's parse while its stat is unchanged, so a pass over
+ * an unchanged directory adds nothing. Exists so tests can pin that reuse
+ * without timing anything.
+ */
+int theme_manager_token_file_parse_count();
 
 /**
  * @brief Parse all XML files in a directory for constants with a specific suffix

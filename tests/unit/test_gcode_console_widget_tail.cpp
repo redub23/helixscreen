@@ -12,13 +12,12 @@
  * Run with: ./build/bin/helix-tests "[gcode_console_tail]"
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/panel_widget_overlay_cache_test_access.h"
 #include "../test_helpers/panel_widget_size_harness.h"
 #include "app_globals.h"
 #include "console_line.h"
+#include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "printer_state.h"
@@ -52,9 +51,7 @@ class ConsoleTailFixture : public LVGLUITestFixture {
     }
 
     static void drain() {
-        for (int i = 0; i < 4; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     MoonrakerClientMock client_{MoonrakerClientMock::PrinterType::VORON_24};
@@ -90,7 +87,7 @@ std::vector<std::string> rows(PanelWidgetHarnessBase& h) {
 bool hidden(PanelWidgetHarnessBase& h, const char* name) {
     lv_obj_t* obj = h.child(name);
     REQUIRE(obj != nullptr);
-    return lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    return lv_obj_is_hidden(obj);
 }
 
 // TEST_MIRROR_OK: contains() is a one-line assertion utility (vector membership), not logic

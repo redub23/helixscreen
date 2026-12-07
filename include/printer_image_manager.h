@@ -3,8 +3,8 @@
 
 #pragma once
 
-#include "ui_observer_guard.h"
-
+#include "core/observer_guard.h"
+#include "core/subject.h"
 #include "subject_managed_panel.h" // SubjectManager
 
 #include <lvgl/lvgl.h>
@@ -39,6 +39,10 @@ class PrinterImageManager {
     /// Initialize with config directory (creates custom_images/ subdir)
     void init(const std::string& config_dir = "config");
 
+    /// Bring up the image-changed subject on its own. Idempotent; init() calls it too.
+    /// Panels observe the subject from their constructors, so it must exist before them.
+    void init_subjects();
+
     // --- Active image resolution ---
 
     /// Get the active image ID from config ("shipped:name", "custom:name", or "" for auto)
@@ -49,8 +53,13 @@ class PrinterImageManager {
     /// screen_width determines 300px vs 150px variant.
     std::string get_active_image_path(int screen_width);
 
-    /// The image the home printer widget shows: the active image, else the one
-    /// auto-detected from the configured printer type.
+    /// The auto-detected image: the configured printer type's database image,
+    /// or the first of its `image_variants` the detected hardware matches.
+    /// Main thread only (reads AmsState's backends).
+    std::string get_detected_image_path(int screen_width);
+
+    /// The image the home printer widget shows: the active image, else
+    /// get_detected_image_path().
     std::string get_displayed_image_path(int screen_width);
 
     /// Set active image ID and persist to config.
@@ -108,6 +117,36 @@ class PrinterImageManager {
         return custom_dir_;
     }
 
+    /// A subject whose change can change which image auto-detection shows.
+    struct DetectionInput {
+        lv_subject_t* subject;
+        SubjectLifetime lifetime;
+    };
+    /// Every such subject: filament-system units reporting in (they register
+    /// after their backend), a removable enclosure top fitted or lifted, and a
+    /// chamber heater assigned by hand. Anything showing the displayed image
+    /// re-resolves it when one changes.
+    static std::vector<DetectionInput> detection_inputs();
+
+    /// Advances only when the hardware facts auto-detection chooses by change.
+    /// The inputs fire far more often than that (the filament-system data
+    /// revision moves on every unit status update), and each re-resolve logs and
+    /// probes the asset tree. Main thread only.
+    int detected_facts_revision();
+
+    /// A detection-input observer's memory of the facts it last acted on.
+    struct DetectionWatch {
+        int seen = -1;
+        /// True once per change of the detected facts, and on first use.
+        bool changed() {
+            const int rev = instance().detected_facts_revision();
+            if (rev == seen)
+                return false;
+            seen = rev;
+            return true;
+        }
+    };
+
     /// Bump the image-changed subject, so the home widget redraws the image and
     /// its callouts. set_active_image() calls it; so does anything that changes
     /// how the same image is drawn, like saving its tags.
@@ -122,7 +161,7 @@ class PrinterImageManager {
     ///
     /// deinit_subjects() frees every observer node on it without bumping the
     /// ObserverGuard invalidation epoch, so outside observers must pass this to
-    /// observe_*(), or their guards call lv_observer_remove() on a freed node.
+    /// observe_*(), or their guards call lv_observer_delete() on a freed node.
     [[nodiscard]] SubjectLifetime get_subjects_lifetime() const {
         return subjects_.get_subjects_lifetime();
     }
@@ -135,8 +174,8 @@ class PrinterImageManager {
     PrinterImageManager() = default;
     ~PrinterImageManager() = default;
 
-    std::string custom_dir_;               // e.g., "config/custom_images/"
-    lv_subject_t image_changed_subject_{}; // Version counter bumped on set_active_image()
+    std::string custom_dir_;                 // e.g., "config/custom_images/"
+    helix::Subject image_changed_subject_{}; // Version counter bumped on set_active_image()
     bool subjects_initialized_ = false;
     /// Owns image_changed_subject_ and the death signal
     /// get_subjects_lifetime() hands out.

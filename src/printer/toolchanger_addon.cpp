@@ -3,18 +3,87 @@
 #include "toolchanger_addon.h"
 
 #include "color_utils.h"
+#include "core/text_io.h"
+#include "json_utils.h"
+#include "macro_param_cache.h"
 #include "printer_discovery.h"
-#include "text_io.h"
 #include "zmod_color_status.h"
 
 #include <spdlog/fmt/fmt.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <string_view>
+
+#include "hv/json.hpp"
 
 namespace helix::toolchanger_addon {
 namespace {
+
+/// Z-Mod's own "T<n>=0)" text for a head the run skips; firmware console wording, not a label.
+std::string zmod_skip_marker(int tool) {
+    return "T" + std::to_string(tool) + "=0)"; // DISPLAY_NUMBERING_OK: Z-Mod console text
+}
+
+/// The heads _T_CALIBRATE_EXTRUDERS echoes after its completion sentence: T0..T3,
+/// always all four.
+constexpr int kCalibrationSummaryHeads = 4;
+
+/// One axis of a calibration line ("X=12.5"), in microns.
+std::optional<int> calibration_axis_microns(std::string_view body, std::string_view key) {
+    const std::size_t at = body.find(key);
+    if (at == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto mm =
+        helix::text_io::parse_leading<double>(std::string(body.substr(at + key.size())));
+    if (!mm) {
+        return std::nullopt;
+    }
+    // A position is a few hundred mm at most; nan, inf or a runaway value is
+    // a garbled line, not a reading.
+    constexpr double kMaxPositionMm = 10000.0;
+    if (!std::isfinite(*mm) || std::fabs(*mm) > kMaxPositionMm) {
+        return std::nullopt;
+    }
+    return static_cast<int>(std::lround(*mm * 1000.0));
+}
+
+/// The summary's "// T<n>: X=.. Y=.. Z=.." line, or nullopt.
+std::optional<ZmodCalibrationStep> parse_calibration_summary_line(std::string_view line) {
+    constexpr std::string_view kFraming = "// ";
+    if (line.substr(0, kFraming.size()) == kFraming) {
+        line.remove_prefix(kFraming.size());
+    }
+    const std::size_t colon = line.find(':');
+    if (line.empty() || line.front() != 'T' || colon == std::string_view::npos || colon < 2) {
+        return std::nullopt;
+    }
+    const std::string_view digits = line.substr(1, colon - 1);
+    if (!std::all_of(digits.begin(), digits.end(),
+                     [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; })) {
+        return std::nullopt;
+    }
+    const auto index = helix::text_io::parse_leading<int>(std::string(digits));
+    if (!index || *index < 0 || *index >= kCalibrationSummaryHeads) {
+        return std::nullopt;
+    }
+    const std::string_view body = line.substr(colon + 1);
+    ZmodCalibrationStep step;
+    step.kind = ZmodCalibrationStep::Kind::Stored;
+    step.tool = *index;
+    if (body.find(" X=") == std::string_view::npos) {
+        return std::nullopt;
+    }
+    // A line shaped like the summary's whose numbers do not read is still one of
+    // its lines, with the unreadable axes left empty, so the summary can end on it.
+    step.x_um = calibration_axis_microns(body, " X=");
+    step.y_um = calibration_axis_microns(body, " Y=");
+    step.z_um = calibration_axis_microns(body, " Z=");
+    step.closes_summary = step.tool == kCalibrationSummaryHeads - 1;
+    return step;
+}
 
 constexpr const char* kMedusaObject = "medusahc";
 
@@ -27,56 +96,72 @@ struct Provider {
     const char* name;
     /// Identifies the machine from discovered hardware.
     bool (*detect)(const PrinterDiscovery& hw);
-    /// Status objects carrying its sensor state.
+    /// Status objects carrying its sensor state, or nullptr for a machine
+    /// with no add-on sensor to read beside toolchanger.tool_number.
     std::vector<std::string> (*status_objects)(const PrinterDiscovery& hw);
     /// Feeder gcode, or nullptr for a machine without one.
     std::string (*open_gcode)(const PrinterDiscovery& hw);
     std::string (*close_gcode)(const PrinterDiscovery& hw);
-    /// What drives a swap when klipper-toolchanger is not installed to do it.
+    /// What drives a swap when klipper-toolchanger is not the one doing it.
     /// Prefixed to the tool number; nullptr when the machine has no such
     /// command of its own.
     const char* select_prefix;
     /// Unmounts the tool on the head, or nullptr when there is no such command.
-    const char* unselect_gcode;
+    std::string (*unselect_gcode)(const PrinterDiscovery& hw);
+    /// The machine's own commands drive the swap even beside klipper-toolchanger,
+    /// whose SELECT_TOOL/UNSELECT_TOOL do not move this hardware.
+    bool owns_swap;
     /// Stores a slot's material and colour in firmware, or nullptr when the
     /// firmware keeps no such record.
     std::string (*material_write_gcode)(int slot_index, const std::string& type, std::uint32_t rgb);
+    /// Feeds filament into one head, or nullptr when the firmware has no such
+    /// command. Returns empty when this printer does not offer it for @p head
+    /// (the shim that owns it is absent, or published no lane for the head).
+    std::string (*feed_gcode)(const PrinterDiscovery& hw, int head);
+    /// One extruder drive serves every tool, so filament moves only through
+    /// the tool on the carriage: a load or unload mounts it first.
+    bool feeds_through_mount;
+    /// The target tool's nozzle must be above this before the controller's
+    /// resume_command picks it to continue a paused print; 0 for no such rule.
+    int resume_min_nozzle_c;
+    /// Brushes the mounted nozzle clean; nullptr, or empty for this printer,
+    /// when there is no such command.
+    std::string (*clean_gcode)(const PrinterDiscovery& hw);
+    /// The controller command a RESUME macro calls to get the resume rule, or
+    /// nullptr.
+    const char* resume_command;
+    /// [toolchanger] is the firmware's own view over its changer, not
+    /// klipper-toolchanger, so INITIALIZE_TOOLCHANGER does not exist.
+    bool toolchanger_is_a_view;
+    /// The head the machine carries, for a printer that names no toolhead style of its own;
+    /// AUTO when the add-on says nothing about the head.
+    ToolheadStyle head_style;
 };
 
 // --- MedusaHC ---------------------------------------------------------------
 //
-// A budget hotend changer (Irbis3D/MedusaHC). klipper-toolchanger performs the
-// swap; MedusaHC's own pin_watch.py extra reads the dock sensors. Both signals
-// are required to claim the machine: pin_watch alone is just the extra, and
-// [toolchanger] alone is any of the many klipper-toolchanger builds.
+// A budget hotend changer (Irbis3D/MedusaHC). Its pin_watch extra reads the
+// dock sensors, and the swap is always the machine's own: `T<n>` macros
+// running SET, and DROP_TOOL to park. The configurations this serves:
 //
-// There are three shipping configurations and this has to serve all of them:
-//
-//   (a) Irbis3D stock - [pin_watch io] + toolchanger.cfg, OPEN/CLOSE macros,
-//       no [medusahc] object. pin_watch.get_status() is {"current_tool": int}.
-//   (b) Irbis3D MedusaHC-Python-Controller - adds [medusahc], whose get_status()
-//       carries operation / current_tool / target_tool / last_error /
-//       feeder_open / layer / sensor_error / tool_count / sensors. Registers
-//       MHC_* commands and ships legacy OPEN/CLOSE aliases forwarding to them.
-//   (c) third-party forks - also register [medusahc], but with a DIFFERENT
-//       schema: state instead of operation, error instead of last_error, flat
-//       toolN_docked keys instead of a sensors dict.
-//
-// Object presence cannot separate (b) from (c), so read_medusahc() discriminates
-// on FIELD NAMES and reads the Irbis3D names first. The fork's names are a
-// fallback, never a default.
+//   (a) Irbis3D stock - [medusahc] + [pin_watch io], no klipper-toolchanger.
+//       [medusahc].get_status() carries operation / current_tool / target_tool
+//       / last_error / feeder_open / layer / sensor_error / tool_count /
+//       sensors, and the controller registers the MHC_* commands that
+//       MHC_macros.cfg wraps (SET, DROP_TOOL, OPEN, CLOSE, CLEAN).
+//   (b) The same plus klipper-toolchanger (pin_watch sync_toolchanger: 1),
+//       which only mirrors the detected tool: its existing T<n> macros are kept
+//       and its UNSELECT_TOOL runs an empty dropoff_gcode, so it never moves
+//       this hardware.
+//   (c) The frozen legacy-macros config: [pin_watch io] + toolchanger.cfg and
+//       the same T<n> / DROP_TOOL macros, no [medusahc].
 
 bool medusa_detect(const PrinterDiscovery& hw) {
-    // The reference shape is klipper-toolchanger plus the pin_watch extra, and
-    // neither half alone is enough: pin_watch is just the extra, and
-    // [toolchanger] is any of the many klipper-toolchanger builds.
-    //
-    // The second clause is a compatibility path, not a second mainline. It
-    // catches a machine carrying [medusahc] and nothing else, which today means
-    // exactly one fork (bundle 6QWNVZY5) - and, eventually, upstream itself if
-    // Sergei follows through on dropping the klipper-toolchanger dependency.
-    // Nothing else in Klipper registers [medusahc], so it needs no second half.
-    return (hw.has_pin_watch() && hw.has_tool_changer()) || hw.has_medusahc();
+    // pin_watch is required, and alone is just the extra. Beside it,
+    // [toolchanger] (any of the many klipper-toolchanger builds) or [medusahc]
+    // (the Python controller, which owns the swap without klipper-toolchanger)
+    // makes the machine a MedusaHC.
+    return hw.has_pin_watch() && (hw.has_tool_changer() || hw.has_medusahc());
 }
 
 std::vector<std::string> medusa_status_objects(const PrinterDiscovery& hw) {
@@ -90,15 +175,36 @@ std::vector<std::string> medusa_status_objects(const PrinterDiscovery& hw) {
     return objects;
 }
 
-/// Prefer the controller's native command when the printer actually has it.
-/// The official build also ships OPEN/CLOSE aliases forwarding to MHC_*, so
-/// either works there; picking what is present keeps config (a) working too.
-std::string medusa_open_gcode(const PrinterDiscovery& hw) {
-    return hw.has_macro("MHC_OPEN") ? "MHC_OPEN" : "OPEN";
+/// A failed swap mid-print pauses it (MHC_ERROR). MHC_RESUME, which the
+/// upstream example RESUME calls, picks the target tool again, priming it, and
+/// refuses while that tool's nozzle is at or below this.
+constexpr int kMedusaResumeMinNozzleC = 190;
+constexpr const char* kMedusaResumeCommand = "MHC_RESUME";
+
+/// DROP_TOOL is a [gcode_macro] on every shipped configuration (it also closes
+/// the feeder). A config that dropped it still has the controller's own pair.
+std::string medusa_unselect_gcode(const PrinterDiscovery& hw) {
+    if (!hw.has_macro("DROP_TOOL") && hw.has_medusahc()) {
+        return "MHC_DROP\nMHC_CLOSE";
+    }
+    return "DROP_TOOL";
 }
 
-std::string medusa_close_gcode(const PrinterDiscovery& hw) {
-    return hw.has_macro("MHC_CLOSE") ? "MHC_CLOSE" : "CLOSE";
+/// CLEAN is MHC_macros.cfg's [gcode_macro] wrapping the controller's MHC_CLEAN,
+/// which brushes the mounted nozzle and does nothing with the carriage empty.
+std::string medusa_clean_gcode(const PrinterDiscovery& hw) {
+    return hw.has_macro("CLEAN") ? "CLEAN" : "";
+}
+
+/// The plain OPEN/CLOSE names: every configuration has them (the controller's
+/// own MHC_* commands are what its OPEN/CLOSE forward to), and they work on a
+/// parked tool.
+std::string medusa_open_gcode(const PrinterDiscovery& /*hw*/) {
+    return "OPEN";
+}
+
+std::string medusa_close_gcode(const PrinterDiscovery& /*hw*/) {
+    return "CLOSE";
 }
 
 // --- Z-Mod on the FlashForge Creator 5 Pro -----------------------------------
@@ -122,8 +228,26 @@ bool zmod_c5_detect(const PrinterDiscovery& hw) {
            printer_has_object(hw, "gcode_button extruder_grab1");
 }
 
-std::vector<std::string> zmod_c5_status_objects(const PrinterDiscovery& /*hw*/) {
-    return {kZmodColorObject};
+std::string zmod_c5_unselect_gcode(const PrinterDiscovery& /*hw*/) {
+    return "_T_OUT";
+}
+
+std::vector<std::string> zmod_c5_status_objects(const PrinterDiscovery& hw) {
+    // Z-Mod's AFC objects carry the firmware's own fault flag and activity
+    // word: the afclite shim's on zmod 1.7.4+, `AFC` on the built-in
+    // emulation. Subscribing one on a build that does not publish it is
+    // harmless (the frame simply never arrives).
+    std::vector<std::string> objects = {kZmodColorObject};
+    if (hw.has_zmod_afclite() || hw.has_zmod_afc()) {
+        objects.emplace_back(hw.has_zmod_afclite() ? "zmod_afclite" : "AFC");
+        // Each lane's spool_id: a tool that binds a spool to a head from
+        // outside (SET_SPOOL_ID) restates nothing zmod_color shows when the
+        // new spool's colour matches the old one's.
+        for (const auto& lane : hw.afc_lane_names()) {
+            objects.emplace_back("AFC_lane " + lane);
+        }
+    }
+    return objects;
 }
 
 /// HEX and TYPE together write without opening a prompt; SILENT=1 keeps the
@@ -135,19 +259,67 @@ std::string zmod_c5_material_write(int slot_index, const std::string& type, std:
                        rgb & 0xFFFFFFu, type);
 }
 
+/// Z-Mod's AFC objects run `CHANGE_TOOL LANE=<lane>` as the same load the
+/// COLOR dialog starts: it heats only that head and feeds it. Only the lane is
+/// sent, so `_T_IN_ZCOLOR` and its SLOT/NAPR arguments stay the firmware's
+/// business. The head-to-lane relation is the lane name: head n is `E<n>` on
+/// the afclite shim and `lane<n+1>` on the built-in emulation, and a lane the
+/// firmware did not publish yields no command.
+std::string zmod_c5_feed_gcode(const PrinterDiscovery& hw, int head) {
+    if (head < 0) {
+        return {};
+    }
+    std::string lane;
+    if (hw.has_zmod_afclite()) {
+        lane = fmt::format("E{}", head);
+    } else if (hw.has_zmod_afc()) {
+        lane = fmt::format("lane{}", head + 1); // DISPLAY_NUMBERING_OK: the firmware's lane name
+    } else {
+        return {};
+    }
+    const auto& lanes = hw.afc_lane_names();
+    if (std::find(lanes.begin(), lanes.end(), lane) == lanes.end()) {
+        return {};
+    }
+    return "CHANGE_TOOL LANE=" + lane;
+}
+
+// --- Reforge on the FlashForge Creator 5 Pro --------------------------------
+//
+// Reforge (Klipper4FlashForge) swaps heads with its own [ff_toolchange] extra,
+// which publishes `toolchanger` and `tool T<n>` as read-only views shaped like
+// klipper-toolchanger's, with toolchanger.tool_number read off the dock and
+// grab sensors. Its SELECT_TOOL and UNSELECT_TOOL take a tool NUMBER only
+// (`T=<n>` or `TOOL=T<n>`) and reject klipper-toolchanger's quoted object name;
+// a bare UNSELECT_TOOL docks whatever is mounted. There is no ASSIGN_TOOL and
+// no INITIALIZE_TOOLCHANGER.
+
+bool reforge_detect(const PrinterDiscovery& hw) {
+    return printer_has_object(hw, "ff_toolchange");
+}
+
+std::string reforge_unselect_gcode(const PrinterDiscovery& /*hw*/) {
+    return "UNSELECT_TOOL";
+}
+
 const std::vector<Provider>& providers() {
     static const std::vector<Provider> table = {
-        // T<n> and DROP_TOOL are what the extra registers when it runs the swap
-        // itself, which is the fork case only - on the reference config
-        // klipper-toolchanger is present and SELECT_TOOL/UNSELECT_TOOL stay in
-        // use. DROP_TOOL is a bare gcode command, not a [gcode_macro], so it
-        // never appears in printer.objects.list: it cannot be capability-checked
-        // the way the feeder macros are, and naming it here is the whole point of
-        // this table.
+        // T<n> and DROP_TOOL swap tools on every MedusaHC, with or without
+        // klipper-toolchanger beside the controller.
         {"MedusaHC", medusa_detect, medusa_status_objects, medusa_open_gcode, medusa_close_gcode,
-         "T", "DROP_TOOL", nullptr},
-        {"Creator 5 Pro", zmod_c5_detect, zmod_c5_status_objects, nullptr, nullptr,
-         "_T_IN T=", "_T_OUT", zmod_c5_material_write},
+         "T", medusa_unselect_gcode, /*owns_swap=*/true, nullptr, nullptr,
+         /*feeds_through_mount=*/true, kMedusaResumeMinNozzleC, medusa_clean_gcode,
+         kMedusaResumeCommand, /*toolchanger_is_a_view=*/false, ToolheadStyle::MEDUSAHC},
+        {kZmodC5ProviderName, zmod_c5_detect, zmod_c5_status_objects, nullptr, nullptr,
+         "_T_IN T=", zmod_c5_unselect_gcode, /*owns_swap=*/true, zmod_c5_material_write,
+         zmod_c5_feed_gcode, /*feeds_through_mount=*/false, /*resume_min_nozzle_c=*/0, nullptr,
+         /*resume_command=*/nullptr, /*toolchanger_is_a_view=*/false, ToolheadStyle::AUTO},
+        {"Reforge", reforge_detect, /*status_objects=*/nullptr, nullptr, nullptr,
+         // HEAD_LABEL_OK: the add-on's own select command for a toolchanger whose tools are its
+         // heads
+         "SELECT_TOOL T=", reforge_unselect_gcode, /*owns_swap=*/true, nullptr, nullptr,
+         /*feeds_through_mount=*/false, /*resume_min_nozzle_c=*/0, nullptr,
+         /*resume_command=*/nullptr, /*toolchanger_is_a_view=*/true, ToolheadStyle::AUTO},
     };
     return table;
 }
@@ -190,21 +362,12 @@ std::optional<bool> bool_field(const nlohmann::json& obj, const char* key) {
     return std::nullopt;
 }
 
-/// Tool index out of a dock key: "t3" -> 3, "tool3_docked" -> 3. nullopt when
-/// the key is not one.
+/// Tool index out of a dock key: "t3" -> 3. nullopt when the key is not one.
 std::optional<int> dock_index(const std::string& key) {
-    std::string digits;
-    if (key.size() > 1 && key[0] == 't' && key.rfind("tool", 0) != 0) {
-        digits = key.substr(1);
-    } else if (key.rfind("tool", 0) == 0 && key.size() > 4) {
-        const auto suffix = key.find("_docked");
-        if (suffix == std::string::npos || suffix <= 4) {
-            return std::nullopt;
-        }
-        digits = key.substr(4, suffix - 4);
-    } else {
+    if (key.size() < 2 || key[0] != 't') {
         return std::nullopt;
     }
+    const std::string digits = key.substr(1);
     if (digits.empty() || !std::all_of(digits.begin(), digits.end(),
                                        [](unsigned char c) { return std::isdigit(c); })) {
         return std::nullopt;
@@ -235,7 +398,7 @@ void set_dock(std::vector<std::optional<bool>>& docks, int index, bool seated) {
     docks[static_cast<size_t>(index)] = seated;
 }
 
-/// Read the [medusahc] object. Irbis3D field names first, fork names as fallback.
+/// Read the [medusahc] object.
 std::optional<ToolReading> read_medusahc(const nlohmann::json& obj) {
     ToolReading r;
     bool saw_anything = false;
@@ -249,37 +412,39 @@ std::optional<ToolReading> read_medusahc(const nlohmann::json& obj) {
         saw_anything = true;
     }
 
-    // Irbis3D: "operation" (idle/picking/dropping). topi314: "state"
-    // (uninitialized/ready/changing/error). Read in that order, upstream first.
-    // These are NOT interchangeable spellings - only `operation` names the swap
-    // direction - so which key answered is recorded alongside the value.
-    for (const char* key : {"operation", "state"}) {
-        auto it = obj.find(key);
-        if (it != obj.end() && it->is_string()) {
-            r.operation = it->get<std::string>();
-            r.phase_names_direction = (std::string_view(key) == "operation");
-            saw_anything = true;
-            break;
-        }
+    // idle / changing / dropping / picking: the words name the swap direction.
+    if (const auto it = helix::json_util::read_field<std::string>(obj, "operation")) {
+        r.operation = *it;
+        r.phase_names_direction = true;
+        saw_anything = true;
     }
 
-    // Irbis3D publishes sensor_error outright; both schemas encode it as -2.
+    if (const auto it = helix::json_util::read_field<std::string>(obj, "last_error")) {
+        r.last_error = *it;
+        saw_anything = true;
+    }
+    if (auto target = int_field(obj, "target_tool")) {
+        r.target_tool = *target;
+        saw_anything = true;
+    }
+
+    // sensor_error is published outright, and current_tool encodes it as -2.
     if (auto flag = bool_field(obj, "sensor_error")) {
         r.sensor_error = *flag;
         r.sensor_error_reported = *flag;
+        r.sensor_error_named = true;
         saw_anything = true;
     }
     if (r.current_tool == -2) {
         r.sensor_error = true;
     }
 
-    // Per-dock occupancy. Irbis3D publishes a sensors dict keyed "e" for the
-    // toolhead and "t<n>" per dock; the fork flattens it to tool<n>_docked plus
-    // head_loaded. Sergei, 2026-08-24: "e: 1 means that a tool is installed on
+    // Per-dock occupancy: a sensors dict keyed "e" for the toolhead and "t<n>"
+    // per dock. Sergei, 2026-08-24: "e: 1 means that a tool is installed on
     // the toolhead ... tN: 1 means that the corresponding tool is seated in its
     // dock."
-    auto sensors = obj.find("sensors");
-    if (sensors != obj.end() && sensors->is_object()) {
+    auto* sensors = helix::json_util::find_object(obj, "sensors");
+    if (sensors != nullptr) {
         for (const auto& [key, value] : sensors->items()) {
             auto flag = as_bool(value);
             if (!flag) {
@@ -294,24 +459,8 @@ std::optional<ToolReading> read_medusahc(const nlohmann::json& obj) {
             }
         }
     }
-    for (const auto& [key, value] : obj.items()) {
-        if (key.rfind("tool", 0) != 0) {
-            continue;
-        }
-        if (auto index = dock_index(key)) {
-            if (auto flag = as_bool(value)) {
-                set_dock(r.docks, *index, *flag);
-                saw_anything = true;
-            }
-        }
-    }
-    if (auto loaded = bool_field(obj, "head_loaded")) {
-        r.head_loaded = *loaded;
-        saw_anything = true;
-    }
-    // Published by both controllers, under the same name. Left nullopt when
-    // absent on purpose: a machine that never reports the gripper is not a
-    // machine whose gripper is closed.
+    // Left nullopt when absent on purpose: a machine that never reports the
+    // gripper is not a machine whose gripper is closed.
     if (auto feeder = bool_field(obj, "feeder_open")) {
         r.feeder_open = *feeder;
         saw_anything = true;
@@ -351,6 +500,256 @@ bool present(const PrinterDiscovery& hw) {
     return match(hw) != nullptr;
 }
 
+bool tools_named_by_gcode(const std::vector<std::string>& tool_names) {
+    return !tool_names.empty() &&
+           std::all_of(tool_names.begin(), tool_names.end(),
+                       [](const std::string& n) { return helix::ui::is_generated_tool_name(n); });
+}
+
+helix::ui::ToolNumberStyle tool_number_style(const PrinterDiscovery& hw) {
+    if (hw.has_tool_changer() && !present(hw) && tools_named_by_gcode(hw.tool_names())) {
+        return helix::ui::ToolNumberStyle::Gcode;
+    }
+    return helix::ui::ToolNumberStyle::Physical;
+}
+
+bool zmod_c5_present(const PrinterDiscovery& hw) {
+    return zmod_c5_detect(hw);
+}
+
+bool firmware_picks_lanes_at_print(const PrinterDiscovery& hw) {
+    return hw.has_zmod_afclite();
+}
+
+std::optional<ToolReading> parse_zmod_marker(const std::string& line) {
+    // Both spellings are respond_info output, so on the wire each arrives with
+    // whatever console framing the host adds; the tokens themselves are unique
+    // to the swap macros. A change runs the dropping markers first (the parked
+    // head's echoes) and the picking markers second, which is the order the
+    // step bar wants.
+    //
+    // Z-Mod's COLOR dialog lists `_T_IN_ZCOLOR` as a prompt button's gcode
+    // ("// action:prompt_button Grab|_T_IN_ZCOLOR SLOT=1 ..."). A button is an
+    // offer, not a swap: no idle word follows it, so reading it as `picking`
+    // would leave the changer busy until the screen restarts.
+    if (line.find("action:prompt") != std::string::npos) {
+        return std::nullopt;
+    }
+    ToolReading r;
+    r.phase_names_direction = true;
+    if (line.find("Grab attempt for T") != std::string::npos ||
+        line.find("_T_IN") != std::string::npos) {
+        r.operation = "picking";
+        return r;
+    }
+    if (line.find("Unload attempt for T") != std::string::npos ||
+        line.find("_T_OUT") != std::string::npos) {
+        r.operation = "dropping";
+        return r;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::vector<ZmodHeadOffset>>
+zmod_calibration_offsets(const std::vector<ZmodCalibrationStep>& stored) {
+    std::vector<const ZmodCalibrationStep*> by_head(kCalibrationSummaryHeads, nullptr);
+    for (const ZmodCalibrationStep& step : stored) {
+        if (step.kind != ZmodCalibrationStep::Kind::Stored || step.tool < 0 ||
+            step.tool >= kCalibrationSummaryHeads || !step.x_um || !step.y_um || !step.z_um ||
+            by_head[static_cast<size_t>(step.tool)] != nullptr) {
+            return std::nullopt;
+        }
+        by_head[static_cast<size_t>(step.tool)] = &step;
+    }
+    if (std::find(by_head.begin(), by_head.end(), nullptr) != by_head.end()) {
+        return std::nullopt;
+    }
+    const ZmodCalibrationStep& base = *by_head.front();
+    std::vector<ZmodHeadOffset> offsets;
+    offsets.reserve(by_head.size());
+    for (const ZmodCalibrationStep* head : by_head) {
+        offsets.push_back({head->tool, *head->x_um - *base.x_um, *head->y_um - *base.y_um,
+                           *head->z_um - *base.z_um, head == &base});
+    }
+    return offsets;
+}
+
+std::optional<ZmodCalibrationStep> parse_zmod_calibration_line(const std::string& line) {
+    using Kind = ZmodCalibrationStep::Kind;
+    constexpr std::string_view kTag = "[CALIB] ";
+    // "Калибровка завершена." as UTF-8.
+    constexpr std::string_view kCompleteRu =
+        "\xD0\x9A\xD0\xB0\xD0\xBB\xD0\xB8\xD0\xB1\xD1\x80\xD0\xBE\xD0\xB2\xD0\xBA\xD0\xB0 "
+        "\xD0\xB7\xD0\xB0\xD0\xB2\xD0\xB5\xD1\x80\xD1\x88\xD0\xB5\xD0\xBD\xD0\xB0.";
+    const std::string_view view = line;
+    const std::size_t tag = view.find(kTag);
+    if (tag == std::string_view::npos) {
+        if (view.find("Calibration complete.") != std::string_view::npos ||
+            view.find(kCompleteRu) != std::string_view::npos) {
+            ZmodCalibrationStep step;
+            step.kind = Kind::Complete;
+            return step;
+        }
+        return parse_calibration_summary_line(view);
+    }
+
+    const std::string_view rest = view.substr(tag + kTag.size());
+    const std::size_t colon = rest.find(':');
+    if (colon == std::string_view::npos || colon < 2 || rest.front() != 'T') {
+        return std::nullopt;
+    }
+    ZmodCalibrationStep step;
+    const std::string_view target = rest.substr(1, colon - 1);
+    if (target == "S") {
+        step.station = true;
+    } else {
+        const auto index = helix::text_io::parse_leading<int>(std::string(target));
+        if (!index || *index < 0) {
+            return std::nullopt;
+        }
+        step.tool = *index;
+    }
+
+    const std::string_view body = rest.substr(colon + 1);
+    step.x_um = calibration_axis_microns(body, "X=");
+    step.y_um = calibration_axis_microns(body, "Y=");
+    step.z_um = calibration_axis_microns(body, "Z=");
+    if (step.x_um && step.y_um && step.z_um) {
+        step.kind = Kind::Measured;
+    } else if (step.tool >= 0 && body.find(zmod_skip_marker(step.tool)) != std::string_view::npos) {
+        step.kind = Kind::Skipped;
+    } else if (body.find("...") != std::string_view::npos) {
+        step.kind = Kind::Started;
+    } else {
+        return std::nullopt;
+    }
+    return step;
+}
+
+std::optional<ToolReading> parse_zmod_tinfo_line(const std::string& line, bool& block_ended_out) {
+    block_ended_out = false;
+    // T_INFO's rows are `T<n>: home|HEAD|?|ERROR (both)`; the trailing block is
+    // Door/Top/Offset, and `Offset:` is documented last, so it is the block
+    // end the "no HEAD anywhere" answer hangs off.
+    std::string_view view = line;
+    while (!view.empty() && (view.front() == ' ' || view.front() == '/')) {
+        view.remove_prefix(1);
+    }
+    if (view.rfind("Offset:", 0) == 0) {
+        block_ended_out = true;
+        return std::nullopt;
+    }
+    if (view.empty() || view.front() != 'T') {
+        return std::nullopt;
+    }
+    const std::size_t colon = view.find(':');
+    if (colon == std::string_view::npos || colon < 2) {
+        return std::nullopt;
+    }
+    const auto index = helix::text_io::parse_leading<int>(std::string(view.substr(1, colon - 1)));
+    if (!index || *index < 0) {
+        return std::nullopt;
+    }
+    const std::size_t word = view.find_first_not_of(" \t", colon + 1);
+    if (word == std::string_view::npos) {
+        return std::nullopt;
+    }
+    ToolReading r;
+    if (view.compare(word, 4, "HEAD") == 0) {
+        r.current_tool = *index;
+    } else if (view.compare(word, 4, "home") == 0) {
+        r.docks.resize(static_cast<size_t>(*index) + 1);
+        r.docks[static_cast<size_t>(*index)] = true;
+    } else if (view.compare(word, 5, "ERROR") == 0) {
+        // "ERROR (both)": the tool reads home AND on the head, which is the
+        // same disagreeing-sensors fault a -2 active_tool_id is.
+        r.sensor_error = true;
+    } else {
+        // "?" (undefined) says nothing for this tool; anything unrecognised is
+        // treated the same way rather than guessed at.
+        return std::nullopt;
+    }
+    return r;
+}
+
+std::optional<AfcStateReading> read_afc_state(const nlohmann::json& status) {
+    if (!status.is_object()) {
+        return std::nullopt;
+    }
+    // The afclite shim registers itself as `zmod_afclite` and aliases `AFC`;
+    // either can carry a delta. The built-in emulation publishes `AFC` alone.
+    const nlohmann::json* obj = helix::json_util::find_object(status, "zmod_afclite");
+    if (obj == nullptr) {
+        obj = helix::json_util::find_object(status, "AFC");
+    }
+    if (obj == nullptr) {
+        return std::nullopt;
+    }
+    AfcStateReading r;
+    if (const auto state = helix::json_util::read_field<std::string>(*obj, "current_state")) {
+        r.current_state = *state;
+    }
+    if (const auto err = helix::json_util::read_field<bool>(*obj, "error_state")) {
+        r.error_state = *err;
+    }
+    if (const auto msg = helix::json_util::read_field<std::string>(*obj, "message")) {
+        r.message = *msg;
+    }
+    if (auto* lanes = helix::json_util::find_array(*obj, "lanes")) {
+        for (const auto& lane_name : *lanes) {
+            if (!lane_name.is_string()) {
+                continue;
+            }
+            const std::string key = "AFC_lane " + lane_name.get<std::string>();
+            auto* lane = helix::json_util::find_object(status, key);
+            if (lane == nullptr) {
+                continue;
+            }
+            // The afclite shim sends one "Tn"; the built-in emulation a list of them.
+            const auto map = lane->find("map");
+            if (map != lane->end() && map->is_string()) {
+                r.lane_maps.push_back(map->get<std::string>());
+            } else if (map != lane->end() && map->is_array()) {
+                std::string joined;
+                for (const auto& tool : *map) {
+                    if (tool.is_string()) {
+                        joined += (joined.empty() ? "" : ",") + tool.get<std::string>();
+                    }
+                }
+                r.lane_maps.push_back(joined);
+            }
+        }
+    }
+    return r;
+}
+
+std::optional<std::vector<AfcLaneSpool>> read_afc_lane_spools(const nlohmann::json& status) {
+    if (!status.is_object()) {
+        return std::nullopt;
+    }
+    constexpr std::string_view kPrefix = "AFC_lane ";
+    std::vector<AfcLaneSpool> spools;
+    for (auto it = status.begin(); it != status.end(); ++it) {
+        if (it.key().rfind(kPrefix, 0) != 0 || !it.value().is_object()) {
+            continue;
+        }
+        const auto id = it.value().find("spool_id");
+        if (id == it.value().end()) {
+            continue;
+        }
+        AfcLaneSpool spool;
+        spool.lane = it.key().substr(kPrefix.size());
+        if (id->is_number_integer()) {
+            spool.spool_id = std::max(0, id->get<int>());
+        }
+        spools.push_back(std::move(spool));
+    }
+    if (spools.empty()) {
+        return std::nullopt;
+    }
+    return spools;
+}
+
 std::string machine_name(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
     return p ? p->name : std::string();
@@ -358,30 +757,101 @@ std::string machine_name(const PrinterDiscovery& hw) {
 
 ToolSensor resolve_tool_sensor(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
-    if (!p) {
+    if (!p || !p->status_objects) {
         return {};
     }
     return ToolSensor{true, p->name};
 }
 
-ToolCommands resolve_tool_commands(const PrinterDiscovery& hw) {
-    // klipper-toolchanger present means SELECT_TOOL/UNSELECT_TOOL exist and are
-    // the machine's own answer.
-    if (hw.has_tool_changer()) {
+std::string clean_nozzle_gcode(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    return p && p->clean_gcode ? p->clean_gcode(hw) : std::string();
+}
+
+ResumeRule resume_rule(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    if (!p || p->resume_min_nozzle_c <= 0 || p->resume_command == nullptr) {
         return {};
     }
-    // Without it there is no SELECT_TOOL, and T<n> is what every multi-tool
-    // machine answers to instead: Klipper maps it to ACTIVATE_EXTRUDER, and a
-    // changer extra registers its own T<n> over that. So the table only has to
-    // name what DIFFERS, which is the unmount - a machine whose tools are plain
-    // extruders has none, and its tool can only be swapped for another.
+    return ResumeRule{p->resume_min_nozzle_c, p->resume_command};
+}
+
+bool resume_rule_in_force(const ResumeRule& rule) {
+    return rule.min_nozzle_c > 0 && !rule.command.empty() &&
+           MacroParamCache::instance().macro_runs("RESUME", rule.command);
+}
+
+ToolCommands resolve_tool_commands(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
+    // klipper-toolchanger present means SELECT_TOOL/UNSELECT_TOOL exist and are
+    // the machine's own answer, unless the provider swaps the hardware itself
+    // or takes different arguments for them.
+    if (hw.has_tool_changer() && !(p && p->owns_swap)) {
+        return {};
+    }
+    // Otherwise T<n> is what every multi-tool machine answers to: Klipper maps
+    // it to ACTIVATE_EXTRUDER, and a changer extra registers its own T<n> over
+    // that. So the table only has to name what DIFFERS, which is the unmount -
+    // a machine whose tools are plain extruders has none, and its tool can only
+    // be swapped for another.
     ToolCommands c;
     c.present = true;
     c.provider_name = p ? p->name : std::string();
     c.select_prefix = (p && p->select_prefix) ? p->select_prefix : "T";
-    c.unselect = (p && p->unselect_gcode) ? p->unselect_gcode : "";
+    c.unselect = (p && p->unselect_gcode) ? p->unselect_gcode(hw) : "";
+    c.initialize_available = hw.has_tool_changer() && !(p && p->toolchanger_is_a_view);
     return c;
+}
+
+// --- Macro packages over klipper-toolchanger ---------------------------------
+//
+// VRTX (Slimohan/VRTX) defines T0..T9 over `_VRTX_T`, which wraps SELECT_TOOL in
+// the tool's offsets, standby handling and a guard that refuses the next change
+// after a failed one. It has no unmount command of its own: its dock engine runs
+// from the [toolchanger] pickup/dropoff gcode, so UNSELECT_TOOL stays.
+
+namespace {
+
+struct SwapMacroRow {
+    const char* name;
+    /// The package's marker macro.
+    const char* marker_macro;
+    const char* select_prefix;
+};
+
+constexpr SwapMacroRow kSwapMacroRows[] = {
+    {"VRTX", "_VRTX_T", "T"},
+};
+
+/// Sanity bound on tool numbers probed for a command.
+constexpr int kMaxSwapMacroNumber = 63;
+
+} // namespace
+
+bool SwapMacro::has_command(int number) const {
+    return present && std::find(numbers.begin(), numbers.end(), number) != numbers.end();
+}
+
+SwapMacro resolve_swap_macro(const PrinterDiscovery& hw) {
+    if (!hw.has_tool_changer()) {
+        return {};
+    }
+    for (const auto& row : kSwapMacroRows) {
+        if (!hw.has_macro(row.marker_macro)) {
+            continue;
+        }
+        SwapMacro rule;
+        rule.present = true;
+        rule.provider_name = row.name;
+        rule.select_prefix = row.select_prefix;
+        for (int n = 0; n <= kMaxSwapMacroNumber; ++n) {
+            if (hw.has_macro(rule.select_prefix + std::to_string(n))) {
+                rule.numbers.push_back(n);
+            }
+        }
+        return rule;
+    }
+    return {};
 }
 
 std::vector<std::string> feeder_macro_candidates(const PrinterDiscovery& hw);
@@ -392,18 +862,15 @@ Feeder resolve_feeder(const PrinterDiscovery& hw, const std::string& open_overri
     if (!p || !p->open_gcode) {
         return {};
     }
-    auto pick = [](const std::string& override_value, const std::string& detected) {
-        return (override_value.empty() || override_value == kAutoMacro) ? detected : override_value;
-    };
     Feeder f;
     f.present = true;
     f.provider_name = p->name;
     f.detected_open = p->open_gcode(hw);
     f.detected_close = p->close_gcode(hw);
-    f.open_gcode = pick(open_override, f.detected_open);
-    f.close_gcode = pick(close_override, f.detected_close);
-    f.open_choice = open_override.empty() ? kAutoMacro : open_override;
-    f.close_choice = close_override.empty() ? kAutoMacro : close_override;
+    f.open_gcode = resolve_macro_choice(open_override, f.detected_open);
+    f.close_gcode = resolve_macro_choice(close_override, f.detected_close);
+    f.open_choice = macro_choice_or_auto(open_override);
+    f.close_choice = macro_choice_or_auto(close_override);
 
     auto candidates = feeder_macro_candidates(hw);
     if (!candidates.empty()) {
@@ -437,7 +904,33 @@ std::vector<std::string> feeder_macro_candidates(const PrinterDiscovery& hw) {
 
 std::vector<std::string> required_status_objects(const PrinterDiscovery& hw) {
     const Provider* p = match(hw);
-    return p ? p->status_objects(hw) : std::vector<std::string>{};
+    return p && p->status_objects ? p->status_objects(hw) : std::vector<std::string>{};
+}
+
+ToolFeed resolve_tool_feed(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    if (!p || !p->feed_gcode) {
+        return {};
+    }
+    ToolFeed feed;
+    feed.provider_name = p->name;
+    const int heads = static_cast<int>(hw.afc_lane_names().size());
+    for (int head = 0; head < heads; ++head) {
+        feed.head_gcode.push_back(p->feed_gcode(hw, head));
+    }
+    feed.present = std::any_of(feed.head_gcode.begin(), feed.head_gcode.end(),
+                               [](const std::string& g) { return !g.empty(); });
+    return feed;
+}
+
+ToolheadStyle head_style(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    return p ? p->head_style : ToolheadStyle::AUTO;
+}
+
+bool feeds_through_mount(const PrinterDiscovery& hw) {
+    const Provider* p = match(hw);
+    return p && p->feeds_through_mount;
 }
 
 MaterialSource resolve_material_source(const PrinterDiscovery& hw) {
@@ -456,8 +949,8 @@ std::optional<MaterialReading> read_materials(const nlohmann::json& status, int 
     if (!status.is_object()) {
         return std::nullopt;
     }
-    auto it = status.find(kZmodColorObject);
-    if (it == status.end() || !it->is_object()) {
+    auto* it = helix::json_util::find_object(status, kZmodColorObject);
+    if (it == nullptr) {
         return std::nullopt;
     }
     MaterialReading r;
@@ -470,6 +963,7 @@ std::optional<MaterialReading> read_materials(const nlohmann::json& status, int 
             SlotMaterial m;
             m.material = (*slots)[i]->material;
             m.rgb = parse_hex_color((*slots)[i]->hex);
+            m.filament_present = (*slots)[i]->filament_present;
             out[i] = std::move(m);
         }
         r.slots = std::move(out);
@@ -488,8 +982,8 @@ std::optional<ToolReading> read_tool(const nlohmann::json& status) {
     }
     // [medusahc] wins when present: it reads pin_watch itself and adds the
     // operation phase and the explicit sensor_error flag on top.
-    auto medusa = status.find(kMedusaObject);
-    if (medusa != status.end() && medusa->is_object()) {
+    auto* medusa = helix::json_util::find_object(status, kMedusaObject);
+    if (medusa != nullptr) {
         if (auto r = read_medusahc(*medusa)) {
             return r;
         }
@@ -501,8 +995,8 @@ std::optional<ToolReading> read_tool(const nlohmann::json& status) {
             }
         }
     }
-    auto zmod = status.find(kZmodColorObject);
-    if (zmod != status.end() && zmod->is_object()) {
+    auto* zmod = helix::json_util::find_object(status, kZmodColorObject);
+    if (zmod != nullptr) {
         if (auto r = read_zmod_color(*zmod)) {
             return r;
         }
@@ -514,7 +1008,11 @@ bool sensor_error_is_fault(const ToolReading& reading, bool swap_in_flight) {
     if (!reading.sensor_error) {
         return false;
     }
-    return reading.sensor_error_reported || !swap_in_flight;
+    if (reading.sensor_error_reported) {
+        const bool carriage_known = reading.current_tool && *reading.current_tool >= -1;
+        return swap_in_flight || !carriage_known;
+    }
+    return !swap_in_flight;
 }
 
 } // namespace helix::toolchanger_addon

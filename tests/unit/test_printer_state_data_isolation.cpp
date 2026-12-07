@@ -25,11 +25,16 @@
 #include "../test_helpers/printer_state_test_access.h"
 #include "app_globals.h"
 #include "hardware_validator.h"
+#include "idle_timeout_busy.h"
+#include "print_stop_reason.h"
+#include "printer_event_journal.h"
 #include "printer_state.h"
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 using namespace helix;
+using json = nlohmann::json;
 
 namespace {
 
@@ -51,6 +56,10 @@ void dirty_printer_state() {
 
     // PrinterState's own printer_type_.
     ps.set_printer_type_sync("Voron 2.4");
+
+    // PrinterPrintState's last console error, stamped now so it reads as the
+    // cause of whatever print stops next.
+    ps.print_state().set_last_gcode_error("Slot loading failure", wall_now_s());
 }
 
 /// Assert none of it survived.
@@ -63,6 +72,7 @@ void require_clean_printer_state() {
     CHECK_FALSE(ps.excluded_objects_state().has_objects());
     CHECK_FALSE(ps.hardware_validation_state().get_hardware_validation_result().has_issues());
     CHECK(ps.profile_state().printer_type().empty());
+    CHECK(recent_gcode_error(ps.print_state(), wall_now_s()).empty());
 }
 
 } // namespace
@@ -87,6 +97,8 @@ TEST_CASE("PrinterState plain data does not survive a fixture boundary",
                     .get_hardware_validation_result()
                     .has_issues());
         REQUIRE(get_printer_state().profile_state().printer_type() == "Voron 2.4");
+        REQUIRE(recent_gcode_error(get_printer_state().print_state(), wall_now_s()) ==
+                "Slot loading failure");
     }
 
     {
@@ -94,23 +106,6 @@ TEST_CASE("PrinterState plain data does not survive a fixture boundary",
         get_printer_state().init_subjects(false);
         require_clean_printer_state();
     }
-}
-
-// The realistic shape: one TEST_CASE dirties the singleton, the next asserts it is
-// clean. Order-dependent by construction (that IS the bug being pinned), so it is
-// only meaningful under Catch2's default declaration order.
-TEST_CASE("PrinterState data isolation: writer", "[core][isolation][printer_state]") {
-    LVGLTestFixture fx;
-    get_printer_state().init_subjects(false);
-    dirty_printer_state();
-    REQUIRE(get_printer_state().excluded_objects_state().has_objects());
-}
-
-TEST_CASE("PrinterState data isolation: successor sees a clean singleton",
-          "[core][isolation][printer_state]") {
-    LVGLTestFixture fx;
-    get_printer_state().init_subjects(false);
-    require_clean_printer_state();
 }
 
 // clear_data() must be safe when the subject tree was never built — it runs from
@@ -123,4 +118,45 @@ TEST_CASE("clear_data is safe with subjects torn down", "[core][isolation][print
 
     REQUIRE_NOTHROW(PrinterStateTestAccess::clear_data(get_printer_state()));
     require_clean_printer_state();
+}
+
+// A printer switch deinits PrinterState and rebuilds the UI on the same object,
+// so what each domain kept about the last printer must be gone before the next
+// one's first frame lands. A busy latch that survives reads as a blocking
+// operation for the rest of the session; a paused flag, version, plugin facts
+// and a kinematics that survive are the last printer's, shown as this one's.
+TEST_CASE("a printer switch forgets what each domain kept about the last printer",
+          "[core][printer_state][printer_switch]") {
+    LVGLTestFixture fx;
+    PrinterState& ps = get_printer_state();
+    ps.init_subjects(false);
+
+    // Seeded the way the last printer's frames leave them.
+    ps.update_from_status(json{{"pause_resume", {{"is_paused", true}}}});
+    ps.calibration_state().idle_timeout_busy().set_printing(
+        true, helix::BusyClock::now() - 2 * helix::IdleTimeoutBusy::kSettle);
+    ps.versions_state().set_klipper_version_internal("v0.12.0");
+    ps.plugin_status_state().set_version("1.2.0");
+    ps.plugin_status_state().set_disabled(true);
+    helix::PrinterDiscovery hardware;
+    hardware.set_kinematics("corexy");
+    ps.set_hardware(std::move(hardware));
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    // Each seed took, or the checks below say nothing.
+    REQUIRE(ps.is_blocking_operation_active());
+    REQUIRE(ps.is_paused());
+    REQUIRE(ps.versions_state().get_klipper_version_raw() == "v0.12.0");
+    REQUIRE(ps.plugin_status_state().version() == "1.2.0");
+    REQUIRE(ps.get_discovery().kinematics() == "corexy");
+
+    ps.deinit_subjects();
+    ps.init_subjects(false);
+
+    CHECK_FALSE(ps.is_blocking_operation_active());
+    CHECK_FALSE(ps.is_paused());
+    CHECK(ps.versions_state().get_klipper_version_raw().empty());
+    CHECK(ps.plugin_status_state().version().empty());
+    CHECK_FALSE(ps.plugin_status_state().disabled());
+    CHECK(ps.get_discovery().kinematics().empty());
 }

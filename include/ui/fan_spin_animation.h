@@ -18,15 +18,19 @@
 namespace helix::ui {
 
 /// Minimum spin duration at 100% fan speed (ms per full rotation)
-inline constexpr uint32_t FAN_SPIN_MIN_DURATION_MS = 600;
+inline constexpr uint32_t kFanSpinMinDurationMs = 600;
 
 /// Maximum spin duration at ~1% fan speed (slow crawl)
-inline constexpr uint32_t FAN_SPIN_MAX_DURATION_MS = 6000;
+inline constexpr uint32_t kFanSpinMaxDurationMs = 6000;
 
 /**
  * @brief LVGL animation exec callback for rotation transform
  *
  * Sets transform_rotation on the target object. Value is in 0.1-degree units.
+ * While a remote viewer watches (RemoteScreenSettingsManager::viewer_watching) the
+ * icon holds at 0 instead: the spin repaints it every frame, and screen sharing would
+ * send the viewer a new picture for each one. The animation keeps running, so the
+ * spin resumes on its own once the viewer leaves.
  */
 void fan_spin_anim_cb(void* var, int32_t value);
 

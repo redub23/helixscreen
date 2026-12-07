@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "ui_observer_guard.h" // SubjectLifetime
-
+#include "core/observer_guard.h" // SubjectLifetime
+#include "core/subject.h"
+#include "fan_heaters.h"
+#include "fan_tachometers.h"
+#include "json_fwd.h"
 #include "subject_managed_panel.h"
 
 #include <lvgl.h>
@@ -11,8 +14,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-
-#include "hv/json.hpp"
 
 namespace helix {
 class Config;
@@ -29,6 +30,25 @@ enum class FanType {
     GENERIC_FAN,     ///< User-controllable generic fan (fan_generic)
     OUTPUT_PIN_FAN   ///< Creality-style output_pin fan (controllable via M106 P<index>)
 };
+
+/// A fan's role on the printer: what the wizard assigns, and the slot a
+/// fan display shows.
+enum class FanRole { Part, Hotend, Chamber, Exhaust, Aux };
+
+/// How much room a fan's name has.
+enum class FanLabelLength {
+    Chip, ///< a chip pill: "Part", "HE", "Aux"
+    Word, ///< a row label: "Part", "Hotend", "Aux"
+    Full, ///< the role's name: "Part Fan", "Hotend Fan", "Aux Fan"
+};
+
+/// Untranslated i18n key of a role's name at the given length: the one
+/// spelling of a fan role everywhere it is printed.
+[[nodiscard]] const char* fan_role_label(FanRole role, FanLabelLength length);
+
+/// Untranslated i18n key of a fan type's short name for a type pill. The part
+/// and heater types read as the roles they fill ("Part", "HE").
+[[nodiscard]] const char* fan_type_label(FanType type);
 
 /**
  * @brief Wizard-configured fan role assignments
@@ -90,19 +110,28 @@ struct PrimaryFans {
     }
 };
 
+/// Which primary slots this printer's fans can ever fill, whichever fan holds
+/// each now. classify_primary_fans() can move a fan between slots mid-print
+/// (a commandable fan that runs takes the part slot from an idle [fan]); this
+/// answer does not move with it.
+struct PrimaryFanSlots {
+    bool part = false;
+    bool hotend = false;
+    bool aux = false;
+};
+
 /**
  * @brief Manages fan-related subjects for printer state
  *
  * Handles both static fan subjects (main fan speed, version) and
  * dynamic per-fan subjects created during printer discovery.
- * Extracted from PrinterState as part of god class decomposition.
+ * One of PrinterState's domain sub-states.
  */
 class PrinterFanState {
   public:
     PrinterFanState() = default;
     ~PrinterFanState() = default;
 
-    // Non-copyable
     PrinterFanState(const PrinterFanState&) = delete;
     PrinterFanState& operator=(const PrinterFanState&) = delete;
 
@@ -113,7 +142,8 @@ class PrinterFanState {
     void init_subjects(bool register_xml = true);
 
     /**
-     * @brief Deinitialize subjects (called by SubjectManager automatically)
+     * @brief Deinitialize subjects and forget the printer they served: its
+     *        fans, roles and tool fans. init_fans() supplies the next printer's.
      */
     void deinit_subjects();
 
@@ -139,11 +169,10 @@ class PrinterFanState {
      * @brief Re-apply a role mapping to the fans already discovered.
      *
      * For the targeted-roles wizard, where the hardware did not change — only
-     * which discovered fan plays which role. Callers used to reach for
-     * init_fans() because it was the only entry point that accepted a
-     * FanRoleConfig, which meant re-passing a fan list on a config change and
-     * hoping it matched what was discovered. This re-uses the retained list, so
-     * the two cannot drift apart.
+     * which discovered fan plays which role. Calling init_fans() instead would
+     * mean re-passing a fan list on a config change and hoping it matched what
+     * was discovered. This re-uses the retained list, so the two cannot drift
+     * apart.
      *
      * Note this is NOT list-preserving: roles decide whether the bare [fan]
      * object is shadowed by a named part fan, so a role change can legitimately
@@ -159,11 +188,37 @@ class PrinterFanState {
      */
     void update_fan_speed(const std::string& object_name, double speed);
 
-    /// Update RPM reading for a fan (from fan_feedback or Klipper rpm field)
-    void update_fan_rpm(const std::string& object_name, int rpm);
+    /// Update RPM reading for a fan (from fan_feedback or Klipper rpm field);
+    /// nullopt means the fan has no tachometer
+    void update_fan_rpm(const std::string& object_name, std::optional<int> rpm);
+
+    /// Which fan each separate tachometer reading measures (fan_tach::map_from_config).
+    /// An empty map leaves only the rpm a fan object reports itself.
+    void set_tachometers(fan_tach::TachMap map) {
+        tachometers_ = std::move(map);
+    }
+
+    /// Which heaters drive each [heater_fan] (PrinterDiscovery::heater_fans()).
+    void set_heater_fans(fan_heaters::HeaterFanMap map);
+
+    /// The tool printing now. @p heater is the heater the nozzle reading follows
+    /// (the active extruder); @p part_fan is the part fan that tool names itself,
+    /// empty where the tools carry no part fan of their own. While each names a
+    /// fan here, the primary part and hotend slots show that tool's fans and the
+    /// main fan speed reads its part fan.
+    void set_active_tool_fans(const std::string& heater, const std::string& part_fan);
+
+    /// Every tool's own fans: the part fans the tools name (as they name them)
+    /// and the heaters the tools print through. These fans belong to a tool, so
+    /// the aux slot never shows one, nor a [heater_fan] one of those heaters drives.
+    void set_tool_fans(std::vector<std::string> part_fans, std::vector<std::string> heaters);
 
     /// Rename a fan: saves custom name to Config, updates display_name, bumps fans_version
     void rename_fan(const std::string& object_name, const std::string& new_name);
+
+    /// The name the user gave @p object_name on this printer, "" when it keeps its role or
+    /// generated name.
+    [[nodiscard]] std::string custom_name(const std::string& object_name) const;
 
     /// Re-resolve every fan's display name in the current language (custom
     /// names stay as typed) and bump fans_version so consumers redraw.
@@ -175,6 +230,12 @@ class PrinterFanState {
     }
     lv_subject_t* get_fans_version_subject() {
         return &fans_version_;
+    }
+
+    /// Increments whenever any fan's tachometer reading changes. RPM moves at a
+    /// steady speed (spin-up), so a speed subject alone never redraws it.
+    lv_subject_t* get_fan_rpm_version_subject() {
+        return &fan_rpm_version_;
     }
 
     /// Increments whenever the runtime-resolved primary fan roles change (e.g. a
@@ -193,7 +254,7 @@ class PrinterFanState {
      *
      * IMPORTANT: These are dynamic subjects that may be destroyed during reconnection.
      * Always pass the returned lifetime token to your observer factory function
-     * to prevent use-after-free crashes. See ui_observer_guard.h for details.
+     * to prevent use-after-free crashes. See core/observer_guard.h for details.
      *
      * @param object_name Moonraker object name (e.g., "fan", "heater_fan hotend_fan")
      * @param[out] lifetime Receives the subject's lifetime token (empty if not found)
@@ -216,18 +277,29 @@ class PrinterFanState {
     /// Pick first fan of each primary role from the discovered list.
     /// Returns empty strings for roles with no detected fan.
     PrimaryFans classify_primary_fans() const;
+    /// The slots classify_primary_fans() can fill on this fan set.
+    PrimaryFanSlots possible_primary_fan_slots() const;
 
-  private:
-    friend class PrinterFanStateTestAccess;
-
-    /// Classify fan type from object name (considers configured part fan)
-    FanType classify_fan_type(const std::string& object_name) const;
+    /// Classify a fan object by name. @p configured_part_fan, when set, is the
+    /// object the user assigned the part cooling role.
+    static FanType classify_fan_type(const std::string& object_name,
+                                     const std::string& configured_part_fan);
 
     /// Check if fan type is user-controllable, i.e. M106-commandable and thus
     /// eligible to be the part cooling fan: PART_COOLING, GENERIC_FAN,
     /// OUTPUT_PIN_FAN. Auto-controlled fans (heater/controller/temperature) are
     /// excluded — they can never be driven as a part fan.
     static bool is_fan_controllable(FanType type);
+
+    /// Fans in @p fan_objects the user can control besides part cooling.
+    static int count_extra_controllable_fans(const std::vector<std::string>& fan_objects,
+                                             const std::string& configured_part_fan = {});
+
+  private:
+    friend class PrinterFanStateTestAccess;
+
+    /// Classify fan type from object name (considers configured part fan)
+    FanType classify_fan_type(const std::string& object_name) const;
 
     /// Check if fan type belongs in the aux slot (anything that isn't the part
     /// cooling or hotend fan): CONTROLLER_FAN, TEMPERATURE_FAN, GENERIC_FAN,
@@ -262,6 +334,9 @@ class PrinterFanState {
     /// scaling). Result is clamped to [0.0, 1.0].
     double normalize_speed(const std::string& object_name, double raw_speed) const;
 
+    /// Apply the Klipper "rpm" field of one fan object's status, if present
+    void update_klipper_rpm(const std::string& object_name, const nlohmann::json& fan_status);
+
     /// Disambiguate fans sharing the "chamber_fan" suffix by role: a HEATER_FAN
     /// becomes "Chamber Heater Fan" and a TEMPERATURE_FAN "Chamber Cooling Fan".
     /// Returns base_name unchanged for any other object or type.
@@ -276,9 +351,10 @@ class PrinterFanState {
     bool subjects_initialized_ = false;
 
     // Static fan subjects
-    lv_subject_t fan_speed_{};            ///< Main part-cooling fan, 0-100%
-    lv_subject_t fans_version_{};         ///< Increments on fan list (structural) changes
-    lv_subject_t primary_fans_version_{}; ///< Increments on primary-role reassignment (#1124)
+    helix::Subject fan_speed_{};            ///< Main part-cooling fan, 0-100%
+    helix::Subject fans_version_{};         ///< Increments on fan list (structural) changes
+    helix::Subject primary_fans_version_{}; ///< Increments on primary-role reassignment (#1124)
+    helix::Subject fan_rpm_version_{};      ///< Increments on any fan's rpm change (#2071)
 
     /// Object names exactly as discovery handed them over — before the bare-[fan]
     /// shadowing rule filters them into fans_. apply_roles() re-runs that filter,
@@ -291,7 +367,7 @@ class PrinterFanState {
     PrimaryFans primary_fans_cache_;
 
     // Dynamic per-fan subjects (unique_ptr prevents invalidation on rehash)
-    std::unordered_map<std::string, std::unique_ptr<lv_subject_t>> fan_speed_subjects_;
+    std::unordered_map<std::string, std::unique_ptr<helix::Subject>> fan_speed_subjects_;
     // Lifetime tokens for dynamic fan subjects — destroyed when subject is deinited,
     // expiring weak_ptrs in ObserverGuards to prevent use-after-free.
     std::unordered_map<std::string, SubjectLifetime> fan_speed_lifetimes_;
@@ -302,6 +378,28 @@ class PrinterFanState {
     // Per-fan `max_power` from configfile.settings, keyed by lowercased object
     // name. Used to normalize reported speeds (see normalize_speed()).
     std::unordered_map<std::string, double> fan_max_power_;
+
+    // Tachometer readings published outside the fan objects, by field.
+    fan_tach::TachMap tachometers_;
+
+    // Each [heater_fan] and the heaters that switch it on.
+    fan_heaters::HeaterFanMap heater_fans_;
+
+    // The active tool's heater and its own part fan, as set_active_tool_fans() got them.
+    std::string active_heater_;
+    std::string active_tool_part_fan_;
+    // Every tool's own part fans and heaters, as set_tool_fans() got them.
+    std::vector<std::string> tool_part_fans_;
+    std::vector<std::string> tool_heaters_;
+
+    /// The fan object the active tool names as its part fan, or empty.
+    std::string active_tool_part_fan_object() const;
+    /// The one heater_fan the active tool's heater drives, as a fan object here, or empty.
+    std::string active_tool_hotend_fan_object() const;
+    /// The named fan whose speed the main fan_speed_ subject reads: the active
+    /// tool's own part fan, else the configured part fan. The bare [fan] feeds it
+    /// whenever the active tool names no fan of its own.
+    std::string main_speed_fan() const;
 
     // Configured fan roles from wizard config
     FanRoleConfig roles_;

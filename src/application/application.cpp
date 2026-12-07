@@ -13,30 +13,29 @@
 
 #include "application.h"
 
-#include "detect_printer_cmd.h"
-#include "discovery_steps.h"
-#include "env_knobs.h"
-
-// Private LVGL header needed to read display->flush_cb for splash no-op swap
 #include "ui_overlay_timelapse_videos.h"
-#include "ui_update_queue.h"
 
-#include "ams_backend_cfs.h"
+#include "ams_backend.h"
 #include "ams_error_bridge.h"
 #include "app_constants.h"
+#include "asleep_status_wiring.h"
 #include "asset_manager.h"
-#include "cjk_font_manager.h"
+#include "cjk_filename_glyphs.h"
 #include "config.h"
-#include "display/lv_display_private.h"
+#include "core/http_executor.h"
+#include "core/update_queue.h"
+#include "detect_printer_cmd.h"
+#include "discovery_steps.h"
 #include "display_manager.h"
+#include "env_knobs.h"
 #include "env_refusal_notice.h"
 #include "environment_config.h"
+#include "fbdev_signal_clear.h"
 #include "gcode_response_routing.h"
 #include "hardware_fingerprint.h"
 #include "hardware_role_registry.h"
 #include "hardware_validator.h"
 #include "helix_version.h"
-#include "http_executor.h"
 #include "input_settings_manager.h"
 #include "job_queue_state.h"
 #include "keyboard_shortcuts.h"
@@ -45,6 +44,7 @@
 #include "led/led_auto_state.h"
 #include "led/led_controller.h"
 #include "light_button_config.h"
+#include "main_loop_wake.h"
 #include "moonraker_manager.h"
 #include "page_scroll_auto_inject.h"
 #include "panel_factory.h"
@@ -56,6 +56,7 @@
 #include "printer_recovery_service.h"
 #include "printer_session.h"
 #include "process_guards.h"
+#include "u1_stock_screen.h"
 #ifdef HELIX_HAS_PWM_SOUND
 #include "pwm_sound_backend.h"
 #endif
@@ -65,19 +66,20 @@
 #include "remote_control_server.h"
 #endif
 #include "audio_settings_manager.h"
+#include "core/static_panel_registry.h"
+#include "core/static_subject_registry.h"
+#include "remote_screen_service.h"
+#include "rotation_probe.h"
 #include "rpc_error_correlation.h"
 #include "screenshot.h"
 #include "sensor_state.h"
 #include "sound_manager.h"
 #include "spoolman_active_spool_sync.h"
-#include "static_panel_registry.h"
-#include "static_subject_registry.h"
 #include "subject_initializer.h"
 #include "temp_graph_controller.h"
 #include "temperature_history_manager.h"
 #include "thermal_rate_model.h"
 #include "timelapse_state.h"
-#include "timezone_env.h"
 #include "translation_loader.h"
 #include "wizard_config_paths.h"
 
@@ -95,8 +97,11 @@
 #include "ui_error_reporting.h"
 #include "ui_event_safety.h"
 #include "ui_fan_control_overlay.h"
+#include "ui_filament_motion_glyph.h"
 #include "ui_gcode_viewer.h"
 #include "ui_gradient_canvas.h"
+#include "ui_guided_device_flow.h"
+#include "ui_humidity_drop.h"
 #include "ui_icon.h"
 #include "ui_icon_loader.h"
 #include "ui_keyboard_manager.h"
@@ -107,7 +112,6 @@
 #include "ui_notification.h"
 #include "ui_notification_history.h"
 #include "ui_notification_manager.h"
-#include "ui_observer_guard.h"
 #include "ui_overlay_network_settings.h"
 #include "ui_panel_ams.h"
 #include "ui_panel_ams_overview.h"
@@ -127,6 +131,7 @@
 #include "ui_panel_screws_tilt.h"
 #include "ui_panel_settings.h"
 #include "ui_panel_spoolman.h"
+#include "ui_plate_glow.h"
 #include "ui_preflight_check_modal.h"
 #include "ui_print_tune_overlay.h"
 #include "ui_printer_status_icon.h"
@@ -141,13 +146,14 @@
 #include "ui_settings_sensors.h"
 #include "ui_severity_card.h"
 #include "ui_spaghetti_detection_modal.h"
-#include "ui_status_pill.h"
 #include "ui_switch.h"
 #include "ui_temp_display.h"
 #include "ui_theme_editor_overlay.h"
 #include "ui_tile_rung.h"
 #include "ui_toast_manager.h"
 #include "ui_touch_calibration_overlay.h"
+#include "ui_unit_art.h"
+#include "ui_update_notify_modal.h"
 #include "ui_utils.h"
 #include "ui_wizard.h"
 #include "ui_wizard_ams_identify.h"
@@ -156,6 +162,7 @@
 #include "ui_wizard_wifi.h"
 
 #include "color_utils.h"
+#include "core/observer_guard.h"
 #include "preflight_validator.h"
 #include "ui/ui_widget_helpers.h"
 
@@ -166,16 +173,22 @@
 #include "ui_panel_glyphs.h"
 #endif
 
+#include "ui_ipv4_revert_retry.h"
+
 #include "active_print_media_manager.h"
 #include "android_asset_extractor.h"
-#include "data_root_resolver.h"
+#include "board_identity.h"
+#include "core/data_root_resolver.h"
 #include "display_settings_manager.h"
+#include "glass_gate.h"
 #include "helix_sparkline.h"
 #include "setting_group.h"
 #include "temperature_service.h"
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 #include "screensaver.h"
 #endif
+#include "ui_perf_report.h"
+
 #include "display_metrics.h"
 #include "k2_stock_detection_source.h"
 #include "led/ui_led_control_overlay.h"
@@ -183,37 +196,39 @@
 #include "printer_detector.h"
 #include "safety_settings_manager.h"
 #include "settings_manager.h"
-#include "system/afc_message_dedup.h"
 #include "system/config_trust.h"
 #include "system/crash_handler.h"
 #include "system/crash_history.h"
 #include "system/crash_reporter.h"
 #include "system/diagnostics.h"
+#include "system/lvgl_thread_check.h"
 #include "system/telemetry_manager.h"
 #include "system/update_checker.h"
+#include "system/update_rollback.h"
 #include "system_settings_manager.h"
 #include "theme_manager.h"
 #include "u1_stock_detection_source.h"
 #include "upgrade_banner.h"
+#include "volume_key_reader.h"
 #include "wifi_link_monitor.h"
 #include "wifi_manager.h"
 
 // Backend headers
-#include "ui_update_queue.h"
-
 #include "abort_manager.h"
 #include "action_prompt_manager.h"
 #include "action_prompt_modal.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "detection_manager.h"
 #include "filament_sensor_manager.h"
 #include "gcode_file_modifier.h"
+#include "gcode_preview_cache.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "helix-xml/src/xml/lv_xml_translation.h"
 #include "hv/hlog.h" // libhv logging - sync level with spdlog
 #include "json_utils.h"
 #include "logging_init.h"
-#include "lvgl/src/others/translation/lv_translation.h"
+#include "lvgl.h"
 #include "lvgl_log_handler.h"
 #include "main_loop_heartbeat.h"
 #include "memory_monitor.h"
@@ -224,14 +239,17 @@
 #include "moonraker_client.h"
 #include "moonraker_performance_source.h"
 #include "performance_state.h"
+#include "print_health_log.h"
 #if HELIX_HAS_PLUGINS
 #include "plugin_dir_watcher.h"
 #include "plugin_host.h"
 #include "plugin_source_app.h"
 #endif
+#include "cleanup_hold.h"
 #include "platform_table.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
+#include "sigterm_decision.h"
 #include "splash_screen.h"
 #include "standard_macros.h"
 #include "tips_manager.h"
@@ -271,11 +289,6 @@
 
 using namespace helix;
 
-// External globals for logging (defined in cli_args.cpp, populated by parse_cli_args)
-extern std::string g_log_dest_cli;
-extern std::string g_log_file_cli;
-extern std::string g_log_level_cli;
-
 namespace {
 
 // Android lifecycle: background/foreground state set from SDL event handler
@@ -285,6 +298,17 @@ std::atomic<bool> s_app_backgrounded{false};
 std::atomic<bool> s_screenshot_requested{false};
 
 bool s_safe_mode_active = false;
+
+// 32 bits because 32-bit MIPS has no lock-free 64-bit atomic. Wraparound is harmless:
+// callers only subtract two readings.
+std::atomic<uint32_t> s_graceful_sigterm_ms{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+
+uint32_t monotonic_ms_signal_safe() {
+    struct timespec ts {};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint32_t>(ts.tv_sec) * 1000u + static_cast<uint32_t>(ts.tv_nsec / 1000000);
+}
 
 /**
  * @brief Signal handler for SIGINT/SIGTERM
@@ -303,19 +327,45 @@ bool s_safe_mode_active = false;
  * is written up to 500 ms after a change: a SIGTERM inside that window drops
  * the plugin's latest helix.storage.set calls.
  *
- * Async-signal-safe: only write(2) and _exit(2) used — no spdlog.
+ * Exception: while a heater is on that only this app will turn off, SIGTERM
+ * takes the SIGINT path so teardown can send the off (sigterm_action()).
+ *
+ * Async-signal-safe: raw syscalls, lock-free atomics and _exit(2) only — no
+ * spdlog, no allocation.
  */
 void graceful_quit_signal_handler(int sig) {
     if (sig == SIGTERM) {
-        // A supervisor stop is not a crash. Because this path skips
-        // Application::shutdown() — the only other place the crash-restart
-        // marker is cleared — every SIGTERM used to leave its start timestamp
-        // behind. On the Elegoo CC1, COSMOS's resonance-calibration macro
-        // stops and starts the UI through gui-switcher (SIGTERM by pidfile);
-        // three of those inside the 120s window tripped "Crash loop detected"
-        // and HelixScreen refused to boot. unlink(2) is async-signal-safe;
-        // the path was cached at startup so nothing is constructed here.
+        const uint32_t now_ms = monotonic_ms_signal_safe();
+        const uint32_t graceful_at = s_graceful_sigterm_ms.load(std::memory_order_relaxed);
+        const helix::SigtermAction action =
+            helix::sigterm_action(helix::CleanupHold::any_held_signal_safe(), graceful_at != 0,
+                                  helix::ms_since_sigterm_stamp(now_ms, graceful_at));
+        if (action == helix::SigtermAction::Ignore) {
+            return;
+        }
+        if (action == helix::SigtermAction::GracefulQuit) {
+            const int saved_errno = errno;
+            s_graceful_sigterm_ms.store(helix::sigterm_stamp(now_ms), std::memory_order_relaxed);
+            static const char held_msg[] =
+                "[Application] SIGTERM with a cleanup owed: graceful quit\n";
+            ssize_t written = write(STDERR_FILENO, held_msg, sizeof(held_msg) - 1);
+            (void)written;
+            app_request_quit_signal_safe();
+            errno = saved_errno;
+            return;
+        }
+        // A supervisor stop is not a crash. This path skips
+        // Application::shutdown(), the only other place the crash-restart
+        // marker is cleared, so the marker must go here or a SIGTERM leaves its
+        // start timestamp behind. On the Elegoo CC1, COSMOS's resonance-calibration
+        // macro stops and starts the UI through gui-switcher (SIGTERM by pidfile);
+        // three of those inside the 120s window would trip "Crash loop detected"
+        // and refuse to boot. unlink(2) is async-signal-safe; the path was cached
+        // at startup so nothing is constructed here.
         helix::clear_crash_marker_signal_safe();
+        // Blank the panel, or the last frame shows through a reboot's boot
+        // screen. open/write/close only; a no-op unless fbdev registered it.
+        helix::clear_framebuffer_signal_safe();
 #ifdef HELIX_HAS_PWM_SOUND
         PWMSoundBackend::silence_signal_safe();
 #endif
@@ -326,6 +376,14 @@ void graceful_quit_signal_handler(int sig) {
     }
     // SIGINT and any other caught signal: graceful path
     app_request_quit_signal_safe();
+}
+
+/// The enqueue hook while the display sleeps. Main-thread work queued during a pass is
+/// drained in that pass, so only another thread's enqueue needs to wake the loop.
+void notify_loop_from_other_thread() {
+    if (!helix::ui::UpdateQueue::is_main_thread()) {
+        helix::main_loop_wake::notify();
+    }
 }
 
 } // namespace
@@ -339,6 +397,10 @@ extern "C" void helix_notify_app_backgrounded() {
 extern "C" void helix_notify_app_foregrounded() {
     s_app_backgrounded.store(false);
     spdlog::info("[Application] App returning to foreground");
+}
+
+bool Application::app_backgrounded() {
+    return s_app_backgrounded.load();
 }
 
 const std::string& instance_lock_path() {
@@ -409,9 +471,9 @@ int Application::run(int argc, char** argv) {
 #ifdef __ANDROID__
     // Extract APK assets to internal storage before data root resolution
     helix::android_extract_assets_if_needed();
+    helix::android_configure_backup_dirs();
 #endif
 
-    // Ensure we're running from the project root
     ensure_project_root_cwd();
 
     // Phase 1: Parse command line args
@@ -466,6 +528,8 @@ int Application::run(int argc, char** argv) {
     // (prestonbrown/helixscreen#1712). No-op when the launcher exported
     // neither handoff variable (dev runs, clean file).
     helix::surface_env_refusal_from_launcher();
+    // Stock-firmware U1: SSH did not come up although Root access is on.
+    helix::u1::surface_root_ssh_down_from_hook();
 
     // Snapshot the marker path for the SIGTERM handler. init_config() has run,
     // so writable_path() now resolves; the handler cannot construct this itself.
@@ -496,10 +560,27 @@ int Application::run(int argc, char** argv) {
     spdlog::info("[Application] ========================");
     spdlog::info("[Application] HelixScreen {} ({})", helix_version(), helix_git_hash());
 
+    // --test aborts on the first LVGL call made off the LVGL thread, as the unit
+    // tests do; HELIX_LVGL_THREAD_CHECK=report logs each call site and carries on.
+    {
+        using namespace helix::lvgl_thread_check;
+        set_mode(mode_from_env(get_runtime_config()->is_test_mode() ? Mode::Abort : Mode::Off));
+    }
+
     // Every path this process uses is chosen by a cascade with a user override
     // on every rung, so the log has to carry the resolved values: a support case
     // on an overridden box cannot be answered from the rules alone.
     helix::diagnostics::log_diagnostics();
+    if (m_screen_size_env) {
+        if (m_screen_size_env_valid) {
+            spdlog::info("[Application] Screen size from HELIX_SCREEN_SIZE: {}x{}", m_screen_width,
+                         m_screen_height);
+        } else {
+            spdlog::warn("[Application] Invalid HELIX_SCREEN_SIZE='{}' — use named size "
+                         "(micro/tiny/small/medium/large/xlarge) or WxH (e.g. 480x400)",
+                         *m_screen_size_env);
+        }
+    }
     spdlog::debug("[Application] Target: {}x{}", m_screen_width, m_screen_height);
     spdlog::debug("[Application] DPI: {}{}", (m_args.dpi > 0 ? m_args.dpi : LV_DPI_DEF),
                   (m_args.dpi > 0 ? " (custom)" : " (default)"));
@@ -528,8 +609,9 @@ int Application::run(int argc, char** argv) {
         spdlog::warn("[Application] Booting in SAFE MODE — Moonraker connection deferred");
     }
 
-    // Cleanup stale temp files from G-code modifications
+    // Cleanup stale temp files from G-code modifications and interrupted preview downloads
     size_t cleaned = helix::gcode::GCodeFileModifier::cleanup_temp_files();
+    cleaned += helix::gcode::preview_cache_sweep_partials(get_helix_cache_dir("gcode_temp"));
     if (cleaned > 0) {
         spdlog::info("[Application] Cleaned up {} stale G-code temp file(s)", cleaned);
     }
@@ -601,7 +683,7 @@ int Application::run(int argc, char** argv) {
     get_printer_state().set_active_printer_name(m_config->get_active_printer_name());
 
     // Phase 9b: Initialize Moonraker (creates client + API)
-    // Now works because PrinterState exists from phase 9a.
+    // PrinterState exists from phase 9a.
     // Start HTTP executors first — the Moonraker APIs submit to them on
     // every request. Two lanes (fast for REST, slow for file transfers)
     // prevent a large upload from head-of-line blocking status polls.
@@ -611,39 +693,7 @@ int Application::run(int argc, char** argv) {
         return 1;
     }
 
-    // Initialize UpdateChecker before panel subjects (subjects must exist for XML binding)
-    // On Android the checker still runs (so "Check for Updates" works), but
-    // "Install Update" opens the store or release page the APK came from.
-    UpdateChecker::instance().init();
-
-    // Initialize UpgradeBanner — creates the persistent top-banner widget on
-    // lv_layer_top and observes UpdateChecker state. Ships hidden because the
-    // /upgrade_nudge/intensity setting defaults to 'off'; flipped to
-    // 'aggressive' for the 1.0 rollout (no code change needed).
-    m_upgrade_banner.init();
-
-    // Initialize CrashReporter (independent of telemetry)
-    // Write mock crash file first if --mock-crash flag is set (requires --test)
-    const std::string user_config_dir = helix::get_user_config_dir();
-    if (get_runtime_config()->mock_crash) {
-        crash_handler::write_mock_crash_file(user_config_dir + "/crash.txt");
-        spdlog::info("[Application] Wrote mock crash file for testing");
-    }
-    helix::CrashHistory::instance().init(user_config_dir);
-    m_crash_reporter.init(user_config_dir);
-    // Cross-session seed for AFC's latched message dedup (uninitialized
-    // before this point, which reads as "every message is new").
-    AfcMessageDedup::instance().init(user_config_dir);
-
-    // Initialize TelemetryManager (opt-in, default OFF)
-    // Note: record_session() is called after m_session.init_panel_subjects() so that
-    // SettingsManager subjects are ready and the enabled state can be synced.
-    TelemetryManager::instance().init(user_config_dir);
-
-    // First heap snapshot, before panel construction and XML load. Later
-    // snapshots are diffed against this to narrow down which startup phase
-    // burns allocator arena on small-RAM devices.
-    TelemetryManager::instance().record_memory_snapshot("post_telemetry_init");
+    init_process_services();
 
     // Phase 9c: Initialize panel subjects with API injection
     // Panels receive API at construction - no deferred set_api() needed
@@ -668,30 +718,12 @@ int Application::run(int argc, char** argv) {
     }
 
     // Sync TelemetryManager's LVGL subject with its current enabled state.
-    // TelemetryManager already loaded the value from settings.json in init();
-    // this call no longer needs to pull from SystemSettingsManager (which
-    // used to be a separate source of truth — the sync here silently
-    // disabled telemetry whenever settings.json lacked /telemetry_enabled).
-    // Instead, re-assert the already-loaded state so start_auto_send() runs
-    // now that discovery has completed.
+    // TelemetryManager loaded the value from settings.json in init(); re-assert
+    // that state (SystemSettingsManager is not a second source of truth) so
+    // start_auto_send() runs now that discovery has completed.
     TelemetryManager::instance().set_enabled(TelemetryManager::instance().is_enabled());
 
-    // Initialize SoundManager (audio feedback)
-    // Backend detection (PWM, ALSA, SDL) is checked by PrinterCapabilitiesState
-    // to show sound settings even without a Klipper beeper output_pin.
-    SoundManager::instance().initialize();
-    SoundManager::instance().play("startup", SoundPriority::EVENT);
-
-    // Backend is now picked: seed the backend subjects so the Sound overlay's
-    // device-row and Test Tracker bindings resolve correctly. Subjects init
-    // before SoundManager, so the values are stale until this refresh.
-    AudioSettingsManager::instance().refresh_backend_subjects();
-
-    // Show sound settings immediately if a local backend exists,
-    // without waiting for hardware discovery / Klipper connection.
-    if (SoundManager::instance().has_backend()) {
-        get_printer_state().capabilities_state().set_sound_backend_available(true);
-    }
+    init_sound_services();
 
     // --test fails loudly where the XML and the C++ disagree (a required
     // widget missing from its component), as the unit tests do.
@@ -702,14 +734,15 @@ int Application::run(int argc, char** argv) {
         shutdown();
         return 1;
     }
+    init_volume_keys();
 
     // Post-UI safety net: phases 11-16b run finalize_setup,
     // overlay construction, and the first synchronous render. Any std::exception
     // escaping here unwinds out of run() into main()'s catch and exits 134,
     // which the watchdog interprets as a deterministic crash and (after
-    // CRASH_LOOP_MAX_CRASHES) shows the recovery dialog. main_loop()'s own
+    // kCrashLoopMaxCrashes) shows the recovery dialog. main_loop()'s own
     // crash guard wraps its iterations but does not cover this pre-loop
-    // window — a follow_overlay regression can hit exactly here, in
+    // window — a follow_overlay failure can hit exactly here, in
     // HomePanel::finalize_setup() → set_config(null) (json::type_error::306).
     // Catch + log + breadcrumb + toast + continue so the user gets a degraded
     // but usable app instead of a watchdog crash loop they can only escape by
@@ -843,6 +876,11 @@ int Application::run(int argc, char** argv) {
                 0 /* sticky */);
         }
 
+        // A crash loop on an automatically installed version asks the launcher
+        // to roll it back; otherwise it reports healthy once it has run a while.
+        helix::update::on_ui_ready(s_safe_mode_active ||
+                                   get_runtime_config()->crash_loop_safe_mode);
+
         // Phase 14b: Check WiFi availability if expected
         check_wifi_availability();
 
@@ -890,81 +928,8 @@ int Application::run(int argc, char** argv) {
         }
 #endif
 
-        // Phase 15: Start memory monitoring (logs at TRACE level, -vvv)
-        helix::MemoryMonitor::instance().start(5000);
-        helix::MemoryMonitor::instance().set_warning_callback(
-            [](const helix::MemoryWarningEvent& event) {
-                TelemetryManager::instance().record_memory_warning(event);
-            });
-
-        // Main-loop hang detection. A deadlocked UI thread leaves the process
-        // alive and the screen lit, so the watchdog (which only supervises exit)
-        // cannot see it and the user just gets a panel that ignores touch.
-        //
-        // Detection only for now — this reports and does not kill. The abort
-        // lives behind one guarded call site below so turning it on later is a
-        // single change rather than a refactor.
-        {
-            uint32_t hang_ms = helix::MainLoopHangDetector::DEFAULT_THRESHOLD_MS;
-            if (const char* env = std::getenv("HELIX_HANG_THRESHOLD_SEC")) {
-                char* end = nullptr;
-                const long secs = std::strtol(env, &end, 10);
-                if (end != env && secs >= 0 && secs <= 3600) {
-                    hang_ms = static_cast<uint32_t>(secs) * 1000u;
-                    spdlog::info("[Application] Main-loop hang threshold overridden to {}s{}", secs,
-                                 secs == 0 ? " (disabled)" : "");
-                } else {
-                    spdlog::warn("[Application] Ignoring bad HELIX_HANG_THRESHOLD_SEC='{}' "
-                                 "(want 0-3600)",
-                                 env);
-                }
-            }
-            helix::MemoryMonitor::instance().set_hang_threshold_ms(hang_ms);
-        }
-        helix::MemoryMonitor::instance().set_hang_callback([](uint32_t stalled_ms) {
-            // Runs on the monitor thread. record_error() is documented as safe
-            // from background threads, and deliberately so here: the UI thread
-            // is the thing that is wedged, so anything routed through
-            // UpdateQueue would never be delivered.
-            TelemetryManager::instance().record_error(
-                "ui", "main_loop_hang", fmt::format("stalled_{}s", stalled_ms / 1000));
-            crash_handler::breadcrumb::note("main_loop", "hang");
-        });
-
-        // Drop LVGL's decoded-image cache on critical pressure. Printer images,
-        // thumbnails, and XML-loaded PNGs live here as full ARGB8888 pixel buffers
-        // (e.g. a 300x300 printer image is ~360KB decoded). Freeing them forces
-        // the next draw to re-decode, which is cheap compared to an OOM kill.
-        // Responder fires on the monitor thread — defer to UI thread via
-        // queue_update: lv_image_cache_drop() reaches into the draw units
-        // (LV_EVENT_INVALIDATE_AREA broadcast) which is not safe off the UI thread.
-        helix::MemoryMonitor::instance().add_pressure_responder(
-            [](helix::MemoryPressureLevel level) {
-                if (level >= helix::MemoryPressureLevel::critical) {
-                    helix::ui::queue_update("Application::run", []() {
-                        spdlog::warn("[Application] Pressure response: dropping LVGL image cache");
-                        crash_handler::breadcrumb::note("lvgl_imgcache", "drop");
-                        lv_image_cache_drop(nullptr);
-                    });
-                }
-            });
-
-        // Drop all live G-code viewer state on critical pressure. ParsedGCodeFile
-        // + GPU geometry can easily run hundreds of MB; on devices that nominally
-        // have plenty of RAM but accumulate process RSS (telemetry: pi32 held
-        // 632MB through and post-print), this is the largest single reclamation
-        // available. Each viewer's clear callback (installed by the owning panel)
-        // also flips the panel's mode subject back to thumbnail so the user sees
-        // the slicer preview rather than a blank rectangle.
-        helix::MemoryMonitor::instance().add_pressure_responder(
-            [](helix::MemoryPressureLevel level) {
-                if (level >= helix::MemoryPressureLevel::critical) {
-                    helix::ui::queue_update("Application::run", []() {
-                        crash_handler::breadcrumb::note("gcode_viewer", "pressure_clear");
-                        ui_gcode_viewer_clear_all_active();
-                    });
-                }
-            });
+        // Phases 14d and 15
+        init_monitoring_services();
 
         // Phase 16b: Force full screen refresh
         // On framebuffer displays with PARTIAL render mode, some widgets may not paint
@@ -1025,971 +990,10 @@ int Application::run(int argc, char** argv) {
     return result;
 }
 
-void Application::ensure_project_root_cwd() {
-    using EnvConfig = helix::config::EnvironmentConfig;
-
-    // HELIX_DATA_DIR takes priority - allows standalone deployment
-    // Validate BEFORE chdir to avoid corrupting the working directory
-    if (auto data_dir = EnvConfig::get_data_dir()) {
-        if (helix::is_valid_data_root(data_dir->c_str())) {
-            if (chdir(data_dir->c_str()) == 0) {
-                spdlog::info("[Application] Using HELIX_DATA_DIR: {}", *data_dir);
-                return;
-            }
-            spdlog::warn("[Application] HELIX_DATA_DIR '{}' valid but chdir failed: {}", *data_dir,
-                         strerror(errno));
-        } else {
-            spdlog::warn("[Application] HELIX_DATA_DIR '{}' has no ui_xml/ directory", *data_dir);
-        }
-    }
-
-    // Fall back to auto-detection from executable path
-    char exe_path[PATH_MAX];
-
-#ifdef __APPLE__
-    uint32_t size = sizeof(exe_path);
-    if (_NSGetExecutablePath(exe_path, &size) != 0) {
-        spdlog::warn("[Application] Could not get executable path");
-        return;
-    }
-    char resolved[PATH_MAX];
-    if (realpath(exe_path, resolved)) {
-        strncpy(exe_path, resolved, PATH_MAX - 1);
-        exe_path[PATH_MAX - 1] = '\0';
-    }
-#elif defined(__linux__)
-    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (len == -1) {
-        spdlog::warn("[Application] Could not read /proc/self/exe");
-        return;
-    }
-    exe_path[len] = '\0';
-#else
-    return;
-#endif
-
-    std::string data_root = helix::resolve_data_root_from_exe(exe_path);
-    if (!data_root.empty()) {
-        if (chdir(data_root.c_str()) == 0) {
-            spdlog::info("[Application] Auto-detected data root: {}", data_root);
-            return;
-        }
-        spdlog::warn("[Application] Found data root '{}' but chdir failed: {}", data_root,
-                     strerror(errno));
-    }
-
-    // Last resort: check if CWD already has what we need
-    char cwd[PATH_MAX];
-    if (getcwd(cwd, sizeof(cwd)) && helix::is_valid_data_root(cwd)) {
-        spdlog::debug("[Application] Current working directory is already valid: {}", cwd);
-        return;
-    }
-
-    spdlog::error("[Application] Could not find HelixScreen data root (ui_xml/ directory). "
-                  "Set HELIX_DATA_DIR or run from the install directory.");
-}
-
-bool Application::parse_args(int argc, char** argv) {
-    // Parse CLI args first
-    if (!helix::parse_cli_args(argc, argv, m_args, m_screen_width, m_screen_height)) {
-        return false;
-    }
-
-    // Apply environment variable overrides using type-safe EnvironmentConfig
-    using EnvConfig = helix::config::EnvironmentConfig;
-
-    // HELIX_SCREEN_SIZE: screen size override (alternative to -s flag)
-    // Only applies if -s was not passed on the command line
-    if (m_screen_width == 0 && m_screen_height == 0) {
-        if (auto size_str = EnvConfig::get_screen_size()) {
-            if (helix::parse_screen_size_string(size_str->c_str(), m_screen_width,
-                                                m_screen_height)) {
-                spdlog::info("[Application] Screen size from HELIX_SCREEN_SIZE: {}x{}",
-                             m_screen_width, m_screen_height);
-            } else {
-                spdlog::warn("[Application] Invalid HELIX_SCREEN_SIZE='{}' — use named size "
-                             "(micro/tiny/small/medium/large/xlarge) or WxH (e.g. 480x400)",
-                             *size_str);
-            }
-        }
-    }
-
-    // HELIX_AUTO_QUIT_MS: auto-quit timeout (100ms - 1hr)
-    if (m_args.timeout_sec == 0) {
-        if (auto timeout = EnvConfig::get_auto_quit_seconds()) {
-            m_args.timeout_sec = *timeout;
-        }
-    }
-
-    // HELIX_AUTO_SCREENSHOT: enable screenshot mode
-    if (EnvConfig::get_screenshot_enabled()) {
-        m_args.screenshot_enabled = true;
-    }
-
-    // HELIX_AMS_GATES: mock AMS gate count (1-16)
-    if (auto gates = EnvConfig::get_mock_ams_gates()) {
-        get_runtime_config()->mock_ams_gate_count = *gates;
-    }
-
-    // HELIX_BENCHMARK: benchmark mode
-    if (EnvConfig::get_benchmark_mode()) {
-        spdlog::info("[Application] Benchmark mode enabled");
-    }
-
-    return true;
-}
-
-bool Application::init_config() {
-    m_config = Config::get_instance();
-
-    // Use separate config file for test mode to avoid conflicts with real printer settings
-    const char* config_path = get_runtime_config()->test_mode ? RuntimeConfig::TEST_CONFIG_PATH
-                                                              : RuntimeConfig::PROD_CONFIG_PATH;
-    spdlog::info("[Application] Using config: {}", config_path);
-    m_config->init(config_path);
-
-    // Route per-tool writable state (tool_spools.json) through the same
-    // HELIX_CONFIG_DIR override that Config::init honors. Without this,
-    // ToolState::config_dir_ stays at the default "config" (relative to CWD)
-    // and spool-per-tool saves silently fail on read-only baseline installs
-    // where the install tree is on a squashfs rootfs.
-    if (const char* env_dir = std::getenv("HELIX_CONFIG_DIR");
-        env_dir != nullptr && env_dir[0] != '\0') {
-        helix::ToolState::instance().set_config_dir(env_dir);
-        spdlog::info("[Application] ToolState config dir: {}", env_dir);
-    }
-
-    // Load persisted thermal heating rates so estimates are available immediately
-    ThermalRateManager::instance().load_from_config(*m_config);
-
-    return true;
-}
-
-bool Application::init_logging() {
-    using namespace helix::logging;
-
-    // Apply the configured timezone BEFORE the first timestamped line. It is
-    // applied again later by DisplaySettingsManager::init_subjects() (which owns
-    // the setting and its subject) — idempotent, and by then the value already
-    // matches. Without this the log's wall clock jumps mid-startup on any device
-    // whose configured zone differs from the host's, which reads as a stall in a
-    // debug bundle (#1218: a 5-hour jump inside a single startup sequence).
-    // Unknown zones are left to glibc, which treats an unparseable TZ as UTC —
-    // the same fallback DisplaySettingsManager applies.
-    helix::timezone_env::apply(m_config->get<std::string>("/display/timezone", "UTC").c_str());
-
-    LogConfig log_config;
-
-    // HELIX_LOG_* is read HERE, not only translated by scripts/helix-launcher.sh
-    // into --log-dest/--log-file/--log-level. The launcher is not always in the
-    // picture: a systemd unit with Environment=, a hand-run binary over SSH, and
-    // third-party init scripts (ZMOD ships its own fork of ours) all start
-    // helix-screen directly, and until now every HELIX_LOG_* they exported was
-    // silently ignored — the variables looked configurable and were not (#1249).
-    // The launcher's flags still win, because a CLI flag outranks the env below.
-    const std::string env_log_dest =
-        log_env_override("HELIX_LOG_DEST", &is_valid_log_target, log_target_accepted_values());
-    const std::string env_log_level =
-        log_env_override("HELIX_LOG_LEVEL", &is_valid_log_level, log_level_accepted_values());
-    // No validity predicate for a path: any string is a candidate, and an
-    // unopenable one degrades to the platform's normal sink inside init().
-    const std::string env_log_file = log_env_override("HELIX_LOG_FILE", nullptr, nullptr);
-
-    // Resolve log level: --log-level > HELIX_LOG_LEVEL > -v flags > config file > defaults
-    std::string config_level = m_config->get<std::string>("/log_level", "");
-    if (!g_log_level_cli.empty()) {
-        log_config.level = parse_level(g_log_level_cli, spdlog::level::warn);
-    } else if (!env_log_level.empty()) {
-        log_config.level = parse_level(env_log_level, spdlog::level::warn);
-    } else {
-        log_config.level =
-            resolve_log_level(m_args.verbosity, config_level, get_runtime_config()->test_mode);
-    }
-
-    // An explicit -v/--log-level means the user asked to watch the logs, so attach
-    // the console sink even when stdout is a pipe. Without this, `helix-screen -vv |
-    // tee run.log` on any box with a systemd journal socket produces no output at
-    // all — auto-detection picks the Journal target, whose console gate is
-    // isatty(stdout). A bare run with no flag keeps the journal-only behavior.
-    //
-    // HELIX_LOG_LEVEL counts as explicit for the same reason the flag does: the
-    // launcher already turns that variable into --log-level=, so it has ALWAYS
-    // set force_console on a launcher-started device. Treating the direct-env
-    // path differently would make the same helixscreen.env behave one way under
-    // the launcher and another under systemd/a forked init script, which is the
-    // exact inconsistency this block exists to remove. The blast radius is
-    // bounded: force_console only adds a sink for a PIPE — should_add_console()
-    // still refuses a regular file or socket, which is where the daemon
-    // double-log (the Snapmaker U1 tmpfs blowout) came from.
-    log_config.force_console =
-        m_args.verbosity > 0 || !g_log_level_cli.empty() || !env_log_level.empty();
-
-    // --test always gets a console sink, whatever stdout is (pipe, file, socket).
-    // Read here rather than inside logging_init.cpp because that TU is linked into
-    // the watchdog build, which does not link runtime_config.o.
-    log_config.test_mode = get_runtime_config()->test_mode;
-
-    // Resolve log destination: CLI > HELIX_LOG_DEST > config > auto
-    log_config.target = parse_log_target(resolve_log_setting(
-        g_log_dest_cli, env_log_dest, m_config->get<std::string>("/log_dest", "auto")));
-
-    // Resolve log file path: CLI > HELIX_LOG_FILE > config. A config-sourced
-    // path must pass the same confinement the launcher applies to
-    // HELIX_LOG_FILE (see helix::config_trust::log_path_allowed): settings.json
-    // is web-writable and must not aim a root-written log at arbitrary files.
-    // A refused path falls through to CLI/env, then the default location.
-    std::string config_log_path = m_config->get<std::string>("/log_path", "");
-    if (!config_log_path.empty() && !helix::config_trust::log_path_allowed(config_log_path)) {
-        spdlog::warn("[Application] /log_path '{}' refused (must be a *.log file under /tmp, "
-                     "/var/log or the install dir, no .. , not a symlink) - using the default",
-                     config_log_path);
-        config_log_path.clear();
-    }
-    log_config.file_path = resolve_log_setting(g_log_file_cli, env_log_file, config_log_path);
-
-    init(log_config);
-
-    // Set libhv log level from config (CLI -v flags don't affect libhv)
-    spdlog::level::level_enum hv_spdlog_level = parse_level(config_level, spdlog::level::warn);
-    hlog_set_level(libhv_level_for(hv_spdlog_level));
-
-    return true;
-}
-
-bool Application::init_display() {
-#ifdef HELIX_DISPLAY_SDL
-    // Set window position environment variables
-    if (m_args.display_num >= 0) {
-        char display_str[32];
-        snprintf(display_str, sizeof(display_str), "%d", m_args.display_num);
-        setenv("HELIX_SDL_DISPLAY", display_str, 1);
-    }
-    if (m_args.x_pos >= 0 && m_args.y_pos >= 0) {
-        char x_str[32], y_str[32];
-        snprintf(x_str, sizeof(x_str), "%d", m_args.x_pos);
-        snprintf(y_str, sizeof(y_str), "%d", m_args.y_pos);
-        setenv("HELIX_SDL_XPOS", x_str, 1);
-        setenv("HELIX_SDL_YPOS", y_str, 1);
-    }
-#endif
-
-    m_display = std::make_unique<DisplayManager>();
-    DisplayManager::Config config;
-    config.width = m_screen_width;
-    config.height = m_screen_height;
-    // The first-boot probe's kernel panel_orientation is applied here, as the
-    // configured rotation, so it is in place before the backends create their
-    // input devices and gate the stored touch range on it (#1428).
-    m_rotation_probe_wanted = rotation_probe_wanted();
-    m_kernel_orientation =
-        m_rotation_probe_wanted ? DisplayBackend::detect_panel_orientation() : -1;
-    config.rotation =
-        helix::startup_rotation(m_args.rotation, m_rotation_probe_wanted, m_kernel_orientation);
-    config.size_was_explicit = m_args.size_was_explicit;
-
-    // Get scroll config from settings.json
-    config.scroll_throw =
-        m_config->get<int>("/input/scroll_throw", InputSettingsManager::DEFAULT_SCROLL_THROW);
-    config.scroll_limit = m_config->get<int>("/input/scroll_limit", 10);
-
-    // Allow headless/VNC operation without a touchscreen
-    const char* req_ptr = std::getenv("HELIX_REQUIRE_POINTER");
-    if (req_ptr && (std::string(req_ptr) == "0" || std::string(req_ptr) == "false")) {
-        config.require_pointer = false;
-        spdlog::info("[Application] Pointer input not required (HELIX_REQUIRE_POINTER={})",
-                     req_ptr);
-    }
-
-    // Tell DisplayManager to skip framebuffer ioctls (FBIOBLANK, FBIOPAN_DISPLAY)
-    // when splash is active — the splash process already owns and configured the display.
-    config.splash_active = (get_runtime_config()->splash_pid > 0);
-
-    if (!m_display->init(config)) {
-        spdlog::error("[Application] Display initialization failed");
-        return false;
-    }
-
-    // Update screen dimensions from what the display actually resolved to.
-    // DisplayManager::init() handles config rotation AND kernel panel orientation
-    // auto-detection (with DRM→fbdev fallback), so dimensions already reflect
-    // any rotation applied.
-    m_screen_width = m_display->width();
-    m_screen_height = m_display->height();
-
-    // Reconnect the WebSocket when the display wakes from sleep. The app
-    // background/foreground path (on_enter_foreground) already force-reconnects,
-    // but on Android the SDL background/foreground event pair is unreliable for
-    // the display-off/on round trip — the Activity may not get a clean
-    // onPause/onResume, so m_backgrounded never flips and the reconnect is
-    // skipped. This sleep callback closes that gap (#1245).
-    //
-    // Android ONLY, deliberately. force_reconnect() tears the socket down and
-    // rebuilds it synchronously on whatever thread calls it, and this callback
-    // runs on the UI thread. The Linux fbdev/DRM fleet never backgrounds the
-    // process on display sleep — the connection stays up and the health timer
-    // keeps running — so there is nothing to re-establish on wake, and running
-    // the teardown anyway only exposes the main loop to blocking inside it.
-    //
-    // Registered here, alongside the DisplayManager that owns the callback list,
-    // rather than in m_session.connect_moonraker(): that runs again on every printer
-    // switch, and register_sleep_callback() only appends — there is no
-    // unregister — so each switch would stack another copy and fire one extra
-    // force_reconnect() per wake. init_display() runs once per process, and the
-    // captured `this` owns m_display, so the callback list cannot outlive it.
-    // m_session.moonraker() is read lazily at wake time and need not exist yet.
-#ifdef __ANDROID__
-    m_display->register_sleep_callback([this](bool sleeping) {
-        if (!sleeping && m_session.moonraker() && m_session.moonraker()->client()) {
-            // Debounce: on_enter_foreground() may have already called
-            // force_reconnect for the same wake event. Skip if it ran
-            // within the last 5 seconds — the second call would bump
-            // the connection generation and make the first discovery's
-            // subscription stale (#1245).
-            auto now = std::chrono::steady_clock::now();
-            if (now - m_last_force_reconnect < std::chrono::seconds(5)) {
-                spdlog::debug("[Application] Display woke — skipping reconnect (debounced, "
-                              "on_enter_foreground ran recently)");
-                return;
-            }
-            spdlog::info("[Application] Display woke — reconnecting WebSocket");
-            m_last_force_reconnect = now;
-            m_session.moonraker()->client()->force_reconnect();
-        }
-    });
-#endif
-
-    // Android is the one platform whose reported DPI can be trusted: OEMs must
-    // declare it and SDL reads it straight from DisplayMetrics. Every Linux
-    // target is excluded on purpose — a survey of the eight test devices found
-    // the reported physical size wrong or absent on six, including a Pi that
-    // reports the official 7" panel's exact active area for a ~115mm screen.
-    std::optional<double> measured_dpi;
-#ifdef __ANDROID__
-    {
-        float ddpi = 0, hdpi = 0, vdpi = 0;
-        if (SDL_GetDisplayDPI(0, &ddpi, &hdpi, &vdpi) == 0) {
-            spdlog::info("[Application] Android display DPI: diagonal={:.0f} h={:.0f} v={:.0f}",
-                         ddpi, hdpi, vdpi);
-            if (ddpi > 0) {
-                measured_dpi = static_cast<double>(ddpi);
-            }
-        }
-        spdlog::info("[Application] Android screen: {}x{} (DPI-aware sizing via SDL)",
-                     m_screen_width, m_screen_height);
-    }
-#endif
-
-    // Register LVGL log handler AFTER lv_init() (called inside display->init())
-    // Must be after lv_init() because it resets global state and clears callbacks
-    helix::logging::register_lvgl_log_handler();
-
-    // Always set DPI explicitly. LVGL's lv_display_create() initializes dpi to
-    // LV_DPI_DEF (160), but the fbdev/DRM drivers will OVERWRITE it from the
-    // kernel's reported physical screen size (FBIOGET_VSCREENINFO width/height
-    // in mm, or DRM connector mmWidth). When the driver reports BOGUS physical
-    // dimensions — observed on BTT CB1 / sun4i-drmdrmfb, which reports the
-    // BTT HDMI5 5" panel (real ≈109mm × 65mm) as 890mm × 500mm (≈35"×20",
-    // off by ~8×) — that computes to dpi≈23, and LV_DPX_CALC(23, 10) clamps
-    // PAD_SMALL to 1px via
-    // its MAX(.., 1) safeguard. Result: dropdown / input padding visually
-    // disappears. Forcing dpi here (after the driver has had its chance) makes
-    // the UI immune to lying kernel drivers.
-    // Resolve the panel's physical DPI and turn it into a UI scale factor. The
-    // scale is flat (exactly 1.0) through 225 DPI, which covers every shipping
-    // printer measured, so this is an identity everywhere except phone-class
-    // panels.
-    const helix::ResolvedDpi resolved = helix::DisplayMetrics::resolve_dpi(
-        m_args.dpi, measured_dpi, helix::platform::current_key());
-    const double auto_scale = helix::DisplayMetrics::ui_scale_for_dpi(resolved.dpi);
-    helix::DisplayMetrics::set_auto_scale(auto_scale);
-
-    // The stored UI Scale setting wins over the measurement, which is the
-    // whole point of exposing it: a panel we scale wrongly, or a user who
-    // simply wants larger type, has a way out that does not need a rebuild.
-    // Config rather than DisplaySettingsManager because this runs inside
-    // init_display(), before that manager's subjects exist — both read the
-    // same key. `--dpi` stays upstream of this, overriding the measurement
-    // that Automatic then follows.
-    const int scale_setting = Config::get_instance()->get<int>(
-        "/display/ui_scale_percent", helix::DisplayMetrics::kScaleSettingAutomatic);
-    const double ui_scale = helix::DisplayMetrics::scale_for_setting(scale_setting, auto_scale);
-    helix::DisplayMetrics::set_active_scale(ui_scale);
-
-    // What LVGL gets is LV_DPI_DEF scaled by the SAME factor — never a
-    // kernel-derived number. LVGL turns its DPI into padding via LV_DPX_CALC,
-    // so this makes its internal chrome (and the four lv_dpx() call sites in
-    // our own code) grow in step with the design tokens theme_manager scales.
-    // The two paths are disjoint, so they add rather than compound. At scale
-    // 1.0 this is exactly LV_DPI_DEF, i.e. byte-identical to the previous
-    // behaviour, which is what keeps a lying kernel driver from reaching the
-    // UI at all (a sun4i-drm CB1 reports 23 DPI and would collapse padding to
-    // 1px via LV_DPX's MAX(..,1) floor).
-    int32_t effective_dpi = static_cast<int32_t>(std::lround(LV_DPI_DEF * ui_scale));
-    int32_t pre_set_dpi = lv_display_get_dpi(m_display->display());
-    lv_display_set_dpi(m_display->display(), effective_dpi);
-    spdlog::info("[Application] Display metrics: dpi={:.0f} (source={}) → ui_scale={:.3f} "
-                 "(auto={:.3f}, setting={}), lvgl_dpi={} (was {} before set)",
-                 resolved.dpi, helix::dpi_source_name(resolved.source), ui_scale, auto_scale,
-                 scale_setting == helix::DisplayMetrics::kScaleSettingAutomatic
-                     ? std::string("automatic")
-                     : std::to_string(scale_setting) + "%",
-                 effective_dpi, pre_set_dpi);
-    if (pre_set_dpi < 50 && m_args.dpi == 0) {
-        spdlog::warn("[Application] Display reported dpi={} before set — backend lost LV_DPI_DEF "
-                     "between create and theme init. Fix-forward applied (forced to {}).",
-                     pre_set_dpi, effective_dpi);
-    }
-
-    // Get active screen
-    m_screen = lv_screen_active();
-
-    // Set window icon
-    ui_set_window_icon(m_display->display());
-
-    // Initialize resize handler
-    m_display->init_resize_handler(m_screen);
-
-    // Refresh theme tokens (nav_width, overlay widths, spacing) and the
-    // LayoutManager state on every debounced resize.  Without this hook,
-    // theme_manager_refresh_layout_constants() only fires once at startup
-    // (after the rotation probe) and a runtime size change — e.g. fold/
-    // unfold on a Samsung Fold or Flip — leaves the ui_breakpoint subject
-    // and overlay widths stuck at startup values, and home-screen widgets
-    // do not reflow (#941).  Captureless lambda — must use singletons.
-    m_display->register_resize_callback([]() {
-        auto* dm = DisplayManager::instance();
-        if (!dm)
-            return;
-        lv_display_t* disp = dm->display();
-        if (!disp)
-            return;
-
-        const int w = dm->width();
-        const int h = dm->height();
-        auto& layout = helix::LayoutManager::instance();
-
-        // LayoutManager first: theme_manager_refresh_layout_constants() now
-        // derives ui_is_portrait from LayoutManager::type() (override-aware),
-        // so the type must reflect the new geometry before refresh reads it.
-        // #1255.
-        layout.init(w, h);
-        theme_manager_refresh_layout_constants(disp);
-        // Components register with the tokens and layout variant of the moment;
-        // idle ones register again at the new geometry on their next use.
-        helix::unregister_idle_xml_components();
-
-        // Overlays cache their root widget across show/hide cycles, so the
-        // width applied at push time goes stale when the canvas changes size
-        // (e.g., Android Keep Navigation Bar pins a side bar that insets the
-        // LVGL surface). NavigationManager remembers each live overlay's
-        // resolved width class, so this re-derives the pixel width from the
-        // constants just refreshed above (#941, #1178).
-        NavigationManager::instance().reapply_overlay_widths();
-
-        spdlog::info("[Application] Resize: refreshed theme + layout for {}x{} ({})", w, h,
-                     layout.name());
-    });
-
-    // Tips are NOT loaded here. TipsManager::get_instance() parses the database
-    // on first use instead, so a session that never displays the tips widget
-    // never pays the 105 KB parse or keeps its cache resident.
-
-    spdlog::debug("[Application] Display initialized");
-    helix::MemoryMonitor::log_now("after_display_init");
-
-    // Initialize splash screen manager for deferred exit
-    m_splash_manager.start(get_runtime_config()->splash_pid);
-
-    // Suppress LVGL rendering while splash is alive — prevents framebuffer flicker
-    // from both processes writing to the same framebuffer simultaneously.
-    // Re-enabled in main loop when splash exits.
-    // Validate PID exists: a stale PID from a crashed launcher would cause an
-    // unnecessary wait until the 8-second failsafe kicks in.
-    pid_t splash_pid = get_runtime_config()->splash_pid;
-    if (splash_pid > 0 && kill(splash_pid, 0) == 0 && !m_splash_manager.has_exited()) {
-        m_splash_invalidation_suppression.begin();
-
-        // Replace the flush callback with a no-op while splash is active.
-        // LVGL's invalidation system sends LV_EVENT_REFR_REQUEST which resumes
-        // the refresh timer (undoing lv_timer_pause). This means pausing the timer
-        // alone is insufficient — rendering still happens. By replacing the flush
-        // callback, we ensure nothing reaches the framebuffer even if LVGL renders.
-        lv_display_t* disp = lv_display_get_default();
-        if (disp) {
-            m_original_flush_cb = disp->flush_cb;
-            lv_display_set_flush_cb(disp, [](lv_display_t* d, const lv_area_t*, uint8_t*) {
-                lv_display_flush_ready(d); // Must signal ready to avoid hang
-            });
-            spdlog::debug("[Application] Flush callback replaced with no-op (splash PID {})",
-                          get_runtime_config()->splash_pid);
-        }
-        spdlog::debug("[Application] Display invalidation suppressed while splash is active");
-    }
-
-    return true;
-}
-
-bool Application::init_theme() {
-    // Determine theme mode
-    bool dark_mode;
-    if (m_args.dark_mode_cli >= 0) {
-        dark_mode = (m_args.dark_mode_cli == 1);
-    } else {
-        dark_mode = m_config->get<bool>("/dark_mode", true);
-    }
-
-    // Register globals.xml first (required for theme constants, fonts, spacing tokens)
-    // Note: fonts must be registered before this (done in init_assets phase)
-    lv_result_t globals_result = lv_xml_register_component_from_file(
-        helix::asset_component_uri("ui_xml/globals.xml").c_str());
-    if (globals_result != LV_RESULT_OK) {
-        spdlog::error("[Application] FATAL: Failed to load globals.xml - "
-                      "all XML constants (fonts, colors, spacing) will be missing. "
-                      "Check working directory and verify ui_xml/globals.xml exists.");
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof(cwd))) {
-            spdlog::error("[Application] Current working directory: {}", cwd);
-        }
-        return false;
-    }
-
-    // Initialize theme
-    theme_manager_init(m_display->display(), dark_mode);
-
-    // Apply background color to screen
-    theme_manager_apply_bg_color(m_screen, "screen_bg", LV_PART_MAIN);
-
-    // Show LVGL splash screen only when no external splash process is running.
-    // On embedded targets, helix-splash provides visual coverage during startup;
-    // showing the internal splash too causes a visible double-splash.
-    if (!get_runtime_config()->should_skip_splash() && get_runtime_config()->splash_pid <= 0) {
-        helix::show_splash_screen(m_screen_width, m_screen_height);
-    }
-
-    spdlog::debug("[Application] Theme initialized (dark={})", dark_mode);
-    return true;
-}
-
-bool Application::init_assets() {
-    AssetManager::register_all();
-
-    // TJPGD (built-in JPEG decoder) is auto-initialized by LVGL when LV_USE_TJPGD=1
-    spdlog::debug("[Application] Assets registered");
-    helix::MemoryMonitor::log_now("after_fonts_loaded");
-    return true;
-}
-
-bool Application::rotation_probe_wanted() const {
-    // Run rotation probe on first boot if no rotation is configured.
-    // Skip if: CLI rotation set, env var set, already probed, or config already
-    // has a /display/rotate key (even if 0 — means user already configured it).
-    // HELIX_FORCE_ROTATION_PROBE=1 bypasses all guards (for testing on SDL).
-    if (std::getenv("HELIX_FORCE_ROTATION_PROBE") != nullptr) {
-        spdlog::info("[Application] Rotation probe forced via HELIX_FORCE_ROTATION_PROBE");
-        return true;
-    }
-#if defined(HELIX_DISPLAY_FBDEV) || defined(HELIX_DISPLAY_DRM)
-    if (m_args.rotation == 0 && !std::getenv("HELIX_DISPLAY_ROTATION")) {
-        bool probed = m_config->get<bool>("/display/rotation_probed", false);
-        bool has_rotate_key = m_config->exists("/display/rotate");
-        if (probed || has_rotate_key) {
-            spdlog::info("[Application] Rotation probe skipped: probed={}, has_rotate_key={}",
-                         probed, has_rotate_key);
-            return false;
-        }
-        return true;
-    }
-    spdlog::info("[Application] Rotation probe skipped: cli_rotation={}, env={}", m_args.rotation,
-                 std::getenv("HELIX_DISPLAY_ROTATION") ? std::getenv("HELIX_DISPLAY_ROTATION")
-                                                       : "unset");
-    return false;
-#else
-    spdlog::debug("[Application] Rotation probe skipped: not embedded build");
-    return false;
-#endif
-}
-
-void Application::run_rotation_probe_and_layout() {
-    {
-        const bool should_probe = m_rotation_probe_wanted;
-
-        if (should_probe) {
-            int32_t pre_w = m_screen_width;
-            int32_t pre_h = m_screen_height;
-
-            // Kernel panel_orientation first. It is informational — the kernel
-            // does NOT rotate the framebuffer — and init_display() has already
-            // applied it, so only the config write remains.
-            const int kernel_orientation = m_kernel_orientation;
-            if (kernel_orientation >= 0) {
-                // Orientation detected (0=Normal, 90, 180, 270).
-                if (kernel_orientation > 0) {
-                    spdlog::info("[Application] Auto-detected panel orientation: {}° — "
-                                 "applied at display init, saving to config",
-                                 kernel_orientation);
-                } else {
-                    spdlog::info("[Application] Auto-detected panel orientation: Normal (0°) — "
-                                 "no rotation needed, saving to config");
-                }
-                m_config->set("/display/rotate", kernel_orientation);
-                m_config->set("/display/rotation_probed", true);
-                m_config->save();
-            } else {
-                // kernel_orientation == -1: not detected, run interactive probe.
-                // Dismiss splash first — the probe renders full-screen UI to the
-                // framebuffer, which is invisible while the splash process is
-                // painting over it and the flush callback is suppressed.
-                if (!m_splash_manager.has_exited()) {
-                    spdlog::info("[Application] Dismissing splash for rotation probe");
-                    m_splash_manager.on_discovery_complete();
-                    m_splash_manager.check_and_signal();
-                    restore_flush_callback();
-                    m_splash_invalidation_suppression.end();
-                }
-                m_display->run_rotation_probe();
-                m_screen_width = m_display->width();
-                m_screen_height = m_display->height();
-            }
-
-            // Rotation changed screen dimensions — refresh theme layout constants
-            // (nav_width, overlay widths, spacing tokens) that were calculated
-            // during Phase 6 with pre-rotation dimensions.
-            if (m_screen_width != pre_w || m_screen_height != pre_h) {
-                theme_manager_refresh_layout_constants(m_display->display());
-            }
-        }
-    }
-
-    // Initialize layout manager (after display dimensions are known)
-    auto& layout_mgr = helix::LayoutManager::instance();
-    if (!m_args.layout.empty() && m_args.layout != "auto") {
-        layout_mgr.set_override(m_args.layout);
-    } else {
-        std::string config_layout = m_config->get<std::string>("/display/layout", "auto");
-        if (config_layout != "auto") {
-            layout_mgr.set_override(config_layout);
-        }
-    }
-    layout_mgr.init(m_screen_width, m_screen_height);
-    // LayoutManager just resolved any --layout override. Republish
-    // ui_is_portrait from it so XML visual decisions match the C++ ones; the
-    // startup seed (theme_manager_init) and the rotation-probe refresh both ran
-    // before this point and could only see detect_layout_type(). #1255.
-    theme_manager_refresh_orientation();
-    spdlog::info("[Application] Layout: {} ({})", layout_mgr.name(),
-                 layout_mgr.is_standard() ? "default" : "override");
-}
-
-bool Application::register_widgets() {
-    helix::ui::icon::register_widget();
-    helix::ui::register_tile_rung_binding();
-    ui_status_pill_register_widget();
-    ui_switch_register();
-    ui_card_register();
-    setting_group_register();
-    ui_temp_display_init();
-    ui_ams_mini_status_init();
-    ui_severity_card_register();
-    ui_dialog_register();
-    ui_bed_mesh_register();
-    ui_gcode_viewer_register();
-    ui_gradient_canvas_register();
-    helix::ui::register_helix_sparkline_widget();
-
-    // Initialize component systems
-    ui_component_header_bar_init();
-
-    // Small delay to stabilize display
-    DisplayManager::delay(100);
-
-    // Initialize memory profiling
-    helix::MemoryProfiler::init(m_args.memory_report);
-
-    // Log system memory info
-    auto mem = helix::get_system_memory_info();
-    spdlog::debug("[Application] System memory: total={}MB, available={}MB", mem.total_kb / 1024,
-                  mem.available_mb());
-
-    spdlog::debug("[Application] Widgets registered");
-    return true;
-}
-
-bool Application::register_xml_components() {
-    helix::register_xml_components();
-    spdlog::debug("[Application] XML components registered");
-
-    // Start XML hot reloader if enabled. Default ON for native (non-release)
-    // builds so editing XML during dev Just Works; OFF for cross-compiled
-    // release targets. Env var HELIX_HOT_RELOAD={0,1} overrides either way.
-    if (RuntimeConfig::hot_reload_enabled()) {
-        m_hot_reloader = std::make_unique<helix::XmlHotReloader>();
-        m_hot_reloader->set_after_reload_callback([](const std::string& component) {
-            if (NavigationManager::is_destroyed())
-                return;
-            spdlog::debug("[HotReload] Post-reload rebuild triggered by '{}'", component);
-            NavigationManager::instance().rebuild_active_views();
-        });
-        m_hot_reloader->start({"ui_xml"});
-    }
-
-    return true;
-}
-
-bool Application::init_translations() {
-    // Suppress LVGL translation warnings during init — incomplete translations
-    // are expected and produce many "language is missing from tag" warnings
-    helix::logging::set_suppress_translation_warnings(true);
-
-    // NOTE: lv_i18n (src/generated/lv_i18n_translations.c) was a parallel i18n
-    // subsystem kept alongside LVGL's native lv_translation_* API. It was never
-    // read from — lv_i18n_get_text() has no callers in the tree. Removing the
-    // init/set_locale calls lets LTO strip the ~1 MB of compiled language pack
-    // rodata. All real language switching goes through lv_translation_set_language
-    // and the per-locale XML files loaded below.
-
-    // Load ONLY the current locale's translations. Parsing the combined
-    // translations.xml with all 9 languages at startup burns ~500-700 KB of
-    // heap in lv_translation_pack_t. Loading a single locale uses ~60-80 KB,
-    // and other locales load on demand when the user switches language.
-    // See helix::ui::ensure_translation_loaded().
-    std::string lang = m_config->get_language();
-    helix::ui::ensure_translation_loaded(lang);
-
-    // Set initial language. When no pack is loaded for a language — which is
-    // the normal case for English, whose pack is skipped entirely —
-    // lv_translation_get() returns the tag itself, and since our tags ARE
-    // English the UI is already correct without any registered pack.
-    lv_translation_set_language(lang.c_str());
-
-    // Load CJK runtime fonts if persisted language is CJK
-    helix::system::CjkFontManager::instance().on_language_changed(lang);
-
-    // Re-enable translation warnings for runtime (post-init warnings are actionable)
-    helix::logging::set_suppress_translation_warnings(false);
-    spdlog::info("[Application] Language set to '{}'", lang);
-
-    return true;
-}
-
-bool Application::run_wizard() {
-    bool wizard_required =
-        (m_args.force_wizard || m_config->is_wizard_required()) && !m_args.skip_wizard;
-
-    if (!wizard_required) {
-        return false;
-    }
-
-    spdlog::info("[Application] Starting first-run wizard");
-
-    // When re-running wizard (--wizard), clear all wizard-managed config so
-    // stale hardware selections don't trigger false hardware health warnings
-    if (m_args.force_wizard && m_config) {
-        spdlog::info("[Application] Re-running wizard — clearing wizard configuration");
-
-        // Clear hardware validation state
-        m_config->set<nlohmann::json>(m_config->df() + "hardware/expected",
-                                      nlohmann::json::array());
-        m_config->set<nlohmann::json>(m_config->df() + "hardware/optional",
-                                      nlohmann::json::array());
-        m_config->set<nlohmann::json>(m_config->df() + "hardware/last_snapshot",
-                                      nlohmann::json::object());
-
-        // Clear wizard hardware selections (heaters, fans, LEDs, sensors)
-        const char* wizard_suffixes[] = {
-            helix::wizard::BED_HEATER,    helix::wizard::HOTEND_HEATER, helix::wizard::BED_SENSOR,
-            helix::wizard::HOTEND_SENSOR, helix::wizard::HOTEND_FAN,    helix::wizard::PART_FAN,
-            helix::wizard::CHAMBER_FAN,   helix::wizard::EXHAUST_FAN,   helix::wizard::LED_STRIP,
-        };
-        for (const auto* suffix : wizard_suffixes) {
-            m_config->set<std::string>(m_config->df() + suffix, "");
-        }
-        m_config->set<nlohmann::json>(m_config->df() + helix::wizard::LED_SELECTED,
-                                      nlohmann::json::array());
-        m_config->set<nlohmann::json>(m_config->df() + "filament_sensors/sensors",
-                                      nlohmann::json::array());
-
-        // Drop preset-mode so a wrong install-time full-seed is recoverable: clearing
-        // the preset marker makes has_preset() false → the re-run is a FULL wizard
-        // (identify + hardware pages reappear). Also clear the host so the user
-        // re-enters the connection step. See install-time-detection design.
-        m_config->clear_preset();
-        m_config->set<std::string>(m_config->df() + "moonraker_host", "");
-
-        m_config->save();
-    }
-
-    ui_wizard_register_event_callbacks();
-    ui_wizard_container_register_responsive_constants();
-
-    lv_obj_t* wizard = ui_wizard_create(m_screen);
-    if (!wizard) {
-        spdlog::error("[Application] Failed to create wizard");
-        return false;
-    }
-
-    // Determine initial wizard step (step 0 = touch calibration, auto-skipped if not needed)
-    int initial_step = (m_args.wizard_step >= 0) ? m_args.wizard_step : 0;
-
-    // If step 0 was explicitly requested, force-show touch calibration (for visual testing)
-    if (m_args.wizard_step == 0) {
-        force_touch_calibration_step(true);
-    }
-
-    // Touch-calibration force must work even when the first-run wizard is
-    // pending. Without this, the wizard's step-0 auto-skip (already-calibrated
-    // check) wins and the request is silently ignored — the standalone
-    // overlay in apply_startup_cli_actions() is unreachable while m_wizard_active is
-    // true. Pin the wizard to step 0 and disable the skip so users can
-    // recalibrate from a stale-affine state. Mirror the three sources the
-    // standalone-overlay handler accepts: --calibrate-touch CLI, the env
-    // var, and the /input/force_calibration config option.
-    const char* env_force_cal = std::getenv("HELIX_TOUCH_CALIBRATE");
-    bool config_force_cal = m_config && m_config->get<bool>("/input/force_calibration", false);
-    if (m_args.calibrate_touch || env_force_cal != nullptr || config_force_cal) {
-        force_touch_calibration_step(true);
-        initial_step = 0;
-        spdlog::info("[Application] Forcing wizard touch-calibration step "
-                     "(calibrate_touch={}, env={}, config={})",
-                     m_args.calibrate_touch, env_force_cal ? "set" : "unset", config_force_cal);
-    }
-
-    // If step 1 was explicitly requested, force-show language chooser (for visual testing)
-    if (m_args.wizard_step == 1) {
-        force_language_chooser_step(true);
-    }
-
-    // initial_step is a raw CLI/config int (--wizard-step) — a genuine int seam.
-    // Clamp to a valid StepId range so an out-of-range debug value lands on a real
-    // step (the last one) instead of a blank wizard from a bogus enum cast.
-    if (initial_step < 0 || initial_step >= helix::wizard::STEP_COUNT) {
-        spdlog::warn("[Application] --wizard-step {} out of range [0,{}); clamping", initial_step,
-                     helix::wizard::STEP_COUNT);
-        initial_step = (initial_step < 0) ? 0 : helix::wizard::STEP_COUNT - 1;
-    }
-    // Map it to a StepId for the registry-driven wizard.
-    ui_wizard_navigate_to_step(static_cast<helix::wizard::StepId>(initial_step));
-
-    // Move keyboard above wizard
-    lv_obj_t* keyboard = KeyboardManager::instance().get_instance();
-    if (keyboard) {
-        lv_obj_move_foreground(keyboard);
-    }
-
-    return true;
-}
-
-// Applies one-shot startup actions requested on the command line: force touch
-// calibration (--calibrate-touch / env / config), the --release-notes update
-// modal, and --select-file navigation. (Historically also launched panels/overlays
-// via -p, now removed — that job belongs to helixctl; see docs/devel/HELIXCTL.md.)
-void Application::apply_startup_cli_actions() {
-    // Force touch calibration: --calibrate-touch flag, env var, OR config force_calibration option
-    bool force_touch_cal = m_args.calibrate_touch;
-    if (!force_touch_cal) {
-        force_touch_cal = (std::getenv("HELIX_TOUCH_CALIBRATE") != nullptr);
-    }
-    if (!force_touch_cal && m_config) {
-        force_touch_cal = m_config->get<bool>("/input/force_calibration", false);
-    }
-
-    if (force_touch_cal) {
-        auto& overlay = helix::ui::get_touch_calibration_overlay();
-        // Completion callback: clear config flag on success if it was set
-        bool clear_config = m_config && m_config->get<bool>("/input/force_calibration", false);
-        overlay.show(m_screen, [this, clear_config](bool success) {
-            if (success && clear_config && m_config) {
-                m_config->set<bool>("/input/force_calibration", false);
-                m_config->save();
-                spdlog::info("[Application] Cleared force_calibration config flag after success");
-            }
-        });
-        spdlog::info("[Application] Opened touch calibration overlay (force={})", force_touch_cal);
-    }
-
-    // Handle --release-notes flag: fetch latest release notes and show in modal
-    if (m_args.release_notes) {
-        auto& checker = UpdateChecker::instance();
-        spdlog::info("[Application] Fetching latest release notes via CLI...");
-        // check_for_updates callback runs on the LVGL thread (dispatched by report_result)
-        checker.check_for_updates([](UpdateChecker::Status status,
-                                     std::optional<UpdateChecker::ReleaseInfo> info) {
-            auto& checker = UpdateChecker::instance();
-            // Show release notes regardless of version comparison (even if "up to date")
-            if (!info) {
-                spdlog::warn("[Application] --release-notes: no release info available (status={})",
-                             static_cast<int>(status));
-                return;
-            }
-
-            // Populate subjects with real release data
-            // (report_result already set version_text for UpdateAvailable,
-            //  but we override for UpToDate/other statuses too)
-            char version_text[128];
-            snprintf(version_text, sizeof(version_text), "v%s (latest release)",
-                     info->version.c_str());
-            lv_subject_copy_string(checker.version_text_subject(), version_text);
-            lv_subject_copy_string(checker.release_notes_subject(), info->release_notes.c_str());
-            lv_subject_set_int(checker.changelog_visible_subject(), 1);
-            checker.show_update_notification();
-            spdlog::info("[Application] Showing release notes for v{}", info->version);
-        });
-    }
-
-    // Handle --select-file flag
-    RuntimeConfig* runtime_config = get_runtime_config();
-    if (runtime_config->select_file != nullptr) {
-        helix::nav::set_active(PanelId::PrintSelect);
-        auto* print_panel =
-            get_print_select_panel(get_printer_state(), m_session.moonraker()->api());
-        if (print_panel) {
-            print_panel->set_pending_file_selection(runtime_config->select_file);
-        }
-    }
-}
-
-void Application::restore_flush_callback() {
-    if (m_original_flush_cb) {
-        if (m_display) {
-            m_display->restore_flush_cb(m_original_flush_cb);
-        }
-        m_original_flush_cb = nullptr;
-    }
-}
-
-void Application::check_wifi_availability() {
-    // Bring WiFi up at startup instead of waiting for a UI screen to construct
-    // the manager. get_wifi_manager() creates the silent global instance, whose
-    // constructor builds the backend (null when there is no hardware) and
-    // start_async()es it — which is also where credentials are re-applied on
-    // firmwares whose wpa_supplicant discards them.
-    //
-    // This used to be gated on is_wifi_expected(), which defaults to false and
-    // is absent from settings.json on a Snapmaker U1 — so that device never
-    // started WiFi at boot at all, and only ever connected once the user opened
-    // a WiFi screen. Bringup is not a user-intent question.
-    auto wifi = get_wifi_manager();
-
-    // Link telemetry runs from boot, not only while a WiFi screen is open.
-    helix::WifiLinkMonitor::instance().start();
-
-    // wifi_expected keeps its original meaning: the user configured WiFi, so
-    // tell them if the hardware has since disappeared.
-    if (!m_config || !m_config->is_wifi_expected()) {
-        return;
-    }
-
-    if (wifi && !wifi->has_hardware()) {
-        NOTIFY_ERROR_MODAL(lv_tr("WiFi Unavailable"),
-                           lv_tr("WiFi was configured but hardware is not available. "
-                                 "Check system configuration."));
-    }
-}
-
 int Application::main_loop() {
     spdlog::info("[Application] Entering main loop");
     m_running = true;
 
-    // Initialize timing
     uint32_t start_time = DisplayManager::get_ticks();
     m_last_timeout_check = start_time;
     m_timeout_check_interval = static_cast<uint32_t>(
@@ -2001,29 +1005,30 @@ int Application::main_loop() {
     bool needs_fb_self_heal =
         m_display->backend() && m_display->backend()->type() == DisplayBackendType::FBDEV;
     uint32_t last_fb_selfheal_tick = start_time;
-    static constexpr uint32_t FB_SELFHEAL_INTERVAL_MS = 10000; // 10 seconds
+    static constexpr uint32_t kFbSelfhealIntervalMs = 10000; // 10 seconds
 
     // Liveness breadcrumb: emits every ~30 s so a crashed session's last moments
     // always show recent activity, even if the user was idle on one panel.
     uint32_t last_tick_crumb = start_time;
-    static constexpr uint32_t TICK_CRUMB_INTERVAL_MS = 30000;
+    static constexpr uint32_t kTickCrumbIntervalMs = 30000;
     uint64_t frame_counter = 0;
+
+    // One line a minute during a print, so a report of a stalled print carries what the
+    // UI was costing the board at the time.
+    helix::attach_print_health_counters(m_display->display());
+    helix::install_ui_perf_bundle_provider();
+    helix::PrintHealthLog print_health(
+        [this] { return helix::read_print_health_sample(m_display->display()); });
 
     // Heap snapshot refresh cadence — cheap, called from the main thread so the
     // crash signal handler can read the cached values without touching
     // non-async-signal-safe APIs (mallinfo, open, lv_mem_monitor).
     uint32_t last_heap_refresh = start_time;
-    static constexpr uint32_t HEAP_REFRESH_INTERVAL_MS = 10000;
+    static constexpr uint32_t kHeapRefreshIntervalMs = 10000;
     crash_handler::refresh_heap_snapshot();
 
-    // Failsafe: track invalidation suppression with a hard deadline.
-    // If splash handoff doesn't complete within this time, force rendering back on
-    // to avoid a permanently black screen.
-    uint32_t suppression_start_tick = DisplayManager::get_ticks();
-    static constexpr uint32_t INVALIDATION_FAILSAFE_MS =
-        11000; // Must exceed DISCOVERY_TIMEOUT_MS (8s)
+    m_splash_manager.arm_invalidation_failsafe(DisplayManager::get_ticks());
 
-    // Configure main loop handler
     helix::application::MainLoopHandler::Config loop_config;
     loop_config.screenshot_enabled = m_args.screenshot_enabled;
     loop_config.screenshot_delay_ms = static_cast<uint32_t>(m_args.screenshot_delay_sec) * 1000U;
@@ -2032,11 +1037,11 @@ int Application::main_loop() {
     loop_config.benchmark_report_interval_ms = 5000;
     m_loop_handler.init(loop_config, start_time);
 
+    // The glass gate: decided now from stored facts, or probed once after boot settles.
+    helix::ui::glass_gate_start();
+
     // Show one-time post-migration notice before entering the main loop.
-    // Splash handoff timing risk on target hardware (AD5M, Pi 3B) is theoretical —
-    // verify on real hardware as part of Task 5 manual checks. If it's an issue,
-    // move this call after the post-splash refresh block or defer via lv_async_call.
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
     show_screensaver_migration_notice_if_pending();
 #endif
 
@@ -2044,7 +1049,7 @@ int Application::main_loop() {
     // inside lv_timer_handler() (observers, queued UpdateQueue items, LVGL
     // animations, async calls) unwinds the entire stack out of main_loop into
     // main()'s catch and exits 134 — the watchdog interprets this as a crash
-    // and after CRASH_LOOP_MAX_CRASHES same-signature events triggers the
+    // and after kCrashLoopMaxCrashes same-signature events triggers the
     // "HelixScreen Keeps Crashing" recovery dialog (#931). A separate safety
     // net wraps the initial-subscription dispatch path, but queued/observer/
     // timer callbacks inside lv_timer_handler are not yet guarded. Catch +
@@ -2054,8 +1059,8 @@ int Application::main_loop() {
     // catch itself is in a tight retry loop.
     int exception_streak = 0;
     uint32_t streak_window_start = 0;
-    static constexpr int RUNAWAY_THRESHOLD = 5;
-    static constexpr uint32_t RUNAWAY_WINDOW_MS = 30000;
+    static constexpr int kRunawayThreshold = 5;
+    static constexpr uint32_t kRunawayWindowMs = 30000;
 
     // Re-install SIGUSR1 handler right before the main loop. SDL_Init or other
     // mid-startup library init (libdrm-ish, evdev) can reset signal handlers
@@ -2127,15 +1132,19 @@ int Application::main_loop() {
             // Process timeouts
             check_timeouts();
 
-            // Process Moonraker notifications
             process_notifications();
 
-            // Check display sleep
+            // Asleep, queued work wakes the loop (the enqueue hook) and runs here, in the
+            // pass that applied the status behind it, instead of on a polling timer.
+            if (m_display->is_display_sleeping()) {
+                helix::ui::UpdateQueue::instance().drain_until_empty();
+            }
+
             m_display->check_display_sleep();
 
             // Periodic full-screen invalidation on fbdev (self-heal kernel console bleed-through)
             if (needs_fb_self_heal &&
-                (current_tick - last_fb_selfheal_tick) >= FB_SELFHEAL_INTERVAL_MS) {
+                (current_tick - last_fb_selfheal_tick) >= kFbSelfhealIntervalMs) {
                 lv_obj_invalidate(lv_screen_active());
                 last_fb_selfheal_tick = current_tick;
             }
@@ -2143,14 +1152,21 @@ int Application::main_loop() {
             // Periodic liveness breadcrumb (counts frames so crash bundles know
             // whether the loop was spinning normally or stalled).
             ++frame_counter;
-            if ((current_tick - last_tick_crumb) >= TICK_CRUMB_INTERVAL_MS) {
+            if ((current_tick - last_tick_crumb) >= kTickCrumbIntervalMs) {
                 crash_handler::breadcrumb::note("tick", "", static_cast<long>(frame_counter));
                 last_tick_crumb = current_tick;
             }
 
+            if (const auto line = print_health.tick(
+                    current_tick,
+                    lv_subject_get_int(
+                        get_printer_state().print_state().get_print_active_subject()) != 0)) {
+                spdlog::info("[PrintHealth] {}", *line);
+            }
+
             // Refresh cached heap snapshot so any crash within the next window
             // reports recent memory state.
-            if ((current_tick - last_heap_refresh) >= HEAP_REFRESH_INTERVAL_MS) {
+            if ((current_tick - last_heap_refresh) >= kHeapRefreshIntervalMs) {
                 crash_handler::refresh_heap_snapshot();
                 last_heap_refresh = current_tick;
             }
@@ -2164,65 +1180,7 @@ int Application::main_loop() {
                     .count();
             TelemetryManager::instance().record_frame_time(static_cast<uint32_t>(frame_us));
 
-            // Task C handoff repaint: on the U1 DRM path the early fb0 splash owns
-            // /dev/fb0 (the remote screen) and, once retired via SIGUSR1, no longer
-            // repaints it. Force the real flush hook — which mirrors dirty rects
-            // into fb0 — to paint one FULL frame BEFORE the splash is signaled to
-            // exit, so the remote shows the complete UI rather than the splash's
-            // frozen frame (or, on an idle UI that never dirties, black). Gated on a
-            // remote sink being active so non-U1 devices skip the forced redraw;
-            // ready_to_signal() makes it fire exactly once, on the frame the splash
-            // is about to be retired. The mandatory order is: restore flush cb ->
-            // full invalidate + lv_refr_now (mirror writes a full fb0 frame) -> THEN
-            // check_and_signal (SIGUSR1 -> splash exits without clearing fb0).
-            if (m_display && m_display->remote_screen_active() &&
-                m_splash_manager.ready_to_signal()) {
-                // If a suppressed-flush splash path was active (launcher passed
-                // --splash-pid), lift suppression first so the repaint is not a
-                // no-op; on the DRM watchdog path invalidation was never suppressed.
-                // Ending it here also stops the post-signal handoff block below from
-                // repainting a second time.
-                m_splash_invalidation_suppression.end();
-                restore_flush_callback(); // no-op on the DRM path (flush never swapped)
-                if (lv_obj_t* screen = lv_screen_active()) {
-                    lv_obj_update_layout(screen);
-                    helix::ui::invalidate_all_recursive(screen);
-                    lv_refr_now(nullptr);
-                }
-            }
-
-            // Signal splash to exit when discovery completes (or timeout)
-            m_splash_manager.check_and_signal();
-
-            // Post-splash handoff: re-enable rendering and repaint
-            // Display invalidation was suppressed to prevent framebuffer flicker
-            // while both splash and main app were running simultaneously.
-            if (m_splash_invalidation_suppression.active() &&
-                m_splash_manager.needs_post_splash_refresh()) {
-                m_splash_invalidation_suppression.end();
-                restore_flush_callback();
-                spdlog::info(
-                    "[Application] Post-splash handoff: flush callback restored, painting UI");
-
-                lv_obj_t* screen = lv_screen_active();
-                if (screen) {
-                    lv_obj_update_layout(screen);
-                    helix::ui::invalidate_all_recursive(screen);
-                    lv_refr_now(nullptr);
-                }
-                m_splash_manager.mark_refresh_done();
-            }
-
-            // Failsafe: if invalidation is still suppressed after hard deadline, force it back on.
-            // Prevents permanent black screen if splash handoff fails for any reason.
-            if (m_splash_invalidation_suppression.active() &&
-                (current_tick - suppression_start_tick) >= INVALIDATION_FAILSAFE_MS) {
-                m_splash_invalidation_suppression.end();
-                restore_flush_callback();
-                spdlog::warn("[Application] Invalidation failsafe triggered after {}ms",
-                             INVALIDATION_FAILSAFE_MS);
-                lv_obj_invalidate(lv_screen_active());
-            }
+            m_splash_manager.run_handoff_frame(m_display.get(), current_tick);
 
             // Benchmark mode - force redraws and report FPS
             if (loop_config.benchmark_mode) {
@@ -2235,15 +1193,29 @@ int Application::main_loop() {
 
             // Sleep adaptively: use LVGL's hint for when next work is due,
             // capped to keep UI responsive. In benchmark mode, minimize delay.
-            // When display is sleeping, extend sleep to 200ms — no rendering
-            // needed, just need to stay responsive to wake events.
+            // When the display is sleeping the wait can run to a second: nothing
+            // renders, and wake events arrive through the input wait.
             if (!loop_config.benchmark_mode) {
                 helix::RefreshTiming timing = m_display->refresh_timing();
                 // A running screensaver's refresh-period hold lowers the floor to pace its frames.
                 timing.loop_min_sleep_ms =
                     helix::active_refresh_period_hold().loop_min_sleep_ms(timing.loop_min_sleep_ms);
-                DisplayManager::delay(helix::main_loop_sleep_ms(
-                    time_till_next, m_display->is_display_sleeping(), timing));
+                const bool display_sleeping = m_display->is_display_sleeping();
+                // Set from the sleep state on every pass, so no wake path can leave it slow.
+                auto& update_queue = helix::ui::UpdateQueue::instance();
+                update_queue.set_enqueue_hook(display_sleeping ? &notify_loop_from_other_thread
+                                                               : nullptr);
+                if (lv_timer_t* queue = update_queue.timer()) {
+                    lv_timer_set_period(queue, helix::update_queue_period_ms(
+                                                   display_sleeping, timing, LV_DEF_REFR_PERIOD));
+                    if (display_sleeping) {
+                        lv_timer_pause(queue);
+                    } else {
+                        lv_timer_resume(queue);
+                    }
+                }
+                m_display->wait_for_work(
+                    helix::main_loop_sleep_ms(time_till_next, display_sleeping, timing));
             } else {
                 DisplayManager::delay(1);
             }
@@ -2252,8 +1224,8 @@ int Application::main_loop() {
             // closer to the source. Pre-#931, this unwound through main()
             // and exited 134, triggering a watchdog crash loop. Now: log
             // type+what, dump the recent breadcrumb ring, record telemetry,
-            // and continue. If catches pile up faster than RUNAWAY_THRESHOLD
-            // / RUNAWAY_WINDOW_MS, exit cleanly so the watchdog sees a
+            // and continue. If catches pile up faster than kRunawayThreshold
+            // / kRunawayWindowMs, exit cleanly so the watchdog sees a
             // graceful shutdown instead of an infinite throw-catch tight loop.
             const std::string type_name = crash_handler::current_exception_type_name();
             spdlog::error("[Application] Caught exception in main loop: {} ({})", e.what(),
@@ -2270,16 +1242,16 @@ int Application::main_loop() {
             }
 
             uint32_t now_tick = DisplayManager::get_ticks();
-            if (exception_streak == 0 || (now_tick - streak_window_start) > RUNAWAY_WINDOW_MS) {
+            if (exception_streak == 0 || (now_tick - streak_window_start) > kRunawayWindowMs) {
                 streak_window_start = now_tick;
                 exception_streak = 1;
             } else {
                 ++exception_streak;
             }
-            if (exception_streak >= RUNAWAY_THRESHOLD) {
+            if (exception_streak >= kRunawayThreshold) {
                 spdlog::critical("[Application] Runaway exception streak ({} in {}ms) — "
                                  "exiting main loop cleanly to break the throw-catch tight loop",
-                                 exception_streak, RUNAWAY_WINDOW_MS);
+                                 exception_streak, kRunawayWindowMs);
                 break;
             }
 
@@ -2342,7 +1314,7 @@ void Application::on_enter_background() {
     SoundManager::instance().shutdown();
 
     // 4. Suppress rendering — save CPU/GPU
-    lv_display_enable_invalidation(nullptr, false);
+    lv_display_enable_invalidation(lv_display_get_default(), false);
 
     spdlog::info("[Application] Background pause complete");
 }
@@ -2354,7 +1326,7 @@ void Application::on_enter_foreground() {
     spdlog::info("[Application] Resuming from background");
 
     // 1. Re-enable rendering
-    lv_display_enable_invalidation(nullptr, true);
+    lv_display_enable_invalidation(lv_display_get_default(), true);
 
     // 2. Re-initialize sound
     SoundManager::instance().initialize();
@@ -2381,7 +1353,7 @@ void Application::on_enter_foreground() {
     //    check_display_sleep() after resume would otherwise see the whole
     //    backgrounded interval as idle and drop straight back into sleep or the
     //    screensaver. Same idiom as DisplayManager::wake_display().
-    lv_display_trigger_activity(nullptr);
+    lv_display_trigger_activity(lv_display_get_default());
 
     // 6. Force full display redraw — EGL surface may have been destroyed and
     //    recreated by Android while backgrounded.  Use invalidate_all_recursive
@@ -2397,7 +1369,7 @@ void Application::on_enter_foreground() {
     spdlog::info("[Application] Foreground resume complete");
 }
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+#if HELIX_ENABLE_SCREENSAVER
 void Application::show_screensaver_migration_notice_if_pending() {
     auto* cfg = Config::get_instance();
 
@@ -2439,78 +1411,4 @@ void Application::check_timeouts() {
         }
         m_last_timeout_check = current_time;
     }
-}
-
-// ============================================================================
-// SOFT RESTART (printer switching)
-// ============================================================================
-
-void Application::shutdown() {
-    // Guard against multiple calls (destructor + explicit shutdown)
-    if (m_shutdown_complete) {
-        return;
-    }
-    m_shutdown_complete = true;
-
-    // Expire the callbacks this object deferred to the main thread before any of
-    // the subsystems they touch are torn down below (#1165).
-    m_async_lifetime.invalidate();
-    helix::WifiLinkMonitor::instance().stop();
-
-    // Clean shutdown means no crash loop -- remove the marker file
-    std::filesystem::remove(crash_marker_path());
-
-    // Crash handler stays installed through teardown so any SIGBUS/SIGSEGV
-    // during widget deletion, observer cleanup, or lv_deinit still produces
-    // a crash.txt. Uninstalled at the very end of shutdown(), below.
-
-    // Stop hot reloader thread before anything else
-    if (m_hot_reloader) {
-        m_hot_reloader->stop();
-        m_hot_reloader.reset();
-    }
-
-    // Stop remote control server first (before tearing down UI state)
-#ifdef HELIX_ENABLE_REMOTE_CONTROL
-    m_remote_control.stop();
-#endif
-
-    // Stop memory monitor
-    helix::MemoryMonitor::instance().stop();
-
-    spdlog::info("[Application] Shutting down...");
-
-    m_session.teardown_printer_scope(helix::PrinterSession::TeardownScope::ProcessExit,
-                                     m_display.get());
-
-    // No code path can submit new HTTP work now. Stop the executors: drains the
-    // currently-executing item and breaks promises on anything still queued.
-    helix::http::HttpExecutor::stop_all();
-
-    // Shutdown display (calls lv_deinit). All observer callbacks were removed above,
-    // so widget deletion touches no observer linked list.
-    m_display.reset();
-
-    // Theme manager subjects (theme_changed_subject, swatch descriptions) are
-    // file-scope statics not tracked by StaticSubjectRegistry, so they are torn down
-    // by hand, and only HERE, after the display is gone.
-    //
-    // They must outlive m_display.reset(), because that is what runs lv_xml_deinit():
-    // a component scope holding a <subject_expr> owns RAW lv_observer_t* pointers
-    // (lv_xml_subject_expr_t::observers) attached to these subjects, and releases them
-    // with lv_observer_remove(). Those are not ObserverGuards, so
-    // ObserverGuard::invalidate_all() does not cover them; deinitialising the subjects
-    // first frees every observer on them and the later scope teardown reads freed
-    // memory.
-    //
-    // Running last is safe: lv_xml_deinit() detaches the <subject_expr> observers
-    // before lv_deinit(), and lv_deinit() removes the object-bound ones, so these
-    // subjects have no subscribers left by now.
-    theme_manager_deinit();
-
-    // Uninstall crash handler last — clean shutdown reached this point, so a
-    // SIGBUS/SIGSEGV after this is the kernel's problem, not ours.
-    crash_handler::uninstall();
-
-    spdlog::info("[Application] Shutdown complete");
 }

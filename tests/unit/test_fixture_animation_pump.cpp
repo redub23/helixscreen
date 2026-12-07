@@ -16,7 +16,7 @@
 // a modal exit with animations enabled left its dialog parented to the screen
 // permanently, so lv_obj_find_by_name() kept finding the OUTGOING dialog and
 // tests silently asserted against the previous modal's content
-// (test_afc_fault_path_modal.cpp did exactly that).
+// (test_fault_path_modal.cpp did exactly that).
 //
 // Mutation check: drop the lv_anim_refr_now() call from lv_timer_handler_safe()
 // and every test here fails.
@@ -48,7 +48,7 @@ void start_anim(AnimProbe& probe, uint32_t duration_ms) {
     lv_anim_set_var(&a, &probe);
     lv_anim_set_user_data(&a, &probe);
     lv_anim_set_exec_cb(&a, set_value_cb);
-    lv_anim_set_ready_cb(&a, ready_cb);
+    lv_anim_set_completed_cb(&a, ready_cb);
     lv_anim_set_values(&a, 0, 100);
     lv_anim_set_duration(&a, duration_ms);
     lv_anim_set_path_cb(&a, lv_anim_path_linear);

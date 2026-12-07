@@ -220,6 +220,12 @@ constexpr bool is_auxiliary_geometry(FeatureType t) {
     return t == FeatureType::Custom || t == FeatureType::WipeTower;
 }
 
+/// Outer walls, overhangs included: the perimeter that forms the part's skin. One
+/// rule for the 2D and GLES rim lights and the 2D crease shading.
+constexpr bool is_outer_wall(FeatureType t) {
+    return t == FeatureType::OuterWall || t == FeatureType::OverhangWall;
+}
+
 /**
  * @brief Is this feature type visible on the outside of the print?
  *
@@ -229,8 +235,7 @@ constexpr bool is_auxiliary_geometry(FeatureType t) {
  * names features keeps every extrusion rather than losing the whole mesh.
  */
 constexpr bool is_exterior_feature(FeatureType t) {
-    return t == FeatureType::OuterWall || t == FeatureType::OverhangWall ||
-           t == FeatureType::TopSurface || t == FeatureType::BottomSurface ||
+    return is_outer_wall(t) || t == FeatureType::TopSurface || t == FeatureType::BottomSurface ||
            t == FeatureType::Bridge || t == FeatureType::Skirt || t == FeatureType::Brim ||
            t == FeatureType::Support;
 }
@@ -319,6 +324,18 @@ struct GCodeObject {
     bool is_excluded{false};        ///< User exclusion state (local UI state)
 };
 
+/// Largest gap allowed between a linearized G2/G3 arc and its chords, in mm,
+/// per consumer of the parse. Every chord is a 40-byte segment held for the
+/// file's life, and arc-fitted slicer output is mostly chords.
+///
+/// The 2D preview draws at a few px/mm, where 0.05 mm stays under a pixel; an
+/// 11 MB arc-fitted file parses to 22% fewer segments than at 0.02.
+inline constexpr float kArcChordTolerance2DMm = 0.05f;
+/// The 3D builder merges near-collinear chords, and merges coarse ones less:
+/// at 0.05 mm an arc-heavy file's N8 mesh grows by up to a quarter, so 3D
+/// keeps the finer chords.
+inline constexpr float kArcChordTolerance3DMm = 0.02f;
+
 /**
  * @brief Parsed G-code file with layer-indexed toolpath data
  *
@@ -358,6 +375,8 @@ struct ParsedGCodeFile {
     float filament_diameter_mm{1.75f};          ///< Filament diameter (default: 1.75mm)
     float layer_height_mm{0.2f};                ///< Layer height (default: 0.2mm)
     float first_layer_height_mm{0.0f};          ///< First layer height (0 = use layer_height)
+    /// The chord tolerance G2/G3 arcs were split at (kArcChordTolerance*Mm).
+    float arc_chord_tolerance_mm{kArcChordTolerance3DMm};
 
     // Multi-color support
     std::vector<std::string> tool_color_palette; ///< Hex colors per tool (e.g., ["#ED1C24", ...])
@@ -445,11 +464,6 @@ struct ParsedGCodeFile {
     }
 };
 
-/// Value of KEY=value in one G-code command line. A quoted value ('a b' or
-/// "a b") comes back without its quotes, the way Klipper's parameter parser
-/// reads it. nullopt when the key is absent or has no value.
-std::optional<std::string> gcode_param_value(std::string_view line, std::string_view key);
-
 /// One EXCLUDE_OBJECT_DEFINE line as Klipper reads it (comment ignored);
 /// nullopt for any other line or a DEFINE without NAME.
 std::optional<GCodeObject> parse_exclude_object_define(std::string_view line);
@@ -478,7 +492,9 @@ std::vector<GCodeObject> collect_exclude_object_defines(std::string_view content
  */
 class GCodeParser {
   public:
-    GCodeParser();
+    /// @param arc_chord_tolerance_mm How closely G2/G3 chords follow the arc:
+    ///        kArcChordTolerance2DMm for a parse only the 2D preview draws.
+    explicit GCodeParser(float arc_chord_tolerance_mm = kArcChordTolerance3DMm);
     ~GCodeParser() = default;
 
     /**
@@ -488,7 +504,7 @@ class GCodeParser {
      * Extracts movement commands, coordinate changes, and object metadata.
      * Automatically detects layer changes (Z-axis movement).
      */
-    void parse_line(const std::string& line);
+    void parse_line(std::string_view line);
 
     /**
      * @brief Finalize parsing and return complete data structure
@@ -664,17 +680,17 @@ class GCodeParser {
      * @param line Trimmed G-code line
      * @return true if parsed successfully
      */
-    bool parse_movement_command(const std::string& line);
+    bool parse_movement_command(std::string_view line);
 
     /**
      * @brief Parse G92 (set position) command
      */
-    void parse_set_position_command(const std::string& line);
+    void parse_set_position_command(std::string_view line);
 
     /**
      * @brief Parse G2/G3 arc command, linearizing into short line segments
      */
-    void parse_arc_command(const std::string& line, bool clockwise);
+    void parse_arc_command(std::string_view line, bool clockwise);
 
     /**
      * @brief Parse EXCLUDE_OBJECT_* command
@@ -728,6 +744,10 @@ class GCodeParser {
      */
     void parse_type_marker(const std::string& comment);
 
+    /// Parse a `;WIDTH:<mm>` comment (OrcaSlicer, PrusaSlicer): the bead
+    /// width the slicer laid the following moves at, until the next one.
+    void parse_width_marker(const std::string& comment);
+
     /**
      * @brief Extract parameter value from G-code line
      * @param line G-code line
@@ -735,7 +755,7 @@ class GCodeParser {
      * @param out_value Output value
      * @return true if parameter found
      */
-    bool extract_param(const std::string& line, char param, float& out_value);
+    bool extract_param(std::string_view line, char param, float& out_value);
 
     /**
      * @brief Extract string parameter value
@@ -785,15 +805,23 @@ class GCodeParser {
     /**
      * @brief Trim whitespace and comments from line
      * @param line Raw line
-     * @return Trimmed line
+     * @return Trimmed line, a view into @p line
      */
-    std::string trim_line(const std::string& line);
+    static std::string_view trim_line(std::string_view line);
 
     // Parser state
+    float arc_chord_tolerance_mm_; ///< See kArcChordTolerance2DMm / kArcChordTolerance3DMm
     glm::vec3 current_position_{0.0f, 0.0f, 0.0f}; ///< Current XYZ position
     float current_e_{0.0f};                        ///< Current E (extruder) position
     std::string current_object_;       ///< Current object name (from EXCLUDE_OBJECT_START)
     int16_t current_object_index_{-1}; ///< Current object name index for segments
+    /// objects_ entry for current_object_, or null when it has none. Refreshed
+    /// wherever either changes (refresh_current_object_entry()), so a segment
+    /// never pays a string-keyed lookup.
+    GCodeObject* current_object_entry_{nullptr};
+    /// Interned index of the wipe tower's special name, -1 until first used.
+    int16_t wipe_tower_name_index_{-1};
+    void refresh_current_object_entry();
     std::unordered_map<std::string, int16_t> object_name_lookup_; ///< O(1) name → index
     std::vector<std::string> object_name_table_;                  ///< Accumulated string table
     bool is_absolute_positioning_{true}; ///< G90 (absolute) vs G91 (relative)
@@ -806,7 +834,8 @@ class GCodeParser {
     std::set<int> tools_used_;                    ///< Tool indices seen via T-commands
     bool in_wipe_tower_{false};                   ///< True when inside wipe tower section
     FeatureType current_feature_type_{FeatureType::Unknown}; ///< Active ;TYPE: section
-    size_t drawable_segments_{0}; ///< Running count of non-auxiliary segments added
+    float declared_width_mm_{0.0f}; ///< Active ;WIDTH: value, 0 = none declared
+    size_t drawable_segments_{0};   ///< Running count of non-auxiliary segments added
 
     // Accumulated data
     std::vector<Layer> layers_;                  ///< All parsed layers
@@ -990,21 +1019,38 @@ std::set<int> scan_tools_used_from_content(const std::string& content,
  *
  * The single T-parse shared by every scan in the tree: the full parser, the
  * streaming layer index, the tools-used scans and the tool remapper. Strip a
- * trailing `;` comment, trim surrounding whitespace, then require exactly `T`
- * followed by one or more digits. `  T2 ; change` is a tool change; `T0 X1`,
- * `TURN_OFF_HEATERS` and a `Tn` inside a comment are not. Scans disagreeing
+ * trailing `;` comment, trim surrounding whitespace, skip an optional `N<digits>`
+ * line number, then require `T` or `t`, one or more digits, and the end,
+ * whitespace or a letter: what Klipper's parser (klippy/gcode.py) runs as Tn.
+ * `  T2 ; change`, `t1`, `T1 X1`, `T0X1`, `N10 T1` and
+ * `T0 PURGE_LENGTH=121.4 NEW_EXTRUDER_TEMP=222` are tool changes; `T0.5`,
+ * `TURN_OFF_HEATERS` and a `Tn` inside a comment are not. The plugin's
+ * helix_gcode_reader agrees (tests/fixtures/fit_check/cases.json `scans`). Scans disagreeing
  * about what a tool change is put the streamed and full-load previews on
  * different tool sets, and leave a remapped file on the original tool.
  *
  * Callers on a hot per-line path should pre-filter (first non-blank character
- * is `T`) before calling: this scans for `;` across the whole line.
+ * is `T`, `t`, `N` or `n`) before calling: this scans for `;` across the whole line.
  *
  * @param raw One raw G-code line, with or without a trailing `\r`.
  * @param digits When non-null and @p raw is a tool change, receives the
- *        [begin, end) offsets of the tool number within @p raw.
+ *        [begin, end) offsets of the tool number within @p raw; any
+ *        parameters after it lie outside that span.
  * @return Tool index >= 0, or -1 if @p raw is not a standalone tool change.
  */
 int tool_index_for_line(const std::string& raw, std::pair<size_t, size_t>* digits = nullptr);
+
+/// Most chords one arc is split into, whatever its size.
+inline constexpr int kMaxArcSegments = 128;
+
+/**
+ * @brief How many chords an arc of @p radius_mm sweeping @p sweep_rad needs.
+ *
+ * The fewest whose deviation from the arc stays within @p tolerance_mm,
+ * clamped to [1, kMaxArcSegments]. A sliced fillet a fraction of a millimetre
+ * across needs two or three; an arc no wider than the tolerance needs one.
+ */
+int arc_segment_count(float radius_mm, float sweep_rad, float tolerance_mm);
 
 /**
  * @brief Streaming, memory-safe variant of scan_tools_used_from_content() that
@@ -1022,10 +1068,14 @@ int tool_index_for_line(const std::string& raw, std::pair<size_t, size_t>* digit
  *        (get_used_tool_info() filters to palette indices), so a missed
  *        beyond-palette tool is invisible. Empty set => scan whole file
  *        (back-compat).
+ * @param opened When given, set to whether the file could be opened, so an
+ *        empty result from a missing file is not mistaken for a file with
+ *        no tool changes.
  * @return Distinct tool indices seen (empty if the file can't be opened).
  */
 std::set<int> scan_tools_used_from_file(const std::string& filepath,
-                                        std::set<int> early_exit_full_set = {});
+                                        std::set<int> early_exit_full_set = {},
+                                        bool* opened = nullptr);
 
 } // namespace gcode
 } // namespace helix

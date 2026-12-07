@@ -3,17 +3,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Modal dialog for creating a new filament in the spool wizard -->
 <component>
-  <view name="create_filament_modal"
-        extends="ui_dialog" width="80%" height="content" align="center" flex_flow="column" style_flex_main_place="start"
-        style_pad_gap="0">
-    <!-- Form container -->
-    <lv_obj name="form_container"
-            width="100%" height="content" style_pad_left="#space_lg" style_pad_right="#space_lg"
-            style_pad_top="#space_md" style_pad_bottom="#space_sm" flex_flow="column" style_flex_cross_place="center"
-            style_pad_gap="#space_sm">
-      <!-- Title -->
-      <text_heading width="100%" text="Create New Filament" style_text_align="center"/>
-
+  <view name="create_filament_modal" extends="dialog_frame" width="80%" title="Create New Filament" icon="filament">
+    <dialog_frame-body style_pad_gap="#space_sm">
       <!-- Vendor context -->
       <lv_obj width="100%"
               height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs"
@@ -28,7 +19,10 @@
         <!-- Material dropdown -->
         <lv_obj height="content"
                 flex_grow="1" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <text_small name="material_label" text="Material" style_text_color="#text_muted"/>
+          <text_small name="material_label" text="Material">
+            <bind_style name="styles.text_tone_muted" subject="spool_wizard_material_error" ref_value="0"/>
+            <bind_style name="styles.text_tone_danger" subject="spool_wizard_material_error" ref_value="1"/>
+          </text_small>
           <lv_dropdown name="material_dropdown" width="100%" options="PLA">
             <event_cb trigger="value_changed" callback="on_wizard_material_changed"/>
           </lv_dropdown>
@@ -50,13 +44,14 @@
               scrollable="false">
         <!-- Color swatch + picker -->
         <lv_obj height="content" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs" scrollable="false">
-          <text_small name="color_label" text="Color" style_text_color="#text_muted"/>
+          <text_small name="color_label" text="Color">
+            <bind_style name="styles.text_tone_muted" subject="spool_wizard_color_error" ref_value="0"/>
+            <bind_style name="styles.text_tone_danger" subject="spool_wizard_color_error" ref_value="1"/>
+          </text_small>
           <lv_obj width="content"
                   height="content" flex_flow="row" style_pad_all="0" style_pad_gap="#space_xs"
                   style_flex_cross_place="center" scrollable="false">
-            <lv_obj name="filament_color_swatch"
-                    width="28" height="28" style_radius="14" style_bg_color="#card_bg" style_bg_opa="255"
-                    style_border_width="1" style_border_color="#border"/>
+            <color_dot name="filament_color_swatch" color="#card_bg" size="#swatch_grid_size"/>
             <ui_button name="pick_color_btn" variant="ghost" text="Pick" icon="palette">
               <event_cb trigger="clicked" callback="on_wizard_pick_filament_color"/>
             </ui_button>
@@ -76,6 +71,7 @@
             <text_input name="nozzle_temp_max" flex_grow="1" placeholder_text="220" keyboard_hint="numeric">
               <event_cb trigger="value_changed" callback="on_wizard_nozzle_temp_changed"/>
             </text_input>
+            <text_small bind_text="settings_temp_unit_symbol" style_text_color="#text_muted"/>
           </lv_obj>
         </lv_obj>
         <!-- Bed temp range -->
@@ -92,6 +88,7 @@
             <text_input name="bed_temp_max" flex_grow="1" placeholder_text="70" keyboard_hint="numeric">
               <event_cb trigger="value_changed" callback="on_wizard_bed_temp_changed"/>
             </text_input>
+            <text_small bind_text="settings_temp_unit_symbol" style_text_color="#text_muted"/>
           </lv_obj>
         </lv_obj>
       </lv_obj>
@@ -114,10 +111,11 @@
           </text_input>
         </lv_obj>
       </lv_obj>
-    </lv_obj>
-    <!-- Divider + button row -->
-    <modal_button_row primary_text="Add Filament"
-                      primary_callback="on_wizard_confirm_create_filament" secondary_text="Cancel"
-                      secondary_callback="on_wizard_cancel_create_filament"/>
+    </dialog_frame-body>
+    <dialog_frame-footer>
+      <modal_button_row primary_text="Add Filament"
+                        primary_callback="on_wizard_confirm_create_filament" secondary_text="Cancel"
+                        secondary_callback="on_wizard_cancel_create_filament"/>
+    </dialog_frame-footer>
   </view>
 </component>

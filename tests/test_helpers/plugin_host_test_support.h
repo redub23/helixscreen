@@ -5,10 +5,10 @@
 
 #if HELIX_HAS_PLUGINS
 
-#include "ui_update_queue.h"
-
+#include "core/update_queue.h"
 #include "plugin_host.h"
 #include "plugin_test_support.h"
+#include "unique_temp_dir.h"
 
 #include <memory>
 #include <string>
@@ -17,6 +17,16 @@
 
 namespace helix::plugin::test {
 
+/// The directory this process's plugin hosts keep their settings and their
+/// stores in (a plugin's store is <the settings file's directory>/plugin-data/
+/// <id>.json). It is this process's own: the shards of a parallel run are
+/// separate processes on one /tmp, and at one fixed directory a second shard
+/// removes or rewrites a store between the first one's write and its read.
+inline helix::test::ScopedTempDir& host_root() {
+    static helix::test::ScopedTempDir root("helix-plugin-host-test");
+    return root;
+}
+
 /// A PluginHost over a FakeBackend and an in-memory settings block.
 struct HostRig {
     FakeBackend fake;
@@ -24,7 +34,9 @@ struct HostRig {
     int writes = 0;
     std::unique_ptr<PluginHost> host;
 
-    explicit HostRig(json initial = json::object(), size_t budget = size_t(64) << 20)
+    /// @p time_scale multiplies the time each plugin entry may spend.
+    explicit HostRig(json initial = json::object(), size_t budget = size_t(64) << 20,
+                     int time_scale = 1)
         : block(std::move(initial)) {
         PluginHost::Deps d;
         d.backend = fake.backend();
@@ -33,9 +45,11 @@ struct HostRig {
             block = j;
             ++writes;
         };
-        d.settings_path = "/tmp/helix-plugin-host-test/settings.json";
+        d.settings_path = host_root().file("settings.json");
         d.helix_version = "1.1.0";
         d.memory_budget = budget;
+        d.entry_time_budget *= time_scale;
+        d.entry_wall_ceiling *= time_scale;
         register_plugin_event_callback();
         host = std::make_unique<PluginHost>(std::move(d));
     }

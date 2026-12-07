@@ -30,9 +30,7 @@
 #include "../catch_amalgamated.hpp"
 
 using namespace helix;
-// ============================================================================
 // Test Fixture for Motion Testing
-// ============================================================================
 
 /**
  * @brief Test fixture that captures notifications from MoonrakerClientMock
@@ -226,9 +224,7 @@ inline bool approx_equal(double a, double b, double tolerance = 0.001) {
     return std::abs(a - b) < tolerance;
 }
 
-// ============================================================================
 // Movement Command Tests (G0/G1)
-// ============================================================================
 
 TEST_CASE("MoonrakerClientMock G0/G1 movement commands", "[api][movement]") {
     MockMotionTestFixture fixture;
@@ -258,7 +254,6 @@ TEST_CASE("MoonrakerClientMock G0/G1 movement commands", "[api][movement]") {
                 if (!toolhead.contains("position") || !toolhead["position"].is_array()) {
                     return false;
                 }
-                // Check if X=10, Y=20
                 double x = toolhead["position"][0].get<double>();
                 double y = toolhead["position"][1].get<double>();
                 return approx_equal(x, 10.0) && approx_equal(y, 20.0);
@@ -463,9 +458,7 @@ TEST_CASE("MoonrakerClientMock G0/G1 movement commands", "[api][movement]") {
     }
 }
 
-// ============================================================================
 // Homing Command Tests (G28)
-// ============================================================================
 
 TEST_CASE("MoonrakerClientMock G28 homing commands", "[slow][api][homing]") {
     MockMotionTestFixture fixture;
@@ -734,9 +727,7 @@ TEST_CASE("MoonrakerClientMock G28 homing commands", "[slow][api][homing]") {
     }
 }
 
-// ============================================================================
 // Position Reporting Tests
-// ============================================================================
 
 TEST_CASE("MoonrakerClientMock position in status updates", "[api][position_reporting]") {
     MockMotionTestFixture fixture;
@@ -772,7 +763,6 @@ TEST_CASE("MoonrakerClientMock position in status updates", "[api][position_repo
             },
             2000));
 
-        // Verify each axis was updated
         auto pos = fixture.get_matched_position();
         REQUIRE(pos.has_value());
         REQUIRE(approx_equal((*pos)[0], 25.0));
@@ -849,7 +839,6 @@ TEST_CASE("MoonrakerClientMock position in status updates", "[api][position_repo
             REQUIRE(z >= -5.0); // Allow small negative for bed mesh probing
             REQUIRE(z <= 500.0);
 
-            // Verify homed_axes field
             REQUIRE(toolhead.contains("homed_axes"));
             REQUIRE(toolhead["homed_axes"].is_string());
 
@@ -867,9 +856,7 @@ TEST_CASE("MoonrakerClientMock position in status updates", "[api][position_repo
     }
 }
 
-// ============================================================================
 // Out-of-Range Movement Error Tests
-// ============================================================================
 
 TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movement][errors]") {
     SECTION("Move beyond X_MAX returns error") {
@@ -880,7 +867,7 @@ TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movemen
         mock.gcode_script("G28"); // Home to reset position
         REQUIRE(mock.get_last_gcode_error().empty());
 
-        // Try to move beyond X_MAX (250mm for the Voron 2.4 persona)
+        // Try to move beyond kXMax (250mm for the Voron 2.4 persona)
         int result = mock.gcode_script("G0 X400");
 
         // Should return non-zero error code
@@ -903,7 +890,7 @@ TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movemen
         mock.gcode_script("G28");
         REQUIRE(mock.get_last_gcode_error().empty());
 
-        // Try to move beyond Y_MAX (250mm)
+        // Try to move beyond kYMax (250mm)
         int result = mock.gcode_script("G0 Y500");
 
         REQUIRE(result != 0);
@@ -943,8 +930,9 @@ TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movemen
         mock.gcode_script("G28");
         REQUIRE(mock.get_last_gcode_error().empty());
 
-        // Try to move below X_MIN (0mm)
-        int result = mock.gcode_script("G0 X-10");
+        // Try to move below the persona's X minimum (-175 on the centre-origin
+        // Voron 2.4)
+        int result = mock.gcode_script("G0 X-180");
 
         REQUIRE(result != 0);
         std::string error = mock.get_last_gcode_error();
@@ -996,12 +984,12 @@ TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movemen
         mock.connect("ws://mock/websocket", []() {}, []() {});
 
         mock.gcode_script("G28");     // Start at 0,0,0
-        mock.gcode_script("G0 X200"); // Move to X=200
+        mock.gcode_script("G0 X100"); // Move to X=100
 
         // Switch to relative mode
         mock.gcode_script("G91");
 
-        // Try to move +100 from X=200, which would put us at X=300 (out of range)
+        // Try to move +100 from X=100, which would put us at X=200 (out of range)
         int result = mock.gcode_script("G0 X100");
 
         REQUIRE(result != 0);
@@ -1068,17 +1056,15 @@ TEST_CASE("MoonrakerClientMock out-of-range move error handling", "[api][movemen
     }
 }
 
-// ============================================================================
 // Multi-line script error fidelity (mock must mirror real Moonraker)
-// ============================================================================
 
 TEST_CASE("MoonrakerClientMock multi-line script surfaces the failing line's error",
           "[api][movement][errors][mock_fidelity]") {
     // Every jog the app sends is multi-line: "G91\nG0 X..\nG90". The RPC handler
     // splits the script and calls gcode_script() once per line, and gcode_script()
-    // clears the error latch on entry — so the trailing G90 used to wipe the G0's
-    // error and the caller received an EMPTY message, which user_message() then
-    // rendered as "An unknown error occurred.".
+    // clears the error latch on entry, so the trailing G90 must not wipe the
+    // G0's error: the caller would receive an EMPTY message, which
+    // user_message() renders as "An unknown error occurred.".
     MoonrakerClientMock mock(MoonrakerClientMock::PrinterType::VORON_24);
     mock.connect("ws://mock/websocket", []() {}, []() {});
     helix::rpc_error_correlation::clear_for_test();
@@ -1089,7 +1075,7 @@ TEST_CASE("MoonrakerClientMock multi-line script surfaces the failing line's err
     bool error_called = false;
     MoonrakerError captured;
 
-    // Relative +400 from X=0 lands at 400, beyond the Voron 2.4 X_MAX of 250.
+    // Relative +400 from X=0 lands at 400, beyond the Voron 2.4 kXMax of 250.
     json params = {{"script", "G91\nG0 X400 F6000\nG90"}};
     mock.send_jsonrpc(
         "printer.gcode.script", params, [&success_called](json) { success_called = true; },
@@ -1142,15 +1128,15 @@ TEST_CASE("MoonrakerClientMock records RPC error correlation like the request tr
     CHECK(helix::rpc_error_correlation::was_recently_handled(captured.message));
 
     // End-to-end proof of the dedup contract: the text the `!!` broadcast
-    // channel hands GcodeErrorRouter (after error_classify strips the prefix)
-    // must EXACTLY equal the recorded RPC message — was_recently_handled() is
-    // an exact-string match, so any divergence silently re-enables the second
-    // toast. This is the assertion that fails if the latch keeps its `!!`.
+    // channel hands GcodeErrorRouter as its dedup identity (raw_detail, after
+    // error_classify strips the prefix) must EXACTLY equal the recorded RPC message —
+    // was_recently_handled() is an exact-string match, so any divergence silently re-enables the
+    // second toast. This is the assertion that fails if the latch keeps its `!!`.
     helix::ClassifyContext ctx;
     auto ev = helix::error_classify::classify("!! Move out of range: X=400.000000", ctx);
     REQUIRE(ev.has_value());
-    CHECK(ev->detail == captured.message);
-    CHECK(helix::rpc_error_correlation::was_recently_handled(ev->detail));
+    CHECK(ev->raw_detail == captured.message);
+    CHECK(helix::rpc_error_correlation::was_recently_handled(ev->raw_detail));
 
     mock.stop_temperature_simulation();
     mock.disconnect();

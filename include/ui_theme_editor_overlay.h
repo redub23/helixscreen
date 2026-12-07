@@ -8,10 +8,15 @@
 
 #pragma once
 
-#include "ui_color_picker.h"
+#include "ui_color_picker_view.h"
+#include "ui_theme_editor_menu.h"
+#include "ui_widget_ref.h"
 
+#include "core/static_panel_registry.h"
+#include "core/subject.h"
+#include "helix/xml/indexed_subject_pool.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
+#include "subject_managed_panel.h"
 #include "theme_loader.h"
 
 #include <array>
@@ -24,11 +29,36 @@
  * Allows editing theme colors and properties with immediate preview.
  * Tracks dirty state and prompts for save on exit.
  */
+namespace helix::settings {
+
+/// Makes @p theme (already on disk as `<filename>.json`) the active theme and applies it
+/// live, the theme picker following.
+void apply_as_active_theme(const helix::ThemeData& theme);
+
+/// Writes @p theme to the user themes directory as `<filename>.json`, makes it the active
+/// theme and applies it live: what the editor's Save and Save As run, and Web Setup's theme
+/// save. False, changing nothing else, when the file cannot be written.
+bool save_and_apply_theme(const helix::ThemeData& theme);
+
+/// The filename a new theme named @p name saves under: the name lower-cased to
+/// `[a-z0-9_]` (32 characters at most), made unique in @p themes_dir.
+std::string new_theme_filename(const std::string& name, const std::string& themes_dir);
+
+/// The editor's name (an English key) for palette slot @p index, ModePalette order.
+const char* theme_role_label(size_t index);
+
+} // namespace helix::settings
+
 class ThemeEditorOverlay : public OverlayBase {
   public:
+    ~ThemeEditorOverlay() override;
+
     //
     // === OverlayBase Implementation ===
     //
+
+    void init_subjects() override;
+    void deinit_subjects();
 
     /**
      * @brief Create overlay UI from XML, rewire the back button and find the swatches
@@ -61,6 +91,7 @@ class ThemeEditorOverlay : public OverlayBase {
      * @brief Called when overlay becomes visible
      */
     void on_activate() override;
+    void on_deactivating(DeactivateReason reason) override;
 
     /**
      * @brief Clean up resources for async-safe destruction
@@ -105,8 +136,8 @@ class ThemeEditorOverlay : public OverlayBase {
   private:
     void update_swatch_colors();
     void update_property_sliders();
-    void update_slider_value_label(const char* row_name, int value);
-    void update_slider_value_label(const char* row_name, const char* text);
+    void publish_property_values();
+    void show_save_as_status(const char* text);
     void mark_dirty();
     void clear_dirty();
 
@@ -123,10 +154,23 @@ class ThemeEditorOverlay : public OverlayBase {
     void handle_save_clicked();
     void handle_save_as_clicked();
     void handle_reset_clicked();
+    /// The header's more button: raise the Reset / Save As New menu under it
+    void handle_more_clicked(lv_obj_t* anchor);
+    void hide_more_menu();
     void perform_reset_to_default();
 
     void handle_swatch_click(int palette_index);
-    void show_color_picker(int palette_index);
+    /// Edit role @p palette_index in the inline picker: ring its bar, show its
+    /// color and name in the picker, and scroll the bar into view.
+    void select_role(int palette_index);
+    /// The inline picker changed the edited role's color.
+    void handle_role_color(uint32_t rgb);
+    /// Publish role @p i's bar: color, hex and a text color that reads on it.
+    void publish_role(size_t i);
+    /// The edited roles' colors, for the picker's "This theme" strip.
+    std::vector<uint32_t> theme_colors() const;
+    void schedule_preview();
+    void cancel_preview_timer();
     void show_save_as_dialog();
     void show_discard_confirmation(std::function<void()> on_discard);
     void update_title_dirty_indicator();
@@ -134,11 +178,6 @@ class ThemeEditorOverlay : public OverlayBase {
 
     // Save As dialog handlers
     void handle_save_as_confirm();
-
-    // Filename helpers
-    static std::string sanitize_filename(const std::string& name);
-    static std::string generate_unique_filename(const std::string& base_name,
-                                                const std::string& themes_dir);
 
     helix::ThemeData editing_theme_;
     helix::ThemeData original_theme_;
@@ -151,17 +190,46 @@ class ThemeEditorOverlay : public OverlayBase {
     int editing_color_index_ = -1;
 
     lv_obj_t* panel_ = nullptr;
-    std::array<lv_obj_t*, 16> swatch_objects_{};
+    /// One colour per palette slot; theme_editor_overlay.xml's swatches bind
+    /// "theme_editor_role_color_<i>".
+    helix::xml::IndexedSubjectPool swatch_color_pool_{"theme_editor_role_color",
+                                                      helix::xml::IndexedSubjectPool::Type::Color};
 
-    // Color picker for swatch editing
-    std::unique_ptr<helix::ui::ColorPicker> color_picker_;
+    /// The role bars' names, hexes and light/dark flags (theme_role_bar.xml).
+    helix::xml::IndexedSubjectPool role_name_pool_{"theme_editor_role_name",
+                                                   helix::xml::IndexedSubjectPool::Type::String};
+    helix::xml::IndexedSubjectPool role_hex_pool_{"theme_editor_role_hex",
+                                                  helix::xml::IndexedSubjectPool::Type::String, 16};
+    /// 1 when the role's color is light, so its bar's text is dark.
+    helix::xml::IndexedSubjectPool role_light_pool_{"theme_editor_role_light",
+                                                    helix::xml::IndexedSubjectPool::Type::Int};
+    /// The inline picker editing the selected role.
+    helix::ui::ColorPickerView picker_;
+    helix::ui::ThemeEditorMenu more_menu_;
+    /// The theme previews a moment after the last change, not on every drag step.
+    lv_timer_t* preview_timer_ = nullptr;
 
     // Discard confirmation dialog tracking
-    lv_obj_t* discard_dialog_ = nullptr;
+    helix::ui::WidgetRef discard_dialog_;
     std::function<void()> pending_discard_action_;
 
     // Save As dialog tracking
-    lv_obj_t* save_as_dialog_ = nullptr;
+    helix::ui::WidgetRef save_as_dialog_;
+
+    // theme_editor_overlay.xml and theme_save_as_modal.xml bind these
+    SubjectManager subjects_;
+    helix::Subject title_subject_{};       ///< header title, "(Modified)" while dirty
+    helix::Subject dirty_subject_{};       ///< 1 while there are unsaved edits
+    helix::Subject radius_name_subject_{}; ///< border radius size, by name
+    helix::Subject border_width_subject_{};
+    helix::Subject border_opacity_subject_{};
+    helix::Subject shadow_subject_{};
+    helix::Subject save_as_status_subject_{};       ///< Save As dialog's error line
+    helix::Subject save_as_status_shown_subject_{}; ///< 1 while that line shows
+    helix::Subject role_selected_subject_{};        ///< the role being edited
+    char title_buf_[96]{};
+    char radius_name_buf_[32]{};
+    char save_as_status_buf_[96]{};
 };
 
 /**

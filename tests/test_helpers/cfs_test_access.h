@@ -6,8 +6,11 @@
 #include "ams_backend_cfs.h"
 #include "ams_error.h"
 #include "ams_types.h"
+#include "core/update_queue.h"
 #include "filament_slot_override.h"
 #include "filament_slot_override_store.h"
+#include "helix_shared_callback.h"
+#include "json_fwd.h"
 #include "test_helpers/seeded_override.h"
 
 #include <functional>
@@ -16,8 +19,6 @@
 #include <optional>
 #include <string>
 #include <utility>
-
-#include "hv/json.hpp"
 
 namespace helix {
 
@@ -36,10 +37,13 @@ class CfsTestAccess {
         return b.dispatch_action_script(std::move(gcode));
     }
 
-    /// Takes a notify frame, the shape the subscription delivers.
-    static void handle_status(helix::printer::AmsBackendCfs& b, const nlohmann::json& n) {
-        b.handle_status_update(n);
+    /// Runs only the startup store load: a null client skips the initial query.
+    static void start_load(helix::printer::AmsBackendCfs& b) {
+        b.on_started();
+        // The store's first read lands through the update queue.
+        helix::ui::UpdateQueue::instance().drain();
     }
+
     static void seed_override(helix::printer::AmsBackendCfs& b, int slot_index,
                               const helix::ams::FilamentSlotOverride& ovr) {
         {
@@ -65,6 +69,9 @@ class CfsTestAccess {
     static void inject_override_store(helix::printer::AmsBackendCfs& b,
                                       std::unique_ptr<helix::ams::FilamentSlotOverrideStore> s) {
         b.override_store_ = std::move(s);
+        // A backend that never started has bound no sink for the tracker's
+        // baseline writes; one that did already follows this pointer.
+        helix::ams::bind_fingerprint_persistence(b.rfid_tracker_, b.override_store_, b.overrides_);
     }
     /// Put a whole Spoolman link on the live slot — the shape a linked slot
     /// carries. The persisted override record has no filament-id field, so
@@ -116,6 +123,16 @@ class CfsTestAccess {
         b.system_info_.supports_bypass = true;
     }
 
+    /// What a read of the bypass declaration finding @p declared does.
+    static bool adopt_bypass_declaration(helix::printer::AmsBackendCfs& b, bool declared) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        return b.adopt_bypass_declaration_locked(declared);
+    }
+
+    static void mark_running(helix::printer::AmsBackendCfs& b) {
+        b.running_ = true;
+    }
+
     static void set_seated_bay(helix::printer::AmsBackendCfs& b, int slot) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.system_info_.current_slot = slot;
@@ -138,6 +155,9 @@ class CfsTestAccess {
     // Fork dialect, and the external spool entry's slots[] index (-1 = no
     // external entry in the payload). Lets enable_bypass's Fork branch be
     // exercised without a live box frame.
+    static helix::printer::CfsSchema schema(const helix::printer::AmsBackendCfs& b) {
+        return b.schema_;
+    }
     static void set_flat_fork(helix::printer::AmsBackendCfs& b, int external_index) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.schema_ = helix::printer::CfsSchema::Flat;
@@ -173,10 +193,10 @@ class CfsTestAccess {
     /// one CFS takes: an on_error, silent=false) with a caller-chosen
     /// on_complete, so a test can watch where and when completion runs.
     static AmsError dispatch_with_completion(helix::printer::AmsBackendCfs& b, std::string gcode,
-                                             std::function<void()> on_complete) {
+                                             helix::SharedCallback<void()> on_complete) {
         return b.ensure_homed_then(
             std::move(gcode), std::move(on_complete), [](const MoonrakerError&) {},
-            IMoonrakerAPI::AMS_OPERATION_TIMEOUT_MS,
+            IMoonrakerAPI::kAmsOperationTimeoutMs,
             /*skip_homing=*/true, /*silent=*/false);
     }
 
@@ -187,6 +207,11 @@ class CfsTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.system_info_.action = op;
         b.begin_phase_tracking();
+    }
+
+    static bool phase_active(const helix::printer::AmsBackendCfs& b) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        return b.phase_tracker_.active;
     }
 
     /// Read back the bypass flag do_unload_filament latched on the phase
@@ -215,8 +240,31 @@ class CfsTestAccess {
 
     /// Run the real on_started (declaration restore + initial query; the
     /// Moonraker query itself is null-guarded in test constructions).
+    /// on_started() with the store's first read left unlanded on the queue.
+    static void call_on_started_unread(helix::printer::AmsBackendCfs& b) {
+        b.on_started();
+    }
+
     static void call_on_started(helix::printer::AmsBackendCfs& b) {
         b.on_started();
+        // The store's first read lands through the update queue.
+        helix::ui::UpdateQueue::instance().drain();
+    }
+
+    /// The configfile query's answer, as configfile.settings.
+    static void answer_unit_registration(helix::printer::AmsBackendCfs& b,
+                                         const nlohmann::json& settings) {
+        b.apply_unit_registration(helix::cfs::has_registered_unit(settings)
+                                      ? helix::printer::AmsBackendCfs::UnitRegistration::Registered
+                                      : helix::printer::AmsBackendCfs::UnitRegistration::None);
+    }
+    /// The configfile query sent and not yet answered.
+    static void await_unit_registration(helix::printer::AmsBackendCfs& b) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.unit_registration_ = helix::printer::AmsBackendCfs::UnitRegistration::Unknown;
+    }
+    static void expire_unit_settle(helix::printer::AmsBackendCfs& b) {
+        b.finish_unit_settle();
     }
 };
 } // namespace helix

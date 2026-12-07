@@ -7,12 +7,14 @@
 #include "sound_theme.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <random>
 #include <thread>
 
 /// Core playback engine for synthesized sounds.
@@ -31,6 +33,10 @@ class SoundSequencer {
     /// Check if currently playing
     bool is_playing() const;
 
+    /// Nothing queued and nothing playing. Unlike is_playing(), a sound that
+    /// play() has queued but the sequencer thread has not picked up yet counts.
+    bool is_idle() const;
+
     /// Start the sequencer thread
     void start();
 
@@ -39,10 +45,13 @@ class SoundSequencer {
 
     /// Set an external tick callback. When set, the sequencer loop calls this
     /// instead of its own step logic. Used by SoundManager for TrackerPlayer.
+    /// The callback returns false once it has finished (a song that ended on its
+    /// own): the sequencer then drops it and parks the device when nothing else
+    /// plays, instead of ticking it forever.
     /// Returns only once no call to the previous callback is in flight, so the
     /// caller may then free whatever it captured. A call from inside the
     /// callback is refused (logged and ignored) rather than deadlocking.
-    void set_external_tick(std::function<void(float dt_ms)> fn);
+    void set_external_tick(std::function<bool(float dt_ms)> fn);
 
   private:
     /// Request pushed from play() to the sequencer thread
@@ -96,7 +105,7 @@ class SoundSequencer {
 
     std::shared_ptr<SoundBackend> backend_;
     /// The sequencer thread's stack on the ESP32, where it is allocated in PSRAM.
-    static constexpr std::size_t SEQUENCER_STACK_BYTES = 8 * 1024;
+    static constexpr std::size_t kSequencerStackBytes = 8 * 1024;
     std::thread sequencer_thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> playing_{false};
@@ -107,12 +116,15 @@ class SoundSequencer {
     bool device_active_ = false;
 
     // Queue protected by mutex + condvar for efficient wakeup
-    std::mutex queue_mutex_;
+    mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_;
     std::queue<PlayRequest> request_queue_;
 
     // Current playback state (only accessed from sequencer thread)
     SoundDefinition current_sound_;
+    /// Draws each play's humanize variation. Sequencer thread only.
+    std::minstd_rand humanize_rng_{static_cast<std::minstd_rand::result_type>(
+        std::chrono::steady_clock::now().time_since_epoch().count())};
     SoundPriority current_priority_ = SoundPriority::UI;
     StepState step_state_;
 
@@ -123,7 +135,7 @@ class SoundSequencer {
     /// Never taken while holding queue_mutex_ except by has_external_tick().
     std::mutex external_tick_mutex_;
     std::atomic<std::thread::id> loop_thread_id_{};
-    std::function<void(float)> external_tick_;
+    std::function<bool(float)> external_tick_;
 
     bool has_external_tick();
 };

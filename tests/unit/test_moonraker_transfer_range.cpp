@@ -189,7 +189,7 @@ class RangeResponder {
         // Cap the send buffer so a client that stops reading stalls this loop
         // after a bounded amount, instead of letting kernel autotuning buffer
         // the whole body.
-        int sndbuf = SEND_BUFFER;
+        int sndbuf = kSendBuffer;
         ::setsockopt(conn, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 
         std::string resp = "HTTP/1.1 " + status + "\r\nContent-Type: text/plain\r\n";
@@ -205,7 +205,7 @@ class RangeResponder {
         // content_written() measures the bytes the client let cross.
         size_t off = 0;
         while (off < content.size()) {
-            size_t n = std::min(BODY_CHUNK, content.size() - off);
+            size_t n = std::min(kBodyChunk, content.size() - off);
             ssize_t w = ::send(conn, content.data() + off, n, MSG_NOSIGNAL);
             if (w <= 0) {
                 return;
@@ -224,8 +224,8 @@ class RangeResponder {
     std::atomic<bool> stop_{false};
     std::thread thread_;
 
-    static constexpr size_t BODY_CHUNK = 16 * 1024;
-    static constexpr int SEND_BUFFER = 32 * 1024;
+    static constexpr size_t kBodyChunk = 16 * 1024;
+    static constexpr int kSendBuffer = 32 * 1024;
 };
 
 struct TransferOutcome {
@@ -261,86 +261,222 @@ struct TransferHarness {
     std::string base_url;
     std::unique_ptr<MoonrakerFileTransferAPI> api;
 
-    TransferHarness(const std::string& url) : base_url(url) {
-        api = std::make_unique<MoonrakerFileTransferAPI>(client, base_url);
+    TransferHarness(const std::string& url,
+                    int idle_timeout_ms = MoonrakerFileTransferAPI::kDownloadIdleTimeoutMs)
+        : base_url(url) {
+        api = std::make_unique<MoonrakerFileTransferAPI>(client, base_url, idle_timeout_ms);
     }
 };
 
-constexpr size_t PAYLOAD_SIZE = 64 * 1024;
-constexpr size_t PARTIAL_BYTES = 4096;
-constexpr size_t TAIL_BYTES = 1024;
+/// Answers one connection with @p raw, a whole HTTP response as bytes, then
+/// closes it, or with hold_open keeps it open and silent until destroyed.
+class ScriptedResponder {
+  public:
+    ScriptedResponder(std::string raw, bool hold_open) : raw_(std::move(raw)), hold_(hold_open) {
+        listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(listen_fd_ >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        REQUIRE(::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(::listen(listen_fd_, 4) == 0);
+        socklen_t len = sizeof(addr);
+        REQUIRE(::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { serve(); });
+    }
+    ~ScriptedResponder() {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+        ::close(listen_fd_);
+        const int conn = conn_.exchange(-1);
+        if (conn >= 0) {
+            ::shutdown(conn, SHUT_RDWR);
+        }
+        thread_.join();
+    }
+    [[nodiscard]] std::string base_url() const {
+        return "http://127.0.0.1:" + std::to_string(port_);
+    }
 
-// The abort test's payload and wire bound. A client that fails to abort pulls
-// the whole multi-MB body; one that hangs up at max_bytes lets the server push
-// only the abort point plus whatever kernel socket buffers absorbed.
-constexpr size_t BIG_PAYLOAD_SIZE = 4 * 1024 * 1024;
-constexpr size_t WIRE_SLACK = 512 * 1024;
+  private:
+    void serve() {
+        const int conn = ::accept(listen_fd_, nullptr, nullptr);
+        if (conn < 0) {
+            return;
+        }
+        char buf[2048];
+        std::string request;
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(conn, buf, sizeof(buf), 0);
+            if (n <= 0) {
+                break;
+            }
+            request.append(buf, static_cast<size_t>(n));
+        }
+        ::send(conn, raw_.data(), raw_.size(), MSG_NOSIGNAL);
+        if (hold_) {
+            conn_ = conn;
+            // Silent until the destructor shuts the socket down.
+            while (::recv(conn, buf, sizeof(buf), 0) > 0) {
+            }
+        }
+        ::close(conn);
+    }
+
+    std::string raw_;
+    bool hold_;
+    int listen_fd_ = -1;
+    int port_ = 0;
+    std::atomic<int> conn_{-1};
+    std::thread thread_;
+};
+
+/// A dir under /tmp for one case, removed with it.
+struct DownloadDir {
+    std::string path;
+    DownloadDir() {
+        char tmpl[] = "/tmp/helix_file_dl_XXXXXX";
+        REQUIRE(::mkdtemp(tmpl) != nullptr);
+        path = tmpl;
+    }
+    ~DownloadDir() {
+        std::filesystem::remove_all(path);
+    }
+};
+
+constexpr size_t kPayloadSize = 64 * 1024;
+constexpr size_t kPartialBytes = 4096;
+constexpr size_t kTailBytes = 1024;
+
+/// The most the kernel can hold between the server's writes and the client's
+/// reads: the server's send buffer plus the client's receive buffer, each at the
+/// size it may autotune to. A client that hangs up at max_bytes still lets the
+/// server push that much before the close lands. Each side is capped at 16 MB
+/// so a host tuned for huge windows does not cost a huge payload.
+size_t kernel_buffer_ceiling() {
+    auto autotune_max = [](const char* path, size_t fallback) {
+        std::ifstream in(path);
+        size_t min = 0, def = 0, max = 0;
+        if (in >> min >> def >> max) {
+            return std::min<size_t>(max, 16 * 1024 * 1024);
+        }
+        return fallback;
+    };
+    // macOS has no /proc: kern.ipc.maxsockbuf bounds each side at 8 MB.
+    return autotune_max("/proc/sys/net/ipv4/tcp_rmem", 8 * 1024 * 1024) +
+           autotune_max("/proc/sys/net/ipv4/tcp_wmem", 8 * 1024 * 1024);
+}
 
 } // namespace
 
 TEST_CASE("partial download clamps a Range-ignoring 200 body", "[api][transfer][range]") {
-    const std::string payload = make_payload(PAYLOAD_SIZE);
+    const std::string payload = make_payload(kPayloadSize);
     RangeResponder server(/*honour_range=*/false, payload);
     TransferHarness harness(server.base_url());
 
     const auto out = await([&](auto ok, auto err) {
-        harness.api->download_file_partial("gcodes", "some_file.gcode", PARTIAL_BYTES, ok, err);
+        harness.api->download_file_partial("gcodes", "some_file.gcode", kPartialBytes, ok, err);
     });
 
     REQUIRE(out.ok);
-    REQUIRE(out.body.size() == PARTIAL_BYTES);
-    REQUIRE(out.body == payload.substr(0, PARTIAL_BYTES));
+    REQUIRE(out.body.size() == kPartialBytes);
+    REQUIRE(out.body == payload.substr(0, kPartialBytes));
 }
 
 TEST_CASE("partial download aborts a Range-ignoring 200 at max_bytes", "[api][transfer][range]") {
-    // Guard the bound against vacuousness: the payload must dwarf what the
-    // server is allowed to push past the abort point.
-    REQUIRE(BIG_PAYLOAD_SIZE > PARTIAL_BYTES + WIRE_SLACK);
-    const std::string payload = make_payload(BIG_PAYLOAD_SIZE);
+    // Larger than every byte the kernel could hold on the client's behalf, so
+    // only a client that kept reading past max_bytes lets the whole body cross.
+    const std::string payload = make_payload(2 * kernel_buffer_ceiling());
     RangeResponder server(/*honour_range=*/false, payload);
     TransferHarness harness(server.base_url());
 
     const auto out = await([&](auto ok, auto err) {
-        harness.api->download_file_partial("gcodes", "some_file.gcode", PARTIAL_BYTES, ok, err);
+        harness.api->download_file_partial("gcodes", "some_file.gcode", kPartialBytes, ok, err);
     });
 
     REQUIRE(out.ok);
-    REQUIRE(out.body.size() == PARTIAL_BYTES);
-    REQUIRE(out.body == payload.substr(0, PARTIAL_BYTES));
+    REQUIRE(out.body.size() == kPartialBytes);
+    REQUIRE(out.body == payload.substr(0, kPartialBytes));
 
     // The client must hang up once max_bytes arrived: the server got to push
     // the abort point plus kernel-buffer slack, not the whole file.
     REQUIRE(server.wait_writes_done(2000));
-    REQUIRE(server.content_written() < PARTIAL_BYTES + WIRE_SLACK);
+    REQUIRE(server.content_written() < payload.size());
 }
 
 TEST_CASE("tail download clamps a Range-ignoring 200 body to the last bytes",
           "[api][transfer][range]") {
-    const std::string payload = make_payload(PAYLOAD_SIZE);
+    const std::string payload = make_payload(kPayloadSize);
     RangeResponder server(/*honour_range=*/false, payload);
     TransferHarness harness(server.base_url());
 
     const auto out = await([&](auto ok, auto err) {
-        harness.api->download_file_tail("gcodes", "some_file.gcode", TAIL_BYTES, ok, err);
+        harness.api->download_file_tail("gcodes", "some_file.gcode", kTailBytes, ok, err);
     });
 
     REQUIRE(out.ok);
-    REQUIRE(out.body.size() == TAIL_BYTES);
-    REQUIRE(out.body == payload.substr(payload.size() - TAIL_BYTES));
+    REQUIRE(out.body.size() == kTailBytes);
+    REQUIRE(out.body == payload.substr(payload.size() - kTailBytes));
 }
 
 TEST_CASE("range-honouring 206 responses pass through unclamped", "[api][transfer][range]") {
-    const std::string payload = make_payload(PAYLOAD_SIZE);
+    const std::string payload = make_payload(kPayloadSize);
     RangeResponder server(/*honour_range=*/true, payload);
     TransferHarness harness(server.base_url());
 
     const auto out = await([&](auto ok, auto err) {
-        harness.api->download_file_partial("gcodes", "some_file.gcode", PARTIAL_BYTES, ok, err);
+        harness.api->download_file_partial("gcodes", "some_file.gcode", kPartialBytes, ok, err);
     });
 
     REQUIRE(out.ok);
-    REQUIRE(out.body.size() == PARTIAL_BYTES);
-    REQUIRE(out.body == payload.substr(0, PARTIAL_BYTES));
+    REQUIRE(out.body.size() == kPartialBytes);
+    REQUIRE(out.body == payload.substr(0, kPartialBytes));
+}
+
+TEST_CASE("a ranged download returns the bytes at the offset whether or not the server slices",
+          "[api][transfer][range]") {
+    const std::string payload = make_payload(kPayloadSize);
+    const bool honour = GENERATE(true, false);
+    CAPTURE(honour);
+    RangeResponder server(honour, payload);
+    TransferHarness harness(server.base_url());
+
+    // Offsets off the payload's 256-byte period, one inside the first body
+    // chunk and one several chunks in, so a skipped or misplaced skip shows.
+    const uint64_t offset = GENERATE(uint64_t{12345}, uint64_t{40001});
+    CAPTURE(offset);
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_range("gcodes", "a.gcode.3mf", offset, 3000, ok, err);
+    });
+
+    REQUIRE(out.ok);
+    REQUIRE(out.body.size() == 3000);
+    CHECK(out.body == payload.substr(static_cast<size_t>(offset), 3000));
+}
+
+TEST_CASE("a ranged download that runs past the end returns what the file has",
+          "[api][transfer][range]") {
+    const std::string payload = make_payload(kPayloadSize);
+    const bool honour = GENERATE(true, false);
+    CAPTURE(honour);
+    RangeResponder server(honour, payload);
+    TransferHarness harness(server.base_url());
+
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_range("gcodes", "a.gcode.3mf", kPayloadSize - 100, 1000, ok,
+                                         err);
+    });
+    REQUIRE(out.ok);
+    CHECK(out.body == payload.substr(kPayloadSize - 100));
+}
+
+TEST_CASE("a ranged download of nothing is refused before it is sent", "[api][transfer][range]") {
+    RangeResponder server(true, make_payload(1024));
+    TransferHarness harness(server.base_url());
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_range("gcodes", "a.gcode.3mf", 10, 0, ok, err);
+    });
+    CHECK_FALSE(out.ok);
 }
 
 TEST_CASE("transfer callbacks run on the executor, not the caller", "[api][transfer][range]") {
@@ -424,7 +560,7 @@ TEST_CASE("thumbnail download stores PNG bytes whatever the server's format",
             std::ofstream old(cache_path, std::ios::binary);
             old << "previous thumbnail";
         }
-        RangeResponder server(false, make_payload(PAYLOAD_SIZE));
+        RangeResponder server(false, make_payload(kPayloadSize));
         TransferHarness harness(server.base_url());
         const auto out = await([&](auto ok, auto err) {
             harness.api->download_thumbnail(".thumbs/a.png", cache_path, ok, err);
@@ -434,4 +570,138 @@ TEST_CASE("thumbnail download stores PNG bytes whatever the server's format",
     }
 
     std::filesystem::remove_all(dir);
+}
+
+namespace {
+bool has_partial_file(const std::string& dir) {
+    const std::string_view suffix = helix::ITransfersAPI::kPartialSuffix;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.size() >= suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+// download_file_to_path writes <dest>.<seq>.part and moves it into place only once
+// the whole body is in, so the destination is the whole file or absent.
+TEST_CASE("a file download lands whole at the destination and leaves no partial",
+          "[api][transfer][download]") {
+    char dir_tmpl[] = "/tmp/helix_file_dl_XXXXXX";
+    REQUIRE(::mkdtemp(dir_tmpl) != nullptr);
+    const std::string dir = dir_tmpl;
+    const std::string dest = dir + "/video.mp4";
+    const std::string payload = make_payload(kPayloadSize);
+    RangeResponder server(false, payload);
+    TransferHarness harness(server.base_url());
+
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_to_path("timelapse", "video.mp4", dest, ok, err);
+    });
+    REQUIRE(out.ok);
+    CHECK(read_fixture(dest.c_str()) == payload);
+    CHECK_FALSE(has_partial_file(dir));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a cancelled file download stops and deletes what it wrote",
+          "[api][transfer][download]") {
+    char dir_tmpl[] = "/tmp/helix_file_cancel_XXXXXX";
+    REQUIRE(::mkdtemp(dir_tmpl) != nullptr);
+    const std::string dir = dir_tmpl;
+    const std::string dest = dir + "/video.mp4";
+    constexpr size_t kLargePayload = 4 * 1024 * 1024;
+    RangeResponder server(false, make_payload(kLargePayload));
+    TransferHarness harness(server.base_url());
+
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    std::atomic<size_t> seen{0};
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_to_path(
+            "timelapse", "video.mp4", dest, ok, err,
+            [&](size_t received, size_t) {
+                seen = received;
+                cancel->store(true);
+            },
+            cancel);
+    });
+    REQUIRE(seen.load() > 0);
+    CHECK_FALSE(out.ok);
+    CHECK_FALSE(std::filesystem::exists(dest));
+    CHECK_FALSE(has_partial_file(dir));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a file download refuses a destination that climbs out of its folder",
+          "[api][transfer][download]") {
+    char dir_tmpl[] = "/tmp/helix_file_dotdot_XXXXXX";
+    REQUIRE(::mkdtemp(dir_tmpl) != nullptr);
+    const std::string dir = dir_tmpl;
+    std::filesystem::create_directories(dir + "/sub");
+    RangeResponder server(false, make_payload(1024));
+    TransferHarness harness(server.base_url());
+
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_to_path("timelapse", "x.mp4", dir + "/sub/../escaped.mp4", ok,
+                                           err);
+    });
+    CHECK_FALSE(out.ok);
+    CHECK_FALSE(std::filesystem::exists(dir + "/escaped.mp4"));
+
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("a file download refuses an error, a short body, a redirect and an empty 200",
+          "[api][transfer][download]") {
+    std::string raw;
+    SECTION("404") {
+        raw = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found";
+    }
+    SECTION("a body shorter than its Content-Length") {
+        raw = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n0123456789";
+    }
+    SECTION("a redirect") {
+        raw = "HTTP/1.1 302 Found\r\nLocation: /elsewhere.mp4\r\nContent-Length: 0\r\n"
+              "Connection: close\r\n\r\n";
+    }
+    SECTION("a 200 with a Location header and no body") {
+        raw = "HTTP/1.1 200 OK\r\nLocation: /elsewhere.mp4\r\nContent-Length: 0\r\n"
+              "Connection: close\r\n\r\n";
+    }
+    DownloadDir dir;
+    const std::string dest = dir.path + "/video.mp4";
+    ScriptedResponder server(raw, false);
+    TransferHarness harness(server.base_url());
+
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_to_path("timelapse", "video.mp4", dest, ok, err);
+    });
+    CHECK_FALSE(out.ok);
+    CHECK_FALSE(std::filesystem::exists(dest));
+    CHECK_FALSE(has_partial_file(dir.path));
+}
+
+TEST_CASE("a file download fails once the server goes silent mid-body",
+          "[api][transfer][download]") {
+    DownloadDir dir;
+    const std::string dest = dir.path + "/video.mp4";
+    ScriptedResponder server(
+        "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + make_payload(1000), true);
+    // A 30 ms idle limit against the request's hour-long total.
+    TransferHarness harness(server.base_url(), 30);
+
+    const auto start = std::chrono::steady_clock::now();
+    const auto out = await([&](auto ok, auto err) {
+        harness.api->download_file_to_path("timelapse", "video.mp4", dest, ok, err);
+    });
+    CHECK_FALSE(out.ok);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    CHECK_FALSE(std::filesystem::exists(dest));
+    CHECK_FALSE(has_partial_file(dir.path));
 }

@@ -1,351 +1,797 @@
 <?xml version="1.0"?>
 <!-- Copyright (C) 2025-2026 356C LLC -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
-<!-- AMS slot editor overlay. One overlay, internal views selected by the
-     ams_edit_view int subject: 0=overview (form), 1=Spoolman spool picker.
-     Header bar: back button (per-view routing via ams_edit_back_cb) and a
-     dirty-gated Save action (ams_edit_save_disabled subject), hidden outside
-     the overview via ams_edit_save_hidden. Both subjects are written
-     exclusively by AmsEditOverlay::set_view(). -->
+<!-- The lane spool editor: one overlay, one page at a time, picked by the
+     ams_edit_page int subject (AmsEditOverlay::kPage*):
+       0 = the lane summary (the spool, its weight, Clear Lane and Save),
+       1 = the empty lane (what it last held, Same Filament, Choose),
+       2 = the New Spool list (the user's spools, Use, Add New),
+       3 = the Filament screen (material, brand, product, color),
+       4 = the Lane Settings screen (tool, runout backup),
+       5 = the Spoolman Details screen (price, location, lot, notes).
+     Edits on the Filament and Details screens are held until the summary's
+     Save. Colors open the color page (ColorPickerPage) over the overlay.
+     Subjects are written from AmsEditOverlay. -->
 <component>
   <consts>
-    <px name="left_column_width" value="120"/>
-    <!-- Spool-picker list max height: caps the scroll viewport so the picker
-         stays inside the overlay. Tuned to show ~5 rows at each breakpoint. -->
-    <px name="spool_list_max_height_micro" value="130"/>
-    <px name="spool_list_max_height_tiny" value="150"/>
-    <px name="spool_list_max_height_small" value="180"/>
-    <px name="spool_list_max_height_medium" value="250"/>
-    <px name="spool_list_max_height_large" value="330"/>
-    <px name="spool_list_max_height_xlarge" value="420"/>
-    <px name="spool_list_max_height_xxlarge" value="520"/>
     <!-- Spool-details Notes field height (mirrors spoolman_edit_modal) -->
     <px name="notes_height_small" value="44"/>
     <px name="notes_height_medium" value="72"/>
     <px name="notes_height_large" value="88"/>
-    <!-- Spool-edit field widths, sized to their content so several fields share a
-         row (row_wrap falls back to stacked at micro). A flex_grow field would
-         stretch an 8-digit gram value across half the overlay.
-         Numeric = up to 8 digits, text = a short label. -->
+    <!-- Spool-details field widths, sized to their content so several fields
+         share a row. Numeric = up to 8 digits, text = a short label. -->
     <px name="field_w_num_small" value="76"/>
     <px name="field_w_num_medium" value="96"/>
     <px name="field_w_num_large" value="110"/>
     <px name="field_w_text_small" value="120"/>
     <px name="field_w_text_medium" value="150"/>
     <px name="field_w_text_large" value="180"/>
-    <!-- Height of the spool-edit color column, so the catalog selector beside it
-         can be pinned to the same height and its product list lands flush with the
-         bottom swatch row (LVGL flex has no cross-axis stretch, so the selector
-         needs a definite height for its flex_grow list to have slack — #1128).
-         = swatch grid (5 rows) + the 28px "Color ▣ ✎" header + one space_xs gap.
-         KEEP IN SYNC with the swatch/gap ladder in
-         register_swatch_grid_constants() (src/xml_registration.cpp):
-           micro 24px/6gap, tiny+small 28/8, medium+ 32/8. -->
-    <px name="swatch_col_height_micro" value="174"/>
-    <px name="swatch_col_height_tiny" value="202"/>
-    <px name="swatch_col_height_small" value="204"/>
-    <px name="swatch_col_height_medium" value="225"/>
-    <px name="swatch_col_height_large" value="226"/>
-    <px name="swatch_col_height_xlarge" value="228"/>
-    <px name="swatch_col_height_xxlarge" value="230"/>
+    <!-- Vertical gap between a page's rows. -->
+    <px name="ams_edit_vgap_micro" value="2"/>
+    <px name="ams_edit_vgap_tiny" value="4"/>
+    <px name="ams_edit_vgap_small" value="4"/>
+    <px name="ams_edit_vgap_medium" value="4"/>
+    <px name="ams_edit_vgap_large" value="12"/>
+    <!-- Hit reach for the quiet text actions (Unlink, Re-apply spool): the
+         bar's height plus twice this is at least 44 at every class. -->
+    <px name="ams_edit_bar_hit_micro" value="13"/>
+    <px name="ams_edit_bar_hit_tiny" value="13"/>
+    <px name="ams_edit_bar_hit_small" value="12"/>
+    <px name="ams_edit_bar_hit_medium" value="8"/>
+    <px name="ams_edit_bar_hit_large" value="8"/>
+    <!-- The summary's weight row: - / value / + at #button_height, each
+         reaching 44 tall (only the micro class needs the reach), spaced so the
+         reaches meet without overlapping. -->
+    <px name="ams_edit_step_hit_micro" value="9"/>
+    <px name="ams_edit_step_hit_tiny" value="0"/>
+    <px name="ams_edit_step_hit_small" value="0"/>
+    <px name="ams_edit_step_hit_medium" value="0"/>
+    <px name="ams_edit_step_hit_large" value="0"/>
+    <px name="ams_edit_step_gap_micro" value="18"/>
+    <px name="ams_edit_step_gap_tiny" value="12"/>
+    <px name="ams_edit_step_gap_small" value="12"/>
+    <px name="ams_edit_step_gap_medium" value="16"/>
+    <px name="ams_edit_step_gap_large" value="20"/>
+    <!-- Space between the drag bar and the lane line under it. -->
+    <px name="ams_edit_lane_gap_micro" value="6"/>
+    <px name="ams_edit_lane_gap_tiny" value="8"/>
+    <px name="ams_edit_lane_gap_small" value="12"/>
+    <px name="ams_edit_lane_gap_medium" value="16"/>
+    <px name="ams_edit_lane_gap_large" value="20"/>
+    <!-- The weight pill's least width, so - and + do not move as the value
+         changes from "50 g of 1 kg" to "1000 g of 1 kg". -->
+    <px name="ams_edit_weight_w_micro" value="150"/>
+    <px name="ams_edit_weight_w_tiny" value="180"/>
+    <px name="ams_edit_weight_w_small" value="200"/>
+    <px name="ams_edit_weight_w_medium" value="260"/>
+    <px name="ams_edit_weight_w_large" value="320"/>
+    <!-- The New Spool list's search field, in the header. -->
+    <px name="ams_edit_search_w_micro" value="190"/>
+    <px name="ams_edit_search_w_tiny" value="200"/>
+    <px name="ams_edit_search_w_small" value="220"/>
+    <px name="ams_edit_search_w_medium" value="320"/>
+    <px name="ams_edit_search_w_large" value="420"/>
+    <!-- Height of the list's loading and fetch-error states. -->
+    <px name="assign_state_h_micro" value="64"/>
+    <px name="assign_state_h_small" value="96"/>
+    <px name="assign_state_h_medium" value="120"/>
+    <px name="assign_state_h_large" value="140"/>
+    <!-- A common spool tile's height: a full touch target. -->
+    <px name="assign_tile_h" value="44"/>
+    <!-- The summary's spool drawing: as large as the page leaves room for
+         once the weight, lane and action rows are in. -->
+    <px name="edit_spool_size_micro" value="64"/>
+    <px name="edit_spool_size_tiny" value="80"/>
+    <px name="edit_spool_size_small" value="120"/>
+    <px name="edit_spool_size_medium" value="168"/>
+    <px name="edit_spool_size_large" value="176"/>
+    <!-- The color page's Single / Gradient / Coaxial dropdown
+         (ams_edit_multi_color.xml): wide enough for its longest option. -->
+    <px name="ams_edit_mode_dd_w_micro" value="104"/>
+    <px name="ams_edit_mode_dd_w_tiny" value="110"/>
+    <px name="ams_edit_mode_dd_w_small" value="130"/>
+    <px name="ams_edit_mode_dd_w_medium" value="150"/>
+    <px name="ams_edit_mode_dd_w_large" value="170"/>
+    <!-- The color page's multi-color dots: the swatch_grid ladder, except
+         that 480x320 holds the 44px pitch of its neighbors instead of 46, so
+         the dropdown, four dots and the Translucent checkbox share one line
+         there. -->
+    <px name="ams_edit_multi_dot_size_micro" value="26"/>
+    <px name="ams_edit_multi_dot_size_tiny" value="28"/>
+    <px name="ams_edit_multi_dot_size_small" value="28"/>
+    <px name="ams_edit_multi_dot_size_medium" value="32"/>
+    <px name="ams_edit_multi_dot_size_large" value="32"/>
+    <px name="ams_edit_multi_dot_hit_micro" value="9"/>
+    <px name="ams_edit_multi_dot_hit_tiny" value="8"/>
+    <px name="ams_edit_multi_dot_hit_small" value="8"/>
+    <px name="ams_edit_multi_dot_hit_medium" value="6"/>
+    <px name="ams_edit_multi_dot_hit_large" value="6"/>
+    <px name="ams_edit_multi_dot_gap_micro" value="18"/>
+    <px name="ams_edit_multi_dot_gap_tiny" value="16"/>
+    <px name="ams_edit_multi_dot_gap_small" value="16"/>
+    <px name="ams_edit_multi_dot_gap_medium" value="12"/>
+    <px name="ams_edit_multi_dot_gap_large" value="12"/>
+    <!-- The Translucent checkbox's reach above and below its box: a 44px
+         target from the checkbox's own height at each size. -->
+    <px name="ams_edit_check_hit_micro" value="11"/>
+    <px name="ams_edit_check_hit_tiny" value="11"/>
+    <px name="ams_edit_check_hit_small" value="9"/>
+    <px name="ams_edit_check_hit_medium" value="7"/>
+    <px name="ams_edit_check_hit_large" value="7"/>
+    <px name="ams_edit_preview_h_micro" value="18"/>
+    <px name="ams_edit_preview_h_tiny" value="20"/>
+    <px name="ams_edit_preview_h_small" value="22"/>
+    <px name="ams_edit_preview_h_medium" value="24"/>
+    <px name="ams_edit_preview_h_large" value="28"/>
+    <!-- The most color swatches the Filament page builds, AmsEditOverlay's cap
+         too: every color it can offer (12 recents and the 60-color filament
+         palette). The page shows as many as fit, far fewer at the
+         Filament page's swatch size. -->
+    <int name="ams_edit_swatch_cap" value="72"/>
+    <!-- The spool tiles a new spool starts from: spool_assign::kSpoolTiles. -->
+    <int name="ams_edit_spool_tiles" value="12"/>
+    <!-- One row of favorite tiles at the small classes: the first slots,
+         which are the favorites, four to a row. -->
+    <int name="ams_edit_favorite_row_tiles" value="4"/>
+    <!-- The Filament page's label column, and the label's drop to sit level
+         with the first line of swatches beside it. -->
+    <px name="ams_edit_label_w_micro" value="64"/>
+    <px name="ams_edit_label_w_tiny" value="72"/>
+    <px name="ams_edit_label_w_small" value="88"/>
+    <px name="ams_edit_label_w_medium" value="104"/>
+    <px name="ams_edit_label_w_large" value="124"/>
+    <px name="ams_edit_label_pad_micro" value="9"/>
+    <px name="ams_edit_label_pad_tiny" value="10"/>
+    <px name="ams_edit_label_pad_small" value="16"/>
+    <px name="ams_edit_label_pad_medium" value="20"/>
+    <px name="ams_edit_label_pad_large" value="23"/>
+    <!-- The Filament page's color swatches: fewer and larger than the color
+         picker's dense grid, each a finger target. Size plus twice the hit
+         reach is touch_target_min or more, and the gap is twice the hit, so
+         neighbors' touch areas meet without overlapping. The color row pads
+         by the hit reach so the outer swatches are hit-testable to the edge. -->
+    <px name="ams_edit_swatch_size_micro" value="40"/>
+    <px name="ams_edit_swatch_size_tiny" value="40"/>
+    <px name="ams_edit_swatch_size_small" value="44"/>
+    <px name="ams_edit_swatch_size_medium" value="48"/>
+    <px name="ams_edit_swatch_size_large" value="52"/>
+    <px name="ams_edit_swatch_gap_micro" value="10"/>
+    <px name="ams_edit_swatch_gap_tiny" value="10"/>
+    <px name="ams_edit_swatch_gap_small" value="12"/>
+    <px name="ams_edit_swatch_gap_medium" value="12"/>
+    <px name="ams_edit_swatch_gap_large" value="14"/>
+    <px name="ams_edit_swatch_hit_micro" value="5"/>
+    <px name="ams_edit_swatch_hit_tiny" value="5"/>
+    <px name="ams_edit_swatch_hit_small" value="6"/>
+    <px name="ams_edit_swatch_hit_medium" value="6"/>
+    <px name="ams_edit_swatch_hit_large" value="7"/>
+    <!-- The color row's tallest: N lines of swatches (N sizes, N - 1 gaps
+         and the row's two hit pads), 2 at micro, 3 at tiny, 4 at small and
+         medium, 5 from large up. The row takes the lines the page has room for
+         up to this, so a tall portrait page gets no wall of swatches; xlarge
+         and up fall back to large. -->
+    <px name="ams_edit_swatch_rows_h_micro" value="100"/>
+    <px name="ams_edit_swatch_rows_h_tiny" value="150"/>
+    <px name="ams_edit_swatch_rows_h_small" value="224"/>
+    <px name="ams_edit_swatch_rows_h_medium" value="240"/>
+    <px name="ams_edit_swatch_rows_h_large" value="330"/>
+    <!-- The hit reach of a #button_height_sm control (↺, the color page's
+         Single / Gradient / Coaxial dropdown): its height plus twice this is 44 or more. -->
+    <px name="ams_edit_tag_hit_micro" value="10"/>
+    <px name="ams_edit_tag_hit_tiny" value="8"/>
+    <px name="ams_edit_tag_hit_small" value="2"/>
+    <px name="ams_edit_tag_hit_medium" value="2"/>
+    <px name="ams_edit_tag_hit_large" value="2"/>
+    <!-- The Lane Settings dropdowns. -->
+    <px name="ams_edit_lane_dd_w_micro" value="110"/>
+    <px name="ams_edit_lane_dd_w_tiny" value="120"/>
+    <px name="ams_edit_lane_dd_w_small" value="150"/>
+    <px name="ams_edit_lane_dd_w_medium" value="200"/>
+    <px name="ams_edit_lane_dd_w_large" value="240"/>
   </consts>
+  <styles>
+    <!-- A full-width row that opens another page: card-toned, pressable. -->
+    <style name="nav_row"
+           bg_color="#elevated_bg" bg_opa="255" radius="#border_radius" border_width="0" pad_hor="#space_sm"
+           pad_ver="#space_xs"/>
+  </styles>
   <view name="ams_edit_overlay"
-        extends="overlay_panel" title="Edit Slot" hide_action_button="false" action_button_text="Save"
-        action_button_callback="ams_edit_save_cb" action_button_disabled_subject="ams_edit_save_disabled"
-        action_button_hidden_subject="ams_edit_save_hidden" title_badge_image="spoolman_mark"
+        extends="overlay_panel" z_offset_save_subject="" title="Lane" title_transform="none" title_badge_icon="spoolman"
         title_badge_subject="ams_edit_is_managed" back_button_callback="ams_edit_back_cb">
-    <lv_obj name="overlay_content"
-            width="100%" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="0" scrollable="true"
-            scrollbar_mode="auto">
+    <!-- The New Spool list's search: name, brand, color or #ID. -->
+    <overlay_panel-header_content>
+      <text_input name="picker_search"
+                  width="#ams_edit_search_w" placeholder_text="Search spools..." placeholder_tag="Search spools..."
+                  hidden="true">
+        <bind_flag_if cond="ams_edit_page ne 2 or printer_has_spoolman eq 0" flag="hidden"/>
+        <event_cb trigger="value_changed" callback="ams_edit_picker_search_cb"/>
+      </text_input>
+    </overlay_panel-header_content>
+    <overlay_panel-actions>
+      <!-- The summary: a spool going in starts here. -->
+      <header_action name="btn_hdr_new_spool" text="New Spool" callback="ams_edit_new_spool_cb" hidden="true">
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="0"/>
+      </header_action>
+      <!-- Scan Label, where Spoolman is set up. -->
+      <header_action name="btn_hdr_scan_qr"
+                     icon="qrcode_scan" text="Scan Label" callback="ams_edit_scan_qr_cb" hidden="true">
+        <bind_flag_if cond="ams_edit_scan_enabled eq 0 or ams_edit_page gt 2" flag="hidden"/>
+      </header_action>
+    </overlay_panel-actions>
+    <overlay_panel-overlay_content style_pad_left="#space_md"
+                                   style_pad_right="#space_md" style_pad_top="#space_xs" style_pad_bottom="#space_sm"
+                                   flex_flow="column" style_pad_gap="0" scrollable="false">
 
       <!-- ============================================================ -->
-      <!-- OVERVIEW VIEW: slot state + manual edit (ams_edit_view=0)    -->
+      <!-- SUMMARY (page 0): the spool in the lane.                     -->
       <!-- ============================================================ -->
-      <lv_obj name="form_view"
-              width="100%" flex_grow="1" flex_flow="column" style_pad_gap="0" style_flex_main_place="center"
-              scrollable="false">
-        <bind_flag_if_not_eq subject="ams_edit_view" flag="hidden" ref_value="0"/>
-        <!-- Content area - HORIZONTAL layout with side-by-side sections -->
-        <lv_obj width="100%"
-                height="content" style_pad_all="#space_lg" flex_flow="row" style_pad_gap="#space_xl" scrollable="false">
-          <!-- LEFT COLUMN: Tool remap + Color preview -->
-          <lv_obj width="#left_column_width"
-                  height="content" style_pad_all="0" flex_flow="column" style_flex_main_place="start"
-                  style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false">
-            <!-- Tool assignment dropdown (hidden when backend doesn't support remapping) -->
-            <lv_obj name="tool_remap_row"
-                    width="100%" height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
-                    scrollable="false" hidden="true">
-              <text_small text="Remap Tool"/>
-              <lv_dropdown name="tool_dropdown"
-                           width="100%" height="content" style_radius="#border_radius" options="None">
-                <event_cb trigger="value_changed" callback="ams_edit_tool_changed_cb"/>
-              </lv_dropdown>
-            </lv_obj>
-          </lv_obj>
-          <!-- RIGHT: current-spool card. All display of the loaded spool in one
-               tappable unit; pencil signals editability; tap opens spool-edit.
-               Every child is clickable="false" event_bubble="true" so taps reach
-               the card [L071]. -->
-          <lv_obj name="spool_card"
-                  height="content" flex_grow="1" style_bg_color="#elevated_bg" style_bg_opa="255"
-                  style_radius="#border_radius" style_pad_all="#space_md" flex_flow="column" style_pad_gap="#space_sm"
-                  clickable="true" scrollable="false">
+      <lv_obj name="summary_page"
+              width="100%" height="100%" flex_flow="column" style_pad_all="0" style_pad_gap="#ams_edit_vgap"
+              scrollable="false" hidden="true">
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="0"/>
+
+        <!-- The lane holds one filament and its linked spool says another:
+             the note names the spool's and offers both ways to settle it. -->
+        <lv_obj name="spool_disagreement_note"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_all="0"
+                style_pad_gap="#space_xs" scrollable="false" hidden="true">
+          <bind_flag_if_eq subject="ams_edit_spool_disagrees" flag="hidden" ref_value="0"/>
+          <icon src="alert" size="xs" variant="warning"/>
+          <!-- What the spool says leads the line, so a cut falls on the words
+               after it, never on its material and color. -->
+          <text_small name="spool_disagreement_text"
+                      width="1" flex_grow="1" long_mode="dots" bind_text="ams_edit_spool_disagreement_text"/>
+          <lv_obj name="btn_unlink_disagreeing"
+                  width="content" height="content" style_pad_hor="#space_xs" style_pad_ver="#space_xxs" flex_flow="row"
+                  style_flex_cross_place="center" style_radius="#border_radius" style_bg_opa="0" style_border_width="0"
+                  clickable="true" scrollable="false" ext_click_area="#ams_edit_bar_hit">
             <style name="styles.press_wash" selector="pressed"/>
-            <event_cb trigger="clicked" callback="ams_edit_card_clicked_cb"/>
-            <!-- Row 1: swatch + name + mark + pencil -->
-            <lv_obj width="100%"
-                    height="content" style_pad_all="0" flex_flow="row" style_flex_cross_place="center"
-                    style_pad_gap="#space_sm" clickable="false" event_bubble="true" scrollable="false">
-              <lv_obj name="card_color_swatch"
-                      width="28" height="28" style_radius="#border_radius_small" style_bg_color="#card_bg"
-                      style_bg_opa="255" style_border_width="1" style_border_color="#text_muted" style_border_opa="80"
-                      clickable="false" event_bubble="true" scrollable="false"/>
-              <text_body name="card_identity_label"
-                         text="" flex_grow="1" long_mode="dots" clickable="false" event_bubble="true"/>
-              <!-- Trailing Spoolman-tracked badge. Rendered at the asset's
-                   intrinsic 24px (spoolman_24.png) and tinted via recolor. -->
-              <lv_image name="chip_spoolman_mark"
-                        src="spoolman_mark" style_image_recolor="#text_muted" style_image_recolor_opa="255"
-                        hidden="true" clickable="false" event_bubble="true">
-                <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
-              </lv_image>
-              <!-- Spoolman spool number ("#19") next to the mark. The mark alone
-                   says "tracked" but not *which* spool; the id is what the user
-                   cross-references against Spoolman's own list. -->
-              <text_small name="chip_spoolman_id"
-                          bind_text="ams_edit_spoolman_id" style_text_color="#text_muted" hidden="true"
-                          clickable="false" event_bubble="true">
-                <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
-              </text_small>
-              <icon src="pencil" size="sm" variant="muted" clickable="false" event_bubble="true"/>
-            </lv_obj>
-            <!-- Row 2: remaining (display-only). remaining_progress_container's
-                 hidden state has exactly one writer: update_ui() (total <= 0
-                 hides it). -->
-            <lv_obj name="card_remaining_row"
-                    width="100%" height="content" style_pad_all="0" flex_flow="row" style_flex_cross_place="center"
-                    style_pad_gap="#space_sm" clickable="false" event_bubble="true" scrollable="false">
-              <lv_obj name="remaining_progress_container"
-                      height="#slider_height" flex_grow="1" style_bg_color="#text_muted" style_bg_opa="38"
-                      style_radius="#border_radius" style_pad_all="0" clickable="false" event_bubble="true"
-                      scrollable="false">
-                <lv_obj name="remaining_progress_fill"
-                        width="100%" height="100%" style_bg_color="#primary" style_bg_opa="255"
-                        style_radius="#border_radius" style_pad_all="0" clickable="false" scrollable="false"/>
-              </lv_obj>
-              <text_small name="remaining_pct_label" text="—" clickable="false" event_bubble="true"/>
-            </lv_obj>
-            <!-- Row 3: temps (full strings written by update_temp_display) -->
-            <lv_obj width="100%"
-                    height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_lg" clickable="false"
-                    event_bubble="true" scrollable="false">
-              <text_small name="temp_nozzle_label" text="" clickable="false" event_bubble="true"/>
-              <text_small name="temp_bed_label" text="" clickable="false" event_bubble="true"/>
-            </lv_obj>
+            <event_cb trigger="clicked" callback="ams_edit_unlink_spool_cb"/>
+            <text_small text="Unlink" style_text_color="#primary" clickable="false" event_bubble="true"/>
+          </lv_obj>
+          <!-- The margin keeps this button's hit reach off Unlink beside it. -->
+          <lv_obj name="btn_reapply_spool"
+                  width="content" height="content" style_margin_left="#ams_edit_bar_hit" style_pad_hor="#space_xs"
+                  style_pad_ver="#space_xxs" flex_flow="row" style_flex_cross_place="center"
+                  style_radius="#border_radius" style_bg_opa="0" style_border_width="0" clickable="true"
+                  scrollable="false" ext_click_area="#ams_edit_bar_hit">
+            <style name="styles.press_wash" selector="pressed"/>
+            <event_cb trigger="clicked" callback="ams_edit_reapply_spool_cb"/>
+            <text_small text="Re-apply spool" style_text_color="#primary" clickable="false" event_bubble="true"/>
           </lv_obj>
         </lv_obj>
-        <!-- Filament actions: paired row under the card (design Option 1).
-             Change Filament is the primary swap action — the Spoolman picker
-             when connected, else the untracked spool-edit setup (routing in
-             handle_change_filament). Scan QR is the identity fast path for both
-             linked and unlinked slots and is gated on Spoolman availability
-             (update_spoolman_button_state toggles btn_scan_qr_code's hidden
-             flag). A hidden flex child drops out of layout, so when Scan QR is
-             hidden the lone Change Filament button stays centered. Unlink and
-             Print Label live in the spool-edit view. -->
-        <lv_obj name="filament_action_row"
-                width="100%" height="content" style_pad_left="#space_md" style_pad_right="#space_md" style_pad_top="0"
-                style_pad_bottom="#space_sm" flex_flow="row_wrap" style_flex_main_place="center"
-                style_flex_cross_place="center" style_pad_gap="#space_md" scrollable="false">
-          <ui_button name="btn_change_filament"
-                     height="#button_height" text="Change Filament" variant="secondary" icon="arrow_left_right">
-            <event_cb trigger="clicked" callback="ams_edit_change_filament_cb"/>
+
+        <!-- The printer has no code for the lane's material, so it holds none
+             for the slot and its runout refill cannot pair it. Said while
+             Endless Spool is on, where that is what it costs, and never beside
+             the disagreement note: the page has room for one note line. -->
+        <lv_obj name="firmware_material_note"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_all="0"
+                style_pad_gap="#space_xs" scrollable="false" clickable="false" hidden="true">
+          <bind_flag_if cond="ams_edit_firmware_lacks_material eq 0 or ams_edit_spool_disagrees eq 1 or (ams_endless_state ne 1 and ams_endless_state ne 5)"
+                        flag="hidden"/>
+          <icon src="alert" size="xs" variant="warning"/>
+          <text_small name="firmware_material_text"
+                      width="1" flex_grow="1" long_mode="dots"
+                      text="The printer doesn't know this material, so Endless Spool can't pair it."/>
+        </lv_obj>
+
+        <!-- The spool card: drawn in its color and filled to what is left.
+             A tap opens the Filament screen. -->
+        <ams_edit_spool_card card_name="summary_card"
+                             spool_name="edit_spool" title_subject="ams_edit_product_line"
+                             line1_subject="ams_edit_material_line" line2_subject="ams_edit_temp_text"
+                             badge_subject="ams_edit_tag_temps" clickable="true">
+          <style name="styles.press_wash" selector="pressed"/>
+          <event_cb trigger="clicked" callback="ams_edit_open_filament_cb"/>
+        </ams_edit_spool_card>
+
+        <!-- What is left: - / "850 g of 1 kg" / +, the number opening the
+             keypad, and a drag bar under them. -->
+        <lv_obj name="weight_row"
+                width="100%" height="content" style_pad_ver="#ams_edit_step_hit" style_pad_hor="#ams_edit_step_hit"
+                flex_flow="row" style_flex_main_place="center" style_flex_cross_place="center"
+                style_pad_gap="#ams_edit_step_gap" scrollable="false">
+          <ui_button name="btn_remaining_minus"
+                     width="#button_height" height="#button_height" icon="minus" icon_size="md" variant="secondary"
+                     ext_click_area="#ams_edit_step_hit">
+            <event_cb trigger="clicked" callback="ams_edit_remaining_minus_cb"/>
           </ui_button>
-          <ui_button name="btn_scan_qr_code"
-                     height="#button_height" text="Scan QR Code" variant="secondary" icon="qrcode_scan">
-            <event_cb trigger="clicked" callback="ams_edit_scan_qr_cb"/>
+          <lv_obj name="weight_pill"
+                  width="content" height="#button_height" style_min_width="#ams_edit_weight_w" flex_flow="row"
+                  style_flex_track_place="center" style_flex_cross_place="center" style_flex_main_place="center"
+                  style_pad_hor="#space_md" style_pad_ver="0" style_radius="#border_radius"
+                  style_bg_color="#elevated_bg" style_bg_opa="255" style_border_width="1" style_border_color="#border"
+                  scrollable="false" clickable="true" ext_click_area="#ams_edit_step_hit">
+            <style name="styles.press_wash" selector="pressed"/>
+            <text_heading name="weight_text"
+                          bind_text="ams_edit_weight_text" style_text_font="#font_xl" clickable="false"
+                          event_bubble="true"/>
+            <event_cb trigger="clicked" callback="ams_edit_weight_cb"/>
+          </lv_obj>
+          <ui_button name="btn_remaining_plus"
+                     width="#button_height" height="#button_height" icon="plus" icon_size="md" variant="secondary"
+                     ext_click_area="#ams_edit_step_hit">
+            <event_cb trigger="clicked" callback="ams_edit_remaining_plus_cb"/>
+          </ui_button>
+        </lv_obj>
+        <!-- A slider's knob reaches past its track ends: the row's padding is
+             the knob's room, so it stays whole at 0% and 100%. The drag bar
+             gives its line to a note above, so Clear Lane and Save stay on
+             screen; - / + and the keypad still set the weight. -->
+        <lv_obj name="weight_slider_row"
+                width="100%" height="content" style_pad_hor="#slider_knob_room" style_pad_ver="#space_xs"
+                style_bg_opa="0" style_border_width="0" scrollable="false">
+          <bind_flag_if cond="ams_edit_spool_disagrees eq 1 or (ams_edit_firmware_lacks_material eq 1 and (ams_endless_state eq 1 or ams_endless_state eq 5))"
+                        flag="hidden"/>
+          <lv_slider name="weight_slider" width="100%" min_value="0" max_value="100" bind_value="ams_edit_weight_pct">
+            <event_cb trigger="value_changed" callback="ams_edit_weight_slider_cb"/>
+          </lv_slider>
+        </lv_obj>
+
+        <!-- The rows that open more: the lane's settings, only where one can
+             change, and Add to Spoolman for a spool Spoolman does not track
+             yet. Side by side when both show, so the page still fits. -->
+        <lv_obj name="summary_links"
+                width="100%" height="content" style_margin_top="#ams_edit_lane_gap" flex_flow="row"
+                style_flex_cross_place="start" style_pad_all="0" style_pad_gap="#space_sm" style_bg_opa="0"
+                style_border_width="0" scrollable="false" clickable="false">
+          <bind_flag_if cond="(ams_edit_lane_visible eq 0 or (ams_edit_lane_tap ne 1 and ams_edit_runout_stated eq 0)) and (printer_has_spoolman eq 0 or ams_edit_is_managed eq 1 or ams_edit_adding eq 1)"
+                        flag="hidden"/>
+          <!-- "Lane Settings" over what they do now, "Assigned T0 · Pauses on runout". -->
+          <lv_obj name="lane_line"
+                  width="1" height="content" flex_grow="1" style_min_height="#button_height" flex_flow="row"
+                  style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false" clickable="true"
+                  hidden="true">
+            <style name="nav_row"/>
+            <style name="styles.press_wash" selector="pressed"/>
+            <bind_flag_if cond="ams_edit_lane_visible eq 0 or (ams_edit_lane_tap ne 1 and ams_edit_runout_stated eq 0)"
+                          flag="hidden"/>
+            <event_cb trigger="clicked" callback="ams_edit_open_lane_cb"/>
+            <lv_obj height="content"
+                    flex_grow="1" style_pad_all="0" style_pad_gap="0" flex_flow="column" style_bg_opa="0"
+                    style_border_width="0" scrollable="false" clickable="false" event_bubble="true">
+              <text_body name="lane_line_title"
+                         width="100%" bind_text="ams_edit_lane_title" long_mode="dots" clickable="false"
+                         event_bubble="true"/>
+              <text_small name="lane_line_text"
+                          width="100%" bind_text="ams_edit_lane_line" long_mode="dots" style_text_color="#text_muted"
+                          clickable="false" event_bubble="true"/>
+            </lv_obj>
+            <!-- Only where a tap opens something: the lane's settings, or the
+                 unit's switch for its runout refill. -->
+            <icon name="lane_line_chevron"
+                  src="chevron_right" size="sm" variant="muted" clickable="false" event_bubble="true">
+              <bind_flag_if_eq subject="ams_edit_lane_tap" flag="hidden" ref_value="0"/>
+            </icon>
+          </lv_obj>
+          <!-- One tap files the spool in Spoolman as the lane holds it and
+               links the lane. -->
+          <lv_obj name="add_spoolman_row"
+                  width="1" height="content" flex_grow="1" style_min_height="#button_height" flex_flow="row"
+                  style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false" clickable="true"
+                  hidden="true">
+            <style name="nav_row"/>
+            <style name="styles.press_wash" selector="pressed"/>
+            <bind_flag_if cond="printer_has_spoolman eq 0 or ams_edit_is_managed eq 1 or ams_edit_adding eq 1"
+                          flag="hidden"/>
+            <event_cb trigger="clicked" callback="ams_edit_link_spoolman_cb"/>
+            <lv_obj height="content"
+                    flex_grow="1" style_pad_all="0" style_pad_gap="0" flex_flow="column" style_bg_opa="0"
+                    style_border_width="0" scrollable="false" clickable="false" event_bubble="true">
+              <text_body width="100%" text="Add to Spoolman" long_mode="dots" clickable="false" event_bubble="true"/>
+              <text_small width="100%"
+                          text="Track this spool's weight there" long_mode="dots" style_text_color="#text_muted"
+                          clickable="false" event_bubble="true"/>
+            </lv_obj>
+            <icon src="chevron_right" size="sm" variant="muted" clickable="false" event_bubble="true"/>
+          </lv_obj>
+        </lv_obj>
+
+        <lv_obj width="100%"
+                flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false"
+                clickable="false"/>
+
+        <!-- Clear Lane at left, Save always at right: the spacer takes the
+             slack whenever the hint is hidden, so Save stays right with
+             Clear Lane hidden too. -->
+        <lv_obj name="summary_actions"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_all="0"
+                style_pad_gap="#space_md" scrollable="false">
+          <ui_button name="btn_clear_spool"
+                     width="content" height="#button_height" text="Clear Lane" variant="outline"
+                     style_border_color="#danger" style_text_color="#danger" hidden="true">
+            <bind_flag_if_eq subject="ams_edit_clear_visible" flag="hidden" ref_value="0"/>
+            <bind_state_if_eq subject="ams_edit_clear_blocked" state="disabled" ref_value="1"/>
+            <event_cb trigger="clicked" callback="ams_edit_clear_spool_cb"/>
+          </ui_button>
+          <!-- One status slot beside Save: lane records still loading, what a
+               waiting save is queued behind, a save that failed, or why Clear
+               is greyed (the print draws from this lane). The slot sits in
+               the action row, so a status never moves the rows above it; a
+               save in progress also shows as Save's spinner. -->
+          <text_small name="lane_records_loading"
+                      width="1" height="#button_height" flex_grow="1" long_mode="dots" text="Loading lane details…"
+                      style_text_color="#text_muted">
+            <bind_flag_if_eq subject="ams_lane_records_ready" flag="hidden" ref_value="1"/>
+          </text_small>
+          <text_small name="save_waiting"
+                      width="1" height="#button_height" flex_grow="1" long_mode="dots"
+                      bind_text="ams_edit_save_wait_text" style_text_color="#text_muted">
+            <bind_flag_if cond="ams_edit_save_state ne 1" flag="hidden"/>
+          </text_small>
+          <text_small name="save_error"
+                      width="1" height="#button_height" flex_grow="1" long_mode="dots" bind_text="ams_edit_save_error"
+                      style_text_color="#danger">
+            <bind_flag_if cond="ams_edit_save_state ne 2" flag="hidden"/>
+          </text_small>
+          <text_small name="clear_hint"
+                      width="1" flex_grow="1" bind_text="ams_edit_clear_hint" long_mode="wrap"
+                      style_text_color="#text_muted">
+            <bind_flag_if cond="ams_edit_clear_blocked eq 0 or ams_edit_save_state ne 0" flag="hidden"/>
+          </text_small>
+          <lv_obj width="1"
+                  height="content" flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0"
+                  scrollable="false" clickable="false">
+            <bind_flag_if cond="ams_edit_clear_blocked eq 1 or ams_edit_save_state ne 0" flag="hidden"/>
+          </lv_obj>
+          <ui_button name="btn_edit_save"
+                     width="content" height="#button_height" icon="check" text="Save" variant="primary"
+                     style_min_width="#ams_edit_weight_w" bind_op_state="ams_edit_save_op">
+            <bind_state_if cond="ams_edit_save_disabled eq 1 or ams_edit_save_state eq 1 or ams_lane_records_ready eq 0"
+                           state="disabled"/>
+            <event_cb trigger="clicked" callback="ams_edit_save_cb"/>
           </ui_button>
         </lv_obj>
       </lv_obj>
 
       <!-- ============================================================ -->
-      <!-- PICKER VIEW: Spoolman spool selection (ams_edit_view=1)      -->
+      <!-- EMPTY LANE (page 1): what it last held, and what goes in.    -->
       <!-- ============================================================ -->
-      <lv_obj name="picker_view"
-              width="100%" height="content" flex_flow="column" style_pad_all="#space_md" style_pad_gap="#space_sm"
+      <lv_obj name="empty_page"
+              width="100%" height="100%" flex_flow="column" style_pad_all="0" style_pad_gap="#ams_edit_vgap"
               scrollable="false" hidden="true">
-        <bind_flag_if_not_eq subject="ams_edit_view" flag="hidden" ref_value="1"/>
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="1"/>
+        <!-- The summary's card, empty: what the lane last held, where the spool sits. -->
+        <ams_edit_spool_card card_name="empty_card"
+                             spool_name="empty_last_spool" title_subject="ams_edit_empty_title"
+                             line1_subject="ams_edit_last_product" line2_subject="ams_edit_last_material"
+                             hide_badge="true" hide_chevron="true" spool_opa="70"/>
+        <ui_button name="btn_same_filament"
+                   width="100%" height="#button_height" text="Same Filament, New Spool" variant="primary" hidden="true">
+          <bind_flag_if_eq subject="ams_edit_has_last" flag="hidden" ref_value="0"/>
+          <bind_state_if cond="ams_edit_save_state eq 1 or ams_lane_records_ready eq 0" state="disabled"/>
+          <event_cb trigger="clicked" callback="ams_edit_same_filament_cb"/>
+        </ui_button>
+        <ui_button name="btn_choose_spool"
+                   width="100%" height="#button_height" text="Choose a Different Spool" variant="outline">
+          <event_cb trigger="clicked" callback="ams_edit_choose_spool_cb"/>
+        </ui_button>
+        <!-- A lane that ran out still holds its record or Spoolman link:
+             clearing it (and archiving the spool) happens here. -->
+        <ui_button name="btn_clear_empty"
+                   width="100%" height="#button_height" text="Clear Lane" variant="outline" style_border_color="#danger"
+                   style_text_color="#danger" hidden="true">
+          <bind_flag_if_eq subject="ams_edit_clear_visible" flag="hidden" ref_value="0"/>
+          <bind_state_if_eq subject="ams_edit_clear_blocked" state="disabled" ref_value="1"/>
+          <event_cb trigger="clicked" callback="ams_edit_clear_spool_cb"/>
+        </ui_button>
+      </lv_obj>
 
-        <!-- Search filter -->
-        <text_input name="picker_search"
-                    width="100%" placeholder_text="Search spools..." placeholder_tag="Search spools...">
-          <event_cb trigger="value_changed" callback="ams_edit_picker_search_cb"/>
-        </text_input>
-
-        <!-- Loading state: the canonical centered loading pattern (cf.
-             spoolman_panel.xml loading_state). The old hand-rolled flex block
-             centered its children against a content-width track laid out
-             before the overlay's push-time width resolved, leaving the spinner
-             and label left-packed. -->
-        <centered_column name="picker_loading" width="100%" height="120" hidden="true">
+      <!-- ============================================================ -->
+      <!-- NEW SPOOL LIST (page 2): the only page that scrolls.          -->
+      <!-- ============================================================ -->
+      <lv_obj name="list_page"
+              width="100%" height="100%" flex_flow="column" style_pad_all="0" style_pad_gap="#space_xs"
+              scrollable="false" hidden="true">
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="2"/>
+        <centered_column name="picker_loading" width="100%" height="#assign_state_h" hidden="true">
           <bind_flag_if_not_eq subject="edit_picker_state" flag="hidden" ref_value="0"/>
           <spinner size="md"/>
           <text_body text="Loading spools..." style_text_align="center"/>
         </centered_column>
-
-        <!-- Empty state: the FETCH failed - tap retries the fetch -->
+        <!-- The FETCH failed: tap retries it. -->
         <lv_obj name="picker_empty"
-                width="100%" height="120" scrollable="false" hidden="true" clickable="true"
+                width="100%" height="#assign_state_h" scrollable="false" hidden="true" clickable="true"
                 style_radius="#border_radius">
           <style name="styles.press_wash" selector="pressed"/>
           <bind_flag_if_not_eq subject="edit_picker_state" flag="hidden" ref_value="1"/>
           <event_cb trigger="clicked" callback="ams_edit_picker_retry_cb"/>
-          <empty_state icon="spoolman" text="No spools found — tap to retry" clickable="false" event_bubble="true"/>
+          <empty_state icon="spoolman" text="Couldn't load spools — tap to retry" clickable="false" event_bubble="true"/>
         </lv_obj>
-
-        <!-- No-match state: the fetch succeeded, the term just matches nothing
-             (edit_picker_state=3). Informational, not clickable - distinct from
-             the retry card above so a narrowing search never reads as an error. -->
-        <lv_obj name="picker_no_match" width="100%" height="120" scrollable="false" hidden="true">
-          <bind_flag_if_not_eq subject="edit_picker_state" flag="hidden" ref_value="3"/>
-          <empty_state icon="magnify" text="No spools match your search" clickable="false"/>
+        <!-- Nothing matches the search, or there are no spools yet. -->
+        <lv_obj name="picker_no_match" width="100%" height="content" scrollable="false" hidden="true">
+          <bind_flag_if cond="edit_picker_state ne 3 and edit_picker_state ne 4" flag="hidden"/>
+          <text_small width="100%"
+                      text="No spools to show. Add it as a new spool below." long_mode="wrap"
+                      style_text_color="#text_muted"/>
         </lv_obj>
-
-        <!-- Spool list (populated dynamically by C++) -->
+        <!-- Rows of spool_assign_row, built from C++. -->
         <lv_obj name="picker_spool_list"
-                width="100%" height="content" style_max_height="#spool_list_max_height" style_pad_all="#space_xxs"
-                style_radius="#border_radius" style_pad_gap="#space_xxs" flex_flow="column"
-                style_flex_main_place="start" style_flex_cross_place="start" style_bg_color="#card_bg"
-                style_bg_opa="255" scrollable="true" hidden="true">
+                width="100%" flex_grow="1" style_pad_all="#space_xxs" style_radius="#border_radius"
+                style_pad_gap="#space_xxs" flex_flow="column" style_bg_color="#elevated_bg" style_bg_opa="255"
+                scrollable="true" scrollbar_mode="active" hidden="true">
           <bind_flag_if_not_eq subject="edit_picker_state" flag="hidden" ref_value="2"/>
         </lv_obj>
-
-        <!-- Escape hatch to untracked setup — locked naming (spec §3.8).
-             Outlined (border) row, visually distinct from spool rows; always
-             visible, including the empty state (resolution §2.4). -->
-        <lv_obj name="picker_setup_entry"
-                width="100%" height="content" style_bg_opa="0" style_border_width="1" style_border_color="#text_muted"
-                style_border_opa="120" style_radius="#border_radius" style_pad_all="#space_sm" flex_flow="row"
-                style_flex_main_place="center" clickable="true" scrollable="false">
-          <style name="styles.press_wash" selector="pressed"/>
-          <event_cb trigger="clicked" callback="ams_edit_setup_entry_cb"/>
-          <text_body text="Not in your spools? Set it up" clickable="false"/>
-          <icon src="chevron_right" size="sm" variant="muted" clickable="false"/>
+        <lv_obj width="100%"
+                flex_grow="1" style_pad_all="0" style_bg_opa="0" style_border_width="0" scrollable="false"
+                clickable="false">
+          <bind_flag_if_eq subject="edit_picker_state" flag="hidden" ref_value="2"/>
         </lv_obj>
-
+        <lv_obj name="btn_add_new"
+                width="100%" height="#button_height" style_bg_opa="0" style_border_width="1"
+                style_border_color="#text_muted" style_border_opa="120" style_radius="#border_radius"
+                style_pad_hor="#space_sm" style_pad_ver="0" flex_flow="row" style_flex_main_place="center"
+                style_flex_cross_place="center" style_pad_gap="#space_xs" clickable="true" scrollable="false">
+          <style name="styles.press_wash" selector="pressed"/>
+          <event_cb trigger="clicked" callback="ams_edit_add_new_spool_cb"/>
+          <icon src="plus" size="sm" variant="muted" clickable="false" event_bubble="true"/>
+          <text_body text="Not Listed? Add New Spool" clickable="false" event_bubble="true"/>
+        </lv_obj>
       </lv_obj>
 
       <!-- ============================================================ -->
-      <!-- SPOOL EDIT VIEW (ams_edit_view=2): unified identity + color + -->
-      <!-- logistics. Untracked setup AND editing the current filament  -->
-      <!-- (spec §3.3); logistics section shows for managed slots only.  -->
+      <!-- FILAMENT (page 3): what the spool is. Back keeps the edits.   -->
       <!-- ============================================================ -->
-      <lv_obj name="details_view"
-              width="100%" height="content" flex_flow="column" style_pad_all="#space_md" style_pad_gap="#space_md"
+      <lv_obj name="filament_page"
+              width="100%" height="100%" flex_flow="column" style_pad_all="0" style_pad_gap="#ams_edit_vgap"
               scrollable="false" hidden="true">
-        <bind_flag_if_not_eq subject="ams_edit_view" flag="hidden" ref_value="2"/>
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="3"/>
 
-        <!-- Identity + color side by side: the color palette (LEFT) fits the
-             fixed-width swatch grid; the catalog identity (RIGHT) takes the
-             remaining width. Horizontal space is plentiful here, vertical is
-             scarce — so the two stacks share a row instead of stacking.
-             The selector carries a DEFINITE height (#swatch_col_height above) so its
-             children can fill it: LVGL flex has no cross-axis stretch, and a
-             content-sized column would leave the flex_grow product list collapsed to
-             its min-height instead of running down to the swatch baseline (#1128). -->
-        <lv_obj width="100%"
-                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_lg"
-                style_flex_cross_place="start" scrollable="false">
-          <!-- LEFT: inline color — shared full preset palette (one palette
-               everywhere) + custom-hue affordance (✎ opens the color view). -->
-          <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-            <lv_obj width="100%"
-                    height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_sm"
-                    style_flex_cross_place="center" scrollable="false">
-              <text_small text="Color"/>
-              <!-- Selected-color preview -->
-              <lv_obj name="details_color_preview"
-                      width="28" height="28" style_radius="#border_radius_small" style_bg_color="#card_bg"
-                      style_bg_opa="255" style_border_width="2" style_border_color="#text_muted" style_border_opa="80"
-                      scrollable="false"/>
-              <!-- Custom-hue escape hatch: opens the color view (swatches + HSV) -->
-              <ui_button name="btn_details_custom_color" width="28" height="28" icon="pencil" variant="ghost">
-                <event_cb trigger="clicked" callback="ams_edit_custom_color_cb"/>
-              </ui_button>
-            </lv_obj>
-            <color_swatch_grid swatch_callback="ams_edit_quick_swatch_cb"/>
-            <!-- Inline scanner reading (hint only): shown when the slot has a scan -->
-            <lv_obj name="details_scan_row"
-                    width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_sm"
-                    style_flex_cross_place="center" scrollable="false">
-              <bind_flag_if cond="ams_edit_has_scan eq 0" flag="hidden"/>
-              <lv_obj name="details_scan_swatch"
-                      width="28" height="28" style_radius="#border_radius_small" style_bg_color="#card_bg"
-                      style_bg_opa="255" style_border_width="2" style_border_color="#text_muted" style_border_opa="80"
-                      scrollable="false"/>
-              <text_small bind_text="ams_edit_scan_text"/>
-              <ui_button name="btn_use_scanned_color"
-                         width="content" height="#button_height_sm" text="Use scan" variant="secondary">
-                <event_cb trigger="clicked" callback="ams_edit_use_scan_cb"/>
-              </ui_button>
-            </lv_obj>
+        <!-- Rows that read as sentences: a label column on the left, the
+             controls on the right. -->
+        <!-- Filament: Brand, then what the spool is. A catalog product says
+             its material and type itself; under Generic, for "Other…" or for a
+             product the catalog does not know, one Material list of precise
+             types ("ASA", "ASA-CF") says it instead, so a material is picked in
+             exactly one place. ↺ puts back what the spool's tag says, while the
+             lane differs from it. -->
+        <lv_obj name="filament_row"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_all="0"
+                style_pad_gap="#space_xs" scrollable="false">
+          <lv_obj width="#ams_edit_label_w"
+                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="0" scrollable="false">
+            <text_body width="100%" text="Filament" long_mode="dots"/>
+            <!-- Shown while any of the row's fields is the tag's. -->
+            <tag_badge name="filament_tag_badge" subject="">
+              <bind_flag_if cond="ams_edit_tag_brand eq 0 and ams_edit_tag_product eq 0 and ams_edit_tag_material eq 0"
+                            flag="hidden"/>
+            </tag_badge>
           </lv_obj>
-          <!-- RIGHT: Brand / Material / product. Pinned to the color column's exact
-               height (#swatch_col_height) so the flex_grow product list has real
-               slack and lands flush with the bottom of the last swatch row. -->
-          <lv_obj height="content"
-                  flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-            <!-- Spoolman owns a linked spool's brand and material, so with the
-                 server unreachable the selector gives way to a row that states
-                 what the slot carries. Both operands are Phase 9a subjects, so
-                 this is a cond= and not a subject_expr. -->
-            <filament_catalog_selector name="details_catalog_selector" height="#swatch_col_height">
-              <bind_flag_if cond="ams_edit_identity_is_spoolmans eq 1 and printer_has_spoolman eq 0" flag="hidden"/>
-            </filament_catalog_selector>
-            <lv_obj name="details_identity_readonly"
-                    width="100%" height="content" hidden="true" style_pad_all="0" flex_flow="column"
-                    style_pad_gap="#space_xs" scrollable="false" clickable="false">
-              <bind_flag_if cond="ams_edit_identity_is_spoolmans eq 0 or printer_has_spoolman eq 1" flag="hidden"/>
-              <text_body name="details_identity_label"
-                         bind_text="ams_edit_identity_text" long_mode="dots" clickable="false"/>
-              <text_small text="Spoolman is offline. Brand and material can change once it's back."
-                          style_text_color="#text_muted" long_mode="wrap" clickable="false"/>
+          <lv_dropdown name="dropdown_brand"
+                       width="1" height="#button_height_sm" flex_grow="1" style_radius="#border_radius" options="">
+            <event_cb trigger="value_changed" callback="ams_edit_brand_dd_cb"/>
+          </lv_dropdown>
+          <lv_dropdown name="dropdown_product"
+                       width="1" height="#button_height_sm" flex_grow="1" style_radius="#border_radius" options="">
+            <bind_flag_if_eq subject="ams_edit_product_hidden" flag="hidden" ref_value="1"/>
+            <event_cb trigger="value_changed" callback="ams_edit_product_dd_cb"/>
+          </lv_dropdown>
+          <!-- The product's favorite star: outlined until starred, filled after. -->
+          <lv_obj name="btn_favorite"
+                  width="#button_height_sm" height="#button_height_sm" ext_click_area="#ams_edit_tag_hit"
+                  style_pad_all="0" style_radius="#border_radius" style_bg_opa="0" style_border_width="0"
+                  flex_flow="row" style_flex_main_place="center" style_flex_cross_place="center"
+                  style_flex_track_place="center" scrollable="false" clickable="true" hidden="true">
+            <style name="styles.press_wash" selector="pressed"/>
+            <bind_flag_if_eq subject="ams_edit_star_state" flag="hidden" ref_value="0"/>
+            <event_cb trigger="clicked" callback="ams_edit_star_cb"/>
+            <icon name="favorite_star_outline"
+                  src="star_outline" size="sm" variant="muted" clickable="false" event_bubble="true">
+              <bind_flag_if_not_eq subject="ams_edit_star_state" flag="hidden" ref_value="1"/>
+            </icon>
+            <icon name="favorite_star"
+                  src="star" size="sm" variant="warning" clickable="false" event_bubble="true" hidden="true">
+              <bind_flag_if_not_eq subject="ams_edit_star_state" flag="hidden" ref_value="2"/>
+            </icon>
+          </lv_obj>
+          <lv_dropdown name="dropdown_material"
+                       width="1" height="#button_height_sm" flex_grow="1" style_radius="#border_radius" options="">
+            <bind_flag_if cond="ams_edit_product_hidden eq 0 and ams_edit_no_product eq 0" flag="hidden"/>
+            <event_cb trigger="value_changed" callback="ams_edit_material_dd_cb"/>
+          </lv_dropdown>
+          <ui_button name="btn_reset_tag"
+                     width="#button_height_sm" height="#button_height_sm" ext_click_area="#ams_edit_tag_hit"
+                     icon="nfc_variant" icon_size="sm" variant="outline" hidden="true">
+            <bind_flag_if_eq subject="ams_edit_reset_tag_visible" flag="hidden" ref_value="0"/>
+            <event_cb trigger="clicked" callback="ams_edit_reset_tag_cb"/>
+          </ui_button>
+        </lv_obj>
+
+        <!-- Color: the spool's own color first, then as many recents and
+             palette colors as the page has room for, the rainbow tile last. -->
+        <lv_obj name="color_line"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="start" style_pad_all="0"
+                style_pad_gap="#space_xs" scrollable="false">
+          <lv_obj width="#ams_edit_label_w"
+                  height="content" style_pad_top="#ams_edit_label_pad" style_pad_hor="0" style_pad_bottom="0"
+                  flex_flow="column" style_pad_gap="0" scrollable="false">
+            <text_body width="100%" text="Color" long_mode="dots"/>
+            <tag_badge subject="ams_edit_tag_color"/>
+          </lv_obj>
+          <lv_obj width="1"
+                  height="content" flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs"
+                  scrollable="false">
+            <!-- A multi-color spool: how its colors run (set on the color
+                 page). Gradient blends them along the bar; Coaxial shows bands. -->
+            <lv_obj name="colors_line"
+                    width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_sm"
+                    style_flex_cross_place="center" scrollable="false" hidden="true">
+              <bind_flag_if_eq subject="ams_edit_color_mode" flag="hidden" ref_value="0"/>
+              <swatch_paint name="color_preview_bar"
+                            height="#ams_edit_preview_h" flex_grow="1" style_radius="9999"
+                            bind_colors="ams_edit_color_current_multi" blend="on">
+                <bind_flag_if_eq subject="ams_edit_color_mode" flag="hidden" ref_value="2"/>
+              </swatch_paint>
+              <swatch_paint name="color_preview_bands"
+                            height="#ams_edit_preview_h" flex_grow="1" style_radius="9999"
+                            bind_colors="ams_edit_color_current_multi">
+                <bind_flag_if_not_eq subject="ams_edit_color_mode" flag="hidden" ref_value="2"/>
+              </swatch_paint>
+            </lv_obj>
+            <!-- As many swatches as the page has room for, up to the row's
+                 max height in lines (size_color_row measures it): a fixed set, each shown while its index is
+                 under the count, so they wrap with the dots and the rainbow
+                 tile ends the last line. -->
+            <lv_obj name="color_row"
+                    width="100%" height="content" style_max_height="#ams_edit_swatch_rows_h" flex_flow="row_wrap"
+                    style_pad_gap="#ams_edit_swatch_gap" style_pad_all="#ams_edit_swatch_hit"
+                    style_flex_cross_place="center" scrollable="false">
+              <ams_edit_color_dots name="color_dots"
+                                   hide_add="true" size="#ams_edit_swatch_size" hit="#ams_edit_swatch_hit"
+                                   gap="#ams_edit_swatch_gap"/>
+              <repeat count="#ams_edit_swatch_cap">
+                <color_swatch index="${i}"
+                              color_subject="ams_edit_recent_${i}" callback="ams_edit_recent_cb"
+                              size="#ams_edit_swatch_size" hit="#ams_edit_swatch_hit" reach="#swatch_grid_ring_reach"
+                              ring="styles.grid_swatch_ring">
+                  <bind_flag_if cond="ams_edit_recent_count le ${i}" flag="hidden"/>
+                </color_swatch>
+              </repeat>
+              <custom_color_swatch name="btn_all_colors"
+                                   icon="palette" callback="ams_edit_color_page_cb" size="#ams_edit_swatch_size"
+                                   hit="#ams_edit_swatch_hit"/>
             </lv_obj>
           </lv_obj>
         </lv_obj>
 
-        <!-- One full-width metadata row for every short field: Remaining and Spool wt
-             (which apply to tracked AND untracked slots) plus the Spoolman-only
-             Price / Location / Lot. Full width rather than inside the selector column
-             because five content-sized fields need more room than that column has.
-             The three Spoolman fields carry the ams_edit_is_managed gate individually
-             so an untracked slot drops them and keeps the two gram fields — the row
-             is shared, so the gate cannot live on a wrapper. row_wrap reflows the set
-             onto as many lines as the width allows. -->
+        <!-- Temperatures, read-only: the product's, else the material's. -->
+        <lv_obj name="temps_row"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_all="0"
+                style_pad_gap="#space_xs" scrollable="false">
+          <text_body width="#ams_edit_label_w" text="Temps" long_mode="dots"/>
+          <text_small name="filament_temps"
+                      flex_grow="1" bind_text="ams_edit_temp_text" long_mode="dots" style_text_color="#text_muted"/>
+          <tag_badge subject="ams_edit_tag_temps"/>
+        </lv_obj>
+
+        <!-- Adding a spool: the user's favorites, then the common spools, fill
+             the form in one tap (spool_assign::spool_tiles()). -->
+        <lv_obj name="common_spools"
+                width="100%" height="content" style_pad_all="0" flex_flow="row_wrap" style_pad_column="#space_xxs"
+                style_pad_row="#space_xxs" scrollable="false" hidden="true">
+          <bind_flag_if cond="ams_edit_adding eq 0 or ui_breakpoint le 1" flag="hidden"/>
+          <repeat count="#ams_edit_spool_tiles">
+            <common_spool_tile tile_name="spool_tile_${i}"
+                               color_subject="ams_edit_tile_color_${i}" label_subject="ams_edit_tile_label_${i}"
+                               favorite_subject="ams_edit_tile_fav_${i}"/>
+          </repeat>
+        </lv_obj>
+
+        <!-- The small classes have room for one row: the favorites alone, and
+             only while there are some. Shown before the color row is measured,
+             so the swatches give up a row for it. -->
+        <lv_obj name="favorite_spools"
+                width="100%" height="content" style_pad_all="0" flex_flow="row" style_pad_column="#space_xxs"
+                scrollable="false" hidden="true">
+          <bind_flag_if cond="ams_edit_adding eq 0 or ui_breakpoint gt 1 or ams_edit_has_favorites eq 0" flag="hidden"/>
+          <repeat count="#ams_edit_favorite_row_tiles">
+            <common_spool_tile tile_name="favorite_tile_${i}"
+                               color_subject="ams_edit_tile_color_${i}" label_subject="ams_edit_tile_label_${i}"
+                               favorite_subject="ams_edit_tile_fav_${i}" show_subject="ams_edit_tile_fav_${i}"/>
+          </repeat>
+        </lv_obj>
+
+        <!-- Adding with Spoolman set up: whether the spool goes into it. -->
+        <lv_checkbox name="add_to_spoolman_check"
+                     text="Add to Spoolman" bind_checked="ams_edit_add_to_spoolman" hidden="true">
+          <bind_flag_if cond="ams_edit_adding eq 0 or printer_has_spoolman eq 0" flag="hidden"/>
+        </lv_checkbox>
+        <!-- A linked spool's Spoolman-only details, on a page of their own. -->
+        <lv_obj name="more_row"
+                width="100%" height="content" ext_click_area="#ams_edit_bar_hit" flex_flow="row"
+                style_flex_cross_place="center" style_pad_gap="#space_sm" scrollable="false" clickable="true"
+                hidden="true">
+          <style name="nav_row"/>
+          <style name="styles.press_wash" selector="pressed"/>
+          <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
+          <event_cb trigger="clicked" callback="ams_edit_open_details_cb"/>
+          <text_body text="Spoolman Details" clickable="false" event_bubble="true"/>
+          <text_small text="Price, location, lot, notes"
+                      flex_grow="1" long_mode="dots" style_text_color="#text_muted" clickable="false"
+                      event_bubble="true"/>
+          <icon src="chevron_right" size="sm" variant="muted" clickable="false" event_bubble="true"/>
+        </lv_obj>
+      </lv_obj>
+
+      <!-- ============================================================ -->
+      <!-- LANE SETTINGS (page 4): staged here, written by Save.         -->
+      <!-- ============================================================ -->
+      <lv_obj name="lane_section"
+              width="100%" height="100%" flex_flow="column" style_pad_all="0" style_pad_gap="#ams_edit_vgap"
+              scrollable="false" hidden="true">
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="4"/>
+        <lv_obj name="tool_dropdown_row"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
+                scrollable="false" hidden="true">
+          <style name="nav_row"/>
+          <bind_flag_if_eq subject="ams_edit_tool_row_visible" flag="hidden" ref_value="0"/>
+          <lv_obj height="content"
+                  flex_grow="1" style_pad_all="0" style_pad_gap="0" flex_flow="column" style_bg_opa="0"
+                  style_border_width="0" scrollable="false">
+            <text_body name="tool_label" text="Assigned Tool"/>
+            <text_small width="100%"
+                        text="The toolhead this lane loads into" long_mode="wrap" style_text_color="#text_muted"/>
+          </lv_obj>
+          <lv_dropdown name="tool_dropdown"
+                       width="#ams_edit_lane_dd_w" height="#button_height" style_radius="#border_radius" options="">
+            <bind_state_if_eq subject="ams_edit_tool_editable" state="disabled" ref_value="0"/>
+            <event_cb trigger="value_changed" callback="ams_edit_tool_dd_cb"/>
+          </lv_dropdown>
+        </lv_obj>
+        <text_small name="tool_refusal"
+                    width="100%" bind_text="ams_edit_tool_refusal" style_text_color="#text_muted" long_mode="wrap"
+                    hidden="true">
+          <bind_flag_if cond="ams_edit_tool_row_visible eq 0 or ams_edit_tool_editable eq 1" flag="hidden"/>
+        </text_small>
+        <lv_obj name="backup_dropdown_row"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
+                scrollable="false" hidden="true">
+          <style name="nav_row"/>
+          <bind_flag_if_eq subject="ams_edit_backup_row_visible" flag="hidden" ref_value="0"/>
+          <lv_obj height="content"
+                  flex_grow="1" style_pad_all="0" style_pad_gap="0" flex_flow="column" style_bg_opa="0"
+                  style_border_width="0" scrollable="false">
+            <text_body name="backup_label" text="Runout Backup"/>
+            <text_small width="100%"
+                        text="The lane that takes over when this one runs out" long_mode="wrap"
+                        style_text_color="#text_muted"/>
+          </lv_obj>
+          <lv_dropdown name="backup_dropdown"
+                       width="#ams_edit_lane_dd_w" height="#button_height" style_radius="#border_radius" options="">
+            <bind_state_if_eq subject="ams_edit_backup_editable" state="disabled" ref_value="0"/>
+            <event_cb trigger="value_changed" callback="ams_edit_backup_dd_cb"/>
+          </lv_dropdown>
+        </lv_obj>
+        <!-- What a runout of this lane will do, in one sentence. -->
+        <lv_obj name="runout_card"
+                width="100%" height="content" flex_flow="row" style_flex_cross_place="center" style_pad_gap="#space_sm"
+                scrollable="false">
+          <style name="nav_row"/>
+          <icon src="infinity" size="sm" variant="primary"/>
+          <text_body name="runout_text" flex_grow="1" bind_text="ams_edit_runout_text" long_mode="wrap"/>
+        </lv_obj>
+        <!-- Why the printer will not switch spools (Off, Unknown, NeedsPlugin). -->
+        <lv_obj name="endless_reason"
+                width="100%" height="content" style_pad_all="0" style_bg_opa="0" style_border_width="0"
+                scrollable="false" hidden="true">
+          <bind_flag_if cond="ams_endless_state ne 2 and ams_endless_state ne 3 and ams_endless_state ne 4"
+                        flag="hidden"/>
+          <ams_endless_status name="endless_status"/>
+        </lv_obj>
+      </lv_obj>
+
+      <!-- ============================================================ -->
+      <!-- SPOOLMAN DETAILS (page 5): a linked spool's logistics.        -->
+      <!-- ============================================================ -->
+      <lv_obj name="more_section"
+              width="100%" height="100%" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs"
+              scrollable="false" hidden="true">
+        <bind_flag_if_not_eq subject="ams_edit_page" flag="hidden" ref_value="5"/>
         <lv_obj width="100%"
                 height="content" style_pad_all="0" flex_flow="row_wrap" style_pad_gap="#space_md" scrollable="false">
           <lv_obj width="content"
                   height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
-            <text_small text="Remaining (g)"/>
-            <text_input name="detail_field_remaining"
-                        width="#field_w_num" keyboard_hint="numeric" placeholder="1000" max_length="8">
-              <event_cb trigger="value_changed" callback="ams_edit_detail_field_changed_cb"/>
-            </text_input>
-          </lv_obj>
-          <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
-            <text_small text="Spool wt (g)"/>
-            <text_input name="detail_field_spool_weight"
-                        width="#field_w_num" keyboard_hint="numeric" placeholder="0" max_length="8">
-              <event_cb trigger="value_changed" callback="ams_edit_detail_field_changed_cb"/>
-            </text_input>
-          </lv_obj>
-          <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false"
-                  hidden="true">
-            <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
             <text_small text="Price"/>
             <text_input name="detail_field_price"
                         width="#field_w_num" keyboard_hint="numeric" placeholder="0.00" max_length="10">
@@ -353,9 +799,7 @@
             </text_input>
           </lv_obj>
           <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false"
-                  hidden="true">
-            <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
+                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
             <text_small text="Location"/>
             <text_input name="detail_field_location"
                         width="#field_w_text" placeholder="Shelf A" placeholder_tag="Shelf A" max_length="64">
@@ -363,106 +807,31 @@
             </text_input>
           </lv_obj>
           <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false"
-                  hidden="true">
-            <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
+                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
             <text_small text="Lot/Batch Nr"/>
             <text_input name="detail_field_lot_nr" width="#field_w_text" placeholder="" max_length="32">
               <event_cb trigger="value_changed" callback="ams_edit_detail_field_changed_cb"/>
             </text_input>
           </lv_obj>
-          <!-- Save to Spoolman toggle — locked naming (spec §3.8). Absent when
-               Spoolman is disconnected; defaults to the slot's managed state. Gated on
-               printer_has_spoolman (NOT is_managed): it must stay reachable on an
-               untracked slot, since it is how the user opts that slot into Spoolman. -->
-          <lv_obj name="save_to_spoolman_row"
-                  height="content" flex_grow="1" style_pad_all="0" style_min_width="170" flex_flow="row"
-                  style_flex_main_place="end" style_flex_cross_place="center" style_pad_gap="#space_sm"
-                  scrollable="false">
-            <bind_flag_if_eq subject="printer_has_spoolman" flag="hidden" ref_value="0"/>
-            <text_small text="Save to Spoolman"/>
-            <ui_switch name="save_to_spoolman_switch" size="small">
-              <bind_state_if_eq subject="ams_edit_is_managed" state="checked" ref_value="1"/>
-            </ui_switch>
-          </lv_obj>
         </lv_obj>
-
-        <!-- Logistics: the remaining Spoolman-only field. Price/Location/Lot moved up
-             into the shared metadata row; Notes stays here because it is the one
-             field that wants the full width. Hidden for untracked slots. -->
-        <lv_obj name="spool_edit_logistics"
-                width="100%" height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_sm"
-                scrollable="false" hidden="true">
-          <bind_flag_if_eq subject="ams_edit_is_managed" flag="hidden" ref_value="0"/>
-          <!-- Notes (full width) -->
-          <lv_obj width="100%"
-                  height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
-            <text_small text="Notes"/>
-            <text_input name="detail_field_comment"
-                        width="100%" height="#notes_height" placeholder="" max_length="256" multiline="true">
-              <event_cb trigger="value_changed" callback="ams_edit_detail_field_changed_cb"/>
-            </text_input>
-          </lv_obj>
+        <lv_obj width="100%"
+                height="content" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xxs" scrollable="false">
+          <text_small text="Notes"/>
+          <text_input name="detail_field_comment"
+                      width="100%" height="#notes_height" placeholder="" max_length="256" multiline="true">
+            <event_cb trigger="value_changed" callback="ams_edit_detail_field_changed_cb"/>
+          </text_input>
         </lv_obj>
-
-        <!-- Save lives in the header bar on this view (visible on overview AND
-             spool-edit); it applies identity/color/logistics, then finishes and
-             closes the editor. The former in-content Save button was retired. -->
-
-        <!-- Spool-logistics action: visible only when a label printer is
-             configured. The static hidden="true" is the fallback for builds
-             without label-printer support, where `label_printer_configured` is
-             never registered and this binding is skipped. -->
+        <!-- Visible only when a label printer is configured. Starts hidden
+             so it stays hidden wherever the binding cannot resolve. -->
         <ui_button name="btn_detail_print_label"
-                   width="100%" height="#button_height" text="Print Label" variant="secondary" icon="printer"
+                   width="content" height="#button_height_sm" text="Print Label" variant="secondary" icon="printer"
                    hidden="true">
           <bind_flag_if_eq subject="label_printer_configured" flag="hidden" ref_value="0"/>
           <event_cb trigger="clicked" callback="ams_edit_print_label_cb"/>
         </ui_button>
       </lv_obj>
 
-      <!-- ============================================================ -->
-      <!-- COLOR VIEW (ams_edit_view=3): one screen — preset grid AND   -->
-      <!-- custom HSV side by side. A preset tap applies immediately;   -->
-      <!-- HSV/hex + Select applies a custom color. Returns to the      -->
-      <!-- spool-edit view (its sole entry point).                      -->
-      <!-- ============================================================ -->
-      <lv_obj name="color_view"
-              width="100%" flex_grow="1" flex_flow="row" style_pad_all="#space_lg" style_pad_gap="#space_xl"
-              style_flex_main_place="center" style_flex_cross_place="center" scrollable="false" hidden="true">
-        <bind_flag_if_not_eq subject="ams_edit_view" flag="hidden" ref_value="3"/>
-
-        <!-- Preset swatches: tap applies + returns -->
-        <lv_obj height="content"
-                flex_grow="1" style_pad_all="0" flex_flow="column" style_pad_gap="#space_xs" scrollable="false">
-          <text_small text="Presets"/>
-          <color_swatch_grid swatch_callback="ams_edit_color_swatch_cb"/>
-        </lv_obj>
-
-        <!-- Custom hue: HSV + hex + Select -->
-        <lv_obj width="content"
-                height="content" style_pad_all="0" flex_flow="row" style_pad_gap="#space_md"
-                style_flex_cross_place="center" scrollable="false">
-          <ui_hsv_picker name="ams_color_hsv" sv_size="#sv_size" hue_height="#hue_height" gap="#space_sm"/>
-          <lv_obj width="content"
-                  height="content" style_pad_all="0" flex_flow="column" style_flex_main_place="start"
-                  style_flex_cross_place="start" style_pad_gap="#space_sm" scrollable="false">
-            <lv_obj name="ams_color_preview"
-                    width="#color_preview_size" height="#color_preview_size_small" style_radius="#border_radius"
-                    style_bg_color="#card_bg" style_bg_opa="255" style_border_width="2" style_border_color="#text_muted"
-                    style_border_opa="80" scrollable="false"/>
-            <text_input name="ams_color_hex_input"
-                        width="100" height="content" max_length="9" text="#808080" placeholder_text="#hex_placeholder"
-                        style_outline_width="0" scrollable="false">
-              <event_cb trigger="value_changed" callback="ams_edit_color_hex_changed_cb"/>
-            </text_input>
-            <ui_button name="btn_color_apply" width="100" height="#button_height_sm" text="Select" variant="primary">
-              <event_cb trigger="clicked" callback="ams_edit_color_apply_cb"/>
-            </ui_button>
-          </lv_obj>
-        </lv_obj>
-      </lv_obj>
-
-    </lv_obj>
+    </overlay_panel-overlay_content>
   </view>
 </component>

@@ -3,12 +3,14 @@
 
 #pragma once
 
-#include "json_fwd.h"
-#include "text_io.h"
+#include "core/gcode_filename.h"
+#include "core/text_io.h"
+#include "helix_plugin_features.h"
 
 #include <algorithm>
 #include <cctype>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -120,10 +122,10 @@ struct SafetyLimits {
     /// discovery name carries it through untouched - `heater_generic CHAMBER`
     /// is a real shape, pinned by tests/unit/test_chamber_temperature.cpp. So
     /// the two sides of the map cannot be allowed to disagree about casing:
-    /// lower-casing only the lookup made a ceiling stored under an upper-cased
-    /// header unreachable, and an unreachable ceiling falls back to the global
-    /// sanity net - which is #1355 again, on the one heater (a chamber) most
-    /// likely to sit far below it.
+    /// lower-casing only the lookup would make a ceiling stored under an
+    /// upper-cased header unreachable, and an unreachable ceiling falls back to
+    /// the global sanity net (#1355), on the one heater (a chamber) most likely
+    /// to sit far below it.
     static std::string normalize_heater_key(std::string heater) {
         heater = helix::text_io::to_lower(heater);
         return heater;
@@ -319,12 +321,6 @@ select_thumbnail(const std::vector<ThumbnailInfo>& thumbnails, int target_w, int
 
 namespace helix {
 
-/// The directory a gcodes-root path sits in: "sub/dir/Foo.gcode" -> "sub/dir", "Foo.gcode" -> "".
-[[nodiscard]] inline std::string gcode_dir_of(const std::string& gcode_path) {
-    const auto slash = gcode_path.find_last_of('/');
-    return slash == std::string::npos ? std::string() : gcode_path.substr(0, slash);
-}
-
 /**
  * @brief Which of a file's thumbnails to fetch for a box, as a path from the gcodes root
  *
@@ -371,10 +367,21 @@ struct FileMetadata {
                           // empty as "unknown" (do NOT assume all-zero).
     double first_layer_bed_temp = 0.0;
     double first_layer_extr_temp = 0.0;
+    double nozzle_diameter = 0.0; ///< mm, the slicer's; 0 when the file states none
+    /// mm by extruder (`nozzle_diameter_list`, which some Moonraker forks add); empty when absent.
+    std::vector<double> nozzle_diameter_list;
+    /// Each filament's nozzle flow type as the file writes it (`filament_volume_type`, which
+    /// some Moonraker forks add); empty when absent.
+    std::vector<std::string> filament_volume_types;
     uint64_t gcode_start_byte = 0;
     uint64_t gcode_end_byte = 0;
     std::string uuid;                      // Slicer-generated UUID (for history matching)
     std::vector<ThumbnailInfo> thumbnails; // Thumbnails with dimensions
+    /// A .3mf's sliced plates (`sliced_plates`), as a Moonraker that starts a plate
+    /// it is given reports them; nullopt when the metadata has no such list.
+    std::optional<std::vector<int>> sliced_plates;
+    /// The plate the rest of this metadata describes (`plate_index`); 0 when absent.
+    int plate_index = 0;
 };
 
 // ============================================================================
@@ -392,6 +399,9 @@ struct WebcamInfo {
     bool flip_horizontal = false; ///< Moonraker's own flip, applied before any user transform
     bool flip_vertical = false;
     int target_fps = 15; ///< Configured frame rate (Moonraker default 15)
+    /// Registered by a built-in screen server (its extra_data carries the marker), so
+    /// it stays recognizable whatever the user renames it to.
+    bool screen_server = false;
     /// Empty when the camera can be shown. Otherwise why discovery ruled it
     /// out — its serving process is not running, or its absolute snapshot URL
     /// did not answer — so the auto-pick skips it and a picker can say so.
@@ -413,6 +423,7 @@ struct TimelapseSettings {
     std::string mode = "layermacro";  ///< "layermacro" (per-layer) or "hyperlapse" (time-based)
     int output_framerate = 30;        ///< Output video framerate (15/24/30/60)
     bool autorender = true;           ///< Auto-render video when print completes
+    bool parkhead = false;            ///< Park the head for each frame
     int park_retract_distance = 1;    ///< Retract distance before parking (mm)
     double park_extrude_speed = 15.0; ///< Extrude speed after unpark (mm/s)
 
@@ -446,6 +457,17 @@ struct PowerDevice {
 // Print Control Types
 // ============================================================================
 
+namespace helix {
+/// What the HelixPrint plugin's status says about itself (server.helix.status).
+struct HelixPluginInfo {
+    bool present = false;      ///< the component answered, enabled or not
+    bool available = false;    ///< installed and enabled
+    std::string symlink_dir;   ///< where it links a modified print; empty when not reported
+    std::string version;       ///< the plugin's PLUGIN_VERSION; empty when it did not answer
+    PluginFeatureMap features; ///< its `features` map; empty for a plugin that predates it
+};
+} // namespace helix
+
 /**
  * @brief Result from start_modified_print() API call
  */
@@ -460,19 +482,8 @@ struct ModifiedPrintResult {
 // REST API Types (for Moonraker extensions like ACE backend)
 // ============================================================================
 
-/**
- * @brief Response from a generic REST API call
- *
- * Used for communicating with Moonraker extension plugins that expose
- * REST endpoints (e.g., ACE backend via ValgACE's Moonraker bridge at /server/ace/). Encapsulates
- * both success and error cases in a single structure.
- */
-struct RestResponse {
-    bool success = false; ///< true if HTTP 2xx response
-    int status_code = 0;  ///< HTTP status code
-    json data; ///< Parsed JSON response. If response isn't JSON, contains {"_raw_body": "..."}
-    std::string error; ///< Error message (empty on success)
-};
+/// Defined in rest_response.h, for the code that reads or builds one.
+struct RestResponse; // NAMESPACE_OK: declared at global scope in rest_response.h
 
 // ============================================================================
 // G-code Store Types

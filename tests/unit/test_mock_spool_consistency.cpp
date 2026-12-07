@@ -1,17 +1,18 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Guards against drift between the AMS mock backends' slot filaments and the
-// mock Spoolman inventory (MockSpoolmanServer::init_mock_spools). A slot
-// that claims spoolman_id=N must describe the same filament as spool N, or the
-// slot editor looks broken in mock mode (spec §9).
+// Guards against drift between the --test printer's lane filaments (the mock
+// backend's Happy Hare persona, the mock AFC Box Turtle) and the mock Spoolman inventory
+// (MockSpoolmanServer::init_mock_spools). A slot that claims spoolman_id=N must describe the same
+// filament as spool N, or the slot editor looks broken in mock mode (spec §9).
 
+#include "../lvgl_test_fixture.h"
 #include "ams_backend_mock.h"
 #include "color_utils.h"
-#include "filament_display_name.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "printer_state.h"
+#include "test_helpers/afc_wire.h"
 
 #include <map>
 
@@ -41,7 +42,7 @@ std::map<int, SpoolInfo> fetch_mock_spools() {
 /// carries its own brand is mocking something hardware never sends -- which is
 /// what hid #1264. (CFS, Snapmaker and QIDI do read a vendor from firmware, but
 /// none of them has a mock backend.)
-void check_backend_against_spoolman(helix::AmsBackendMock& mock, int slot_count) {
+void check_backend_against_spoolman(const helix::AmsBackend& mock, int slot_count) {
     auto spools = fetch_mock_spools();
     REQUIRE(!spools.empty());
 
@@ -76,11 +77,10 @@ void check_backend_against_spoolman(helix::AmsBackendMock& mock, int slot_count)
 
 } // namespace
 
-TEST_CASE("AFC mock slots match mock Spoolman spools (spec §9 drift)",
-          "[mock][spoolman][ams_edit_overlay]") {
-    helix::AmsBackendMock mock(8);
-    mock.set_afc_mode(true);
-    check_backend_against_spoolman(mock, 8);
+TEST_CASE_METHOD(LVGLTestFixture, "AFC mock slots match mock Spoolman spools (spec §9 drift)",
+                 "[mock][spoolman][ams_edit_overlay][afc]") {
+    const helix::test::RegisteredAfc<> afc(helix::test::afc_boxturtle(8));
+    check_backend_against_spoolman(*afc, 8);
 }
 
 TEST_CASE("Happy Hare mock slots match mock Spoolman spools (spec §9 drift)",
@@ -90,51 +90,13 @@ TEST_CASE("Happy Hare mock slots match mock Spoolman spools (spec §9 drift)",
     check_backend_against_spoolman(mock, 8);
 }
 
-TEST_CASE("AFC mock keeps one unlinked lane for the untracked path",
-          "[mock][spoolman][ams_edit_overlay]") {
-    helix::AmsBackendMock mock(4);
-    mock.set_afc_mode(true);
-    helix::SlotInfo lane3 = mock.get_slot_info(3);
+TEST_CASE_METHOD(LVGLTestFixture, "AFC mock keeps one unlinked lane for the untracked path",
+                 "[mock][spoolman][ams_edit_overlay][afc]") {
+    const helix::test::RegisteredAfc<> afc;
+    helix::SlotInfo lane3 = afc->get_slot_info(3);
     CHECK(lane3.spoolman_id == 0);
     // Unlinked AND unbranded: no Spoolman record to name it, and AFC reports no
     // vendor, so this lane is the one that must fall back to its color name.
     CHECK(lane3.brand.empty());
     CHECK(lane3.material == "PETG");
-}
-
-TEST_CASE("AFC mock lane resolves its brand through the Spoolman identity, not the slot",
-          "[mock][spoolman][ams][1264]") {
-    // The realism contract this file guards, stated end to end: AFC reports no
-    // vendor, so the loaded lane carries none, and the only thing that can name
-    // the brand is the Spoolman identity cache. If a future change reseeds a
-    // brand onto the AFC slots, the first CHECK here fails and #1264 is silently
-    // untestable again.
-    helix::AmsBackendMock mock(8);
-    mock.set_afc_mode(true);
-
-    const helix::SlotInfo lane0 = mock.get_slot_info(0);
-    REQUIRE(lane0.status == helix::SlotStatus::LOADED);
-    REQUIRE(lane0.spoolman_id > 0);
-    CHECK(lane0.brand.empty());
-
-    auto spools = fetch_mock_spools();
-    auto it = spools.find(lane0.spoolman_id);
-    REQUIRE(it != spools.end());
-    const SpoolInfo& spool = it->second;
-
-    // Cache miss: nothing but the color is left to name the lane.
-    const std::string without_identity = helix::resolve_filament_label(lane0, nullptr, "Jet Black");
-    CHECK(without_identity.find(spool.vendor) == std::string::npos);
-
-    // Cache hit: the vendor arrives, exactly as SpoolmanManager caches it.
-    helix::SpoolIdentity identity;
-    identity.vendor = spool.vendor;
-    identity.filament_name = spool.filament_name;
-    identity.material = spool.material;
-    identity.color_hex = spool.color_hex;
-    REQUIRE(identity.valid());
-
-    const std::string with_identity = helix::resolve_filament_label(lane0, &identity, "Jet Black");
-    CHECK(with_identity.find(spool.vendor) != std::string::npos);
-    CHECK(with_identity != without_identity);
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "json_fwd.h"
+#include "lane_translation.h"
 #include "snapmaker_print_preferences.h"
 
 #include <array>
@@ -9,8 +11,6 @@
 #include <optional>
 #include <string>
 #include <vector>
-
-#include "hv/json.hpp"
 
 /**
  * @file snapmaker_status_parse.h
@@ -33,6 +33,9 @@ struct ExtruderDelta {
     std::optional<int> switch_count;
     std::optional<int> retry_count;
     std::optional<int> error_count;
+    /// The fitted nozzle, which the firmware keeps outside the config.
+    std::optional<double> nozzle_diameter;         ///< mm
+    std::optional<std::string> nozzle_volume_type; ///< "standard" | "high_flow"
 };
 
 /// Per-extruder tool state from Snapmaker custom Klipper fields
@@ -45,6 +48,9 @@ struct ExtruderToolState {
     int switch_count = 0;                             ///< Total tool changes for this extruder
     int retry_count = 0;                              ///< Tool change retries
     int error_count = 0;                              ///< Tool change errors
+    /// The fitted nozzle as the head reports it; unset until it has.
+    std::optional<double> nozzle_diameter;
+    std::optional<std::string> nozzle_volume_type;
 
     /// Overlays the fields @p delta carries; an omitted field keeps its value.
     void apply(const ExtruderDelta& delta);
@@ -61,11 +67,19 @@ struct SnapmakerRfidInfo {
     int hotend_max_temp = 0;
     int bed_temp = 0;
     int weight_g = 0; ///< Spool weight in grams
+    /// A multi-colour spool's colours, COLOR_NUMS of RGB_1..RGB_5, as
+    /// "#RRGGBB,#RRGGBB". Empty when the tag states one colour.
+    std::string multi_color_hexes;
     /// Canonical string form of CARD_UID (e.g. "144,32,196,2"). Empty when no
     /// tag is present, the RFID reader is disabled, or the field is missing.
     /// Used by the override system as the hardware-event signal: a change
     /// means the physical spool was swapped.
     std::string uid;
+    /// Whether CARD_UID names a real card: a nonzero integer, or an array with a
+    /// nonzero byte. The firmware reports a scalar 0 or an all-zero array for no
+    /// card (reader off, untagged spool, an endpoint write). nullopt when the
+    /// entry carries no readable CARD_UID.
+    std::optional<bool> has_card;
 };
 
 namespace snapmaker {
@@ -85,11 +99,21 @@ struct FilamentDetectDelta {
 struct FeedChannelDelta {
     int lane = 0;
     std::optional<bool> filament_detected; ///< the port sensor
+    /// The sensor at the head's extruder: false means the head holds no filament.
+    std::optional<bool> filament_at_extruder;
     std::optional<std::string> channel_state;
     std::optional<std::string> channel_action_state;
     std::optional<std::string> channel_error;
     std::optional<bool> module_exist;
     std::optional<bool> disable_auto;
+};
+
+/// A head's `filament_color_multi` entry: the colour record the firmware's
+/// Auto-Replenish compares, field for field, when it looks for a replacement.
+struct ColorRecord {
+    std::vector<std::string> colors; ///< "RRGGBB" each, as the firmware spells it
+    int alpha = 0xFF;
+    int mode = 0;
 };
 
 /// The `print_task_config` object: the task manager's record of the print and
@@ -105,14 +129,25 @@ struct PrintTaskConfigDelta {
     std::array<std::optional<bool>, kToolCount> filament_exist;
     std::array<std::optional<std::string>, kToolCount> filament_type;
     std::array<std::optional<std::string>, kToolCount> filament_vendor;
+    /// The product line inside the type ("Basic", "SnapSpeed").
+    std::array<std::optional<std::string>, kToolCount> filament_sub_type;
+    /// Whether the head's entry came from a Snapmaker RFID spool.
+    std::array<std::optional<bool>, kToolCount> filament_official;
     /// Hex RGBA, as the firmware spells it; see rgb_from_rgba_hex.
     std::array<std::optional<std::string>, kToolCount> filament_color_rgba;
+    /// The full colour record; nullopt where an entry is missing or malformed.
+    std::array<std::optional<ColorRecord>, kToolCount> filament_color_multi;
 };
 
 /// The RGB a `filament_color_rgba` entry names (the lane-colour grammar: bare or
 /// `#`-prefixed hex, with or without an alpha byte), or nullopt when it names
 /// none.
 [[nodiscard]] std::optional<uint32_t> rgb_from_rgba_hex(const std::string& hex);
+
+/// The color a `filament_color_rgba` entry names, with its translucency: an
+/// alpha byte below FF (a tag's ALPHA, or one written back) is a translucent
+/// filament. nullopt when it names none.
+[[nodiscard]] std::optional<ams::ColorReading> color_from_rgba_hex(const std::string& hex);
 
 /// One per-tool runout sensor object: `filament_motion_sensor e{N}_filament`
 /// (the Snapmaker default) or the generic `filament_switch_sensor` form.

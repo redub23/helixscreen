@@ -2,15 +2,15 @@
 <!-- Copyright (C) 2025-2026 356C LLC -->
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Printing Settings Overlay Panel -->
-<!-- Machine limits/motion/retraction/enclosure, filament temperature and cooldown -->
-<!-- behaviour, and print extras (timelapse, macro buttons) -->
+<!-- Machine limits/motion/retraction/enclosure, multi-filament system management, -->
+<!-- filament temperature and cooldown behaviour, and print extras (timelapse, macro buttons) -->
 <!-- Uses setting_* components for consistency with main settings panel -->
 <component>
   <view name="settings_printing_overlay" extends="overlay_panel" title="Printing" bg_color="#screen_bg">
     <!-- Content Area - no padding, rows handle their own -->
-    <lv_obj name="overlay_content"
-            width="100%" flex_grow="1" style_pad_top="0" style_pad_left="0" style_pad_right="0"
-            style_pad_bottom="#space_lg" scrollable="true" flex_flow="column">
+    <overlay_panel-overlay_content style_pad_top="0"
+                                   style_pad_left="0" style_pad_right="0" style_pad_bottom="#space_lg" scrollable="true"
+                                   flex_flow="column">
       <!-- ================================================================== -->
       <!-- MACHINE -->
       <!-- ================================================================== -->
@@ -20,8 +20,11 @@
                             label="Machine Limits" icon="dashboard" description="Velocity and acceleration limits"
                             callback="on_machine_limits_clicked"/>
         <setting_action_row name="row_motion"
-                            label="Motion" icon="axis_arrow" description="Jog speeds and step distances"
+                            label="Motion" icon="axis_arrow" description="Jog layout, speeds and step distances"
                             callback="on_motion_settings_clicked"/>
+        <setting_action_row name="row_toolhead"
+                            label="Toolhead" icon="nozzle" bind_description="toolhead_settings_summary"
+                            description_min_bp="0" callback="on_toolhead_settings_clicked"/>
         <!-- RETRACTION SETTINGS (conditional) -->
         <lv_obj name="container_firmware_retraction" width="100%" style_pad_all="0" scrollable="false">
           <bind_flag_if_eq subject="printer_has_firmware_retraction" flag="hidden" ref_value="0"/>
@@ -40,9 +43,26 @@
       <!-- ================================================================== -->
       <setting_group name="group_filament">
         <setting_group_header title="FILAMENT"/>
+        <!-- MULTI-FILAMENT MANAGEMENT: same gate as the AMS sidebar's Settings button -->
+        <lv_obj name="container_ams_settings" width="100%" style_pad_all="0" scrollable="false">
+          <bind_flag_if_eq subject="ams_has_device_ops" flag="hidden" ref_value="0"/>
+          <setting_action_row name="row_ams_settings"
+                              label="Multi-Filament System Management" icon="filament"
+                              description="Quick actions, calibration, speed" callback="on_ams_settings_clicked"/>
+        </lv_obj>
+        <setting_action_row name="row_spoolman_settings"
+                            label="Spoolman" icon="spoolman" description="Filament tracking &amp; label printing"
+                            callback="on_spoolman_settings_clicked"/>
         <setting_action_row name="row_material_temps"
                             label="Material Temperatures" icon="thermometer" description="Customize preset temperatures"
                             callback="on_material_temps_clicked"/>
+        <setting_action_row name="row_print_cost"
+                            label="Print Cost" icon="cash" description="Filament prices and electricity"
+                            callback="on_print_cost_clicked"/>
+        <setting_action_row name="row_material_z_offset"
+                            label="Z Offset by Material" icon="layers"
+                            description="A first-layer offset and bed mesh for each material"
+                            callback="on_material_z_offset_clicked"/>
         <setting_toggle_row name="row_allow_cold_extrude"
                             label="Allow cold load/unload" icon="cooldown"
                             description="Run filament load/unload even when the nozzle is cold (for macros that heat the nozzle themselves)"
@@ -55,6 +75,30 @@
                             label="Edit filament on insert" icon="filament"
                             description="Open the slot editor when you load a new spool"
                             subject="filament_auto_open_editor" callback="on_filament_auto_open_editor_changed"/>
+        <setting_toggle_row name="row_material_presets_heat_bed_and_chamber"
+                            label="Material presets heat the bed and chamber" icon="radiator"
+                            description="A material preset sets the bed and chamber along with the nozzle; off, it heats only the nozzle. A preheat macro that handles heating sets whatever heaters it sets"
+                            subject="material_presets_heat_bed_and_chamber"
+                            callback="on_material_presets_heat_bed_and_chamber_changed"/>
+        <setting_toggle_row name="row_number_lanes_from_zero"
+                            label="Number slots from 0" icon="filament"
+                            description="Show slots, lanes, gates and tools counting from 0, matching T0 in G-code"
+                            subject="number_lanes_from_zero" callback="on_number_lanes_from_zero_changed"/>
+        <setting_toggle_row name="row_tool_change_confirm"
+                            label="Confirm tool changes" icon="swap_horizontal"
+                            description="Ask before switching to another tool" subject="settings_tool_change_confirm"
+                            callback="on_tool_change_confirm_changed">
+          <bind_flag_if_lt subject="tool_count" flag="hidden" ref_value="2"/>
+        </setting_toggle_row>
+        <!-- NOZZLE OFFSET CALIBRATION: the macro behind the Controls panel's tile; no macro, no tile -->
+        <setting_dropdown_row name="row_nozzle_offset_cal"
+                              label="Nozzle offset calibration" icon="nozzle"
+                              description="Macro the Controls panel's Nozzle Offset button runs. The button stays hidden until one is set"
+                              dropdown_width="#macro_dropdown_width" bind_options="macro_slot_nozzle_offset_cal_options"
+                              bind_selected="macro_slot_nozzle_offset_cal_selected"
+                              callback="on_nozzle_offset_cal_changed">
+          <bind_flag_if_lt subject="tool_count" flag="hidden" ref_value="2"/>
+        </setting_dropdown_row>
       </setting_group>
       <!-- ================================================================== -->
       <!-- EXTRAS -->
@@ -63,16 +107,47 @@
         <setting_group_header title="EXTRAS"/>
         <!-- TIMELAPSE (conditional) -->
         <lv_obj name="container_timelapse_settings" width="100%" style_pad_all="0" scrollable="false">
-          <bind_flag_if_eq subject="printer_has_timelapse" flag="hidden" ref_value="0"/>
+          <bind_flag_if_not_eq subject="timelapse_owner" flag="hidden" ref_value="1"/>
           <setting_action_row name="row_timelapse_settings"
                               label="Timelapse" icon="camera_timer" description="Configure timelapse recording"
                               callback="on_timelapse_settings_clicked"/>
         </lv_obj>
+        <!-- POWER-LOSS RECOVERY: the plugin's plr feature, which owns its switch -->
+        <plugin_feature_toggle_row name="row_power_loss_recovery"
+                                   feature="plr" label="Power-loss recovery" icon="power_plug"
+                                   description="Saves the print position about once a second so a print can resume after a power cut. On an SD card this adds wear."
+                                   subject="plr_saving_enabled" callback="on_power_loss_recovery_changed"/>
+        <!-- RESUME MESH CARRY-OVER: the plugin's plr feature, at the version that
+             carries server.helix.plr.mesh_include. Which row shows follows the
+             plr_mesh_include subject: 0 the include is missing, 1 it is there;
+             -1 (not asked yet, or the ask failed) shows neither. -->
+        <lv_obj name="container_plr_mesh_include" width="100%" style_pad_all="0" scrollable="false">
+          <!-- The include edits printer.cfg, which supervising firmware owns (#2154). -->
+          <bind_flag_if cond="plr_feature_state eq 0 or firmware_supervised eq 1" flag="hidden"/>
+          <setting_action_row name="row_plr_mesh_include_add"
+                              label="Resume reloads the saved bed mesh" icon="grid_view"
+                              description="Add [include helix-plr/*.cfg] to printer.cfg, so a resume reloads the mesh the print started with"
+                              value="Not added" callback="on_plr_mesh_include_add_clicked">
+            <bind_flag_if_not_eq subject="plr_mesh_include" flag="hidden" ref_value="0"/>
+          </setting_action_row>
+          <setting_action_row name="row_plr_mesh_include_remove"
+                              label="Resume reloads the saved bed mesh" icon="grid_view"
+                              description="Remove HelixScreen's include lines from printer.cfg; a resume then uses the printer's default mesh profile"
+                              value="Added" callback="on_plr_mesh_include_remove_clicked">
+            <bind_flag_if_not_eq subject="plr_mesh_include" flag="hidden" ref_value="1"/>
+          </setting_action_row>
+        </lv_obj>
+        <!-- START OPTIONS FOR PRINTS FROM OTHER APPS: the plugin's print_hooks feature -->
+        <plugin_feature_toggle_row name="row_print_hooks"
+                                   feature="print_hooks" label="Apply start options to prints from other apps"
+                                   icon="play_circle"
+                                   description="Sends your standing print options, such as unload at end, when a print starts from another app or the job queue."
+                                   subject="plugin_feature_on_print_hooks" callback="on_plugin_feature_switch_changed"/>
         <setting_action_row name="row_macro_buttons"
                             label="Macro Buttons" icon="script_text"
                             description="Configure quick buttons and standard macros"
                             callback="on_macro_buttons_clicked"/>
       </setting_group>
-    </lv_obj>
+    </overlay_panel-overlay_content>
   </view>
 </component>

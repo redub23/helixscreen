@@ -7,10 +7,12 @@
  *
  * This overlay provides access to system administration settings:
  * - Security (PIN lock)
+ * - Storage
  * - Performance
  * - Telemetry
  * - Log level
  * - Restart / Factory reset
+ * - Restore Stock Screen (stock-firmware Snapmaker U1 only)
  *
  * The telemetry and log-level rows bind to their SystemSettingsManager subjects;
  * this overlay owns the row callbacks and the factory reset dialog.
@@ -21,9 +23,9 @@
 
 #pragma once
 
+#include "core/static_panel_registry.h"
 #include "lvgl/lvgl.h"
 #include "overlay_base.h"
-#include "static_panel_registry.h"
 
 namespace helix::settings {
 
@@ -37,13 +39,14 @@ namespace helix::settings {
  */
 class SystemSettingsOverlay : public OverlayBase {
   public:
-    ~SystemSettingsOverlay() override;
-
     const char* get_name() const override {
         return "System";
     }
     const char* xml_component() const override {
         return "settings_system_overlay";
+    }
+    bool destroy_on_close() const override {
+        return true;
     }
 
     void register_callbacks() override;
@@ -55,9 +58,8 @@ class SystemSettingsOverlay : public OverlayBase {
     void handle_restart_helix_clicked();
     void handle_factory_reset_clicked();
     void perform_factory_reset();
-
-    /// Created on first use, deleted when its close animation finishes.
-    lv_obj_t* factory_reset_dialog_ = nullptr;
+    void handle_restore_stock_screen_clicked();
+    void perform_restore_stock_screen();
 };
 
 inline SystemSettingsOverlay& get_system_settings_overlay() {

@@ -6,19 +6,22 @@
 #include "ui_event_safety.h"
 #include "ui_resume_dispatch.h"
 #include "ui_settings_sensors.h"
+#include "ui_unload_lane_choice.h"
 
 #include "ams_backend.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "core/observer_factory.h"
+#include "core/subject.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_execute.h"
 #include "filament_sensor_manager.h"
-#include "lvgl/src/others/translation/lv_translation.h"
-#include "observer_factory.h"
+#include "json_utils.h"
+#include "lvgl.h"
 #include "panel_widget_registry.h"
 #include "print_control_buttons.h"
 #include "printer_state.h"
-#include "subject_managed_panel.h"
+#include "widget_subjects.h"
 
 #include <spdlog/spdlog.h>
 
@@ -28,7 +31,7 @@ namespace helix {
 
 namespace {
 /// Owns the XML-published static subjects shared by every FilamentSensorWidget.
-SubjectManager s_static_subjects;
+helix::WidgetSubjects s_static_subjects{"FilamentSensorWidget"};
 } // namespace
 
 void register_filament_sensor_widget() {
@@ -55,42 +58,31 @@ static_assert(static_cast<int>(helix::ui::FilamentTileSource::Auto) == 0 &&
               "FilamentTileSource enum order must match filament_source_picker.xml's row values");
 
 void FilamentSensorWidget::init_static_subjects() {
-    if (subjects_initialized_) {
-        return;
-    }
-    subjects_initialized_ = true;
+    s_static_subjects.ensure_init([] {
+        // -1 = no sensor, matching FilamentSensorManager's encoding, so the tile
+        // reads "hidden" until the first real value arrives rather than "empty".
+        tile_state_subject_.init_int(-1);
+        source_subject_.init_int(static_cast<int>(ui::FilamentTileSource::Auto));
 
-    // -1 = no sensor, matching FilamentSensorManager's encoding, so the tile
-    // reads "hidden" until the first real value arrives rather than "empty".
-    lv_subject_init_int(&tile_state_subject_, -1);
-    lv_subject_init_int(&source_subject_, static_cast<int>(ui::FilamentTileSource::Auto));
+        // Global scope (not the "panel_widget_filament" component scope): the
+        // mirror is also read as a `subject`-type prop by the nested
+        // <filament_sensor_indicator> component, which resolves that prop via
+        // lv_xml_get_subject() against its OWN scope, falling back only to
+        // "globals" - never to the parent component's private scope. A
+        // component-scoped registration here left that lookup unresolved (8x "No
+        // subject was found" warnings) despite the same-component label bindings
+        // resolving it fine, since those short-circuit against the local scope
+        // before ever needing the fallback. lv_xml_register_subject(nullptr, ...)
+        // routes to "globals" (lib/helix-xml/src/xml/lv_xml.c#register_subject_impl).
+        s_static_subjects.publish("filament_tile_state", &tile_state_subject_);
 
-    // Global scope (not the "panel_widget_filament" component scope): the
-    // mirror is also read as a `subject`-type prop by the nested
-    // <filament_sensor_indicator> component, which resolves that prop via
-    // lv_xml_get_subject() against its OWN scope, falling back only to
-    // "globals" - never to the parent component's private scope. A
-    // component-scoped registration here left that lookup unresolved (8x "No
-    // subject was found" warnings) despite the same-component label bindings
-    // resolving it fine, since those short-circuit against the local scope
-    // before ever needing the fallback. lv_xml_register_subject(nullptr, ...)
-    // routes to "globals" (lib/helix-xml/src/xml/lv_xml.c:689).
-    s_static_subjects.publish("filament_tile_state", &tile_state_subject_);
-
-    // Same reasoning, same fallback trap: the check icons that bind this live in
-    // filament_source_row, a different component from filament_source_picker, and
-    // lv_xml_get_subject() only falls back from a component scope to "globals" -
-    // never into another component's private scope
-    // (lib/helix-xml/src/xml/lv_xml.c:689,757-778). Register globally or the
-    // check icons silently never resolve it.
-    s_static_subjects.publish("filament_tile_source", &source_subject_);
-
-    StaticSubjectRegistry::instance().register_deinit("FilamentSensorWidget", []() {
-        if (!subjects_initialized_) {
-            return;
-        }
-        s_static_subjects.deinit_all();
-        subjects_initialized_ = false;
+        // Same reasoning, same fallback trap: the check icons that bind this live in
+        // filament_source_row, a different component from filament_source_picker, and
+        // lv_xml_get_subject() only falls back from a component scope to "globals" -
+        // never into another component's private scope
+        // (lib/helix-xml/src/xml/lv_xml.c#lv_xml_find_subject). Register globally or
+        // the check icons silently never resolve it.
+        s_static_subjects.publish("filament_tile_source", &source_subject_);
     });
 }
 
@@ -124,8 +116,8 @@ void FilamentSensorWidget::detach() {
 
 void FilamentSensorWidget::set_config(const nlohmann::json& config) {
     config_ = config;
-    if (config.contains("source") && config["source"].is_string()) {
-        source_ = ui::parse_tile_source(config["source"].get<std::string>());
+    if (auto source = helix::json_util::read_field<std::string>(config, "source")) {
+        source_ = ui::parse_tile_source(*source);
     }
     spdlog::debug("[FilamentSensorWidget] Config: source={}", ui::tile_source_to_string(source_));
     rebind_source();
@@ -188,7 +180,7 @@ void FilamentSensorWidget::clicked_cb(lv_event_t* e) {
 
 void FilamentSensorWidget::handle_click() {
     const int sensor_state = lv_subject_get_int(&tile_state_subject_);
-    // Lifecycle, not the raw wire enum (check_raw_print_job_state). The tap
+    // Lifecycle, not the raw wire enum (check_source_rules raw-print-state). The tap
     // policy only asks whether a print is running right now; Paused keeps the
     // full modal on purpose (Load/Unload are safe then), so this is exactly
     // Printing rather than job_holds_machine().
@@ -236,13 +228,14 @@ void FilamentSensorWidget::show_tap_modal(bool status_only) {
     // These go through lv_tr() here rather than being passed as raw tags for the
     // component's translation_tag="$title" to resolve, and that is deliberate.
     // The C++ extractor (scripts/translations/extractor.py,
-    // CPP_TRANSLATABLE_PATTERNS) only scans lv_tr(), lv_label_set_text() and
-    // `return "Xx…"` - a raw literal handed to an XML attribute is invisible to
-    // it, so dropping lv_tr() would delete all three strings from
-    // translations/*.yml on the next regeneration. It also matches the two other
-    // C++ callers that fill a modal's title/message prop
-    // (ui_print_exclude_object_manager.cpp, modal_show_confirmation()). The one
-    // cost is that translation_tag then stores an already-translated string, so a
+    // CPP_TRANSLATABLE_PATTERNS) only scans lv_tr(), TR_NOOP(), tr_context(),
+    // tr_plural(), lv_label_set_text() and `return "Xx…"` - a raw literal
+    // handed to an XML attribute is invisible to it, so dropping lv_tr() would
+    // delete all three strings from translations/*.yml on the next regeneration.
+    // It also matches ui_print_exclude_object_manager.cpp, the other C++ code
+    // that fills this modal's title and message itself; modal_confirm() passes
+    // its title through untranslated, and its callers call lv_tr(). The one cost
+    // is that translation_tag then stores an already-translated string, so a
     // language switch while this dialog is open would not re-resolve it - and
     // that is unreachable, since changing language means leaving the home screen
     // this modal sits on.
@@ -301,7 +294,7 @@ void FilamentSensorWidget::show_tap_modal(bool status_only) {
             // Raises a confirmation and sends nothing until it is accepted; the
             // dialog lives in dispatch_cancel_print() so this surface and the
             // runout guidance dialog cannot diverge on a destructive action.
-            // This modal stays up behind it — on_tertiary() no longer hides, so
+            // This modal stays up behind it — on_tertiary() does not hide it, so
             // declining returns here — and closes only once the cancel is real.
             helix::ui::dispatch_cancel_print(get_moonraker_api(), "[FilamentSensorWidget]",
                                              [this, token]() {
@@ -329,14 +322,29 @@ void FilamentSensorWidget::show_tap_modal(bool status_only) {
 
 void FilamentSensorWidget::dispatch_load() {
     AmsBackend* backend = AmsState::instance().get_backend();
-    // No slot picker on this tile either — mirrors PrintStatusWidget::dispatch_load().
-    const int slot = backend ? backend->get_current_slot() : -1;
+    // No slot picker on this tile: the runout names its head.
+    const int slot = helix::ui::runout_target_slot(
+        backend, helix::FilamentSensorManager::instance().real_runout_lane(), /*load=*/true);
     helix::ui::execute_filament_load(backend, slot, "[FilamentSensorWidget]");
 }
 
 void FilamentSensorWidget::dispatch_unload() {
     AmsBackend* backend = AmsState::instance().get_backend();
-    const int slot = backend ? backend->get_current_slot() : -1;
+    const int slot = helix::ui::runout_target_slot(
+        backend, helix::FilamentSensorManager::instance().real_runout_lane(), /*load=*/false);
+
+    // A backend that cannot name the lane in the toolhead asks first, the same
+    // question every other Unload asks.
+    if (slot < 0) {
+        lv_obj_t* dialog = tap_modal_.dialog();
+        helix::ui::FilamentOpSurface surface;
+        surface.log_tag = "[FilamentSensorWidget]";
+        if (helix::ui::ask_lane_then_unload(
+                backend, dialog ? lv_obj_find_by_name(dialog, "btn_unload_filament") : nullptr,
+                surface, lifetime_.token())) {
+            return;
+        }
+    }
 
     // unload_target_is_loaded()'s is_current_slot arm is what makes this
     // reachable during a runout: the lane's own sensor clears while filament
@@ -381,7 +389,7 @@ void FilamentSensorWidget::rebind_source() {
             (void)self;
             lv_subject_set_int(&tile_state_subject_, value);
         },
-        FilamentSensorManager::instance().get_subjects_lifetime());
+        FilamentSensorManager::instance().subjects_lifetime());
 }
 
 } // namespace helix

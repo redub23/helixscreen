@@ -7,32 +7,30 @@
 // Zero detections: no stdout, no output file, exit 0.
 #include "k2_stock_detection_source.h"
 
+#include "core/http_executor.h"
+#include "core/observer_factory.h"
 #include "env_knobs.h"
-#include "http_executor.h"
 #include "hv/requests.h"
-#include "observer_factory.h"
 #include "printer_detector.h"
 #include "printer_state.h"
 #include "settings_manager.h"
+#include "system/child_process.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
-#include <csignal>
 #include <cstdlib>
 #include <fstream>
-#include <poll.h>
 #include <spawn.h>
 #include <sstream>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "hv/json.hpp"
 
 extern "C" {
-char** environ; // the libc environment, handed to posix_spawn
+extern char** environ; // the libc environment, handed to posix_spawn
 }
 
 namespace helix::detection {
@@ -41,11 +39,10 @@ namespace {
 
 // Stock paths on the K2 (Tina rootfs). Everything Creality-specific about this
 // source lives in this file.
-constexpr const char* DETECTION_BIN = "/usr/bin/detection";
-constexpr const char* USER_PRINT_REFER =
-    "/mnt/UDISK/creality/userdata/config/user_print_refer.json";
-constexpr const char* SNAPSHOT_IN = "/tmp/helix_spaghetti_in.jpg";
-constexpr const char* SNAPSHOT_OUT = "/tmp/helix_spaghetti_out.jpg";
+constexpr const char* kDetectionBin = "/usr/bin/detection";
+constexpr const char* kUserPrintRefer = "/mnt/UDISK/creality/userdata/config/user_print_refer.json";
+constexpr const char* kSnapshotIn = "/tmp/helix_spaghetti_in.jpg";
+constexpr const char* kSnapshotOut = "/tmp/helix_spaghetti_out.jpg";
 
 bool fetch_snapshot_default(const std::string& url, const std::string& dest_path) {
     auto req = std::make_shared<HttpRequest>();
@@ -74,7 +71,14 @@ int run_detection_with_deadline(const std::vector<std::string>& argv, std::strin
                                 int deadline_s) {
     if (argv.empty())
         return -1;
-
+#ifdef __ANDROID__
+    // The stock detector lives on a K2's own rootfs, never on a phone, and
+    // bionic below API 28 has no posix_spawn.
+    spdlog::debug("[K2StockSource] {} does not exist on Android", argv[0]);
+    (void)stdout_out;
+    (void)deadline_s;
+    return -1;
+#else
     int out_pipe[2];
     if (pipe(out_pipe) != 0) {
         spdlog::warn("[K2StockSource] pipe() failed: {}", strerror(errno));
@@ -105,33 +109,28 @@ int run_detection_with_deadline(const std::vector<std::string>& argv, std::strin
     // The pipe is nonblocking and the wait is polled: a child that hangs with
     // stdout open would block a plain read() forever, outliving the deadline.
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(deadline_s);
-    char buf[512];
-    for (;;) {
-        struct pollfd pfd {
-            out_pipe[0], POLLIN, 0
-        };
-        if (poll(&pfd, 1, 100) > 0) {
-            for (;;) {
-                const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                if (n <= 0)
-                    break; // EAGAIN (drained) or EOF
-                stdout_out.append(buf, static_cast<size_t>(n));
-            }
+    constexpr auto kPollInterval = std::chrono::milliseconds(20);
+    constexpr auto kTermGrace = std::chrono::milliseconds(500);
+    const auto drain = [&] {
+        char buf[512];
+        for (;;) {
+            const ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+            if (n <= 0)
+                break; // EAGAIN (drained) or EOF
+            stdout_out.append(buf, static_cast<size_t>(n));
         }
-        int status = 0;
-        if (waitpid(pid, &status, WNOHANG) == pid) {
-            close(out_pipe[0]);
-            return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            kill(pid, SIGKILL);
-            waitpid(pid, &status, 0); // reap the killed child
-            close(out_pipe[0]);
-            spdlog::warn("[K2StockSource] detection still running after {} s, killed", deadline_s);
-            return -1;
-        }
+        return true;
+    };
+    const ChildWaitResult wait =
+        terminate_and_reap(pid, std::chrono::steady_clock::now() + std::chrono::seconds(deadline_s),
+                           kTermGrace, kPollInterval, drain);
+    drain();
+    close(out_pipe[0]);
+    if (wait.outcome == ChildWaitOutcome::TimedOut) {
+        spdlog::warn("[K2StockSource] detection still running after {} s, killed", deadline_s);
     }
+    return wait.outcome == ChildWaitOutcome::Exited ? wait.exit_code() : -1;
+#endif // __ANDROID__
 }
 
 std::optional<float> max_spaghetti_probability(const std::string& detection_stdout) {
@@ -158,7 +157,7 @@ std::optional<float> max_spaghetti_probability(const std::string& detection_stdo
 }
 
 K2StockDetectionSource::K2StockDetectionSource(helix::PrinterState* state) : state_(state) {
-    config_path_ = USER_PRINT_REFER;
+    config_path_ = kUserPrintRefer;
     if (!fetcher_)
         fetcher_ = fetch_snapshot_default;
     if (!runner_)
@@ -176,7 +175,7 @@ void K2StockDetectionSource::refresh_capability() {
     if (const char* force = std::getenv("HELIX_MOCK_DETECTION_CAPABLE")) {
         capable_ = helix::env_truthy(force);
     } else {
-        capable_ = PrinterDetector::is_creality_k2() && access(DETECTION_BIN, X_OK) == 0;
+        capable_ = PrinterDetector::is_creality_k2() && access(kDetectionBin, X_OK) == 0;
     }
     if (capable_) {
         spdlog::info("[K2StockSource] capable: poll every {} s at prob >= {:.3}", period_s_,
@@ -260,12 +259,12 @@ void K2StockDetectionSource::poll_tick() {
     const auto fetch = fetcher_;
     const auto run = runner_;
     const auto url = snapshot_url_;
-    const std::vector<std::string> argv{DETECTION_BIN, SNAPSHOT_IN, SNAPSHOT_OUT, "0"};
+    const std::vector<std::string> argv{kDetectionBin, kSnapshotIn, kSnapshotOut, "0"};
     const auto tok = lifetime_.token();
     const float threshold = threshold_;
     submitter_([this, fetch, run, url, argv, tok, threshold] {
         PollResult r;
-        if (fetch(url, SNAPSHOT_IN)) {
+        if (fetch(url, kSnapshotIn)) {
             std::string out;
             if (run(argv, out) == 0) {
                 if (const auto prob = max_spaghetti_probability(out)) {

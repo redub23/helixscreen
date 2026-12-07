@@ -12,9 +12,9 @@
  * operation while printing" and never "Pause the print first, then load,
  * unload, or change filament" — the only half that tells them what to do.
  *
- * These tests assert the rendered OUTPUT, not that a function exists: the test
- * notification stubs (tests/ui_test_utils.cpp) hand the hook exactly the text
- * the toast is given, joined the same way the notification-history row is.
+ * These tests assert the rendered OUTPUT, not that a function exists: the
+ * notification hooks (tests/ui_test_utils.h) receive the notification-history
+ * row the call adds, which joins the toast's two lines.
  */
 
 #include "ui_error_reporting.h"
@@ -53,9 +53,7 @@ struct AmsErrorRenderFixture : public HelixTestFixture {
 
 } // namespace
 
-// ============================================================================
 // The regression itself
-// ============================================================================
 
 TEST_CASE_METHOD(AmsErrorRenderFixture, "a rendered AmsError carries its suggestion",
                  "[ams][error-render]") {
@@ -96,9 +94,7 @@ TEST_CASE_METHOD(AmsErrorRenderFixture, "warnings render the suggestion too",
     CHECK(errors.empty());
 }
 
-// ============================================================================
 // Composition rules
-// ============================================================================
 
 TEST_CASE_METHOD(AmsErrorRenderFixture, "a context word prefixes the message, never the suggestion",
                  "[ams][error-render]") {
@@ -145,9 +141,7 @@ TEST_CASE_METHOD(AmsErrorRenderFixture, "a successful AmsError reports nothing",
     CHECK(warnings.empty());
 }
 
-// ============================================================================
 // display_text() — the flattened form, for boundaries that carry one string
-// ============================================================================
 
 TEST_CASE("AmsError::display_text joins both user-facing halves", "[ams][error-render]") {
     SECTION("both present") {

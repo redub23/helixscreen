@@ -17,9 +17,12 @@
 //
 // The clock is faked by back-dating action_start_time_ — no sleeps.
 
+#include "ui_test_utils.h"
+
 #include "ams_backend_afc.h"
 #include "ams_types.h"
 #include "test_helpers/afc_test_access.h"
+#include "test_helpers/scoped_language.h"
 
 #include <chrono>
 #include <mutex>
@@ -198,7 +201,8 @@ TEST_CASE("AFC IDLE never times out", "[ams][afc][timeout]") {
 // ============================================================================
 
 TEST_CASE("AFC repeating the timed-out state keeps ERROR and does not restart the clock",
-          "[ams][afc][timeout]") {
+          "[ams][afc][timeout][i18n]") {
+    lv_init_safe();
     // Without the latch, the next frame's "Loading" maps straight back to
     // LOADING, the frame-level action change restarts the clock, and the
     // backend flaps busy -> ERROR -> busy forever: a modal storm.
@@ -222,6 +226,12 @@ TEST_CASE("AFC repeating the timed-out state keeps ERROR and does not restart th
     REQUIRE(h.latched());
     REQUIRE(h.action_stamp() == stamp_after_timeout);
     REQUIRE(h.detail() == detail_after_timeout);
+    // A language switch re-words the latched line, and the next frame keeps it.
+    REQUIRE(detail_after_timeout == "Loading (timed out)");
+    helix::ScopedLanguage fr("fr");
+    h.refresh_translated_texts();
+    h.feed_state("Loading");
+    CHECK(h.detail() == "Chargement (délai dépassé)");
 }
 
 TEST_CASE("AFC reporting a different state releases the timeout latch", "[ams][afc][timeout]") {
@@ -282,7 +292,7 @@ TEST_CASE("AFC clear_fault drops the timeout latch", "[ams][afc][timeout]") {
 
 TEST_CASE("AFC repeating the same state does not restart the timeout clock",
           "[ams][afc][timeout]") {
-    // The stamp lives in parse_afc_state(), once per frame, gated on the action
+    // The stamp lives in apply_afc_state(), once per frame, gated on the action
     // actually changing across the whole frame. Moving it into
     // apply_state_string() — which runs on every frame and up to twice within
     // one — would restart the clock on every AFC delta and the budget could
@@ -307,7 +317,7 @@ TEST_CASE("AFC repeating the same state does not restart the timeout clock",
 
 TEST_CASE("AFC legacy 'status' and authoritative 'current_state' in one frame share a clock",
           "[ams][afc][timeout]") {
-    // parse_afc_state() applies "status" then "current_state" within a single
+    // apply_afc_state() applies "status" then "current_state" within a single
     // frame. A per-apply_state_string() stamp would see those two disagree and
     // reset the clock on every frame; the frame-level comparison does not.
     AfcActionTimeoutHelper h;
@@ -354,4 +364,51 @@ TEST_CASE("AFC get_system_info runs the check before the uninitialized-slots ear
 
     h.age_action(seconds(200));
     REQUIRE(h.get_system_info().action == AmsAction::ERROR);
+}
+
+TEST_CASE("AFC stuck lane change names no incoming lane while the timeout latch holds",
+          "[ams][afc][timeout][spool_spin]") {
+    // Every frame names next_lane as the load's target again, ahead of the
+    // latch; the latch has to take the target back with the action, or the
+    // failed change keeps drawing its path to the lane it never reached.
+    AfcActionTimeoutHelper h;
+
+    h.feed_afc({{"current_state", "Unloading"}, {"next_lane", "lane2"}});
+    REQUIRE(h.get_system_info().pending_target_slot == 1);
+
+    h.age_action(seconds(200));
+    h.feed_state("Unloading");
+    REQUIRE(h.action() == AmsAction::ERROR);
+    REQUIRE(h.latched());
+
+    h.feed_state("Unloading");
+    REQUIRE(h.action() == AmsAction::ERROR);
+    CHECK(h.get_system_info().pending_target_slot == -1);
+    CHECK(h.get_system_info().path_active_slot() == -1);
+}
+
+TEST_CASE("AFC fault that follows a released timeout keeps no trace of the timeout",
+          "[ams][afc][timeout][i18n]") {
+    lv_init_safe();
+    AfcActionTimeoutHelper h;
+
+    h.feed_state("Loading");
+    h.age_action(seconds(200));
+    h.feed_state("Loading");
+    REQUIRE(h.action() == AmsAction::ERROR);
+    REQUIRE(h.latched());
+
+    // AFC's own fault replaces the stuck load, and an empty message leaves
+    // that fault with no text of its own.
+    h.feed_state("Error");
+    REQUIRE_FALSE(h.latched());
+    REQUIRE(h.action() == AmsAction::ERROR);
+    h.feed_afc({{"message", {{"message", ""}, {"type", ""}}}});
+    REQUIRE(h.detail().empty());
+
+    // The latch's release forgot the timed-out load: a language switch has
+    // nothing to re-word, and must not compose the old load into this fault.
+    ScopedLanguage fr("fr");
+    h.refresh_translated_texts();
+    CHECK(h.detail() == std::string());
 }

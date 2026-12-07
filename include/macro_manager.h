@@ -66,7 +66,10 @@ namespace helix {
 /**
  * @brief Filename for the HelixScreen macros config file
  */
-constexpr const char* HELIX_MACROS_FILENAME = "helix_macros.cfg";
+constexpr const char* kHelixMacrosFilename = "helix_macros.cfg";
+/// The save_variables file HelixScreen points a [save_variables] section at
+/// when the printer had none (HELIX_MATERIAL_OFFSET keeps its offsets there).
+constexpr const char* kHelixVariablesFilename = "helix_variables.cfg";
 
 /**
  * @brief Status of HelixScreen macro installation
@@ -117,9 +120,7 @@ class MacroManager {
     MacroManager& operator=(MacroManager&&) = delete;
     ~MacroManager();
 
-    // ========================================================================
     // Status Queries
-    // ========================================================================
 
     /**
      * @brief Check if Helix macros are installed
@@ -150,6 +151,11 @@ class MacroManager {
      */
     [[nodiscard]] static MacroInstallStatus evaluate_status(const PrinterDiscovery& hardware);
 
+    /// evaluate_status with the signal names recorded from sliced files given
+    /// (signal_macros::recorded_signal_names() in the one-argument form).
+    [[nodiscard]] static MacroInstallStatus
+    evaluate_status(const PrinterDiscovery& hardware, const std::vector<std::string>& extra_names);
+
     /**
      * @brief Compare two dotted version strings numerically per component
      *
@@ -177,9 +183,7 @@ class MacroManager {
      */
     [[nodiscard]] bool update_available() const;
 
-    // ========================================================================
     // Installation Operations
-    // ========================================================================
 
     /**
      * @brief Stage the Helix macros for installation
@@ -203,15 +207,69 @@ class MacroManager {
     /**
      * @brief Update Helix macros to latest version
      *
-     * Overwrites helix_macros.cfg with the current version. When
+     * Overwrites helix_macros.cfg with the current version, keeping the
+     * timelapse include when the installed file has one. When
      * stages_skips(), also writes helix_skips.cfg and adds its include if
      * missing; otherwise printer.cfg is not touched.
      * Does NOT restart Klipper — same rule as install_files().
      *
      * @param on_success Called when the new file is uploaded
-     * @param on_error Called if upload fails
+     * @param on_error Called if the installed file cannot be read (a missing
+     *                 one is fine) or the upload fails
      */
     void update_files(SuccessCallback on_success, ErrorCallback on_error);
+
+    /**
+     * @brief Make helix_macros.cfg load moonraker-timelapse's timelapse.cfg
+     *
+     * Adds timelapse_include_line(@p repo_dir) to the helix_macros.cfg on the
+     * printer, which update_files() then keeps and uninstall() removes with the
+     * file. The caller decides it is needed: Klipper has the helper macros
+     * loaded, no TIMELAPSE_TAKE_FRAME, and @p repo_dir is the checkout's
+     * absolute path on the Klipper host. Writes nothing when a timelapse include
+     * is there already. Does NOT restart Klipper; the macros load at the next
+     * restart.
+     *
+     * @param on_success Called when helix_macros.cfg carries the include
+     * @param on_error Called when helix_macros.cfg could not be read or written
+     */
+    void include_timelapse_macros(const std::string& repo_dir, SuccessCallback on_success,
+                                  ErrorCallback on_error);
+
+    /**
+     * @brief The include line for the macro file in the checkout at @p repo_dir
+     *
+     * The real file by absolute path, globbed so it matches nothing once the
+     * checkout is gone: Klipper refuses to start on a plain include whose file
+     * is missing and skips a glob that matches nothing. Never the config-root
+     * timelapse.cfg, a symlink into the checkout that a glob still matches
+     * after the checkout is deleted, and that Klipper then cannot open.
+     */
+    [[nodiscard]] static std::string timelapse_include_line(const std::string& repo_dir);
+
+    /// The live timelapse include line in helix_macros.cfg @p content, or empty.
+    [[nodiscard]] static std::string find_timelapse_include(const std::string& content);
+
+    /// Whether helix_macros.cfg @p content has a timelapse include as a live line.
+    [[nodiscard]] static bool has_timelapse_include(const std::string& content);
+
+    /// The [save_variables] section helix_macros.cfg carries on a printer
+    /// without one: kHelixVariablesFilename beside @p config_file (printer.info's
+    /// absolute printer.cfg path). Empty when the path has no directory.
+    [[nodiscard]] static std::string save_variables_block(const std::string& config_file);
+
+    /// The [save_variables] section an installed helix_macros.cfg carries,
+    /// normalized to save_variables_block()'s form; empty when it has none.
+    [[nodiscard]] static std::string find_save_variables(const std::string& content);
+
+    /// @p content with @p block appended under its comment; unchanged when
+    /// @p block is empty.
+    [[nodiscard]] static std::string with_save_variables(const std::string& content,
+                                                         const std::string& block);
+
+    /// @p content with @p line appended, unless it has a timelapse include already.
+    [[nodiscard]] static std::string with_timelapse_include(const std::string& content,
+                                                            const std::string& line);
 
     /**
      * @brief Request a Klipper restart to load staged macro files
@@ -252,9 +310,7 @@ class MacroManager {
      */
     void uninstall(SuccessCallback on_success, ErrorCallback on_error);
 
-    // ========================================================================
     // Macro Content
-    // ========================================================================
 
     /**
      * @brief Get the macro configuration file content
@@ -264,6 +320,23 @@ class MacroManager {
      * @return String containing complete cfg file content, or empty if not found
      */
     [[nodiscard]] static std::string get_macro_content();
+
+    /**
+     * @brief The helix_macros.cfg content to stage on this printer
+     *
+     * Every printer gets the pack with the hidden signal names. A printer that
+     * had the visible names, calls one, or recorded one from a sliced file
+     * (signal_macros::recorded_signal_names()) gets a forwarder for each
+     * visible name (signal_macros::alias_block) after the pack.
+     *
+     * @param hardware Discovery snapshot with the printer's macro names
+     * @return Complete cfg file content, or empty if the file is not found
+     */
+    [[nodiscard]] static std::string macro_content_for(const PrinterDiscovery& hardware);
+
+    /// macro_content_for with the recorded signal names given.
+    [[nodiscard]] static std::string macro_content_for(const PrinterDiscovery& hardware,
+                                                       const std::vector<std::string>& extra_names);
 
     /**
      * @brief Get the version from the local macro file
@@ -281,6 +354,16 @@ class MacroManager {
      */
     [[nodiscard]] static std::vector<std::string> get_macro_names();
 
+    /**
+     * @brief Every section name the bundled pack defines, for signal_macros::scan()
+     *
+     * The signal macros appear under both spellings, since an earlier pack
+     * defined them without the underscore.
+     *
+     * @return Section names as configfile.settings keys them ("gcode_macro _helix_ready")
+     */
+    [[nodiscard]] static std::vector<std::string> pack_section_names();
+
   private:
     IMoonrakerAPI& api_;
     const PrinterDiscovery& hardware_;
@@ -291,6 +374,24 @@ class MacroManager {
     /// Upload one file to the printer's config root.
     void upload_macro_file(const std::string& filename, const std::string& content,
                            SuccessCallback on_success, ErrorCallback on_error);
+
+    /// update_files() once it knows whether to keep the timelapse include.
+    /// @p timelapse_include is the installed file's include line to keep, or empty.
+    /// @p installed_save_variables is the installed file's [save_variables]
+    /// section to keep, or empty.
+    void stage_update(const std::string& timelapse_include,
+                      const std::string& installed_save_variables, SuccessCallback on_success,
+                      ErrorCallback on_error);
+
+    /// stage_update() once the content is built.
+    void upload_update(const std::string& content, SuccessCallback on_success,
+                       ErrorCallback on_error);
+
+    /// The [save_variables] section the staged file carries: @p installed when
+    /// the current file has one, nothing when the printer has its own, else a
+    /// new one beside printer.cfg. @p then runs on the main thread.
+    void resolve_save_variables(const std::string& installed,
+                                std::function<void(const std::string&)> then);
 
     /// Upload helix_skips.cfg when stages_skips(); succeed at once otherwise.
     void upload_skips_file(SuccessCallback on_success, ErrorCallback on_error);

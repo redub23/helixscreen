@@ -18,8 +18,7 @@ TEST_CASE("host_identity — localhost strings", "[host_identity]") {
 
 TEST_CASE("host_identity — loopback literals are case-insensitive", "[host_identity]") {
     // DNS names are case-insensitive, so a host spelled "LocalHost" in config is
-    // the same machine. The three call sites folded into this predicate used to
-    // compare literally and answered false here.
+    // the same machine; a literal compare answers false here.
     REQUIRE(helix::is_moonraker_on_same_host("LOCALHOST"));
     REQUIRE(helix::is_moonraker_on_same_host("LocalHost"));
 }
@@ -106,4 +105,22 @@ TEST_CASE("extract_host_from_websocket_url edge cases", "[host_identity]") {
     SECTION("bare hostname") {
         REQUIRE(helix::extract_host_from_websocket_url("ws://localhost") == "localhost");
     }
+}
+
+TEST_CASE("extract_host_from_url reads http and websocket URLs", "[host_identity]") {
+    CHECK(helix::extract_host_from_url("http://192.168.1.100:7125") == "192.168.1.100");
+    CHECK(helix::extract_host_from_url("https://printer.local/moonraker") == "printer.local");
+    CHECK(helix::extract_host_from_url("http://[::1]:7125") == "::1");
+    CHECK(helix::extract_host_from_url("ws://localhost:7125/websocket") == "localhost");
+    CHECK(helix::extract_host_from_url("ftp://printer.local").empty());
+    CHECK(helix::extract_host_from_url("").empty());
+}
+
+TEST_CASE("is_loopback_host names this machine's loopback only", "[host_identity]") {
+    CHECK(helix::is_loopback_host("localhost"));
+    CHECK(helix::is_loopback_host("LocalHost"));
+    CHECK(helix::is_loopback_host("127.0.0.1"));
+    CHECK(helix::is_loopback_host("::1"));
+    CHECK_FALSE(helix::is_loopback_host("192.168.1.5"));
+    CHECK_FALSE(helix::is_loopback_host("localhost.example.com"));
 }

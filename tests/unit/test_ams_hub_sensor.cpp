@@ -1,10 +1,10 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "test_helpers/afc_test_access.h"
 #include "ams_backend_afc.h"
 #include "ams_types.h"
 #include "moonraker_api.h"
+#include "test_helpers/afc_test_access.h"
 
 #include "../catch_amalgamated.hpp"
 
@@ -39,7 +39,7 @@ class HubSensorTestHelper : public AmsBackendAfc {
             slot.global_index = i;
             slot.status = SlotStatus::AVAILABLE;
             slot.mapped_tool = i;
-            slot.color_rgb = AMS_DEFAULT_SLOT_COLOR;
+            slot.color_rgb = kAmsDefaultSlotColor;
             unit.slots.push_back(slot);
         }
 
@@ -107,9 +107,7 @@ class HubSensorTestHelper : public AmsBackendAfc {
 };
 } // namespace helix
 
-// ============================================================================
 // AmsUnit defaults
-// ============================================================================
 
 TEST_CASE("AmsUnit hub sensor fields default to false", "[ams][hub_sensor]") {
     helix::AmsUnit unit;
@@ -117,11 +115,9 @@ TEST_CASE("AmsUnit hub sensor fields default to false", "[ams][hub_sensor]") {
     REQUIRE(unit.hub_sensor_triggered == false);
 }
 
-// ============================================================================
 // AFC per-unit hub sensor — single unit
-// ============================================================================
 
-TEST_CASE("AFC single-unit: parse_afc_hub stores per-hub state", "[ams][hub_sensor][afc]") {
+TEST_CASE("AFC single-unit: apply_hub stores per-hub state", "[ams][hub_sensor][afc]") {
     helix::HubSensorTestHelper helper;
     helper.initialize_test_lanes_with_slots(4);
     helper.set_discovered_hubs({"Turtle_1"});
@@ -167,9 +163,7 @@ TEST_CASE("AFC single-unit: hub sensor triggers OUTPUT segment", "[ams][hub_sens
     REQUIRE(helper.test_compute_filament_segment() == helix::PathSegment::OUTPUT);
 }
 
-// ============================================================================
 // AFC per-unit hub sensor — multi-unit
-// ============================================================================
 
 TEST_CASE("AFC multi-unit: per-unit hub sensor population after reorganize",
           "[ams][hub_sensor][afc]") {
@@ -259,9 +253,7 @@ TEST_CASE("AFC multi-unit: no hub triggered returns NONE", "[ams][hub_sensor][af
     REQUIRE(helper.test_compute_filament_segment() == helix::PathSegment::NONE);
 }
 
-// ============================================================================
 // AFC initialize_slots sets has_hub_sensor
-// ============================================================================
 
 TEST_CASE("AFC initialize_slots sets has_hub_sensor on unit", "[ams][hub_sensor][afc]") {
     helix::HubSensorTestHelper helper;

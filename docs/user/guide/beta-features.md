@@ -29,23 +29,17 @@ Beta features are always enabled when running with `--test`.
 
 ## Beta Feature List
 
-When beta features are enabled, the following appear in the UI with an orange "BETA" badge and left accent border:
+No feature needs beta features turned on right now.
 
-| Feature | Location | Description | Status |
-|---------|----------|-------------|--------|
-| **Dev Update Channel** | Settings > Updates | Adds **Dev** to the Update Channel selector, which otherwise offers Stable and Beta to everyone | Functional; needs `dev_url` set in `/var/lib/helixscreen/update_urls.json` (root-owned) |
-| **Tool Offsets** | Advanced panel, Controls panel | Automatically measure every tool's X/Y/Z position in one run, on a tool-changer printer | Functional; requires a tool changer with automatic offset calibration support |
-| **Belt Tension** | Advanced panel | Compare a CoreXY's two belt paths with a resonance sweep; re-test one path at a time after an adjustment and see the old curve as a faint line | Functional; requires a CoreXY with exactly one accelerometer and HelixScreen running on the printer's own computer. The verdict's thresholds are provisional |
-
-> **Graduated from beta:** the **Sound System**, PID Calibration, Input Shaper, the **Spool Wizard**, the **G-code Console**, **Probe Management**, **Z-Offset Calibration**, **Timelapse**, the **Macro Browser**, and **MPC Calibration** are now available to all users without enabling beta features. The **HelixPrint plugin** install/uninstall rows, the **Z Calibration** button, and **Multi-Printer Management** are likewise available to everyone.
+> **Graduated from beta:** the **Dev update channel**, the **Sound System**, PID Calibration, Input Shaper, the **Spool Wizard**, the **G-code Console**, **Probe Management**, **Z-Offset Calibration**, **Timelapse**, the **Macro Browser**, **MPC Calibration**, **Belt Tension**, **Pressure Advance Tuning** (with the print Tune overlay's PA row and saving pressure advance to Spoolman), **Tool Offsets**, **Pause at a Layer** and **Choosing Lanes to Dry** are available to all users without enabling beta features. The **HelixPrint plugin** install prompt and install/uninstall rows, the **Z Calibration** button, and **Multi-Printer Management** are likewise available to everyone.
 
 ---
 
-## ESP32-S3 Firmware (Alpha)
+## ESP32-S3 Firmware (Beta)
 
 Besides running on a printer's host computer (Linux, Raspberry Pi, Android), HelixScreen can be built as firmware that runs directly on ESP32-S3 display panels — the BTT K-Touch class of hardware.
 
-**Status: alpha.** This is an early, experimental port for developers and early testers. Expect rough edges, missing features, and instability: not for daily use. The Linux, Pi, and Android targets are unaffected and remain the production ones.
+**Status: beta.** This is the newest port, so expect rough edges and missing features. The Linux, Pi, and Android targets are unaffected.
 
 What works today:
 
@@ -53,7 +47,7 @@ What works today:
 - Live printer status and bed mesh over WiFi through Moonraker
 - WiFi setup on first boot: the panel broadcasts its own setup hotspot — join it from your phone to configure the network
 - Updating over USB that keeps your WiFi and settings. There are no over-the-air updates yet
-- Seven languages (English, German, French, Spanish, Russian, Portuguese, Italian); Chinese and Japanese need a font the panel has no room for
+- Eight languages (English, British English, German, French, Spanish, Russian, Portuguese, Italian); Chinese and Japanese need a font the panel has no room for
 - Printer pictures for the DIY and Klipper-converted machines an add-on panel usually drives (Voron, RatRig, Sovol SV08, Zero G and others); other printers show a generic picture
 - Notification history: tap the bell to see past alerts
 - Temperature graphs that start from the printer's recent history
@@ -66,18 +60,15 @@ Release builds (1.1 betas and newer) include a ready-to-flash firmware zip. Inst
 
 ## Update Channel Selection
 
-The channel selector in **Settings** → **About** offers **Stable** and **Beta** on
-every install. Enabling beta features adds a third entry:
+The channel selector in **Settings > Updates** offers three channels on every install:
 
-| Channel | Description | Needs beta features |
-|---------|-------------|---------------------|
-| **Stable** | Production releases (default) | No |
-| **Beta** | Pre-release builds for testing upcoming features | No |
-| **Dev** | Development builds — latest code, may be unstable | Yes |
+| Channel | Description |
+|---------|-------------|
+| **Stable** | Production releases (default) |
+| **Beta** | Pre-release builds for testing upcoming features |
+| **Dev** | Development builds: the latest code, and may be unstable |
 
 The update channel can also be set via `update.channel` in the config file (0=Stable, 1=Beta, 2=Dev).
-A stored Dev falls back to Stable while beta features are off; the stored value is
-kept, so turning beta back on restores Dev.
 
 ---
 

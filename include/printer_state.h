@@ -3,13 +3,17 @@
 
 #pragma once
 
-#include "ui_heater_config.h" // helix::HeaterType
-
 #include "app_macro_activity.h"
 #include "app_motion_activity.h"
 #include "async_lifetime_guard.h"
+#include "busy_episode_owner.h"
 #include "capability_overrides.h"
+#include "chamber_air_state.h"
+#include "core/subject.h"
 #include "hardware_validator.h"
+#include "heater_type.h" // helix::HeaterType
+#include "json_fwd.h"
+#include "klippy_state.h"
 #include "lvgl/lvgl.h"
 #include "print_start_phase.h"
 #include "printer_calibration_state.h"
@@ -37,12 +41,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#include "hv/json.hpp" // libhv's nlohmann json (via cpputil/)
 
 namespace helix {
 
@@ -66,27 +69,13 @@ enum class PrinterStatus {
 };
 
 /**
- * @brief Klipper firmware state (klippy_state from Moonraker)
- *
- * Represents the state of the Klipper firmware service, independent of
- * the Moonraker WebSocket connection. When klippy_state is not READY,
- * the printer cannot accept G-code commands even if Moonraker is connected.
- */
-enum class KlippyState {
-    READY = 0,    ///< Normal operation, printer ready for commands
-    STARTUP = 1,  ///< Klipper is starting up (during RESTART/FIRMWARE_RESTART)
-    SHUTDOWN = 2, ///< Emergency shutdown (M112)
-    ERROR = 3     ///< Klipper error state (check klippy.log)
-};
-
-/**
  * @brief Print job state (from Moonraker print_stats.state)
  *
  * Represents the state of the current print job as reported by Klipper/Moonraker.
  * This is the canonical enum for print job state throughout HelixScreen.
  *
- * @note Values are chosen to match the integer representation used internally
- *       by MoonrakerClientMock for backward compatibility.
+ * @note Values match the integer print_state_ that MoonrakerClientMock stores;
+ *       keep the two in sync.
  */
 enum class PrintJobState {
     STANDBY = 0,   ///< No active print, printer idle (Moonraker: "standby")
@@ -202,8 +191,8 @@ struct StatusFrame {
  *
  * params[1] is Klipper's eventtime. It is monotonic-clock derived, so it survives
  * a Klipper restart and only rewinds on a host reboot: a usable freshness key
- * within one connection. CACHED_SNAPSHOT_MARKER says the frame is a replay of an
- * earlier snapshot rather than current traffic; WHOLE_OBJECTS_MARKER says it is a
+ * within one connection. kCachedSnapshotMarker says the frame is a replay of an
+ * earlier snapshot rather than current traffic; kWholeObjectsMarker says it is a
  * subscription response rather than a delta.
  *
  * @return The frame, or nullopt for anything that is not a notify_status_update
@@ -262,10 +251,26 @@ class PrinterState {
     /**
      * @brief Deinitialize all subjects across all state components
      *
-     * Cascades to all 13 sub-component deinit_subjects() methods and
-     * then deinitializes PrinterState's own subjects.
+     * Cascades to every domain component's deinit_subjects() and then
+     * deinitializes PrinterState's own subjects.
      */
     void deinit_subjects();
+
+    /**
+     * @brief Forget the printer this state described
+     *
+     * Clears every plain (non-subject) member of PrinterState and its domains,
+     * which deinit_subjects() runs last: a printer switch rebuilds the UI on
+     * this same object before the next printer's discovery and type arrive.
+     * On a switch its subjects are down by then and it touches none; with them
+     * up (the test fixture between cases) the capability subjects return to
+     * the values init_subjects() seeds. capability_overrides_ is not cleared:
+     * the per-printer cache invalidator has already loaded the next printer's.
+     * The fan and extruder lists go with their subjects in deinit_subjects().
+     * The probe type override the printer's type gave ProbeSensorManager goes
+     * with the printer.
+     */
+    void clear_printer_data();
 
     /**
      * @brief Update state from raw status data
@@ -291,6 +296,17 @@ class PrinterState {
                             bool from_cached_snapshot = false,
                             std::optional<uint64_t> frame_epoch = std::nullopt,
                             bool whole_objects = false);
+
+    /**
+     * @brief Apply a webhooks-shaped klippy status ({state, state_message}), main thread only
+     *
+     * The one path from a reported Klipper state to the klippy subjects: status
+     * frames' webhooks object and a printer.info result both land here. Arguments
+     * as update_from_status().
+     */
+    void apply_klippy_status(const json& webhooks, double eventtime = 0.0,
+                             bool from_cached_snapshot = false,
+                             std::optional<uint64_t> frame_epoch = std::nullopt);
 
     //
     // Domain components. Each owns its subjects and the state behind them;
@@ -349,6 +365,13 @@ class PrinterState {
     helix::PrinterCompositeVisibilityState& composite_visibility_state() {
         return composite_visibility_state_;
     }
+    /// Live chamber air readings and subjects (include/chamber_air_state.h).
+    helix::ChamberAirState& chamber_air() {
+        return chamber_air_state_;
+    }
+    const helix::ChamberAirState& chamber_air() const {
+        return chamber_air_state_;
+    }
     const helix::PrinterCompositeVisibilityState& composite_visibility_state() const {
         return composite_visibility_state_;
     }
@@ -405,15 +428,16 @@ class PrinterState {
      * The per-domain tokens above are narrower — one component's subjects, or a
      * single dynamic subject. This one is flipped false at the top of
      * `deinit_subjects()`, before any component tears its subjects down, so it
-     * covers the whole tree: temperature, motion, fan, LED, print, capabilities,
-     * excluded objects, and PrinterState's own.
+     * covers the whole tree: every domain component's subjects (temperature,
+     * motion, fan, print, capabilities, excluded objects and the rest) and
+     * PrinterState's own.
      *
      * Any observer whose owner can outlive a `deinit_subjects()` cycle MUST pass
      * this (or a narrower token for the same subject) to `observe_*`. Panels held
      * in process-lifetime singletons are exactly that case: `deinit_subjects()`
-     * runs `lv_subject_deinit()`, which frees every observer node, and an
+     * resets every subject, which frees every observer node, and an
      * ObserverGuard that never learned the subject died then calls
-     * `lv_observer_remove()` on freed memory the next time it resets.
+     * `lv_observer_delete()` on freed memory the next time it resets.
      *
      * Prefer the narrower per-subject token where one exists (dynamic per-fan and
      * per-extruder subjects die independently of a full deinit); use this for the
@@ -450,7 +474,7 @@ class PrinterState {
      * @brief Set printer connection state (Moonraker WebSocket)
      *
      * Updates both printer_connection_state and printer_connection_message subjects.
-     * Called by main.cpp WebSocket callbacks.
+     * Called from MoonrakerManager's WebSocket connection callbacks.
      *
      * @param state 0=disconnected, 1=connecting, 2=connected, 3=reconnecting, 4=failed
      * @param message Status message ("Connecting...", "Ready", "Disconnected", etc.)
@@ -466,6 +490,21 @@ class PrinterState {
     /// not this host). For UI decision points; background code uses
     /// helix::is_moonraker_on_same_host() directly.
     bool is_moonraker_remote();
+
+    /// Locality verdict for the CURRENT connection: Unknown until its CONNECTED
+    /// edge calls set_moonraker_is_remote(), which sets Local or Remote. Unlike
+    /// is_moonraker_remote(), which reads 0 (local) before any verdict and
+    /// keeps the previous printer's value across a switch, this never reports
+    /// a verdict the current connection has not made. The value is current as
+    /// soon as the setter returns; the moonraker_locality subject follows
+    /// through the UI queue. Any thread.
+    helix::MoonrakerLocality moonraker_locality() const {
+        return static_cast<helix::MoonrakerLocality>(moonraker_locality_.load());
+    }
+
+    /// Back to Unknown. Called on every non-CONNECTED connection edge and on a
+    /// printer switch. Thread-safe; the subject write is deferred.
+    void clear_moonraker_locality();
 
     /**
      * @brief Set Klipper firmware state (thread-safe, async)
@@ -499,25 +538,45 @@ class PrinterState {
      * notify_klippy_* message) has set the state.
      *
      * @param state KlippyState enum value
+     * @param state_message The reason reported with it (printer.info's
+     *        state_message), applied with the state; empty leaves the message alone
      */
-    void set_klippy_state_if_unseeded(KlippyState state);
+    void set_klippy_state_if_unseeded(KlippyState state, const std::string& state_message = "");
 
     /**
      * @brief Update printer capability subjects from PrinterDiscovery
      *
      * Updates subjects that control visibility of pre-print option checkboxes.
      * Applies user-configured overrides from settings.json before updating subjects.
-     * Called by main.cpp after MoonrakerClient::discover_printer() completes.
+     * Called by the discovery sequence once printer discovery completes.
      *
-     * @param hardware PrinterDiscovery populated from printer.objects.list
+     * Main thread only.
+     *
+     * @param hardware The completed discovery pass; it becomes get_discovery()
      */
     void set_hardware(helix::PrinterDiscovery hardware);
+
+    /**
+     * @brief Set the build volume's extents from a later read of the [stepper_*] travel
+     *
+     * Main thread only. The firmware's discovery does not read the configfile, so this
+     * is where its build volume comes from; on desktop it restates what discovery read.
+     */
+    void apply_stepper_travel(const helix::StepperTravel& travel);
+
+    /**
+     * @brief Set the led capability override, save it, and republish printer_has_led
+     *
+     * Main thread only. The light controls LedController publishes follow
+     * separately (LedController::set_lights_disabled()).
+     */
+    void set_led_override(OverrideState state);
 
     /**
      * @brief Set Klipper software version from printer.info
      *
      * Updates klipper_version_ subject for Settings panel About section.
-     * Called by main.cpp after MoonrakerClient::discover_printer() completes.
+     * Called by the discovery sequence once printer discovery completes.
      *
      * @param version Version string (e.g., "v0.12.0-108-g2c7a9d58")
      */
@@ -527,7 +586,7 @@ class PrinterState {
      * @brief Set Moonraker software version from server.info
      *
      * Updates moonraker_version_ subject for Settings panel About section.
-     * Called by main.cpp after MoonrakerClient::discover_printer() completes.
+     * Called by the discovery sequence once printer discovery completes.
      *
      * @param version Version string (e.g., "v0.8.0-143-g2c7a9d58")
      */
@@ -537,7 +596,7 @@ class PrinterState {
      * @brief Set OS version from machine.system_info
      *
      * Updates os_version_ subject for Settings panel About section.
-     * Called after MoonrakerClient::discover_printer() completes.
+     * Called by the discovery sequence once printer discovery completes.
      *
      * @param version OS distribution name (e.g., "Forge-X 1.4.0")
      */
@@ -556,13 +615,16 @@ class PrinterState {
     }
 
     /**
-     * @brief Get cached hardware discovery result
+     * @brief The live hardware discovery of the connected printer
      *
-     * Provides access to the full list of heaters and sensors discovered
-     * during hardware enumeration. Used by the chamber assignment UI to
-     * populate dropdown options.
+     * The one main-thread copy of the discovery: IMoonrakerAPI::hardware() and the
+     * capability overrides read this same object. It is the last completed pass, replaced
+     * by set_hardware(); a pass's earlier objects-only stage goes to the subsystems as a
+     * parameter and never lands here. Empty after a printer switch until the next
+     * printer's discovery completes. Main thread only; a background thread takes a
+     * copy under the client's lock with IMoonrakerClient::hardware().
      *
-     * @return Reference to the cached PrinterDiscovery instance
+     * @return Reference to the live PrinterDiscovery
      */
     [[nodiscard]] const helix::PrinterDiscovery& get_discovery() const {
         return discovery_;
@@ -586,6 +648,11 @@ class PrinterState {
      */
     bool is_job_queue_available() const {
         return lv_subject_get_int(capabilities_state_.subject(Capability::HasJobQueue)) == 1;
+    }
+
+    /// Whether Moonraker lists its update_manager component. Any thread.
+    bool is_update_manager_available() const {
+        return lv_subject_get_int(capabilities_state_.subject(Capability::HasUpdateManager)) == 1;
     }
 
     /// True if at least one enabled webcam has been detected
@@ -621,6 +688,10 @@ class PrinterState {
      */
     void set_timelapse_default_enabled(bool enabled);
 
+    /// Record moonraker-timelapse's recording mode ("layermacro" or
+    /// "hyperlapse") as discovery read it. Any thread.
+    void set_timelapse_mode(const std::string& mode);
+
     /**
      * @brief Set HelixPrint plugin installation status
      *
@@ -633,6 +704,24 @@ class PrinterState {
      */
     void set_helix_plugin_installed(bool installed);
 
+    /// The plugin's link directory from its status (empty when not reported);
+    /// any thread.
+    void set_helix_plugin_link_dir(const std::string& dir);
+
+    /// The version the plugin reports (empty when it did not answer); any thread.
+    void set_helix_plugin_version(const std::string& version);
+
+    /// Whether the plugin answered with `enabled: False`; any thread.
+    void set_helix_plugin_disabled(bool disabled);
+
+    /// The plugin's `features` map (empty when it reported none); any thread.
+    void
+    set_helix_plugin_features(helix::PluginFeatureMap features,
+                              helix::FeatureAnnounce announce = helix::FeatureAnnounce::Always);
+
+    /// The plugin's last signal macro migration report, read from its `state`; any thread.
+    void set_signal_migration_report(helix::signal_macros::SignalMigrationReport report);
+
     /**
      * @brief Set how many PRINT OPTIONS rows the PRINT_START analysis adds
      *
@@ -641,6 +730,15 @@ class PrinterState {
      * plugin to deliver its skip. Main thread only.
      */
     void set_macro_option_count(size_t count);
+
+    /**
+     * @brief Set which of the printer's declared options the detail view leaves out
+     *
+     * A declared option can still draw no row: the heat soak option when
+     * PRINT_START soaks on its own, say. The PRINT OPTIONS card counts only the
+     * rows that render. Main thread only; apply set_macro_option_count() after.
+     */
+    void set_hidden_option_ids(std::set<std::string> ids);
 
     /// A `_HELIX_PREP` skip was set and never consumed (main thread only).
     [[nodiscard]] bool skip_pending() const {
@@ -714,18 +812,18 @@ class PrinterState {
     /**
      * @brief Like is_blocking_operation_active(), but attributes self-inflicted busy
      *
-     * Treats busy-ness attributable to the app's own recent jog activity (in
-     * flight, or acked within AppMotionActivity::GRACE_WINDOW) as NOT blocking.
+     * Treats a busy episode the app's own jog started (see BusyEpisodeOwner) as
+     * NOT blocking; motion sent into an episode someone else started is not.
      * Manual probe remains an absolute block. Guards for discretionary gcode use
      * THIS predicate so back-to-back jogs don't self-block — idle_timeout reports
-     * "Printing" during any move, including our own jog (spec 2026-07-15).
+     * "Printing" during any move, including our own jog.
      *
      * @return true if a blocking non-print operation NOT caused by the app is active
      */
     bool is_external_blocking_operation_active();
 
-    /// App-initiated motion (jog) activity tracker; Task 3 stamps it from the
-    /// motion API so is_external_blocking_operation_active() can subtract self-busy.
+    /// App-initiated motion (jog) activity tracker; the motion API stamps it
+    /// so is_external_blocking_operation_active() can subtract self-busy.
     helix::AppMotionActivity& app_motion_activity() {
         return app_motion_activity_;
     }
@@ -745,16 +843,36 @@ class PrinterState {
         return app_macro_activity_;
     }
 
+    /// Every user command execute_gcode sends, discretionary fan/temp/LED
+    /// included. Consulted ONLY by the busy-queue toast, through
+    /// is_busy_episode_app_initiated(); the blocking-op predicates never read
+    /// it, so a light tap cannot let a jog through during an external op.
+    helix::BusyEpisodeOwner& app_command_episode() {
+        return app_command_episode_;
+    }
+
+    /**
+     * @brief Whether the current idle_timeout busy episode began with the user's own command
+     *
+     * Any gcode reads "Printing" while it runs, so a burst of light taps can
+     * hold a settled busy episode up on an idle printer. Toast attribution only.
+     */
+    bool is_busy_episode_app_initiated();
+
     /**
      * @brief Get the configured (saved) z-offset in microns
      *
-     * Returns the printer's saved z-offset value before calibration started.
-     * For probe printers: reads probe z_offset from ProbeSensorManager.
-     * For endstop printers: reads stepper_z position_endstop from config.
+     * Returns the printer's saved z-offset value before calibration started:
+     * the probe's z_offset where z_offset_reference_is_probe(), otherwise
+     * stepper_z's position_endstop from config.
      *
      * @return Z-offset in microns (e.g., -1500 for -1.500mm)
      */
     int get_configured_z_offset_microns();
+
+    /// The saved Z offset is the probe's z_offset: a probe, and a strategy that
+    /// does not save to stepper_z's position_endstop.
+    bool z_offset_reference_is_probe();
 
     // ========================================================================
     // PRINTER TYPE
@@ -794,6 +912,18 @@ class PrinterState {
     void set_z_offset_external_persistence_internal(const std::string& provider_name);
     void clear_z_offset_external_persistence_internal();
 
+    /**
+     * @brief Record whether stepper_z reports a numeric position_endstop
+     *
+     * set_hardware() takes it from the discovery snapshot; this is the path for
+     * a configfile read that lands after it (the safety-limits fetch), and it
+     * re-resolves the calibration strategy when the answer changes.
+     * Thread-safe: defers to the main thread.
+     */
+    void set_z_position_endstop_known(bool numeric);
+    /// Main-thread body; tests reach it directly.
+    void set_z_position_endstop_known_internal(bool numeric);
+
     // ========================================================================
     // MULTI-PRINTER SUBJECTS
     // ========================================================================
@@ -818,7 +948,7 @@ class PrinterState {
     void set_active_printer_name(const std::string& name);
 
   private:
-    void unregister_static_deinit();
+    void unregister_registry_callbacks();
 
     /// RAII manager for automatic subject cleanup - deinits all subjects on destruction
     SubjectManager subjects_;
@@ -851,14 +981,19 @@ class PrinterState {
     /// only — never consulted by the blocking-op predicates (see accessor).
     helix::AppMacroActivity app_macro_activity_;
 
+    /// User-command sends for busy-TOAST attribution only (see accessor).
+    helix::BusyEpisodeOwner app_command_episode_;
+
     /// Hardware validation state component (issue counts, severity, status text)
     helix::PrinterHardwareValidationState hardware_validation_state_;
 
     /// Composite visibility state component (has_any_preprint_options aggregate)
     helix::PrinterCompositeVisibilityState composite_visibility_state_;
+    helix::ChamberAirState chamber_air_state_;
 
     /// Network state component (connection, klippy, nav buttons)
     helix::PrinterNetworkState network_state_;
+    std::atomic<int> moonraker_locality_{static_cast<int>(helix::MoonrakerLocality::Unknown)};
 
     /// Versions state component (klipper and moonraker version strings)
     helix::PrinterVersionsState versions_state_;
@@ -870,7 +1005,7 @@ class PrinterState {
     helix::PrinterProfileState profile_state_;
 
     // Multi-printer subjects (owned directly by PrinterState)
-    lv_subject_t active_printer_name_{};
+    helix::Subject active_printer_name_{};
     char active_printer_name_buf_[128];
 
     // Initialization guard to prevent multiple subject initializations
@@ -902,7 +1037,8 @@ class PrinterState {
 
     /// Auto-detected bed_moves value from kinematics (before user override)
     bool auto_detected_bed_moves_ = false;
-    size_t macro_option_count_ = 0; ///< See set_macro_option_count()
+    size_t macro_option_count_ = 0;           ///< See set_macro_option_count()
+    std::set<std::string> hidden_option_ids_; ///< See set_hidden_option_ids()
 
     /// Klipper pause_resume.is_paused: true when the print is paused via PAUSE gcode
     bool is_paused_ = false;
@@ -915,7 +1051,6 @@ class PrinterState {
     // through async_lifetime_.defer(), ensuring thread safety.
 
     friend class PrinterStateTestAccess;
-    friend class PrinterTemperatureStateTestAccess;
 
     void set_klipper_version_internal(const std::string& version);
     void set_moonraker_version_internal(const std::string& version);
@@ -932,7 +1067,7 @@ class PrinterState {
 
     /// Main-thread half of set_klippy_state_if_unseeded(): re-checks the guard in
     /// the same serialized order as the webhooks parse, then applies.
-    void set_klippy_state_if_unseeded_internal(KlippyState state);
+    void set_klippy_state_if_unseeded_internal(KlippyState state, const std::string& state_message);
 
     /**
      * @brief Synthesize runtime-dependent options (timelapse, etc.) into the

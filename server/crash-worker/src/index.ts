@@ -21,14 +21,16 @@
 //   ADMIN_API_KEY           - Admin API key for retrieving debug bundles
 //   RESEND_API_KEY          - Resend API key for email notifications
 
+import { getInstallationToken } from "../../shared/github";
+import { escapeHtml, sendEmail } from "../../shared/email";
 import {
-  getInstallationToken,
   crashFingerprint,
   findExistingIssue,
   addDuplicateComment,
   isKnownRelease,
 } from "./github-app";
-import { resolveBacktrace } from "./symbol-resolver";
+import { appShareOfMemory, isAppOom, oomKill, oomKillSummary, oomPlatform } from "./oom-kill";
+import { resolveBacktrace, symbolMapName } from "./symbol-resolver";
 import type { CrashReport, ResolvedBacktrace } from "./symbol-resolver";
 
 /** Worker environment bindings. */
@@ -85,16 +87,6 @@ interface BundleListEntry {
     klipper_version: string;
     user_note: string;
   };
-}
-
-/** Escape HTML special characters to prevent XSS in email templates. */
-function escapeHtml(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 export default {
@@ -242,7 +234,7 @@ export function isVersionShapeValid(version: string): boolean {
  * Every platform key a HelixScreen build can report.
  *
  * This mirrors the return values of UpdateChecker::get_platform_key() in
- * src/system/update_checker.cpp, plus the retired keys below, which stay for
+ * src/update/update_checker.cpp, plus the retired keys below, which stay for
  * as long as old binaries exist in the field: a deployed binary keeps sending
  * its compile-time key forever, and the worker refusing it silently drops
  * that platform's crash reports. Removing a retired key is a fleet decision
@@ -257,7 +249,8 @@ export function isVersionShapeValid(version: string): boolean {
 const KNOWN_PLATFORMS = new Set([
   // Current keys (get_platform_key()).
   "ad5m",
-  "cc1",
+  "android",
+  "armv7",
   "esp32",
   "k2",
   "mips",
@@ -265,9 +258,11 @@ const KNOWN_PLATFORMS = new Set([
   "pi32",
   "snapmaker-u1",
   "x86",
+  "x86-desktop",
   // Retired keys, accepted while pre-unify binaries remain deployed.
   "k1", // k1 -> mips (unified MIPS package); k1-series builds report it
   "ad5x", // ad5x -> mips (unified MIPS package); AD5X builds report it
+  "cc1", // cc1 -> armv7 (unified armv7 binary); Centauri Carbon builds report it
 ]);
 
 export function isKnownPlatform(platform: string): boolean {
@@ -285,6 +280,16 @@ function titleField(value: string): string {
  * {@link isVersionShapeValid}.
  */
 export function crashIssueTitle(report: CrashReport): string {
+  const kill = oomKill(report);
+  if (kill) {
+    // Every field in the summary and the platform passed a shape check, and
+    // app_version passed isVersionShapeValid().
+    if (isAppOom(kill)) {
+      const pct = Math.round(100 * (appShareOfMemory(kill) ?? 0));
+      return `HelixScreen used ${pct}% of memory: ${oomKillSummary(kill)} in v${report.app_version} on ${oomPlatform(report)}`;
+    }
+    return `${oomKillSummary(kill)} on ${oomPlatform(report)}`;
+  }
   const signal = titleField(report.signal_name || `SIG${report.signal}`);
   const version = titleField(report.app_version || "unknown");
 
@@ -388,20 +393,12 @@ export function mdEscape(s: string): string {
 }
 
 /**
- * Map lv_event_code_t values to their symbolic names so crash issues show
- * "code=42 (DELETE)" instead of a bare integer. Unknown codes fall through to "".
- *
- * The table is GENERATED from lib/lvgl/src/misc/lv_event.h by
- * scripts/gen_lvgl_event_codes.py -- do not edit it by hand. It was
- * hand-maintained until LVGL 9.5 inserted four codes mid-enum; 58 of 63 entries
- * went stale and a DELETE crash was filed as SCREEN_UNLOAD_START, which pointed
- * triage away from the teardown bug the label would have named. quality-checks.sh
- * now fails on drift; `make regen-lvgl-event-codes` repairs it.
+ * lv_event_code_t names for crashes from builds on LVGL 9.5, i.e. reports that carry no
+ * lvgl_version (only 9.6 builds record it). Frozen: it is v9.5.0's enum with the four
+ * SYNC codes lvgl_display_sync_cb.patch inserted, which every 9.5-based release ships.
+ * A patch that changes the enum on a 9.5 maintenance branch must change this table too.
  */
-export function lvglEventCodeName(code: number | undefined): string {
-  if (code == null) return "";
-  const names: Record<number, string> = {
-  /* BEGIN GENERATED lv_event_code_t (scripts/gen_lvgl_event_codes.py) */
+const LVGL_9_5_EVENT_NAMES: Record<number, string> = {
      0: "ALL",
      1: "PRESSED",
      2: "PRESSING",
@@ -476,14 +473,123 @@ export function lvglEventCodeName(code: number | undefined): string {
     71: "VSYNC",
     72: "VSYNC_REQUEST",
     73: "TRANSLATION_LANGUAGE_CHANGED",
-  /* END GENERATED lv_event_code_t */
-  };
+};
+
+/**
+ * Pick the lv_event_code_t table for the LVGL a report's binary was built on. The device
+ * sends "<major>.<minor>" as lvgl_version; a report without it comes from a 9.5 build.
+ */
+function eventNamesFor(lvglVersion: string | undefined): Record<number, string> {
+  const m = /^(\d+)\.(\d+)/.exec(lvglVersion ?? "");
+  if (!m) return LVGL_9_5_EVENT_NAMES;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 9 || (major === 9 && minor >= 6) ? CURRENT_LVGL_EVENT_NAMES : LVGL_9_5_EVENT_NAMES;
+}
+
+/**
+ * Map an lv_event_code_t value to its symbolic name so crash issues show
+ * "code=48 (DELETE)" instead of a bare integer. Unknown codes fall through to "".
+ */
+export function lvglEventCodeName(code: number | undefined, lvglVersion?: string): string {
+  if (code == null) return "";
   // The device records e->code raw, and a preprocess dispatch carries
   // LV_EVENT_PREPROCESS (0x8000) in it. Mask it exactly the way
-  // lv_event_get_code() does (lib/lvgl/src/misc/lv_event.c:386) so those
+  // lv_event_get_code() does (lib/lvgl/src/misc/lv_event.c#lv_event_get_code) so those
   // resolve instead of falling through to "".
-  return names[code & ~0x8000] || "";
+  return eventNamesFor(lvglVersion)[code & ~0x8000] || "";
 }
+
+/**
+ * lv_event_code_t names for the LVGL in lib/lvgl, GENERATED from its lv_event.h by
+ * scripts/gen_lvgl_event_codes.py -- do not edit by hand. quality-checks.sh fails on
+ * drift; `make regen-lvgl-event-codes` repairs it.
+ */
+const CURRENT_LVGL_EVENT_NAMES: Record<number, string> = {
+  /* BEGIN GENERATED lv_event_code_t (scripts/gen_lvgl_event_codes.py) */
+        0: "ALL",
+        1: "PRESSED",
+        2: "PRESSING",
+        3: "PRESS_LOST",
+        4: "SHORT_CLICKED",
+        5: "SINGLE_CLICKED",
+        6: "DOUBLE_CLICKED",
+        7: "TRIPLE_CLICKED",
+        8: "LONG_PRESSED",
+        9: "LONG_PRESSED_REPEAT",
+       10: "CLICKED",
+       11: "RELEASED",
+       12: "SCROLL_BEGIN",
+       13: "SCROLL_THROW_BEGIN",
+       14: "SCROLL_END",
+       15: "SCROLL",
+       16: "GESTURE",
+       17: "GESTURE_UP",
+       18: "GESTURE_DOWN",
+       19: "GESTURE_LEFT",
+       20: "GESTURE_RIGHT",
+       21: "KEY",
+       22: "ROTARY",
+       23: "FOCUSED",
+       24: "DEFOCUSED",
+       25: "LEAVE",
+       26: "HIT_TEST",
+       27: "INDEV_RESET",
+       28: "HOVER_OVER",
+       29: "HOVER_LEAVE",
+       30: "COVER_CHECK",
+       31: "REFR_EXT_DRAW_SIZE",
+       32: "DRAW_MAIN_BEGIN",
+       33: "DRAW_MAIN",
+       34: "DRAW_MAIN_END",
+       35: "DRAW_POST_BEGIN",
+       36: "DRAW_POST",
+       37: "DRAW_POST_END",
+       38: "DRAW_TASK_ADDED",
+       39: "VALUE_CHANGED",
+       40: "INSERT",
+       41: "REFRESH",
+       42: "READY",
+       43: "CANCEL",
+       44: "STATE_CHANGED",
+       45: "CHECKED",
+       46: "UNCHECKED",
+       47: "CREATE",
+       48: "DELETE",
+       49: "CHILD_CHANGED",
+       50: "CHILD_CREATED",
+       51: "CHILD_DELETED",
+       52: "SCREEN_UNLOAD_START",
+       53: "SCREEN_LOAD_START",
+       54: "SCREEN_LOADED",
+       55: "SCREEN_UNLOADED",
+       56: "SIZE_CHANGED",
+       57: "STYLE_CHANGED",
+       58: "LAYOUT_CHANGED",
+       59: "GET_SELF_SIZE",
+       60: "INVALIDATE_AREA",
+       61: "RESOLUTION_CHANGED",
+       62: "COLOR_FORMAT_CHANGED",
+       63: "REFR_REQUEST",
+       64: "REFR_START",
+       65: "REFR_READY",
+       66: "RENDER_START",
+       67: "RENDER_READY",
+       68: "FLUSH_START",
+       69: "FLUSH_FINISH",
+       70: "FLUSH_WAIT_START",
+       71: "FLUSH_WAIT_FINISH",
+       72: "SYNC_START",
+       73: "SYNC_FINISH",
+       74: "SYNC_WAIT_START",
+       75: "SYNC_WAIT_FINISH",
+       76: "UPDATE_LAYOUT_COMPLETED",
+       77: "VSYNC",
+       78: "VSYNC_REQUEST",
+       79: "TRANSLATION_LANGUAGE_CHANGED",
+    32767: "LAST_CUSTOM",
+  /* END GENERATED lv_event_code_t */
+};
 
 /**
  * Format the crash report into a structured markdown issue body.
@@ -502,6 +608,18 @@ export function formatIssueBody(r: CrashReport, fingerprint: string, resolved: R
 | **Timestamp** | ${timestamp} |
 `;
 
+  const kill = oomKill(r);
+  if (kill) {
+    md += `| **Cause** | ${oomKillSummary(kill)} |\n`;
+    if (kill.peakRssKb !== undefined && kill.memTotalKb) {
+      const share = ((100 * kill.peakRssKb) / kill.memTotalKb).toFixed(1);
+      md += `| **Peak RSS** | ${kill.peakRssKb} kB of ${kill.memTotalKb} kB (${share}%) |\n`;
+    }
+    if (kill.memAvailableKb !== undefined) {
+      md += `| **Available after the kill** | ${kill.memAvailableKb} kB |\n`;
+    }
+  }
+
   // Fault info (Phase 2)
   if (r.fault_code_name && r.fault_addr) {
     md += `| **Fault** | ${mdEscape(r.fault_code_name)} at ${mdEscape(r.fault_addr)} |\n`;
@@ -511,13 +629,17 @@ export function formatIssueBody(r: CrashReport, fingerprint: string, resolved: R
     md += `| **Exception** | ${mdEscape(r.exception)} |\n`;
   }
 
+  if (typeof r.thread === "string" && r.thread) {
+    md += `| **Thread** | \`${mdEscape(r.thread)}\` |\n`;
+  }
+
   if (r.queue_callback) {
     md += `| **Queue Callback** | \`${mdEscape(r.queue_callback)}\` |\n`;
   }
 
   // LVGL event under dispatch at crash time (set by event_send_core hook).
   if (r.event_target) {
-    const codeName = lvglEventCodeName(r.event_code);
+    const codeName = lvglEventCodeName(r.event_code, r.lvgl_version);
     const codePart = r.event_code != null ? ` code=${r.event_code}${codeName ? ` (${codeName})` : ""}` : "";
     const origPart = r.event_original_target && r.event_original_target !== r.event_target
       ? ` original=\`${mdEscape(r.event_original_target)}\``
@@ -629,7 +751,7 @@ export function formatIssueBody(r: CrashReport, fingerprint: string, resolved: R
             : `load_base: ${resolved.loadBase}`
         );
       }
-      parts.push(`symbol file: v${r.app_version}/${r.platform || r.app_platform}.sym`);
+      parts.push(`symbol file: v${r.app_version}/${symbolMapName(r)}.sym`);
       if (r.bt_source === "stack_scan") {
         parts.push("frames below crash_signal_handler are stack-scanned, not live (may be stale)");
       }
@@ -638,7 +760,7 @@ export function formatIssueBody(r: CrashReport, fingerprint: string, resolved: R
       // Unresolved: raw addresses in code block (original format)
       md += `\`\`\`\n${r.backtrace.join("\n")}\n\`\`\`\n`;
       if (resolved?.symbolFileFound === false) {
-        md += `\n<sub>No symbol file found for v${r.app_version}/${r.platform || r.app_platform || "unknown"}</sub>\n`;
+        md += `\n<sub>No symbol file found for v${r.app_version}/${symbolMapName(r) ?? "unknown"}</sub>\n`;
       }
     }
   }
@@ -991,19 +1113,7 @@ Time: ${metadata.timestamp}${metadata.user_note ? `\nUser Note: ${metadata.user_
 
 Retrieve: curl --compressed -H "X-Admin-Key: $HELIX_ADMIN_KEY" https://crash.helixscreen.org/v1/debug-bundle/${shareCode}`;
 
-  const response = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.RESEND_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ from, to: [to], subject, html, text }),
-  });
-
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`Resend API ${response.status}: ${err}`);
-  }
+  await sendEmail({ apiKey: env.RESEND_API_KEY, from, to }, { subject, html, text });
 }
 
 /**

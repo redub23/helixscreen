@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -45,6 +46,12 @@ struct GcodeFooterSummary {
     /// True when a per-tool `filament used [g]` vector was seen. Without it
     /// the used-tool question is unanswered (NOT "no tools used").
     bool has_usage_line = false;
+
+    /// Outer wall speed the slicer asked for, mm/s: Orca and Bambu
+    /// `outer_wall_speed`, PrusaSlicer `external_perimeter_speed` (a percentage
+    /// of `perimeter_speed` resolved). nullopt when absent, zero (the slicer's
+    /// "auto") or unresolvable.
+    std::optional<float> outer_wall_speed_mm_s;
 
     /// True when the summary's used-tool set can be trusted as the final
     /// answer for this file. Requires a usage line that named at least one
@@ -97,17 +104,17 @@ struct GcodeFooterSummary {
 
 /// Smallest suffix range worth asking for — a request this small costs the
 /// same round-trip as a larger one, so never undercut it.
-inline constexpr size_t GCODE_TAIL_WINDOW_MIN = 16u * 1024u;
+inline constexpr size_t kGcodeTailWindowMin = 16u * 1024u;
 
 /// Window used when the footer offset is unknown. The footer of a real
 /// Orca-family file measured 24.5 KB, so a 20 KB guess misses it; 64 KB
 /// clears every sample we have while staying trivial to transfer.
-inline constexpr size_t GCODE_TAIL_WINDOW_DEFAULT = 64u * 1024u;
+inline constexpr size_t kGcodeTailWindowDefault = 64u * 1024u;
 
 /// Hard ceiling. A footer larger than this is not a footer — some slicer
 /// wrote its whole config twice — and the full-file scan is the better answer
 /// than an ever-growing range request.
-inline constexpr size_t GCODE_TAIL_WINDOW_MAX = 512u * 1024u;
+inline constexpr size_t kGcodeTailWindowMax = 512u * 1024u;
 
 /**
  * @brief Choose how many trailing bytes to request for a footer read.
@@ -115,12 +122,12 @@ inline constexpr size_t GCODE_TAIL_WINDOW_MAX = 512u * 1024u;
  * Moonraker's metadata reports `gcode_end_byte`, the offset of the last move
  * (`; EXECUTABLE_BLOCK_END` sits exactly there on Orca-family output), so
  * `size - gcode_end_byte` is the footer's exact length. Clamped to
- * [GCODE_TAIL_WINDOW_MIN, GCODE_TAIL_WINDOW_MAX] and never larger than the
+ * [kGcodeTailWindowMin, kGcodeTailWindowMax] and never larger than the
  * file itself.
  *
  * @param file_size Total file size in bytes; 0 when unknown.
  * @param gcode_end_byte Offset where the G-code body ends; 0 when unknown or
- *        not reported (then GCODE_TAIL_WINDOW_DEFAULT is used).
+ *        not reported (then kGcodeTailWindowDefault is used).
  * @return Byte count to request. Always nonzero — a zero-length suffix range
  *         is not expressible and download_file_tail() rejects it.
  */
@@ -159,13 +166,14 @@ inline constexpr size_t GCODE_TAIL_WINDOW_MAX = 512u * 1024u;
  * arrived, and every tool rendered the neutral stand-in color.
  */
 struct FooterReadNeed {
-    bool tools = false;   ///< tools_used is still unknown for this file
-    bool palette = false; ///< no per-tool colors from metadata or an earlier read
-    bool grams = false;   ///< no per-tool grams (the per-lane weight check has no opinion)
+    bool tools = false;      ///< tools_used is still unknown for this file
+    bool palette = false;    ///< no per-tool colors from metadata or an earlier read
+    bool grams = false;      ///< no per-tool grams (the per-lane weight check has no opinion)
+    bool wall_speed = false; ///< a saved motor ripple sweep wants the outer wall speed
 
     /// True when a footer read is worth issuing at all.
     [[nodiscard]] bool any() const {
-        return tools || palette || grams;
+        return tools || palette || grams || wall_speed;
     }
 
     /// True when falling back to a whole-file scan is justified if the footer
@@ -189,8 +197,29 @@ struct FooterReadNeed {
  * @param have_grams    Per-tool grams are already in hand.
  */
 [[nodiscard]] inline FooterReadNeed footer_read_need(bool tools_known, bool have_palette,
-                                                     bool have_grams) {
-    return FooterReadNeed{!tools_known, !have_palette, !have_grams};
+                                                     bool have_grams,
+                                                     bool want_wall_speed = false) {
+    return FooterReadNeed{!tools_known, !have_palette, !have_grams, want_wall_speed};
+}
+
+/**
+ * @brief Take from a footer what the file's other sources left unknown.
+ *
+ * The footer's colours fill @p colors only when no palette is known, and its
+ * grams fill @p grams only when none are: an earlier source always wins.
+ *
+ * @return True when colours arrived.
+ */
+inline bool backfill_from_footer(const GcodeFooterSummary& summary,
+                                 std::vector<std::string>& colors, std::vector<double>& grams) {
+    if (grams.empty()) {
+        grams = summary.grams_per_tool;
+    }
+    if (!colors.empty() || summary.colours.empty()) {
+        return false;
+    }
+    colors = summary.colours;
+    return true;
 }
 
 } // namespace helix::gcode

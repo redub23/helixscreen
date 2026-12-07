@@ -21,9 +21,9 @@
 namespace helix {
 
 namespace {
-constexpr uint32_t PERSIST_INTERVAL_MS = 60'000;
-constexpr float DELTA_WRITE_THRESHOLD_G = 0.05f;
-constexpr float REBASELINE_THRESHOLD_G = 0.5f;
+constexpr uint32_t kPersistIntervalMs = 60'000;
+constexpr float kDeltaWriteThresholdG = 0.05f;
+constexpr float kRebaselineThresholdG = 0.5f;
 
 // Neither SlotInfo nor the external spool carries a diameter, so every spool is
 // metered at the diameter the printer's extruder is configured for.
@@ -42,7 +42,7 @@ void file_metered_weight(float remaining_weight_g, float total_weight_g) {
     if (total_weight_g >= 0.0F) {
         metered.total_weight_g = total_weight_g;
     }
-    helix::ams::ingest(helix::ams::BYPASS_LANE_ID, metered);
+    helix::ams::ingest(helix::ams::kBypassLaneId, metered);
 }
 } // namespace
 
@@ -55,7 +55,7 @@ bool ExternalSpoolSink::is_trackable() const {
 }
 
 uint32_t ExternalSpoolSink::persist_interval_ms() const {
-    return persist_interval_override_ms_ ? persist_interval_override_ms_ : PERSIST_INTERVAL_MS;
+    return persist_interval_override_ms_ ? persist_interval_override_ms_ : kPersistIntervalMs;
 }
 
 void ExternalSpoolSink::snapshot(float filament_used_mm) {
@@ -93,6 +93,7 @@ void ExternalSpoolSink::snapshot(float filament_used_mm) {
     snapshot_mm_ = filament_used_mm;
     snapshot_weight_g_ = info.remaining_weight_g;
     last_written_weight_g_ = info.remaining_weight_g;
+    last_persisted_weight_g_ = info.remaining_weight_g;
     last_persist_tick_ms_ = lv_tick_get();
     active_ = true;
     spdlog::info("[ConsumptionSink:external] Snapshot: material={}, density={} g/cm3, "
@@ -121,12 +122,12 @@ void ExternalSpoolSink::apply_delta(float filament_used_mm) {
         return;
     }
 
-    // External-write detection: someone other than us updated remaining_weight_g.
-    // Treat as authoritative and rebase our snapshot from it.
-    if (std::abs(info.remaining_weight_g - last_written_weight_g_) > REBASELINE_THRESHOLD_G) {
+    // External-write detection: the record moved away from what this sink last
+    // wrote to it (a user edit, another client). Treat it as authoritative.
+    if (std::abs(info.remaining_weight_g - last_persisted_weight_g_) > kRebaselineThresholdG) {
         spdlog::info("[ConsumptionSink:external] External write detected (was {} g, now "
                      "{} g); rebaselining",
-                     last_written_weight_g_, info.remaining_weight_g);
+                     last_persisted_weight_g_, info.remaining_weight_g);
         rebaseline(filament_used_mm);
         return;
     }
@@ -135,8 +136,7 @@ void ExternalSpoolSink::apply_delta(float filament_used_mm) {
     if (consumed_mm < 0.0f) {
         // filament_used was reset under us (e.g. new print). Rebase.
         snapshot_mm_ = filament_used_mm;
-        snapshot_weight_g_ = info.remaining_weight_g;
-        last_written_weight_g_ = info.remaining_weight_g;
+        snapshot_weight_g_ = last_written_weight_g_;
         return;
     }
 
@@ -147,31 +147,36 @@ void ExternalSpoolSink::apply_delta(float filament_used_mm) {
     }
 
     // Avoid noise writes for sub-gram changes the UI can't show anyway.
-    if (std::abs(new_remaining_g - info.remaining_weight_g) < DELTA_WRITE_THRESHOLD_G) {
+    if (std::abs(new_remaining_g - last_written_weight_g_) < kDeltaWriteThresholdG) {
         return;
     }
 
-    info.remaining_weight_g = new_remaining_g;
-    AmsState::instance().set_external_spool_info_in_memory(info);
     file_metered_weight(new_remaining_g, info.total_weight_g);
-
-    // Throttled disk persist (crash-safety).
-    if (lv_tick_elaps(last_persist_tick_ms_) >= persist_interval_ms()) {
-        AmsState::instance().set_external_spool_info(info);
-        last_persist_tick_ms_ = lv_tick_get();
-    }
+    AmsState::instance().refresh_external_spool();
     last_written_weight_g_ = new_remaining_g;
+
+    // Throttled write of the bypass record (crash-safety).
+    if (lv_tick_elaps(last_persist_tick_ms_) >= persist_interval_ms()) {
+        persist(info);
+    }
+}
+
+void ExternalSpoolSink::persist(SlotInfo info) {
+    info.remaining_weight_g = last_written_weight_g_;
+    AmsState::instance().set_external_spool_info(info);
+    last_persisted_weight_g_ = last_written_weight_g_;
+    last_persist_tick_ms_ = lv_tick_get();
 }
 
 void ExternalSpoolSink::flush() {
     auto info_opt = AmsState::instance().raw_external_spool_info();
-    if (!info_opt.has_value()) {
+    if (!info_opt.has_value() || !active_) {
         return;
     }
-    // Full write updates settings.json via SettingsManager and re-fires the subject.
-    AmsState::instance().set_external_spool_info(*info_opt);
-    last_written_weight_g_ = info_opt->remaining_weight_g;
-    last_persist_tick_ms_ = lv_tick_get();
+    if (std::abs(last_written_weight_g_ - last_persisted_weight_g_) < kDeltaWriteThresholdG) {
+        return;
+    }
+    persist(*info_opt);
 }
 
 void ExternalSpoolSink::rebaseline(float filament_used_mm) {
@@ -183,7 +188,8 @@ void ExternalSpoolSink::rebaseline(float filament_used_mm) {
     snapshot_mm_ = filament_used_mm;
     snapshot_weight_g_ = info_opt->remaining_weight_g;
     last_written_weight_g_ = info_opt->remaining_weight_g;
-    // The external number is now the meter's baseline, so the lane's Metered
+    last_persisted_weight_g_ = info_opt->remaining_weight_g;
+    // The record's number is now the meter's baseline, so the lane's Metered
     // record must say so - otherwise resolve() keeps showing the count the
     // external write just replaced.
     file_metered_weight(info_opt->remaining_weight_g, info_opt->total_weight_g);
@@ -206,11 +212,15 @@ bool AmsSlotSink::is_trackable() const {
 }
 
 uint32_t AmsSlotSink::persist_interval_ms() const {
-    return persist_interval_override_ms_ ? persist_interval_override_ms_ : PERSIST_INTERVAL_MS;
+    return persist_interval_override_ms_ ? persist_interval_override_ms_ : kPersistIntervalMs;
+}
+
+AmsBackend* AmsSlotSink::backend() const {
+    return backend_index_ == 0 ? AmsState::instance().get_backend() : nullptr;
 }
 
 std::optional<SlotInfo> AmsSlotSink::current_info() const {
-    AmsBackend* backend = AmsState::instance().get_backend(backend_index_);
+    AmsBackend* backend = this->backend();
     if (!backend) {
         return std::nullopt;
     }
@@ -219,7 +229,7 @@ std::optional<SlotInfo> AmsSlotSink::current_info() const {
 
 void AmsSlotSink::snapshot(float filament_used_mm) {
     active_ = false;
-    AmsBackend* backend = AmsState::instance().get_backend(backend_index_);
+    AmsBackend* backend = this->backend();
     if (!backend) {
         spdlog::debug("[ConsumptionSink:{}] Backend not registered; skipping", name_);
         return;
@@ -255,6 +265,7 @@ void AmsSlotSink::snapshot(float filament_used_mm) {
     snapshot_mm_ = filament_used_mm;
     snapshot_weight_g_ = info.remaining_weight_g;
     last_written_weight_g_ = info.remaining_weight_g;
+    last_persisted_weight_g_ = info.remaining_weight_g;
     last_persist_tick_ms_ = lv_tick_get();
     active_ = true;
     spdlog::info("[ConsumptionSink:{}] Snapshot: material={}, density={} "
@@ -266,7 +277,7 @@ void AmsSlotSink::apply_delta(float filament_used_mm) {
     if (!active_) {
         return;
     }
-    AmsBackend* backend = AmsState::instance().get_backend(backend_index_);
+    AmsBackend* backend = this->backend();
     if (!backend) {
         active_ = false;
         return;
@@ -293,7 +304,7 @@ void AmsSlotSink::apply_delta(float filament_used_mm) {
     // External-write detection: someone other than us changed
     // remaining_weight_g between ticks (user edit, Spoolman poll that didn't
     // also set spoolman_id, etc.). Rebase from their value.
-    if (std::abs(info.remaining_weight_g - last_written_weight_g_) > REBASELINE_THRESHOLD_G) {
+    if (std::abs(info.remaining_weight_g - last_written_weight_g_) > kRebaselineThresholdG) {
         spdlog::info("[ConsumptionSink:{}] External write detected (was {} g, now "
                      "{} g); rebaselining",
                      name_, last_written_weight_g_, info.remaining_weight_g);
@@ -313,7 +324,7 @@ void AmsSlotSink::apply_delta(float filament_used_mm) {
     float consumed_g = filament::length_to_weight_g(consumed_mm, density_g_cm3_, diameter_mm_);
     float new_remaining_g = std::max(0.0f, snapshot_weight_g_ - consumed_g);
 
-    if (std::abs(new_remaining_g - info.remaining_weight_g) < DELTA_WRITE_THRESHOLD_G) {
+    if (std::abs(new_remaining_g - info.remaining_weight_g) < kDeltaWriteThresholdG) {
         return;
     }
 
@@ -326,6 +337,7 @@ void AmsSlotSink::apply_delta(float filament_used_mm) {
                                 /*persist=*/persist_now);
     if (persist_now) {
         last_persist_tick_ms_ = lv_tick_get();
+        last_persisted_weight_g_ = new_remaining_g;
     }
     last_written_weight_g_ = new_remaining_g;
 }
@@ -336,13 +348,13 @@ void AmsSlotSink::flush() {
     // one at PAUSE/COMPLETE (filament_consumption_tracker.cpp) — without this
     // guard a flush fires a per-slot weight persist for slots that were never
     // tracked (unknown weight / Spoolman-linked / no consumption), churning the
-    // override store and, before the weight-only split, rewriting Adventurer5M
-    // .json for every slot at pause (the #981 revert trigger). active_ is set in
+    // override store and rewriting Adventurer5M .json for every slot at pause
+    // (#981). active_ is set in
     // snapshot() and cleared when a slot goes untrackable mid-print.
     if (!active_) {
         return;
     }
-    AmsBackend* backend = AmsState::instance().get_backend(backend_index_);
+    AmsBackend* backend = this->backend();
     if (!backend) {
         return;
     }
@@ -350,10 +362,16 @@ void AmsSlotSink::flush() {
     if (!info_opt.has_value()) {
         return;
     }
+    // A lane the meter has not moved since its last persist already holds this
+    // weight on the printer, so rewriting it is a printer write with nothing in it.
+    if (std::abs(info_opt->remaining_weight_g - last_persisted_weight_g_) < kDeltaWriteThresholdG) {
+        return;
+    }
     // Weight-only flush (see apply_delta) — identity must not be re-asserted.
     backend->update_slot_weight(slot_index_, info_opt->remaining_weight_g, info_opt->total_weight_g,
                                 /*persist=*/true);
     last_written_weight_g_ = info_opt->remaining_weight_g;
+    last_persisted_weight_g_ = info_opt->remaining_weight_g;
     last_persist_tick_ms_ = lv_tick_get();
 }
 
@@ -366,6 +384,7 @@ void AmsSlotSink::rebaseline(float filament_used_mm) {
     snapshot_mm_ = filament_used_mm;
     snapshot_weight_g_ = info_opt->remaining_weight_g;
     last_written_weight_g_ = info_opt->remaining_weight_g;
+    last_persisted_weight_g_ = info_opt->remaining_weight_g;
 }
 
 } // namespace helix

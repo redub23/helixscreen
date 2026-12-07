@@ -61,34 +61,47 @@ units, no action and no error.
 
 Each lane may carry `pressure` and `set_point` (klipper_openams
 [UI_API.md](https://github.com/OpenAMSOrg/klipper_openams/blob/master/docs/UI_API.md)).
-`pressure` is the lane's FPS reading, 0.0 to 1.0. `set_point` is the reading the
-feeding unit's hub motor regulates to: below it the extruder is pulling harder
-than the hub feeds (filament pulling tight), above it the hub is overfeeding
-(filament loose).
+`pressure` is the lane's FPS reading, 0.0 (no pressure) to 1.0 (fully compressed).
+The sensor has one spring: it measures compression and never tension, so a reading
+below the target is less compression, not filament pulling tight. `set_point` is the
+compression the feeding unit's hub motor regulates to (often 0.5).
 
 The backend puts the reading on every unit of that lane as its `BufferHealth`
-(`fps_value`, `fps_set_point`, `fps_reported`). It writes no `sync_feedback_bias`:
-that field is Happy Hare's. Everything draws through `helix::buffer_reading()`
-(`include/buffer_reading.h`), so:
+(`fps_value`, `fps_set_point`, `fps_reported`) and sets two capability flags:
+`compression_only` (the sensor is one-sided) and `filament_loaded` (the lane's
+`current_slot` resolved to a slot). It writes no `sync_feedback_bias`: that field is
+Happy Hare's, and a compression-only sensor never reaches `BufferHealth::fps_to_bias()`
+or `AmsSystemInfo::pressure_sensor_bias()`. Everything draws through
+`helix::buffer_reading()` (`include/buffer_reading.h`), which turns a
+`compression_only` sensor into a **fill** reading (`BufferGauge::Fill`) and leaves AFC
+`FPS_PSF` and Happy Hare as two-ended **bias** readings; generic code asks the gauge
+kind, never which backend produced it. So:
 
-- `BufferHealth::fps_to_bias()` maps the pressure onto the -1..+1 bias around the
-  set point, and the one colour rule (grey below 0.3, amber, red from 0.7) applies;
+- a fill reading is drawn as a one-sided upright gauge, filled from the bottom (0%) up to
+  the pressure, with a tick at the set point; the 60 s trace beside it plots the same
+  0..100 axis with the set point as a dashed line;
+- it is worded against the target: "At target" within 5 points either way
+  (`kPressureTargetDeadbandPct`), otherwise "Above target" or "Below target";
+- color appears only at the rails (`include/clog_meter_geometry.h`): 90% and up warns,
+  as does 10% and under while the lane has filament loaded (the feed is not engaging).
+  Regulating anywhere else, however far from the target, is neutral, and the reading
+  alone never shows danger;
 - the Filament Buffer widget, the loaded-spool card and the Buffer Status modal read
   the lane feeding the current slot, else the first unit with a sensor (with several
   lanes loaded there is no current slot); the path canvas draws the unit's own lane;
-- the path canvas draws the buffer box labelled **FPS** because the buffer reports
-  pressure (`ui_ams_detail.cpp`), tinted live; any buffer that reports pressure gets
-  the same label;
-- tapping it opens the Buffer Status modal: the slider, "FPS 62%" and "target 50%",
-  the lean in words and the last minute as a trace line.
+- the path canvas draws the buffer's tension control on the trunk, its thumb placing the
+  pressure against the set point (`buffer_position()`): empty fully expanded, the set point
+  centered, full fully compressed;
+- tapping it opens the Buffer Status modal: the gauge, "FPS 62%" and "target 50%",
+  the word against the target and the last minute as a trace line.
 
 OpenAMS has a buffer reading and no clog detection: klipper_openams publishes none, so
 the Clog Detection widget has nothing to show. See
 [Filament buffer reading](FILAMENT_MANAGEMENT.md#filament-buffer-reading).
 
-A lane with no `set_point` cannot be placed either side of its target, so it
-gets the pressure reading as text alone ("Pressure: N%"), with no slider, trace or tint. A manager that
-publishes no `pressure` gets no buffer box.
+A lane with no `set_point` has no target to place the reading against, so the gauge
+draws with no tick, the pressure reads "Pressure: N%" with no word beside it, and only
+the rails tint. A manager that publishes no `pressure` gets no tension control.
 
 ## Operations
 
@@ -97,25 +110,35 @@ disables only its own action**; status and the other actions keep working.
 
 | Action | Command (v1) | Without the command |
 |--------|--------------|---------------------|
-| Load slot | `OPENAMS_LOAD GROUP=<group> SLOT=<id>` | Load and tool change refuse with NOT_SUPPORTED |
-| Unload | `OPENAMS_UNLOAD` | `can_unload_from_toolhead()` answers false, so Unload is not offered |
+| Load slot | `<commands.load> GROUP=<group> SLOT=<id>` | Load and tool change refuse with NOT_SUPPORTED |
+| Unload | `<commands.unload> FPS=<lane id>` | `can_unload_from_toolhead()` answers false, so Unload is not offered |
 | Cancel | `OAMSM_LOAD_FILAMENT_CANCEL` | refuses with NOT_SUPPORTED; Abort is disabled |
 | Reset / recover | `OAMSM_CLEAR_ERRORS` | refuses with NOT_SUPPORTED |
 
-The manager advertises load and unload only once the user has merged the updated
-`oams_macros.cfg` macros, so an install with the new manager and old macros shows status
-and can reset, but cannot load. While `ready` is false, every action is refused.
+The command names are the manager's to choose: klipper_openams advertises
+`OPENAMS_LOAD` / `OPENAMS_UNLOAD` (its macros accept and ignore `FPS`), the openams plugin
+advertises `OAMSM_LOAD_TO_TOOLHEAD` / `OAMSM_UNLOAD_FROM_TOOLHEAD`. The parameters are the
+same for both: `SLOT` is the global slot id and `FPS` is `lanes[].id`. A manager that
+advertises no load or unload command shows status and can reset, but cannot load or
+unload. While `ready` is false, every action is refused.
 
 - **Tool change** resolves group `T<n>` to a slot: the member already loaded, otherwise
   the first member with a spool ready. A group with no ready member is refused before
   anything is sent, rather than failing in `OAMSM_VALIDATE_LOAD`.
 - **Load and unload** stay pending until Moonraker completes the macro call. Completion
-  emits `EVENT_LOAD_COMPLETE` or `EVENT_UNLOAD_COMPLETE`; failure unwinds the pending
+  emits `kEventLoadComplete` or `kEventUnloadComplete`; failure unwinds the pending
   action and keeps the reason in `operation_detail` until the next action or
   `clear_fault()`. The macro's own error reaches the user through the G-code error
   stream, so the dispatch passes `caller_surfaces_errors=false` and only unwinds. Both
   callbacks hop to the main thread through the lifetime token.
-- **Unload with several lanes loaded** is refused: the v1 command names no lane.
+- **Unload** names the lane the loaded slot sits on (`FPS=<lane id>`), so it empties the
+  lane the user acted on even with several lanes loaded. A caller naming no loaded slot
+  gets the current slot, else the one lane that is loaded.
+- **Load over a loaded lane** is a swap. The manager's load does not clear a lane that
+  already holds another slot, so the backend sends `<unload> FPS=<lane>` and the load as
+  one two-line script, and the action reads as one LOADING operation. A load into an empty
+  lane, or of the slot already loaded, is the single load line. `needs_unload_before_load()`
+  answers per lane for the same rule, so slots on other lanes never plan an unload.
 - **Cancel** reaches only a load the manager is running on its own, such as a runout
   reload. `OAMSM_LOAD_FILAMENT_CANCEL` is ordinary G-code: while a load started from the
   screen runs, `OPENAMS_LOAD` holds Klipper's G-code queue, and the cancel could not run
@@ -126,25 +149,89 @@ and can reset, but cannot load. While `ready` is false, every action is refused.
   expose it.
 - **Homing** is the macro's job, so none is added (`skip_homing`).
 
+## Unit faults
+
+The openams plugin publishes `oams_manager.devices.<unit>.faults[]` (severity, code, text,
+bay, actions); klipper_openams publishes no `devices`, so it never raises one. The
+subscription asks for `devices` and ignores it when absent. A `stop` or `pause` fault
+puts the system in `AmsAction::ERROR`, marks the unit's slots (the one bay for a bay
+fault) with a `SlotError`, and fills `operation_detail`, so the overview shows the unit's
+error dot and the sidebar text. `current_error()` (channel B of the AMS error model)
+turns it into the recovery dialog with one **Reset** action. Codes read in plain
+words (`motor_drive_fault`, `motion_timeout`); any other code reads as the unit's own text.
+
+Reset, the recovery dialog and `clear_fault()` send one script: `OAMS_CLEAR_FAULT
+OAMS=<unit id>` for each unit that has a fault advertising `clear_fault`, in unit order,
+then `commands.reset`. A firmware fault is not cleared by `OAMSM_CLEAR_ERRORS`, and while
+it is latched the unit refuses all motion. With no unit fault the script is `commands.reset`
+alone, as before.
+
+## Shared hub
+
+`units[].lane` is the unit's hub: units naming the same lane feed one hub, one FPS and one
+toolhead. The backend copies it to `AmsUnit::hub_id`, and `compute_system_tool_layout()`
+folds units with the same non-empty `hub_id` onto one nozzle, so the overview draws the
+overview model: unit columns merging into one **Hub**, the lane's **FPS** box
+(`ui_system_path_canvas_set_buffer()` / `ui_system_path_canvas_set_unit_hub()`) and one toolhead per lane. Groups
+`T<n>` are filament groups and never toolheads. Units on different lanes are different hubs on
+different toolheads, so two lanes draw two chains. The openams plugin's `lanes_by_fps[<lane>].extruder`
+becomes each slot's `extruder_name`, so the toolhead is badged by its extruder; without it
+the badge is the toolhead's position. Only `units[].lane`, `groups[].lane` and `lanes[]` are
+needed for the drawing, so klipper_openams (which publishes nothing else) draws the same.
+
+The overview's unit view pages through the units: those units are consecutive pages of one
+hub group, and paging swaps the unit and its lanes while the hub, the lane's FPS box and the
+toolhead stay where they are. The group's other units show as chips on either side of the hub
+("+N units", with a dryer glyph when one is drying); a tap on one pages to them. See "The unit view" in
+`FILAMENT_MANAGEMENT.md` for the page model.
+
 ## Slot identity
 
-OpenAMS reports no colour, material or spool identity, so identity is HelixScreen's:
+OpenAMS reports no colour, material or spool identity, so a lane's identity is its
+`lane_data` record (`laneN`, 1-based), read at start, after each write of ours and on the
+10 s poll like every lane record (`AmsSubscriptionBackend::refresh_lane_records`):
 
-- a `FilamentSlotOverrideStore` on the shared `lane_data` namespace (`laneN`, 1-based),
-  loaded at start with legacy records ingested;
-- `apply_user_edit()`, `persist_slot_weight()`, `persist_external_identity_impl()` and
-  `clear_slot_override()` keep the stored record in step, so edits, Spoolman links and
-  metered weights survive a restart, and "clear slot metadata" empties both the record
-  and the live slot;
-- `firmware_publishes_lane_identity()` is false and `lane_record_store()` names the
-  store, so a resync re-reads what other `lane_data` writers changed. A repaint between
-  frames takes identity from the lane alone: `overrides_` is what the store persists and
-  a resync does not refresh it, so nothing is decided from it;
-- a spool inserted into a slot last seen empty is, under the insert rule
-  (`docs/specs/filament_slots.md` §6), always "no evidence": the record stays and
-  the "same spool?" notice offers Clear. The first frame after start is a baseline, and
-  a frame from an offline unit or a manager that is not `ready` neither raises the notice
-  nor moves the baseline, since those bays have not been read.
+- **Writer, without `[openams_spoolman]`.** HelixScreen writes the record: `apply_user_edit()`
+  goes through `persist_user_record_locked()`, metered
+  weights and Spoolman's details through the shared persist helpers. A record whose `writer`
+  names another producer is never overwritten (the store's writer rule).
+- **With `[openams_spoolman]`** (the openams Moonraker component, `moonraker/openams_spoolman/`
+  in OpenAMSOrg/openams): it registers `lane_data` as a Moonraker local namespace, which clients
+  can read but not write, and its records there are one per tool for slicers (`laneN`,
+  N = tool + 1), carry no `writer`, and do not describe bays. The backend learns the component is
+  loaded from `server.openams_spoolman.status` at start or from `notify_openams_spoolman_status`
+  (`spoolman_component_`). Until that query is answered (a status, or an error from a server
+  without the component) the backend files no record onto a bay and reports its lane records not
+  ready, so the editor waits; a server without the component then has its records read again and
+  filed. With the component it:
+  - **reads each bay from the component's status**, not from `lane_data`
+    (`lane_records_describe_slots()` is false, so the poll's read files nothing onto the slots):
+    `bays["<unit>-<bay>"]` gives the linked `spool_id` and the cached Spoolman summary
+    (`material`, `color_hex`, `vendor`, `remaining_g`, `initial_g`), filed as the slot's
+    `Firmware` source (`adopt_component_status()`). The notification carries the same status
+    object, so a link or edit made anywhere shows at once; Spoolman's own fetch for the linked
+    id fills the rest;
+  - **edits** go to `server.openams_spoolman.edit` with `unit` (the manager's unit name, its
+    `devices` key), `bay` (0-based) and the fields that moved: `material`, `color_hex`
+    (`rrggbb`), `vendor`, `remaining_weight`, `initial_weight`. A material, colour or vendor
+    change moves that one spool to a matching filament (found or created,
+    the component's edit.py, _retarget); the filament other spools share is never edited. The component writes Spoolman
+    (creating and linking a spool for an unlinked bay) and notifies its new status, which is
+    the echo; its answer acknowledges whatever that summary does not restate
+    (`acknowledge_pending()`). Its error (409 no spool, 503 Spoolman offline, a validation
+    message) withdraws the edit with that message, which the spool editor shows inline;
+  - a name, colour name, catalog pick or link change is refused before anything is sent, since
+    the component has nowhere to keep it;
+  - **Clear Spool is the component's**: `clear_spool_refusal()` answers "OpenAMS manages this
+    spool's link", so the slot menu greys Clear with that reason, the editor hides its Clear,
+    and the dispatch and `clear_slot_override()` refuse it;
+  - metered weights and Spoolman amends are not written: the component owns both.
+- **Clear.** "Clear slot metadata" deletes the record and empties the live slot.
+- **Insert.** A spool inserted into a slot last seen empty is, under the insert rule
+  (`docs/specs/filament_slots.md` §6), always "no evidence": the record stays and the "same
+  spool?" notice offers Clear. The first frame after start is a baseline, and a frame from an
+  offline unit or a manager that is not `ready` neither raises the notice nor moves the
+  baseline, since those bays have not been read.
 
 ## Capabilities
 
@@ -153,14 +240,31 @@ OpenAMS reports no colour, material or spool identity, so identity is HelixScree
 | Per-slot loaded authority | Yes, from `slots[].loaded` |
 | Tool mapping | Read-only `T<n>` groups; `owns_tool_mapping_table()` is true, edits are NOT_SUPPORTED |
 | Bypass | No |
-| Endless spool | Not exposed |
+| Endless spool | Read-only once the manager is ready: each group of two or more slots is a runout-backup group (`FirmwareManaged`, `src/printer/ams_backend_openams.cpp#get_endless_spool_capabilities`) |
 | Runout surface | No error hook, so the generic runout modal and toast remain (`runtime_config.cpp`) |
-| Environment sensors | No |
+| Environment sensors | Per unit from `devices.<unit>.environment` (`temp_c`, `rh_pct`), into `AmsUnit::environment`; openams only |
+| Unit hardware | `devices.<unit>.family` (or `capabilities.family`: `ams1`, `ams2`, `ams_ht`, a klipper-mmu device id) into `AmsUnit::model`, which picks the unit art; openams only |
+| Dryer | Per unit, see below; openams only |
 | Filament pressure | Per lane, from `lanes[].pressure` and `set_point`; drawn as the FPS box with bias tint and the buffer slider |
+
+## Dryer
+
+A unit offers drying when `devices.<unit>.capabilities.dryer` is true and
+`supported_actions` holds both `dryer_start` and `dryer_stop`; `get_dryer_info(unit)` then
+reports the unit's range (`dryer_target_min_c` / `dryer_target_max_c`), whether it is running
+(any `dryer.state` other than off, idle or fault), its target, the time left, the chamber
+temperature (`telemetry.dryer.chamber_c`) and the fan. The generic environment indicator and
+overlay drive it per unit. Start refuses a target outside the unit's range or a duration
+outside 1 minute - 7 days, sending nothing, and otherwise sends `OAMS_DRYER_START OAMS=<units[].id> TARGET=<C> DURATION=<s>`; stop sends
+`OAMS_DRYER_STOP OAMS=<idx>`. A unit with `dryer_requires_unloaded` (the AMS 2 Pro) refuses
+to start while any of its bays is loaded. klipper_openams publishes no `devices`, so it shows
+no climate readout and no dryer.
 
 ## Tests
 
-`tests/unit/test_ams_backend_openams.cpp` (`[openams]`) covers the discovery claim (a
+`tests/unit/test_ams_backend_openams.cpp` and `tests/unit/test_ams_backend_openams_2.cpp`
+(`[openams]`, one file split in its own order; both take their fixtures from
+`tests/test_helpers/ams_backend_openams_fixtures.h`) cover the discovery claim (a
 supported API claims the printer; a pre-API manager, unknown version or failed query does
 not; AFC keeps it in either object order), the snapshot model, partial updates, and the
 public `load_filament()` / `change_tool()` / `unload_filament()` entry points. It checks

@@ -85,6 +85,10 @@ TEST_CASE("netd snapshot SSID base64 round-trips UTF-8 and decodes invalid base6
     // Invalid base64 is a known field answered with an empty string, never an error.
     REQUIRE(helix::netd::parse_snapshot_line("SSID=!!not-base64!!", snap));
     REQUIRE(snap.ssid.empty());
+    // Canonical length, but padding before the final quantum.
+    REQUIRE(helix::netd::parse_snapshot_line("SSID=" + b64(cjk), snap));
+    REQUIRE(helix::netd::parse_snapshot_line("SSID=QUJD=AAA", snap));
+    REQUIRE(snap.ssid.empty());
 
     // Empty value round-trips to empty.
     REQUIRE(helix::netd::parse_snapshot_line("SSID=", snap));
@@ -148,6 +152,33 @@ TEST_CASE("netd connected_state recognises CONNECTED and ONLINE only", "[netd][p
 
     snap.state = "SCANNING";
     REQUIRE_FALSE(snap.connected_state());
+}
+
+TEST_CASE("netd awaiting_address reads a join past association",
+          "[netd][protocol][wifi_dhcp_pending]") {
+    NetdSnapshot snap;
+    snap.state = "CONNECTING";
+    snap.progress = "ASSOCIATING";
+    CHECK_FALSE(snap.awaiting_address());
+    CHECK_FALSE(snap.joined_state());
+
+    snap.progress = "ASSOCIATED";
+    CHECK(snap.awaiting_address());
+    CHECK(snap.joined_state());
+
+    snap.progress = "DHCP_WAIT";
+    CHECK(snap.awaiting_address());
+
+    snap.state = "ONLINE";
+    snap.ip = "10.0.0.4";
+    CHECK_FALSE(snap.awaiting_address());
+    CHECK(snap.joined_state());
+
+    snap.ip.clear();
+    CHECK(snap.awaiting_address());
+
+    snap.state = "RETRYING";
+    CHECK_FALSE(snap.joined_state());
 }
 
 // ============================================================================
@@ -400,11 +431,14 @@ TEST_CASE("netd socket_path and binary_path read the env per call and default",
     REQUIRE(helix::netd::socket_path() == "/run/netd.sock");
     REQUIRE(helix::netd::binary_path() == "/opt/config/mod/.bin/exec/netd");
 
+    // FIXED_TMP_OK: read-only input: the setter stores the path and the case reads it back
     sock.set("/tmp/one.sock");
     REQUIRE(helix::netd::socket_path() == "/tmp/one.sock");
+    // FIXED_TMP_OK: read-only input: the setter stores the path and the case reads it back
     sock.set("/tmp/two.sock");
     REQUIRE(helix::netd::socket_path() == "/tmp/two.sock");
 
+    // FIXED_TMP_OK: read-only input: the setter stores the path and the case reads it back
     bin.set("/tmp/netd-alt");
     REQUIRE(helix::netd::binary_path() == "/tmp/netd-alt");
 
@@ -615,6 +649,7 @@ TEST_CASE("netd query_snapshot reports unreachable on a nonexistent socket path"
           "[netd][protocol]") {
     EnvVarGuard sock("HELIX_NETD_SOCKET");
     EnvVarGuard bin("HELIX_NETD_BIN");
+    // FIXED_TMP_OK: read-only input: the setter stores the path and the case reads it back
     sock.set("/tmp/helix_netd_no_such_dir/netd.sock");
     bin.unset();
 

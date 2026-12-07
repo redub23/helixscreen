@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "core/subject.h"
+#include "json_fwd.h"
 #include "subject_managed_panel.h"
 
 #include <lvgl.h>
@@ -17,7 +19,7 @@ namespace helix {
  * app-wide minimum: it gates one consequence of one feature, and it is stated
  * where that feature is offered rather than at startup.
  */
-inline constexpr const char* MIN_MOONRAKER_VERSION = "0.9.0";
+inline constexpr const char* kMinMoonrakerVersion = "0.9.0";
 
 /**
  * @brief True only for a version we could both read AND place below the floor.
@@ -30,12 +32,34 @@ inline constexpr const char* MIN_MOONRAKER_VERSION = "0.9.0";
 [[nodiscard]] bool moonraker_history_is_degraded(const std::string& version);
 
 /**
+ * @brief True for a version string that names no version.
+ *
+ * Empty, "?" (what Moonraker's server.info reports when `git describe` fails,
+ * as on a tagless fork checkout) and "unknown" (what discovery substitutes for
+ * a missing field), all ignoring case and surrounding whitespace.
+ */
+[[nodiscard]] bool is_placeholder_version(const std::string& version);
+
+/**
+ * @brief The version update_manager knows for @p app, from a machine.update.status result.
+ *
+ * The fallback for a placeholder version: Moonraker's from server.info
+ * (@p app "moonraker"), Klipper's from printer.info (@p app "klipper"). Takes
+ * `version_info.<app>.version` when it names a release; a checkout with no
+ * release tags reads "v0.0.0-N" there, so it answers the short commit hash
+ * (`current_hash`, 7 characters) instead, the form Kalico reports itself in.
+ * "" when neither is present.
+ */
+[[nodiscard]] std::string version_from_update_status(const nlohmann::json& result,
+                                                     const std::string& app);
+
+/**
  * @brief Manages software version subjects for UI display
  *
  * Tracks Klipper and Moonraker version strings for display in the Settings
  * panel About section. Both subjects are string subjects with 64-byte buffers.
  *
- * Extracted from PrinterState as part of god class decomposition.
+ * One of PrinterState's domain sub-states.
  *
  * Default value for both subjects is "—" (em dash, U+2014) to indicate
  * version information has not yet been received from Moonraker.
@@ -45,7 +69,6 @@ class PrinterVersionsState {
     PrinterVersionsState() = default;
     ~PrinterVersionsState() = default;
 
-    // Non-copyable
     PrinterVersionsState(const PrinterVersionsState&) = delete;
     PrinterVersionsState& operator=(const PrinterVersionsState&) = delete;
 
@@ -93,14 +116,17 @@ class PrinterVersionsState {
      */
     void set_os_version_internal(const std::string& version);
 
+    /**
+     * @brief Set the firmware's name ("Klipper", "Kalico"; must be on UI thread)
+     *
+     * Labels the row that shows klipper_version, so a fork reads as itself.
+     */
+    void set_firmware_name_internal(const std::string& name);
+
     // ========================================================================
     // Subject accessors
     // ========================================================================
 
-    /**
-     * @brief Get Klipper version subject for XML binding
-     * @return Pointer to string subject
-     */
     lv_subject_t* get_klipper_version_subject() {
         return &klipper_version_;
     }
@@ -124,7 +150,7 @@ class PrinterVersionsState {
         klipper_version_raw_.clear();
     }
 
-    /// 1 when this Moonraker is below MIN_MOONRAKER_VERSION, 0 otherwise.
+    /// 1 when this Moonraker is below kMinMoonrakerVersion, 0 otherwise.
     /// Derived in set_moonraker_version_internal() from the RAW string, before
     /// the display form drops what a comparison needs.
     lv_subject_t* get_moonraker_history_degraded_subject() {
@@ -135,10 +161,6 @@ class PrinterVersionsState {
         return &moonraker_version_;
     }
 
-    /**
-     * @brief Get OS version subject for XML binding
-     * @return Pointer to string subject
-     */
     lv_subject_t* get_os_version_subject() {
         return &os_version_;
     }
@@ -150,15 +172,17 @@ class PrinterVersionsState {
     bool subjects_initialized_ = false;
 
     // Version subjects (string, 64-byte buffer each)
-    lv_subject_t klipper_version_{};
-    lv_subject_t moonraker_version_{};
-    lv_subject_t os_version_{};
-    lv_subject_t moonraker_history_degraded_{};
+    helix::Subject klipper_version_{};
+    helix::Subject moonraker_version_{};
+    helix::Subject os_version_{};
+    helix::Subject moonraker_history_degraded_{};
+    helix::Subject klipper_firmware_name_{};
 
     // String buffers for subject storage
     char klipper_version_buf_[64]{};
     char moonraker_version_buf_[64]{};
     char os_version_buf_[64]{};
+    char klipper_firmware_name_buf_[32]{};
 
     // Raw form of the klipper version, as reported (see get_klipper_version_raw)
     std::string klipper_version_raw_;

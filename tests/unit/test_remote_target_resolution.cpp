@@ -6,22 +6,32 @@
 // widget in an overlay stacked *behind* the visible one and reported success,
 // and a path copied out of `ls` was rejected unless prefixed with '@'.
 
-#include "ui_update_queue.h"
+#include "ui_overlay_open_trace.h"
 
 #include "../lvgl_test_fixture.h"
+#include "../lvgl_ui_test_fixture.h"
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "display_wake_request.h"
+#include "print_health_log.h"
 #include "remote_client.h"
 #include "remote_control_server.h"
+#include "screen_hide_hold.h"
 #include "widget_resolution.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
+#include "hv/json.hpp"
 
 // --- bare path locators -------------------------------------------------
 
@@ -45,6 +55,18 @@ TEST_CASE("ctl target: widget names are not mistaken for paths", "[remote][ctl]"
     // Names that merely start with s/t must not be swallowed.
     REQUIRE_FALSE(helix::is_bare_path("slot_grid"));
     REQUIRE_FALSE(helix::is_bare_path("theme_swatch_grid"));
+}
+
+TEST_CASE("ctl reply window: a blocking command waits out its own --timeout", "[remote][ctl]") {
+    // A wait_for longer than the default window must not read as an empty reply.
+    REQUIRE(helix::reply_window_secs("wait_for", 300) == 310);
+    REQUIRE(helix::reply_window_secs("wait_idle", 200) == 210);
+    // Short or absent timeouts keep the blocking floor.
+    REQUIRE(helix::reply_window_secs("wait_for", 30) == 120);
+    REQUIRE(helix::reply_window_secs("wait_idle", 0) == 120);
+    // Everything else answers at once.
+    REQUIRE(helix::reply_window_secs("click", 300) == 30);
+    REQUIRE(helix::reply_window_secs("screenshot", 0) == 30);
 }
 
 TEST_CASE("ctl target: name segments are recognised as locators", "[remote][ctl]") {
@@ -411,11 +433,11 @@ TEST_CASE_METHOD(LVGLTestFixture, "hidden subtrees still contain findable names"
     // resolution has to filter on LV_OBJ_FLAG_HIDDEN rather than trust the
     // lookup. Clicking one of these is always a no-op.
     lv_obj_t* hidden = lv_obj_create(screen);
-    lv_obj_add_flag(hidden, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(hidden, true);
     lv_obj_t* buried = lv_obj_create(hidden);
     lv_obj_set_name(buried, "btn_only_in_hidden");
 
-    REQUIRE(lv_obj_has_flag(hidden, LV_OBJ_FLAG_HIDDEN));
+    REQUIRE(lv_obj_is_hidden(hidden));
     REQUIRE(lv_obj_find_by_name(screen, "btn_only_in_hidden") == buried);
 }
 
@@ -445,14 +467,14 @@ struct ContextMenuTree {
 ContextMenuTree build_context_menu(lv_obj_t* parent) {
     ContextMenuTree t{};
     t.backdrop = lv_obj_create(parent);
-    lv_obj_add_flag(t.backdrop, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_clickable(t.backdrop, true);
     lv_obj_add_event_cb(t.backdrop, noop_event_cb, LV_EVENT_CLICKED, nullptr);
 
     t.card = lv_obj_create(t.backdrop);
-    lv_obj_add_flag(t.card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_clickable(t.card, true);
 
     lv_obj_t* hidden_row = lv_obj_create(t.card);
-    lv_obj_add_flag(hidden_row, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(hidden_row, true);
     t.hidden_dropdown = lv_dropdown_create(hidden_row);
 
     lv_obj_t* visible_row = lv_obj_create(t.card);
@@ -484,7 +506,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl: descent stops at a nested click target",
     // click target of its own, so the search must not tunnel through it even
     // though nothing above it claims the click.
     lv_obj_t* backdrop = lv_obj_create(lv_screen_active());
-    lv_obj_add_flag(backdrop, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_clickable(backdrop, true);
 
     lv_obj_t* card = lv_obj_create(backdrop);
     lv_obj_add_event_cb(card, noop_event_cb, LV_EVENT_CLICKED, nullptr);
@@ -505,7 +527,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl: a composite row still descends to its co
     // does nothing on its own must still reach the switch nested inside it,
     // through as much non-interactive scaffolding as the layout uses.
     lv_obj_t* row = lv_obj_create(lv_screen_active());
-    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE); // clickable, but no handler
+    lv_obj_set_clickable(row, true); // clickable, but no handler
     lv_obj_t* inner = lv_obj_create(row);
     lv_obj_t* deeper = lv_obj_create(inner);
     lv_obj_t* sw = lv_switch_create(deeper);
@@ -572,7 +594,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl click: every reason a tap would miss", "[
 
     SECTION("a plain object is not a click target") {
         lv_obj_t* obj = lv_obj_create(lv_screen_active());
-        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_clickable(obj, false);
         CHECK(std::string(helix::click_blocker(obj)) == "not clickable");
     }
 
@@ -588,7 +610,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl click: every reason a tap would miss", "[
         lv_obj_t* parent = lv_obj_create(lv_screen_active());
         lv_obj_t* btn = lv_button_create(parent);
         CHECK(helix::click_blocker(btn) == nullptr);
-        lv_obj_add_flag(parent, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(parent, true);
         CHECK(std::string(helix::click_blocker(btn)) == "hidden");
     }
 
@@ -604,54 +626,73 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl click: every reason a tap would miss", "[
 
     SECTION("hidden outranks the other two, matching the order a finger hits them") {
         lv_obj_t* obj = lv_obj_create(lv_screen_active());
-        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_clickable(obj, false);
         lv_obj_add_state(obj, LV_STATE_DISABLED);
-        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_hidden(obj, true);
         CHECK(std::string(helix::click_blocker(obj)) == "hidden");
     }
 }
 
-// --- click on a checkable button -----------------------------------------
-//
-// A checkable button acts on CLICKED (extruder selector, gcode test Travels).
-// A `click` that only flips CHECKED leaves every such button dead, so the
-// handler must deliver both events, in the order a real tap does.
+// --- ctl click over the socket ------------------------------------------
 
-TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a checkable button toggles and still fires CLICKED",
-                 "[remote][ctl]") {
-    lv_obj_t* btn = lv_button_create(lv_screen_active());
-    lv_obj_set_name(btn, "ctl_checkable_button");
-    lv_obj_add_flag(btn, LV_OBJ_FLAG_CHECKABLE);
+namespace {
 
-    int clicked = 0;
-    lv_obj_add_event_cb(
-        btn, [](lv_event_t* e) { ++*static_cast<int*>(lv_event_get_user_data(e)); },
-        LV_EVENT_CLICKED, &clicked);
-
-    const std::string sock = (std::filesystem::temp_directory_path() /
-                              ("helix_ctl_click_" + std::to_string(::getpid()) + ".sock"))
-                                 .string();
-    ::unlink(sock.c_str());
-    helix::RemoteConfig config;
-    config.socket_path = sock;
+/// A live RemoteControlServer on a private socket, and a client connection to it.
+struct CtlClickRig {
+    std::string sock = (std::filesystem::temp_directory_path() /
+                        ("helix_ctl_click_" + std::to_string(::getpid()) + ".sock"))
+                           .string();
     helix::RemoteControlServer server;
-    REQUIRE(server.start(config));
+    int fd = -1;
+    int next_id = 1;
 
-    sockaddr_un addr{};
-    addr.sun_family = AF_UNIX;
-    REQUIRE(sock.size() < sizeof(addr.sun_path));
-    std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    REQUIRE(fd >= 0);
-    REQUIRE(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CtlClickRig() {
+        ::unlink(sock.c_str());
+        helix::RemoteConfig config;
+        config.socket_path = sock;
+        REQUIRE(server.start(config));
 
-    // The transport thread services the request through the UI queue, so this
-    // thread must drain while waiting for the reply line.
-    auto click = [&](int id) -> nlohmann::json {
-        const std::string req =
-            R"({"jsonrpc":"2.0","method":"click","params":{"name":"ctl_checkable_button"},"id":)" +
-            std::to_string(id) + "}\n";
-        REQUIRE(send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        REQUIRE(sock.size() < sizeof(addr.sun_path));
+        std::strncpy(addr.sun_path, sock.c_str(), sizeof(addr.sun_path) - 1);
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        REQUIRE(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    }
+
+    ~CtlClickRig() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        server.stop();
+        ::unlink(sock.c_str());
+    }
+
+    CtlClickRig(const CtlClickRig&) = delete;
+    CtlClickRig& operator=(const CtlClickRig&) = delete;
+
+    /// `click <name>`.
+    nlohmann::json click(const std::string& name) {
+        return call("click", "name", name);
+    }
+
+    /// One request with one string parameter.
+    nlohmann::json call(const std::string& method, const std::string& key,
+                        const std::string& value) {
+        const nlohmann::json reply = request(method, {{key, value}});
+        REQUIRE(reply.contains("result"));
+        return reply["result"];
+    }
+
+    /// The whole JSON-RPC reply, result or error, to one request. The transport
+    /// thread services it through the UI queue, so this thread must drain while
+    /// waiting for the reply.
+    nlohmann::json request(const std::string& method, const nlohmann::json& params) {
+        const nlohmann::json req = {
+            {"jsonrpc", "2.0"}, {"method", method}, {"params", params}, {"id", next_id++}};
+        const std::string line = req.dump() + "\n";
+        REQUIRE(send(fd, line.data(), line.size(), 0) == static_cast<ssize_t>(line.size()));
 
         std::string response;
         char buf[4096];
@@ -673,23 +714,228 @@ TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a checkable button toggles and sti
         response.erase(response.find('\n'));
         const nlohmann::json reply = nlohmann::json::parse(response, nullptr, false);
         REQUIRE(!reply.is_discarded());
-        REQUIRE(reply.contains("result"));
-        return reply["result"];
-    };
+        return reply;
+    }
+};
 
-    const nlohmann::json first = click(1);
+/// Appends the event code it receives to the std::vector<int> in its user data.
+void record_code_cb(lv_event_t* e) {
+    static_cast<std::vector<int>*>(lv_event_get_user_data(e))
+        ->push_back(static_cast<int>(lv_event_get_code(e)));
+}
+
+} // namespace
+
+// A checkable button acts on CLICKED (extruder selector, gcode test Travels).
+// A `click` that only flips CHECKED leaves every such button dead, so the
+// handler must deliver the tap too, in the order a real tap does.
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a checkable button toggles and still fires its tap",
+                 "[remote][ctl]") {
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_name(btn, "ctl_checkable_button");
+    lv_obj_set_checkable(btn, true);
+
+    std::vector<int> codes;
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_SHORT_CLICKED, &codes);
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_CLICKED, &codes);
+
+    CtlClickRig rig;
+    const nlohmann::json first = rig.click("ctl_checkable_button");
     CHECK(first.value("toggled_to", -1) == 1);
     CHECK(lv_obj_has_state(btn, LV_STATE_CHECKED));
-    CHECK(clicked == 1);
+    CHECK(codes == std::vector<int>{LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED});
 
-    const nlohmann::json second = click(2);
+    const nlohmann::json second = rig.click("ctl_checkable_button");
     CHECK(second.value("toggled_to", -1) == 0);
     CHECK_FALSE(lv_obj_has_state(btn, LV_STATE_CHECKED));
-    CHECK(clicked == 2);
+    CHECK(codes.size() == 4);
+}
 
-    ::close(fd);
-    server.stop();
-    ::unlink(sock.c_str());
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: delivers what a quick tap does, in order",
+                 "[remote][ctl][tap_hold]") {
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_name(btn, "ctl_tap_button");
+    std::vector<int> codes;
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_SHORT_CLICKED, &codes);
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_CLICKED, &codes);
+
+    CtlClickRig rig;
+    const nlohmann::json r = rig.click("ctl_tap_button");
+    CHECK(codes == std::vector<int>{LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED});
+    CHECK(r.value("tap_handled", false));
+    CHECK_FALSE(r.contains("warning"));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl navigate: a widget target gets a whole quick tap",
+                 "[remote][ctl][tap_hold]") {
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_name(btn, "ctl_navigate_button");
+    std::vector<int> codes;
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_SHORT_CLICKED, &codes);
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_CLICKED, &codes);
+
+    CtlClickRig rig;
+    const nlohmann::json r = rig.call("navigate", "panel", "ctl_navigate_button");
+    CHECK(r.value("kind", std::string()) == "widget");
+    CHECK(codes == std::vector<int>{LV_EVENT_SHORT_CLICKED, LV_EVENT_CLICKED});
+}
+
+// A dimmed, sleeping or screensaver display hides the active screen (the hide
+// hold), so every widget on it has a hidden ancestor until the display wakes.
+// ctl drives the UI as a user who has already woken it.
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a sleeping display is woken before the tap is judged",
+                 "[remote][ctl]") {
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_name(btn, "ctl_asleep_button");
+    std::vector<int> codes;
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_CLICKED, &codes);
+
+    // A real wake inside an update batch unhides the screen only on a later
+    // pass of the main loop, so the stand-in defers its release the same way.
+    struct SleepingDisplay {
+        std::function<void()> previous = helix::display_wake_handler();
+        int wakes = 0;
+        SleepingDisplay() {
+            helix::active_screen_hide_hold().acquire(lv_screen_active());
+            helix::set_display_wake_handler([this] {
+                ++wakes;
+                helix::ui::queue_update("test sleeping display wake", [] {
+                    if (helix::active_screen_hide_hold().is_held()) {
+                        helix::active_screen_hide_hold().release();
+                    }
+                });
+            });
+        }
+        ~SleepingDisplay() {
+            helix::set_display_wake_handler(previous);
+            if (helix::active_screen_hide_hold().is_held()) {
+                helix::active_screen_hide_hold().release();
+            }
+        }
+        SleepingDisplay(const SleepingDisplay&) = delete;
+        SleepingDisplay& operator=(const SleepingDisplay&) = delete;
+    } display;
+    REQUIRE(lv_obj_is_hidden(lv_screen_active()));
+
+    CtlClickRig rig;
+    const nlohmann::json reply = rig.request("click", {{"name", "ctl_asleep_button"}});
+    helix::ui::UpdateQueue::instance().drain();
+
+    CHECK_FALSE(reply.contains("error"));
+    CHECK(display.wakes > 0);
+    CHECK(codes == std::vector<int>{LV_EVENT_CLICKED});
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl navigate: a widget name skips a hidden twin found first",
+                 "[remote][ctl]") {
+    lv_obj_t* hidden_host = lv_obj_create(lv_screen_active());
+    lv_obj_set_hidden(hidden_host, true);
+    lv_obj_t* twin = lv_button_create(hidden_host);
+    lv_obj_set_name(twin, "ctl_twin_button");
+    lv_obj_t* shown = lv_button_create(lv_obj_create(lv_screen_active()));
+    lv_obj_set_name(shown, "ctl_twin_button");
+    std::vector<int> twin_codes;
+    std::vector<int> shown_codes;
+    lv_obj_add_event_cb(twin, record_code_cb, LV_EVENT_CLICKED, &twin_codes);
+    lv_obj_add_event_cb(shown, record_code_cb, LV_EVENT_CLICKED, &shown_codes);
+
+    CtlClickRig rig;
+    rig.call("navigate", "panel", "ctl_twin_button");
+    CHECK(twin_codes.empty());
+    CHECK(shown_codes == std::vector<int>{LV_EVENT_CLICKED});
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: two visible widgets of one name are both reported",
+                 "[remote][ctl]") {
+    lv_obj_t* first = lv_button_create(lv_screen_active());
+    lv_obj_set_name(first, "ctl_shared_name");
+    lv_obj_t* second = lv_button_create(lv_screen_active());
+    lv_obj_set_name(second, "ctl_shared_name");
+    lv_obj_t* hidden_host = lv_obj_create(lv_screen_active());
+    lv_obj_set_hidden(hidden_host, true);
+    lv_obj_set_name(lv_button_create(hidden_host), "ctl_shared_name");
+
+    CtlClickRig rig;
+    const nlohmann::json r = rig.click("ctl_shared_name");
+    CHECK(r.value("path", std::string()) == helix::path_of(second));
+    REQUIRE(r.contains("name_matches"));
+    CHECK(r["name_matches"] ==
+          nlohmann::json::array({helix::path_of(first), helix::path_of(second)}));
+
+    lv_obj_delete(second);
+    const nlohmann::json single = rig.click("ctl_shared_name");
+    CHECK_FALSE(single.contains("name_matches"));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl geom: names the widget it measured and what hides it",
+                 "[remote][ctl]") {
+    lv_obj_t* host = lv_obj_create(lv_screen_active());
+    lv_obj_set_name(host, "ctl_geom_host");
+    lv_obj_t* inner = lv_obj_create(host);
+    lv_obj_set_name(inner, "ctl_geom_inner");
+
+    CtlClickRig rig;
+    const nlohmann::json shown = rig.call("geom", "name", "ctl_geom_inner");
+    CHECK(shown.value("resolved_path", std::string()) == helix::path_of(inner));
+    CHECK_FALSE(shown.contains("hidden_by"));
+
+    lv_obj_set_hidden(host, true);
+    const nlohmann::json hidden = rig.call("geom", "path", helix::path_of(inner));
+    CHECK(hidden["widgets"][0].value("hidden", true) == false);
+    CHECK(hidden.value("hidden_by", std::string()) == helix::path_of(host));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a hold-only widget says a tap does nothing",
+                 "[remote][ctl][tap_hold]") {
+    lv_obj_t* btn = lv_button_create(lv_screen_active());
+    lv_obj_set_name(btn, "ctl_hold_only");
+    std::vector<int> codes;
+    lv_obj_add_event_cb(btn, record_code_cb, LV_EVENT_LONG_PRESSED, &codes);
+
+    CtlClickRig rig;
+    const nlohmann::json r = rig.click("ctl_hold_only");
+    CHECK(r.value("handlers", 0) == 1);
+    CHECK_FALSE(r.value("tap_handled", true));
+    CHECK(r.value("warning", std::string()).find("long_press") != std::string::npos);
+    CHECK(codes.empty());
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a tap handled by a bubbled-to parent counts",
+                 "[remote][ctl][tap_hold]") {
+    lv_obj_t* parent = lv_obj_create(lv_screen_active());
+    std::vector<int> codes;
+    lv_obj_add_event_cb(parent, record_code_cb, LV_EVENT_SHORT_CLICKED, &codes);
+    lv_obj_t* child = lv_button_create(parent);
+    lv_obj_set_name(child, "ctl_bubbling_child");
+    lv_obj_set_event_bubble(child, true);
+
+    CtlClickRig rig;
+    const nlohmann::json r = rig.click("ctl_bubbling_child");
+    CHECK(r.value("tap_handled", false));
+    CHECK_FALSE(r.contains("warning"));
+    CHECK(codes == std::vector<int>{LV_EVENT_SHORT_CLICKED});
+
+    // Without EVENT_BUBBLE the parent's handler never hears the tap.
+    lv_obj_set_event_bubble(child, false);
+    CHECK_FALSE(rig.click("ctl_bubbling_child").value("tap_handled", true));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl click: a widget its tap deletes gets nothing more",
+                 "[remote][ctl][tap_hold]") {
+    lv_obj_t* parent = lv_obj_create(lv_screen_active());
+    std::vector<int> parent_codes;
+    lv_obj_add_event_cb(parent, record_code_cb, LV_EVENT_CLICKED, &parent_codes);
+    lv_obj_t* btn = lv_button_create(parent);
+    lv_obj_set_name(btn, "ctl_self_deleting");
+    lv_obj_set_event_bubble(btn, true);
+    lv_obj_add_event_cb(
+        btn, [](lv_event_t* e) { lv_obj_delete(lv_event_get_current_target_obj(e)); },
+        LV_EVENT_SHORT_CLICKED, nullptr);
+
+    CtlClickRig rig;
+    rig.click("ctl_self_deleting");
+    CHECK(lv_obj_get_child_count(parent) == 0);
+    CHECK(parent_codes.empty());
 }
 
 // --- ctl overflow ------------------------------------------------------------
@@ -712,7 +958,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     box(roomy, "small_child", 90, 90);
     lv_obj_t* hidden = box(root, "hidden", 100, 100);
     box(hidden, "hidden_child", 150, 150);
-    lv_obj_add_flag(hidden, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(hidden, true);
     lv_obj_t* dotted = lv_label_create(box(root, "dotted_host", 100, 30));
     lv_obj_set_size(dotted, 40, 20);
     lv_label_set_long_mode(dotted, LV_LABEL_LONG_MODE_DOTS);
@@ -725,4 +971,300 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(found[0].obj == tight);
     CHECK(found[0].right == 4);
     CHECK(found[0].bottom == 0);
+}
+
+// --- ctl scroll --------------------------------------------------------------
+
+namespace {
+
+// An overlay shape: a scrolling viewport holding a plain, non-scrolling column
+// that is taller than the viewport, with the target row at its far end.
+struct ScrollTree {
+    lv_obj_t* viewport;
+    lv_obj_t* column;
+    lv_obj_t* row;
+};
+
+ScrollTree build_scroll_tree(lv_obj_t* screen) {
+    auto box = [](lv_obj_t* parent, int32_t w, int32_t h) {
+        lv_obj_t* o = lv_obj_create(parent);
+        lv_obj_set_size(o, w, h);
+        lv_obj_set_style_pad_all(o, 0, 0);
+        lv_obj_set_style_border_width(o, 0, 0);
+        return o;
+    };
+    ScrollTree t{};
+    t.viewport = box(screen, 200, 200);
+    t.column = box(t.viewport, 200, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(t.column, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(t.column, 0, 0);
+    for (int i = 0; i < 9; ++i) {
+        box(t.column, 200, 100);
+    }
+    t.row = box(t.column, 200, 100);
+    lv_obj_update_layout(screen);
+    return t;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: a row below the fold ends up inside the viewport",
+                 "[remote][ctl][scroll]") {
+    ScrollTree t = build_scroll_tree(test_screen());
+    REQUIRE(helix::view_clipper(t.row) == t.viewport);
+
+    CHECK(helix::scroll_into_view(t.row) == nullptr);
+
+    lv_area_t row, view;
+    lv_obj_get_coords(t.row, &row);
+    lv_obj_get_coords(t.viewport, &view);
+    CHECK(row.y1 >= view.y1);
+    CHECK(row.y2 <= view.y2);
+    CHECK(lv_obj_get_scroll_y(t.viewport) == 800);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: an ancestor that cannot scroll is reported",
+                 "[remote][ctl][scroll]") {
+    ScrollTree t = build_scroll_tree(test_screen());
+    lv_obj_set_scrollable(t.viewport, false);
+
+    CHECK(helix::scroll_into_view(t.row) == t.viewport);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "ctl scroll: a widget taller than the viewport only has to overlap it",
+                 "[remote][ctl][scroll]") {
+    ScrollTree t = build_scroll_tree(test_screen());
+    lv_obj_set_height(t.row, 300);
+    lv_obj_update_layout(test_screen());
+
+    CHECK(helix::scroll_into_view(t.row) == nullptr);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: overflow-visible ancestors do not clip",
+                 "[remote][ctl][scroll]") {
+    lv_obj_t* host = lv_obj_create(test_screen());
+    lv_obj_set_size(host, 100, 100);
+    lv_obj_set_style_pad_all(host, 0, 0);
+    lv_obj_t* child = lv_obj_create(host);
+    lv_obj_set_size(child, 50, 50);
+    lv_obj_set_pos(child, 0, 150);
+    lv_obj_update_layout(test_screen());
+    REQUIRE(helix::view_clipper(child) == host);
+
+    lv_obj_set_overflow_visible(host, true);
+    CHECK(helix::view_clipper(child) == nullptr);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: a widget inside a hidden ancestor is not in view",
+                 "[remote][ctl][scroll]") {
+    ScrollTree t = build_scroll_tree(test_screen());
+    lv_obj_set_hidden(t.column, true);
+
+    CHECK(helix::scroll_into_view(t.row) == t.column);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "ctl scroll: a widget on a screen that is not loaded is not in view",
+                 "[remote][ctl][scroll]") {
+    lv_obj_t* other = lv_obj_create(nullptr);
+    ScrollTree t = build_scroll_tree(other);
+
+    CHECK(helix::scroll_into_view(t.row) == other);
+    lv_obj_delete(other);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: an empty clipping ancestor shows nothing",
+                 "[remote][ctl][scroll]") {
+    lv_obj_t* host = lv_obj_create(test_screen());
+    lv_obj_set_size(host, 0, 100);
+    lv_obj_set_pos(host, 50, 0);
+    lv_obj_set_style_pad_all(host, 0, 0);
+    lv_obj_t* child = lv_obj_create(host);
+    lv_obj_set_size(child, 50, 50);
+    // Straddling the empty box's edge, so an overlap test alone would pass it.
+    lv_obj_set_pos(child, -10, 0);
+    lv_obj_update_layout(test_screen());
+
+    CHECK(helix::view_clipper(child) == host);
+}
+
+namespace {
+
+/// The error message `scroll` answers for @p obj, empty when it succeeds.
+std::string scroll_error(CtlClickRig& rig, lv_obj_t* obj) {
+    const nlohmann::json reply = rig.request("scroll", {{"path", helix::path_of(obj)}});
+    if (!reply.contains("error")) {
+        return {};
+    }
+    return reply["error"].value("message", std::string());
+}
+
+void load_screen_cb(lv_event_t* e) {
+    lv_screen_load(static_cast<lv_obj_t*>(lv_event_get_user_data(e)));
+}
+
+} // namespace
+
+// The reply names which kind of ancestor keeps the widget out of view, so the
+// caller knows whether to unhide something, change screens or scroll it.
+TEST_CASE_METHOD(LVGLTestFixture, "ctl scroll: the reply says why a widget stays out of view",
+                 "[remote][ctl][scroll]") {
+    ScrollTree t = build_scroll_tree(lv_screen_active());
+    CtlClickRig rig;
+
+    SECTION("a hidden ancestor") {
+        lv_obj_set_hidden(t.column, true);
+        CHECK_THAT(scroll_error(rig, t.row),
+                   Catch::Matchers::EndsWith("is still out of view: hidden by " +
+                                             helix::path_of(t.column)));
+    }
+    SECTION("an ancestor that clips without scrolling") {
+        lv_obj_set_scrollable(t.viewport, false);
+        CHECK_THAT(scroll_error(rig, t.row),
+                   Catch::Matchers::EndsWith("is still out of view: clipped by " +
+                                             helix::path_of(t.viewport)));
+    }
+    SECTION("a screen that stopped being the loaded one") {
+        // Scrolling the viewport loads another screen, so the row's own screen
+        // is no longer on the display once it has been scrolled into view.
+        lv_obj_t* const home = lv_screen_active();
+        lv_obj_t* other = lv_obj_create(nullptr);
+        lv_obj_add_event_cb(t.viewport, load_screen_cb, LV_EVENT_SCROLL, other);
+        const std::string error = scroll_error(rig, t.row);
+        lv_screen_load(home);
+        lv_obj_delete(other);
+        CHECK_THAT(error, Catch::Matchers::EndsWith("is still out of view: on inactive screen s"));
+    }
+    SECTION("the loaded screen itself, when it does not scroll") {
+        lv_obj_t* const screen = lv_screen_active();
+        const bool screen_scrolls = lv_obj_is_scrollable(screen);
+        lv_obj_set_scrollable(screen, false);
+        lv_obj_t* below = lv_obj_create(screen);
+        lv_obj_set_size(below, 50, 50);
+        lv_obj_set_pos(below, 0, lv_obj_get_height(screen) + 100);
+        lv_obj_update_layout(screen);
+        const std::string error = scroll_error(rig, below);
+        lv_obj_delete(below);
+        if (screen_scrolls) {
+            lv_obj_set_scrollable(screen, true);
+        }
+        CHECK_THAT(error, Catch::Matchers::EndsWith("is still out of view: clipped by " +
+                                                    helix::path_of(screen)));
+    }
+    SECTION("nothing in the way") {
+        CHECK(scroll_error(rig, t.row).empty());
+    }
+}
+
+// --- ctl freeze over the socket -----------------------------------------
+
+// A spinner hidden before a freeze has parked its animations; drawn while frozen,
+// restarting them would resume LVGL's paused animation timer and move every
+// animation on screen under a capture.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "ctl freeze: a spinner shown while frozen stays still until unfreeze",
+                 "[remote][ctl][freeze]") {
+    lv_obj_t* box = lv_obj_create(test_screen());
+    lv_obj_set_size(box, 200, 200);
+    const char* attrs[] = {"size", "md", nullptr};
+    lv_obj_t* spinner = static_cast<lv_obj_t*>(lv_xml_create(box, "spinner", attrs));
+    REQUIRE(spinner != nullptr);
+    lv_refr_now(nullptr);
+    process_lvgl(100);
+    lv_obj_set_hidden(box, true);
+    process_lvgl(100);
+    REQUIRE(lv_anim_get(spinner, nullptr) == nullptr);
+
+    CtlClickRig rig;
+    struct Unfreeze {
+        CtlClickRig& rig;
+        ~Unfreeze() {
+            rig.request("unfreeze", nlohmann::json::object());
+        }
+    } unfreeze_on_exit{rig};
+
+    REQUIRE(rig.request("freeze", nlohmann::json::object())["result"].value("frozen", false));
+    lv_obj_set_hidden(box, false);
+    lv_refr_now(nullptr);
+    process_lvgl(100);
+    CHECK(lv_anim_get(spinner, nullptr) == nullptr);
+
+    REQUIRE_FALSE(
+        rig.request("unfreeze", nlohmann::json::object())["result"].value("frozen", true));
+    lv_obj_invalidate(spinner);
+    lv_refr_now(nullptr);
+    CHECK(lv_anim_get(spinner, nullptr) != nullptr);
+
+    lv_obj_delete(box);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl perf reports drawn frames and overlay open times",
+                 "[remote][ctl][overlay_open_trace]") {
+    lv_display_t* display = lv_display_get_default();
+    helix::attach_print_health_counters(display);
+    lv_obj_t* probe = lv_obj_create(lv_screen_active());
+    helix::nav::overlay_open_requested(probe, "CtlPerfProbe", true,
+                                       std::chrono::steady_clock::now());
+    helix::nav::overlay_open_pushed(probe);
+    lv_obj_invalidate(lv_screen_active());
+    lv_refr_now(display);
+
+    CtlClickRig rig;
+    const nlohmann::json reply = rig.request("perf", nlohmann::json::object());
+    REQUIRE(reply.contains("result"));
+    const nlohmann::json& perf = reply["result"];
+    CHECK(perf["frames"]["drawn"].get<uint64_t>() > 0);
+    const auto& overlays = perf["overlays"];
+    CHECK(std::any_of(overlays.begin(), overlays.end(), [](const nlohmann::json& o) {
+        return o["name"] == "CtlPerfProbe" && o["opens"].get<int>() >= 1;
+    }));
+    lv_obj_delete(probe);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl resize sets the display size and refuses a non-positive one",
+                 "[remote][ctl]") {
+    lv_display_t* display = lv_display_get_default();
+    const int32_t w0 = lv_display_get_horizontal_resolution(display);
+    const int32_t h0 = lv_display_get_vertical_resolution(display);
+    CtlClickRig rig;
+
+    rig.request("resize", {{"width", 0}, {"height", h0 - 10}});
+    rig.request("resize", {{"width", w0 - 10}, {"height", -1}});
+    CHECK(lv_display_get_horizontal_resolution(display) == w0);
+    CHECK(lv_display_get_vertical_resolution(display) == h0);
+
+    rig.request("resize", {{"width", w0 - 10}, {"height", h0 - 10}});
+    CHECK(lv_display_get_horizontal_resolution(display) == w0 - 10);
+    CHECK(lv_display_get_vertical_resolution(display) == h0 - 10);
+
+    lv_display_set_resolution(display, w0, h0);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture,
+                 "ctl wait_for takes its observer off the subject when it times out",
+                 "[remote][ctl]") {
+    static helix::Subject probe;
+    probe.init_int(0);
+    lv_xml_register_subject(nullptr, "ctl_wait_for_probe", &probe);
+    CtlClickRig rig;
+
+    const nlohmann::json reply =
+        rig.request("wait_for", {{"name", "ctl_wait_for_probe"}, {"value", 1}, {"timeout", 1}});
+    CHECK(reply.contains("error"));
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(lv_ll_get_len(&(&probe)->subs_ll) == 0);
+    probe.reset();
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "ctl set writes a string subject", "[remote][ctl]") {
+    static char buf[32];
+    static helix::Subject probe;
+    probe.init_string(buf, "before");
+    lv_xml_register_subject(nullptr, "ctl_set_string_probe", &probe);
+    CtlClickRig rig;
+
+    rig.request("set", {{"name", "ctl_set_string_probe"}, {"value", "after"}});
+    CHECK(std::string(lv_subject_get_string(&probe)) == "after");
+    probe.reset();
 }

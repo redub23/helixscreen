@@ -4,7 +4,9 @@
 #include "hv/HttpMessage.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,22 +43,113 @@ CaStore find_ca_store();
 /// so every handshake fails instead of passing unverified. Null without OpenSSL.
 void* make_client_ctx(const CaStore& store);
 
+/// The stage a request or download failed at.
+enum class FailureKind {
+    None,
+    Http,         ///< a response arrived with a status other than 200
+    TlsCert,      ///< the chain or the host name failed verification
+    TlsHandshake, ///< the TLS handshake failed for any other reason
+    Dns,          ///< the host name did not resolve
+    Connect,      ///< the TCP connection was refused or unreachable
+    Timeout,      ///< the connection or the whole request ran out of time
+    Transfer,     ///< the connection failed after the request was sent
+    NoResponse,   ///< the connection closed before a status line arrived
+    ShortBody,    ///< the body ended before its Content-Length
+    EmptyBody,    ///< a 200 response with no body at all
+    TooLarge,     ///< the body is larger than the request's limit
+    Redirect,     ///< a redirect that downgrades to http, or too many of them
+    FileOpen,     ///< the staging file could not be created
+    FileWrite,    ///< writing the staging file failed (ENOSPC, EIO)
+    FileRename,   ///< the finished file could not be moved into place
+};
+
+/// A fixed lowercase token for `kind` ("tls_cert", "short_body"); empty for None.
+const char* failure_kind_name(FailureKind kind);
+
+/// Why a trusted_request() or trusted_download() came back empty.
+struct TransferFailure {
+    FailureKind kind = FailureKind::None;
+    /// Status of the last response, -1 when none arrived.
+    int http_status = -1;
+    /// TlsCert: the X509_V_ERR_* code. Connect, Transfer, File*: the errno.
+    /// Otherwise libhv's return code, or 0.
+    int code = 0;
+    /// Host of the request that failed, after any redirects. Raw: may name any host.
+    std::string host;
+};
+
+/// The body limit of a request that keeps its whole body, however large.
+constexpr size_t kNoBodyLimit = SIZE_MAX;
+
 /// requests::request() for one of our own endpoints: the server certificate is
 /// verified, and redirects are followed on the same verifying context. Null on any
-/// transport or verification failure. With no CA store on the device it logs one
-/// warning and sends unverified.
-HttpResponsePtr trusted_request(const HttpRequestPtr& req);
+/// transport or verification failure, with the reason in `failure` when given. With
+/// no CA store on the device it logs one warning and sends unverified.
+///
+/// A response body over `max_body_bytes` is never held: a Content-Length or chunk size
+/// that declares more is refused before its body is read, and a body that grows past
+/// the limit ends the transfer. Either returns null with FailureKind::TooLarge. A
+/// limited request streams its body through `req->http_cb`, so it sets none of its own.
+HttpResponsePtr trusted_request(const HttpRequestPtr& req, TransferFailure* failure = nullptr,
+                                size_t max_body_bytes = kNoBodyLimit);
 
-/// requests::downloadFile() over trusted_request().
+/// How long a trusted_download() response may go without a byte before it fails.
+constexpr int kDownloadIdleTimeoutMs = 60 * 1000;
+
+/// Stops a trusted_download() from another thread: the transfer ends within about a
+/// second of cancel(), even while the server sends nothing.
+class TransferCancel {
+  public:
+    void cancel();
+    bool cancelled() const;
+
+    /// trusted_download()'s own: binds the request it sends, false when already cancelled.
+    bool attach(HttpRequest* req);
+    void detach();
+
+  private:
+    mutable std::mutex mutex_;
+    HttpRequest* req_ = nullptr;
+    bool cancelled_ = false;
+};
+
+/// requests::downloadFile() over trusted_request(). 0 on failure, with the reason in
+/// `failure` when given. A response that sends nothing for kDownloadIdleTimeoutMs fails
+/// as FailureKind::Timeout, and @p cancel, when given, stops it from another thread.
 size_t trusted_download(const std::string& url, const std::string& path,
-                        const std::function<void(size_t received, size_t total)>& progress);
+                        const std::function<void(size_t received, size_t total)>& progress,
+                        TransferFailure* failure = nullptr, TransferCancel* cancel = nullptr);
 
 namespace detail {
 /// `location` from a redirect response, resolved against the URL that returned it.
 std::string resolve_location(const std::string& current_url, const std::string& location);
 
-/// trusted_request() with an explicit context, for tests.
-HttpResponsePtr trusted_request(const HttpRequestPtr& req, void* ssl_ctx);
+/// What the verifying context saw of one send's TLS handshake.
+struct SendTrace {
+    bool handshake_started = false;
+    bool handshake_done = false;
+    int cert_error = 0; ///< X509_V_ERR_* the verify callback rejected with, 0 if none
+};
+
+/// The stage a failed hv::HttpClient::send() stopped at, from its return code `rc`
+/// (negative for a connect-stage failure, positive for one after it), what the
+/// handshake trace saw, and whether the host resolves now.
+TransferFailure classify_send_failure(int rc, const SendTrace& trace, bool host_resolves);
+
+/// trusted_request() with an explicit context, for tests. @p recv_idle_timeout_ms fails a
+/// response that goes that long without a byte (0: only the request's own timeout).
+HttpResponsePtr trusted_request(const HttpRequestPtr& req, void* ssl_ctx,
+                                TransferFailure* failure = nullptr,
+                                size_t max_body_bytes = kNoBodyLimit, int recv_idle_timeout_ms = 0);
+
+/// trusted_download() with an explicit context, for tests. @p retry_delay_ms is
+/// how long libhv waits before re-sending a request whose connection dropped.
+size_t trusted_download(const std::string& url, const std::string& path,
+                        const std::function<void(size_t received, size_t total)>& progress,
+                        void* ssl_ctx, TransferFailure* failure,
+                        uint32_t retry_delay_ms = DEFAULT_HTTP_FAIL_RETRY_DELAY,
+                        TransferCancel* cancel = nullptr,
+                        int idle_timeout_ms = kDownloadIdleTimeoutMs);
 } // namespace detail
 
 } // namespace helix::tls

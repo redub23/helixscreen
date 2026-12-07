@@ -6,31 +6,40 @@
  * @brief Pointing the live connection at another printer drops what the last one left.
  */
 
-#include "ui_update_queue.h"
+#include "ui_print_start_controller.h"
 
 #include "../fake_moonraker_client.h"
 #include "../lvgl_test_fixture.h"
+#include "../test_helpers/config_dir_guard.h"
 #include "../test_helpers/config_test_access.h"
 #include "../test_helpers/moonraker_manager_test_access.h"
 #include "../test_helpers/print_history_manager_test_access.h"
 #include "../test_helpers/print_state_test_drivers.h"
 #include "../test_helpers/scoped_moonraker_client.h"
 #include "../test_helpers/sound_manager_test_access.h"
-#include "../test_helpers/update_queue_test_access.h"
+#include "ams_backend_afc.h"
 #include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "app_globals.h"
 #include "config.h"
+#include "core/data_root_resolver.h"
+#include "core/update_queue.h"
 #include "m300_sound_backend.h"
 #include "moonraker_manager.h"
 #include "print_history_manager.h"
 #include "print_start_collector.h"
+#include "print_stop_reason.h"
+#include "printer_discovery.h"
 #include "printer_retarget.h"
 #include "printer_state.h"
 #include "sound_manager.h"
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "../catch_amalgamated.hpp"
 #include "hv/json.hpp"
@@ -76,6 +85,21 @@ class RetargetFixture : public LVGLTestFixture {
         set_moonraker_manager(nullptr);
     }
 
+    /// The client's notify_gcode_response taps named @p handler.
+    size_t gcode_taps(const std::string& handler) const {
+        size_t n = 0;
+        for (const auto& cb : client_->method_callbacks["notify_gcode_response"]) {
+            n += cb.handler_name == handler ? 1 : 0;
+        }
+        return n;
+    }
+
+    /// The taps that are not the stop-reason tracker's.
+    size_t collector_taps() const {
+        return client_->method_callbacks["notify_gcode_response"].size() -
+               gcode_taps(helix::PrintStopReasonTracker::kHandlerName);
+    }
+
     static std::string shown_name() {
         return lv_subject_get_string(get_printer_state().get_active_printer_name_subject());
     }
@@ -94,22 +118,14 @@ class RetargetFixture : public LVGLTestFixture {
 
 TEST_CASE_METHOD(RetargetFixture, "Retarget: connects to the active printer as a new printer",
                  "[multi-printer][retarget]") {
-    REQUIRE(helix::AmsState::instance().backend_count() == 1);
+    REQUIRE(helix::AmsState::instance().get_backend() != nullptr);
     REQUIRE(shown_name() == "Alpha");
 
     CHECK(helix::retarget_printer_connection());
 
     CHECK(client_->get_last_url() == "ws://10.0.0.2:7126/websocket");
-    CHECK(helix::AmsState::instance().backend_count() == 0);
+    CHECK_FALSE(helix::AmsState::instance().get_backend() != nullptr);
     CHECK(shown_name() == "Beta");
-}
-
-TEST_CASE_METHOD(RetargetFixture, "Reconnect: the same printer keeps its AMS backends",
-                 "[multi-printer][retarget]") {
-    CHECK(helix::reconnect_active_printer());
-
-    CHECK(client_->get_last_url() == "ws://10.0.0.2:7126/websocket");
-    CHECK(helix::AmsState::instance().backend_count() == 1);
 }
 
 TEST_CASE_METHOD(RetargetFixture, "Retarget: a transport that cannot start reports failure",
@@ -154,12 +170,61 @@ TEST_CASE_METHOD(RetargetFixture, "Connect: every connection gets a print-start 
     // next printer's gcode.
     first->start();
     REQUIRE(first->is_active());
-    REQUIRE(client_->method_callbacks["notify_gcode_response"].size() == 1);
+    REQUIRE(collector_taps() == 1);
     REQUIRE(helix::retarget_printer_connection());
     CHECK(manager_.print_start_collector() != nullptr);
     CHECK(manager_.print_start_collector() != first);
     CHECK_FALSE(first->is_active());
-    CHECK(client_->method_callbacks["notify_gcode_response"].empty());
+    // The new collector listens from connect on, for console lines that announce a
+    // printer-side start; the old one's tap is gone, or there would be two.
+    CHECK(collector_taps() == 1);
+}
+
+TEST_CASE_METHOD(RetargetFixture,
+                 "Connect: a replaced print-start wiring stops observing the printer's subjects",
+                 "[multi-printer][retarget][print_start]") {
+    // Each connect builds a fresh wiring whose guards observe these subjects for the new
+    // collector. A guard the switch fails to drop keeps its wiring alive, and with it a
+    // second arming decision on every print-state edge for a collector that is gone.
+    auto& ps = get_printer_state();
+    auto& print = ps.print_state();
+    const std::vector<std::pair<const char*, lv_subject_t*>> wired = {
+        {"print_state_enum", print.get_print_state_enum_subject()},
+        {"preparing_epoch", print.get_preparing_epoch_subject()},
+        {"print_start_phase", print.get_print_start_phase_subject()},
+        {"layer_current", print.get_print_layer_current_subject()},
+        {"print_duration", print.get_print_duration_subject()},
+        {"klippy_state", ps.network_state().get_klippy_state_subject()},
+    };
+    const auto observers = [](lv_subject_t* subject) { return lv_ll_get_len(&subject->subs_ll); };
+
+    REQUIRE(helix::connect_active_printer());
+    std::vector<uint32_t> after_connect;
+    for (const auto& [name, subject] : wired) {
+        INFO(name);
+        REQUIRE(observers(subject) > 0);
+        after_connect.push_back(observers(subject));
+    }
+
+    REQUIRE(helix::retarget_printer_connection());
+    REQUIRE(helix::retarget_printer_connection());
+
+    for (size_t i = 0; i < wired.size(); ++i) {
+        INFO(wired[i].first);
+        CHECK(observers(wired[i].second) == after_connect[i]);
+    }
+}
+
+TEST_CASE_METHOD(RetargetFixture, "Connect: every connection tracks why its prints stop",
+                 "[multi-printer][retarget][stop_reason]") {
+    REQUIRE(gcode_taps(helix::PrintStopReasonTracker::kHandlerName) == 0);
+
+    REQUIRE(helix::connect_active_printer());
+    CHECK(gcode_taps(helix::PrintStopReasonTracker::kHandlerName) == 1);
+
+    // A switch replaces the tracker; the old one's tap goes with it.
+    REQUIRE(helix::retarget_printer_connection());
+    CHECK(gcode_taps(helix::PrintStopReasonTracker::kHandlerName) == 1);
 }
 
 TEST_CASE_METHOD(RetargetFixture, "Connect: a transport that cannot start gets no collector",
@@ -179,7 +244,7 @@ TEST_CASE_METHOD(RetargetFixture,
     ps.update_from_status(
         nlohmann::json{{"display_status", {{"message", "Your part is finished!"}}},
                        {"heater_bed", {{"temperature", 61.0}, {"target", 60.0}}}});
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
     REQUIRE(ps.print_state().get_print_job_state() == helix::PrintJobState::COMPLETE);
     REQUIRE(std::string(lv_subject_get_string(ps.print_state().get_display_message_subject())) ==
             "Your part is finished!");
@@ -193,7 +258,7 @@ TEST_CASE_METHOD(RetargetFixture,
     REQUIRE_FALSE(history.get_jobs().empty());
 
     helix::retarget_printer_connection();
-    helix::ui::UpdateQueueTestAccess::drain_all(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain_until_empty();
 
     CHECK(ps.print_state().get_print_job_state() == helix::PrintJobState::STANDBY);
     CHECK(
@@ -201,6 +266,23 @@ TEST_CASE_METHOD(RetargetFixture,
     CHECK(lv_subject_get_int(ps.temperature_state().get_bed_temp_subject()) == 0);
     CHECK(history.get_jobs().empty());
     set_print_history_manager(nullptr);
+}
+
+TEST_CASE_METHOD(RetargetFixture, "Retarget: the previous printer's chamber air controls go",
+                 "[multi-printer][retarget][chamber_air]") {
+    auto& ps = get_printer_state();
+    helix::PrinterDiscovery u1;
+    u1.parse_objects(nlohmann::json::array({"purifier", "fm175xx_reader", "tool"}));
+    ps.chamber_air().set_hardware(u1);
+    ps.chamber_air().apply(helix::chamber_air::read_status(
+        u1, nlohmann::json{{"purifier", {{"power_detected", true}, {"mode", 1}}}}));
+    REQUIRE(lv_subject_get_int(ps.chamber_air().available_subject()) == 1);
+
+    helix::retarget_printer_connection();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(lv_subject_get_int(ps.chamber_air().available_subject()) == 0);
+    CHECK(lv_subject_get_int(ps.chamber_air().mode_subject()) == -1);
 }
 
 TEST_CASE_METHOD(RetargetFixture, "Retarget: the previous printer's M300 beeper is dropped",
@@ -217,4 +299,53 @@ TEST_CASE_METHOD(RetargetFixture, "Retarget: the previous printer's M300 beeper 
     CHECK((after == nullptr || !after->needs_moonraker_client()));
     sound.shutdown();
     sound.set_moonraker_client(nullptr);
+}
+
+namespace {
+/// An AFC backend that counts the tool-map writes reaching it, in a count that
+/// outlives the backend.
+class TallyAfcBackend : public helix::AmsBackendAfc {
+  public:
+    explicit TallyAfcBackend(std::shared_ptr<int> writes)
+        : AmsBackendAfc(nullptr, nullptr), writes_(std::move(writes)) {}
+    helix::AmsError can_set_tool_mapping(int, int) const override {
+        return helix::AmsErrorHelper::success();
+    }
+    helix::AmsError set_tool_mapping_impl(int, int) override {
+        ++*writes_;
+        return helix::AmsErrorHelper::success();
+    }
+    std::vector<int> get_tool_mapping() const override {
+        return {1, 2};
+    }
+
+  private:
+    std::shared_ptr<int> writes_;
+};
+} // namespace
+
+TEST_CASE_METHOD(RetargetFixture,
+                 "Retarget: a replay waiting on a report never writes to the previous printer",
+                 "[multi-printer][retarget][remap-restart]") {
+    helix::ConfigDirGuard config_dir{"retarget_remap"};
+    const auto record = std::filesystem::path(helix::get_user_config_dir()) / "pending_remap.json";
+    std::filesystem::create_directories(record.parent_path());
+    {
+        std::ofstream ofs(record);
+        ofs << R"({"backend_index":0,"backend_type":2,"tool_mapping":[2,1]})";
+    }
+    auto writes = std::make_shared<int>(0);
+    helix::AmsState::instance().set_backend(std::make_unique<TallyAfcBackend>(writes));
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::READY);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    helix::ui::PrintStartController controller{get_printer_state(), nullptr};
+    controller.recover_pending_remap(helix::ReportedPrintActivity::Unknown);
+
+    // The neutral standby the switch writes is not the previous printer's report;
+    // its backends are gone before that report can restore onto them.
+    helix::retarget_printer_connection();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(*writes == 0);
+    helix::AmsState::instance().clear_pending_tool_map_restore();
 }

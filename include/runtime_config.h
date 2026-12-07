@@ -6,7 +6,8 @@
  * @brief Test mode flags and mock backend selection at runtime
  *
  * @pattern Runtime conditionals instead of compile-time #ifdefs
- * @threading Set once at startup; read-only thereafter
+ * @threading Set once at startup; read-only thereafter, except `sim_speedup`,
+ *            which mock workers read while tests reassign the whole struct
  *
  * @see should_mock_wifi(), should_mock_moonraker() for mock selection pattern
  */
@@ -14,6 +15,7 @@
 #pragma once
 
 #include "env_knobs.h"
+#include "relaxed_atomic.h"
 
 #include <cstdio>      // For snprintf in get_default_test_file_path()
 #include <cstdlib>     // For getenv in should_mock_remote_printer()
@@ -73,13 +75,13 @@ struct RuntimeConfig {
     static constexpr const char* TEST_GCODE_DIR = "assets/test_gcodes";
 
     /// Default test file used when auto-starting prints or generating mock history
-    static constexpr const char* DEFAULT_TEST_FILE = "3DBenchy.gcode";
+    static constexpr const char* kDefaultTestFile = "3DBenchy.gcode";
 
     /// Production config file path
-    static constexpr const char* PROD_CONFIG_PATH = "config/settings.json";
+    static constexpr const char* kProdConfigPath = "config/settings.json";
 
     /// Test mode config file path (separate from production to avoid conflicts)
-    static constexpr const char* TEST_CONFIG_PATH = "config/settings-test.json";
+    static constexpr const char* kTestConfigPath = "config/settings-test.json";
 
     /**
      * @brief Get full path to default test G-code file
@@ -89,7 +91,7 @@ struct RuntimeConfig {
         // Static buffer to hold the constructed path
         static char path_buf[256] = {};
         if (path_buf[0] == '\0') {
-            snprintf(path_buf, sizeof(path_buf), "%s/%s", TEST_GCODE_DIR, DEFAULT_TEST_FILE);
+            snprintf(path_buf, sizeof(path_buf), "%s/%s", TEST_GCODE_DIR, kDefaultTestFile);
         }
         return path_buf;
     }
@@ -107,7 +109,9 @@ struct RuntimeConfig {
         -1; ///< G-code render mode override (-1=use settings, 0=auto, 1=3D, 2=2D)
 
     // Mock simulation options
-    double sim_speedup = 1.0;    ///< Simulation speedup factor (--sim-speed, requires --test)
+    /// Simulation speedup factor (--sim-speed, requires --test). Atomic because
+    /// mock worker threads read it through `helix::sim::SimSpeed::global()`.
+    helix::RelaxedAtomic<double> sim_speedup = 1.0;
     int mock_ams_gate_count = 4; ///< Number of gates for mock AMS (HELIX_AMS_GATES env var)
 
     // Development/debugging options
@@ -135,7 +139,9 @@ struct RuntimeConfig {
      * @brief Check if debug touch visualization is enabled
      *
      * When enabled, a ripple effect is drawn at each touch point for debugging
-     * touch accuracy and hit areas. Enabled via --debug-touches flag.
+     * touch accuracy and hit areas. Enabled by the --debug-touches flag, by
+     * HELIX_DEBUG_TOUCH or HELIX_DEBUG_TOUCHES in the environment, or by the
+     * settings_debug_touches setting.
      *
      * @return true if debug touch visualization is enabled
      */
@@ -233,6 +239,36 @@ struct RuntimeConfig {
     }
 
     /**
+     * @brief Whether the mock Moonraker plays dead, and how
+     *
+     * HELIX_MOCK_MOONRAKER_DOWN under --test: the mock never connects and reports
+     * the outage escalated, the outage monitor reads "no Moonraker process, port
+     * refused, booted long ago", and the restart script is simulated: nothing runs.
+     * "unsupported" also answers the restart check with "no known way".
+     * @return "restart", "unsupported", or "" when off (unset, "0", or not --test)
+     */
+    std::string mock_moonraker_down() const {
+        if (!test_mode)
+            return {};
+        const char* v = std::getenv("HELIX_MOCK_MOONRAKER_DOWN");
+        if (!v || !*v || std::string(v) == "0")
+            return {};
+        return std::string(v) == "unsupported" ? "unsupported" : "restart";
+    }
+
+    /**
+     * @brief Whether a chamber air accessory's first-fit notice may show.
+     *
+     * A mock run starts from an empty config and reports the accessory fitted,
+     * so every run would be its first fit and open two modals over whatever a
+     * screenshot or ctl script is driving. Test mode counts the notice as shown
+     * unless HELIX_MOCK_CHAMBER_AIR_NOTICE asks for it.
+     */
+    bool should_show_chamber_air_first_fit() const {
+        return !test_mode || helix::env_flag("HELIX_MOCK_CHAMBER_AIR_NOTICE");
+    }
+
+    /**
      * @brief Check if USB should use mock implementation
      * @return true if test mode is enabled
      */
@@ -283,6 +319,9 @@ struct RuntimeConfig {
     constexpr bool should_mock_sensors() const {
         return false;
     }
+    constexpr bool should_show_chamber_air_first_fit() const {
+        return true;
+    }
 #endif
 
     /**
@@ -324,28 +363,6 @@ struct RuntimeConfig {
      */
     bool should_show_runout_modal() const;
 };
-
-/**
- * @brief Whether this AMS backend owns the runout surface WHILE A JOB HOLDS
- *        THE MACHINE.
- *
- * The phase-aware sibling of the ownership rule inside
- * RuntimeConfig::should_show_runout_modal(): while a job runs, a backend that
- * raises its own runout fault (Happy Hare, AFC, CFS via classify_error() /
- * current_error()) already has that fault on screen with hardware-derived
- * recovery actions, so the generic sensor-edge toast only restates it
- * (prestonbrown/helixscreen#1388). AD5X IFS is deliberately NOT an owner
- * here: its runout detector fires only while paused and only after a
- * 30-180s confirm dwell, so at the sensor edge nothing has fired yet and
- * quieting the toast would open a silent window - the toast is the immediate
- * surface. Backends with no runout surface of their own (ACE, QIDI Box, tool
- * changers) and AmsType::NONE never own it: for them the toast is the only
- * runout signal there is.
- *
- * @return true if, during a job, this backend surfaces the runout itself and
- *         the generic sensor-edge toast should stand down
- */
-bool backend_owns_runout_during_job(helix::AmsType type);
 
 /**
  * @brief Get global runtime configuration

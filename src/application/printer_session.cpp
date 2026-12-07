@@ -11,7 +11,6 @@
 #include "ui_notification.h"
 #include "ui_notification_history.h"
 #include "ui_notification_manager.h"
-#include "ui_observer_guard.h"
 #include "ui_panel_belt_tension.h"
 #include "ui_panel_home.h"
 #include "ui_panel_input_shaper.h"
@@ -21,17 +20,24 @@
 #include "ui_settings_about.h"
 #include "ui_spaghetti_detection_modal.h"
 #include "ui_toast_manager.h"
-#include "ui_update_queue.h"
 #include "ui_utils.h"
 #include "ui_wizard.h"
 
 #include "active_print_media_manager.h"
 #include "ams_state.h"
 #include "app_globals.h"
+#include "bed_mesh_state.h"
+#include "bed_occupancy_state.h"
 #include "cjk_font_manager.h"
 #include "cli_args.h"
 #include "config.h"
+#include "core/observer_guard.h"
+#include "core/static_panel_registry.h"
+#include "core/static_subject_registry.h"
+#include "core/update_queue.h"
+#include "demo_overlays.h"
 #include "detection_manager.h"
+#include "detection_source_table.h"
 #include "discovery_steps.h"
 #include "display_manager.h"
 #include "filament_consumption_tracker.h"
@@ -39,10 +45,10 @@
 #include "helix_version.h"
 #include "job_queue_state.h"
 #include "json_utils.h"
-#include "k2_stock_detection_source.h"
 #include "led/led_auto_state.h"
 #include "led/led_controller.h"
 #include "light_button_config.h"
+#include "material_z_offset_state.h"
 #include "memory_monitor.h"
 #include "mock_performance_source.h"
 #include "moonraker_api.h"
@@ -59,23 +65,20 @@
 #include "printer_discovery.h"
 #include "printer_retarget.h"
 #include "printer_state.h"
+#include "queued_job_start.h"
 #include "sensor_state.h"
 #include "session_wiring.h"
 #include "settings_manager.h"
 #include "sound_manager.h"
 #include "spoolman_active_spool_sync.h"
 #include "spoolman_catalog_search.h"
-#include "static_panel_registry.h"
-#include "static_subject_registry.h"
 #include "subject_initializer.h"
-#include "system/afc_message_dedup.h"
 #include "system/crash_handler.h"
 #include "system/crash_history.h"
 #include "system/telemetry_manager.h"
 #include "system/update_checker.h"
 #include "temperature_history_manager.h"
 #include "timelapse_state.h"
-#include "u1_stock_detection_source.h"
 #include "ui/ui_widget_helpers.h"
 #include "upgrade_banner.h"
 #include "xml_registration.h"
@@ -103,9 +106,16 @@ PrinterSession::PrinterSession(Config*& config, AsyncLifetimeGuard& async, lv_ob
               [] { helix::nav::set_active(PanelId::Home); }}),
       m_screen(screen), m_prompter(
                             async, [this] { return m_screen; },
-                            [this] { return m_moonraker ? m_moonraker->api() : nullptr; }) {}
+                            [this] { return m_moonraker ? m_moonraker->api() : nullptr; }) {
+    set_type_mismatch_demo([this](const std::string& detected, int confidence,
+                                  const std::string& saved, bool open_review) {
+        m_prompter.show_type_mismatch_demo(detected, confidence, saved, open_review);
+    });
+}
 
-PrinterSession::~PrinterSession() = default;
+PrinterSession::~PrinterSession() {
+    set_type_mismatch_demo(nullptr);
+}
 
 void PrinterSession::reset_discovery_session() {
     m_hw_changes.reset();
@@ -131,15 +141,13 @@ void PrinterSession::cancel_add_printer_wizard() {
 bool PrinterSession::init_core_subjects() {
     m_subjects = std::make_unique<SubjectInitializer>();
 
-    // Phase 1-3: Core subjects, PrinterState, AmsState
-    // These must exist before MoonrakerManager::init() can create the API
+    // Core subjects, PrinterState and AmsState must exist before MoonrakerManager::init()
+    // can create the API.
     m_subjects->init_core_and_state();
 
-    // Register the ams_current_tool_text formatter (a translated position
-    // label, e.g. "Tool 1", or "---") now that AmsState's subjects are live.
-    // The print status panel embeds <ams_current_tool> and binds
-    // ams_current_tool_text — without this observer the lane label stays at
-    // its default "---" until a user navigates into an AMS panel.
+    // Register the AMS tool text formatters (toolchange progress, the nozzle
+    // badge) now that AmsState's subjects are live, so the print status panel
+    // shows them before a user navigates into an AMS panel.
     helix::ui::init_ams_tool_text_observers();
 
     // Tool and extruder names are translated where the printer layer discovers
@@ -159,40 +167,28 @@ bool PrinterSession::init_core_subjects() {
 }
 
 bool PrinterSession::init_panel_subjects() {
-    // Phase 4: Panel subjects with API injection
-    // API is now available from MoonrakerManager
+    // Panel subjects take the API from MoonrakerManager.
     m_subjects->init_panels(m_moonraker->api(), *get_runtime_config());
 
-    // Phase 5-7: Observers and utility subjects
-    m_subjects->init_post(*get_runtime_config());
+    // Observers and utility subjects.
+    m_subjects->init_post(m_moonraker->api(), *get_runtime_config());
 
     // E-stop, abort, keyboard, notifications and toasts, and the trackers: after the panel
     // subjects, before the shell.
     helix::init_session_services(m_moonraker->api(), m_screen);
 
-    // Spaghetti / failed-print detection
-    // (see docs/devel/printers/SNAPMAKER_U1_SUPPORT.md, defect_detection)
+    // Spaghetti / failed-print detection.
     // Must happen after MoonrakerClient + PrinterState exist (above).
     {
-        auto u1 = std::make_unique<helix::detection::U1StockSource>(&get_printer_state());
-        u1->start();
-        // K2: replaces the stock camera loop the installer disables. Probes
-        // capability itself (K2 + /usr/bin/detection) and stays inert elsewhere.
-        auto k2 = std::make_unique<helix::detection::K2StockDetectionSource>(&get_printer_state());
-        k2->start();
         auto& dm = helix::detection::DetectionManager::instance();
-        dm.register_source(std::move(u1));
-        dm.register_source(std::move(k2));
+        helix::detection::register_builtin_sources(dm, &get_printer_state());
         dm.init(get_moonraker_client(), &get_printer_state());
-        dm.set_policy("u1_stock", static_cast<helix::detection::DetectionPolicy>(
-                                      SettingsManager::instance().get_detection_policy_u1()));
         dm.set_presenter(
             [](const helix::detection::DetectionEvent& e, helix::detection::DetectionPolicy p) {
                 helix::detection::present_detection(e, p);
             });
     }
 
-    // Register notification callbacks
     helix::ui::notification_register_callbacks();
     ui_panel_screws_tilt_register_callbacks();
     ui_panel_input_shaper_register_callbacks();
@@ -219,6 +215,10 @@ bool PrinterSession::init_panel_subjects() {
             std::make_unique<helix::perf::MoonrakerPerformanceSource>(m_moonraker->api()));
     }
     spdlog::debug("[Application] PerformanceState initialized");
+
+    // Follow the active bed mesh from here on, so the stats are current before any
+    // panel or home tile that reads them exists.
+    helix::BedMeshState::instance().attach(m_moonraker->api());
 
     spdlog::debug("[Application] Panel subjects initialized");
     helix::MemoryMonitor::log_now("after_panel_subjects_init");
@@ -253,13 +253,9 @@ bool PrinterSession::init_moonraker() {
         return false;
     }
 
-    // API is now injected at panel construction in init_panel_subjects()
-    // No need for deferred inject_api() call
-
-    // Register MoonrakerManager globally
     set_moonraker_manager(m_moonraker.get());
 
-    // Discovery callbacks on the client update the API's hardware_ and run
+    // Discovery callbacks on the client hand each pass to PrinterState and run
     // the discovery pipeline.
     setup_discovery_callbacks();
 
@@ -270,7 +266,12 @@ bool PrinterSession::init_moonraker() {
     set_print_history_manager(m_history_manager.get());
     spdlog::debug("[Application] PrintHistoryManager created");
 
-    // Create job queue state manager
+    // Whether a finished print may still be on the bed, for the plate and its lift
+    m_bed_occupancy_state =
+        std::make_unique<BedOccupancyState>(get_printer_state(), m_history_manager.get());
+    m_bed_occupancy_state->init_subjects();
+    set_bed_occupancy_state(m_bed_occupancy_state.get());
+
     m_job_queue_state = std::make_unique<JobQueueState>(m_moonraker->api(), get_moonraker_client());
     m_job_queue_state->init_subjects();
     set_job_queue_state(m_job_queue_state.get());
@@ -289,7 +290,6 @@ bool PrinterSession::init_moonraker() {
         m_screen = active_screen;
     }
 
-    // Initialize memory stats overlay
     MemoryStatsOverlay::instance().init(m_screen, m_host.args.show_memory);
 
     spdlog::debug("[Application] Moonraker initialized");
@@ -416,21 +416,19 @@ void PrinterSession::setup_discovery_callbacks() {
 
 #if HELIX_HAS_PLUGINS
     // Moonraker pushes notify_filelist_changed for every file operation in
-    // every root; only the plugin folder may cost a sync. The predicate is
-    // pure and runs on the WebSocket thread, the sync request hops to the
+    // every root and notify_update_response for every update line; only a
+    // plugin-folder change or a finished update may cost a sync. The predicates
+    // are pure and run on the WebSocket thread, the sync request hops to the
     // main thread through the lifetime token (unregistered in both teardowns
     // before the driver dies).
     {
         auto token = m_async.token();
-        client->register_method_callback(
-            "notify_filelist_changed", "PluginSync", [token, app](const nlohmann::json& msg) {
-                if (!helix::plugin::is_plugin_filelist_change(msg))
-                    return;
-                token.defer("PrinterSession::plugin_filelist_changed", [app]() {
-                    if (app->m_plugin_sync)
-                        app->m_plugin_sync->request_sync();
-                });
+        helix::plugin::watch_plugin_changes(*client, [token, app]() {
+            token.defer("PrinterSession::plugin_change", [app]() {
+                if (app->m_plugin_sync)
+                    app->m_plugin_sync->request_sync();
             });
+        });
     }
 
     // Plugin subscriptions ride the app's union subscription. The provider is a free
@@ -440,10 +438,7 @@ void PrinterSession::setup_discovery_callbacks() {
 #endif
 
     helix::wire_discovery(*api, *client,
-                          {m_hw_changes, [app] { return !app->m_host.shutdown_complete; },
-                           // A new discovery cycle re-arms the once-per-connection targeted
-                           // hardware-reconfig wizard guard, so a reconnect can re-offer it.
-                           [app] { app->m_prompter.begin_discovery_cycle(); },
+                          {m_hw_changes, [app] { return !app->m_host.shutdown_complete; }, nullptr,
                            [app](helix::DiscoveryContext& ctx) {
 #if HELIX_HAS_PLUGINS
                                // Every connect and reconnect re-syncs the plugin folder: it may
@@ -553,72 +548,63 @@ bool PrinterSession::rebuild() {
     // ObserverGuard::invalidate_all() ran at the end of teardown. Guards in
     // surviving singletons hold freed observer pointers; when they get
     // reassigned (guard = observe_*()), reset() sees they predate the
-    // invalidation and releases instead of calling lv_observer_remove().
+    // invalidation and releases instead of calling lv_observer_delete().
 
-    // 1. Reinitialize update queue BEFORE moonraker so background thread callbacks
-    //    (hardware discovery, WebSocket messages) have a functioning queue.
+    // Reinitialize update queue BEFORE moonraker so background thread callbacks
+    // (hardware discovery, WebSocket messages) have a functioning queue.
     helix::ui::update_queue_init();
 
-    // 2. Initialize core subjects (PrinterState, AmsState, etc.)
     if (!init_core_subjects()) {
         spdlog::error("[Application] Failed to reinitialize core subjects");
         show_init_error();
         return false;
     }
 
-    // 2b. Seed the active printer's display name from config
     get_printer_state().set_active_printer_name(m_config->get_active_printer_name());
 
-    // 3. Initialize Moonraker (creates client + API + history managers)
     if (!init_moonraker()) {
         spdlog::error("[Application] Failed to reinitialize Moonraker");
         show_init_error();
         return false;
     }
 
-    // 4. Initialize panel subjects with API injection + post-init
     if (!init_panel_subjects()) {
         spdlog::error("[Application] Failed to reinitialize panel subjects");
         show_init_error();
         return false;
     }
 
-    // 5. Recreate UI (app_layout from XML, wire navigation)
     if (!init_ui()) {
         spdlog::error("[Application] Failed to reinitialize UI");
         show_init_error();
         return false;
     }
 
-    // 6. Run wizard if needed for new printer
     if (m_host.run_wizard()) {
         m_host.wizard_active = true;
         set_wizard_active(true);
     }
 
-    // 7. Apply startup CLI actions (if any). Finalize the home panel here so
-    //    its carousel + widget grid get built — HomePanel::setup() is
-    //    deliberately minimal; finalize_setup() is what creates the visible
-    //    content. Mirrors run()'s startup path; without it the home panel
-    //    renders blank after a printer switch.
+    // Apply startup CLI actions (if any). Finalize the home panel here so
+    // its carousel + widget grid get built: HomePanel::setup() is
+    // deliberately minimal; finalize_setup() is what creates the visible
+    // content. Mirrors run()'s startup path; without it the home panel
+    // renders blank after a printer switch.
     if (!m_host.wizard_active) {
         m_host.startup_actions();
         get_global_home_panel().finalize_setup();
     }
 
-    // 8. Reload plugins against the new printer's state
 #if HELIX_HAS_PLUGINS
     init_plugins();
 #endif
 
-    // 9. Connect to new printer's Moonraker
     // connect_moonraker() also succeeds when the printer has nothing to connect to.
     const bool connecting = connect_wanted() && connect_moonraker();
     if (!connecting) {
         spdlog::warn("[Application] Running without printer connection after switch");
     }
 
-    // 10. Force full screen refresh
     lv_obj_update_layout(m_screen);
     helix::ui::invalidate_all_recursive(m_screen);
     lv_refr_now(nullptr);
@@ -628,11 +614,11 @@ bool PrinterSession::rebuild() {
 }
 
 // The one ordered teardown behind both soft restart (PrinterSwitch: the process and LVGL
-// stay alive, init_printer_state() rebuilds afterwards) and shutdown() (ProcessExit:
+// stay alive, rebuild() rebuilds afterwards) and shutdown() (ProcessExit:
 // lv_deinit() frees every widget and the process ends). Steps that differ are guarded by
 // `exiting` and say why; everything else runs identically in both scopes. Subjects stay
 // alive until StaticSubjectRegistry::deinit_all() so ObserverGuards can call
-// lv_observer_remove() while destroying.
+// lv_observer_delete() while destroying.
 void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager* exit_display) {
     const bool exiting = scope == TeardownScope::ProcessExit;
     auto destroy_panels = [exiting] {
@@ -666,6 +652,13 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         queue_freeze.emplace(helix::ui::UpdateQueue::instance(), "teardown_printer_scope");
     }
 
+    // Backends speak last while the client can still send: an operation left running
+    // (a calibration holding the heaters) is ended on the printer, not abandoned there.
+    AmsState::instance().before_disconnect();
+    if (m_subjects) {
+        m_subjects->before_disconnect();
+    }
+
     // Disconnect the WebSocket client FIRST to stop background threads (mock simulation,
     // WebSocket I/O). Otherwise a notification delivered mid-teardown can trigger new API
     // requests (history fetch, metascan, webcam detection). The client object stays valid
@@ -685,7 +678,8 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     set_moonraker_manager(nullptr);
     set_moonraker_api(nullptr);
     set_moonraker_client(nullptr);
-    set_job_queue_state(nullptr); // the object itself dies after deinit_all(), below
+    set_job_queue_state(nullptr);     // the object itself dies after deinit_all(), below
+    set_bed_occupancy_state(nullptr); // likewise
     set_print_history_manager(nullptr);
     set_temperature_history_manager(nullptr);
 
@@ -706,7 +700,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         UpdateChecker::instance().shutdown();    // cancels pending checks
         TelemetryManager::instance().shutdown(); // persists queue, joins send thread
         helix::CrashHistory::instance().shutdown();
-        AfcMessageDedup::instance().shutdown();
+        AmsBackend::shutdown_persistent_state();
         // Before the client is destroyed: the M300 backend's sender lambda references it
         // and the sequencer thread must be stopped first (#714).
         SoundManager::instance().shutdown();
@@ -721,7 +715,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // The watcher and the driver hold host references, and the driver's filelist handler
     // must not outlive the driver it feeds.
     if (m_moonraker && m_moonraker->client()) {
-        m_moonraker->client()->unregister_method_callback("notify_filelist_changed", "PluginSync");
+        helix::plugin::unwatch_plugin_changes(*m_moonraker->client());
         // Before the plugin host goes: the registry's union stops being consulted, so
         // the refresh the unload-time clears schedule shrinks the subscription back to
         // app objects instead of growing it.
@@ -739,6 +733,9 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // unregistration). JobQueueState is reset AFTER deinit_all() because it owns LVGL
     // subjects that panels still observe: destroying it early frees subject memory while
     // panel ObserverGuards still hold observer pointers into those lists.
+    if (m_bed_occupancy_state) {
+        m_bed_occupancy_state->detach_history();
+    }
     m_history_manager.reset();
     m_temp_history_manager.reset();
 
@@ -754,7 +751,11 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         helix::spoolman_sync::detach(*m_moonraker->client());
     }
 
-    // Unsubscribe power device and sensor state
+    // Unsubscribe bed mesh, power device and sensor state
+    helix::BedMeshState::instance().detach();
+    // A save or file search still waiting on the old printer must never reach
+    // the next one, nor the api about to be destroyed.
+    helix::material_zoffset::MaterialZOffsetState::instance().reset_printer_scope();
     if (m_moonraker && m_moonraker->api()) {
         helix::PowerDeviceState::instance().unsubscribe(*m_moonraker->api());
         helix::SensorState::instance().unsubscribe(*m_moonraker->api());
@@ -770,7 +771,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     AmsState::instance().clear_backends();
 
     // Drain deferred UI callbacks BEFORE destroying panels. observe<int> and
-    // observe<const char*> defer via ui_queue_update(), so queued callbacks may hold
+    // observe<const char*> defer via queue_update(), so queued callbacks may hold
     // `this` pointers to living panels; running them after m_panels.reset() is a
     // use-after-free.
     helix::ui::update_queue_shutdown();
@@ -782,6 +783,10 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
         helix::led::LedAutoState::instance().deinit();
         helix::led::LedController::instance().deinit();
     }
+
+    // The home tile's queued-job starter outlives every printer and drives
+    // print-select's prep manager and this API: drop its start before either is freed.
+    helix::queue::abandon_queued_job_start();
 
     // Stop ALL LVGL animations before destroying panels: they hold widget pointers, and
     // completion callbacks fired by lv_anim_delete_all() would dereference freed objects
@@ -809,7 +814,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     helix::FilamentConsumptionTracker::instance().stop();
 
     // Destroy ALL static panel/overlay globals (releases ObserverGuards, deinits local
-    // subjects). LVGL must still be initialized so lv_observer_remove() can remove
+    // subjects). LVGL must still be initialized so lv_observer_delete() can remove
     // unsubscribe_on_delete_cb from widget event lists. A switch frees the overlay roots
     // the panel destructors hand back (400-800KB each, parented to the screen, nothing
     // else deletes them); exit leaves them for lv_deinit(), because deleting widgets
@@ -823,10 +828,13 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     }
 
     // Deinit core singleton subjects (PrinterState, AmsState, SettingsManager, ...) BEFORE
-    // lv_deinit(). lv_subject_deinit() calls lv_observer_remove() for each observer, which
+    // lv_deinit(). reset() calls lv_observer_delete() for each observer, which
     // removes unsubscribe_on_delete_cb from widget event lists, so widgets then delete
     // without firing stale unsubscribe callbacks on corrupted linked lists.
-    StaticSubjectRegistry::instance().deinit_all();
+    // A switch spares the entries whose init the rebuild below does not re-run.
+    StaticSubjectRegistry::instance().deinit_all(exiting
+                                                     ? StaticSubjectRegistry::Scope::ProcessExit
+                                                     : StaticSubjectRegistry::Scope::PrinterSwitch);
 
     // Sweep any panel singleton a deinit callback lazily re-created on its way out (a
     // callback reaching through an auto-creating get_global_*_panel() getter builds a
@@ -837,6 +845,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // After deinit_all() so JobQueueState's registered cleanup lambda runs on a live
     // object; before m_moonraker.reset() so client unregistration works.
     m_job_queue_state.reset();
+    m_bed_occupancy_state.reset();
 
     if (exiting) {
         // Destroy runtime CJK fonts before LVGL shutdown
@@ -844,10 +853,10 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     }
 
     // Invalidate all ObserverGuards so any reset() in surviving destructors releases
-    // instead of calling lv_observer_remove() on freed observer pointers.
-    // lv_subject_deinit() (via deinit_all() above) frees each observer it iterates, so
+    // instead of calling lv_observer_delete() on freed observer pointers.
+    // reset() (via deinit_all() above) frees each observer it iterates, so
     // without this MoonrakerManager's ObserverGuard members would call
-    // lv_observer_remove() on freed memory (lv_observer.c, lv_ll_remove).
+    // lv_observer_delete() on freed memory (lv_observer.c, lv_ll_remove).
     ObserverGuard::invalidate_all(exiting);
 
     // Tear down GcodeErrorRouter before MoonrakerClient: its dtor unregisters the live and
@@ -872,13 +881,12 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     KeyboardManager::instance().reset(); // widget pointers dangle after the tree delete
 
     // Delete the LVGL widget tree (panels already released their references). The display
-    // stays alive, so no lv_deinit(). cancel_add_printer_wizard() reaches here inside a
-    // queue_update() batch, where a synchronous lv_obj_del() would delete inside
-    // UpdateQueue::process_pending() and can corrupt LVGL's global event list (#776/#190/#80);
-    // m_app_layout is also the Home widget grid, where a relayout racing teardown could
-    // iterate a freed container (#983). safe_delete_subtree() detaches the tree off-screen
-    // synchronously (so the immediate init_printer_state() rebuild sees a clean m_screen),
-    // forces LV_LAYOUT_NONE, and frees it asynchronously outside the batch.
+    // stays alive, so no lv_deinit(). A synchronous lv_obj_delete() of the tree the current
+    // event or callback may still be walking can corrupt LVGL's global event list
+    // (#776/#190/#80); m_app_layout is also the Home widget grid, where a relayout racing
+    // teardown could iterate a freed container (#983). safe_delete_subtree() detaches the
+    // tree off-screen synchronously (so the immediate rebuild() sees a
+    // clean m_screen), forces LV_LAYOUT_NONE, and frees it asynchronously.
     if (m_app_layout) {
         helix::ui::safe_delete_subtree(m_app_layout);
         m_app_layout = nullptr;

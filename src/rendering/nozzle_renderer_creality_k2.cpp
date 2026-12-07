@@ -6,7 +6,7 @@
 #include "nozzle_renderer_creality_k2.h"
 
 #include "nozzle_renderer_common.h"
-#include "theme_manager.h"
+#include "render_theme.h"
 
 void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
                              std::optional<lv_color_t> filament, int32_t scale_unit, lv_opa_t opa) {
@@ -15,7 +15,7 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
     // cy is the CENTER of the entire print head assembly.
 
     // Base color — metallic gray (same as K1 / Bambu default)
-    lv_color_t body_base = helix::nr_dim(theme_manager_get_color("filament_metal"), opa);
+    lv_color_t body_base = helix::nr_dim(helix::render_theme::color("filament_metal"), opa);
 
     // Lighting: light from top-left
     lv_color_t front_light = nr_lighten(body_base, 35);
@@ -57,10 +57,8 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
     int32_t vent_bottom = slope_bottom + vent_height;
     int32_t tip_top = body_bottom;
 
-    // ========================================
     // STEP 0: Sloped upper section (~45% of body)
     // Narrower at top, widens to full body width at slope_bottom
-    // ========================================
     {
         int32_t top_half_width = body_half_width - slope_inset;
         lv_draw_fill_dsc_t fill;
@@ -124,9 +122,7 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
         lv_draw_line(layer, &line_dsc);
     }
 
-    // ========================================
     // STEP 1: Breakover line — subtle horizontal separator
-    // ========================================
     {
         lv_draw_line_dsc_t line_dsc;
         lv_draw_line_dsc_init(&line_dsc);
@@ -140,9 +136,7 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
         lv_draw_line(layer, &line_dsc);
     }
 
-    // ========================================
     // STEP 2: Vent section (~30% of body) — vertical front face with 13 vent slits
-    // ========================================
     {
         // Front face with vertical gradient
         nr_draw_gradient_rect(layer, cx - body_half_width, slope_bottom, cx + body_half_width,
@@ -175,24 +169,21 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
 
         lv_color_t slit_color = nr_darken(body_base, 30);
 
-        constexpr int32_t SLIT_COUNT = 13;
+        constexpr int32_t kSlitCount = 13;
         lv_draw_fill_dsc_t slit_fill;
         lv_draw_fill_dsc_init(&slit_fill);
         slit_fill.color = slit_color;
         slit_fill.opa = LV_OPA_COVER;
 
-        for (int32_t i = 0; i < SLIT_COUNT; i++) {
-            int32_t slit_x = vent_area_left + (vent_area_width * i) / (SLIT_COUNT - 1);
-            // Each slit is a 1px wide vertical line
+        for (int32_t i = 0; i < kSlitCount; i++) {
+            int32_t slit_x = vent_area_left + (vent_area_width * i) / (kSlitCount - 1);
             lv_area_t slit = {slit_x, slit_top, slit_x, slit_bottom};
             lv_draw_fill(layer, &slit_fill, &slit);
         }
     }
 
-    // ========================================
     // STEP 3: Bottom pillars + U-cutout (~25% of body)
     // Two narrow pillars flanking a tall dark U-shaped cutout
-    // ========================================
     {
         lv_draw_fill_dsc_t fill;
         lv_draw_fill_dsc_init(&fill);
@@ -248,9 +239,7 @@ void draw_nozzle_creality_k2(lv_layer_t* layer, int32_t cx, int32_t cy,
         lv_draw_line(layer, &line_dsc);
     }
 
-    // ========================================
     // STEP 4: Nozzle tip (barely protrudes below body)
-    // ========================================
     {
         helix::nr_draw_tinted_tip(layer, cx, tip_top, tip_top_width, tip_bottom_width, tip_height,
                                   nr_lighten(body_base, 25), nr_darken(body_base, 10), filament,

@@ -7,6 +7,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /**
  * @file filament_variants.h
@@ -33,7 +34,7 @@ namespace filament {
 /**
  * @brief Reduce a decorated material name to its base polymer.
  *
- * Strips known variant affixes (see VARIANT_AFFIXES in the .cpp) from either
+ * Strips known variant affixes (see kVariantAffixes in the .cpp) from either
  * end at '-', '_' or ' ' boundaries, applies the explicit family override table
  * for polymer grades that string-stripping cannot reach ("PA6" -> "PA"), then
  * falls back to a shortest-known-prefix walk for unrecognised compound names
@@ -60,7 +61,7 @@ std::string extract_base_material(std::string_view name);
  *
  * A name that survives reduction unrecognised still gets that permissive
  * answer, deliberately: a firmware-only or hand-typed material should not block
- * the user. The difference is that a name we CAN read is now read.
+ * the user. A name the reduction CAN read is compared by its compat group.
  *
  * @see grades_match() for the finer question this one does not ask.
  */
@@ -100,13 +101,85 @@ bool grades_match(std::string_view a, std::string_view b);
 bool is_filled_grade(std::string_view name);
 
 /**
+ * @brief The material a recycled grade's spelling names, as the material
+ *        database spells it, or empty.
+ *
+ * "rPLA", "RePETG", "Re-PETG" and "Recycled PETG" are recycled PLA and PETG.
+ * The remainder must be a material the database knows exactly, so a name that
+ * merely starts like a marker ("Resin") is no recycled grade, and a name with
+ * a finish or filler it does not know ("Re-PETG Carbon") is none either.
+ */
+// NAMESPACE_OK: module convention - extract_base_material lives in namespace filament
+std::string recycled_polymer(std::string_view name);
+
+/**
  * @brief Display family heading for a catalog type string.
  *
  * Thin wrapper over extract_base_material() that guarantees a non-empty result:
  * a type we cannot reduce becomes its own family (a heading with one entry),
  * which keeps unknown//user-overlay types visible instead of silently dropped.
+ * A recycled grade files under its polymer ("rPLA" is PLA, variant Recycled),
+ * although extract_base_material() keeps it a material of its own.
  */
 std::string display_family(std::string_view type);
+
+/**
+ * @brief @p type's family with the fillers it carries and nothing else: what a label too
+ * crowded for the whole name reads.
+ *
+ * The fillers are the variant affixes the table marks filled, the ones that change how the
+ * filament prints (is_filled_grade()): "PLA-CF" stays "PLA-CF" and "Silk PLA-CF" reads
+ * "PLA-CF", while finishes and ratings drop ("Silk PLA" reads "PLA", "PLA-HS" reads "PLA").
+ * Spelled as compose_family_type() spells a family and a variant, the family as the material
+ * database names it ("pla-cf" reads "PLA-CF"). A filled name whose family the database does
+ * not know ("Wood-CF", "Foo-CF") stands as typed. Empty for an empty @p type.
+ */
+// NAMESPACE_OK: module convention - extract_base_material lives in namespace filament
+std::string display_grade(std::string_view type);
+
+/**
+ * @brief What each of one unit's lane labels reads when too crowded for whole names, every
+ * label still telling its lane from the others.
+ *
+ * Each reads its display_grade(). Where lanes whose names differ would read alike, each of
+ * them reads what sets it apart instead: its own grade where that is its whole name, its whole
+ * name where that is one word ("PLA+"), else the variant it adds (variant_label(): "Silk" for
+ * "Silk PLA"). Lanes still alike after that read their whole names. Names compare trimmed and
+ * ignoring case; an empty name reads empty.
+ */
+// NAMESPACE_OK: module convention - extract_base_material lives in namespace filament
+std::vector<std::string> short_labels(const std::vector<std::string>& types);
+
+/**
+ * @brief The variant a @p type adds over its @p family, as a chip label.
+ *
+ * The inverse half of display_family(): the remainder the reducer strips,
+ * spelled as one short label. "PLA" in family PLA is "Basic"; "PLA-CF" is
+ * "CF"; "Silk PLA" is "Silk"; "PLA+" is "+"; the r-prefix recycled spellings
+ * ("rPLA") read as "Recycled". A @p type that is not @p family decorated at
+ * all (an alias like "SILK", an override grade like "PA6") labels as its own
+ * remainder, and a @p type equal to its family (or empty) is "Basic".
+ *
+ * @param type Catalog or firmware type string, possibly decorated.
+ * @param family The family display_family() reduces @p type to. Empty means
+ *               derive it here.
+ * @return One variant label, never empty.
+ */
+// NAMESPACE_OK: module convention - extract_base_material lives in namespace filament
+std::string variant_label(std::string_view type, std::string_view family = {});
+
+/**
+ * @brief The type string a family and a variant label compose to.
+ *
+ * The spelling follows the catalog's own conventions: a bare family for
+ * "Basic", the r-prefix for "Recycled", a leading word for the wordy finishes
+ * ("Silk", "Matte", "Wood", "Marble", "Metal", "Glow"), and a hyphenated
+ * suffix for everything else ("CF", "GF", "HS", "+"). Callers that hold a
+ * catalog prefer the catalog's own sample type for the same label — this is
+ * the synthesized fallback for a pair the catalog does not carry.
+ */
+// NAMESPACE_OK: module convention - extract_base_material lives in namespace filament
+std::string compose_family_type(const std::string& family, const std::string& variant);
 
 /**
  * @brief Reduce a display type to a string OrcaSlicer can actually match.
@@ -122,8 +195,10 @@ std::string display_family(std::string_view type);
  * unmatchable one. Resolution order:
  *   1. explicit override from orca_type_overrides
  *   2. the type itself, if present in orca_library_types
- *   3. extract_base_material(type), if that is in orca_library_types
- *   4. "" — caller must omit the field entirely
+ *   3. extract_base_material(type) plus the type's one filler ("PA12-CF" is
+ *      "PA-CF"), if that is in orca_library_types
+ *   4. extract_base_material(type), if that is in orca_library_types
+ *   5. "" — caller must omit the field entirely
  *
  * Both tables ship in assets/filaments.json, generated from OrcaSlicer's
  * filament library by scripts/import_orca_filaments.py. Only library presets
@@ -136,6 +211,18 @@ std::string display_family(std::string_view type);
  * @return Orca-matchable type, or "" when nothing is safely matchable.
  */
 std::string orca_match_type(std::string_view display_type);
+
+/**
+ * @brief The material string a firmware or tracker field records for a type.
+ *
+ * For fields that must carry SOME material and that the slicer reads back
+ * verbatim: a Spoolman filament's `material`, AFC's `SET_MATERIAL`, which AFC
+ * copies into lane_data. orca_match_type(), else the base polymer, else the
+ * trimmed type itself, so "ABS+" records as "ABS" and "PLA-CF" stays
+ * "PLA-CF". Empty only for a blank type.
+ */
+// NAMESPACE_OK: namespace filament, beside orca_match_type
+std::string slicer_material(std::string_view display_type);
 
 /// True once the Orca tables have been loaded and are non-empty. A missing or
 /// pre-change assets/filaments.json yields empty tables, which makes
@@ -198,3 +285,26 @@ void warm_orca_tables();
 void merge_user_orca_overrides(const std::map<std::string, std::string>& overrides);
 
 } // namespace filament
+
+namespace helix {
+
+/// A filament's surface finish: how its colour should be painted.
+enum class FilamentFinish : unsigned char { None, Silk, Matte, Marble, Sparkle };
+
+/**
+ * @brief The cosmetic finish a filament name announces, if any.
+ *
+ * Reads whole words of @p name ("PLA Silk", "Silk-PLA", "Galaxy Black",
+ * "PLA Matte"), case-insensitively, at the same '-', '_' and ' ' boundaries as
+ * the variant affixes, plus '+', '/', '(' and ')'. Silk also answers to Satin
+ * and Silky; Matte to Matt; Marble to Granite and Stone; Sparkle to Glitter,
+ * Galaxy, Shimmer and Starlight. The first finish word wins. A name that only
+ * contains a finish as a substring ("Silkworm") has none.
+ */
+FilamentFinish filament_finish_of(std::string_view name);
+
+/// The word for @p finish ("Silk", "Matte", "Marble", "Sparkle"; "" for none):
+/// what a finish subject carries, read back by filament_finish_of().
+const char* filament_finish_name(FilamentFinish finish);
+
+} // namespace helix

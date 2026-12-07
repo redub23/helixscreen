@@ -35,8 +35,7 @@ namespace gcode {
  * reach, and it is what the per-layer culling box wants: too small and geometry
  * pops at the frustum edge, too large and you draw offscreen tubes. The
  * quantization bounds want something bigger - see the call site - because being
- * short there does not cost fidelity, it corrupts vertices. Both used to be
- * hand-written floats commented "sqrt(2)", and one of them was 1.5.
+ * short there does not cost fidelity, it corrupts vertices.
  */
 inline constexpr float tube_half_diagonal(float width) {
     constexpr float kSqrt2 = 1.41421356f;
@@ -126,18 +125,17 @@ struct QuantizationParams {
  *   color    : 4 × uint8 RGBA8     ( 4 B, offset 8)  GL_UNSIGNED_BYTE, normalized
  *   (no padding; stride is a multiple of 4, which GL drivers prefer)
  *
- * Positions were previously dequantized to float on the CPU purely so they
- * could be uploaded — the source data in RibbonVertex is already int16. Passing
- * the int16 straight through is both smaller and less work: on a 28 MB gcode
- * this is 3.4 GB → 2.0 GB of upload buffers.
+ * Positions stay int16 because the source data in RibbonVertex already is;
+ * dequantizing to float on the CPU just to upload would be larger and slower
+ * (on a 28 MB gcode, 3.4 GB of vertex data instead of 2.0 GB).
  *
  * Centralizes the vertex attribute layout so upload code (geometry builder)
  * and draw code (renderer) stay in sync.
  */
 /// Fallback toolpath color (teal) used when a vertex's color_index has no
 /// entry in the palette. Not to be confused with GCodeGLESRenderer's
-/// DEFAULT_FILAMENT_COLOR, which is the same shade as a normalized glm::vec4.
-constexpr uint32_t DEFAULT_TOOLPATH_COLOR = 0x26A69A;
+/// kDefaultFilamentColor, which is the same shade as a normalized glm::vec4.
+constexpr uint32_t kDefaultToolpathColor = 0x26A69A;
 
 struct PackedVertex {
     /// Quantized position, uploaded as GL_SHORT *unnormalized* and turned back
@@ -148,8 +146,8 @@ struct PackedVertex {
     /// See GCodeGLESRenderer::dequant_matrix().
     int16_t position[3];
     int8_t normal[2]; ///< Octahedral-encoded unit normal; decode in vertex shader.
-    uint8_t color[4]; ///< RGBA8 — alpha unused (filled with 255) but pads the color attribute to a
-                      ///< sane 4-byte unit.
+    uint8_t color[4]; ///< RGB8 plus the outer-wall flag in alpha: 255 on an outer wall's strips,
+                      ///< 0 elsewhere. The shader rim-lights only where it is set.
 
     static constexpr size_t stride() {
         return sizeof(PackedVertex);
@@ -269,11 +267,11 @@ struct ObjectRunSpan {
 /// relative to the geometry it indexes, so run collection is abandoned entirely
 /// and the renderer falls back to what it did before runs existed (brackets
 /// only, no shell). 65536 runs is 512KB.
-inline constexpr size_t MAX_OBJECT_RUNS = 65536;
+inline constexpr size_t kMaxObjectRuns = 65536;
 
 /// Largest vertex_count that fits uint16 while staying strip-aligned
 /// (6 vertices per strip). A longer stretch is split across several runs.
-inline constexpr uint32_t MAX_RUN_VERTICES = 65532;
+inline constexpr uint32_t kMaxRunVertices = 65532;
 
 /**
  * @brief Complete ribbon geometry for rendering
@@ -306,7 +304,7 @@ struct RibbonGeometry {
     std::vector<AABB> layer_bboxes; ///< AABB per layer for frustum culling
 
     /// Per-object vertex runs, flat and grouped by layer. Empty when the file has
-    /// no exclude-object metadata, or when the MAX_OBJECT_RUNS guard tripped.
+    /// no exclude-object metadata, or when the kMaxObjectRuns guard tripped.
     std::vector<ObjectRun> object_runs;
 
     /// [layer_idx] -> (first index into object_runs, run count). Empty whenever
@@ -349,16 +347,27 @@ struct RibbonGeometry {
     /**
      * @brief Resolve a strip's RGB color through strip_color_index + color_palette.
      *
-     * Falls back to DEFAULT_TOOLPATH_COLOR when the strip has no recorded index or
+     * Falls back to kDefaultToolpathColor when the strip has no recorded index or
      * the index is stale relative to the palette.
      */
+    /// Top bit of a strip_color_index entry: the strip belongs to an outer
+    /// wall. The palette stops at kStripColorMask + 1 entries so the bit never
+    /// collides with an index.
+    static constexpr uint8_t kOuterWallStripFlag = 0x80;
+    static constexpr uint8_t kStripColorMask = 0x7F;
+
+    [[nodiscard]] bool strip_is_outer_wall(size_t strip_idx) const {
+        return strip_idx < strip_color_index.size() &&
+               (strip_color_index[strip_idx] & kOuterWallStripFlag) != 0;
+    }
+
     uint32_t strip_color(size_t strip_idx) const {
         if (strip_idx >= strip_color_index.size()) {
-            return DEFAULT_TOOLPATH_COLOR;
+            return kDefaultToolpathColor;
         }
-        uint8_t ci = strip_color_index[strip_idx];
+        uint8_t ci = strip_color_index[strip_idx] & kStripColorMask;
         if (ci >= color_palette.size()) {
-            return DEFAULT_TOOLPATH_COLOR;
+            return kDefaultToolpathColor;
         }
         return color_palette[ci];
     }
@@ -374,25 +383,19 @@ struct RibbonGeometry {
             layer_strip_ranges.size() * sizeof(std::pair<size_t, size_t>) +
             layer_bboxes.size() * sizeof(AABB) + object_runs.size() * sizeof(ObjectRun) +
             layer_object_run_ranges.size() * sizeof(std::pair<uint32_t, uint32_t>);
-        // prepared_buffers is empty during build() (it is filled afterwards on a background
-        // thread), so this term only affects post-build reporting, not the budget check.
-        for (const auto& pb : prepared_buffers) {
-            total += pb.data.capacity();
-        }
         if (moving_mesh) {
             total += moving_mesh->memory_usage();
         }
         return total;
     }
 
-    /// Pre-computed interleaved vertex buffers for GPU upload (packed 12-byte layout — see
-    /// PackedVertex). Prepared on background thread to avoid blocking UI during VBO upload.
-    struct PreparedLayerBuffer {
-        std::vector<uint8_t>
-            data; ///< Raw vertex bytes; `vertex_count * PackedVertex::stride()` bytes long.
-        size_t vertex_count{0};
-    };
-    std::vector<PreparedLayerBuffer> prepared_buffers;
+    /// What this geometry holds once drawn: memory_usage() plus the VBOs the
+    /// renderer expands its strips into (expand_strips: six PackedVertex each).
+    /// The moving mesh is not included; ask it separately.
+    size_t drawn_memory_usage() const {
+        size_t own = memory_usage() - (moving_mesh ? moving_mesh->memory_usage() : 0);
+        return own + strips.size() * 6 * PackedVertex::stride();
+    }
 
     /**
      * @brief Expand a run of triangle strips into packed GPU vertices.
@@ -400,40 +403,13 @@ struct RibbonGeometry {
      * Each strip becomes 6 vertices (two triangles), so @p out must have room
      * for `strip_count * 6` PackedVertex entries.
      *
-     * Single definition of the strip→vertex expansion, shared by
-     * prepare_interleaved_buffers() and both of the renderer's upload paths.
-     * These had drifted as three hand-maintained copies of the same loop, so a
-     * change to the vertex layout meant finding every one of them.
+     * The one strip→vertex expansion: the renderer's upload calls it per layer
+     * into a reused buffer, so the expanded mesh exists only as VBOs.
      *
      * Normals come straight from the vertex (already octahedral-encoded); color
      * comes from strip_color_index[first_strip + s], one lookup per strip.
      */
     void expand_strips(size_t first_strip, size_t strip_count, PackedVertex* out) const;
-
-    /**
-     * @brief Pre-compute interleaved vertex buffers for GPU upload.
-     *
-     * Call from background thread after build(). Expands strips into the
-     * packed PackedVertex layout per layer. The renderer can then upload
-     * directly to VBOs without CPU work.
-     */
-    void prepare_interleaved_buffers();
-
-    /**
-     * @brief Patch only the color bytes inside existing prepared_buffers,
-     *        using the current color_palette.
-     *
-     * Cheap alternative to throwing away and re-building the prepared buffers
-     * when AMS / mapped tool colors arrive after the background prep has
-     * finished. Walks the same strip → expanded-vertex order as
-     * prepare_interleaved_buffers() but only writes the 4 RGBA8 bytes per
-     * vertex; positions and normals are untouched.
-     *
-     * No-op if prepared_buffers is empty. If layer/strip sizing no longer
-     * matches the prepared buffers (defensive), falls back to a full
-     * prepare_interleaved_buffers().
-     */
-    void patch_prepared_buffer_colors();
 
     /**
      * @brief Clear all geometry data
@@ -514,7 +490,7 @@ size_t first_print_layer(const ParsedGCodeFile& gcode);
 class GeometryBuilder {
   public:
     // Default filament color (OrcaSlicer teal) - used when G-code doesn't specify color
-    static constexpr const char* DEFAULT_FILAMENT_COLOR = "#26A69A";
+    static constexpr const char* kDefaultFilamentColor = "#26A69A";
 
     GeometryBuilder();
 
@@ -587,10 +563,11 @@ class GeometryBuilder {
 
     /**
      * @brief Band the build for the moving mesh
-     * @param n Band depth in layers; 1 (default) = off
+     * @param n Band depth in layers
      * @param surfaces_every_layer Keep skins on every layer, not only on band layers
+     * @param exterior_only Filter to exterior features even at n == 1
      *
-     * n > 1 keeps, counting layers from first_print_layer():
+     * n > 1, or exterior_only, keeps, counting layers from first_print_layer():
      * - on every n-th layer, band shells (is_band_shell_feature), drawn n layer heights tall
      *   so consecutive bands touch with no gaps;
      * - the whole first print layer, so the model always has its bottom;
@@ -598,9 +575,10 @@ class GeometryBuilder {
      *   surfaces_every_layer is set, so tops and bottoms do not read as holes.
      * Everything that is not a band shell is drawn one layer tall.
      */
-    void set_band_layers(int n, bool surfaces_every_layer = true) {
+    void set_band_layers(int n, bool surfaces_every_layer = true, bool exterior_only = false) {
         band_layers_ = n < 1 ? 1 : n;
         band_surfaces_every_layer_ = surfaces_every_layer;
+        band_filter_ = exterior_only || band_layers_ > 1;
     }
 
     /**
@@ -699,7 +677,8 @@ class GeometryBuilder {
     bool debug_face_colors_ = false;                ///< Enable per-face debug coloring
     std::vector<std::string> tool_color_palette_;   ///< Hex colors per tool (multi-color prints)
     int tube_sides_ = 16;                           ///< Tube cross-section sides (valid: 4, 8, 16)
-    int band_layers_ = 1;                           ///< Moving-mesh band depth (1 = off)
+    int band_layers_ = 1;                           ///< Moving-mesh band depth
+    bool band_filter_ = false;                      ///< Keep only band features (bands are on)
     bool band_surfaces_every_layer_ = true;         ///< Skins survive the band stride
     size_t band_first_layer_ = 0;                   ///< first_print_layer() of the file being built
 

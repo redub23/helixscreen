@@ -20,9 +20,10 @@
  * the wrong reason.
  */
 
-#include "ui_update_queue.h"
-
 #include "app_globals.h"
+#include "connection_state.h"
+#include "core/update_queue.h"
+#include "display_awake_hold.h"
 #include "display_manager.h"
 #include "display_settings_manager.h"
 #include "lvgl_test_fixture.h"
@@ -82,9 +83,7 @@ class SleepWhilePrintingFixture : public LVGLTestFixture {
         printer_state.print_state().set_print_start_state(phase, "", 0);
         // set_print_start_state defers; its callback is what publishes.
         process_lvgl(10);
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     PrintState lifecycle() const {
@@ -171,10 +170,191 @@ TEST_CASE_METHOD(SleepWhilePrintingFixture,
     REQUIRE(lifecycle() == PrintState::Printing);
 
     DisplayManager mgr;
+    // The first tick learns of the job, which counts as a start.
+    mgr.check_display_sleep();
     idle_past_sleep_timeout(mgr);
 
     mgr.check_display_sleep();
     CHECK(mgr.is_display_sleeping());
 
     DisplayManagerTestAccess::restore_display_output(mgr);
+}
+
+TEST_CASE_METHOD(SleepWhilePrintingFixture, "a display awake hold keeps an idle printer awake",
+                 "[application][display][sleep][display-awake-hold]") {
+    // Sleep-while-printing allows sleep and nothing is printing, so the hold
+    // is the only thing that can keep the screen up.
+    DisplaySettingsManager::instance().set_sleep_while_printing(true);
+    drive_lifecycle("standby");
+    REQUIRE(lifecycle() == PrintState::Idle);
+
+    DisplayManager mgr;
+    {
+        helix::DisplayAwakeToken token;
+        token.acquire();
+        idle_past_sleep_timeout(mgr);
+        mgr.check_display_sleep();
+        CHECK_FALSE(mgr.is_display_sleeping());
+        CHECK(lv_display_get_inactive_time(nullptr) < 500);
+    }
+    REQUIRE_FALSE(helix::display_awake_hold().is_held());
+
+    idle_past_sleep_timeout(mgr);
+    mgr.check_display_sleep();
+    CHECK(mgr.is_display_sleeping());
+    DisplayManagerTestAccess::restore_display_output(mgr);
+}
+
+// ============================================================================
+// A print starting wakes the display
+// ============================================================================
+
+namespace {
+
+/// Idles @p mgr into sleep (no dim stage) or into the screensaver (no sleep stage).
+void go_idle(SleepWhilePrintingFixture& f, DisplayManager& mgr, bool saver) {
+    DisplaySettingsManager::instance().set_display_sleep_sec(saver ? 0 : 1);
+    mgr.set_dim_timeout(saver ? 1 : 0);
+    lv_display_trigger_activity(nullptr);
+    f.process_lvgl(1500);
+    mgr.check_display_sleep();
+}
+
+bool is_idle(const DisplayManager& mgr) {
+    return mgr.is_display_sleeping() || mgr.is_display_dimmed();
+}
+
+struct StartRow {
+    const char* label;
+    bool saver;
+    bool sleep_while_printing;
+    const char* wire_state;
+    helix::PrintStartPhase phase;
+};
+
+} // namespace
+
+// A backlight-only dim needs an injected backlight; decide_idle's truth table covers it.
+TEST_CASE_METHOD(SleepWhilePrintingFixture, "a print starting wakes an idle display once",
+                 "[application][display][sleep][print-start-wake]") {
+    using helix::PrintStartPhase;
+    const StartRow row = GENERATE(values<StartRow>({
+        {"asleep, printing, setting on", false, true, "printing", PrintStartPhase::IDLE},
+        {"asleep, printing, setting off", false, false, "printing", PrintStartPhase::IDLE},
+        {"asleep, pre-print block, setting on", false, true, "standby", PrintStartPhase::HOMING},
+        {"screensaver, printing, setting on", true, true, "printing", PrintStartPhase::IDLE},
+        {"screensaver, printing, setting off", true, false, "printing", PrintStartPhase::IDLE},
+    }));
+    INFO(row.label);
+    DisplaySettingsManager::instance().set_sleep_while_printing(row.sleep_while_printing);
+    drive_lifecycle("standby");
+    DisplayManager mgr;
+    go_idle(*this, mgr, row.saver);
+    REQUIRE(is_idle(mgr));
+
+    drive_lifecycle(row.wire_state, row.phase);
+    REQUIRE(job_holds_machine(lifecycle()));
+    mgr.check_display_sleep();
+    CHECK_FALSE(is_idle(mgr));
+    CHECK(lv_display_get_inactive_time(nullptr) < 500);
+
+    // Afterwards the usual rules apply: the setting on lets the print idle the screen again,
+    // off holds it up. A later frame of the same print does not wake it a second time.
+    go_idle(*this, mgr, row.saver);
+    CHECK(is_idle(mgr) == row.sleep_while_printing);
+    printer_state.update_from_status(
+        json{{"print_stats", {{"state", row.wire_state}, {"print_duration", 42.0}}}});
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    mgr.check_display_sleep();
+    CHECK(is_idle(mgr) == row.sleep_while_printing);
+
+    mgr.wake_display();
+}
+
+TEST_CASE_METHOD(
+    SleepWhilePrintingFixture,
+    "a display awake hold taken behind the screensaver or sleep brings the screen back",
+    "[application][display][sleep][display-awake-hold][pa_tuner]") {
+    // A tuner's tower ends behind the screensaver and its judge screen opens,
+    // waiting on the user: the hold it takes then must uncover the screen, not
+    // only keep an awake one up.
+    const bool saver = GENERATE(false, true);
+    CAPTURE(saver);
+    DisplaySettingsManager::instance().set_sleep_while_printing(true);
+    drive_lifecycle("standby");
+    DisplayManager mgr;
+    go_idle(*this, mgr, saver);
+    REQUIRE(is_idle(mgr));
+
+    {
+        helix::DisplayAwakeToken token;
+        token.acquire();
+        mgr.check_display_sleep();
+        CHECK_FALSE(is_idle(mgr));
+
+        // Held, the screen stays up however long nobody touches it.
+        go_idle(*this, mgr, saver);
+        CHECK_FALSE(is_idle(mgr));
+    }
+
+    go_idle(*this, mgr, saver);
+    CHECK(is_idle(mgr));
+    mgr.wake_display();
+}
+
+TEST_CASE_METHOD(SleepWhilePrintingFixture,
+                 "a print the screen already knew of does not wake it again",
+                 "[application][display][sleep][print-start-wake]") {
+    // Pause and resume, or a dropped connection re-sending the same job.
+    const bool reconnect = GENERATE(false, true);
+    CAPTURE(reconnect);
+    DisplaySettingsManager::instance().set_sleep_while_printing(true);
+    drive_lifecycle("printing");
+    DisplayManager mgr;
+    mgr.check_display_sleep();
+    go_idle(*this, mgr, false);
+    REQUIRE(mgr.is_display_sleeping());
+
+    if (reconnect) {
+        printer_state.set_printer_connection_state(
+            static_cast<int>(helix::ConnectionState::RECONNECTING), "");
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+        mgr.check_display_sleep();
+        printer_state.set_printer_connection_state(
+            static_cast<int>(helix::ConnectionState::CONNECTED), "");
+    } else {
+        drive_lifecycle("paused");
+        mgr.check_display_sleep();
+    }
+    drive_lifecycle("printing");
+    mgr.check_display_sleep();
+    CHECK(mgr.is_display_sleeping());
+
+    mgr.wake_display();
+}
+
+TEST_CASE("DisplayAwakeToken holds at most once and releases what it took",
+          "[application][display][display-awake-hold]") {
+    REQUIRE_FALSE(helix::display_awake_hold().is_held());
+    helix::DisplayAwakeToken a;
+    helix::DisplayAwakeToken b;
+    a.acquire();
+    a.acquire();
+    b.acquire();
+    a.reset();
+    // b's acquire still stands after a's double acquire is undone once.
+    CHECK(helix::display_awake_hold().is_held());
+    b.reset();
+    CHECK_FALSE(helix::display_awake_hold().is_held());
+    // A reset with nothing held must not release someone else's hold.
+    b.acquire();
+    a.reset();
+    CHECK(helix::display_awake_hold().is_held());
+    b.reset();
+    // The raw hold ignores a release with nothing acquired.
+    helix::display_awake_hold().release();
+    a.acquire();
+    CHECK(helix::display_awake_hold().is_held());
+    a.reset();
+    CHECK_FALSE(helix::display_awake_hold().is_held());
 }

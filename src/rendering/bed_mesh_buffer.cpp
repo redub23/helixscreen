@@ -20,17 +20,13 @@
 namespace helix {
 namespace mesh {
 
-// ============================================================================
 // Construction
-// ============================================================================
 
 PixelBuffer::PixelBuffer(int width, int height)
     : width_(std::max(0, width)), height_(std::max(0, height)),
       data_(static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4, 0) {}
 
-// ============================================================================
 // Pixel access
-// ============================================================================
 
 uint8_t* PixelBuffer::pixel_at(int x, int y) {
     if (x < 0 || x >= width_ || y < 0 || y >= height_) {
@@ -46,23 +42,19 @@ const uint8_t* PixelBuffer::pixel_at(int x, int y) const {
     return data_.data() + (static_cast<size_t>(y) * width_ + x) * 4;
 }
 
-// ============================================================================
 // Clear
-// ============================================================================
 
 void PixelBuffer::clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (data_.empty()) {
         return;
     }
 
-    // Write BGRA pattern to first pixel, then replicate
     uint8_t pattern[4] = {b, g, r, a};
 
     if (pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3]) {
         // All bytes the same -- memset is fastest
         std::memset(data_.data(), pattern[0], data_.size());
     } else {
-        // Write pattern to each pixel
         auto* dst = data_.data();
         const auto total_pixels = static_cast<size_t>(width_) * height_;
         for (size_t i = 0; i < total_pixels; i++) {
@@ -75,13 +67,10 @@ void PixelBuffer::clear(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     }
 }
 
-// ============================================================================
 // Alpha blending
-// ============================================================================
 
 void PixelBuffer::blend_pixel(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 255) {
-        // Fully opaque: direct write, skip blending
         dst[0] = b;
         dst[1] = g;
         dst[2] = r;
@@ -97,9 +86,7 @@ void PixelBuffer::blend_pixel(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uin
     // Keep destination alpha (compositing onto an existing surface)
 }
 
-// ============================================================================
 // set_pixel
-// ============================================================================
 
 void PixelBuffer::set_pixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 0) {
@@ -112,16 +99,13 @@ void PixelBuffer::set_pixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8
     blend_pixel(p, r, g, b, a);
 }
 
-// ============================================================================
 // fill_hline
-// ============================================================================
 
 void PixelBuffer::fill_hline(int x, int w, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     if (a == 0 || w <= 0 || y < 0 || y >= height_) {
         return;
     }
 
-    // Clamp X range to buffer bounds
     int x_end = x + w;
     if (x < 0) {
         x = 0;
@@ -135,7 +119,6 @@ void PixelBuffer::fill_hline(int x, int w, int y, uint8_t r, uint8_t g, uint8_t 
 
     auto* dst = pixel_at(x, y);
     if (a == 255) {
-        // Fully opaque fast path
         for (int px = x; px < x_end; px++) {
             dst[0] = b;
             dst[1] = g;
@@ -154,9 +137,7 @@ void PixelBuffer::fill_hline(int x, int w, int y, uint8_t r, uint8_t g, uint8_t 
     }
 }
 
-// ============================================================================
 // draw_line (Bresenham's algorithm)
-// ============================================================================
 
 void PixelBuffer::draw_line(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g, uint8_t b,
                             uint8_t a, int thickness) {
@@ -212,9 +193,7 @@ void PixelBuffer::draw_line(int x0, int y0, int x1, int y1, uint8_t r, uint8_t g
     }
 }
 
-// ============================================================================
 // fill_triangle_solid (scanline rasterization)
-// ============================================================================
 
 void PixelBuffer::fill_triangle_solid(int x1, int y1, int x2, int y2, int x3, int y3, uint8_t r,
                                       uint8_t g, uint8_t b, uint8_t a) {
@@ -241,7 +220,6 @@ void PixelBuffer::fill_triangle_solid(int x1, int y1, int x2, int y2, int x3, in
         return;
     }
 
-    // Clamp scanline range to buffer bounds
     int y_start = std::max(y1, 0);
     int y_end = std::min(y3, height_ - 1);
 
@@ -277,20 +255,18 @@ void PixelBuffer::fill_triangle_solid(int x1, int y1, int x2, int y2, int x3, in
     }
 }
 
-// ============================================================================
 // fill_triangle_gradient (scanline with per-vertex color interpolation)
-// ============================================================================
 
 namespace {
 
 // Adaptive gradient rasterization: span widths and how many color segments each gets
-constexpr int GRADIENT_MIN_LINE_WIDTH = 3;
-constexpr int GRADIENT_THIN_LINE_THRESHOLD = 20;
-constexpr int GRADIENT_MEDIUM_LINE_THRESHOLD = 50;
-constexpr int GRADIENT_THIN_SEGMENT_COUNT = 2;
-constexpr int GRADIENT_MEDIUM_SEGMENT_COUNT = 3;
-constexpr int GRADIENT_WIDE_SEGMENT_COUNT = 4;
-constexpr double GRADIENT_SEGMENT_SAMPLE_POSITION = 0.5;
+constexpr int kGradientMinLineWidth = 3;
+constexpr int kGradientThinLineThreshold = 20;
+constexpr int kGradientMediumLineThreshold = 50;
+constexpr int kGradientThinSegmentCount = 2;
+constexpr int kGradientMediumSegmentCount = 3;
+constexpr int kGradientWideSegmentCount = 4;
+constexpr double kGradientSegmentSamplePosition = 0.5;
 
 struct ColorRGB {
     uint8_t r, g, b;
@@ -330,7 +306,6 @@ void PixelBuffer::fill_triangle_gradient(int x1, int y1, uint8_t r1, uint8_t g1,
         return;
     }
 
-    // Clamp scanline range to buffer bounds
     int y_start = std::max(v[0].y, 0);
     int y_end = std::min(v[2].y, height_ - 1);
 
@@ -374,19 +349,18 @@ void PixelBuffer::fill_triangle_gradient(int x1, int y1, uint8_t r1, uint8_t g1,
             continue;
         }
 
-        if (line_width < GRADIENT_MIN_LINE_WIDTH) {
-            // Thin line: use average color
+        if (line_width < kGradientMinLineWidth) {
             ColorRGB avg = lerp_color(c_left, c_right, 0.5);
             fill_hline(xl, line_width, y, avg.r, avg.g, avg.b, a);
         } else {
             // Adaptive segment count based on width
             int segment_count;
-            if (line_width < GRADIENT_THIN_LINE_THRESHOLD) {
-                segment_count = GRADIENT_THIN_SEGMENT_COUNT;
-            } else if (line_width < GRADIENT_MEDIUM_LINE_THRESHOLD) {
-                segment_count = GRADIENT_MEDIUM_SEGMENT_COUNT;
+            if (line_width < kGradientThinLineThreshold) {
+                segment_count = kGradientThinSegmentCount;
+            } else if (line_width < kGradientMediumLineThreshold) {
+                segment_count = kGradientMediumSegmentCount;
             } else {
-                segment_count = GRADIENT_WIDE_SEGMENT_COUNT;
+                segment_count = kGradientWideSegmentCount;
             }
 
             for (int si = 0; si < segment_count; si++) {
@@ -397,7 +371,7 @@ void PixelBuffer::fill_triangle_gradient(int x1, int y1, uint8_t r1, uint8_t g1,
                 }
 
                 // Sample color at segment center
-                double factor = (si + GRADIENT_SEGMENT_SAMPLE_POSITION) / segment_count;
+                double factor = (si + kGradientSegmentSamplePosition) / segment_count;
                 ColorRGB seg_color = lerp_color(c_left, c_right, factor);
                 fill_hline(seg_x_start, seg_x_end - seg_x_start + 1, y, seg_color.r, seg_color.g,
                            seg_color.b, a);

@@ -14,20 +14,26 @@
 #pragma once
 
 #include "ams_bypass_policy.h"
+#include "ams_capability.h"
 #include "ams_environment_zone.h"
 #include "ams_error.h"
 #include "ams_step_operation.h"
+#include "ams_tag_reading.h"
 #include "ams_types.h"
 #include "display_numbering.h"
 #include "error_event.h"
+#include "filament_slot_override.h"
 #include "firmware_routing.h"
 #include "lane_binding.h"
 #include "lane_source_store.h"
+#include "lane_tags.h"
+#include "print_start_params.h"
 #include "tool_mapping_origin.h"
 #include "toolchanger_addon.h"
+#include "toolhead_style.h"
 
-class IMoonrakerAPI;
 namespace helix {
+class IMoonrakerAPI;
 #ifdef HELIX_ENABLE_MOCKS
 class AmsBackendMock;
 #endif
@@ -35,10 +41,6 @@ class AmsState;
 class IMoonrakerClient;
 class PrinterDiscovery;
 } // namespace helix
-
-// LVGL subject — forward-declared so backends can expose the subject that drives
-// the operation step bar's current index without ams_state.h (circular include).
-typedef struct _lv_subject_t lv_subject_t;
 
 #include <any>
 #include <atomic>
@@ -72,12 +74,13 @@ namespace helix {
  * so the mock cannot drift from the hardware it emulates.
  */
 struct BackendTraits {
-    bool load_mounts_tool = false;
+    bool load_feeds_filament = false;
+    bool load_swaps_seated_lane = false;
     bool tracks_consumption_natively = false;
     bool hub_on_toolhead = false;
     bool has_per_slot_loaded_authority = false;
     bool filament_ops_self_home = false;
-    bool supports_batch_filament_ops = false;
+    bool supports_reset = true;
     bool reset_moves_filament = false;
     bool supports_recover_with_state = false;
     bool supports_lane_preload = false;
@@ -88,21 +91,34 @@ struct BackendTraits {
     bool supports_gate_check = false;
     bool should_suppress_idle_runout_modal = false;
     bool bypass_is_virtual = false;
-    bool supports_configurable_unload_after_print = false;
-    bool supports_configurable_eject_params = false;
     bool allows_implicit_chaining = true;
     bool has_physical_tray = true;
     bool slot_status_tracks_filament = true;
     bool should_hide_slot_tool_badge = false;
     bool requires_preprint_send = false;
     bool supports_auto_heat_on_load = false;
-    bool has_firmware_spool_persistence = false;
+    bool supports_auto_heat_on_unload = false;
     bool printer_reports_spool_ids = false;
     bool recovers_filament_on_resume = false;
     bool has_environment_sensors = false;
     bool holds_optimistic_action = false;
+    bool unloads_stand_alone = false;
+    bool raises_runout_fault = false;
+    bool raises_runout_fault_during_job = false;
+    bool parks_filament_off_toolhead_when_idle = false;
+    bool sets_active_spool_on_link = false;
+    bool print_routing_resets_to_identity = false;
+    bool heads_share_heater = false;
+    bool carriage_can_be_empty = false;
+    bool firmware_owns_lane_identity = false;
+    bool select_slot_moves_toolhead = false;
+    bool clears_override_without_slot = false;
+    helix::ui::LaneNoun lane_noun = helix::ui::LaneNoun::Slot;
+    helix::ui::LaneNoun tool_noun = helix::ui::LaneNoun::Tool;
+    helix::ui::ToolNumberStyle tool_number_style = helix::ui::ToolNumberStyle::Physical;
+    ToolheadStyle toolhead_style_hint = ToolheadStyle::AUTO;
 
-    // All-bool with no padding, so the bytes are the value.
+    // One-byte members with no padding, so the bytes are the value.
     bool operator==(const BackendTraits& o) const {
         static_assert(std::has_unique_object_representations_v<BackendTraits>);
         return std::memcmp(this, &o, sizeof(BackendTraits)) == 0;
@@ -111,6 +127,41 @@ struct BackendTraits {
         return !(*this == o);
     }
 };
+
+/// How a head's filament op is done on this machine.
+enum class FilamentOpSupport : uint8_t {
+    Automatic,   ///< The backend runs it
+    Manual,      ///< The user does it by hand; the reason says how
+    Unavailable, ///< It cannot be done here; the reason says why
+};
+
+/**
+ * @brief What one head can do with filament, and why not.
+ *
+ * Answers filament questions only. Whether the head is mounted is never an
+ * input: a backend that needs the tool on the carriage to feed it mounts the
+ * tool inside the op.
+ */
+struct HeadFilamentOps {
+    FilamentOpSupport load = FilamentOpSupport::Automatic;
+    FilamentOpSupport unload = FilamentOpSupport::Automatic;
+    std::string load_reason;   ///< Translated; empty when load is Automatic
+    std::string unload_reason; ///< Translated; empty when unload is Automatic
+    /// A Manual load here is a hand push into the head's own extruder, so the screen
+    /// offers the guided manual load (heat, push, prime) in place of the reason.
+    bool guided_hand_load = false;
+};
+
+/**
+ * @brief The entry of @p list that @p material names, or nullopt
+ *
+ * Case-insensitive exact match, then @p aliases, then the filament database's
+ * compat_group (e.g. "Wood PLA" -> "PLA"). No fallback: an unmatched material
+ * stays unmatched. AmsBackend::normalize_material() adds its own.
+ */
+[[nodiscard]] std::optional<std::string>
+match_material(const std::string& material, const std::vector<std::string>& list,
+               const std::vector<std::pair<std::string, std::string>>& aliases = {});
 
 /**
  * @brief Abstract interface for AMS/MMU backend implementations
@@ -127,13 +178,11 @@ struct BackendTraits {
  * - Thread-safe operations where needed
  * - Clean error handling with user-friendly messages
  */
-class AmsBackend {
+class AmsBackend : public AmsCapabilityHost {
   public:
     virtual ~AmsBackend() = default;
 
-    // ========================================================================
     // Event Types
-    // ========================================================================
 
     /**
      * @brief Standard AMS event types
@@ -142,18 +191,19 @@ class AmsBackend {
      * Event names are strings to allow backend-specific extensions.
      */
     static constexpr const char* EVENT_STATE_CHANGED = "STATE_CHANGED"; ///< System state updated
-    static constexpr const char* EVENT_SLOT_CHANGED = "SLOT_CHANGED";   ///< Slot info updated
-    static constexpr const char* EVENT_LOAD_COMPLETE = "LOAD_COMPLETE"; ///< Load operation finished
-    static constexpr const char* EVENT_UNLOAD_COMPLETE =
-        "UNLOAD_COMPLETE";                                            ///< Unload operation finished
-    static constexpr const char* EVENT_TOOL_CHANGED = "TOOL_CHANGED"; ///< Tool change completed
-    static constexpr const char* EVENT_ERROR = "ERROR";               ///< Error occurred
-    static constexpr const char* EVENT_ATTENTION_REQUIRED =
+    static constexpr const char* kEventSlotChanged = "SLOT_CHANGED";    ///< Slot info updated
+    static constexpr const char* kEventLoadComplete = "LOAD_COMPLETE";  ///< Load operation finished
+    static constexpr const char* kEventUnloadComplete =
+        "UNLOAD_COMPLETE";                                           ///< Unload operation finished
+    static constexpr const char* kEventToolChanged = "TOOL_CHANGED"; ///< Tool change completed
+    static constexpr const char* kEventError = "ERROR";              ///< Error occurred
+    /// Klipper rejected an Endless Spool switch after it was sent: the switch the
+    /// user flipped goes back to what the backend still reports.
+    static constexpr const char* kEventEndlessSpoolRefused = "ENDLESS_SPOOL_REFUSED";
+    static constexpr const char* kEventAttentionRequired =
         "ATTENTION"; ///< User intervention needed
 
-    // ========================================================================
     // Lifecycle Management
-    // ========================================================================
 
     /**
      * @brief Initialize and start the AMS backend
@@ -182,6 +232,18 @@ class AmsBackend {
      * Backends that hold SubscriptionGuards should call release() on them.
      */
     virtual void release_subscriptions() {}
+
+    /**
+     * @brief Last word to the printer before the client disconnects
+     *
+     * Teardown (a printer switch or app exit) calls it on the main thread
+     * while the client is still connected, so a backend can end an operation
+     * that would otherwise leave the printer holding heaters or a machine
+     * state. May block briefly for a reply. Panels and subjects are still
+     * alive, so work it triggers may update subjects (an overlay refreshing
+     * its state); it must not open or close UI: no modals, no navigation.
+     */
+    virtual void before_disconnect() {}
 
     /**
      * @brief Re-fetch authoritative slot/state from the printer.
@@ -218,7 +280,7 @@ class AmsBackend {
      * Several backends coexist, so a slot index alone names a position on
      * every one of them at once. A backend that registration has not stamped,
      * and a slot index outside this backend's block, both yield
-     * helix::ams::INVALID_LANE_ID, which the lane funnels drop.
+     * helix::ams::kInvalidLaneId, which the lane funnels drop.
      *
      * Public because a caller holding a backend pointer needs the same
      * answer the backend gives itself: deriving the id from anything but the
@@ -241,9 +303,7 @@ class AmsBackend {
     int backend_index_ = -1;
 
   public:
-    // ========================================================================
     // Event System
-    // ========================================================================
 
     /**
      * @brief Callback type for AMS events
@@ -264,9 +324,7 @@ class AmsBackend {
      */
     virtual void set_event_callback(EventCallback callback) = 0;
 
-    // ========================================================================
     // State Queries
-    // ========================================================================
 
     /**
      * @brief Get current AMS system information
@@ -280,6 +338,18 @@ class AmsBackend {
      * @return Current AmsSystemInfo (copy, safe for caller to hold)
      */
     [[nodiscard]] virtual AmsSystemInfo get_system_info() const = 0;
+
+    /**
+     * @brief Re-format status text this backend translated while parsing
+     *
+     * Runs on the main thread on every language switch, before AmsState
+     * re-syncs the backend. A fixed phrase stored as its untranslated catalog
+     * key (TR_NOOP) needs nothing here, since AmsState translates
+     * operation_detail at display time. Override only for text composed from
+     * translated parts ("Lane 2: Load failed") that would otherwise keep the
+     * old language until the firmware reports something new.
+     */
+    virtual void refresh_translated_texts() {}
 
     /**
      * @brief Get the detected AMS type
@@ -311,13 +381,67 @@ class AmsBackend {
     }
 
     /**
+     * @brief Whether linking a spool to the loaded lane makes the firmware set
+     * Moonraker's active spool itself
+     *
+     * Asked only where manages_active_spool() is true: a backend that switches
+     * the spool on a lane LOAD may never see a link edit as one, and then the
+     * app sets it for the user's explicit link of the loaded lane.
+     */
+    [[nodiscard]] bool sets_active_spool_on_link() const {
+        return traits().sets_active_spool_on_link;
+    }
+
+    /// A Klipper status field that says which slot is feeding now: the
+    /// object, the path inside it, and each value (spelled as
+    /// helix::feed_signal_key() spells it) with the slot it names.
+    struct FeedSlotSignal {
+        std::string object;
+        std::vector<std::string> path;
+        std::vector<std::pair<std::string, int>> value_slots;
+    };
+
+    /**
+     * @brief The status fields that say which slot feeds the toolhead now
+     *
+     * Read by whatever switches the Spoolman active spool at a lane or tool
+     * change where this backend does not (manages_active_spool() false): the
+     * HelixPrint plugin follows them with no knowledge of the backend. Empty
+     * when the backend has no such field, or when the extruder that is
+     * printing already says it (each tool its own extruder).
+     */
+    [[nodiscard]] virtual std::vector<FeedSlotSignal> feed_slot_signals() const {
+        return {};
+    }
+
+    /**
+     * @brief Whether every tool prints through one shared extruder and heater
+     *
+     * The tools are separate nozzles (separate heads to the UI), but the one
+     * heater only ever heats the mounted nozzle, so heater surfaces show one
+     * temperature that follows the mounted tool.
+     */
+    [[nodiscard]] bool heads_share_heater() const {
+        return traits().heads_share_heater;
+    }
+
+    /**
+     * @brief Why the nozzle heater must not be given a target now
+     *
+     * Non-empty refuses any nozzle target above 0 (e.g. no tool mounted on a
+     * shared-heater changer). Empty when heating is allowed.
+     */
+    [[nodiscard]] virtual std::string nozzle_heat_blocked_reason() const {
+        return {};
+    }
+
+    /**
      * @brief Toolhead style this backend implies when the printer database has none
      *
-     * Same vocabulary as the database's toolhead_style field (e.g. "creality_k2");
-     * empty means no opinion.
+     * AUTO means no opinion.
      */
-    [[nodiscard]] virtual std::string toolhead_style_hint() const {
-        return {};
+    [[nodiscard]] ToolheadStyle toolhead_style_hint() const {
+        return traits().toolhead_style_hint;
     }
 
     /**
@@ -326,6 +450,60 @@ class AmsBackend {
      * @return SlotInfo struct (copy, safe for caller to hold)
      */
     [[nodiscard]] virtual SlotInfo get_slot_info(int slot_index) const = 0;
+
+    /**
+     * @brief What the slot's tag reader reported for the spool now in it
+     *
+     * The tag's own values, kept while a user edit overrides them, so the
+     * editor can mark the fields that came from the tag and restore them
+     * (helix::ams::reset_to_tag). A backend with no tag reader, a slot with no
+     * reading, and an out-of-range slot all answer nullopt. Thread-safe.
+     */
+    [[nodiscard]] virtual std::optional<helix::ams::TagReading> tag_reading(int slot_index) const {
+        (void)slot_index;
+        return std::nullopt;
+    }
+
+    /**
+     * @brief What a Lane Status Surface tag reader reports for the slot's lane
+     *
+     * The live reading of a `lane_tags <name>` object or `lane_status.tags`
+     * (SPEC.md §2.4): whether a tag is on the lane's reader now and the UID
+     * last read there. Unlike tag_reading() it carries no decoded contents, only
+     * the tag's identity. nullopt when no reader reports the lane, and for a
+     * backend whose lanes have no name a reader could report them by.
+     * Thread-safe.
+     */
+    [[nodiscard]] virtual std::optional<helix::lane_tags::LaneTag> lane_tag(int slot_index) const {
+        (void)slot_index;
+        return std::nullopt;
+    }
+
+    /**
+     * @brief Whether the firmware keeps @p slot_index's filament record from
+     *        the spool's tag and refuses edits to it
+     *
+     * The tag then states the filament's color and translucency, and an edit
+     * to either never reaches the firmware. False for an out-of-range slot.
+     * Thread-safe.
+     */
+    [[nodiscard]] virtual bool tag_owns_filament_record(int slot_index) const {
+        (void)slot_index;
+        return false;
+    }
+
+    /**
+     * @brief Per field, whether get_slot_info(slot_index) shows its tag's value
+     *
+     * Empty whenever tag_reading() is nullopt. Thread-safe.
+     */
+    [[nodiscard]] helix::ams::TagProvenance tag_provenance(int slot_index) const {
+        const std::optional<helix::ams::TagReading> tag = tag_reading(slot_index);
+        if (!tag) {
+            return {};
+        }
+        return helix::ams::tag_provenance(*tag, get_slot_info(slot_index));
+    }
 
     /**
      * @brief Get current action/operation status
@@ -360,21 +538,55 @@ class AmsBackend {
     /**
      * @brief The firmware's DEFAULT tool -> physical head map.
      *
-     * What the printer would do with a file if nobody remapped anything. NOT the
-     * live map (AmsSystemInfo::tool_to_slot_map carries that, and it is not even
-     * uniformly available - an AFC tracks it, a U1 freezes it at 1:1 while its
-     * real map lives in print_task_config.extruder_map_table).
+     * What the printer would do with a file if nobody remapped anything at print
+     * time. A firmware that routes by a standing table the user edits on the
+     * printer (an AFC lane map, a Happy Hare TTG map, a CFS tool table) routes an
+     * unremapped print by that table, so the default answers it: a backend with
+     * a Native remap route whose printer has stated its table
+     * (firmware_reported_tool_mapping()) reports get_tool_mapping(). Every other
+     * backend is lane-per-tool: tool N owns lane N, with no upper bound, unless
+     * it overrides this with a standing table it dispatches tools by (OpenAMS
+     * groups, ACEPRO slot tool numbers).
      *
-     * The default is lane-per-tool, which is every backend except two: tool N
-     * owns lane N, with no upper bound. Override only when the hardware genuinely
-     * disagrees - a bounded-head machine (Snapmaker U1) or one that publishes an
-     * arbitrary table (FlashForge AD5X IFS).
+     * Not every live map is a default: a U1 freezes get_tool_mapping() at 1:1
+     * while its real map lives in print_task_config.extruder_map_table, and a
+     * per-print map sent before the job is gone once it ends. Override when the
+     * hardware disagrees - a bounded-head machine (Snapmaker U1) or one that
+     * publishes a table through another surface (FlashForge AD5X IFS).
      *
      * Adding a third shape must touch only the new backend. A constant in shared
      * code instead of this question is what sent every AFC tool above 3 to lane 0.
+     *
+     * @note Calls get_tool_mapping(), which takes the backend's mutex_ on most
+     *       backends: never call this with mutex_ held.
      */
-    [[nodiscard]] virtual helix::FirmwareRouting firmware_default_routing() const {
-        return helix::FirmwareRouting::identity();
+    [[nodiscard]] virtual helix::FirmwareRouting firmware_default_routing() const;
+
+    /**
+     * @brief Does the firmware pick each tool's lane itself when the print starts?
+     *
+     * Then nothing before the print knows which lane a tool prints from, so
+     * firmware_default_routing() names none (FirmwareRouting::picked_at_print())
+     * and no surface claims one. Default false.
+     */
+    [[nodiscard]] virtual bool firmware_picks_lanes_at_print() const {
+        return false;
+    }
+
+    /**
+     * @brief printer.print.start parameters that carry this print's tool map.
+     *
+     * For a firmware that takes the map per print instead of from a table it
+     * keeps (helix::print_start::takes_tool_slots()). @p tool_slots is the
+     * print's final map, G-code tool -> this backend's 0-based slot index; the
+     * backend names each slot the way the firmware numbers it. Default empty:
+     * the print starts with its filename alone.
+     *
+     * @note May take the backend's mutex_: never call with it held.
+     */
+    [[nodiscard]] virtual helix::PrintStartParams
+    print_start_params(const std::map<int, int>& /*tool_slots*/) const {
+        return {};
     }
 
     /**
@@ -406,17 +618,10 @@ class AmsBackend {
         return std::nullopt;
     }
 
-    /// Whether the firmware prompt titled @p title is this backend's own dialog
-    /// for a fault the recovery popup already shows. The presenter closes such a
-    /// prompt when it raises the popup, so one fault reads as one dialog.
-    [[nodiscard]] virtual bool duplicates_firmware_prompt(const std::string& /*title*/) const {
-        return false;
-    }
-
     /// Channel B: the current actionable fault, derived from backend STATUS
-    /// rather than from a console line. Consulted only by AmsErrorBridge, and
-    /// only on the rising edge into AmsAction::ERROR — a backend that never
-    /// assigns that action can override this and still never be asked.
+    /// rather than from a console line. Read through AmsState::standing_fault()
+    /// by the surfaces that raise a standing fault, and by AmsState to know
+    /// how long the fault's cause holds.
     ///
     /// Returns nullopt when there is no actionable error, or when a bespoke
     /// dialog owns the fault.
@@ -427,6 +632,15 @@ class AmsBackend {
     /// only; AD5X IFS and QIDI are channel B only.
     [[nodiscard]] virtual std::optional<helix::ErrorEvent> current_error() const {
         return std::nullopt;
+    }
+
+    /// The lane (0-based) a fault text names, in the way this filament
+    /// system's own messages label lanes; -1 when it names none this backend
+    /// can read. AmsState::standing_fault() asks it before letting a cause
+    /// text stand above an action bound to one lane
+    /// (RecoveryAction::acts_on_lane).
+    [[nodiscard]] virtual int lane_named_in(const std::string& /*text*/) const {
+        return -1;
     }
 
   protected:
@@ -470,6 +684,11 @@ class AmsBackend {
     }
 
   public:
+    /// The template id of the heat step. Narrating it means the firmware is
+    /// waiting on the nozzle, so AmsState holds the bar there until the nozzle
+    /// is hot (AmsState::apply_narration_phase_id()).
+    static constexpr const char* kHeatPhaseId = "heat";
+
     /// One ordered phase in a backend's toolchange narration model.
     struct ToolchangePhase {
         std::string id;    ///< stable key matched from narration, e.g. "brush"
@@ -479,162 +698,58 @@ class AmsBackend {
 
     /// Declared ordered phase template for a toolchange operation.
     /// Empty (default) => backend has no narration model; the sidebar uses the
-    /// legacy AmsAction-driven hardcoded step list (no regression).
+    /// AmsAction-driven step list, unless the backend answers IStepOperation.
     [[nodiscard]] virtual std::vector<ToolchangePhase>
     toolchange_phase_template(StepOperationType /*op*/) const {
         return {};
     }
 
-    /// Map one `//` narration body (prefix already stripped) to a phase id.
-    /// nullopt (default) => not a recognized phase line.
-    ///
-    /// A `//` body came from a macro's own respond_info, so implementations may
-    /// use loose substring needles here and tolerate upstream rewording. Do NOT
-    /// route bare console lines through this — see match_bare_narration_phase().
-    [[nodiscard]] virtual std::optional<std::string>
-    match_narration_phase(const std::string& /*narration*/) const {
-        return std::nullopt;
-    }
-
-    /// Map one console line that arrived WITHOUT the `//` prefix to a phase id.
-    /// nullopt (default) => backend narrates nothing outside `//`.
-    ///
-    /// Separate from match_narration_phase() because the input is a different
-    /// kind of text: unprefixed responses are the printer's open console, mixing
-    /// M105 reports, `echo:` output and USER-CONTROLLED gcode filenames in with
-    /// any narration. Implementations must match anchored line shapes, never
-    /// loose substrings — a needle like `cut` would fire on `haircut.gcode`.
-    [[nodiscard]] virtual std::optional<std::string>
-    match_bare_narration_phase(const std::string& /*line*/) const {
-        return std::nullopt;
-    }
-
-    /// True when an UNMATCHED console line looks like this backend's narration,
-    /// i.e. is worth a drift hint in the log. Deliberately looser than the two
-    /// matchers — its whole job is catching wording this backend used to emit —
-    /// but it must exclude the lines the backend emits that have no phase by
-    /// design, or every operation reports itself as drift.
-    /// false (default) => backend opts out of drift hints.
-    [[nodiscard]] virtual bool is_narration_drift_candidate(const std::string& /*line*/) const {
-        return false;
-    }
-
-    // ========================================================================
-    // Operation Step Model (backend-driven step bar)
-    // ========================================================================
-
-    /// One ordered step in a backend's operation step bar.
-    struct OperationStep {
-        std::string label;      ///< display label (translatable)
-        int phase_id = -1;      ///< backend phase index this step represents (-1 = positional)
-        bool optional = false;  ///< stays greyed/Pending when never reached this op
-        bool live_temp = false; ///< render a live "<label> cur/target°C" while current
-        /// What this step looks like to consumers that read the coarse AmsAction:
-        /// the kind of work (HEATING, CUTTING, PURGING), or for a step that only
-        /// positions the machine, the operation's direction. The Snapmaker, AD5X
-        /// IFS and tool changer backends publish it as the action while the step
-        /// is current (project_action()); the others still assign theirs.
-        std::optional<AmsAction> coarse;
-    };
-
-    /// Ordered step labels for an operation. Empty => backend has no specialized
-    /// step model and the sidebar falls back to the legacy coarse AmsAction model.
-    struct OperationStepModel {
-        std::vector<OperationStep> steps;
-        /// No steps AND nothing worth falling back to. Empty `steps` on its own
-        /// means "I have no model, use the legacy coarse bar"; `suppressed`
-        /// means "I have no phases, and that legacy bar would describe a
-        /// different kind of machine than this one." The sidebar renders no step
-        /// bar at all for a suppressed model - a tool changer with no phase
-        /// source has nothing to say, and Heat/Feed/Purge is not a truer answer
-        /// than silence.
-        bool suppressed = false;
-
-        /// The coarse action the step at @p index projects to, the same positional
-        /// index the step bar highlights. nullopt when no step sits there or it
-        /// declares no projection.
-        [[nodiscard]] std::optional<AmsAction> action_at(int index) const {
-            if (index < 0 || index >= static_cast<int>(steps.size())) {
-                return std::nullopt;
-            }
-            return steps[static_cast<size_t>(index)].coarse;
-        }
-    };
-
     /**
-     * @brief Ordered step model for an operation type.
+     * @brief True when the carriage can hold no tool at all, so a current tool
+     *        of -1 means "nothing mounted" rather than "nothing loaded".
      *
-     * Default builds from toolchange_phase_template(op): if the backend declares
-     * a narration phase template the steps mirror it (label + optional). Backends
-     * with no template inherit an empty model and the sidebar uses the legacy
-     * coarse AmsAction->index fallback. Backends with a non-narration step source
-     * (e.g. firmware phases) override this to supply their own labels.
-     *
-     * @param op  Operation being performed
-     * @return ordered steps, or empty for the legacy fallback
+     * True where heads dock: mounting and parking one is never a filament op.
      */
-    [[nodiscard]] virtual OperationStepModel get_operation_step_model(StepOperationType op) const {
-        OperationStepModel model;
-        for (const auto& p : toolchange_phase_template(op)) {
-            model.steps.push_back({p.label, -1, p.optional, false, std::nullopt});
-        }
-        return model;
+    [[nodiscard]] bool carriage_can_be_empty() const {
+        return traits().carriage_can_be_empty;
     }
 
     /**
-     * @brief Subject the sidebar observes to learn the CURRENT step index.
+     * @brief True when Load is a firmware feed that cannot tell an inserted strand
+     *        from a fed one.
      *
-     * The value is the step index (-1 = none/idle). nullptr (or no specialized
-     * model) => the sidebar derives the index from the coarse AmsAction map.
-     *
-     * Default: returns the toolchange narration step subject when the backend has
-     * a non-empty phase template (the GcodeNarrationRouter drives it), else
-     * nullptr. Backends with a firmware-phase source override this.
-     *
-     * The returned subject MUST be a static/singleton subject (the sidebar
-     * observes it with a member ObserverGuard and no SubjectLifetime token).
-     *
-     * @param op  Operation being performed
-     * @return subject pointer, or nullptr for the legacy fallback
+     * A changer whose firmware offers a feed command (see
+     * toolchanger_addon::ToolFeed) answers Load with that feed. A head that
+     * reads loaded still accepts Load there, and the firmware heats the right
+     * head itself.
      */
-    [[nodiscard]] virtual lv_subject_t* get_operation_step_index_subject(StepOperationType op);
-
-    /**
-     * @brief Does `action` mean an operation the STEP BAR should be following?
-     *
-     * Drives both halves of the step bar from one definition: whether the bar is
-     * visible, and whether an IDLE -> operation transition counts as an
-     * operation STARTING. Those two were separate hardcoded lists that had
-     * drifted apart, which is how a tool changer ended up with a bar that
-     * appeared for half of each swap.
-     *
-     * Default is ams_action_is_filament_operation() - heat, feed, purge, cut,
-     * form tip, retract. A backend whose operations are reported with a
-     * different action set overrides this, rather than the sidebar growing a
-     * branch per backend family.
-     *
-     * Broader than "is anything happening": that is ams_action_is_busy(), which
-     * the slot pulse uses and which no backend needs to override.
-     */
-    [[nodiscard]] virtual bool action_tracks_step_operation(AmsAction action) const {
-        return ams_action_is_filament_operation(action);
+    [[nodiscard]] bool load_feeds_filament() const {
+        return traits().load_feeds_filament;
     }
 
     /**
-     * @brief True when load/unload MOUNT and UNMOUNT a tool instead of moving filament.
+     * @brief True when load_filament() itself clears whatever lane is seated in
+     *        the target's path before feeding the target.
      *
-     * A hotend or toolhead changer's "load" is `SELECT_TOOL`: no filament is fed,
-     * nothing is heated by us, nothing purges. Surfaces are expected to say so -
-     * calling that button "Load" invites the reasonable reading that the tool
-     * gets picked up, heated and then actually loaded with filament, which is
-     * not what happens.
-     *
-     * NOT the same question as `is_tool_changer()`. The Snapmaker U1 is a tool
-     * changer whose load really does feed filament through the selected
-     * toolhead, so it stays false here and keeps the filament wording.
+     * The planner then sends Load even when needs_unload_before_load() answers
+     * true, instead of routing the swap through change_tool(). A tool change on
+     * a machine whose heads dock only mounts a head, so it cannot stand in for a
+     * lane swap there.
      */
-    [[nodiscard]] bool load_mounts_tool() const {
-        return traits().load_mounts_tool;
+    [[nodiscard]] bool load_swaps_seated_lane() const {
+        return traits().load_swaps_seated_lane;
+    }
+
+    /**
+     * @brief Whether load_filament() would refuse this lane right now, and why.
+     *
+     * The firmware-state refusal a backend makes before it sends a lane load,
+     * answered without sending, so plan_load() refuses before any preheat or
+     * homing. Success means this side would send the load, not that the
+     * printer will accept it.
+     */
+    [[nodiscard]] virtual AmsError can_load_lane(int /*slot_index*/) const {
+        return AmsErrorHelper::success();
     }
 
     /**
@@ -646,6 +761,17 @@ class AmsBackend {
      * unload. Empty means "no explanation worth showing"; surfaces omit the hint.
      */
     [[nodiscard]] virtual std::string unload_blocked_reason(int /*slot_index*/) const {
+        return {};
+    }
+
+    /**
+     * @brief Why Eject is unavailable for this lane, in one line, or empty.
+     *
+     * Same contract as unload_blocked_reason(): the refusal is a configuration the
+     * user can fix, so the lane menu states it instead of silently omitting the
+     * action. Empty means eject is available or there is nothing to say.
+     */
+    [[nodiscard]] virtual std::string eject_unavailable_reason(int /*slot_index*/) const {
         return {};
     }
 
@@ -680,9 +806,20 @@ class AmsBackend {
         return std::nullopt;
     }
 
-    // ========================================================================
+    /**
+     * @brief The question to ask before a slotless toolhead unload.
+     *
+     * Has lanes only when filament sits in the toolhead, the backend cannot name
+     * the lane it came from, and its unload command needs one. The caller asks
+     * which lane is in the head and passes it to unload_filament(), or passes
+     * kClearToolheadSlot for "Not sure" when the question offers it. No lanes
+     * means unload_filament(-1) resolves the lane itself.
+     */
+    [[nodiscard]] virtual UnloadLaneQuestion unload_lane_question() const {
+        return {};
+    }
+
     // Filament Path Visualization
-    // ========================================================================
 
     /**
      * @brief Get the path topology for this AMS system
@@ -801,6 +938,16 @@ class AmsBackend {
     }
 
     /**
+     * @brief Why Clear Spool is not this app's to do on @p slot_index, or empty
+     *
+     * A backend whose spool link another program owns names that program
+     * here; the menu greys Clear with the reason and the dispatch refuses it.
+     */
+    [[nodiscard]] virtual std::string clear_spool_refusal(int /*slot_index*/) const {
+        return {};
+    }
+
+    /**
      * @brief Firmware "seated & loaded" for this slot.
      *
      * The single source of truth for the active-lane highlight, replacing the
@@ -838,7 +985,8 @@ class AmsBackend {
      * onto its own loaded answer; no Load gate reads it.
      *
      * Default false: only a backend with a per-toolhead presence switch that
-     * reads independently of the load state can answer it.
+     * reads independently of the load state can answer it, or one whose unload
+     * reaches a head that is not seated (a tool changer that mounts to feed).
      */
     [[nodiscard]] virtual bool slot_filament_parked_in_toolhead(int slot_index) const {
         (void)slot_index;
@@ -855,18 +1003,6 @@ class AmsBackend {
      * @return PathSegment enum value (NONE if no error or can't determine)
      */
     [[nodiscard]] virtual PathSegment infer_error_segment() const = 0;
-
-    /**
-     * @brief Get bowden loading progress percentage
-     *
-     * Returns the firmware-reported bowden loading progress (0-100%).
-     * Happy Hare v4 provides this via printer.mmu.bowden_progress.
-     *
-     * @return 0-100 for real progress, -1 if not available (v3 or non-HH backends)
-     */
-    [[nodiscard]] virtual int get_bowden_progress() const {
-        return -1;
-    }
 
     /**
      * @brief Check if a specific slot has a prep/pre-gate sensor
@@ -899,9 +1035,7 @@ class AmsBackend {
         return false;
     }
 
-    // ========================================================================
     // Filament Operations
-    // ========================================================================
 
     /**
      * @brief Does this backend's load/unload/tool-change macro home the toolhead
@@ -947,6 +1081,38 @@ class AmsBackend {
      */
     [[nodiscard]] bool filament_ops_self_home() const {
         return traits().filament_ops_self_home;
+    }
+
+    /**
+     * @brief Is the home buried in this backend's LOAD macro skipped on a
+     *        toolhead that already reports "xyz" homed?
+     *
+     * Meaningful only where filament_ops_self_home() is true. True means the
+     * firmware's load homes conditionally (zMod's `_G28` is
+     * `{% if "xyz" not in printer.toolhead.homed_axes %} _HOME {% endif %}`), so
+     * a paused, homed job can load without a home reaching the part:
+     * print_blocks_filament_load() is the rule that reads it.
+     *
+     * Default: false. Answer true only with the macro source in hand; an
+     * unconditional home answering true drives the nozzle into the print.
+     */
+    [[nodiscard]] virtual bool self_home_skipped_when_homed() const {
+        return false;
+    }
+
+    /**
+     * @brief Would a load dispatched now first unload filament already at the
+     *        toolhead?
+     *
+     * True for firmware whose load macro clears whatever sits in the head
+     * before feeding the target. print_blocks_filament_load() then treats the
+     * load as the unload it begins with, so a paused job refuses it wherever
+     * it refuses an unload.
+     *
+     * Default: false. Live state, so it is a virtual and not a trait.
+     */
+    [[nodiscard]] virtual bool load_unloads_toolhead_now() const {
+        return false;
     }
 
     /**
@@ -1009,9 +1175,9 @@ class AmsBackend {
      *     carriage and feeds nothing. load_filament() names that as its first
      *     wrong answer; AUTO_FEEDING already targets any extruder directly.
      *   - Toolchanger: the swap arm dispatches change_tool(mapped_tool), but
-     *     change_tool() validates its argument as a SLOT and emits
-     *     `SELECT_TOOL T={n}` precisely to bypass ASSIGN_TOOL remapping — so a
-     *     remapped tool would mount the wrong physical toolhead.
+     *     change_tool() validates its argument as a SLOT and names that slot's
+     *     physical tool, bypassing ASSIGN_TOOL remapping — so a remapped tool
+     *     number would mount the wrong physical toolhead.
      * This is the PARALLEL-appropriate rule deferred in #1199.
      *
      * @param info        Backend system info snapshot.
@@ -1077,7 +1243,6 @@ class AmsBackend {
         return !unit.lane_is_hub_routed[static_cast<size_t>(lane)];
     }
 
-    // ========================================================================
     // Filament Operations
     //
     // Every real backend derives from AmsSubscriptionBackend, which implements
@@ -1086,13 +1251,12 @@ class AmsBackend {
     // writes instead. So a subscription backend does not implement these
     // directly and cannot skip the gate. Only AmsBackendMock, which has no
     // IMoonrakerAPI and therefore no print state to consult, overrides them here.
-    // ========================================================================
 
     /**
      * @brief Load filament from specified slot (async)
      *
      * Initiates filament load from the specified slot to the extruder.
-     * Results delivered via EVENT_LOAD_COMPLETE or EVENT_ERROR.
+     * Results delivered via kEventLoadComplete or kEventError.
      *
      * Requires:
      * - System not busy with another operation
@@ -1108,7 +1272,7 @@ class AmsBackend {
      * @brief Unload filament from a specific slot (async)
      *
      * Initiates filament unload from extruder back to its slot.
-     * Results delivered via EVENT_UNLOAD_COMPLETE or EVENT_ERROR.
+     * Results delivered via kEventUnloadComplete or kEventError.
      *
      * @param slot_index Slot to unload. MUST be explicit — there is no default.
      *        Callers that mean "whatever is active" should call
@@ -1126,19 +1290,55 @@ class AmsBackend {
      */
     virtual AmsError unload_filament(int slot_index) = 0;
 
-    // ========================================================================
     // Batch Filament Operations (parallel-toolhead printers)
-    // ========================================================================
 
-    /**
-     * @brief Whether this backend can load/unload several slots as one operation
-     *
-     * Gates the UI affordance only. A backend that answers true must implement
-     * load_filament_batch() / unload_filament_batch().
-     */
-    [[nodiscard]] bool supports_batch_filament_ops() const {
-        return traits().supports_batch_filament_ops;
+    // Heads (backend-neutral filament questions)
+    //
+    // A head is a nozzle filament is fed into. None of these read the current
+    // tool or slot: which head is mounted or active is never an input to a
+    // filament op.
+
+    /// How many heads filament can be fed into. One on a shared toolhead.
+    [[nodiscard]] virtual int filament_head_count() const {
+        return 1;
     }
+
+    /// The head @p slot feeds, or nullopt when it feeds none (a negative slot,
+    /// or a source not routed to any head). @p slot is one the caller read
+    /// from this backend; the one-head default does not re-read the slot count.
+    [[nodiscard]] virtual std::optional<int> head_for_slot(int slot) const {
+        if (slot < 0) {
+            return std::nullopt;
+        }
+        return 0;
+    }
+
+    /// Whether @p head's load and unload are automatic, manual or unavailable,
+    /// with the reason for anything but automatic.
+    [[nodiscard]] virtual HeadFilamentOps head_filament_ops(int head) const;
+
+    /// Whether @p head holds filament that an unload would act on. nullopt when
+    /// nothing on this machine can tell. Never "is the head mounted".
+    [[nodiscard]] virtual std::optional<bool> head_has_filament(int head) const {
+        if (head != 0) {
+            return std::nullopt;
+        }
+        return is_filament_loaded();
+    }
+
+    /// How many heads one load or unload may name. A backend that answers more
+    /// than one implements load_filament_batch() / unload_filament_batch(),
+    /// which run them together.
+    [[nodiscard]] virtual int max_heads_per_filament_op() const {
+        return 1;
+    }
+
+    /// The slot @p head is fed from: its Assigned Tool slot, the lane whose
+    /// mapped tool is @p head and which feeds that head. nullopt when no slot
+    /// is assigned to it. @p info is the caller's get_system_info() reading, so
+    /// a caller that already holds one costs the backend no second read.
+    [[nodiscard]] virtual std::optional<int> head_source_slot(int head,
+                                                              const AmsSystemInfo& info) const;
 
     /**
      * @brief Whether a batch this process dispatched is still unverified
@@ -1195,6 +1395,7 @@ class AmsBackend {
         SensorDisabled,    ///< load needs the head's motion sensor enabled
         Busy,              ///< transient or unrecognised channel state
         Error,             ///< the feeder reports a fault
+        NotSupported,      ///< the backend refuses this operation on this lane
     };
 
     /**
@@ -1220,15 +1421,13 @@ class AmsBackend {
      *
      * Convenience that resolves the active slot from system_info_.current_slot
      * ONCE in the base class and forwards to unload_filament(int). Single
-     * source of truth for the "unload active" semantic — eliminates the
-     * per-backend "if (slot_index < 0) slot = current_slot" fallback that
-     * previously lived in each unload_filament override.
+     * source of truth for the "unload active" semantic, so no unload_filament
+     * override carries its own "if (slot_index < 0) slot = current_slot" fallback.
      *
-     * That fallback let a callsite's snapshot of current_slot (read for a
-     * "is anything loaded?" guard) diverge from the backend's re-read inside
-     * unload_filament — causing the U1 Filament-panel-unload wrong-tool bug
-     * (Helix sent EXTRUDER=0 because the backend's stale read won over the
-     * UI's fresh one).
+     * A per-backend fallback lets a callsite's snapshot of current_slot (read
+     * for a "is anything loaded?" guard) diverge from the backend's re-read
+     * inside unload_filament, and the stale read can win over the UI's fresh
+     * one (the U1 Filament panel would send EXTRUDER=0, the wrong tool).
      *
      * If current_slot is -1 (no active slot known), -1 is forwarded to the
      * backend override, which keeps its own per-backend "trust the firmware"
@@ -1253,16 +1452,25 @@ class AmsBackend {
      *
      * Complete tool change sequence: unload current, load new.
      * Equivalent to sending T{tool_number} command.
-     * Results delivered via EVENT_TOOL_CHANGED or EVENT_ERROR.
+     * Results delivered via kEventToolChanged or kEventError.
      *
      * @param tool_number Tool to change to (0-based)
      * @return AmsError indicating if operation was started successfully
      */
     virtual AmsError change_tool(int tool_number) = 0;
 
-    // ========================================================================
+    /**
+     * @brief The G-code a generated print sends to put tool @p tool's head on
+     *        the carriage, moving no filament.
+     *
+     * T<n> where a tool number selects a head. A backend whose T<n> also loads
+     * a lane answers with its head-only command. Empty where no command can.
+     */
+    [[nodiscard]] virtual std::string head_select_gcode(int tool) const {
+        return tool < 0 ? std::string() : "T" + std::to_string(tool); // DISPLAY_NUMBERING_OK: gcode
+    }
+
     // Recovery Operations
-    // ========================================================================
 
     /**
      * @brief Attempt recovery from error state
@@ -1307,6 +1515,34 @@ class AmsBackend {
     }
 
     /**
+     * @brief Whether the sidebar's Reset button means anything here.
+     *
+     * False where the backend has no state for a reset to clear that its own
+     * recovery does not already cover: a tool changer, whose reset re-runs its
+     * initialisation, and the Snapmaker U1, whose reset is a no-op.
+     */
+    [[nodiscard]] bool supports_reset() const {
+        return traits().supports_reset;
+    }
+
+    /**
+     * @brief Whether reset() has a command to send on this machine.
+     *
+     * A runtime answer, unlike supports_reset(): one backend can drive machines
+     * where the command exists and machines where it does not. The device
+     * operations overlay's Home button follows it.
+     */
+    [[nodiscard]] virtual bool reset_available() const {
+        return true;
+    }
+
+    /// Whether recover() has a command to send on this machine. The device
+    /// operations overlay's Recover button follows it.
+    [[nodiscard]] virtual bool recover_available() const {
+        return true;
+    }
+
+    /**
      * @brief Clear a latched fault so the system stops reporting an error
      *
      * Bookkeeping only — this never moves filament. Distinct from
@@ -1319,88 +1555,30 @@ class AmsBackend {
      *
      * Must be safe to call from IDLE: a latched fault routinely outlives the
      * operation that produced it, which is precisely when clearing matters.
+     * It is also called mid-print (the sidebar's Reset, dismissing a filament
+     * error), so it never sends an operation cancel: on some firmware that
+     * cancel is CANCEL_PRINT or an unload.
+     *
+     * The default has no fault to clear and succeeds without sending anything.
      *
      * @param slot_index Slot the user acted on, or -1 for "no particular slot"
      * @return AmsError indicating if the operation was started
      */
     virtual AmsError clear_fault(int slot_index) {
         (void)slot_index;
-        return cancel();
+        return AmsErrorHelper::success();
     }
 
-    /**
-     * @brief Re-sync the firmware's tracked state to what the user says is true
-     *
-     * State-only, like clear_fault(): tells the firmware which slot is
-     * selected and whether filament is loaded, without moving anything.
-     * Fields left unset in @p request are not asserted.
-     *
-     * Default implementation returns NOT_SUPPORTED.
-     */
-    virtual AmsError recover_with_state(const RecoverStateRequest& request) {
-        (void)request;
-        return AmsErrorHelper::not_supported("Recover with state not supported");
+    /// True when reset() retires a latched fault itself and its command also
+    /// does what clear_fault()'s would, so a caller about to reset skips the
+    /// clear rather than sending the same release twice.
+    [[nodiscard]] virtual bool reset_retires_fault() const {
+        return false;
     }
 
     /// @return true if recover_with_state() is implemented
     [[nodiscard]] bool supports_recover_with_state() const {
         return traits().supports_recover_with_state;
-    }
-
-    /**
-     * @brief Retract a lane's filament back to its lane from the bowden
-     *
-     * A physical filament move, not a fault clear. Recovers a lane left stranded
-     * mid-path by a failed load or unload — filament past the lane but not at the
-     * toolhead, which plain unload() cannot address because it assumes the head.
-     *
-     * AFC: AFC_LANE_RESET LANE={name}, which retracts until the hub clears.
-     * Default implementation returns NOT_SUPPORTED.
-     *
-     * @param slot_index Lane to recover (0-based)
-     * @return AmsError indicating if the operation was started
-     */
-    virtual AmsError recover_lane_position(int slot_index) {
-        (void)slot_index;
-        return AmsErrorHelper::not_supported("Lane position recovery not supported");
-    }
-
-    /**
-     * @brief Whether a lane-position recovery is possible for this slot right now
-     *
-     * Per-slot and per-state, not a static capability: offering a recovery the
-     * firmware will refuse produces an error the user cannot act on, and on AFC
-     * that error latches in printer.AFC.message and keeps re-firing toasts.
-     */
-    [[nodiscard]] virtual bool can_recover_lane_position(int slot_index) const {
-        (void)slot_index;
-        return false;
-    }
-
-    /**
-     * @brief Whether this backend currently knows WHICH lane needs recovery
-     *
-     * Distinct from can_recover_lane_position(), which answers "is recovery
-     * possible" per slot. This answers "do we know whose fault it is" — some
-     * backends share one physical sensor across every lane on a unit (AFC's hub
-     * sensor), so an unattributed trigger cannot say whose filament caused it.
-     * Callers use this to decide whether RecoverPosition should outrank Eject
-     * (attributed: confident, single lane) or defer to it (unattributed: a
-     * last-resort offer, since showing Recover on every lane would otherwise
-     * hide Eject from lanes that are simply seated, not stranded).
-     *
-     * A backend MAY choose to make can_recover_lane_position() imply this, by
-     * refusing recovery outright where it cannot attribute the strand. AFC does
-     * (prestonbrown/helixscreen#1182): its lane reset opens with a blind retract,
-     * so a wrong guess de-seats a working lane rather than refusing harmlessly.
-     * The unattributed arm in the caller's ranking stays valid for backends
-     * whose recovery is genuinely free to attempt.
-     *
-     * Default false: backends with a genuinely per-lane fault signal (or no
-     * lane-position recovery at all) have nothing to attribute.
-     */
-    [[nodiscard]] virtual bool lane_recovery_is_attributed() const {
-        return false;
     }
 
     /**
@@ -1427,20 +1605,6 @@ class AmsBackend {
      */
     [[nodiscard]] virtual bool supports_lane_eject() const {
         return false;
-    }
-
-    /**
-     * @brief Feed a lane's filament up to its park position (async)
-     *
-     * Parks a freshly inserted spool ready for a later load, without loading
-     * it to the toolhead. Default implementation returns NOT_SUPPORTED.
-     *
-     * @param slot_index Lane to preload (0-based)
-     * @return AmsError indicating if operation was started
-     */
-    virtual AmsError preload_lane(int slot_index) {
-        (void)slot_index;
-        return AmsErrorHelper::not_supported("Lane preload not supported");
     }
 
     /// @return true if preload_lane() is implemented
@@ -1539,7 +1703,8 @@ class AmsBackend {
      * unload path is unavailable by definition. What matters then is whether
      * the hardware has a lane-free way to heat, cut and retract.
      *
-     * Drives the advice the pre-print warning gives, not an action. Telling a
+     * Drives the advice the pre-print warning gives, and whether the
+     * unclaimed-toolhead prompt offers Unload (unaccounted_toolhead_clear_slot()). Telling a
      * user to pull filament out of a hot toolhead by hand is the right answer
      * on hardware with no cutter and the wrong one on hardware that can do it
      * itself, so the message asks this rather than assuming the worst.
@@ -1547,8 +1712,21 @@ class AmsBackend {
      * Default false: a backend that has not been shown to manage this must not
      * imply the printer will handle it.
      */
-    [[nodiscard]] bool can_clear_unaccounted_toolhead() const {
+    [[nodiscard]] virtual bool can_clear_unaccounted_toolhead() const {
         return traits().can_clear_unaccounted_toolhead;
+    }
+
+    /**
+     * @brief The unload_filament() target that clears filament at the toolhead
+     *        no lane claims, where can_clear_unaccounted_toolhead() says the
+     *        backend can.
+     *
+     * The active head by default: unload_filament(-1) resolves the channel
+     * itself. A backend whose lane-free clear is its bypass unload answers
+     * the bypass slot.
+     */
+    [[nodiscard]] virtual int unaccounted_toolhead_clear_slot() const {
+        return -1;
     }
 
     [[nodiscard]] virtual bool can_unload_from_toolhead(int slot_index) const {
@@ -1564,8 +1742,8 @@ class AmsBackend {
      *        unload (true) versus a cold per-lane eject (false).
      *
      * The context menu uses this to label the action "Unload" vs "Eject" and to
-     * dispatch the matching request. The default mirrors the legacy rule — a
-     * toolhead unload only when the menu already considers the slot loaded.
+     * dispatch the matching request. The default is a toolhead unload only when
+     * the menu already considers the slot loaded.
      * AD5X IFS overrides it with seated-channel (IFS_STATUS Chan) authority so a
      * NON-seated lane reads "Eject" even when the firmware has dropped its
      * active-slot pointer and the recovery-broadened loaded_hint says otherwise.
@@ -1588,86 +1766,11 @@ class AmsBackend {
     }
 
     /**
-     * @brief Move the selector to a gate without loading filament.
-     *
-     * Positions the MMU selector at the given gate without loading filament
-     * into the toolhead. This is useful for manual interventions and gate
-     * inspection on selector-based systems.
-     *
-     * @param slot_index Zero-based gate index.
-     * @return AmsError indicating success or failure.
-     */
-    virtual AmsError select_gate(int slot_index) {
-        (void)slot_index;
-        return AmsErrorHelper::not_supported("Gate select not supported");
-    }
-
-    /**
-     * @brief Jog the selector relative to its current gate.
-     *
-     * Moves the selector to (current gate + delta), clamped to the valid range
-     * [0, slot_count - 1], without loading filament. This is convenient for
-     * stepping the selector one gate at a time during manual interventions.
-     * Gated by supports_gate_select() — selector-based systems only.
-     *
-     * @param delta Signed number of gates to move (e.g. +1, -1).
-     * @return AmsError indicating success or failure.
-     */
-    virtual AmsError move_selector(int delta) {
-        (void)delta;
-        return AmsErrorHelper::not_supported("Selector jog");
-    }
-
-    /**
      * @brief Whether the backend can probe gate sensors (MMU_CHECK_GATE).
      * @return true if check_gate()/check_all_gates() are implemented.
      */
     [[nodiscard]] bool supports_gate_check() const {
         return traits().supports_gate_check;
-    }
-
-    /**
-     * @brief Probe a single gate's filament sensor (MMU_CHECK_GATE GATE=n).
-     *
-     * Asks the firmware to check whether filament is present at the specified
-     * gate's sensor. Useful for diagnosing gate-status discrepancies without
-     * a full load/unload cycle.
-     *
-     * Default implementation returns NOT_SUPPORTED.
-     *
-     * @param slot_index Zero-based gate index.
-     * @return AmsError indicating success or failure.
-     */
-    virtual AmsError check_gate(int slot_index) {
-        (void)slot_index;
-        return AmsErrorHelper::not_supported("Gate check not supported");
-    }
-
-    /**
-     * @brief Probe all gate sensors at once (MMU_CHECK_GATE, no params).
-     *
-     * Asks the firmware to check filament presence at every gate sensor
-     * in one pass. Useful for a full gate-status audit.
-     *
-     * Default implementation returns NOT_SUPPORTED.
-     *
-     * @return AmsError indicating success or failure.
-     */
-    virtual AmsError check_all_gates() {
-        return AmsErrorHelper::not_supported("Gate check not supported");
-    }
-
-    /**
-     * @brief Display label for the sidebar reset()-button.
-     *
-     * Backends where reset() is a genuine reset keep "Reset"; selector-based
-     * systems where reset() homes the mechanism (Happy Hare -> MMU_HOME) override
-     * this to "Home" so the word "Reset" does not collide with the recover/re-sync
-     * concept.
-     * @return untranslated label key.
-     */
-    [[nodiscard]] virtual std::string reset_button_label() const {
-        return "Reset";
     }
 
     /**
@@ -1681,6 +1784,40 @@ class AmsBackend {
     virtual AmsError cancel() = 0;
 
     /**
+     * @brief Klipper came back ready after a restart, which ended every
+     *        firmware-side filament operation
+     *
+     * Drops a busy action (ams_action_is_busy()) back to IDLE locally, along
+     * with any per-operation tracking the backend keeps, so tool changes and
+     * filament ops are accepted again. Sends no G-code and reports no load or
+     * unload outcome; ERROR and PAUSED stay, since those wait on the user.
+     * Main thread, from AmsState's klippy_state observer. Default: nothing to end.
+     */
+    virtual void on_klipper_restarted() {}
+
+    /**
+     * @brief Klipper reads ready: the session's connect or a restart
+     *
+     * Fires once per klippy_state edge into READY, after on_klipper_restarted()
+     * on a restart edge, and never while the state stays READY. A backend
+     * started while Klipper was already ready has had no edge, so anything it
+     * owes a ready Klipper it sends from start() too. Main thread, from
+     * AmsState's klippy_state observer. Default: nothing to send.
+     */
+    virtual void on_klippy_ready() {}
+
+    /**
+     * @brief The Moonraker connection dropped
+     *
+     * Nothing sent before the drop will be answered, and gcode cannot reach
+     * the printer until the reconnect. A backend that sequences an operation
+     * itself ends it here rather than waiting on acks. Main thread, from
+     * AmsState's connection observer, on the edge out of CONNECTED. Default:
+     * nothing to end.
+     */
+    virtual void on_connection_lost() {}
+
+    /**
      * @brief Whether cancel() can reach what is running now
      *
      * False while the running operation holds something cancel() would queue
@@ -1690,9 +1827,19 @@ class AmsBackend {
         return true;
     }
 
-    // ========================================================================
+    /**
+     * @brief Whether this backend's lane records have been read since its
+     *        record store opened
+     *
+     * An edit before the first read would be written over records nobody has
+     * seen, so lane editing waits for it. A backend with no record store is
+     * always ready. Main thread.
+     */
+    [[nodiscard]] virtual bool lane_records_ready() const {
+        return true;
+    }
+
     // Resume Preparation
-    // ========================================================================
 
     /**
      * @brief Completion callback for prepare_for_resume()
@@ -1732,29 +1879,7 @@ class AmsBackend {
         }
     }
 
-    /**
-     * @brief True when the current runout signal looks like a stale-sensor
-     *        false positive rather than a genuine filament-out.
-     *
-     * On Snapmaker U1 the encoder-based motion sensor latches
-     * filament_detected=false whenever no extrusion has happened recently —
-     * so it can fire pause_on_runout at print start, before filament has
-     * physically moved. The port/buffer sensor at the spool side still reads
-     * filament present in that case. Callers use this to suppress the runout
-     * guidance modal and auto-trigger prepare_for_resume + RESUME silently.
-     *
-     * Default: false (treat every runout signal as real).
-     *
-     * @param slot_index Slot to check (typically current active slot)
-     */
-    [[nodiscard]] virtual bool is_stuck_motion_sensor_runout(int slot_index) const {
-        (void)slot_index;
-        return false;
-    }
-
-    // ========================================================================
     // Configuration Operations
-    // ========================================================================
 
     /**
      * @brief Apply a person's edit to a slot's filament information.
@@ -1764,74 +1889,31 @@ class AmsBackend {
      * the backend's own commands (e.g., SET_COLOR, SET_MATERIAL, SET_SPOOL_ID
      * for AFC) so it survives a reboot.
      *
-     * The stored record's authorship comes from @p declared and nowhere else.
-     * commit_user_edit() answers it once from the editor's own snapshot and
-     * files that same answer on the lane. The backend's own read of the slot
-     * can be newer than that snapshot, so a diff against it would claim a
-     * field a firmware frame moved while the editor was open.
-     *
-     * @param slot_index Slot to update (0-based)
-     * @param info New slot information (only filament fields used)
-     * @param declared What the user declared in this edit
-     * @return AmsError indicating if update succeeded
-     */
-    virtual AmsError apply_user_edit(int slot_index, const SlotInfo& info,
-                                     const helix::ams::Observation& declared) = 0;
-
-    /**
-     * @brief The stamp of the slot's current echo staging, 0 when it has none.
-     *
-     * commit_user_edit() captures this ahead of apply_user_edit() so a refusal
-     * can name the staging it must cancel instead of dropping whatever the
-     * slot holds. The default names nothing; AmsSubscriptionBackend answers
-     * from its own_write_echoes().
-     *
-     * @param slot_index Slot whose staging stamp to read (0-based, global)
-     */
-    virtual std::uint64_t own_write_echo_sequence(int slot_index) {
-        (void)slot_index;
-        return 0;
-    }
-
-    /**
-     * @brief Cancel the echo staging a refused dispatch left behind.
-     *
-     * commit_user_edit() calls this when apply_user_edit() refuses an edit
-     * outright: a write that never went out has no echo, and a guard left
-     * standing would withhold the next genuine firmware reading until its
-     * boundary moved. The matched @p staged_sequence drops only the staging
-     * this refusal created and restores the armed predecessor it suspended:
-     * an earlier edit's write did go out, and firmware is still repeating
-     * it. The default does nothing, for a backend that writes no identity
-     * back to firmware; AmsSubscriptionBackend cancels the staging its
-     * own_write_echoes() holds under that stamp.
-     *
-     * @param slot_index Slot whose staging to cancel (0-based, global)
-     * @param staged_sequence own_write_echo_sequence() of the staging to cancel
-     */
-    virtual void abandon_own_write_echoes(int slot_index, std::uint64_t staged_sequence) {
-        (void)slot_index;
-        (void)staged_sequence;
-    }
-
-    /**
-     * @brief Put filament information that arrived from outside on a slot.
-     *
-     * For values nobody chose here, such as a tool changer's per-tool spool
-     * assignment or a metered weight. Only in-memory state changes, along with
-     * whatever slot-changed event the backend emits for it: no firmware
-     * command, no store write, no authorship.
-     *
-     * Routing these through apply_user_edit() instead starts a feedback loop:
-     * G-code → firmware status update → sync_from_backend → the same values
-     * written again → ∞. On AFC with 4 lanes this loop fires 16+ G-code
-     * commands per cycle and saturates the CPU.
+     * commit_user_edit() has already filed the edit as Pending on the lane; a
+     * backend reports a refusal by returning an error, which withdraws it.
      *
      * @param slot_index Slot to update (0-based)
      * @param info New slot information (only filament fields used)
      * @return AmsError indicating if update succeeded
      */
-    virtual AmsError sync_external_identity(int slot_index, const SlotInfo& info) = 0;
+    virtual AmsError apply_user_edit(int slot_index, const SlotInfo& info) = 0;
+
+    /// True while @p slot_index's last apply_user_edit() waits on the
+    /// firmware's answer, so the edit is not yet written. Takes the backend's
+    /// own lock; never called with it held.
+    [[nodiscard]] virtual bool firmware_edit_out(int slot_index) {
+        (void)slot_index;
+        return false;
+    }
+
+    /// Take off @p edit, the Pending record commit_user_edit() files, each
+    /// field no source on this backend ever states back, and state the rest
+    /// in the form its echo arrives in. A field left that nothing answers holds
+    /// the lane's edit until the pending timeout. Takes the backend's own lock;
+    /// never called with it held.
+    virtual void narrow_edit_to_echoes(helix::ams::Observation& edit) const {
+        (void)edit;
+    }
 
     /**
      * @brief Repaint a slot from the lane model once its lane was written from outside.
@@ -1853,18 +1935,6 @@ class AmsBackend {
     }
 
     /**
-     * @brief Whether this slot's colour and material live in firmware the backend
-     *        writes through to.
-     *
-     * A user edit then declares neither: the firmware's echo is the only record,
-     * so a change made on the printer is never masked by an older edit here.
-     */
-    [[nodiscard]] virtual bool firmware_stores_color_and_material(int slot_index) const {
-        (void)slot_index;
-        return false;
-    }
-
-    /**
      * @brief Apply a person's edit to a slot and record it on the slot's lane.
      *
      * The backend and lane half of AmsState::commit_slot_edit, which wraps it
@@ -1872,24 +1942,18 @@ class AmsBackend {
      * sync. One method, so a test that edits a slot the way the application
      * does runs this code rather than a copy of it.
      *
-     * The user's declaration is user_edit_observation(@p original, @p info),
-     * answered once: apply_user_edit() records the stored record's authorship
-     * from it, and the lane files it. A refused edit stops at apply_user_edit()
-     * with nothing filed; one marked AmsError::partially_applied carries on,
-     * because what reached firmware is applied.
-     *
-     * A binding change leaves the lane resolving what reloading the stored
-     * record resolves, the contract user_edit_observation() states: the
-     * records describing the previous spool are dropped, a different spool
-     * takes the catalog pick off the slot, and an unlink that kept the slot's
-     * identity files it back at the rungs the stored record reloads it on.
-     * Once filed, the slot is repainted from the lane.
+     * The edit is filed on the lane as Pending (user_edit_observation()) before
+     * apply_user_edit() writes it, so the lane shows it at once; the write's
+     * echo, a failure or kPendingWriteTimeout withdraws it. A refused edit
+     * withdraws it at once; one marked AmsError::partially_applied carries on,
+     * because what reached firmware is applied. A different spool takes the
+     * catalog pick off the slot.
      *
      * An edit that keeps a spool applies keep_spool_owned_identity(): the
      * spool's material, brand, spool name and vendor id, read from the lane's
      * Spoolman record, stand in for the edit's. When the edit had moved one of
-     * them, the rest of the edit is still applied and filed, and the result is
-     * an AmsResult::WRONG_STATE error marked partially_applied, so the caller
+     * them, the rest of the edit is still applied, and the result is an
+     * AmsResult::WRONG_STATE error marked partially_applied, so the caller
      * tells the user what was kept.
      *
      * @warning Call without holding mutex_: apply_user_edit() takes it, and so
@@ -1932,23 +1996,17 @@ class AmsBackend {
     /**
      * @brief The backend half of update_slot_weight().
      *
-     * Reached only through that wrapper, which files the meter reading before
-     * returning. The default puts the weight on the live slot through
-     * sync_external_identity(), which writes memory alone, and hands a persist
-     * to persist_slot_weight(). A persist never goes through apply_user_edit():
-     * that is the edit path, which records authorship and restates identity to
-     * firmware, and a meter states neither. A backend whose
-     * sync_external_identity() does more than write the live slot overrides
-     * this (see AmsBackendAd5xIfs).
+     * Reached only through that wrapper, which files the meter reading on the
+     * lane before calling it. The default repaints the slot from the lane, so
+     * the reading shows wherever no stronger source states a weight, and hands
+     * a persist to persist_slot_weight(). A persist never goes through
+     * apply_user_edit(): that is the edit path, which restates identity to
+     * firmware, and a meter states none.
      */
     virtual void update_slot_weight_impl(int slot_index, float remaining_weight_g,
                                          float total_weight_g, bool persist) {
-        SlotInfo info = get_slot_info(slot_index);
-        info.remaining_weight_g = remaining_weight_g;
-        if (total_weight_g >= 0.0f)
-            info.total_weight_g = total_weight_g;
-        const AmsError stored = sync_external_identity(slot_index, info);
-        if (persist && stored.success()) {
+        repaint_slot_from_lane(slot_index);
+        if (persist) {
             persist_slot_weight(slot_index, remaining_weight_g, total_weight_g);
         }
     }
@@ -1959,7 +2017,7 @@ class AmsBackend {
      * The persist half of the default update_slot_weight_impl(), reached once the
      * live slot already holds the weight. The default writes nothing, for a
      * backend with no durable home for a weight. An override amends the weights
-     * onto the slot's stored record, whose identity and authorship stand, and
+     * onto the slot's stored record, whose identity stands, and
      * writes any weight store firmware keeps; it restates no identity.
      *
      * @param slot_index Slot to update (0-based)
@@ -2034,14 +2092,14 @@ class AmsBackend {
     /**
      * @brief What stands behind the routing get_tool_mapping() reports.
      *
-     * The default composes the two things the base class can already see: a
-     * printer that echoes its own table (reports_firmware_tool_mapping()) has
-     * stated what will print, and a tool aimed from our UI that still sits
-     * where it was put is the user's own answer. A backend that neither echoes
-     * nor has been driven reports Unvouched, which keeps consumers on whatever
-     * they do when nobody can vouch.
+     * Composes the two things this class can see: a printer that echoes its
+     * own table (reports_firmware_tool_mapping()) has stated what will print,
+     * and a tool aimed from our UI that still sits where it was put is the
+     * user's own answer. A backend that neither echoes nor has been driven
+     * reports Unvouched, which keeps consumers on whatever they do when nobody
+     * can vouch.
      */
-    [[nodiscard]] virtual helix::printer::ToolMappingOrigin tool_mapping_origin() const;
+    [[nodiscard]] helix::printer::ToolMappingOrigin tool_mapping_origin() const;
 
     /**
      * @brief Drop a lane's standing user declarations and override record.
@@ -2065,84 +2123,47 @@ class AmsBackend {
         (void)slot_index;
     }
 
-    // --- Cutter / purge-chute calibration ---
-    //
-    // Capability question: "does this filament system calibrate its cutter / purge
-    // chute through the UI?" Default is not_supported. The step-by-step contract (which
-    // callbacks fire when, and on which thread) is documented on the CFS implementation.
-
-    /// Sweep the cutter to find its position. @p on_result fires once with the outcome.
-    virtual AmsError
-    calibrate_cutter(std::function<void(bool ok, const std::string& line)> on_result = nullptr) {
-        (void)on_result;
-        return AmsErrorHelper::not_supported("Cutter calibration");
-    }
-
-    /// Home and park for chute calibration; @p on_ready fires when jogging may start.
-    virtual AmsError
-    start_chute_calibration(std::function<void()> on_ready = nullptr,
-                            std::function<void(const std::string& klipper_msg)> on_failed = nullptr,
-                            std::shared_ptr<std::atomic<bool>> cancel_requested = nullptr) {
-        (void)on_ready;
-        (void)on_failed;
-        (void)cancel_requested;
-        return AmsErrorHelper::not_supported("Purge chute calibration");
-    }
-
-    /// Jog the toolhead's Y by @p delta_mm during chute calibration.
-    virtual AmsError jog_chute_y(float delta_mm) {
-        (void)delta_mm;
-        return AmsErrorHelper::not_supported("Purge chute calibration");
-    }
-
-    /// Save the current toolhead position as the chute's extrude position.
-    virtual AmsError
-    save_chute_position(std::function<void()> on_saved = nullptr,
-                        std::function<void(const std::string& klipper_msg)> on_failed = nullptr) {
-        (void)on_saved;
-        (void)on_failed;
-        return AmsErrorHelper::not_supported("Purge chute calibration");
-    }
-
-    /// Abort path: re-park the toolhead once chute calibration has moved it.
-    virtual AmsError exit_chute_calibration() {
-        return AmsErrorHelper::not_supported("Purge chute calibration");
-    }
-
-    /// The position pair the last chute save reported; false when none was captured.
-    [[nodiscard]] virtual bool last_chute_saved_position(double& x_mm, double& y_mm) const {
-        (void)x_mm;
-        (void)y_mm;
+    /// Whether an edit can give a lane several colors here: this backend keeps
+    /// a lane's multi-color list and its mode (SlotInfo::multi_color_hexes,
+    /// color_mode) in a record of its own. Where it cannot, a lane linked to a
+    /// Spoolman spool still can, through the spool's filament.
+    [[nodiscard]] virtual bool stores_multi_color() const {
         return false;
     }
 
-    /**
-     * @brief Publish the external (bypass) spool into the backend's lane_data
-     *        mirror, or clear it.
-     *
-     * Capability question, not vendor dispatch: "can this filament system's
-     * external spool appear as an extra lane in the shared lane_data namespace
-     * (so slicers like OrcaSlicer can select it)?" Default no-op — backends
-     * whose firmware publishes lane_data itself (AFC, Happy Hare) or that have
-     * no bypass never publish. A backend that owns its lane_data mirror and
-     * supports bypass (CFS) publishes the spool as the lane one past its last
-     * physical slot.
-     *
-     * Called by AmsState when bypass engages and whenever the external spool's
-     * identity changes. Not called on bypass disengage — the lane mirrors the
-     * spool record, not the feed state, so a slicer mapping survives a
-     * bypass-off period.
-     *
-     * @param spool external spool info; nullptr (or an identity-less record)
-     *              clears the published lane
-     */
-    virtual void publish_external_spool_lane(const SlotInfo* spool) {
-        (void)spool;
+    /// Whether this backend keeps the printer's bypass spool record among its
+    /// own lane records. AmsState asks the primary backend; with no backend
+    /// that answers, AmsState keeps the record in lane_data itself.
+    [[nodiscard]] virtual bool holds_bypass_record() const {
+        return false;
     }
 
-    // ========================================================================
+    /// How many reads of its lane records this backend has filed. A caller
+    /// waiting on a write compares two answers to tell a fresh read.
+    [[nodiscard]] virtual uint64_t lane_record_reads() const {
+        return 0;
+    }
+
+    /// Whether this backend keeps its lane records, the bypass record among
+    /// them, outside lane_data, where AmsState's own store does not read.
+    [[nodiscard]] virtual bool lane_records_private() const {
+        return false;
+    }
+
+    /// The bypass spool's record as the last read of this backend's lane
+    /// records found it; nullopt when there is none.
+    [[nodiscard]] virtual std::optional<helix::ams::FilamentSlotOverride> bypass_record() const {
+        return std::nullopt;
+    }
+
+    /// Write @p record as the bypass spool's lane record, or delete it when
+    /// @p record is null. A failed write withdraws the bypass lane's pending
+    /// edit; the read that follows a write files the echo.
+    virtual void publish_external_spool_lane(const helix::ams::FilamentSlotOverride* record) {
+        (void)record;
+    }
+
     // Bypass Mode Operations
-    // ========================================================================
 
     /**
      * @brief Enable bypass mode
@@ -2171,23 +2192,7 @@ class AmsBackend {
      */
     [[nodiscard]] virtual bool is_bypass_active() const = 0;
 
-    // ========================================================================
-    // Dryer Control (Optional - default implementations return "not supported")
-    // ========================================================================
-
-    /**
-     * @brief Get dryer state and capabilities
-     *
-     * Returns current dryer state including temperature, duration, and
-     * hardware capabilities. Not all AMS systems have dryers - check
-     * DryerInfo::supported before showing dryer UI.
-     *
-     * @return DryerInfo struct (supported=false if no dryer)
-     */
-    [[nodiscard]] virtual DryerInfo get_dryer_info(int unit = 0) const {
-        (void)unit;
-        return DryerInfo{.supported = false};
-    }
+    // Environment zones
 
     /**
      * @brief The environment zones this system exposes.
@@ -2199,9 +2204,9 @@ class AmsBackend {
      *
      * The default derives zones from what every backend already publishes: a
      * unit-level sensor makes the unit one zone, per-slot sensors make one zone per
-     * lane, and a unit with neither a sensor nor a dryer contributes nothing. The
-     * default cannot express a per-lane heater; a backend whose hardware does
-     * overrides this.
+     * lane, and a unit with neither a sensor nor a dryer (IDryer, ams_dryer.h)
+     * contributes nothing. The default cannot express a per-lane heater; a backend whose hardware
+     * does overrides this.
      *
      * @param unit Unit to scope to, or -1 for every zone on the printer
      * @return Zones ordered by unit, then by lowest gate
@@ -2209,73 +2214,7 @@ class AmsBackend {
     [[nodiscard]] virtual std::vector<helix::printer::EnvironmentZone>
     get_environment_zones(int unit = -1) const;
 
-    /**
-     * @brief Start drying operation
-     *
-     * Initiates filament drying at specified temperature and duration.
-     * Not all AMS systems support drying - check get_dryer_info().supported.
-     *
-     * @param temp_c Target temperature in Celsius (within min_temp_c..max_temp_c)
-     * @param duration_min Drying duration in minutes (positive, capped at max_duration_min)
-     * @param fan_pct Fan speed percentage (0-100, -1 = use backend default)
-     * @return AmsError with SUCCESS result on success, or error with reason
-     */
-    virtual AmsError start_drying(float temp_c, int duration_min, int fan_pct = -1, int unit = 0) {
-        (void)temp_c;
-        (void)duration_min;
-        (void)fan_pct;
-        (void)unit;
-        return AmsErrorHelper::not_supported("Dryer");
-    }
-
-    /**
-     * @brief Stop drying operation
-     *
-     * Stops any active drying and turns off heater/fan.
-     *
-     * @return AmsError with SUCCESS result on success, or error with reason
-     */
-    virtual AmsError stop_drying(int unit = 0) {
-        (void)unit;
-        return AmsErrorHelper::not_supported("Dryer");
-    }
-
-    /**
-     * @brief Update drying parameters while running
-     *
-     * Adjusts temperature, duration, or fan speed during an active dry cycle.
-     * Pass -1 to keep current value for any parameter.
-     *
-     * @param temp_c New target temperature (-1 = no change)
-     * @param duration_min New duration (-1 = no change)
-     * @param fan_pct New fan speed (-1 = no change)
-     * @return AmsError with SUCCESS result on success, or error with reason
-     */
-    virtual AmsError update_drying(float temp_c = -1, int duration_min = -1, int fan_pct = -1,
-                                   int unit = 0) {
-        (void)temp_c;
-        (void)duration_min;
-        (void)fan_pct;
-        (void)unit;
-        return AmsErrorHelper::not_supported("Dryer");
-    }
-
-    /**
-     * @brief Get available drying presets
-     *
-     * Returns preset profiles for common filament materials.
-     * Backends can override to provide hardware-specific presets.
-     * Falls back to get_default_drying_presets() if not overridden.
-     *
-     * @return Vector of DryingPreset structs
-     */
-    [[nodiscard]] virtual std::vector<DryingPreset> get_drying_presets() const {
-        return get_default_drying_presets();
-    }
-
-    // ========================================================================
     // Endless Spool Control
-    // ========================================================================
 
     /**
      * @brief What this backend can do about endless spool.
@@ -2297,14 +2236,14 @@ class AmsBackend {
      *
      * Groups, not per-slot successors - see helix::printer::EndlessSpoolConfig.
      * Project with helix::printer::endless_spool_backup_edges() /
-     * endless_spool_backup_for() when a renderer needs single arrows.
+     * endless_spool_backup_for() when a consumer needs one backup per slot.
      *
      * Backends whose mapping lives in a SlotRegistry build this in one line:
      * lock `mutex_`, then
      * `endless_spool_config_from_edges(slots_.backup_edges())`. The registry and
      * the mutex are declared in the derived classes (`slots_` per backend,
      * `mutex_` on AmsSubscriptionBackend), so the base cannot lock on their
-     * behalf; what the base owns is the loop that used to be copy-pasted.
+     * behalf; what the base owns is the shared loop.
      *
      * @note Overrides take the backend's own `mutex_`; callers must NOT hold it.
      * @return Default: an empty relation.
@@ -2314,11 +2253,25 @@ class AmsBackend {
     }
 
     /**
+     * @brief The slot a runout of @p slot continues from, as far as the backend
+     *        can tell.
+     *
+     * A slot index, -1 when a runout of this slot has nothing to switch to, or
+     * nullopt when the backend cannot answer per slot (the firmware picks the
+     * spool at runout time and says nothing in advance).
+     *
+     * @note Holds no lock; overrides take `mutex_` themselves.
+     * @return Default: the projection of get_endless_spool_config() wherever
+     *         the relation is the UI's to edit or the backend publishes one;
+     *         nullopt otherwise.
+     */
+    [[nodiscard]] virtual std::optional<int> runout_backup_for(int slot) const;
+
+    /**
      * @brief Set (or clear, with -1) one slot's endless-spool backup.
      *
      * **Deliberately NOT virtual.** Every rejection lives here so the wording
-     * cannot drift: three backends previously wrote the same four guards with
-     * three different phrasings of the self-backup error. Backends implement
+     * cannot drift between backends. Backends implement
      * apply_endless_spool_backup() and supply transport only.
      *
      * Rejects, in order: feature unavailable; feature read-only (with the
@@ -2332,6 +2285,18 @@ class AmsBackend {
      * @param backup_slot Backup slot, or -1 to clear.
      */
     AmsError set_endless_spool_backup(int slot_index, int backup_slot);
+
+    /**
+     * @brief Switch Endless Spool on or off.
+     *
+     * **Deliberately NOT virtual**, like set_endless_spool_backup(): the
+     * refusals live here, and backends supply the command through
+     * apply_endless_spool_enabled(). Rejects when the feature is unavailable or
+     * not EndlessSpoolCapabilities::switchable.
+     *
+     * @note Holds no lock.
+     */
+    AmsError set_endless_spool_enabled(bool enabled);
 
     /**
      * @brief May @p backup_slot stand in for @p slot_index?
@@ -2368,8 +2333,7 @@ class AmsBackend {
      *
      * The base walks set_endless_spool_backup(slot, -1) over every slot,
      * continuing past failures so it clears as many as it can, and returns the
-     * first error. That generic loop was AFC's private implementation; every
-     * editable backend gets it for free now. Happy Hare overrides because its
+     * first error. Every editable backend gets this generic loop. Happy Hare overrides because its
      * firmware has a real primitive (`MMU_ENDLESS_SPOOL RESET=1`).
      *
      * @note Holds no lock.
@@ -2383,8 +2347,8 @@ class AmsBackend {
      * Reached ONLY after the base accepted the write, so implementations must
      * not re-check availability, editability, ranges or self-backup - and must
      * not mutate any local mirror of the mapping before their transport has
-     * accepted it (AFC used to update its SlotRegistry first, leaving the
-     * registry desynced from the printer whenever the G-code was rejected).
+     * accepted it (a rejected G-code would leave the mirror desynced from the
+     * printer).
      *
      * @note Called with NO backend lock held. Take `mutex_` yourself for state.
      */
@@ -2395,21 +2359,32 @@ class AmsBackend {
     }
 
     /**
+     * @brief Command-only hook behind set_endless_spool_enabled().
+     *
+     * Reached only after the base accepted the request, for a backend that
+     * reports EndlessSpoolCapabilities::switchable.
+     *
+     * @note Called with NO backend lock held.
+     */
+    virtual AmsError apply_endless_spool_enabled(bool enabled) {
+        (void)enabled;
+        return AmsErrorHelper::not_supported("Endless Spool");
+    }
+
+    /**
      * @brief How many slots the endless-spool relation spans.
      *
-     * Drives the base's range validation and reset loop. Default is
-     * `get_system_info().total_slots`; override when the transport's slot space
-     * differs, or to report 0 while the backend is not ready.
+     * Drives the range validation and reset loop above. It is
+     * `get_system_info().total_slots`, so a backend that has not reported its
+     * slots yet answers 0, which those callers refuse as not ready.
      *
-     * @note Holds no lock; the default reads through get_system_info(), which
-     *       takes `mutex_`.
+     * @note Holds no lock; it reads through get_system_info(), which takes
+     *       `mutex_`.
      */
-    [[nodiscard]] virtual int endless_spool_slot_count() const;
+    [[nodiscard]] int endless_spool_slot_count() const;
 
   public:
-    // ========================================================================
     // Tool Mapping Control
-    // ========================================================================
 
     /**
      * @brief Get current tool-to-slot mapping
@@ -2419,33 +2394,27 @@ class AmsBackend {
      * index is the slot that tool maps to.
      *
      * @return Vector where index=tool, value=slot (empty if not supported)
+     *
+     * AmsSubscriptionBackend answers from `system_info_.tool_to_slot_map`, so a
+     * backend whose frames fill that map overrides nothing here.
      */
     [[nodiscard]] virtual std::vector<int> get_tool_mapping() const {
-        return {}; // Default: empty
+        return {};
     }
 
     /**
-     * @brief Routing the printer last ran a CONFIGURED print task with.
+     * @brief Does the firmware return its routing to identity when each print ends?
      *
-     * get_tool_mapping() answers "what routing is live right now" and goes empty
-     * the moment the task ends — which is exactly when a reprint needs the
-     * answer. This is the snapshot taken while the task was still configured:
-     * logical tool -> physical head for the most recent print, retained after the
-     * firmware clears its used-heads flags and (on some firmware) resets the
-     * table itself.
+     * Then a print whose start writes no map runs file tool n at slot n, so a
+     * reprint with an unknown routing can still tell the firmware which slots
+     * the file uses (IPrintRouting::build_unrouted_preprint_gcode()) without writing a map.
+     * Without it, that reprint sends only the routing-free part of the
+     * pre-print step.
      *
-     * EMPTY means NOT KNOWN — no configured task has been observed. A caller must
-     * not read that as identity; run it through FilamentMapper::reprint_remap(),
-     * which turns "not known" into "do not send" rather than into a default map.
-     *
-     * Not keyed to a file: it describes the most recent print, which is the only
-     * job a reprint can target.
-     *
-     * Default empty: only backends that need a pre-print send
-     * (requires_preprint_send()) have anything to answer.
+     * Default false.
      */
-    [[nodiscard]] virtual std::vector<int> last_print_tool_mapping() const {
-        return {}; // Default: not known
+    [[nodiscard]] bool print_routing_resets_to_identity() const {
+        return traits().print_routing_resets_to_identity;
     }
 
     /**
@@ -2479,9 +2448,16 @@ class AmsBackend {
         return 0;
     }
 
-    // ========================================================================
+    /**
+     * @brief Has the printer itself stated this backend's tool table?
+     *
+     * True once an echoing backend has parsed at least one firmware-sourced
+     * table. Before that, get_tool_mapping() holds only defaults and our own
+     * optimistic writes, which say nothing about what the printer routes by.
+     */
+    [[nodiscard]] bool firmware_reported_tool_mapping() const;
+
     // Device-Specific Actions
-    // ========================================================================
 
     /**
      * @brief Get available device sections for this backend
@@ -2507,31 +2483,6 @@ class AmsBackend {
     }
 
     /**
-     * @brief G-code that sets clog detection mode, if this backend has the setting.
-     *
-     * @param mode       0 off, 1 manual (fixed detection length), 2 automatic
-     * @param det_length Detection length in mm, sent in manual mode when positive
-     * @return The command, or nullopt when the backend has no such setting
-     */
-    [[nodiscard]] virtual std::optional<std::string>
-    clog_detection_mode_gcode(int mode, float det_length) const {
-        (void)mode;
-        (void)det_length;
-        return std::nullopt;
-    }
-
-    /**
-     * @brief The detection length (mm) a manual clog mode write sets, as the
-     *        printer is configured.
-     *
-     * @return nullopt when the backend reports none; callers then show the
-     *         live encoder length
-     */
-    [[nodiscard]] virtual std::optional<float> clog_detection_length_setting() const {
-        return std::nullopt;
-    }
-
-    /**
      * @brief Execute a device action
      *
      * @param action_id The action ID from get_device_actions()
@@ -2545,9 +2496,52 @@ class AmsBackend {
         return AmsErrorHelper::not_supported("Device actions");
     }
 
-    // ========================================================================
+    /// Called once with the outcome of a tracked device action, on the main thread.
+    using DeviceActionDone = std::function<void(const AmsError& result)>;
+
+    /**
+     * @brief Execute a device action and report when it ends
+     *
+     * For an action the printer answers later (a calibration, a tool cycle, a
+     * setting it can refuse): the returned AmsError says whether it was sent,
+     * @p on_done how it ended. @p on_done is not called when the send itself is
+     * refused. A backend that does not override this ends an action when
+     * execute_device_action() returns.
+     *
+     * @param action_id The action ID from get_device_actions()
+     * @param value Optional value for toggles/sliders/dropdowns
+     * @param on_done Called once with the result, on the main thread
+     * @return AmsError indicating whether the action was sent
+     */
+    virtual AmsError run_device_action(const std::string& action_id, const std::any& value,
+                                       DeviceActionDone on_done) {
+        AmsError result = execute_device_action(action_id, value);
+        if (result.success() && on_done) {
+            on_done(result);
+        }
+        return result;
+    }
+
+    /**
+     * @brief The firmware's own per-head nozzle call
+     *
+     * Executes a nozzle_size::ChangePlan of kind VendorRpc: @p params as the plan
+     * made them. @p on_done reports the firmware's answer on the main thread.
+     * Backends without such a record refuse.
+     */
+    virtual AmsError change_nozzle(const nlohmann::json& params, DeviceActionDone on_done) {
+        (void)params;
+        (void)on_done;
+        return AmsErrorHelper::not_supported("Nozzle size");
+    }
+
+    /// A run_device_action() has been sent and has not reported its end. While
+    /// it holds, filament ops and other machine-moving actions are refused.
+    [[nodiscard]] virtual bool device_action_running() const {
+        return false;
+    }
+
     // Capability Queries
-    // ========================================================================
 
     /**
      * @brief How this backend maps tool numbers to filament slots.
@@ -2622,22 +2616,16 @@ class AmsBackend {
     }
 
     /**
-     * @brief Clear the backend's persistent message/error queue.
+     * @brief Whether a tool number names a lane rather than a head.
      *
-     * AFC keeps a persistent message queue that will not clear until
-     * AFC_CLEAR_MESSAGE is sent; without it the error dialog re-fires immediately
-     * because AFC keeps reporting ERROR (#497). Default is a no-op
-     * (NOT_SUPPORTED); backends with such a queue override it.
-     *
-     * Callers do not need to ask whether a backend has a queue first — the
-     * default is already a harmless no-op, which is why the former
-     * supports_clear_message_queue() capability query was removed once
-     * clear_fault() took over the dismiss path.
-     *
-     * @return AmsError indicating success/failure
+     * Where it does, T<n> loads the lane its map names, on whichever head that
+     * lane feeds, so a head is never called by a tool number
+     * (helix::head_identity()). A backend multiplexing lanes through a table
+     * answers true; a tool changer, whose tools are its heads, answers false.
+     * Asked only of a backend that owns a table.
      */
-    virtual AmsError clear_message_queue() {
-        return AmsErrorHelper::not_supported("Clear message queue");
+    [[nodiscard]] virtual bool tool_numbers_name_lanes() const {
+        return owns_tool_mapping_table();
     }
 
     /**
@@ -2656,6 +2644,48 @@ class AmsBackend {
     }
 
     /**
+     * @brief Whether this backend surfaces its own runout fault, and so owns the
+     *        runout surface for the printer it is on.
+     *
+     * One rule for both channels of the error architecture
+     * (docs/devel/FILAMENT_MANAGEMENT.md, "Two error channels"): exactly one
+     * surface per printer. A backend that raises its own runout event through
+     * classify_error() or current_error() already tells the user what happened,
+     * with recovery buttons derived from live hardware state, so the generic
+     * sensor-driven runout modal stands down for it. A backend that raises no
+     * runout fault owns nothing: suppressing the generic modal for it would leave
+     * the user with no runout notification at all, so it stays false.
+     *
+     * @return true if the generic runout modal must stand down for this backend
+     */
+    [[nodiscard]] bool raises_runout_fault() const {
+        return traits().raises_runout_fault;
+    }
+
+    /**
+     * @brief Whether the backend's runout fault is already on screen WHILE A JOB
+     *        HOLDS THE MACHINE.
+     *
+     * The phase-aware sibling of raises_runout_fault(): when true, the sensor-edge
+     * runout toast only restates the backend's own prompt and stands down. A backend
+     * whose fault arrives later than the sensor edge (AD5X IFS) leaves this false,
+     * because quieting the toast there would open a silent window.
+     */
+    [[nodiscard]] bool raises_runout_fault_during_job() const {
+        return traits().raises_runout_fault_during_job;
+    }
+
+    /**
+     * @brief Whether the firmware parks filament off the toolhead between prints.
+     *
+     * Its hub or box holds the filament while idle, so the toolhead sensor going empty
+     * then is firmware behaviour rather than a user-facing event: no removal toast.
+     */
+    [[nodiscard]] bool parks_filament_off_toolhead_when_idle() const {
+        return traits().parks_filament_off_toolhead_when_idle;
+    }
+
+    /**
      * @brief Whether the reported bypass position is virtual rather than physical.
      *
      * True on a backend whose firmware publishes a bypass sensor whether or not
@@ -2669,35 +2699,6 @@ class AmsBackend {
      */
     [[nodiscard]] bool bypass_is_virtual() const {
         return traits().bypass_is_virtual;
-    }
-
-    /**
-     * @brief Whether the user decides, from this screen, whether the toolhead
-     *        unloads after a print.
-     *
-     * Drives the unload-after-print toggle row in the device-operations
-     * overlay. Backends whose firmware fixes the behavior one way (always
-     * unloads, or never does) have nothing for the toggle to decide, so the
-     * row stays hidden there; the setting the toggle writes is what the
-     * backend's end-of-print macros consult.
-     *
-     * @return true if the post-print toolhead unload is a user setting here
-     */
-    [[nodiscard]] bool supports_configurable_unload_after_print() const {
-        return traits().supports_configurable_unload_after_print;
-    }
-
-    /**
-     * @brief Whether the backend exposes user-configurable eject parameters
-     *        (distance + velocity) that the UI should surface as sliders.
-     *
-     * QIDI Box lets the user tune the per-lane eject distance and velocity; the
-     * device-operations overlay renders the slider rows only for such backends.
-     *
-     * @return true if eject distance/velocity are configurable for this backend
-     */
-    [[nodiscard]] bool supports_configurable_eject_params() const {
-        return traits().supports_configurable_eject_params;
     }
 
     /**
@@ -2777,10 +2778,25 @@ class AmsBackend {
      * Display code composes it with a 1-based number. Returned as an enum so a
      * caller cannot compare the wrong spelling and silently get the default.
      *
-     * @return the backend's noun; Slot unless overridden
+     * @return the backend's noun; Slot by default
      */
-    [[nodiscard]] virtual helix::ui::LaneNoun lane_noun() const {
-        return helix::ui::LaneNoun::Slot;
+    [[nodiscard]] helix::ui::LaneNoun lane_noun() const {
+        return traits().lane_noun;
+    }
+
+    /**
+     * @brief The name the hardware prints on a lane, when it is not a number.
+     *
+     * Most backends number their lanes and lane_label() spells them ("Slot 3").
+     * A backend whose hardware labels each lane with its own name returns that
+     * name, and a list of lanes shows it in place of the numbered label.
+     *
+     * @param global_slot global index of the lane
+     * @return the lane's own name; empty for a numbered lane or an index with no lane
+     */
+    [[nodiscard]] virtual std::string lane_name(int global_slot) const {
+        (void)global_slot;
+        return {};
     }
 
     /**
@@ -2788,12 +2804,39 @@ class AmsBackend {
      *
      * Distinct from lane_noun(): most backends use one noun for both the
      * filament lane and the print position, but a backend whose hardware uses
-     * two different words for the two 1:1 things overrides this separately.
+     * two different words for the two 1:1 things sets both.
      *
-     * @return the backend's noun for a tool/nozzle position; Tool unless overridden
+     * @return the backend's noun for a tool/nozzle position; Tool by default
      */
-    [[nodiscard]] virtual helix::ui::LaneNoun tool_noun() const {
-        return helix::ui::LaneNoun::Tool;
+    [[nodiscard]] helix::ui::LaneNoun tool_noun() const {
+        return traits().tool_noun;
+    }
+
+    /// How this printer numbers its tools where a number stands alone ("1" or "T0").
+    /// Physical unless the backend knows the machine is labeled with G-code names.
+    [[nodiscard]] helix::ui::ToolNumberStyle tool_number_style() const {
+        return traits().tool_number_style;
+    }
+
+    /// tool_number_style() with the per-printer Tool Numbers setting applied: the
+    /// style this backend's own messages spell a tool in.
+    [[nodiscard]] helix::ui::ToolNumberStyle display_tool_number_style() const {
+        return helix::ui::tool_number_style_with_setting(tool_number_style());
+    }
+
+    /**
+     * @brief Whether the machine has no automatic filament unload.
+     *
+     * True when removing filament is the user's job: they cut it at the head and
+     * pull it out by hand, and nothing the backend can send changes that. A UI
+     * surface whose intent is "take the filament out" asks this first and, when
+     * true, tells the user instead of heating or dispatching. That is distinct
+     * from unload_filament(), which may still mean something else on the same
+     * backend (a tool changer's unload is an unmount, and stays available as one).
+     * A discovery-dependent answer, so a virtual rather than a BackendTraits field.
+     */
+    [[nodiscard]] virtual bool unload_is_manual() const {
+        return false;
     }
 
     /**
@@ -2801,28 +2844,13 @@ class AmsBackend {
      *
      * Drives the auto-assign-active-spool-to-tool path and the runout-guidance
      * routing: tool changers have one extruder per slot with no shared hub, so a
-     * runout cannot be auto-resolved by swapping spools. Default mirrors the
-     * existing is_tool_changer(get_type()) classification so behavior is identical;
-     * backends override only if their per-tool model diverges from their type.
+     * runout cannot be auto-resolved by swapping spools. It is the
+     * is_tool_changer(get_type()) classification.
      *
      * @return true if each tool owns its own spool assignment
      */
-    [[nodiscard]] virtual bool supports_per_tool_spool_assignment() const {
+    [[nodiscard]] bool supports_per_tool_spool_assignment() const {
         return is_tool_changer(get_type());
-    }
-
-    /**
-     * @brief Klipper object / expected-hardware name for this backend.
-     *
-     * Used when recording expected hardware during wizard setup so the hardware
-     * validator can warn if the AMS disappears. Matches the firmware object name
-     * (e.g. "AFC", "mmu", "toolchanger"). Empty string => not a tracked Klipper
-     * object (e.g. REST-based systems). Default empty; backends override.
-     *
-     * @return Klipper object name, or "" if none
-     */
-    [[nodiscard]] virtual const char* get_klipper_object_name() const {
-        return "";
     }
 
 #ifdef HELIX_ENABLE_MOCKS
@@ -2831,8 +2859,8 @@ class AmsBackend {
      *
      * The mock-to-mock wiring in MoonrakerManager needs the mock's simulator
      * hook, which is not part of the AmsBackend contract. This is the RTTI-free
-     * stand-in for the `dynamic_cast<AmsBackendMock*>` it used to do — the
-     * firmware builds -fno-rtti, and the desktop build must not diverge.
+     * substitute for a `dynamic_cast<AmsBackendMock*>`: the firmware builds
+     * -fno-rtti, and the desktop build must not diverge.
      * Compiled out entirely when mocks are disabled.
      *
      * @return `this` on AmsBackendMock, nullptr on every production backend
@@ -2847,38 +2875,18 @@ class AmsBackend {
      *        PRINT_START.
      *
      * Backends that answer true have PrintStartController call
-     * build_preprint_gcode() and send the result (synchronously gating the print
+     * IPrintRouting::build_preprint_gcode() and send the result (synchronously gating the print
      * start) before the print begins. Default false — every backend takes the
      * unchanged synchronous start path. Snapmaker U1 overrides it true: its
      * firmware errors if SET_PRINT_USED_EXTRUDERS / SET_PRINT_EXTRUDER_MAP arrive
      * mid-print, and the pre-send is always-on (even with no remap) to suppress a
      * spurious-feed runout. This is a backend capability, not a remap-strategy
-     * proxy — the controller no longer compares get_remap_strategy().
+     * proxy: the controller does not compare get_remap_strategy().
      *
      * @return true if a pre-print send is required
      */
     [[nodiscard]] bool requires_preprint_send() const {
         return traits().requires_preprint_send;
-    }
-
-    /**
-     * @brief Firmware-native pre-print command sequence (e.g. print_task_config).
-     *
-     * Backends that answer requires_preprint_send() == true emit firmware-native
-     * gcode (SET_PRINT_USED_EXTRUDERS / SET_PRINT_EXTRUDER_MAP) BEFORE PRINT_START.
-     * The caller gates on requires_preprint_send() and sends the returned gcode.
-     * Default returns "" (no native pre-print step); the Snapmaker backend
-     * overrides it.
-     *
-     * @param tools_used Logical tools the gcode body uses
-     * @param remap      Logical tool -> physical head, only for changed tools
-     * @return Newline-joined gcode (no trailing newline), or "" when none
-     */
-    [[nodiscard]] virtual std::string build_preprint_gcode(const std::set<int>& tools_used,
-                                                           const std::map<int, int>& remap) const {
-        (void)tools_used;
-        (void)remap;
-        return "";
     }
 
     /**
@@ -2896,6 +2904,34 @@ class AmsBackend {
     }
 
     /**
+     * @brief Whether this backend's unload_filament() needs no preheat from the UI
+     *
+     * The unload counterpart of supports_auto_heat_on_load(): the command the
+     * backend sends heats the hotend itself, or moves no filament through it.
+     * Each backend sets it from what its own unload command does. Ask
+     * unload_heats_hotend() for a particular unload.
+     */
+    [[nodiscard]] bool supports_auto_heat_on_unload() const {
+        return traits().supports_auto_heat_on_unload;
+    }
+
+    /**
+     * @brief Whether unload_filament(@p slot_index) brings the hotend up itself
+     *
+     * Per call, because one backend can send a self-heating command for one
+     * unload and a bare retract for another. True only where the heat is shown:
+     * in the gcode we send for that unload (QIDI's M109), or in the documented
+     * behaviour of the firmware command we send on that path (AFC TOOL_UNLOAD,
+     * the IFS toolhead unload, the U1's AUTO_FEEDING unload), cited where the
+     * backend sets it. A wrong true runs a cold extrude; a wrong false costs a
+     * second wait. Defaults to the trait.
+     */
+    [[nodiscard]] virtual bool unload_heats_hotend(int slot_index) const {
+        (void)slot_index;
+        return supports_auto_heat_on_unload();
+    }
+
+    /**
      * @brief Whether the UI's optimistic action must outlive this backend's IDLE
      *
      * True for a backend that publishes nothing between the user starting a
@@ -2910,44 +2946,48 @@ class AmsBackend {
     }
 
     /**
-     * @brief Whether this backend persists spool assignments via firmware
+     * @brief Whether an unload here is always a whole operation, never the
+     *        first half of a swap
      *
-     * Backends like Happy Hare (MMU_GATE_MAP/SPOOLID) and AFC (SET_SPOOL_ID)
-     * store spool-to-slot mappings in firmware gcode. For these, ToolState
-     * mirrors firmware state but doesn't need to persist separately.
-     *
-     * Backends without firmware persistence (tool changers, ACE) rely on
-     * ToolState's own persistence (Moonraker DB + local JSON).
-     *
-     * @return true if firmware handles spool persistence, false if ToolState should
+     * A swap pulls one lane out of a shared toolhead and pushes another in, so
+     * an UNLOADING seen from IDLE with filament loaded usually starts one. On a
+     * machine where every lane has its own toolhead and the firmware runs load
+     * and unload as separate commands, nothing follows an unload, and the step
+     * bar must show the unload's own steps. A tool changer's dock is UNLOADING
+     * too, but its pick follows as one swap, so it leaves this false.
      */
-    [[nodiscard]] bool has_firmware_spool_persistence() const {
-        return traits().has_firmware_spool_persistence;
+    [[nodiscard]] bool unloads_stand_alone() const {
+        return traits().unloads_stand_alone;
     }
 
     /// Whether this backend's firmware reports a Spoolman spool id per slot
     /// while a spool is loaded (AFC and Happy Hare publish spool_id in their
-    /// status). classify_binding() uses this to arm ONLY the eject verdict:
-    /// just there a firmware id of 0/null means "ejected", while elsewhere 0
-    /// is the everyday reading and must not clear. The re-bind verdict is NOT
-    /// gated by this capability: it can fire on ANY backend whose firmware
-    /// reports a positive spool id that disagrees with the declared one (AFC,
-    /// Happy Hare, and flat-schema CFS, whose per-slot spoolman_id parse
-    /// feeds it today).
+    /// status).
     [[nodiscard]] bool printer_reports_spool_ids() const {
         return traits().printer_reports_spool_ids;
     }
 
-    /// Whether the firmware is CURRENTLY retaining spool identity across
-    /// eject on its own (AFC's per-lane remember_spool = true everywhere).
-    /// Dynamic, unlike the capabilities above — it reflects a config
-    /// choice, not a firmware property. When true, "Keep Spool Info on
-    /// Eject" has no observable effect either way: firmware keeps reporting
-    /// the spool id, so neither the eject rule nor the #1289 re-assert push
-    /// ever fires. The AMS Management overlay shows the toggle disabled
-    /// with a note rather than letting it silently lie.
-    [[nodiscard]] virtual bool printer_retains_spool_info() const {
+    /// Whether the firmware's own state is the authority for a lane's material
+    /// and colour, so a linked spool never overrides them. The editor shows what
+    /// the lane holds and names the spool when the two disagree.
+    [[nodiscard]] bool firmware_owns_lane_identity() const {
+        return traits().firmware_owns_lane_identity;
+    }
+
+    /// Whether HelixScreen's lane record is the only identity a lane has: the
+    /// firmware holds no spool for it, so "Keep Spool Info on Eject" decides
+    /// whether the record keeps its identity when the lane empties (its
+    /// `loaded` turns false either way), and the setting is shown.
+    [[nodiscard]] virtual bool lane_record_is_only_identity() const {
         return false;
+    }
+
+    /// The lane record's half of a lane emptying, on a backend whose record is
+    /// the lane's only identity: `loaded` turns false, and the identity stays
+    /// when @p keep_identity, else goes. Default does nothing.
+    virtual void lane_emptied(int slot_index, bool keep_identity) {
+        (void)slot_index;
+        (void)keep_identity;
     }
 
   protected:
@@ -2958,80 +2998,6 @@ class AmsBackend {
      * wrapper, which records the assignment as the user's own before returning.
      */
     virtual AmsError set_tool_mapping_impl(int tool_number, int slot_index) = 0;
-
-    /// @name Own-write spool-id expectations (re-bind echo-race suppression)
-    ///
-    /// When HelixScreen itself writes a spool id to firmware (AFC's
-    /// SET_SPOOL_ID, Happy Hare's MMU_GATE_MAP SPOOLID, the CFS fork's
-    /// _BOX_SLOT_SET SPOOLMAN_ID), the write is asynchronous: for an
-    /// unknown number of polls firmware keeps reporting the OLD id while
-    /// the lane's own sources already declare the NEW one. classify_binding()
-    /// would read that stale frame as another writer's statement, and
-    /// reconcile_binding() drops Spoolman, LocalUser and Remembered on that
-    /// verdict, destroying the declaration the edit just filed. Ranking cannot
-    /// stand in for this: the drop happens before ranking decides what paints.
-    /// Backends that write firmware ids call record_own_spool_write() at the
-    /// write site, and reconcile_lane_binding() consults
-    /// own_write_expectation() to fill BindingReading's own-write pair.
-    ///
-    /// @warning **The caller must already hold the backend's own mutex_.**
-    ///          Both methods touch shared state with no internal lock; every
-    ///          call site runs inside the backend's mutex_ scope
-    ///          (apply_user_edit's lock block, reconcile_lane_binding's
-    ///          documented lock-held precondition). The mutexes are plain
-    ///          std::mutex, not recursive: taking the lock again from inside
-    ///          deadlocks.
-    ///@{
-
-    /// Record that WE just wrote @p new_id to firmware for this slot.
-    /// @p previous_firmware_id is the id firmware reported before the write
-    /// (captured before the optimistic mirror update). A second write
-    /// before the first echo landed keeps the ORIGINAL previous id (a
-    /// chained re-link 42->169 then 169->180 suppresses stale 42 frames,
-    /// not just 169). @p new_id <= 0 is an unlink: the pending expectation
-    /// is dropped, since nothing will echo but an id the re-bind arm of
-    /// classify_binding() ignores.
-    void record_own_spool_write(int slot_index, int new_id, int previous_firmware_id);
-
-    /// Consult (and possibly consume) the pending expectation for a slot
-    /// given the id firmware reports in THIS frame. Returns the {old, new}
-    /// pair to feed BindingReading::own_write_{old,new}_id; {0, 0} when
-    /// nothing should be suppressed. Consumption mirrors the fingerprint
-    /// tracker's single-shot semantics:
-    ///   - firmware_id == the written id: the echo landed, so the entry is
-    ///     erased (firmware and the declaration now agree).
-    ///   - firmware_id is any OTHER positive id: a genuine external change
-    ///     ends the expectation, erased, nothing suppressed.
-    ///   - firmware_id == the old id (stale pre-echo frame): returned as the
-    ///     suppression pair; the entry survives for the next poll.
-    ///   - firmware_id <= 0: no signal, since the re-bind arm never fires on
-    ///     0; the entry survives because the echo may still be in flight.
-    ///
-    /// This is the ONE reader that may consume, and it must be the one that
-    /// sees FIRMWARE's own spool id. Consuming on a SlotInfo field would end
-    /// the expectation an id early and leave the next frame reading our own
-    /// in-flight write as somebody else's re-bind.
-    std::pair<int, int> own_write_expectation(int slot_index, int firmware_id);
-
-    /// Check this lane's declared binding against the spool id firmware just
-    /// stated, dropping the declaring records when it no longer holds.
-    ///
-    /// @p firmware_spool_id must be firmware's OWN standing word for the lane
-    /// and never a SlotInfo field, which carries the stored record's id back
-    /// once the lane's resolved identity is laid onto it; 0 means firmware
-    /// names no spool. The backend's
-    /// capability and the retention setting are read here, and the own-write
-    /// expectation is consulted here, so a frame that is our own write coming
-    /// back suppresses the re-bind verdict rather than acting on it.
-    ///
-    /// @warning **The caller must already hold the backend's own mutex_**, the
-    ///          same precondition own_write_expectation() carries: this calls
-    ///          it. The mutexes are not recursive.
-    ///
-    /// Returns the verdict so a caller holding a persisted copy of the same
-    /// record can clear that too; the lane sources alone do not outlive a
-    /// restart.
-    helix::ams::BindingVerdict reconcile_lane_binding(int slot_index, int firmware_spool_id);
 
     /// Lay this lane's resolved identity, presence and weights onto @p slot.
     ///
@@ -3050,12 +3016,6 @@ class AmsBackend {
     ///          inversion is not reachable through it; the precondition is the
     ///          one that guards the SlotInfo being written.
     void apply_resolved_lane(SlotInfo& slot, int slot_index);
-
-    /// Pending per-slot own-write expectation: {id firmware reported before
-    /// the write, id we wrote}. Guarded by the subclass's mutex_ (above).
-    std::unordered_map<int, std::pair<int, int>> own_write_expectations_;
-
-    ///@}
 
   public:
     /**
@@ -3109,8 +3069,9 @@ class AmsBackend {
      *
      * Returns a non-empty vector when firmware validates the string against
      * a fixed list (e.g., AD5X IFS rejects anything outside its 7-item set).
-     * Callers should filter dropdowns and normalize outgoing values to this
-     * list. An empty vector is treated the same as nullopt (no restriction).
+     * The spool editor offers only these (helix::printer::type_allowed()), and
+     * the backend normalizes outgoing values to them. An empty vector is
+     * treated the same as nullopt (no restriction).
      */
     [[nodiscard]] virtual std::optional<std::vector<std::string>> get_supported_materials() const {
         return std::nullopt;
@@ -3155,9 +3116,7 @@ class AmsBackend {
      */
     [[nodiscard]] virtual std::string normalize_material(const std::string& material) const;
 
-    // ========================================================================
     // Discovery Configuration (Optional - default implementations are no-ops)
-    // ========================================================================
 
     /**
      * @brief Hand the backend the discovery snapshot its printer reported
@@ -3174,9 +3133,7 @@ class AmsBackend {
         (void)discovery;
     }
 
-    // ========================================================================
     // Mock Support
-    // ========================================================================
 
     /**
      * @brief Set callback for gcode response injection
@@ -3188,9 +3145,7 @@ class AmsBackend {
      */
     virtual void set_gcode_response_callback(std::function<void(const std::string&)>) {}
 
-    // ========================================================================
     // Sensor Ownership
-    // ========================================================================
 
     /**
      * @brief Whether the backend of @p type owns the filament sensor @p bare_name.
@@ -3209,8 +3164,8 @@ class AmsBackend {
      * pattern matching with no per-instance state, so it needs no backend object.
      *
      * Keyword-bearing sensor names (mmu_*, afc_*, lane*, gate*, ...) are handled
-     * by the type-independent substring path in PrinterHardware and are NOT this
-     * method's concern.
+     * by the type-independent keyword paths (sensor_name_names_filament_system()
+     * and PrinterHardware's generic keywords) and are NOT this method's concern.
      *
      * @param type      Detected AMS/MMU backend type
      * @param bare_name Sensor name with the Klipper object-type prefix stripped
@@ -3220,9 +3175,40 @@ class AmsBackend {
     static bool sensor_belongs_to_backend(AmsType type, const std::string& bare_name,
                                           const helix::PrinterDiscovery& discovery);
 
-    // ========================================================================
+    /**
+     * @brief Whether @p lower_name carries a filament system's own keyword.
+     *
+     * Type-independent: a sensor named for a system's hardware ("ercf_gate",
+     * "afc_hub") is that system's even when the system itself was not
+     * detected. Each backend lists its keywords (kSensorNameKeywords) in its
+     * own header; this asks every one of them.
+     *
+     * @param lower_name Sensor name, lowercased
+     */
+    static bool sensor_name_names_filament_system(std::string_view lower_name);
+
+    /**
+     * @brief The private namespaces a backend keeps its lane records in when its
+     * firmware owns lane_data.
+     *
+     * A backend of that kind keeps the bypass spool's record there too, so once
+     * its filament system is gone the record is left where AmsState, the
+     * keeper on a printer without one, never reads.
+     */
+    [[nodiscard]] static std::vector<std::string> private_lane_record_namespaces();
+
+    /**
+     * @brief Every Klipper status object the filament systems in @p hw need pushed.
+     *
+     * Merges each backend's own `required_status_objects`; each decides whether it
+     * applies to @p hw, so the subscription builder never names a vendor. Values are
+     * the field allowlist for the object, or null for the whole object. Like
+     * sensor_belongs_to_backend() it is static: discovery runs before any backend
+     * instance exists.
+     */
+    [[nodiscard]] static nlohmann::json required_status_objects(const helix::PrinterDiscovery& hw);
+
     // Factory Method
-    // ========================================================================
 
     /**
      * @brief Create appropriate backend for detected AMS type with dependencies
@@ -3237,10 +3223,14 @@ class AmsBackend {
      * @param detected_type The detected AMS type from printer discovery
      * @param api Pointer to IMoonrakerAPI for sending commands
      * @param client Pointer to helix::IMoonrakerClient for subscriptions
+     * @param hw The discovered hardware, for a type whose backend has variants
+     *        told apart by what else the printer carries. Null builds the
+     *        type's base backend.
      * @return Unique pointer to backend instance, or nullptr if type is NONE
      */
     static std::unique_ptr<AmsBackend> create(AmsType detected_type, IMoonrakerAPI* api,
-                                              helix::IMoonrakerClient* client);
+                                              helix::IMoonrakerClient* client,
+                                              const helix::PrinterDiscovery* hw = nullptr);
 
     /**
      * @brief Create mock backend for testing
@@ -3252,6 +3242,21 @@ class AmsBackend {
      * @return Unique pointer to mock backend instance
      */
     static std::unique_ptr<AmsBackend> create_mock(int slot_count = 4);
+
+    /**
+     * @brief Load the state filament backends keep across sessions
+     *
+     * Process-scoped and independent of which backend this printer runs: a
+     * backend reads it when it is constructed, and a printer switch keeps it.
+     * Call once at startup, before any backend is created; a backend built
+     * before this treats every remembered fact as unknown.
+     *
+     * @param config_dir Writable directory the state is persisted under
+     */
+    static void init_persistent_state(const std::string& config_dir);
+
+    /// Release what init_persistent_state() loaded, at process exit.
+    static void shutdown_persistent_state();
 
   private:
     /// Tool -> slot aimed from our UI, for as long as this backend lives.

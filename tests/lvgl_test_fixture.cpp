@@ -5,11 +5,14 @@
 
 #include "ui_test_utils.h"
 
+#include "core/subject.h"
+#include "core/update_queue.h"
+#include "panel_widget_manager.h"
 #include "refresh_period_hold.h"
 #include "screen_hide_hold.h"
+#include "test_helpers/pending_object_deletes.h"
 #include "test_helpers/refresh_period_hold_test_access.h"
 #include "test_helpers/screen_hide_hold_test_access.h"
-#include "test_helpers/update_queue_test_access.h"
 #include "theme_manager.h"
 #include "xml_registration.h"
 
@@ -31,7 +34,7 @@ bool LVGLTestFixture::s_queue_initialized = false;
 // Size: width * 10 lines for partial rendering mode
 // IMPORTANT: Must be aligned to LV_DRAW_BUF_ALIGN (typically 4 or 8 bytes)
 // Using alignas(64) for maximum compatibility with all platforms
-alignas(64) static lv_color_t s_display_buf[TEST_DISPLAY_WIDTH * 10];
+alignas(64) static lv_color_t s_display_buf[kTestDisplayWidth * 10];
 
 /**
  * @brief Flush callback for virtual display (no-op for testing)
@@ -93,18 +96,34 @@ void LVGLTestFixture::reclaim_display() {
     }
     const int32_t w = lv_display_get_horizontal_resolution(s_display);
     const int32_t h = lv_display_get_vertical_resolution(s_display);
-    if (w != TEST_DISPLAY_WIDTH || h != TEST_DISPLAY_HEIGHT) {
-        lv_display_set_resolution(s_display, TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+    if (w != kTestDisplayWidth || h != kTestDisplayHeight) {
+        lv_display_set_resolution(s_display, kTestDisplayWidth, kTestDisplayHeight);
         geometry_moved = true;
     }
     if (lv_display_get_default() != s_display) {
         lv_display_set_default(s_display);
     }
-    // A subject can go stale with the pixels untouched - a scope that
-    // republished from moved geometry and restored only the pixels, or a
-    // direct subject write (tests/test_helpers/scoped_breakpoint.h). One
-    // subject read is cheap; disagreeing with the display-derived tier
-    // means the derived state needs the repaint.
+    // The app publishes the theme's subjects at startup and widgets bind them
+    // unasked, so a case must find them live even when nothing in this process
+    // has run theme_manager_init() yet.
+    if (!helix::subject_is_live(theme_manager_get_breakpoint_subject()) ||
+        !helix::subject_is_live(theme_manager_get_changed_subject())) {
+        helix::theme_manager_init_subjects(s_display);
+        return;
+    }
+    // A scope that resized the display, refreshed the layout and then restored
+    // only the pixels (ScopedResolution under ScopedLayoutClass) leaves the
+    // tokens resolved for its size even when the tier is the same.
+    int32_t resolved_w = 0;
+    int32_t resolved_h = 0;
+    if (theme_manager_layout_resolution(&resolved_w, &resolved_h) &&
+        (resolved_w != kTestDisplayWidth || resolved_h != kTestDisplayHeight)) {
+        geometry_moved = true;
+    }
+    // A subject can go stale with the pixels untouched - a direct subject
+    // write (tests/test_helpers/scoped_breakpoint.h). One subject read is
+    // cheap; disagreeing with the display-derived tier means the derived
+    // state needs the repaint.
     if (!geometry_moved) {
         lv_subject_t* const bp = theme_manager_get_breakpoint_subject();
         if (bp == nullptr || bp->type != LV_SUBJECT_TYPE_INT) {
@@ -157,6 +176,12 @@ LVGLTestFixture::~LVGLTestFixture() {
     // deleted_cb, never exec_cb or ready_cb, so it cannot itself touch a dead var.
     lv_anim_delete_all();
 
+    // The theme is process-wide. A case that flipped the mode, replaced the
+    // theme, turned glass on or left a preview showing, and ended before putting
+    // it back, would hand all of that to the next case. Back to the baseline
+    // here, while this case's queue and screen still exist.
+    helix::test::restore_theme();
+
     // The shared screen hold is process-wide. A test that fails between acquire and
     // release would leave it held, so the next test's first acquire would not hide
     // its screen. Reset it while the screen it may have hidden still exists.
@@ -178,8 +203,16 @@ LVGLTestFixture::~LVGLTestFixture() {
         m_test_screen = nullptr;
     }
 
+    // The XML engine parks the branch a rebuilt <if> or <repeat> replaces on the
+    // top layer and frees it on the next LVGL tick, which nothing here runs.
+    // Left alone, every rebuild of every case stays for the rest of the process,
+    // and every later layout, refresh and subject change walks them all. Free
+    // them before the last drain, so whatever their delete handlers queue still
+    // lands.
+    helix::test::run_pending_object_deletes();
+
     // Per L053/L054: Drain pending callbacks before shutdown
-    UpdateQueueTestAccess::drain(helix::ui::UpdateQueue::instance());
+    helix::ui::UpdateQueue::instance().drain();
 
     // Shutdown queue
     helix::ui::update_queue_shutdown();
@@ -194,12 +227,18 @@ void LVGLTestFixture::ensure_lvgl_initialized() {
         lv_init_safe();
 
         // Create virtual display for headless testing
-        s_display = lv_display_create(TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT);
+        s_display = lv_display_create(kTestDisplayWidth, kTestDisplayHeight);
         if (s_display != nullptr) {
             lv_display_set_buffers(s_display, s_display_buf, nullptr, sizeof(s_display_buf),
                                    LV_DISPLAY_RENDER_MODE_PARTIAL);
             lv_display_set_flush_cb(s_display, test_display_flush_cb);
         }
+        // The app registers globals.xml before the theme. The global scope is
+        // first-registration-wins, so a theme init that ran first would let a
+        // component-local const of the same name (card_height) shadow it for the
+        // rest of the process.
+        lv_xml_register_component_from_file("A:ui_xml/globals.xml");
+
         // The fixture base swept the display list before this one existed, and
         // the first test to run is entitled to the same guarantee as the rest.
         ensure_displays_never_block_on_flush();
@@ -223,33 +262,12 @@ lv_obj_t* LVGLTestFixture::create_test_screen() {
     return m_test_screen;
 }
 
-// Advances LVGL's virtual clock. Real elapsed time is ~ms/5, and zero below the
-// 50ms sleep threshold — never build a wall-clock wait out of this. wait_until()
-// is the helper that also yields to other threads.
+// Advances LVGL's virtual clock only, so it costs CPU and no real time. Another
+// thread gets no guaranteed time slice from it; wait_until() is the helper that
+// yields to other threads.
 void LVGLTestFixture::process_lvgl(int ms) {
-    if (ms <= 0) {
-        return;
-    }
-
-    // Process in small increments for more accurate timing
-    constexpr int tick_interval_ms = 5;
-    int elapsed = 0;
-
-    while (elapsed < ms) {
-        // Advance LVGL tick (needed for animations and time-based logic)
-        lv_tick_inc(tick_interval_ms);
-
-        // Use the safe timer handler which drains the UpdateQueue,
-        // normalizes timer timestamps, and pauses the queue timer
-        // during lv_timer_handler() to prevent infinite loops.
-        lv_timer_handler_safe();
-
-        elapsed += tick_interval_ms;
-
-        // Small sleep to avoid busy-waiting in longer waits
-        if (ms > 50) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+    if (ms > 0) {
+        UITest::advance_ms(static_cast<uint32_t>(ms));
     }
 }
 
@@ -283,4 +301,19 @@ bool LVGLTestFixture::wait_until(const std::function<bool()>& condition, uint32_
 
     spdlog::warn("[LVGLTestFixture] wait_until() timed out after {}ms", timeout_ms);
     return false;
+}
+
+bool LVGLTestFixture::advance_until(const std::function<bool()>& condition, uint32_t budget_ms,
+                                    uint32_t step_ms) {
+    if (UITest::advance_until(condition, budget_ms, step_ms)) {
+        return true;
+    }
+    spdlog::warn("[LVGLTestFixture] advance_until() ran {}ms of virtual time without the "
+                 "condition holding",
+                 budget_ms);
+    return false;
+}
+
+void helix::test::init_panel_widget_subjects() {
+    helix::PanelWidgetManager::instance().init_widget_subjects();
 }

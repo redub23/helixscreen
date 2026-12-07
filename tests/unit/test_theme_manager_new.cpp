@@ -11,7 +11,9 @@
  * - StyleEntry struct: binds a role to a configure function
  */
 
+#include "../lvgl_ui_test_fixture.h"
 #include "../ui_test_utils.h"
+#include "active_theme.h"
 #include "theme_loader.h"
 #include "theme_manager.h"
 
@@ -71,12 +73,6 @@ TEST_CASE("StyleEntry holds role and configure function", "[theme-manager][style
 // ============================================================================
 
 #include "../lvgl_test_fixture.h"
-
-TEST_CASE("ThemeManager is singleton", "[theme-manager][singleton]") {
-    auto& tm1 = ThemeManager::instance();
-    auto& tm2 = ThemeManager::instance();
-    REQUIRE(&tm1 == &tm2);
-}
 
 TEST_CASE_METHOD(LVGLTestFixture, "ThemeManager::get_style returns valid style for each role",
                  "[theme-manager][get-style]") {
@@ -356,29 +352,77 @@ TEST_CASE_METHOD(LVGLTestFixture, "ThemeManager toggles dark mode", "[theme-mana
 TEST_CASE_METHOD(LVGLTestFixture, "Styles update when mode changes",
                  "[theme-manager][mode-change]") {
     auto& tm = ThemeManager::instance();
-    // Reset to clean state: prior tests may have called set_palettes() with
-    // identical light/dark palettes, making dark/light comparison impossible
-    tm.shutdown();
-    tm.set_palettes(ThemePalette{}, ThemePalette{});
+    // The palettes are process-wide. Whatever this case leaves them as, the
+    // theme's go back when it ends, however it ends. They are read with the
+    // theme up: in a process that has not brought it up they are empty, and
+    // putting an empty pair back hands the next case's init() no colors.
     tm.init();
+    {
+        struct SavedPalettes {
+            ThemePalette light;
+            ThemePalette dark;
+            ~SavedPalettes() {
+                ThemeManager::instance().set_palettes(light, dark);
+            }
+        } saved{tm.light_palette(), tm.dark_palette()};
+        // Empty palettes differ between the modes only by their mode, so the
+        // card style's background has to change with the mode.
+        tm.shutdown();
+        tm.set_palettes(ThemePalette{}, ThemePalette{});
+        tm.init();
 
-    // Ensure we start in dark mode
-    tm.set_dark_mode(true);
+        // Ensure we start in dark mode
+        tm.set_dark_mode(true);
 
-    lv_style_t* card = tm.get_style(StyleRole::Card);
-    lv_style_value_t dark_bg;
-    lv_style_get_prop(card, LV_STYLE_BG_COLOR, &dark_bg);
+        lv_style_t* card = tm.get_style(StyleRole::Card);
+        lv_style_value_t dark_bg;
+        lv_style_get_prop(card, LV_STYLE_BG_COLOR, &dark_bg);
 
-    tm.set_dark_mode(false);
+        tm.set_dark_mode(false);
 
-    lv_style_value_t light_bg;
-    lv_style_get_prop(card, LV_STYLE_BG_COLOR, &light_bg);
+        lv_style_value_t light_bg;
+        lv_style_get_prop(card, LV_STYLE_BG_COLOR, &light_bg);
 
-    // Colors should be different in light vs dark mode
-    bool different = (dark_bg.color.red != light_bg.color.red) ||
-                     (dark_bg.color.green != light_bg.color.green) ||
-                     (dark_bg.color.blue != light_bg.color.blue);
-    REQUIRE(different);
+        // Colors should be different in light vs dark mode
+        bool different = (dark_bg.color.red != light_bg.color.red) ||
+                         (dark_bg.color.green != light_bg.color.green) ||
+                         (dark_bg.color.blue != light_bg.color.blue);
+        REQUIRE(different);
+    }
+    // With the guard gone the palettes are back, and a later case can read a
+    // color from them.
+    REQUIRE((tm.light_palette().text.red + tm.light_palette().text.green +
+             tm.light_palette().text.blue) > 0);
+}
+
+// Where no theme init ran in a process there is no noted baseline, and the
+// restore has nothing of its own to put back: a theme a case applied since
+// is the one to leave standing. This fixture noted one, so the case lends
+// itself the other state for a stretch.
+TEST_CASE_METHOD(LVGLUITestFixture, "restore_theme leaves a theme standing where none was noted",
+                 "[theme-manager][fixture]") {
+    const helix::ThemeData noted = helix::active_theme();
+    REQUIRE(noted.is_valid());
+    helix::ThemeData other = noted;
+    other.name = "restore-theme-other";
+    other.light.at(0) = "#13579b";
+    {
+        helix::test::ScopedNoThemeBaseline no_baseline;
+        theme_manager_apply_theme(other, false);
+        REQUIRE(helix::active_theme().name == "restore-theme-other");
+
+        helix::test::restore_theme();
+        CHECK(helix::active_theme().is_valid());
+        CHECK(helix::active_theme().name == "restore-theme-other");
+        // The mode flag still goes back to what a process starts in.
+        CHECK(ThemeManager::instance().is_dark_mode());
+    }
+    // The stretch's end put the noted theme back, and with the baseline noted
+    // again the restore puts it back itself.
+    CHECK(helix::active_theme().name == noted.name);
+    theme_manager_apply_theme(other, false);
+    helix::test::restore_theme();
+    CHECK(helix::active_theme().name == noted.name);
 }
 
 // ============================================================================
@@ -442,33 +486,13 @@ TEST_CASE_METHOD(LVGLTestFixture, "preview_palette applies temporarily",
 // ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
-                 "theme_manager_get_contrast_color returns light text for dark background",
+                 "theme_manager_get_contrast_color returns light text on dark, dark on light",
                  "[theme-manager][contrast]") {
-    auto& tm = ThemeManager::instance();
-    tm.init();
-
-    // Dark background (low brightness)
-    lv_color_t dark_bg = lv_color_hex(0x2E3440);
-    lv_color_t text = theme_manager_get_contrast_color(dark_bg);
-
-    // Should return light colored text (high brightness)
-    int brightness = theme_compute_brightness(text);
-    REQUIRE(brightness > 128);
-}
-
-TEST_CASE_METHOD(LVGLTestFixture,
-                 "theme_manager_get_contrast_color returns dark text for light background",
-                 "[theme-manager][contrast]") {
-    auto& tm = ThemeManager::instance();
-    tm.init();
-
-    // Light background (high brightness)
-    lv_color_t light_bg = lv_color_hex(0xECEFF4);
-    lv_color_t text = theme_manager_get_contrast_color(light_bg);
-
-    // Should return dark colored text (low brightness)
-    int brightness = theme_compute_brightness(text);
-    REQUIRE(brightness < 128);
+    ThemeManager::instance().init();
+    // Dark background: light text (high brightness)
+    CHECK(theme_compute_brightness(theme_manager_get_contrast_color(lv_color_hex(0x2E3440))) > 128);
+    // Light background: dark text
+    CHECK(theme_compute_brightness(theme_manager_get_contrast_color(lv_color_hex(0xECEFF4))) < 128);
 }
 
 // ============================================================================
@@ -518,9 +542,9 @@ TEST_CASE_METHOD(LVGLTestFixture, "responsive_dimension picks the smaller screen
 
     SECTION("null display falls back to the default display") {
         // lv_display_get_default() returns the first display created — here the
-        // fixture's TEST_DISPLAY_WIDTH x TEST_DISPLAY_HEIGHT screen — so the
+        // fixture's kTestDisplayWidth x kTestDisplayHeight screen — so the
         // fallback resolves to its smaller axis, not any later-created display.
-        REQUIRE(responsive_dimension(nullptr) == std::min(TEST_DISPLAY_WIDTH, TEST_DISPLAY_HEIGHT));
+        REQUIRE(responsive_dimension(nullptr) == std::min(kTestDisplayWidth, kTestDisplayHeight));
     }
 }
 

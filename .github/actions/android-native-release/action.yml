@@ -1,0 +1,124 @@
+name: Compile Android release native code for one ABI
+description: |
+  The native half of a signed Android release, for a single ABI: the same CMake
+  arguments as release.yml's packaging would pass (helixDiagUploads stands in
+  for the keystore that turns diagnostic uploads on), compiled and stripped,
+  with no packaging or signing. Leaves the libraries under `lib-dir`/<abi>/.
+
+  release.yml compiles with it and ccache-warm.yml warms with it. Sharing one
+  invocation is what makes the warm cache hit: a flag that differs between the
+  two changes every compile's hash and the release runs cold. Run it after
+  actions/checkout and ./.github/actions/init-submodules.
+
+inputs:
+  abi:
+    description: One Android ABI (arm64-v8a, armeabi-v7a, x86_64).
+    required: true
+  save-cache:
+    description: Save the ccache after the compile and drop the generation it replaced (needs actions write). Only main may save; see ccache-warm.yml.
+    required: false
+    default: "false"
+
+outputs:
+  lib-dir:
+    description: Directory holding <abi>/*.so, ready for -PhelixPrebuiltJniLibs.
+    value: android/app/build/intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/lib
+
+runs:
+  using: composite
+  steps:
+    - name: Set up JDK 17
+      uses: actions/setup-java@v5
+      with:
+        distribution: temurin
+        java-version: 17
+
+    - name: Install Android NDK
+      shell: bash
+      run: |
+        yes | sudo ${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager --install "ndk;29.0.14206865" || true
+
+    # One cache per ABI: the three share no objects, and a restore-keys prefix
+    # resolves to the newest entry, so one shared key would hand each ABI
+    # whichever ABI saved last. The action restores ccache-release-android-<abi>-*
+    # and never saves: its save is a post step, which runs after every step of
+    # the job, so nothing could follow it. With save-cache set, the steps at the
+    # end of this action trim, save and drop the superseded generation instead.
+    #
+    # max-size is a ceiling for the compile, not for what is saved: one ABI's
+    # generation restores at about 1 GB and a compile that misses widely writes
+    # over 1 GB more, so a 1.5 GB ceiling has ccache cleaning up mid-compile.
+    # A cleanup evicts the oldest entries first, which are the restored ones
+    # this compile has not reached yet. 3G holds a restored generation plus a
+    # compile's misses; the Trim ccache step at the end of this action cuts
+    # what is saved back to the entries the compile used.
+    - name: Set up ccache
+      uses: hendrikmuhs/ccache-action@v1.2.22
+      with:
+        key: release-android-${{ inputs.abi }}
+        max-size: 3G
+        save: "false"
+
+    - name: Note the compile's start for the trim
+      if: inputs.save-cache == 'true'
+      shell: bash
+      run: echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+
+    - name: Cache Gradle
+      uses: actions/cache@v5
+      with:
+        path: |
+          ~/.gradle/caches
+          ~/.gradle/wrapper
+        key: gradle-${{ hashFiles('android/**/*.gradle', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+        restore-keys: |
+          gradle-
+
+    - name: Apply submodule patches
+      shell: bash
+      run: make apply-patches HELIX_PATCHES_FROM_CLEAN=1
+
+    # stripReleaseDebugSymbols is the last native step before packaging, so the
+    # packaging job's own strip is a no-op on these and the libraries ship
+    # byte for byte as compiled here. Unstripped they are ~13x larger.
+    - name: Compile and strip native code (${{ inputs.abi }})
+      shell: bash
+      working-directory: android
+      run: ./gradlew stripReleaseDebugSymbols -PhelixAbis=${{ inputs.abi }} -PuseCcache -PhelixDiagUploads
+
+    - name: Verify the ABI's libraries were produced
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="android/app/build/intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/lib/${{ inputs.abi }}"
+        if [ ! -f "$dir/libmain.so" ]; then
+          echo "::error::$dir/libmain.so is missing: AGP moved its stripped-libs output, or the compile produced nothing"
+          exit 1
+        fi
+        ls -l "$dir"
+
+    # A hit refreshes an entry's mtime, so everything older than the compile is
+    # an entry this ABI's build no longer uses.
+    - name: Trim ccache
+      if: inputs.save-cache == 'true'
+      shell: bash
+      run: |
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+        ccache -s
+
+    # The path is the one the action above restores (its cache_dir), so the
+    # release's restore through that action reads this entry; the key carries
+    # the family prefix that restore and cache-prune.yml both match on.
+    - name: Save ccache
+      if: inputs.save-cache == 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ github.workspace }}/.ccache
+        key: ccache-release-android-${{ inputs.abi }}-${{ github.run_id }}
+
+    - name: Drop the generation this save replaced
+      if: inputs.save-cache == 'true'
+      uses: ./.github/actions/drop-superseded-cache
+      with:
+        key: ccache-release-android-${{ inputs.abi }}-${{ github.run_id }}
+        family: ccache-release-android-${{ inputs.abi }}-

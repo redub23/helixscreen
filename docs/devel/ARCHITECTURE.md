@@ -41,11 +41,11 @@ graph TB
             XMLW["ui_xml/*.xml<br/>registered on first use"]
         end
         subgraph State["State Layer"]
-            PS["PrinterState<br/>get_printer_state()<br/>13 domains, ~120 subjects"]
+            PS["PrinterState<br/>get_printer_state()<br/>13 domain components"]
             AS["AmsState<br/>AmsBackendRegistry +<br/>per-system backends"]
             TS["ToolState<br/>multi-tool tracking"]
             SM["SettingsManager"]
-            SENSORS["7 sensor managers<br/>temp/humidity/width/probe/<br/>accel/load cell/filament"]
+            SENSORS["8 sensor managers<br/>temp/humidity/width/probe/<br/>accel/load cell/filament/input"]
         end
         subgraph Comms["Communication Layer"]
             MC["IMoonrakerClient<br/>WebSocket + JSON-RPC"]
@@ -179,6 +179,53 @@ explains it.
 | pay down tech debt | [ch. 15 - Known debt](architecture/15-known-debt.md) |
 | work on the G-code viewer, the print-status preview, or object picking | [ch. 16 - G-code pipeline](architecture/16-gcode-pipeline.md) |
 | work on the ESP32 (BTT K-Touch) firmware | [ch. 17 - ESP32 firmware](architecture/17-esp32-firmware.md) |
+
+## The layer map
+
+Every `src/<dir>` sits in one layer, and an include may point down the stack or
+sideways, never up: lower layers emit data and events, the UI presents them. The
+table is `LAYERS` in [`scripts/check_layering.py`](../../scripts/check_layering.py),
+which `--report` prints as a directory-to-directory include matrix.
+
+| Layer, low to high | Directories | Holds |
+|---|---|---|
+| core | `core`, `util`, `utils`, `config`, `generated` | text, logging, thread-to-main and registry plumbing every layer uses |
+| platform | `network`, `bluetooth`, `input`, `platform` | the OS and the hardware, never printer state |
+| moonraker | `api`, `mock` | the Moonraker client, its API façade and the mock printer |
+| state | `printer`, `temperature`, `spoolman`, `print`, `calibration`, `sensors`, `led`, `plugin`, `system` | subjects, backends and services |
+| rendering | `rendering` | G-code geometry and thumbnails |
+| ui | `ui` | LVGL widgets, panels, overlays, modals |
+| app | `application`, `abort`, `remote`, `tools` | wiring and lifecycle |
+
+A header belongs to the directory holding the `.cpp` of the same stem; one with no
+`.cpp` belongs to the layer its name or `include/` subdirectory serves (`include/core/`
+is core's; `ui_*.h`, `include/ui/` and `include/helix/ui/` are ui's; `include/led/`,
+`include/system/` and `include/state/` are led's, system's and printer's), and one matching neither is
+header-only and belongs to nobody until it is moved under a layer. A commit and
+every full sweep name each new upward include through the layering design ratchet
+(`scripts/design_ratchets.py`, `qc_design_ratchets`), which warns and asks for the
+design that does not need it; when there is none, the commit body says why with
+`Ratchet: layering: <reason>`. `scripts/check_layering.py --base REV` measures a
+branch by hand: a file may lose upward includes and may not gain one. A refactor that
+empties a directory-to-header pair bans it tree-wide through `CLEARED_PAIRS`, and
+`qc_layering` fails that pair's return at every push and landing. The
+upward includes the tree still carries are tracked in #1952.
+
+To tell the user something, a layer below the UI publishes a plain `helix::Notice`
+(`include/notice.h`, implemented in `src/core/notice.cpp`) with `publish_notice()`,
+which delivers on the calling thread. The `NOTIFY_*` macros (`core/error_reporting.h`)
+and `publish_notification()`, `publish_detail_notification()`,
+`publish_history_entry()` and `publish_alert()` build one; its `NoticeDelivery` says
+how much attention it asks for (a toast, a toast with a history row, a history row
+alone, a dialog). `src/ui/notify/ui_toast_manager.cpp` subscribes during static
+initialization and presents it, handing every delivery but a plain toast to the
+`ui_notification_*` paths; both marshal their widget work to the main thread. The
+`ui_notification_*` functions themselves are UI API (`include/ui_notification.h`).
+What is more than a toast (a prompt, a navigation, a recovery window) is a
+`helix::UiRequest` of a typed `UiRequestKind`, published with `publish_ui_request()`.
+The UI file that owns the action installs that kind's handler with a
+`UiRequestRegistration`. Delivery is synchronous and returns nothing, so a request
+keeps its caller's thread and order, and each kind states the thread it needs.
 
 ## The rules with teeth
 

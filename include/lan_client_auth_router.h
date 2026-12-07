@@ -4,14 +4,13 @@
 #include "ui_modal.h"
 
 #include "async_lifetime_guard.h"
+#include "json_fwd.h"
 #include "lan_client_authorization.h"
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-
-#include "hv/json.hpp"
 
 namespace helix {
 
@@ -24,9 +23,8 @@ class IMoonrakerClient;
 /// printer switch, and a click - or the DELETE that arrives after the exit
 /// animation - could otherwise land on a prompt whose owner is gone. The Modal
 /// base already solves exactly that when it hides: it invalidates its async
-/// lifetime, clears button user_data and disables clicks across the dialog tree
-/// (ui_modal.cpp:815-835). The static helper skips all of it, because it pushes
-/// with no owner, which is why the hand-rolled alternative was a global.
+/// lifetime, clears button user_data and disables clicks across the dialog tree.
+/// The static helper skips all of it, because it pushes with no owner.
 class LanAuthPromptModal : public Modal {
   public:
     /// Answer chosen by the user. Fires before the dialog starts hiding.
@@ -68,24 +66,21 @@ class LanAuthPromptModal : public Modal {
     void on_cancel() override {
         answer(false);
     }
-    /// Fires however the dialog goes away, including both button paths, so it
-    /// has to distinguish the two - only an unanswered teardown is a dismissal.
-    void on_hide() override {
-        if (!answered_ && on_dismiss_) {
+    /// Only a close no button answered: an unanswered teardown is a dismissal.
+    void on_dismissed() override {
+        if (on_dismiss_) {
             on_dismiss_();
         }
     }
 
   private:
     void answer(bool approve) {
-        answered_ = true;
         if (on_decision_) {
             on_decision_(approve);
         }
-        hide();
+        hide(ModalCloseReason::ButtonPress);
     }
 
-    bool answered_ = false;
     DecisionCallback on_decision_;
     DismissCallback on_dismiss_;
 };

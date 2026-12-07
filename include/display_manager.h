@@ -5,15 +5,19 @@
 
 #include "backlight_backend.h"
 #include "color_transform.h"
+#include "core/coalesced_timer.h"
+#include "core/timer_guard.h"
 #include "display_backend.h"
 #include "display_sleep_controller.h"
 #include "indev_delete_watch.h"
 #include "refresh_timing.h"
 #include "remote_screen_manager.h"
 #include "scroll_click_guard.h"
+#include "sleep_input_wait.h"
 #include "touch_calibration.h"
 #include "touch_calibration_session.h"
 #include "touch_calibration_wrapper.h"
+#include "wake_touch_latch.h"
 
 #include <functional>
 #include <lvgl.h>
@@ -52,11 +56,23 @@
  * display_mgr.shutdown();
  * @endcode
  */
-#ifdef HELIX_ENABLE_SCREENSAVER
+namespace helix {
+class Config;
+}
+
+#if HELIX_ENABLE_SCREENSAVER
 namespace helix::ui {
 struct SaverHost;
 }
 #endif
+
+/**
+ * The one LVGL teardown order: lv_deinit(), then the XML engine. Every path that ends LVGL
+ * goes through it, and helix::Subject learns here that its nodes are gone.
+ */
+namespace helix::ui {
+void teardown_lvgl();
+} // namespace helix::ui
 
 class DisplayManager : public helix::ICalibrationSink {
   public:
@@ -72,6 +88,8 @@ class DisplayManager : public helix::ICalibrationSink {
         bool require_pointer = true;    ///< Fail init if no pointer device (embedded only)
         bool splash_active = false;     ///< External splash owns framebuffer — skip unblank/pan
         bool size_was_explicit = false; ///< True if width/height came from user's -s flag
+        bool first_boot_probe = false;  ///< The first-boot rotation probe owns this boot
+        int kernel_orientation = -1;    ///< Kernel panel_orientation, -1 if absent
     };
 
     DisplayManager();
@@ -103,6 +121,17 @@ class DisplayManager : public helix::ICalibrationSink {
      * @return true on success, false on failure (logs error details)
      */
     bool init(const Config& config);
+
+    /**
+     * @brief Take over a display, touch pointer and backlight that board code created
+     *
+     * For a target whose own bring-up creates the LVGL display and input device in
+     * place of init() (the ESP32 firmware, which defines this). Wraps @p pointer for
+     * touch-to-wake, configures dim and sleep from the settings, and publishes this
+     * manager as instance().
+     */
+    void adopt_board_display(lv_display_t* display, lv_indev_t* pointer,
+                             std::unique_ptr<BacklightBackend> backlight);
 
     /**
      * @brief Shutdown display and release resources
@@ -167,6 +196,11 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_remote_screen.any_active();
     }
 
+    /// The remote-screen sink set, for attaching the built-in screen server's sink.
+    helix::RemoteScreenManager& remote_screen() {
+        return m_remote_screen;
+    }
+
     /**
      * @brief Get current display width
      *
@@ -186,6 +220,13 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     int height() const {
         return m_display ? lv_display_get_vertical_resolution(m_display) : m_height;
+    }
+
+    /// On a first boot (Config::first_boot_probe), the orientation init() applied
+    /// without asking: the kernel's panel_orientation, else the board's panel mount.
+    /// -1 when neither applies and the interactive probe has to run.
+    int first_boot_orientation() const {
+        return m_first_boot_orientation;
     }
 
     // ========================================================================
@@ -239,7 +280,16 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     void restore_display_on_shutdown();
 
-#ifdef HELIX_ENABLE_SCREENSAVER
+    /**
+     * @brief Stop LVGL flushing for the rest of the process
+     *
+     * For a reboot or shutdown of this host that has already been dispatched:
+     * a framebuffer clear made after this holds until init stops us instead of
+     * being painted over on the next frame. No wake or touch undoes it.
+     */
+    void hold_flush_for_power_off();
+
+#if HELIX_ENABLE_SCREENSAVER
     /**
      * @brief Start a screensaver immediately for preview/testing
      *
@@ -289,12 +339,29 @@ class DisplayManager : public helix::ICalibrationSink {
         m_sleep.register_callback(std::move(cb));
     }
 
+    /// What runs before the first frame after a sleep (DisplaySleepHost::settle_for_wake_frame).
+    void set_wake_frame_settle(std::function<void()> settle) {
+        m_settle_for_wake_frame = std::move(settle);
+    }
+
     /**
      * @brief Check if display is currently dimmed
      * @return true if backlight is at reduced brightness
      */
     bool is_display_dimmed() const {
         return m_sleep.is_dimmed();
+    }
+
+    /// A pointer that does not pass through the sleep-aware wrapper reports a press. True
+    /// means it is the wake touch, which the caller hides from LVGL until it lifts.
+    bool note_wake_press(int x, int y) {
+        return m_sleep.note_press(x, y);
+    }
+
+    /// A hardware key read outside LVGL (a volume key) was pressed. True means it woke
+    /// the display; the caller swallows that key until it is released.
+    bool note_wake_key(const char* key) {
+        return m_sleep.note_key_press(key);
     }
 
     /**
@@ -511,6 +578,14 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     static void delay(uint32_t ms);
 
+    /**
+     * @brief The main loop's wait between passes
+     *
+     * Awake, a plain delay(). While the display sleeps, waits on the input devices and
+     * the main-loop wake fd as well, returning early when one turns readable.
+     */
+    void wait_for_work(uint32_t ms);
+
     // ========================================================================
     // Window Resize Handler (Desktop/SDL)
     // ========================================================================
@@ -524,7 +599,8 @@ class DisplayManager : public helix::ICalibrationSink {
      * @brief Initialize resize handler on the given screen
      *
      * Sets up SIZE_CHANGED event listener with debouncing. Call once during
-     * application startup after the screen is created.
+     * application startup after the screen is created; a second call moves the
+     * listener to the new screen. shutdown() and the destructor remove it.
      *
      * @param screen Root screen object to monitor
      */
@@ -566,12 +642,20 @@ class DisplayManager : public helix::ICalibrationSink {
     }
 
   private:
+    /// Re-apply the user's brightness 20 s after startup on boards whose stock firmware
+    /// dims the panel behind our back (board::Info::firmware_dims_backlight_after_boot).
+    void schedule_brightness_reassert();
+
     // Test-only seam (#1049): grants the test harness access to the private
     // sleep/wake/power-off members so the idle paths can be exercised without a
     // full init(). See tests/test_helpers/display_manager_test_access.h.
     friend class DisplayManagerTestAccess;
 
     /// Rotates the display through the backend. width()/height() then read whatever it settled on.
+    /// Rotation from the config, the environment and, on a first boot, the board's
+    /// panel mount, applied to the display. init() calls it after creating the
+    /// display and before the input devices.
+    void apply_startup_rotation(const Config& config);
     void settle_display_rotation(lv_display_rotation_t rot, int phys_w, int phys_h);
 
     bool m_initialized = false;
@@ -580,11 +664,16 @@ class DisplayManager : public helix::ICalibrationSink {
     /// width()/height() report the display's actual size.
     int m_width = 0;
     int m_height = 0;
+    /// Render scale handed to every backend init() creates (render_scale.h).
+    float m_render_scale = 1.0f;
+    int m_first_boot_orientation = -1;
     bool m_size_was_explicit = false;
 
     std::unique_ptr<DisplayBackend> m_backend;
     lv_display_t* m_display = nullptr;
     lv_indev_t* m_pointer = nullptr;
+    /// Where debug_touch_tick() last drew a ripple; a press within 5px of it draws none.
+    lv_point_t m_debug_touch_last{-100, -100};
     lv_indev_t* m_keyboard = nullptr;
     lv_group_t* m_input_group = nullptr;
     // Clears m_pointer/m_keyboard the moment LVGL deletes the indev underneath
@@ -609,9 +698,14 @@ class DisplayManager : public helix::ICalibrationSink {
     // input devices exist, since new devices start at LVGL's default read period.
     helix::RefreshTiming m_refresh_timing;
 
-    // Dim, screensaver, sleep and wake. Reads m_backend, m_backlight and m_display through
-    // references, so it must be declared after them.
+    std::function<void()> m_settle_for_wake_frame;
+
+    // Dim, screensaver, sleep and wake. Reads m_backend, m_backlight, m_display and
+    // m_settle_for_wake_frame through references, so it must be declared after them.
     helix::DisplaySleepController m_sleep;
+
+    // Pauses fd-backed input read timers while the display sleeps; wait_for_work() polls.
+    helix::SleepInputWait m_input_wait;
 
     bool m_touch_calibration_active = false; // suppresses the debug-touches ripple (#943)
     // Original pointer read callback (before sleep-aware wrapper)
@@ -619,15 +713,39 @@ class DisplayManager : public helix::ICalibrationSink {
 
     // Runs inside sleep_aware_read_cb, so only where that wrapper is installed
     helix::ScrollClickGuard m_scroll_guard;
+    // The wrapped pointer's wake touch; sleep_aware_read_cb wraps m_pointer alone
+    helix::WakeTouchLatch m_wake_latch;
 
     // Resize handler state
     std::vector<ResizeCallback> m_resize_callbacks;
-    lv_timer_t* m_resize_debounce_timer = nullptr;
     bool m_resize_fanout_suspended = false;
-    static constexpr uint32_t RESIZE_DEBOUNCE_MS = 250;
+    static constexpr uint32_t kResizeDebounceMs = 250;
+    // Trailing-edge: every SIZE_CHANGED pushes the fan-out kResizeDebounceMs past it.
+    // Its callback dereferences this manager; the member cancels it on destruction.
+    helix::ui::CoalescedTimer m_resize_debounce{kResizeDebounceMs};
+    // The object carrying resize_event_cb with this manager as its user data;
+    // cleared when that object is deleted.
+    lv_obj_t* m_resize_screen = nullptr;
+    // Its callback dereferences this manager, so it must not outlive it.
+    helix::ui::LvglTimerGuard m_brightness_reassert_timer;
+    // Armed while the pointer device is gone, retrying the backend's reopen
+    // every kPointerReopenPeriodMs (#2069). Its callback dereferences this
+    // manager, so it must not outlive it.
+    helix::ui::LvglTimerGuard m_pointer_reopen_timer;
+    static constexpr uint32_t kPointerReopenPeriodMs = 1000;
+    // /display/panel_power_off is set rather than automatic, which the warning for a
+    // touch device lost at power-off names.
+    bool m_power_off_explicit = false;
+    // The scroll setup init() gave the pointer, for a reopened one to get the same.
+    int m_scroll_throw = 0;
+    int m_scroll_limit = 0;
 
     static void resize_event_cb(lv_event_t* e);
-    static void resize_timer_cb(lv_timer_t* timer);
+    void on_screen_size_changed(lv_obj_t* screen);
+    void fan_out_resize();
+    /// Cancels the pending debounce and detaches resize_event_cb from m_resize_screen.
+    /// Its SIZE_CHANGED and DELETE registrations both go.
+    void remove_resize_handler();
 
     /**
      * @brief Configure scroll behavior on pointer device
@@ -642,6 +760,17 @@ class DisplayManager : public helix::ICalibrationSink {
     /// the device is created.
     void watch_pointer();
     void watch_keyboard();
+
+    /// m_indev_delete_watch's callback for m_pointer: starts the reopen retry,
+    /// except while shutting down, when lv_deinit() is deleting every indev.
+    static void on_pointer_deleted(void* ctx, const lv_indev_t* indev);
+    /// Starts the reopen retry unless it is already running or the backend
+    /// cannot reopen its pointer. Used for a dropped device and for one that
+    /// was not there at startup.
+    void arm_pointer_reopen();
+    /// One reopen attempt; on success adopts the device with init()'s pointer
+    /// setup and stops the retry. Named so a test can run it directly.
+    static void pointer_reopen_tick(lv_timer_t* t);
 
     /**
      * @brief Create the debug-touch ripple timer
@@ -666,6 +795,10 @@ class DisplayManager : public helix::ICalibrationSink {
     /// same action instead of a bare pointer write repeated twice.
     static void set_active_instance(DisplayManager* dm);
 
+    /// The dim timeout, dim level and sleep backlight setting from the settings file.
+    /// The panel mechanism (hardware blank, power-off) is the caller's to fill in.
+    static helix::DisplaySleepConfig read_idle_config(helix::Config& cfg);
+
     /// The input setup init() runs once m_pointer exists: configures the pointer,
     /// creates the keyboard, then applies m_refresh_timing to the timers both
     /// devices just created.
@@ -681,17 +814,12 @@ class DisplayManager : public helix::ICalibrationSink {
     void setup_keyboard_group();
 
     /**
-     * @brief Temporarily disable pointer input after wake
+     * @brief End the press LVGL is tracking on every pointer, until each one lifts
      *
-     * Prevents the wake touch from triggering UI actions.
-     * Re-enables automatically after 200ms via LVGL timer.
+     * Runs on wake, so the touch that woke the display cannot click, long-press or
+     * scroll on a pointer the sleep-aware wrapper does not cover.
      */
-    void disable_input_briefly();
-
-    /**
-     * @brief Timer callback to re-enable input after wake
-     */
-    static void reenable_input_cb(lv_timer_t* timer);
+    static void cancel_pointer_presses();
 
     /**
      * @brief Sleep-aware input wrapper callback

@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Ground truth: U1 stock fw print_stats.exception={...,code:2(noodle),...} + state=paused
-// on a spaghetti fire; code 2 unique vs runout(0). See defect_detection in
+// Ground truth: U1 stock fw print_stats.exception={id:532,code:2(noodle)|1(dirty bed),...}
+// + state=paused on a defect fire; runout is id 523 code 0. See defect_detection in
 // docs/devel/printers/SNAPMAKER_U1_SUPPORT.md.
 #include "u1_stock_detection_source.h"
 
 #include "app_globals.h"
+#include "core/observer_factory.h"
 #include "i_moonraker_client.h"
-#include "observer_factory.h"
+#include "json_utils.h"
 #include "printer_state.h"
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+
 #include "hv/json.hpp"
 
 namespace helix::detection {
+
+void U1StockSource::on_objects_listed(const std::vector<std::string>& objects) {
+    capable_ = std::find(objects.begin(), objects.end(), "defect_detection") != objects.end();
+    spdlog::info("[U1StockSource] defect_detection capability = {}", capable_);
+}
 
 void U1StockSource::tune() {
     // Null callbacks, not empty lambdas: a non-null error_cb reads as "this
@@ -23,6 +31,116 @@ void U1StockSource::tune() {
     get_moonraker_client()->send_jsonrpc(
         "printer.gcode.script", json{{"script", "DEFECT_DETECTION_CONFIG NOODLE_SENSITIVITY=low"}},
         nullptr, nullptr);
+}
+
+void U1StockSource::apply_detection_enabled(bool enabled) {
+    IMoonrakerClient* client = get_moonraker_client();
+    if (!client) {
+        return;
+    }
+    // The module persists noodle.enable in its own config file. Null callbacks
+    // for the same reason as tune(): Klipper's `!!` broadcast reports a refusal.
+    const std::string script =
+        std::string("DEFECT_DETECTION_CONFIG NOODLE_ENABLE=") + (enabled ? "1" : "0");
+    spdlog::info("[U1StockSource] {}", script);
+    client->send_jsonrpc("printer.gcode.script", json{{"script", script}}, nullptr, nullptr);
+}
+
+void U1StockSource::query_module(const char* what,
+                                 std::function<void(const json* module)> on_module) {
+    IMoonrakerClient* client = get_moonraker_client();
+    if (!client) {
+        on_module(nullptr);
+        return;
+    }
+    json params = {{"objects", {{"defect_detection", nullptr}}}};
+    client->send_jsonrpc(
+        "printer.objects.query", params,
+        [on_module](const json& resp) {
+            const json* module = nullptr;
+            if (auto* r = helix::json_util::find_object(resp, "result")) {
+                if (auto* st = helix::json_util::find_object(*r, "status")) {
+                    if (const auto* dd = helix::json_util::find_object(*st, "defect_detection")) {
+                        module = dd;
+                    }
+                }
+            }
+            on_module(module);
+        },
+        [on_module, what](const MoonrakerError& err) {
+            spdlog::warn("[U1StockSource] {} unreadable: {}", what, err.message);
+            on_module(nullptr);
+        });
+}
+
+namespace {
+
+/// The boolean `enable` of the named feature block, or nullopt when absent.
+std::optional<bool> feature_enable(const json* module, const char* feature) {
+    if (!module) {
+        return std::nullopt;
+    }
+    auto* block = helix::json_util::find_object(*module, feature);
+    if (block == nullptr) {
+        return std::nullopt;
+    }
+    const auto en = helix::json_util::read_field<bool>(*block, "enable");
+    if (!en) {
+        return std::nullopt;
+    }
+    return *en;
+}
+
+} // namespace
+
+void U1StockSource::read_detection_enabled(DetectionEnabledReadCallback done) {
+    query_module("detection state",
+                 [done](const json* module) { done(feature_enable(module, "noodle")); });
+}
+
+void U1StockSource::read_bed_check(BedCheckReadCallback done) {
+    query_module("bed check state", [done](const json* module) {
+        const std::optional<bool> enable = feature_enable(module, "clean_bed");
+        if (!enable) {
+            done(std::nullopt);
+            return;
+        }
+        BedCheckState state;
+        state.enabled = *enable;
+        if (const auto main = helix::json_util::read_field<bool>(*module, "main_enable")) {
+            state.module_enabled = *main;
+        }
+        done(state);
+    });
+}
+
+void U1StockSource::set_bed_check(bool enabled, BedCheckSetCallback done) {
+    const std::string script =
+        std::string("DEFECT_DETECTION_CONFIG CLEAN_BED_ENABLE=") + (enabled ? "1" : "0");
+    // The error callback carries Klipper's reason to the caller, which shows
+    // it with its own revert; that is why it is not left null.
+    get_moonraker_client()->send_jsonrpc(
+        "printer.gcode.script", json{{"script", script}}, [done](const json&) { done(true, {}); },
+        [done](const MoonrakerError& err) {
+            spdlog::warn("[U1StockSource] bed check switch refused: {}", err.message);
+            done(false, err.message);
+        });
+}
+
+DetectionKind U1StockSource::latched_kind() const {
+    return kind_from_u1_exception(state_->print_state().get_print_exception_id(),
+                                  state_->print_state().get_print_exception_code());
+}
+
+bool U1StockSource::explains_current_pause() const {
+    if (!capable_ || !state_) {
+        return false;
+    }
+    // RAW_PRINT_STATE_OK: the printer's own paused state, which is what U1
+    // stock firmware raises when it trips defect detection.
+    const bool paused = lv_subject_get_int(state_->print_state().get_print_state_enum_subject()) ==
+                        static_cast<int>(PrintJobState::PAUSED);
+    return paused && latched_kind() != DetectionKind::Unknown;
 }
 
 void U1StockSource::start() {
@@ -58,18 +176,19 @@ void U1StockSource::evaluate() {
     // (and detection never fires) on non-U1 printers.
     if (!capable_ || fired_this_pause_ || !cb_)
         return;
-    const int code = state_->print_state().get_print_exception_code();
-    if (kind_from_u1_code(code) != DetectionKind::Spaghetti)
+    const DetectionKind kind = latched_kind();
+    if (kind != DetectionKind::Spaghetti && kind != DetectionKind::DirtyBed)
         return;
     fired_this_pause_ = true;
 
     DetectionEvent e;
     e.source_id = id();
-    e.kind = DetectionKind::Spaghetti;
+    e.kind = kind;
     e.attributable = true;
     e.already_paused = true;
     e.message = state_->print_state().get_print_exception_message();
-    spdlog::info("[U1StockSource] spaghetti detected (code 2): {}", e.message);
+    spdlog::info("[U1StockSource] defect detected (code {}): {}",
+                 state_->print_state().get_print_exception_code(), e.message);
     cb_(e);
 }
 

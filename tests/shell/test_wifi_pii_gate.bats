@@ -94,7 +94,7 @@ run_gate() {
 
 @test "flags a raw SSID in a NOTIFY_ERROR toast (also reaches spdlog::error)" {
     # NOTIFY_ERROR/_T/_MODAL and NOTIFY_WARNING/INFO/SUCCESS all expand to a
-    # spdlog call under the hood (see ui_error_reporting.h), so an unredacted
+    # spdlog call under the hood (see core/error_reporting.h), so an unredacted
     # SSID passed to any of them leaks the same way a bare spdlog::error()
     # call would.
     run_gate 'void f() {
@@ -157,6 +157,27 @@ run_gate() {
     spdlog::info("[WiFiManager] Connecting to @@", redact::ssid(target_ssid));
 }'
     [ "$status" -eq 0 ]
+}
+
+@test "allows an SSID handed to names_in_text to scrub as its second argument" {
+    run_gate 'void f() {
+    spdlog::error("[HiddenNetworkModal] Joining failed: @@", helix::redact::names_in_text(error, ssid));
+}'
+    [ "$status" -eq 0 ]
+}
+
+@test "flags an SSID passed to one-argument names_in_text, which scrubs only shapes" {
+    run_gate 'void f() {
+    spdlog::error("[WifiBackend] Joining failed: @@", helix::redact::names_in_text(ssid));
+}'
+    [ "$status" -ne 0 ]
+}
+
+@test "flags an SSID in the text argument of two-argument names_in_text" {
+    run_gate 'void f() {
+    spdlog::error("[WifiBackend] Joining failed: @@", helix::redact::names_in_text(target_ssid, other));
+}'
+    [ "$status" -ne 0 ]
 }
 
 @test "allows a redacted MAC" {

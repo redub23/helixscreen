@@ -3,10 +3,11 @@
 
 #pragma once
 
-#include "ui_observer_guard.h" // SubjectLifetime
-
 #include "async_lifetime_guard.h"
 #include "axis.h"
+#include "core/observer_guard.h" // SubjectLifetime
+#include "core/subject.h"
+#include "json_fwd.h"
 #include "subject_managed_panel.h"
 #include "tool_offsets.h"
 
@@ -19,16 +20,9 @@
 #include <string>
 #include <vector>
 
-#include "hv/json.hpp"
-
+namespace helix {
 class IMoonrakerAPI;
-
-namespace helix {
 class IMoonrakerClient;
-}
-using helix::IMoonrakerClient;
-
-namespace helix {
 
 // Forward declaration
 class PrinterDiscovery;
@@ -60,8 +54,10 @@ struct ToolAxisOffset {
 
 struct ToolInfo {
     int index = 0;
-    std::string name = "T0";   ///< G-code identity, 0-based ("T0"). What a user types.
-    std::string display_label; ///< Physical label, 1-based ("Tool 1"). What is on the machine.
+    std::string name = "T0"; ///< G-code identity, 0-based ("T0"). What a user types.
+    /// Physical label, 1-based ("Tool 1"). What is on the machine. Empty for a
+    /// lane where tools are lanes: label its head through head_identity().
+    std::string display_label;
     std::optional<std::string> extruder_name = "extruder";
     std::optional<std::string> heater_name;
     std::optional<std::string> fan_name;
@@ -80,14 +76,12 @@ struct ToolInfo {
     bool active = false;
     bool mounted = false;
     DetectState detect_state = DetectState::UNAVAILABLE;
-    int backend_index = -1; ///< Which AMS backend feeds this tool (-1 = direct drive)
+    int backend_index = -1; ///< 0 when the filament system feeds this tool, -1 for direct drive
     int backend_slot = -1;  ///< Fixed slot in that backend (-1 = any/dynamic)
-
-    // Spoolman spool assignment (persisted per-tool)
-    int spoolman_id = 0;           ///< Spoolman spool ID (0=not tracked)
-    std::string spool_name;        ///< Display name from Spoolman
-    float remaining_weight_g = -1; ///< Remaining weight in grams (-1=unknown)
-    float total_weight_g = -1;     ///< Total spool weight in grams (-1=unknown)
+    /// This tool's lane is the one seated in its head, whether that head is
+    /// mounted or parked. Where a hub feeds several lanes into one head, it
+    /// says which of them the head holds.
+    bool lane_seated = false;
 
     [[nodiscard]] std::string effective_heater() const {
         if (heater_name)
@@ -97,6 +91,69 @@ struct ToolInfo {
         return "extruder";
     }
 };
+
+/// One printing end the carriage can hold. Several tools share a head where
+/// filament lanes feed one extruder through a hub, so a printer can publish
+/// more tools than it has heads.
+struct PhysicalHead {
+    /// The extruder this head heats, or nullopt where its tool names none.
+    std::optional<std::string> extruder_name;
+    /// Every tool that prints through this head, ascending. Never empty.
+    std::vector<int> tool_indices;
+    /// The tool whose lane is seated in this head, or -1 where none is, or
+    /// where more than one claims it and so none can be believed.
+    int seated_tool = -1;
+
+    [[nodiscard]] bool holds_tool(int tool_index) const;
+    /// The tool that stands for this head: @p active_tool when it prints
+    /// through this head, else the tool whose lane is seated in it, else the
+    /// head's lowest tool. Selecting the head sends this tool, so mounting a
+    /// head that is already mounted changes nothing, and mounting a parked one
+    /// keeps the lane it holds instead of swapping filament on the way.
+    [[nodiscard]] int representative_tool(int active_tool) const;
+};
+
+/// The physical heads behind @p tools, in the order they stand on the machine:
+/// by each head's lowest tool where every tool is a head, and by extruder
+/// ("extruder", "extruder1", ...) with @p tools_are_lanes, since lane numbers
+/// follow a lane map rather than the heads.
+/// Tools naming the same extruder share one head; a tool naming none is a head
+/// of its own, since nothing says it shares one. With @p heads_share_heater
+/// every tool is a head of its own even where several name one extruder: they
+/// are separate nozzles driven and heated through it in turn.
+[[nodiscard]] std::vector<PhysicalHead> physical_heads(const std::vector<ToolInfo>& tools,
+                                                       bool heads_share_heater = false,
+                                                       bool tools_are_lanes = false);
+
+/// The index into @p heads of the head @p tool_index prints through, or -1.
+[[nodiscard]] int head_index_for_tool(const std::vector<PhysicalHead>& heads, int tool_index);
+
+/// Who a head is, for every surface that labels one: helix::head_identity()
+/// decides it and the helix::ui head_*_label() functions spell it, so no
+/// surface turns a tool or an extruder into a head's label on its own.
+struct HeadIdentity {
+    /// The head's G-code name, spelled like ToolInfo::name ("T1", "Left").
+    /// Empty where tool numbers name lanes: no G-code name selects the head
+    /// there, so it goes by its extruder ("E0", or its number).
+    std::string name;
+    /// The 0-based number the head is labeled by (its extruder's number where
+    /// the name is empty); -1 for no head.
+    int index = -1;
+    /// The G-code name of the tool the head stands for ("T7"), where tools are
+    /// lanes that several share a head; empty where the head is its own tool.
+    std::string lane_code;
+};
+
+/// Head @p head_index of @p heads (physical_heads() over @p tools) as a label
+/// names it. Where every tool is a head, the head is its representative tool,
+/// named and numbered as that tool. With @p tools_are_lanes T<n> loads the
+/// lane mapped T<n>, wherever it feeds, so no T number names a head, not even
+/// a klipper-toolchanger tool's: the head has no name, is numbered by its
+/// extruder ("extruder3" is 3; its place in @p heads where its extruder is
+/// not numbered), and the lane it stands for is lane_code.
+[[nodiscard]] HeadIdentity head_identity(const std::vector<ToolInfo>& tools,
+                                         const std::vector<PhysicalHead>& heads, int head_index,
+                                         int active_tool, bool tools_are_lanes);
 
 /// Tool topology sourced from an AMS backend: multiplexing systems (e.g. AFC)
 /// and tool changers both push it. When set, ToolState rebuilds its tool list
@@ -109,7 +166,19 @@ struct ToolTopology {
     /// rather than "nothing loaded". True where selecting a slot mounts a tool.
     bool allows_empty_carriage = false;
     std::vector<int> tool_to_slot;
-    int backend_index = 0; ///< Source backend in AmsState::backends_
+    /// The extruder each tool's slot feeds, indexed like tool_to_slot. Empty
+    /// where the backend does not say, which leaves the tool the extruder it
+    /// already had.
+    std::vector<std::string> tool_extruder;
+    /// Whether each tool's lane is the one seated in its head, mounted or
+    /// parked, indexed like tool_to_slot. Empty where the backend does not
+    /// say, which leaves no lane seated.
+    std::vector<bool> tool_seated;
+    /// Every tool is its own nozzle, all driven and heated through one extruder
+    /// (AmsBackend::heads_share_heater()).
+    bool heads_share_heater = false;
+    /// Tool numbers name lanes, not heads (AmsBackend::tool_numbers_name_lanes()).
+    bool tools_are_lanes = false;
 };
 
 /// Manages tool information for multi-tool printers (toolchangers, multi-extruder).
@@ -123,6 +192,9 @@ class ToolState {
 
     void init_subjects(bool register_xml = true);
     void deinit_subjects();
+    [[nodiscard]] bool subjects_initialized() const {
+        return subjects_initialized_;
+    }
 
     void init_tools(const helix::PrinterDiscovery& hardware);
 
@@ -144,10 +216,30 @@ class ToolState {
         return ams_topology_active_;
     }
 
+    /// A backend whose carriage can be empty and which owns no tool table
+    /// decides which head is mounted; -1 is an empty carriage. While set,
+    /// update_from_status() no longer derives the active tool from
+    /// toolhead.extruder or toolchanger.tool_number, which name the last head
+    /// used rather than a mounted one. An index naming no listed tool reads as
+    /// an empty carriage. Must be called from the LVGL/UI thread.
+    void set_backend_active_tool(int index);
+
+    /// Hand the active tool back to the status frame. A no-op when no backend
+    /// owns it. Must be called from the LVGL/UI thread.
+    void clear_backend_active_tool();
+
+    [[nodiscard]] bool backend_owns_active_tool() const {
+        return backend_owns_active_tool_;
+    }
+
     [[nodiscard]] const std::vector<ToolInfo>& tools() const {
         return tools_;
     }
     [[nodiscard]] const ToolInfo* active_tool() const;
+    /// The part fan named by the tool that prints through @p extruder, as the tool
+    /// reports it ("T1_part_fan" or a full object name). Empty unless the tools
+    /// carry part fans of their own, which takes two tools naming different fans.
+    [[nodiscard]] std::string own_part_fan_for_extruder(const std::string& extruder) const;
     [[nodiscard]] int active_tool_index() const {
         return active_tool_index_;
     }
@@ -176,9 +268,60 @@ class ToolState {
         return extruder_count() > 1;
     }
 
+    /// The printing ends behind the tool list (helix::physical_heads()). What
+    /// a surface that draws one control per head counts, where tool_count()
+    /// would draw one per filament lane on a hub-fed rig. Built once per tool
+    /// list: the reference stays valid until the list next changes.
+    [[nodiscard]] const std::vector<PhysicalHead>& physical_heads() const;
+
+    /// The physical heads that name an extruder, in physical_heads() order:
+    /// the ones a heater target can be aimed at. Heads sharing one heater
+    /// count once, through the head that reads it (head_reads_heater()), or
+    /// their lowest while none is mounted.
+    [[nodiscard]] std::vector<PhysicalHead> heated_heads() const;
+
+    /// helix::head_identity() of @p head, one of physical_heads() or
+    /// heated_heads(), against the current tools and active tool.
+    [[nodiscard]] HeadIdentity head_identity(const PhysicalHead& head) const;
+    /// head_identity() of the head @p tool_index prints through, or of the
+    /// head heating @p extruder_name (the first, where heads share a heater).
+    /// Where every tool is a head that is the tool itself, by name and index.
+    /// Index -1 for no such head.
+    [[nodiscard]] HeadIdentity head_identity_for_tool(int tool_index) const;
+    [[nodiscard]] HeadIdentity head_identity_for_extruder(const std::string& extruder_name) const;
+
+    /// Whether head @p head_index (into physical_heads()) shows its extruder's
+    /// temperature as its own: it names an extruder, and either its heater is
+    /// its own or it is the mounted head of a shared one. A docked nozzle on a
+    /// shared heater is cold whatever the heater reads.
+    [[nodiscard]] bool head_reads_heater(int head_index) const;
+
+    /// Whether the printer has several physical toolheads: a tool changer or
+    /// more than one hotend. AMS slots feeding one hotend do not count.
+    [[nodiscard]] bool has_multiple_toolheads() const {
+        return physical_heads().size() > 1;
+    }
+
     /// Returns "Nozzle" for single-tool, "Nozzle 1" for multi-tool (active tool),
     /// or the tool's configured Klipper name ("Nozzle Left") when it has one.
     [[nodiscard]] std::string nozzle_label() const;
+    /// nozzle_label() for @p tool_index's nozzle rather than the mounted one.
+    [[nodiscard]] std::string nozzle_label(int tool_index) const;
+
+    /// Whether a nozzle readout must say which nozzle it means: several
+    /// extruders, or several nozzles taking turns on one shared heater. False
+    /// for lanes feeding one hotend, where the loaded lane names no nozzle.
+    [[nodiscard]] bool names_mounted_nozzle() const;
+
+    /// The tools are separate nozzles sharing one extruder and heater.
+    [[nodiscard]] bool heads_share_heater() const {
+        return ams_topology_active_ && heads_share_heater_;
+    }
+
+    /// The tools are lanes a filament system maps, not heads.
+    [[nodiscard]] bool tools_are_lanes() const {
+        return ams_topology_active_ && tools_are_lanes_;
+    }
 
     /// Request a tool change, delegating to AMS backend or falling back to Tn gcode.
     /// Callbacks are invoked asynchronously from the API response.
@@ -187,6 +330,7 @@ class ToolState {
                              std::function<void(const std::string&)> on_error = nullptr);
 
     /// Returns tool name (e.g. "T0") for the given extruder name, or empty if not found.
+    /// Where the tools share one heater it is the mounted tool's, empty with none mounted.
     [[nodiscard]] std::string tool_name_for_extruder(const std::string& extruder_name) const;
 
     /// Returns the extruder name (e.g. "extruder1") tool @p tool_index heats, or
@@ -194,47 +338,9 @@ class ToolState {
     [[nodiscard]] std::string extruder_name_for_tool(int tool_index) const;
 
     /// Returns the tool's physical label (e.g. "Tool 1") for the given extruder
-    /// name, or empty if not found.
+    /// name, or empty if not found. Where the tools share one heater it is the
+    /// mounted tool's, empty with none mounted.
     [[nodiscard]] std::string display_label_for_extruder(const std::string& extruder_name) const;
-
-    /// Assign a Spoolman spool to a tool. Persists to local JSON + Moonraker DB.
-    void assign_spool(int tool_index, int spoolman_id, const std::string& spool_name = "",
-                      float remaining_g = -1, float total_g = -1);
-
-    /// Clear spool assignment for a tool
-    void clear_spool(int tool_index);
-
-    /// Get set of Spoolman spool IDs currently assigned to tools,
-    /// optionally excluding one tool index (e.g., the one being edited).
-    [[nodiscard]] std::set<int> assigned_spool_ids(int exclude_tool = -1) const;
-
-    /// Load persisted spool assignments (Moonraker DB → local JSON → empty)
-    void load_spool_assignments(IMoonrakerAPI* api);
-
-    /// Save all spool assignments (local JSON + Moonraker DB fire-and-forget)
-    void save_spool_assignments(IMoonrakerAPI* api);
-
-    /// Save spool assignments only if data has changed since last save
-    void save_spool_assignments_if_dirty(IMoonrakerAPI* api);
-
-    /// True after load_spool_assignments() has completed (success or fallback).
-    [[nodiscard]] bool spool_assignments_loaded() const {
-        return spool_assignments_loaded_;
-    }
-
-    /// Set the config directory for local JSON persistence (default: "config").
-    /// An explicit override wins over the value init_subjects() derives from
-    /// helix::get_user_config_dir(), so re-initialising subjects can't silently
-    /// move tool_spools.json back to the default location.
-    void set_config_dir(const std::string& dir) {
-        config_dir_ = dir;
-        config_dir_explicit_ = true;
-    }
-
-    /// Directory tool_spools.json is read from and written to.
-    [[nodiscard]] const std::string& get_config_dir() const {
-        return config_dir_;
-    }
 
     lv_subject_t* get_active_tool_subject() {
         return &active_tool_;
@@ -264,6 +370,17 @@ class ToolState {
     lv_subject_t* get_show_tool_badge_subject() {
         return &show_tool_badge_;
     }
+    /// names_mounted_nozzle() as a subject (1/0), written beside the badge: the
+    /// printers where a tool number appears at all.
+    lv_subject_t* get_names_mounted_nozzle_subject() {
+        return &names_mounted_nozzle_;
+    }
+    /// extruder_count() as a subject, published as "extruder_count": refreshed
+    /// whenever the head list is invalidated, so a control shown only on a
+    /// multi-nozzle printer follows the hardware rather than its attach-time value.
+    lv_subject_t* get_extruder_count_subject() {
+        return &extruder_count_;
+    }
 
     // ---- Per-tool offsets (helix::tool_offsets) -----------------------------
     //
@@ -292,7 +409,18 @@ class ToolState {
     /// update_from_status() drops it), and thereafter republishes only what
     /// CHANGED. Without this the selector would sit at "no value reported"
     /// until someone happened to move an offset.
-    void query_tool_offsets(IMoonrakerClient* client, const helix::PrinterDiscovery& hardware);
+    void query_tool_offsets(IMoonrakerClient* client, const helix::PrinterDiscovery& hardware,
+                            std::function<void()> on_applied = {});
+
+    /// The tool whose offsets @p tool_index prints with: itself where every
+    /// tool is a head, else the printer's own tool on the head its lane feeds
+    /// (lane T0 in extruder2 takes tool T2's). -1 for none. The offset
+    /// accessors below take this index; the save and set G-code number it.
+    [[nodiscard]] int offset_tool_for(int tool_index) const;
+
+    /// head_identity() of the head printer tool @p offset_tool (an
+    /// offset_tool_for() index) sits on. Index -1 for none.
+    [[nodiscard]] HeadIdentity head_identity_for_offset_tool(int offset_tool) const;
 
     /// Tools with at least one axis whose offset differs from what is
     /// persisted, lowest index first. Empty when nothing needs saving. Ask
@@ -330,11 +458,23 @@ class ToolState {
     /// save that failed.
     void mark_tool_offsets_saved(int tool_index);
 
-  private:
-    friend class ToolStateTestAccess;
+    /// Remembers every tool's offsets as they are now, for settle_run_offsets().
+    void snapshot_offsets_for_run();
 
+    /**
+     * @brief Marks saved the offsets a self-saving firmware run changed.
+     *
+     * A run's last offset can still be on its way in a status frame when the run's
+     * rpc answers, so this re-reads every tool's offsets first and marks saved, once
+     * they have landed, exactly the tools that differ from snapshot_offsets_for_run().
+     * An unsaved hand edit on another tool stays dirty.
+     */
+    void settle_run_offsets(IMoonrakerClient* client, const helix::PrinterDiscovery& hardware);
+
+  private:
     /// The X, Y or Z member of a subject trio.
-    static lv_subject_t* axis_member(Axis axis, lv_subject_t& x, lv_subject_t& y, lv_subject_t& z) {
+    static lv_subject_t* axis_member(Axis axis, helix::Subject& x, helix::Subject& y,
+                                     helix::Subject& z) {
         lv_subject_t* members[] = {&x, &y, &z};
         return members[axis_index(axis)];
     }
@@ -342,8 +482,24 @@ class ToolState {
     /// Whether init_tools() found a per-tool offset on any axis.
     [[nodiscard]] bool per_tool_offsets_supported() const;
 
+    /// Whether status frames update tools_' offsets on @p axis: an axis the UI
+    /// may edit, or one the firmware's own calibration stages for SAVE_CONFIG
+    /// (tool_offsets::firmware_stages_axis), which Save must see without an
+    /// edit control HelixScreen cannot send.
+    [[nodiscard]] bool follows_axis(Axis axis) const;
+    [[nodiscard]] bool follows_any_axis() const;
+
+    /// mark_tool_offsets_saved() for each tool whose offsets differ from the snapshot.
+    void mark_changed_since_snapshot_saved();
+
+    /// Offsets at snapshot_offsets_for_run(), indexed like object_tools().
+    std::vector<std::array<float, 3>> run_offset_baseline_;
+
     /// Recompute any_tool_offset_dirty from tools_.
     void refresh_any_tool_dirty();
+    /// Drop heads_cache_ after anything it derives from changed, and republish
+    /// extruder_count_ from the rebuilt list.
+    void invalidate_heads();
 
     ToolState() = default;
 
@@ -353,43 +509,50 @@ class ToolState {
     /// The offset model init_tools() resolved from the hardware, so the
     /// status path - which has no PrinterDiscovery - reads by direct lookup.
     helix::tool_offsets::OffsetReader offset_reader_;
+    /// Per axis, tool_offsets::firmware_stages_axis() as init_tools() found it.
+    std::array<bool, 3> firmware_staged_axes_{};
 
-    /// Expires the Moonraker-DB spool-assignment callbacks, which fire from the
-    /// WebSocket thread long after the request was issued. Declared after
+    /// Expires the tool-offset query callbacks, which fire from the WebSocket
+    /// thread long after the request was issued. Declared after
     /// `subjects_` so reverse-order member destruction invalidates it before the
     /// subjects it protects; also invalidated by deinit_subjects() (#1165, #1146).
     helix::AsyncLifetimeGuard async_lifetime_;
-    lv_subject_t active_tool_{};
-    lv_subject_t tool_count_{};
-    lv_subject_t tools_version_{};
+    helix::Subject active_tool_{};
+    helix::Subject tool_count_{};
+    helix::Subject tools_version_{};
 
     // Tool badge subjects for nozzle_icon component (XML-bound).
     // Updated automatically by update_from_status() and init_tools().
-    lv_subject_t tool_badge_text_{};
+    helix::Subject tool_badge_text_{};
     char tool_badge_text_buf_[16] = {};
-    lv_subject_t show_tool_badge_{};
+    helix::Subject show_tool_badge_{};
+    helix::Subject names_mounted_nozzle_{};
+    helix::Subject extruder_count_{};
 
     // Per-tool offsets (helix::tool_offsets). Only a tool changer has any; on
     // every other printer the *_supported trio stays 0 and the aggregate is
     // never published. Individual members rather than arrays because
     // INIT_SUBJECT_INT derives the XML name from the member name.
-    lv_subject_t per_tool_x_supported_{};
-    lv_subject_t per_tool_y_supported_{};
-    lv_subject_t per_tool_z_supported_{};
-    lv_subject_t any_tool_offset_dirty_{};
+    helix::Subject per_tool_x_supported_{};
+    helix::Subject per_tool_y_supported_{};
+    helix::Subject per_tool_z_supported_{};
+    helix::Subject any_tool_offset_dirty_{};
 
     std::vector<ToolInfo> tools_;
+    /// The tools init_tools() enumerated: the printer's own, one per head. The
+    /// same as tools_ until a filament system's lanes replace that list; then
+    /// `tool T<n>` status objects and per-tool offsets keep describing these.
+    std::vector<ToolInfo> head_tools_;
+    /// head_tools_ where tools are lanes, else tools_: what the printer's
+    /// `tool T<n>` objects and per-tool offsets describe.
+    std::vector<ToolInfo>& object_tools();
+    const std::vector<ToolInfo>& object_tools() const;
+    /// physical_heads() of tools_, built on first ask after the list changes.
+    mutable std::optional<std::vector<PhysicalHead>> heads_cache_;
+    /// The extruder heaters init_tools() found, sorted: the names a backend's
+    /// per-tool extruder must be one of to be taken as a Klipper extruder.
+    std::vector<std::string> discovered_extruders_;
     int active_tool_index_ = 0;
-    std::string config_dir_ = "config";     ///< Directory for local JSON persistence
-    bool config_dir_explicit_ = false;      ///< set_config_dir() pinned it; don't re-derive
-    bool spool_dirty_ = false;              ///< True when spool data changed since last save
-    bool spool_assignments_loaded_ = false; ///< True after load_spool_assignments() completes
-    /// The printer a Moonraker spool load is in flight for; empty when none is.
-    std::string spool_load_printer_;
-    /// The active printer's local set came from a single-printer file, which holds whichever
-    /// printer saved last, so it must not seed this printer's DB. Cleared by a successful DB
-    /// load.
-    bool spool_set_adopted_ = false;
 
     // AMS topology override (set by AMS backends that multiplex tools, e.g. AFC).
     // When ams_topology_active_ is true, tools_ is sourced from the backend's
@@ -397,21 +560,26 @@ class ToolState {
     bool ams_topology_active_ = false;
     int ams_topology_tool_count_ = 0;
     std::vector<int> ams_topology_tool_to_slot_;
+    std::vector<std::string> ams_topology_tool_extruder_;
+    bool heads_share_heater_ = false;
+    bool tools_are_lanes_ = false;
 
-    /// Save spool assignments to local JSON file
-    void save_spool_json() const;
+    // Set by set_backend_active_tool(): the backend, not the status frame,
+    // says which head is mounted.
+    bool backend_owns_active_tool_ = false;
 
-    /// Load spool assignments from local JSON file. Returns true on success.
-    bool load_spool_json();
+    // klipper-toolchanger reports the mounted tool as toolchanger.tool_number,
+    // -1 for an empty carriage, while toolhead.extruder keeps naming the last
+    // extruder used. Set by init_tools() for a printer with a [toolchanger].
+    bool toolchanger_reports_mount_ = false;
 
-    /// Drop @p printer_id's set from the spool file.
-    void forget_printer_spools(const std::string& printer_id) const;
+    // klipper-toolchanger's number for each tool, by index (-1: unnumbered).
+    // Empty where Klipper gave no numbers; tool_number is then the position.
+    std::vector<int> tool_numbers_;
 
-    /// Build JSON representation of current spool assignments
-    [[nodiscard]] nlohmann::json spool_assignments_to_json() const;
-
-    /// Apply spool assignments from JSON
-    void apply_spool_assignments(const nlohmann::json& data);
+    /// The tool index toolchanger.tool_number names, or -1 for none: an empty
+    /// carriage, or a number no listed tool carries.
+    [[nodiscard]] int index_for_tool_number(int number) const;
 };
 
 } // namespace helix

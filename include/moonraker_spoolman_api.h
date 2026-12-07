@@ -5,12 +5,13 @@
  * @file moonraker_spoolman_api.h
  * @brief Spoolman filament tracking operations via Moonraker proxy
  *
- * Extracted from MoonrakerAPI to encapsulate all Spoolman-related functionality
+ * A MoonrakerAPI sub-API that encapsulates all Spoolman-related functionality
  * in a dedicated class. Uses MoonrakerClient for JSON-RPC transport.
  */
 
 #pragma once
 
+#include "helix_shared_callback.h"
 #include "i_moonraker_sub_apis.h"
 #include "moonraker_error.h"
 #include "spoolman_types.h"
@@ -38,11 +39,32 @@ namespace helix::spoolman_detail {
  */
 SpoolInfo parse_spool_info(const nlohmann::json& spool_json);
 
+/// Spoolman stores every extra value as a JSON-encoded string: "0.042" for a
+/// float field, "\"0.042\"" for a text one. The number either way, or nullopt
+/// when the key is absent or holds no number.
+std::optional<double> parse_extra_number(const nlohmann::json& extra, const std::string& key);
+
+/// The usable OrcaSlicer preset id in @p extra's kSpoolmanOrcaIdExtraKey, or
+/// empty. Only a JSON-encoded string counts: a number (Spoolman's own numeric
+/// filament id is no Orca preset), an empty or malformed value and a `GF` code
+/// are each refused, with one debug line per distinct refused value.
+std::string parse_extra_orca_filament_id(const nlohmann::json& extra);
+
+/// @p value encoded for an extra field of @p field_type, the inverse of
+/// parse_extra_number(): a text field gets a quoted string, every other type
+/// the bare number.
+std::string encode_extra_number(const std::string& field_type, double value);
+
 /**
  * @brief Parse one SpoolmanDB filament, or nullopt for an entry that is not an
  * object or carries no id. Never throws.
  */
 std::optional<ExternalFilament> parse_external_filament(const nlohmann::json& filament_json);
+
+/// The currency code in Spoolman's `/v1/setting/currency` reply. The setting's
+/// `value` is itself JSON, a quoted string such as "\"EUR\"". Empty when the
+/// reply carries no usable code.
+std::string parse_spoolman_currency(const nlohmann::json& setting);
 } // namespace helix::spoolman_detail
 
 /**
@@ -57,10 +79,10 @@ std::optional<ExternalFilament> parse_external_filament(const nlohmann::json& fi
  *       [](const auto& spools) { ... },
  *       [](const auto& err) { ... });
  */
-class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
+class MoonrakerSpoolmanAPI : public helix::ISpoolmanAPI {
   public:
-    using SuccessCallback = std::function<void()>;
-    using ErrorCallback = std::function<void(const MoonrakerError&)>;
+    using SuccessCallback = helix::SharedCallback<void()>;
+    using ErrorCallback = helix::SharedCallback<void(const MoonrakerError&)>;
 
     /**
      * @brief Constructor
@@ -70,9 +92,7 @@ class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
     explicit MoonrakerSpoolmanAPI(helix::IMoonrakerClient& client);
     virtual ~MoonrakerSpoolmanAPI() = default;
 
-    // ========================================================================
     // Spoolman Status & Spool Operations
-    // ========================================================================
 
     /**
      * @brief Get Spoolman connection status
@@ -123,9 +143,7 @@ class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
                             std::function<void(const std::vector<FilamentUsageRecord>&)> on_success,
                             ErrorCallback on_error) override;
 
-    // ========================================================================
     // Spool Update Operations
-    // ========================================================================
 
     /**
      * @brief Update a spool's remaining weight in Spoolman
@@ -176,9 +194,18 @@ class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
                                         SuccessCallback on_success,
                                         ErrorCallback on_error) override;
 
-    // ========================================================================
+    void set_spoolman_filament_extra_number(int filament_id, const std::string& key,
+                                            const std::string& display_name, double value,
+                                            SuccessCallback on_success,
+                                            ErrorCallback on_error) override;
+
     // Vendor & Filament Operations
-    // ========================================================================
+
+    /**
+     * @brief Get the currency code Spoolman's prices are in (e.g. "EUR")
+     */
+    void get_spoolman_currency(std::function<void(const std::string& currency)> on_success,
+                               ErrorCallback on_error) override;
 
     /**
      * @brief Get list of vendors from Spoolman
@@ -198,9 +225,7 @@ class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
     void get_spoolman_filaments(int vendor_id, helix::FilamentListCallback on_success,
                                 ErrorCallback on_error) override;
 
-    // ========================================================================
     // CRUD Operations
-    // ========================================================================
 
     /**
      * @brief Create a new vendor in Spoolman
@@ -244,6 +269,16 @@ class MoonrakerSpoolmanAPI : public ISpoolmanAPI {
     void search_spoolman_external_filaments(const std::string& query, int limit,
                                             helix::ExternalFilamentListCallback on_success,
                                             ErrorCallback on_error) override;
+
+    void get_spoolman_version(std::function<void(const std::string& version)> on_success,
+                              ErrorCallback on_error) override;
+    void find_spoolman_spool_by_tag(const std::string& uid, bool allow_archived,
+                                    std::function<void(std::optional<int>)> on_success,
+                                    ErrorCallback on_error) override;
+    void link_spoolman_spool_tag(int spool_id, const std::string& uid, SuccessCallback on_success,
+                                 ErrorCallback on_error) override;
+    void unlink_spoolman_spool_tag(int spool_id, const std::string& uid, SuccessCallback on_success,
+                                   ErrorCallback on_error) override;
 
   protected:
     helix::IMoonrakerClient& client_;

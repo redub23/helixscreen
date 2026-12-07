@@ -3,8 +3,12 @@
 
 #pragma once
 
+#include "ams_drying_types.h"
+#include "ams_type.h"
 #include "filament_database.h"
+#include "filament_variants.h"
 #include "klipper_extruder_naming.h"
+#include "spool_remaining_format.h"
 #include "translation_loader.h"
 
 #include <algorithm>
@@ -36,114 +40,181 @@
 namespace helix {
 
 /// Default color for slots without filament info (medium gray)
-constexpr uint32_t AMS_DEFAULT_SLOT_COLOR = 0x808080;
+constexpr uint32_t kAmsDefaultSlotColor = 0x808080;
+
+/// The paint AmsState::current_color holds while no filament color is known.
+inline constexpr uint32_t kNoFilamentPaint = 0x505050;
+
+/// Units the AMS UI addresses. The overview's path canvas draws this many and
+/// AmsState allocates this many sets of per-unit subjects, so a unit the path
+/// shows always has a badge to bind; both caps derive from this one constant.
+constexpr int kAmsMaxUnits = 16;
+
+/// Slots the AMS UI binds per backend: AmsState's per-slot subjects, the path
+/// canvas, the endless-spool arrows and the slot grids all derive their caps
+/// from this one constant. AFC and Happy Hare report every lane they find, so
+/// a many-unit rig is ordinary hardware; 64 is sixteen four-lane units. A slot
+/// past it keeps working in the backend and shows unbound in the UI.
+constexpr int kAmsMaxSlots = 64;
+
+/// unload_filament() slot meaning "clear the toolhead and retract no lane":
+/// cut and withdraw what the extruder holds, for filament no lane can be named
+/// for. Only a backend that asks an UnloadLaneQuestion accepts it.
+inline constexpr int kClearToolheadSlot = -3;
 
 /**
- * @brief Type of AMS system detected
- *
- * Supports both filament-switching systems (MMU/AMS) and physical tool changers.
- * Tool changers differ in that each "slot" is a complete toolhead with its own
- * extruder, rather than a filament path to a shared toolhead.
+ * @brief What the user must answer before a slotless toolhead unload, when the
+ *        backend cannot name the lane in the toolhead itself.
  */
-enum class AmsType {
-    NONE = 0,         ///< No AMS detected
-    HAPPY_HARE = 1,   ///< Happy Hare MMU (mmu object in Moonraker)
-    AFC = 2,          ///< AFC-Klipper-Add-On (afc object, lane_data database)
-    ACE = 3,          ///< AnyCubic ACE Pro (ValgACE/BunnyACE/DuckACE Klipper drivers)
-    TOOL_CHANGER = 4, ///< Physical tool changer (viesturz/klipper-toolchanger)
-    AD5X_IFS = 5,     ///< FlashForge AD5X IFS (Intelligent Filament Switching)
-    CFS = 6,          ///< Creality Filament System (K2 series, RS-485)
-    SNAPMAKER = 7,    ///< Snapmaker U1 SnapSwap toolchanger
-    QIDI_BOX =
-        8, ///< QIDI Box filament changer (PLUS4, Q2, MAX4 — hub AMS, 4 slots chainable to 16)
-    OPENAMS = 9 ///< klipper_openams through its own versioned oams_manager API
+struct UnloadLaneQuestion {
+    /// 0-based lanes to offer, alongside an extruder-only clear
+    /// (kClearToolheadSlot) and a cancel.
+    std::vector<int> lanes;
+    /// No lane to offer: ask to confirm the extruder-only clear.
+    bool confirm_clear_toolhead = false;
+    /// Why the clear is the only answer, shown in its confirmation in place
+    /// of the default explanation; empty for the default.
+    std::string reason;
+
+    [[nodiscard]] bool asks() const {
+        return !lanes.empty() || confirm_clear_toolhead;
+    }
 };
+
+/// Which rows of its own a filament system adds to the buffer status modal,
+/// beside the generic reading (BufferReading) every buffer has.
+enum class AmsBufferRows : int {
+    None = 0,       ///< No rows of its own
+    SyncDrive = 1,  ///< System level: spool motor, gear sync, flow rate
+    UnitBuffer = 2, ///< Per unit: what the buffer is doing, distance to fault
+};
+
+/**
+ * @brief What generic code needs to know about one AmsType, without naming it
+ *
+ * One row per type in kAmsTypeTraits. A new filament system adds its row and
+ * every name, persisted key and capability below follows from it.
+ */
+struct AmsTypeTraits {
+    AmsType type;
+    /// Short display name: "AFC", "Happy Hare".
+    const char* name;
+    /// Full product wording, for the setup wizard: "AFC (Armored Turtle)".
+    const char* product_name;
+    /// The type's name in the telemetry hardware profile (`ams.type`). A
+    /// published schema the telemetry dashboard groups by: never rename one.
+    const char* telemetry_slug;
+    /// The system's name in the hardware inventory (hardware/inventory), so the
+    /// hardware validator can warn when the system disappears. Persisted in
+    /// users' settings: never rename one. Empty for no entry.
+    const char* expected_hardware;
+    AmsBufferRows buffer_rows;
+    /// The clog meter's name for this system's buffer fault counter; nullptr
+    /// for the generic wording. Translated at the point of use.
+    const char* buffer_fault_label;
+    /// The system counts its lanes from 0 in its own tools, so the screen does
+    /// too until the user picks a numbering for the printer.
+    bool lanes_count_from_zero = false;
+    /// The system can engage a bypass when the user overrides a firmware "no".
+    /// False where every filament path is its own or the box has no bypass, so
+    /// enable_bypass() always refuses and the override is not offered.
+    bool bypass_overridable = true;
+};
+
+// i18n: do not translate - the names below are product names
+inline constexpr AmsTypeTraits kAmsTypeTraits[] = {
+    {AmsType::NONE, "None", "", "unknown", "", AmsBufferRows::None, nullptr},
+    {AmsType::HAPPY_HARE, "Happy Hare", "Happy Hare MMU", "happy_hare", "mmu",
+     AmsBufferRows::SyncDrive, nullptr, true},
+    {AmsType::AFC, "AFC", "AFC (Armored Turtle)", "afc", "AFC", AmsBufferRows::UnitBuffer,
+     TR_NOOP("AFC buffer"), true},
+    {AmsType::ACE, "ACE", "ACE", "ace", "ace", AmsBufferRows::None, nullptr},
+    {AmsType::TOOL_CHANGER, "Tool Changer", "Tool Changer", "tool_changer", "toolchanger",
+     AmsBufferRows::None, nullptr, false, false},
+    {AmsType::AD5X_IFS, "AD5X IFS", "FlashForge IFS", "ifs", "ifs", AmsBufferRows::None, nullptr},
+    {AmsType::CFS, "CFS", "Creality CFS", "cfs", "cfs", AmsBufferRows::None, nullptr},
+    {AmsType::SNAPMAKER, "Snapmaker", "Snapmaker SnapSwap", "snapmaker", "snapmaker",
+     AmsBufferRows::None, nullptr, false, false},
+    {AmsType::QIDI_BOX, "QIDI Box", "QIDI Box", "qidi_box", "qidi_box", AmsBufferRows::None,
+     nullptr, false, false},
+    {AmsType::OPENAMS, "OpenAMS", "OpenAMS", "openams", "openams", AmsBufferRows::None, nullptr,
+     false, false},
+    {AmsType::INDX, "INDX", "INDX", "indx", "indx", AmsBufferRows::None, nullptr, false, false},
+    // Not a product: the producer names itself in lane_status.producer.name, which
+    // replaces this name on screen once the first status arrives.
+    {AmsType::LANE_STATUS, "Lane Status", "Lane Status Surface", "lane_status", "lane_status",
+     AmsBufferRows::None, nullptr, false, false},
+};
+
+/// The row for @p type; the NONE row for a value with none.
+inline const AmsTypeTraits& ams_type_traits(AmsType type) {
+    for (const auto& row : kAmsTypeTraits) {
+        if (row.type == type) {
+            return row;
+        }
+    }
+    return kAmsTypeTraits[0];
+}
 
 /**
  * @brief Get string name for AMS type
  * @param type The AMS type enum value
- * @return Human-readable string for the type
+ * @return Human-readable string for the type; "None" for no system
  */
 inline const char* ams_type_to_string(AmsType type) {
-    switch (type) {
-    case AmsType::HAPPY_HARE:
-        return "Happy Hare";
-    case AmsType::AFC:
-        return "AFC";
-    case AmsType::ACE:
-        return "ACE";
-    case AmsType::TOOL_CHANGER:
-        return "Tool Changer";
-    case AmsType::AD5X_IFS:
-        return "AD5X IFS";
-    case AmsType::CFS:
-        return "CFS";
-    case AmsType::SNAPMAKER:
-        return "Snapmaker";
-    case AmsType::QIDI_BOX:
-        return "QIDI Box"; // i18n: do not translate - product name
-    case AmsType::OPENAMS:
-        return "OpenAMS"; // i18n: do not translate - product name
-    default:
-        return "None";
-    }
+    return ams_type_traits(type).name;
 }
 
 /**
- * @brief Parse AMS type from string (for Moonraker responses)
- * @param str String to parse (case-insensitive)
- * @return Matching AmsType or NONE if not recognized
+ * @brief The type's name in the telemetry hardware profile (`ams.type`)
+ *
+ * "unknown" when there is no filament system.
  */
-inline AmsType ams_type_from_string(std::string_view str) {
-    // Simple comparison - backends will use their own detection
-    if (str == "mmu" || str == "happy_hare" || str == "Happy Hare") {
-        return AmsType::HAPPY_HARE;
+inline const char* ams_type_telemetry_slug(AmsType type) {
+    return ams_type_traits(type).telemetry_slug;
+}
+
+/**
+ * @brief The filament system a hardware inventory entry stands for
+ *
+ * Inventory entries naming a filament system are must-be-present: the
+ * validator warns when that system is not detected, and a preset merge must
+ * never add one.
+ *
+ * @return The type whose expected_hardware is @p name exactly, else NONE
+ */
+inline AmsType ams_type_for_expected_hardware(std::string_view name) {
+    if (name.empty()) {
+        return AmsType::NONE;
     }
-    if (str == "afc" || str == "AFC") {
-        return AmsType::AFC;
-    }
-    if (str == "valgace" || str == "ValgACE" || str == "bunnyace" || str == "BunnyACE" ||
-        str == "duckace" || str == "DuckACE" || str == "ace" || str == "ACE Pro") {
-        return AmsType::ACE;
-    }
-    if (str == "toolchanger" || str == "tool_changer" || str == "Tool Changer") {
-        return AmsType::TOOL_CHANGER;
-    }
-    if (str == "ad5x_ifs" || str == "ad5x ifs" || str == "ad5x" || str == "ifs") {
-        return AmsType::AD5X_IFS;
-    }
-    if (str == "cfs" || str == "CFS" || str == "box") {
-        return AmsType::CFS;
-    }
-    if (str == "snapmaker" || str == "Snapmaker" || str == "snapswap" || str == "SnapSwap") {
-        return AmsType::SNAPMAKER;
-    }
-    // QIDI Box: QIDI's 4-slot hub-style filament changer (PLUS4 / Q2 / MAX4).
-    // Note: the bare "box" alias is already claimed by CFS above, so QIDI Box
-    // requires the explicit "qidi_box" / "QIDI Box" spelling.
-    if (str == "qidi_box" || str == "QIDI Box" || str == "qidibox") {
-        return AmsType::QIDI_BOX;
-    }
-    if (str == "openams" || str == "OpenAMS" || str == "oams_manager") {
-        return AmsType::OPENAMS;
+    for (const auto& row : kAmsTypeTraits) {
+        if (name == row.expected_hardware) {
+            return row.type;
+        }
     }
     return AmsType::NONE;
 }
 
 /**
+ * @brief Parse AMS type from string (for Moonraker responses)
+ * @param str String to parse (exact spelling; see each row's name_aliases)
+ * @return Matching AmsType or NONE if not recognized
+ */
+AmsType ams_type_from_string(std::string_view str);
+
+/**
  * @brief Check if AMS type is a physical tool changer
  *
  * Tool changers have fundamentally different behavior than filament systems:
- * - Each "slot" is a complete toolhead with its own extruder
+ * - Each "slot" is a tool with its own nozzle and filament (its own extruder,
+ *   except on INDX, where every docked nozzle shares the head's one extruder)
  * - Path topology is PARALLEL (not converging to a single nozzle)
  * - "Loading" means mounting the tool, not feeding filament
  *
  * @param type The AMS type to check
  * @return true if this is a physical tool changer
  */
-inline bool is_tool_changer(AmsType type) {
-    return type == AmsType::TOOL_CHANGER || type == AmsType::SNAPMAKER;
-}
+bool is_tool_changer(AmsType type);
 
 /**
  * @brief Check if AMS type is a filament-switching system
@@ -155,11 +226,7 @@ inline bool is_tool_changer(AmsType type) {
  * @param type The AMS type to check
  * @return true if this is a filament-switching system
  */
-inline bool is_filament_system(AmsType type) {
-    return type == AmsType::HAPPY_HARE || type == AmsType::AFC || type == AmsType::ACE ||
-           type == AmsType::AD5X_IFS || type == AmsType::CFS || type == AmsType::SNAPMAKER ||
-           type == AmsType::QIDI_BOX || type == AmsType::OPENAMS;
-}
+bool is_filament_system(AmsType type);
 
 /**
  * @brief Slot/Lane status
@@ -312,13 +379,23 @@ enum class AmsAction {
 };
 
 /**
+ * @brief Does @p action keep the system from taking a new operation?
+ *
+ * Everything but IDLE and ERROR: an operation in flight, a sensor check, or a
+ * pause waiting on the user.
+ */
+inline bool ams_action_holds_system(AmsAction action) {
+    return action != AmsAction::IDLE && action != AmsAction::ERROR;
+}
+
+/**
  * @brief Is the system doing anything at all right now?
  *
  * The "something is happening to this slot" question - the slot pulse asks it,
  * and it is deliberately backend-independent: every backend reports these the
  * same way, and a pulse on a slot that turns out not to move is harmless.
  *
- * NOT the same question as AmsBackend::action_tracks_step_operation(), which
+ * NOT the same question as IStepOperation::action_tracks_step_operation(), which
  * asks what the STEP BAR should follow and genuinely differs per backend. This
  * one is the superset.
  */
@@ -338,11 +415,36 @@ inline bool ams_action_is_busy(AmsAction action) {
 }
 
 /**
+ * @brief What a cancel offered now would reach, for the surfaces that offer one.
+ *
+ * Running: an operation is under way (ams_action_is_busy()); the sidebar shows
+ * Cancel in place of its action buttons. Standing: an operation is left
+ * standing (ERROR, PAUSED, RESETTING, CHECKING) or runs where the action does
+ * not show it (AmsSystemInfo::hidden_operation), which cancel() still acts on;
+ * Device Operations' Abort stays offered for it. None: nothing is in flight,
+ * where cancel() sends nothing, or the backend's cancel cannot reach what runs
+ * (AmsBackend::can_cancel_operation()).
+ */
+enum class AmsCancelReach { None, Running, Standing };
+
+inline AmsCancelReach ams_cancel_reach(AmsAction action, bool backend_can_cancel,
+                                       bool hidden_operation) {
+    if (!backend_can_cancel) {
+        return AmsCancelReach::None;
+    }
+    if (ams_action_is_busy(action)) {
+        return AmsCancelReach::Running;
+    }
+    return action != AmsAction::IDLE || hidden_operation ? AmsCancelReach::Standing
+                                                         : AmsCancelReach::None;
+}
+
+/**
  * @brief The filament-system step vocabulary: heat, feed, purge, cut, tip, retract.
  *
- * The default answer to AmsBackend::action_tracks_step_operation(). Lives here
- * so the one caller that has no backend to ask still gets the same rule rather
- * than a fourth copy of the list.
+ * The default answer to IStepOperation::action_tracks_step_operation(). Lives
+ * here so a caller with no backend to ask, or a backend without the capability,
+ * gets the same rule.
  *
  * SELECTING is deliberately absent: a filament system passes through it on the
  * way to a slot, and the step bar is already tracking the load that follows.
@@ -567,23 +669,6 @@ inline const char* tip_method_to_string(TipMethod method) {
     return "Unknown";
 }
 
-/**
- * @brief Get user-friendly step label for tip handling
- * @param method The tip method enum value
- * @return Untranslated English key; the display site passes it through lv_tr()
- */
-inline const char* tip_method_step_label(TipMethod method) {
-    switch (method) {
-    case TipMethod::CUT:
-        return TR_NOOP("Cut & retract");
-    case TipMethod::TIP_FORM:
-        return TR_NOOP("Form tip & retract");
-    case TipMethod::NONE:
-    default:
-        return TR_NOOP("Retract");
-    }
-}
-
 // ============================================================================
 // Filament Path Visualization Types
 // ============================================================================
@@ -659,6 +744,17 @@ inline const char* path_topology_to_string(PathTopology topology) {
 }
 
 /**
+ * @brief How the spool last inserted in a lane was identified, on a lane whose
+ *        tag reader answers a moment after presence rises.
+ */
+enum class InsertIdentity : uint8_t {
+    NotRead, ///< No insert under judgement: no reader, or the insert was dropped
+    Pending, ///< Presence rose; the reader has not answered yet
+    FromTag, ///< The reader named the spool
+    NoTag,   ///< The reader found no tag, or never answered in time
+};
+
+/**
  * @brief Unified path segments (AFC-inspired naming)
  *
  * Both Happy Hare and AFC map to these same logical segments. The path
@@ -687,7 +783,7 @@ enum class PathSegment {
 };
 
 /// Number of path segments for iteration (NONE through NOZZLE)
-constexpr int PATH_SEGMENT_COUNT = 8;
+constexpr int kPathSegmentCount = 8;
 
 /**
  * @brief Get string name for path segment
@@ -788,9 +884,15 @@ inline PathSegment path_segment_from_afc_sensors(bool prep_sensor, bool hub_sens
  * AFC populates from per-lane status; Happy Hare maps system-level
  * errors to the active gate.
  */
+/// A lane's own sensors, where a lane fault can be placed: the entry (prep) sensor, and the
+/// load sensor between it and the hub.
+enum class LaneSensor { NONE, PREP, LOAD };
+
 struct SlotError {
     std::string message;                                     ///< Human-readable error description
     enum Severity { INFO, WARNING, ERROR } severity = ERROR; ///< Error severity level
+    /// The lane sensor the fault is at, where the firmware says (faultpath::lane_sensor_at).
+    LaneSensor sensor = LaneSensor::NONE;
 };
 
 /**
@@ -829,6 +931,23 @@ struct AmsAlert {
     int slot_index = -1; ///< For SLOT level (-1 = N/A)
 };
 
+/// The physical shape of a filament buffer, translated by the backend from its
+/// firmware's own words (AFC's name its motor's response: afc::buffer_motion()).
+enum class BufferMotion : int {
+    Unknown = 0,    ///< Not reported, or a state with no direction (idle, neutral)
+    Compressed = 1, ///< Filament arrives faster than the toolhead uses it
+    Expanded = 2,   ///< The toolhead pulls filament faster than it arrives
+};
+
+/// What a spool motor (Happy Hare's eSpooler) is doing, translated by the
+/// backend from its firmware's own vocabulary.
+enum class SpoolMotorAction : int {
+    None = 0,      ///< Not reported, or idle
+    Rewinding = 1, ///< Winding filament back onto the spool
+    Assisting = 2, ///< Turning the spool to ease the feed
+    Other = 3,     ///< A state with no wording of its own: AmsSystemInfo::espooler_state
+};
+
 /**
  * @brief Buffer health data for AFC buffer fault detection
  *
@@ -840,7 +959,10 @@ struct BufferHealth {
     bool fault_detection_enabled = false; ///< Whether buffer fault detection is active
     float distance_to_fault = -1.0f;      ///< Distance to fault in mm (-1 = not tracking/null)
     float error_sensitivity = 0.0f;       ///< AFC sensitivity (1-10), 0 = not reported
-    std::string state;                    ///< Buffer state (e.g., "Advancing", "Trailing")
+    /// The firmware's own word for the buffer's state, shown verbatim when
+    /// motion has no meaning for it.
+    std::string state;
+    BufferMotion motion = BufferMotion::Unknown; ///< state, translated by the backend
 
     /// Lane the buffer is currently regulating. AFC only names one while the
     /// buffer is enabled AND a lane is loaded; empty otherwise (AFC v1.2.0+).
@@ -889,13 +1011,24 @@ struct BufferHealth {
     /// meter exactly then.
     bool fps_reported = false;
 
+    /// The sensor has one spring and measures compression only: 0 is no
+    /// pressure, 1 is fully compressed, and a reading below the set point is
+    /// less compression rather than tension. Such a sensor is shown as a
+    /// one-sided gauge, never through fps_to_bias()'s two-ended scale.
+    bool compression_only = false;
+
+    /// Filament is loaded on the lane this sensor serves. A compression-only
+    /// sensor near zero only means the feed is not engaging while there is
+    /// filament to feed.
+    bool filament_loaded = false;
+
     /// Whether this buffer publishes a proportional pressure reading at all.
     /// False for the switched TurtleNeck every BoxTurtle ships with.
     [[nodiscard]] bool has_fps() const {
         return fps_reported && fps_set_point > 0.0f;
     }
 
-    /// Map a filament-pressure reading onto the -1..+1 sync-feedback bias
+    /// Map a two-ended filament-pressure reading onto the -1..+1 sync-feedback bias
     /// Happy Hare publishes directly, so one bias feeds every buffer surface.
     ///
     /// Sign follows the existing convention: negative is tension (filament
@@ -960,6 +1093,46 @@ struct BufferHealth {
     }
 };
 
+namespace printer {
+
+/**
+ * @brief What a zone or a slot is doing, from the firmware's per-gate drying states.
+ *
+ * `Queued` is its own answer rather than a shade of `Active`: a backend that caps
+ * simultaneous heaters leaves later zones waiting, and a waiting zone shown as idle reads
+ * as a control that did nothing. `Cancelled` and `Complete` likewise differ - one answers
+ * "someone stopped it", the other "it finished".
+ */
+enum class ZoneDryingState : int {
+    Idle = 0,     ///< Not part of any cycle
+    Queued = 1,   ///< In the cycle, waiting for a concurrency slot
+    Active = 2,   ///< Heater on now
+    Complete = 3, ///< Ran to the end
+    Cancelled = 4 ///< Stopped before finishing
+};
+
+} // namespace printer
+
+/// Filament a unit moves along a lane on its own, with no load or unload of the toolhead
+/// running: staging fed from the spool toward the hub, or an eject or rewind back to it.
+enum class LaneMotion : uint8_t {
+    None = 0,
+    TowardHub = 1,  ///< fed from the spool toward the hub inlet
+    TowardUnit = 2, ///< drawn back from the hub toward the spool
+};
+
+/// What a backend reads a lane's own drive doing from its own signals: an ACE slot feeding or
+/// rewinding, an AFC lane motor staging a spool or ejecting it, a Happy Hare gate preloading.
+enum class LaneDrive : uint8_t { Idle, Feeding, Retracting };
+
+/// The one rule from a lane's drive to the motion the path shows: a drive moves filament along
+/// a lane only where the lane holds some, so a unit exercising an empty slot moves no lane.
+[[nodiscard]] inline LaneMotion lane_motion_for(LaneDrive drive, bool holds_filament) {
+    if (!holds_filament || drive == LaneDrive::Idle)
+        return LaneMotion::None;
+    return drive == LaneDrive::Feeding ? LaneMotion::TowardHub : LaneMotion::TowardUnit;
+}
+
 /**
  * @brief Information about a single slot/lane
  *
@@ -970,14 +1143,24 @@ struct SlotInfo {
     int slot_index = -1;   ///< Slot/lane number (0-based within unit)
     int global_index = -1; ///< Global index across all units
     SlotStatus status = SlotStatus::UNKNOWN;
+    /// Filament the unit is moving along this lane on its own (LaneMotion), whatever the
+    /// toolhead is doing. Sensors still say how far the lane is filled.
+    LaneMotion motion = LaneMotion::None;
 
     // Filament information
-    std::string color_name;                      ///< Named color (e.g., "Red", "Blue")
-    uint32_t color_rgb = AMS_DEFAULT_SLOT_COLOR; ///< RGB color for UI (0xRRGGBB)
-    std::string multi_color_hexes;               ///< Comma-separated hex codes for multi-color
-                                                 ///< (e.g., "#D4AF37,#C0C0C0,#B87333")
-    std::string material;                        ///< Material type (e.g., "PLA", "PETG", "ABS")
-    std::string brand;                           ///< Brand name (e.g., "Polymaker", "eSUN")
+    std::string color_name;                    ///< Named color (e.g., "Red", "Blue")
+    uint32_t color_rgb = kAmsDefaultSlotColor; ///< RGB color for UI (0xRRGGBB)
+    std::string multi_color_hexes;             ///< Comma-separated hex codes for multi-color
+                                               ///< (e.g., "#D4AF37,#C0C0C0,#B87333"); the lane
+                                               ///< record's `colors`. Empty for one color
+    /// How the multi-color list runs: "gradient" or "coaxial"
+    /// (filament_color_mode.h); empty while the slot is one color.
+    std::string color_mode;
+    /// A clear or see-through filament: its color is drawn tinted over a
+    /// checkerboard. One level; any source alpha below FF sets it.
+    bool translucent = false;
+    std::string material; ///< Material type (e.g., "PLA", "PETG", "ABS")
+    std::string brand;    ///< Brand name (e.g., "Polymaker", "eSUN")
 
     // Catalog product identity — WHICH branded product, not just its material.
     //
@@ -1004,6 +1187,13 @@ struct SlotInfo {
     int nozzle_temp_min = 0; ///< Minimum nozzle temp (°C)
     int nozzle_temp_max = 0; ///< Maximum nozzle temp (°C)
     int bed_temp = 0;        ///< Recommended bed temp (°C)
+    /// The catalog product's recommended nozzle temp (°C), staged by the spool
+    /// editor's pick; 0 = none. Read through nozzle_print_temp().
+    int nozzle_temp_recommended = 0;
+    /// The printer refuses to print from this slot until a material is set for
+    /// it: the firmware's own record names none, and it stops the job rather
+    /// than guess. A slot whose material is merely unreported stays false.
+    bool material_required = false;
 
     // Tool mapping
     int mapped_tool = -1;               ///< Which tool this slot maps to (-1=none)
@@ -1012,9 +1202,11 @@ struct SlotInfo {
         extruder_name; ///< Physical extruder name (e.g., "extruder2") for shared-extruder dedup
 
     // Spoolman integration
-    int spoolman_id = 0;           ///< Spoolman spool ID (0=not tracked)
-    int spoolman_filament_id = 0;  ///< Spoolman filament definition ID (0=unknown)
-    int spoolman_vendor_id = 0;    ///< Spoolman vendor ID (0=unknown)
+    int spoolman_id = 0;          ///< Spoolman spool ID (0=not tracked)
+    int spoolman_filament_id = 0; ///< Spoolman filament definition ID (0=unknown)
+    int spoolman_vendor_id = 0;   ///< Spoolman vendor ID (0=unknown)
+    /// OrcaSlicer preset id the linked spool's filament names (empty=none)
+    std::string spoolman_orca_filament_id;
     std::string spool_name;        ///< Spool name from Spoolman
     float remaining_weight_g = -1; ///< Remaining filament weight in grams (-1=unknown)
     float total_weight_g = -1;     ///< Total spool weight in grams (-1=unknown)
@@ -1056,6 +1248,10 @@ struct SlotInfo {
     // Per-slot environment sensors (optional — most backends don't have these)
     std::optional<EnvironmentData> environment; ///< nullopt = no per-slot sensors
 
+    /// This slot's part in a drying cycle, for a dryer that drives its gates one by one
+    /// (DryerInfo::supports_gate_selection). Idle everywhere else.
+    printer::ZoneDryingState drying_state = printer::ZoneDryingState::Idle;
+
     /**
      * @brief Get remaining percentage
      * @return 0-100 or -1 if unknown
@@ -1078,7 +1274,19 @@ struct SlotInfo {
      * ui_ams_mini_status.cpp); keep all three in agreement.
      */
     [[nodiscard]] bool has_filament_info() const {
-        return !material.empty() || color_rgb != AMS_DEFAULT_SLOT_COLOR;
+        return !material.empty() || color_rgb != kAmsDefaultSlotColor;
+    }
+
+    /**
+     * @brief The one nozzle temperature this slot states, for a firmware or
+     *        Spoolman record that holds a single value
+     *
+     * The staged product recommendation when it lies in the slot's range,
+     * else the midpoint of the range (filament::temp_for_window()); 0 when the
+     * slot states none.
+     */
+    [[nodiscard]] int nozzle_print_temp() const {
+        return filament::temp_for_window(nozzle_temp_min, nozzle_temp_max, nozzle_temp_recommended);
     }
 
     /**
@@ -1087,6 +1295,35 @@ struct SlotInfo {
      */
     [[nodiscard]] bool is_multi_color() const {
         return !multi_color_hexes.empty();
+    }
+
+    /**
+     * @brief A key for how a swatch paints this slot beyond its colour: its
+     *        multi-color list, finish and translucency. Equal keys paint alike.
+     */
+    [[nodiscard]] int paint_key() const {
+        uint32_t h = 2166136261u ^ static_cast<uint32_t>(finish()) ^ (translucent ? 0x100u : 0u);
+        for (char c : multi_color_hexes) {
+            h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+        }
+        return static_cast<int>(h & 0x7FFFFFFF);
+    }
+
+    /**
+     * @brief The surface finish the filament's names announce (silk, matte, ...)
+     *
+     * The first of material, product name and spool name that names one wins.
+     * Never the colour name: "Stone Grey" is a plain grey, not a marble.
+     * Swatches paint it; see helix::filament_finish_of().
+     */
+    [[nodiscard]] FilamentFinish finish() const {
+        for (const std::string* name : {&material, &product_name, &spool_name}) {
+            const FilamentFinish f = filament_finish_of(*name);
+            if (f != FilamentFinish::None) {
+                return f;
+            }
+        }
+        return FilamentFinish::None;
     }
 
     /**
@@ -1110,21 +1347,24 @@ struct SlotInfo {
     template <class S> static auto identity_fields(S& s) {
         return std::tie(s.color_rgb, s.color_name, s.material, s.brand, s.catalog_id,
                         s.product_name, s.spool_name, s.spoolman_id, s.spoolman_filament_id,
-                        s.spoolman_vendor_id, s.remaining_weight_g, s.total_weight_g);
+                        s.spoolman_vendor_id, s.spoolman_orca_filament_id, s.remaining_weight_g,
+                        s.total_weight_g);
     }
 
     /**
      * @brief Copy the filament fields an edit or an identity sync carries
      *
-     * Colour, material, brand, catalog pick, Spoolman link, weights and
-     * temperatures. Tool mapping, status and indices are the caller's.
+     * Colour (multi-colour included), material, brand, catalog pick, Spoolman
+     * link, weights and temperatures. Tool mapping, status and indices are the
+     * caller's.
      *
      * @return Whether any of them changed
      */
     bool assign_filament_fields(const SlotInfo& other) {
         auto fields = [](auto& s) {
             return std::tuple_cat(identity_fields(s),
-                                  std::tie(s.nozzle_temp_min, s.nozzle_temp_max, s.bed_temp));
+                                  std::tie(s.multi_color_hexes, s.color_mode, s.translucent,
+                                           s.nozzle_temp_min, s.nozzle_temp_max, s.bed_temp));
         };
         const bool changed = fields(*this) != fields(other);
         fields(*this) = fields(other);
@@ -1134,8 +1374,8 @@ struct SlotInfo {
     /**
      * @brief Drop every Spoolman handle from this slot
      *
-     * Unlink used to zero only spoolman_id, leaving spoolman_filament_id and
-     * spoolman_vendor_id behind. Those stale handles then fed
+     * Zeroing only spoolman_id would leave spoolman_filament_id and
+     * spoolman_vendor_id behind, and those stale handles would feed
      * SpoolmanSlotSaver's repoint comparison against a filament belonging to a
      * spool this lane is no longer linked to.
      *
@@ -1148,11 +1388,37 @@ struct SlotInfo {
      * to the alphabetically-first variant of their material on the next open,
      * which is precisely the failure these fields exist to prevent.
      */
+    /// The filament name a firmware's lane store gets for this slot: the catalog
+    /// product picked, else the spool's own name.
+    [[nodiscard]] const std::string& firmware_filament_name() const {
+        return product_name.empty() ? spool_name : product_name;
+    }
+
     void clear_spoolman_link() {
         spoolman_id = 0;
         spoolman_filament_id = 0;
         spoolman_vendor_id = 0;
+        spoolman_orca_filament_id.clear();
         spool_name.clear();
+    }
+
+    /**
+     * @brief Unlink after the user re-described the slot as a different filament.
+     *
+     * The weights tracked for the linked spool describe the filament the user
+     * just said is not loaded, so each one they did not edit relative to
+     * @p before goes to unknown. An unknown weight declares nothing, so a lane's
+     * own meter reading still shows through.
+     */
+    void unlink_as_different_filament(const SlotInfo& before) {
+        clear_spoolman_link();
+        constexpr float kEditedEpsilonG = 0.1f;
+        if (std::abs(remaining_weight_g - before.remaining_weight_g) <= kEditedEpsilonG) {
+            remaining_weight_g = -1.0f;
+        }
+        if (std::abs(total_weight_g - before.total_weight_g) <= kEditedEpsilonG) {
+            total_weight_g = -1.0f;
+        }
     }
 
     /**
@@ -1234,23 +1500,29 @@ struct SlotInfo {
     }
 
     /**
-     * @brief Everything known about what is left on the spool: weight when a
-     *        total is known, then measured length ("750g · 212m"), "" when
-     *        neither.
+     * @brief Everything known about what is left on the spool, in the narrow
+     *        form: the percent when a total is known, then measured length
+     *        ("75% · 212m"), "" when neither.
      */
     [[nodiscard]] std::string remaining_summary() const {
-        std::string weight;
-        if (total_weight_g > 0.0f && remaining_weight_g >= 0.0f) {
-            char buf[24];
-            snprintf(buf, sizeof(buf), "%.0fg", remaining_weight_g);
-            weight = buf;
-        }
+        const std::string weight =
+            total_weight_g > 0.0f
+                ? helix::format_spool_remaining_short(remaining_weight_g, total_weight_g)
+                : std::string();
         const std::string length = remaining_length_display();
         if (weight.empty() || length.empty()) {
             return weight.empty() ? length : weight;
         }
         return weight + " \xC2\xB7 " + length;
     }
+};
+
+/// A logo image and how the UI draws it.
+struct LogoArt {
+    const char* path = nullptr; ///< Asset path; null when the type has no logo
+    /// True for full-color art, drawn as is. False for a white mono mark, which the
+    /// UI tints to the text color.
+    bool color = false;
 };
 
 /**
@@ -1263,6 +1535,7 @@ struct AmsUnit {
     int unit_index = 0;              ///< Unit number (0-based)
     std::string name;                ///< Internal name for matching (e.g., "Box_Turtle Turtle_1")
     std::string display_name;        ///< Pretty name for UI (e.g., "Turtle 1") — empty = use name
+    std::string model;               ///< Hardware the firmware says it is; empty when unreported
     int slot_count = 0;              ///< Number of slots on this unit
     int first_slot_global_index = 0; ///< Global index of first slot
 
@@ -1281,11 +1554,19 @@ struct AmsUnit {
     std::string firmware_version;               ///< Firmware version if available
     std::string serial_number;                  ///< Hardware serial number
     std::optional<EnvironmentData> environment; ///< Per-unit temp/humidity (nullopt = no sensors)
+    /// Configured to report its climate (an environment sensor or an enclosure heater), whether
+    /// or not a reading has arrived: what the unit is, known before its first reading.
+    bool reports_climate = false;
+    /// A plain unload leaves the strand in the unit's feeder, still gripped, so taking
+    /// the spool out is a hand step: on an ACE Pro the lane's feeder is spring-loaded and
+    /// its lever releases the strand. The lane menu offers that step after an unload.
+    bool unload_leaves_strand_gripped = false;
 
     // Sensors (Happy Hare)
-    bool has_encoder = false;         ///< Has filament encoder
-    bool has_toolhead_sensor = false; ///< Has toolhead filament sensor
-    bool has_slot_sensors = false;    ///< Has per-slot sensors
+    bool has_encoder = false;               ///< Has filament encoder
+    bool has_toolhead_sensor = false;       ///< Has toolhead filament sensor
+    bool toolhead_sensor_triggered = false; ///< That sensor reads filament now
+    bool has_slot_sensors = false;          ///< Has per-slot sensors
 
     // Hub/combiner sensor (AFC Box Turtle, Night Owl, etc.)
     bool has_hub_sensor = false;       ///< Unit has a hub/combiner sensor
@@ -1300,6 +1581,12 @@ struct AmsUnit {
     /// Physical tool label for HUB units (e.g., 4 for extruder4/T4, 5 for extruder5/T5).
     /// -1 means "use min(mapped_tool) from lanes" (the default/PARALLEL behavior).
     int hub_tool_label = -1;
+
+    /// Identity of the hub (and so the filament lane and nozzle) this unit
+    /// feeds, when the backend knows it. Units that name the same non-empty
+    /// hub converge into ONE hub and feed ONE toolhead; empty means the unit's
+    /// hub is its own as far as the backend can tell.
+    std::string hub_id;
 
     /// Per-lane hub routing flag. true = lane routes through hub, false = direct to extruder.
     /// Empty vector means routing info unavailable (treat as uniform topology).
@@ -1338,6 +1625,13 @@ struct AmsUnit {
         return &slots[local_index];
     }
 };
+
+/// A unit's identity across rebuilds and restarts: its name, or its first slot when it has
+/// none. The position in the backend's list is not stable, and neither is the slot a unit
+/// starts at when a backend that sorts its units gains one. Units of one name share it.
+inline std::string ams_unit_identity(const AmsUnit& unit) {
+    return unit.name.empty() ? "#" + std::to_string(unit.first_slot_global_index) : unit.name;
+}
 
 // ============================================================================
 // Spoolman Integration Mode (Happy Hare v4)
@@ -1439,7 +1733,7 @@ struct TanglePreventionInfo {
 /**
  * @brief The state a user tells the filament system it is really in
  *
- * AmsBackend::recover_with_state() re-syncs the firmware's tracking to this.
+ * IGateSelector::recover_with_state() re-syncs the firmware's tracking to this.
  * Anything left unset is not asserted, so the firmware keeps (or detects)
  * its own answer for it.
  */
@@ -1466,9 +1760,13 @@ struct AmsSystemInfo {
     /// The head a load/unload operation is working on right now: the batch
     /// cursor while a batch runs, else the head whose channel is mid-op, else
     /// -1. current_slot stays the carriage answer ("tool on the carriage"),
-    /// which is what its other consumers read; only the "Current: ..." header
-    /// follows the work through this field.
+    /// which is what its other consumers read; only the loaded card's position
+    /// header follows the work through this field.
     int operation_working_slot = -1;
+
+    /// How long the backend expects a load or unload to take across the bowden, in ms (-1:
+    /// unknown). Paces the path's simulated filament tip.
+    int bowden_move_ms = -1;
 
     /// Whether a toolhead is on the carriage. UNKNOWN on machines without one,
     /// which is every backend except the toolchanger-capable ones — they are
@@ -1500,7 +1798,19 @@ struct AmsSystemInfo {
     bool filament_runout =
         false; ///< CFS: active path empty (box.filament_useup); UI gates display on paused state
     AmsAction action = AmsAction::IDLE; ///< Current operation
-    std::string operation_detail;       ///< Detailed operation string
+    /// An operation in flight that `action` may not show: AFC's eject queue
+    /// between LANE_UNLOADs, a tool changer's mount-to-feed run between
+    /// publishes. cancel() acts on it, so a surface offering Abort counts it.
+    bool hidden_operation = false;
+    /// Warnings and errors the firmware has reported this session, counted as they
+    /// arrive. A surface waiting on an operation compares it before and after to
+    /// tell a refused or failed run from a clean one. A backend whose firmware
+    /// reports no such messages leaves it 0.
+    uint32_t firmware_alert_count = 0;
+    /// The status line. A fixed phrase is stored as its untranslated catalog
+    /// key (TR_NOOP) and AmsState translates it at display time, so it follows
+    /// a language switch; firmware or composed text is shown as it is.
+    std::string operation_detail;
 
     /// Granular firmware sub-phase of the active load/unload, for backends that
     /// expose one. Used to drive a multi-step progress bar that mirrors the real
@@ -1562,7 +1872,12 @@ struct AmsSystemInfo {
     /// capability answer would claim a negative it never read.
     bool endless_spool_groups_reported = false;
 
-    bool supports_bypass = false;            ///< Has bypass selector position
+    bool supports_bypass = false; ///< Has bypass selector position
+    /// The hardware is there in firmware but nothing feeds through it, so the
+    /// printer runs one external spool (a CFS-ready printer with no box on the
+    /// bus, #1904). The backend still owns load and unload; the UI presents no
+    /// filament system.
+    bool external_spool_only = false;
     bool has_hardware_bypass_sensor = false; ///< true=auto-detect sensor, false=virtual/manual
     TipMethod tip_method = TipMethod::CUT;   ///< How filament tip is handled during unload
     bool supports_purge = false;             ///< Has purge capability after load
@@ -1585,10 +1900,15 @@ struct AmsSystemInfo {
 
     std::string espooler_state;      ///< eSpooler state: "rewind"/"assist"/""
     std::string sync_feedback_state; ///< Sync feedback: "compressed"/"tension"/"neutral"/"disabled"
-    bool sync_drive = false;         ///< Gear synced to extruder motor
-    int clog_detection = 0;          ///< Clog detection: 0=off, 1=manual, 2=auto
-    int encoder_flow_rate = -1;      ///< Encoder flow rate (-1=unavailable)
-    EncoderClogInfo encoder_info;    ///< Encoder-based clog detection state
+    /// espooler_state, translated by the backend.
+    SpoolMotorAction spool_motor = SpoolMotorAction::None;
+    /// A buffer serving the whole system (Happy Hare's sync feedback),
+    /// translated by the backend; nullopt when there is none or it is disabled.
+    std::optional<BufferMotion> system_buffer_motion;
+    bool sync_drive = false;      ///< Gear synced to extruder motor
+    int clog_detection = 0;       ///< Clog detection: 0=off, 1=manual, 2=auto
+    int encoder_flow_rate = -1;   ///< Encoder flow rate (-1=unavailable)
+    EncoderClogInfo encoder_info; ///< Encoder-based clog detection state
     TanglePreventionInfo tangle_prevention;
     FlowguardInfo flowguard_info;       ///< Flowguard clog/tangle detection state
     float sync_feedback_flow_rate = -1; ///< Sync feedback flow rate
@@ -1631,10 +1951,6 @@ struct AmsSystemInfo {
         return nullptr;
     }
 
-    /**
-     * @brief Get the currently active slot info
-     * @return Pointer to active slot or nullptr if none selected
-     */
     /**
      * @brief Whether @p global_index is a bay some unit actually reported
      *
@@ -1689,6 +2005,10 @@ struct AmsSystemInfo {
         return nullptr;
     }
 
+    /**
+     * @brief Get the currently active slot info
+     * @return Pointer to active slot or nullptr if none selected
+     */
     [[nodiscard]] const SlotInfo* get_active_slot() const {
         if (current_slot < 0)
             return nullptr;
@@ -1696,15 +2016,34 @@ struct AmsSystemInfo {
     }
 
     /**
+     * @brief The lane an operation is feeding toward a toolhead it has not reached yet
+     *
+     * With nothing seated (current_slot < 0) and an operation running: the
+     * toolchange or load target, else the lane the operation works. -1 otherwise.
+     * A mid-print toolchange spends its load half here, and that lane's sensors
+     * read empty until its filament arrives.
+     */
+    [[nodiscard]] int loading_slot() const {
+        if (current_slot >= 0 || action == AmsAction::IDLE || action == AmsAction::ERROR) {
+            return -1;
+        }
+        return pending_target_slot >= 0 ? pending_target_slot : operation_working_slot;
+    }
+
+    /**
      * @brief The lane the filament path draws as active
      *
      * The destination of a toolchange under way, else the seated slot. An
      * unload is still retracting the seated strand, so it keeps the seated
-     * lane even while the toolchange already names its target.
+     * lane even while the toolchange already names its target. A load that
+     * names no target (a console or macro load) routes the lane it works.
      */
     [[nodiscard]] int path_active_slot() const {
         if (pending_target_slot >= 0 && action != AmsAction::UNLOADING) {
             return pending_target_slot;
+        }
+        if (current_slot < 0 && action == AmsAction::LOADING) {
+            return operation_working_slot;
         }
         return current_slot;
     }
@@ -1717,12 +2056,17 @@ struct AmsSystemInfo {
         return type != AmsType::NONE && !units.empty();
     }
 
+    /// Whether the UI shows a filament system for this backend at all.
+    [[nodiscard]] bool presents_filament_system() const {
+        return type != AmsType::NONE && !external_spool_only;
+    }
+
     /**
      * @brief Check if an operation is in progress
      * @return true if actively loading, unloading, etc.
      */
     [[nodiscard]] bool is_busy() const {
-        return action != AmsAction::IDLE && action != AmsAction::ERROR;
+        return ams_action_holds_system(action);
     }
 
     // === Multi-unit helpers ===
@@ -1834,10 +2178,13 @@ struct AmsSystemInfo {
     }
 
     /// System-level bias from feeding_pressure_unit(): -1.5 when that sensor has no set
-    /// point, or when no unit reports pressure.
+    /// point, measures compression only, or when no unit reports pressure.
     [[nodiscard]] float pressure_sensor_bias() const {
         const int pos = feeding_pressure_unit();
-        return pos >= 0 ? units[static_cast<size_t>(pos)].buffer_health->fps_to_bias() : -1.5f;
+        if (pos < 0 || units[static_cast<size_t>(pos)].buffer_health->compression_only) {
+            return -1.5f; // a one-sided gauge has no place on the two-ended scale
+        }
+        return units[static_cast<size_t>(pos)].buffer_health->fps_to_bias();
     }
 
     /// Which clog-meter sources this snapshot can feed. The meter's source
@@ -1845,7 +2192,7 @@ struct AmsSystemInfo {
     struct ClogSources {
         bool flowguard = false;
         bool encoder = false;
-        bool afc_buffer = false;
+        bool buffer_fault = false; ///< A unit's buffer counts down to a fault
     };
     [[nodiscard]] ClogSources clog_sources() const {
         ClogSources s;
@@ -1853,7 +2200,7 @@ struct AmsSystemInfo {
         s.encoder = encoder_info.enabled;
         for (const auto& unit : units) {
             if (unit.buffer_health && unit.buffer_health->fault_detection_enabled) {
-                s.afc_buffer = true;
+                s.buffer_fault = true;
                 break;
             }
         }
@@ -1864,9 +2211,9 @@ struct AmsSystemInfo {
 /**
  * @brief Decide whether enabling bypass must be preceded by an implicit unload.
  *
- * The AMS sidebar's bypass toggle used to unload whenever a slot was loaded,
- * then enable bypass once the unload finished. On backends whose users have a
- * console (AFC, Happy Hare) that ejects filament the user never asked to eject,
+ * Unloading whenever a slot is loaded, then enabling bypass once the unload
+ * finishes, is the chaining. On backends whose users have a console (AFC,
+ * Happy Hare) that ejects filament the user never asked to eject,
  * so those backends report @p allows_implicit_chaining false and the UI sends
  * only the bypass command, letting the firmware refuse it if it wants to
  * (prestonbrown/helixscreen#1229). Backends with no console fallback keep the
@@ -1890,10 +2237,10 @@ struct AmsSystemInfo {
  * Used for print preview to show which colors are needed.
  */
 struct FilamentRequirement {
-    int tool_index = -1;                         ///< Tool number from G-code (T0, T1, etc.)
-    uint32_t color_rgb = AMS_DEFAULT_SLOT_COLOR; ///< Color hint from slicer
-    std::string material;                        ///< Material hint from slicer (if available)
-    int mapped_slot = -1;                        ///< Which slot is mapped to this tool
+    int tool_index = -1;                       ///< Tool number from G-code (T0, T1, etc.)
+    uint32_t color_rgb = kAmsDefaultSlotColor; ///< Color hint from slicer
+    std::string material;                      ///< Material hint from slicer (if available)
+    int mapped_slot = -1;                      ///< Which slot is mapped to this tool
 
     /**
      * @brief Check if this requirement is satisfied by a slot
@@ -1912,150 +2259,6 @@ struct PrintColorInfo {
     int initial_tool = 0;       ///< First tool used in print
     bool all_satisfied = false; ///< All requirements have mapped slots
 };
-
-// ============================================================================
-// Dryer Types (for AMS systems with integrated drying)
-// ============================================================================
-
-/**
- * @brief Preset drying profile
- *
- * Standard drying profiles for common filament materials.
- * Can be overridden via settings.json "dryer_presets" array.
- */
-struct DryingPreset {
-    std::string name;       ///< Preset name (e.g., "PLA", "PETG", "ABS")
-    float temp_c = 45.0f;   ///< Target temperature in Celsius
-    int duration_min = 240; ///< Drying duration in minutes
-    int fan_pct = 50;       ///< Fan speed percentage (0-100)
-
-    /**
-     * @brief Create a drying preset
-     * @param n Preset name
-     * @param t Temperature in Celsius
-     * @param d Duration in minutes
-     * @param f Fan speed percentage
-     */
-    DryingPreset(std::string n, float t, int d, int f = 50)
-        : name(std::move(n)), temp_c(t), duration_min(d), fan_pct(f) {}
-    DryingPreset() = default;
-};
-
-/**
- * @brief Dryer capability and state information
- *
- * Not all AMS systems have integrated dryers. Currently only ACE Pro
- * has dryer support. This struct provides a generic interface that other
- * backends can implement when dryer hardware becomes available.
- */
-struct DryerInfo {
-    bool supported = false;           ///< Does this AMS have a dryer?
-    bool active = false;              ///< Currently drying?
-    bool allows_during_print = false; ///< Can run while printing? (backend capability)
-
-    // Current state
-    float current_temp_c = 0.0f; ///< Current chamber temperature
-    float target_temp_c = 0.0f;  ///< Target temperature (0 = off)
-    int duration_min = 0;        ///< Total drying duration set
-    int remaining_min = 0;       ///< Minutes remaining
-    int fan_pct = 0;             ///< Current fan speed (0-100)
-
-    // Hardware capabilities
-    float min_temp_c = 35.0f;          ///< Minimum settable temperature
-    float max_temp_c = 70.0f;          ///< Maximum settable temperature
-    int max_duration_min = 720;        ///< Maximum drying time (12h default)
-    int duration_step_min = 1;         ///< Granularity the firmware takes a duration in
-    bool supports_fan_control = false; ///< Can fan speed be set independently?
-
-    /**
-     * Can a running cycle be retargeted without stopping it?
-     *
-     * Two flags because the hardware splits the same way. A backend can retarget the
-     * heater mid-run and still have no way to move the clock: the temperature is a
-     * setpoint it can re-send, while the duration is owned by a firmware timer that
-     * only accepts a fresh cycle. Where a flag is false the caller must stop and
-     * restart, which is a visible interruption and worth warning about, so the two
-     * cases cannot be collapsed into one "adjustable" bool.
-     *
-     * Both default false: a backend that has not been checked against real hardware
-     * should force the stop-and-restart path rather than silently drop an adjustment.
-     */
-    bool supports_live_temp = false;     ///< Target temp re-sends without stopping
-    bool supports_live_duration = false; ///< Remaining time changes without stopping
-
-    /// @p temp_c inside this dryer's settable range. A bound of 0 is unset and
-    /// clamps nothing on its side. Every surface offering a preset clamps
-    /// through here, so the value it shows is the value it sends.
-    [[nodiscard]] float clamp_temp(float temp_c) const {
-        if (max_temp_c > 0.0f && temp_c > max_temp_c) {
-            temp_c = max_temp_c;
-        }
-        if (min_temp_c > 0.0f && temp_c < min_temp_c) {
-            temp_c = min_temp_c;
-        }
-        return temp_c;
-    }
-
-    /// @p minutes rounded UP to whole duration steps, at least one step and at
-    /// most max_duration_min. Rounding up keeps a preset from drying for less
-    /// time than it names.
-    [[nodiscard]] int clamp_duration(int minutes) const {
-        const int step = duration_step_min > 0 ? duration_step_min : 1;
-        int steps = (std::max(minutes, 0) + step - 1) / step;
-        steps = std::max(steps, 1);
-        int clamped = steps * step;
-        if (max_duration_min > 0 && clamped > max_duration_min) {
-            clamped = (max_duration_min / step) * step;
-        }
-        return clamped;
-    }
-
-    /**
-     * @brief Get progress as percentage
-     * @return 0-100 percentage, or -1 if not drying
-     */
-    [[nodiscard]] int get_progress_pct() const {
-        if (!active || duration_min <= 0)
-            return -1;
-        int elapsed = duration_min - remaining_min;
-        // Clamp to valid range (handles firmware reporting remaining > duration)
-        if (elapsed < 0)
-            elapsed = 0;
-        if (elapsed > duration_min)
-            elapsed = duration_min;
-        return (elapsed * 100) / duration_min;
-    }
-
-    /**
-     * @brief Check if dryer is at target temperature
-     * @param tolerance_c Temperature tolerance in Celsius (default 2°C)
-     * @return true if within tolerance of target
-     */
-    [[nodiscard]] bool is_at_temp(float tolerance_c = 2.0f) const {
-        if (target_temp_c <= 0)
-            return false;
-        return std::abs(current_temp_c - target_temp_c) <= tolerance_c;
-    }
-};
-
-/**
- * @brief Get default drying presets
- *
- * Returns presets derived from the filament database, one per compatibility group.
- * Uses filament::get_drying_presets_by_group() as the single source of truth.
- * These can be overridden via settings.json "dryer_presets" array.
- *
- * @return Vector of default DryingPreset structs
- */
-inline std::vector<DryingPreset> get_default_drying_presets() {
-    constexpr int DEFAULT_FAN_PCT = 50;
-
-    std::vector<DryingPreset> result;
-    for (const auto& fp : filament::get_drying_presets_by_group()) {
-        result.emplace_back(fp.name, static_cast<float>(fp.temp_c), fp.time_min, DEFAULT_FAN_PCT);
-    }
-    return result;
-}
 
 // ============================================================================
 // Endless Spool Types
@@ -2140,9 +2343,9 @@ enum class EndlessSpoolEditability : int {
 /**
  * @brief Why editing is restricted.
  *
- * An enum, not prose. The old `description` field carried load-bearing state as
- * untranslated English ("Auto-refill enabled", "...read-only on multi-unit"),
- * which no UI could safely display in any language but ours. Display text comes
+ * An enum, not prose: load-bearing state carried as untranslated English
+ * ("Auto-refill enabled", "...read-only on multi-unit") is something no UI
+ * could safely display in any language but ours. Display text comes
  * from endless_spool_restriction_text(), which is where lv_tr() lives.
  */
 enum class EndlessSpoolRestriction : int {
@@ -2160,7 +2363,10 @@ enum class EndlessSpoolRestriction : int {
     /// No auto-switchover package is installed.
     PluginMissing,
     /// A package is installed but exposes no write path we can drive.
-    PluginReadOnly
+    PluginReadOnly,
+    /// The firmware builds the groups from each slot's material and color, and
+    /// ignores a group written by hand.
+    GroupsFollowSlots
 };
 
 /**
@@ -2174,9 +2380,9 @@ enum class EndlessSpoolRestriction : int {
 /**
  * @brief What a backend can do about endless spool, on three independent axes.
  *
- * Availability, enablement and editability are genuinely orthogonal and the old
- * two-bool struct could not hold them: CFS is available-and-read-only whether
- * auto-refill is on or off, so `supported=true` rendered both states
+ * Availability, enablement and editability are genuinely orthogonal and two
+ * bools cannot hold them: CFS is available-and-read-only whether auto-refill
+ * is on or off, so a single `supported=true` would render both states
  * identically. Every field is either an enum or a proper noun - nothing here is
  * translatable prose, so nothing here can leak English into the UI.
  */
@@ -2186,18 +2392,23 @@ struct EndlessSpoolCapabilities {
     EndlessSpoolEditability editability = EndlessSpoolEditability::ReadOnly;
     EndlessSpoolRestriction restriction = EndlessSpoolRestriction::None;
 
+    /// The UI may switch the feature on and off (AmsBackend::set_endless_spool_enabled).
+    /// Independent of editability: a box whose firmware picks the backup itself
+    /// can still take an on/off command.
+    bool switchable = false;
+
     /// Proper noun of the package implementing the feature ("lessWaste",
     /// "bambufy"); empty when the backend or firmware implements it natively.
     /// A product name is never translated, which is why this is the one
     /// free-text field left on the struct.
     std::string provider;
 
-    /// The feature exists and is usable. Replaces the old `supported` bool.
+    /// The feature exists and is usable.
     [[nodiscard]] bool available() const {
         return availability == EndlessSpoolAvailability::Available;
     }
 
-    /// The UI may write. Replaces the old `editable` bool.
+    /// The UI may write.
     [[nodiscard]] bool editable() const {
         return available() && editability != EndlessSpoolEditability::ReadOnly;
     }
@@ -2229,11 +2440,11 @@ struct EndlessSpoolGroup {
  * @brief The whole system's endless-spool relation.
  *
  * Membership, not a single successor. A Happy Hare 4-gate group is ONE entry
- * here rather than four arbitrary arrows, which is what the old per-slot
- * `{slot_index, backup_slot}` vector forced the backend to invent (its
- * `// Use first match` loop). Projection down to one-successor-per-slot is a
- * rendering concern and lives in exactly one place -
- * endless_spool_backup_edges() / endless_spool_backup_for().
+ * here rather than four arbitrary arrows. Projection down to
+ * one-successor-per-slot, for consumers that can show only one backup per
+ * slot, lives in exactly one place - endless_spool_backup_edges() /
+ * endless_spool_backup_for(). The slot-row drawing takes the groups themselves
+ * (helix::ui::endless_spool_marks()).
  *
  * Overlapping groups are legal when `ordered`: AFC permits 0->2 and 1->2, which
  * is two ordered pairs sharing slot 2. An unordered relation is a partition.
@@ -2268,8 +2479,8 @@ endless_spool_config_from_groups(const std::vector<int>& group_ids);
 /**
  * @brief Project a group relation onto one successor per slot.
  *
- * The single group-to-edge projection in the codebase. Used by the arrow
- * renderer and by the single-successor dropdown; never re-derive it.
+ * The single group-to-edge projection in the codebase. Used by the
+ * single-successor dropdown; never re-derive it.
  *
  * Ordered group:   members[i] -> members[i+1]; the last member gets nothing.
  * Unordered group: a ring - members[i] -> members[i+1], last -> first. Every
@@ -2395,6 +2606,7 @@ struct DeviceSection {
     std::string label;       ///< Display label (e.g., "Calibration")
     int display_order;       ///< Sort order (0 = first)
     std::string description; ///< Short description for settings row
+    std::string icon;        ///< Icon name; device_section() fills it from the shared table
 };
 
 /**
@@ -2413,12 +2625,38 @@ struct DeviceAction {
     std::vector<std::string> options; ///< Options for dropdown type
     float min_value = 0;              ///< Min value for slider type
     float max_value = 100;            ///< Max value for slider type
+    float step = 1;                   ///< Slider resolution: 1, 0.1 or 0.01
     std::string unit;                 ///< Display unit (e.g., "mm", "%")
     int slot_index = -1;              ///< If action is per-slot (-1 = system-wide)
-    bool enabled = true;              ///< Whether action is currently available
-    std::string disable_reason;       ///< Why disabled (if applicable)
+    /// The tool this action applies to (0-based G-code number), or -1. The UI names
+    /// the tool after the label, in the app's one tool-label form.
+    int tool_index = -1;
+    /// The Klipper extruder whose head this action applies to, where the
+    /// action is per head and tool numbers may name lanes. The UI names that
+    /// head after the label (helix::head_identity()) and ignores tool_index.
+    std::string extruder;
+    bool enabled = true; ///< Whether action is currently available
+    /// Running it moves the printer (toolhead, homing, a purge or wipe): the UI greys it
+    /// while anything forbids motion and the backend refuses it during a print.
+    bool moves_machine = false;
+    /// A moves_machine action that stays available while the print is paused, the way a
+    /// paused print recovers (filament ops' rule: AmsSubscriptionBackend::refuse_if_printing).
+    bool allowed_while_paused = false;
+    std::string disable_reason; ///< Why disabled (if applicable)
+    /// Id of a registered guided flow (ui_guided_device_flow.h) the UI starts instead of
+    /// executing the action directly. Empty for an ordinary action.
+    std::string guided_flow;
 
-    // Factories for the four control types. Argument order is fixed: id, label, section, the
+    /// A dropdown option the UI asks about before sending it.
+    struct OptionConfirm {
+        std::string option;        ///< The option, as `options` lists it
+        std::string message;       ///< What picking it does, in English (TR_NOOP it)
+        std::string confirm_label; ///< The confirm button, in English (TR_NOOP it)
+    };
+    /// Dropdown only: options whose pick needs the user's yes first.
+    std::vector<OptionConfirm> option_confirms;
+
+    // Factories for the five control types. Argument order is fixed: id, label, section, the
     // type-specific fields, then optional icon and description. scripts/translations/
     // cpp_tables.py reads the label and description positions of each call, so keep them literal.
 
@@ -2465,6 +2703,52 @@ struct DeviceAction {
         a.type = ActionType::DROPDOWN;
         a.options = std::move(options);
         return a;
+    }
+
+    /// A read-only row showing @p value as text ((info): see ESP32_PORT.md "Reading the log").
+    static DeviceAction(info)(std::string id, std::string label, std::string section,
+                              std::string value, std::string icon = {},
+                              std::string description = {}) {
+        DeviceAction a =
+            toggle(std::move(id), std::move(label), std::move(section), std::any(std::move(value)),
+                   std::move(icon), std::move(description));
+        a.type = ActionType::INFO;
+        return a;
+    }
+
+    /// This action, marked as one that moves the printer. @p while_paused leaves it
+    /// available on a paused print, where a filament op is how the print recovers.
+    [[nodiscard]] DeviceAction with_machine_motion(bool while_paused = false) && {
+        moves_machine = true;
+        allowed_while_paused = while_paused;
+        return std::move(*this);
+    }
+
+    /// This slider, moving in steps of @p resolution instead of whole units.
+    [[nodiscard]] DeviceAction with_step(float resolution) && {
+        step = resolution;
+        return std::move(*this);
+    }
+
+    /// This dropdown, asking the user to confirm @p message (with a button
+    /// reading @p confirm_label) before a pick of @p option is sent. A pick of
+    /// the value it already shows sends without asking.
+    [[nodiscard]] DeviceAction with_option_confirm(std::string option, std::string message,
+                                                   std::string confirm_label) && {
+        option_confirms.push_back(
+            {std::move(option), std::move(message), std::move(confirm_label)});
+        return std::move(*this);
+    }
+
+    /// The confirmation a pick of @p option asks for, or nullptr when it sends
+    /// without asking.
+    [[nodiscard]] const OptionConfirm* option_confirm_for(const std::string& option) const {
+        for (const auto& c : option_confirms) {
+            if (c.option == option) {
+                return &c;
+            }
+        }
+        return nullptr;
     }
 };
 

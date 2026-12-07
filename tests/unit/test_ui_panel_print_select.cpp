@@ -1,9 +1,11 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "ui_filename_utils.h"
-#include "ui_format_utils.h"
 #include "ui_panel_print_select.h"
+
+#include "../test_helpers/sample_checks.h"
+#include "core/gcode_filename.h"
+#include "display_format.h"
 
 #include <algorithm>
 #include <ctime>
@@ -13,19 +15,14 @@
 #include "../catch_amalgamated.hpp"
 
 using Catch::Approx;
-using helix::ui::format_filament_weight;
-using helix::ui::format_file_size;
-using helix::ui::format_modified_date;
-using helix::ui::format_print_time;
+using helix::choose_card_columns;
+using helix::display_format::format_filament_weight;
+using helix::display_format::format_file_size;
+using helix::display_format::format_print_time;
 
-// ============================================================================
-// PrintFileData - now defined in ui_panel_print_select.h
-// ============================================================================
-
-// ============================================================================
 // Sorting comparator (replicates logic from ui_panel_print_select.cpp)
-// ============================================================================
-// Note: PrintSelectSortColumn and PrintSelectSortDirection are now in ui_panel_print_select.h
+// PrintFileData, PrintSelectSortColumn and PrintSelectSortDirection come from
+// ui_panel_print_select.h.
 
 bool compare_files(const PrintFileData& a, const PrintFileData& b, PrintSelectSortColumn column,
                    PrintSelectSortDirection direction) {
@@ -61,9 +58,7 @@ bool compare_files(const PrintFileData& a, const PrintFileData& b, PrintSelectSo
     return result;
 }
 
-// ============================================================================
 // Test file creation helpers
-// ============================================================================
 PrintFileData create_test_file(const std::string& name, size_t size_bytes, int days_ago,
                                int print_mins, float filament_g) {
     PrintFileData file;
@@ -76,7 +71,6 @@ PrintFileData create_test_file(const std::string& name, size_t size_bytes, int d
     file.is_dir = false;
 
     file.size_str = format_file_size(size_bytes);
-    file.modified_str = format_modified_date(file.modified_timestamp);
     file.print_time_str = format_print_time(print_mins);
     file.filament_str = format_filament_weight(filament_g);
 
@@ -94,16 +88,13 @@ PrintFileData create_test_directory(const std::string& name, int days_ago = 1) {
     dir.is_dir = true;
 
     dir.size_str = "";
-    dir.modified_str = format_modified_date(dir.modified_timestamp);
     dir.print_time_str = "";
     dir.filament_str = "";
 
     return dir;
 }
 
-// ============================================================================
 // File Sorting Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Sort by filename - ascending", "[ui][sort]") {
     std::vector<PrintFileData> files;
@@ -265,9 +256,7 @@ TEST_CASE("Print Select: Sort by filament weight - descending", "[ui][sort]") {
     REQUIRE(files[2].filename == "light.gcode");
 }
 
-// ============================================================================
 // Edge Cases - Sorting
-// ============================================================================
 
 TEST_CASE("Print Select: Sort - empty file list", "[ui][sort][edge]") {
     std::vector<PrintFileData> files;
@@ -396,9 +385,7 @@ TEST_CASE("Print Select: Sort - case sensitivity in filenames", "[ui][sort]") {
     REQUIRE(files[2].filename == "apple.gcode");
 }
 
-// ============================================================================
 // Filename Handling Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Filename - very long filename", "[ui][filename][edge]") {
     std::string long_name(300, 'a');
@@ -453,9 +440,7 @@ TEST_CASE("Print Select: Filename - empty filename", "[ui][filename][edge]") {
     REQUIRE(file.filename.empty());
 }
 
-// ============================================================================
 // File Metadata Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Metadata - print time formatting", "[ui][metadata]") {
     SECTION("Zero minutes") {
@@ -529,21 +514,7 @@ TEST_CASE("Print Select: Metadata - file size formatting", "[ui][metadata]") {
     }
 }
 
-TEST_CASE("Print Select: Metadata - modified date formatting", "[ui][metadata]") {
-    SECTION("Recent file") {
-        PrintFileData file = create_test_file("test.gcode", 1024, 1, 100, 50.0f);
-        REQUIRE(!file.modified_str.empty());
-    }
-
-    SECTION("Old file") {
-        PrintFileData file = create_test_file("test.gcode", 1024, 365, 100, 50.0f);
-        REQUIRE(!file.modified_str.empty());
-    }
-}
-
-// ============================================================================
 // Large File List Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Large file list - 100 files", "[ui][performance]") {
     std::vector<PrintFileData> files;
@@ -594,9 +565,7 @@ TEST_CASE("Print Select: Large file list - 500 files", "[ui][performance]") {
     REQUIRE(files.size() == 500);
 }
 
-// ============================================================================
 // Multi-criteria Sorting Tests (Realistic Scenarios)
-// ============================================================================
 
 TEST_CASE("Print Select: Realistic file list - mixed content", "[ui][integration]") {
     std::vector<PrintFileData> files;
@@ -634,14 +603,11 @@ TEST_CASE("Print Select: Realistic file list - mixed content", "[ui][integration
     }
 }
 
-// ============================================================================
 // Stability Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Sort stability - equal elements maintain order", "[ui][stability]") {
     std::vector<PrintFileData> files;
 
-    // Create files with same sort key but different filenames
     files.push_back(create_test_file("first.gcode", 1024, 1, 100, 50.0f));
     files.push_back(create_test_file("second.gcode", 1024, 2, 100, 50.0f));
     files.push_back(create_test_file("third.gcode", 1024, 3, 100, 50.0f));
@@ -652,15 +618,12 @@ TEST_CASE("Print Select: Sort stability - equal elements maintain order", "[ui][
                              PrintSelectSortDirection::ASCENDING);
     });
 
-    // Stable sort should maintain original order
     REQUIRE(files[0].filename == "first.gcode");
     REQUIRE(files[1].filename == "second.gcode");
     REQUIRE(files[2].filename == "third.gcode");
 }
 
-// ============================================================================
 // Directory Sorting Tests (directories always at top)
-// ============================================================================
 
 TEST_CASE("Print Select: Directories sort to top - ascending", "[ui][sort][directory]") {
     std::vector<PrintFileData> files;
@@ -754,9 +717,7 @@ TEST_CASE("Print Select: Mixed files and directories by size", "[ui][sort][direc
     REQUIRE(files[2].filename == "small.gcode");
 }
 
-// ============================================================================
 // Folder Type Determination Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Folder type determination", "[ui][folder_type]") {
     // folder_type: 0=file, 1=directory, 2=parent directory (..)
@@ -780,20 +741,18 @@ TEST_CASE("Print Select: Folder type determination", "[ui][folder_type]") {
     }
 }
 
-// ============================================================================
 // Metadata Path Construction Tests
-// ============================================================================
 
 TEST_CASE("Print Select: Metadata path construction", "[ui][metadata]") {
     // Calls the production join directly. fetch_metadata_range() and the
     // print-start path beside it build the Moonraker file path with
-    // helix::gcode::join_gcode_path(current_path_, filename); these cases used to
-    // restate that ternary inline, asserting their own expression instead, which
-    // could not go red however the panel changed.
+    // helix::gcode::join_gcode_path(current_path_, filename). Restating that
+    // ternary inline would assert the test's own expression, which could not go
+    // red however the panel changed.
     using helix::gcode::join_gcode_path;
 
     SECTION("Root directory - no path prefix") {
-        // Root is the empty string, and must NOT produce a leading slash —
+        // Root is the empty string, and must NOT produce a leading slash:
         // Moonraker's virtual-SD paths are root-relative.
         REQUIRE(join_gcode_path("", "benchy.gcode") == "benchy.gcode");
     }
@@ -805,6 +764,28 @@ TEST_CASE("Print Select: Metadata path construction", "[ui][metadata]") {
     SECTION("Nested subdirectory - full path constructed") {
         REQUIRE(join_gcode_path("projects/voron", "toolhead.gcode") ==
                 "projects/voron/toolhead.gcode");
+    }
+}
+
+TEST_CASE("gcode_dir_of and get_filename_basename undo join_gcode_path", "[ui][metadata]") {
+    using helix::gcode_dir_of;
+    using helix::gcode::get_filename_basename;
+    using helix::gcode::join_gcode_path;
+
+    SECTION("A bare filename sits in the root") {
+        CHECK(gcode_dir_of("benchy.gcode").empty());
+        CHECK(get_filename_basename("benchy.gcode") == "benchy.gcode");
+    }
+    SECTION("A nested path splits at its last slash") {
+        const std::string path = "projects/voron/toolhead.gcode";
+        CHECK(gcode_dir_of(path) == "projects/voron");
+        CHECK(get_filename_basename(path) == "toolhead.gcode");
+        CHECK(join_gcode_path(gcode_dir_of(path), get_filename_basename(path)) == path);
+    }
+    SECTION("A backslash is part of a name, for both halves") {
+        const std::string path = "dir/odd\\name.gcode";
+        CHECK(gcode_dir_of(path) == "dir");
+        CHECK(get_filename_basename(path) == "odd\\name.gcode");
     }
 }
 
@@ -830,13 +811,11 @@ TEST_CASE("thumbnail_subject_value never publishes an empty buffer",
     }
 }
 
-// ============================================================================
-// Card column selection (#1208 follow-up)
+// Card column selection (#1208)
 //
-// The rule used to walk column counts downward and take the first that fit,
-// which always maximized columns and so always produced the narrowest legal
-// card. choose_card_columns() keeps the count landing nearest CARD_WIDTH_TARGET.
-// ============================================================================
+// Walking column counts downward and taking the first that fits always
+// maximizes columns and so always produces the narrowest legal card.
+// choose_card_columns() keeps the count landing nearest kCardWidthTarget.
 
 TEST_CASE("choose_card_columns prefers the designed card width", "[print_select][layout]") {
     SECTION("800x480 gets 4 cards of 167px, not 5 of 132px") {
@@ -845,11 +824,11 @@ TEST_CASE("choose_card_columns prefers the designed card width", "[print_select]
         REQUIRE(cols == 4);
         REQUIRE(card_width_for_columns(704, 11, cols) == 167);
 
-        // 5 columns still *fits* the bounds — the old rule took it precisely because
-        // it fit. Pin that we now reject it.
+        // 5 columns still *fits* the bounds, but taking the widest fit would pick it.
+        // Pin that it is rejected.
         int five_wide = card_width_for_columns(704, 11, 5);
-        REQUIRE(five_wide >= CARD_WIDTH_MIN);
-        REQUIRE(five_wide <= CARD_WIDTH_MAX);
+        REQUIRE(five_wide >= kCardWidthMin);
+        REQUIRE(five_wide <= kCardWidthMax);
         REQUIRE(cols != 5);
     }
 
@@ -860,6 +839,8 @@ TEST_CASE("choose_card_columns prefers the designed card width", "[print_select]
     }
 
     SECTION("The chosen width is never beaten by another legal column count") {
+        helix::test::SampleChecks samples;
+        std::size_t compared = 0;
         for (int width = 300; width <= 1600; width += 7) {
             int cols = choose_card_columns(width, 11);
             if (cols == 0) {
@@ -867,37 +848,48 @@ TEST_CASE("choose_card_columns prefers the designed card width", "[print_select]
             }
 
             int chosen = card_width_for_columns(width, 11, cols);
-            int chosen_distance = std::abs(chosen - CARD_WIDTH_TARGET);
+            int chosen_distance = std::abs(chosen - kCardWidthTarget);
 
             for (int other = 1; other <= 10; other++) {
                 int other_width = card_width_for_columns(width, 11, other);
-                if (other_width < CARD_WIDTH_MIN || other_width > CARD_WIDTH_MAX) {
+                if (other_width < kCardWidthMin || other_width > kCardWidthMax) {
                     continue;
                 }
-                INFO("container " << width << ": chose " << cols << " cols (" << chosen
-                                  << "px), alternative " << other << " cols (" << other_width
-                                  << "px)");
-                REQUIRE(chosen_distance <= std::abs(other_width - CARD_WIDTH_TARGET));
+                ++compared;
+                SAMPLE_REQUIRE(samples, chosen_distance <= std::abs(other_width - kCardWidthTarget),
+                               "container " + std::to_string(width) + ": chose " +
+                                   std::to_string(cols) + " cols (" + std::to_string(chosen) +
+                                   "px), alternative " + std::to_string(other) + " cols (" +
+                                   std::to_string(other_width) + "px)");
             }
         }
+        samples.done(compared);
     }
 
     SECTION("Chosen width always lands inside the card bounds") {
+        helix::test::SampleChecks samples;
+        std::size_t chosen_widths = 0;
         for (int width = 300; width <= 1600; width += 7) {
             int cols = choose_card_columns(width, 11);
             if (cols == 0) {
                 continue;
             }
             int card = card_width_for_columns(width, 11, cols);
-            INFO("container " << width << " -> " << cols << " cols, " << card << "px");
-            REQUIRE(card >= CARD_WIDTH_MIN);
-            REQUIRE(card <= CARD_WIDTH_MAX);
+            const std::string label = "container " + std::to_string(width) + " -> " +
+                                      std::to_string(cols) + " cols, " + std::to_string(card) +
+                                      "px";
+            ++chosen_widths;
+            SAMPLE_REQUIRE(samples, card >= kCardWidthMin, label);
+            SAMPLE_REQUIRE(samples, card <= kCardWidthMax, label);
         }
+        samples.done(chosen_widths * 2);
     }
 
     SECTION("Ties keep the wider card") {
         // Contrived container where two counts sit equidistant from the target.
         // Whichever way the tie falls, it must be the lower column count.
+        helix::test::SampleChecks samples;
+        std::size_t ties = 0;
         for (int width = 300; width <= 1600; width += 1) {
             int cols = choose_card_columns(width, 0);
             if (cols <= 1) {
@@ -905,11 +897,15 @@ TEST_CASE("choose_card_columns prefers the designed card width", "[print_select]
             }
             int chosen = card_width_for_columns(width, 0, cols);
             int wider = card_width_for_columns(width, 0, cols - 1);
-            if (wider >= CARD_WIDTH_MIN && wider <= CARD_WIDTH_MAX) {
-                INFO("container " << width << ": " << cols << " cols");
-                REQUIRE(std::abs(chosen - CARD_WIDTH_TARGET) < std::abs(wider - CARD_WIDTH_TARGET));
+            if (wider >= kCardWidthMin && wider <= kCardWidthMax) {
+                ++ties;
+                SAMPLE_REQUIRE(
+                    samples,
+                    std::abs(chosen - kCardWidthTarget) < std::abs(wider - kCardWidthTarget),
+                    "container " + std::to_string(width) + ": " + std::to_string(cols) + " cols");
             }
         }
+        samples.done(ties);
     }
 
     SECTION("No legal column count reports zero rather than guessing") {

@@ -2,17 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../include/moonraker_client_mock.h"
 #include "../helix_test_fixture.h"
+#include "../test_helpers/registered_backend.h"
 #include "../test_helpers/scoped_shared_resource.h"
 #include "../test_helpers/temperature_controller_test_access.h"
+#include "../test_helpers/toolchanger_test_helper.h"
+#include "ams_backend_indx.h"
 #include "app_globals.h"
 #include "macro_param_cache.h"
 #include "moonraker_api.h"
-#include "panel_widget_manager.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "temperature_controller.h"
 
+#include <limits>
 #include <memory>
 
 #include "../catch_amalgamated.hpp"
@@ -90,7 +93,7 @@ TEST_CASE("TemperatureController preset visibility honors configured max", "[tem
     REQUIRE_FALSE(f.controller.preset_visible(HeaterType::Chamber, 60));
     // Slot 2 of the chamber's enclosure ladder is still 60 — hiding it above the
     // configured max must not change the underlying value.
-    REQUIRE(f.controller.presets(HeaterType::Chamber).material[2] == 60);
+    REQUIRE(helix::compute_heater_presets(HeaterType::Chamber).material[2] == 60);
 }
 
 TEST_CASE("TemperatureController set_target routes to the resolved name", "[temp_controller]") {
@@ -135,6 +138,45 @@ TEST_CASE("TemperatureController set_target routes to the resolved name", "[temp
 
     // Verify the RPC method used was printer.gcode.script (confirms the gcode path ran)
     REQUIRE(f.client.last_send_method() == "printer.gcode.script");
+}
+
+// A Voron 2.4 whose heater_generic, chamber sensor and exhaust-fan M141 all say
+// "chamber" while its only temperature_fan is ptc_fan (prestonbrown/helixscreen#1886).
+// M141 there sets a fan Klipper does not have, so the chamber row's target must go
+// straight to the heater.
+TEST_CASE("TemperatureController sets a heater_generic chamber directly past a fan-only M141",
+          "[temp_controller][chamber][m141]") {
+    ControllerFixture f;
+    auto& settings = helix::SettingsManager::instance();
+    settings.set_chamber_heater_assignment("auto");
+    settings.set_chamber_sensor_assignment("auto");
+
+    auto& macros = helix::MacroParamCache::instance();
+    struct CacheReset {
+        helix::MacroParamCache& cache;
+        ~CacheReset() {
+            cache.clear();
+        }
+    } cache_reset{macros};
+    macros.populate_from_configfile(
+        {{"gcode_macro m141",
+          {{"gcode", "SET_TEMPERATURE_FAN_TARGET temperature_fan=chamber "
+                     "target={params.S|default(0)}"}}}},
+        {"M141"});
+    REQUIRE(macros.has_macro("m141"));
+
+    helix::PrinterDiscovery hardware;
+    hardware.parse_objects({"extruder", "heater_bed", "heater_generic chamber",
+                            "temperature_sensor chamber", "temperature_fan ptc_fan",
+                            "gcode_macro M141"});
+    f.state.set_hardware(hardware);
+    REQUIRE(f.controller.resolved_name(HeaterType::Chamber) == "heater_generic chamber");
+    f.state.set_klippy_state_sync(helix::KlippyState::READY);
+
+    f.controller.set_target(HeaterType::Chamber, 60.0, helix::SendOptions{.toast = false});
+
+    REQUIRE(f.client.last_send_method() == "printer.gcode.script");
+    CHECK(f.client.last_send_script() == "SET_HEATER_TEMPERATURE HEATER=chamber TARGET=60");
 }
 
 TEST_CASE("TemperatureController reports an error when the chamber heater is not found",
@@ -254,14 +296,6 @@ TEST_CASE(
             CHECK(error_fired);
             CHECK(f.client.gcode_script_history().empty());
         }
-
-        SECTION("a material's chamber temperature is left out of apply_material") {
-            f.controller.apply_material(210.0, 60.0, 50.0, helix::SendOptions{.toast = false});
-
-            // The nozzle send proves apply_material ran.
-            REQUIRE_FALSE(f.client.gcode_script_history().empty());
-            CHECK_FALSE(sent("chamber_heater"));
-        }
     }
 }
 
@@ -365,4 +399,201 @@ TEST_CASE("get_temperature_controller returns the registered shared resource",
     helix_test::ScopedSharedResource<helix::TemperatureController> scope(
         std::make_shared<helix::TemperatureController>(get_printer_state(), nullptr));
     REQUIRE(get_temperature_controller() == scope.ptr());
+}
+
+namespace {
+
+/// A shared-heater backend that refuses heat with no tool mounted.
+helix::PrinterDiscovery indx_discovery() {
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json::array(
+        {"indx", "save_variables", "extruder", "heater_bed", "gcode_macro TOOL_POSITIONS",
+         "gcode_macro _TOOLCHANGE_VARS", "gcode_macro CHANGE_TOOL", "gcode_macro PARK_TOOL"}));
+    hw.parse_config_keys(
+        nlohmann::json{{"gcode_macro TOOL_POSITIONS", {{"variable_tool_count", "3"}}}});
+    return hw;
+}
+
+nlohmann::json mounted(int tool) {
+    return {{"save_variables", {{"variables", {{"active_tool", tool}}}}}};
+}
+
+} // namespace
+
+TEST_CASE("TemperatureController refuses nozzle heat the backend blocks",
+          "[temp_controller][indx][heat]") {
+    ControllerFixture f;
+    f.state.temperature_state().init_extruders({"extruder"});
+    helix::test::RegisteredBackend<helix::test::GcodeCaptureBackend<helix::AmsBackendIndx>> harness;
+    harness->set_discovery(indx_discovery());
+    harness->feed(mounted(-1));
+
+    f.client.clear_gcode_script_history();
+    bool refused = false;
+    f.controller.set_target(
+        helix::HeaterType::Nozzle, 210.0,
+        helix::SendOptions{.toast = false,
+                           .on_error = [&](const MoonrakerError&) { refused = true; }});
+    CHECK(refused);
+    CHECK(last_temp_gcode(f.client).empty());
+
+    // Turning the heater off is always allowed.
+    f.controller.set_target(helix::HeaterType::Nozzle, 0.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0");
+
+    // The bed has nothing to do with the nozzle gate.
+    f.controller.set_target(helix::HeaterType::Bed, 60.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60");
+
+    // A mounted tool heats.
+    harness->feed(mounted(1));
+    f.controller.set_target(helix::HeaterType::Nozzle, 210.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210");
+}
+
+TEST_CASE("TemperatureController refuses heat on a mounted tool with no hotend",
+          "[temp_controller][indx][heat]") {
+    ControllerFixture f;
+    f.state.temperature_state().init_extruders({"extruder"});
+    helix::test::RegisteredBackend<helix::test::GcodeCaptureBackend<helix::AmsBackendIndx>> harness;
+    harness->set_discovery(indx_discovery());
+    harness->feed(
+        nlohmann::json{{"save_variables", {{"variables", {{"active_tool", 2}}}}},
+                       {"gcode_macro TOOL_POSITIONS",
+                        {{"tool_count", 3}, {"no_heat_tools", nlohmann::json::array({2})}}}});
+    REQUIRE(harness->get_current_tool() == 2);
+
+    f.client.clear_gcode_script_history();
+    f.controller.set_target(helix::HeaterType::Nozzle, 210.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client).empty());
+
+    // The same tool, once it is not listed as a pen or cutter, heats.
+    harness->feed(nlohmann::json{
+        {"gcode_macro TOOL_POSITIONS", {{"no_heat_tools", nlohmann::json::array()}}}});
+    f.controller.set_target(helix::HeaterType::Nozzle, 210.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=210");
+}
+
+namespace {
+
+/// The INDX Suite: indx_api lists, and its screen names the heat line.
+helix::PrinterDiscovery indx_suite_discovery() {
+    helix::PrinterDiscovery hw;
+    hw.parse_objects(nlohmann::json::array(
+        {"indx", "indx_api", "save_variables", "extruder", "heater_bed",
+         "gcode_macro TOOL_POSITIONS", "gcode_macro _TOOLCHANGE_VARS", "gcode_macro PARK_TOOL"}));
+    hw.parse_config_keys(
+        nlohmann::json{{"gcode_macro TOOL_POSITIONS", {{"variable_tool_count", "3"}}}});
+    return hw;
+}
+
+nlohmann::json suite_heat_frame(const std::string& heat_cmd,
+                                nlohmann::json confirmed = nlohmann::json()) {
+    if (confirmed.is_null()) {
+        confirmed = heat_cmd;
+    }
+    const nlohmann::json heat = {{"cmd", heat_cmd}, {"confirmed", confirmed}, {"allowed", true}};
+    const nlohmann::json screen = {{"actions", {{"heat", heat}}}};
+    return {{"save_variables", {{"variables", {{"active_tool", 1}}}}},
+            {"indx_api", {{"api", 1}, {"api_minor", 2}, {"screen", screen}}}};
+}
+
+} // namespace
+
+TEST_CASE("TemperatureController heats through the filament system's own heat line",
+          "[temp_controller][indx][heat]") {
+    ControllerFixture f;
+    f.state.temperature_state().init_extruders({"extruder"});
+    f.state.set_klippy_state_sync(helix::KlippyState::READY);
+    helix::test::RegisteredBackend<helix::test::GcodeCaptureBackend<helix::AmsBackendIndx>> harness;
+    harness->set_discovery(indx_suite_discovery());
+    harness->feed(suite_heat_frame("INDX_SET_TEMP TARGET={temp}"));
+
+    f.client.clear_gcode_script_history();
+    f.controller.set_target(helix::HeaterType::Nozzle, 215.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "INDX_SET_TEMP TARGET=215");
+
+    // Off, and the bed, are the plain heater command.
+    f.controller.set_target(helix::HeaterType::Nozzle, 0.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=0");
+    f.controller.set_target(helix::HeaterType::Bed, 60.0, helix::SendOptions{.toast = false});
+    CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=60");
+
+    // A heat line that cannot be filled sends nothing at all.
+    harness->feed(suite_heat_frame("INDX_SET_TEMP TARGET={temp} LANE={lane}"));
+    f.client.clear_gcode_script_history();
+    bool refused = false;
+    f.controller.set_target(
+        helix::HeaterType::Nozzle, 215.0,
+        helix::SendOptions{.toast = false,
+                           .on_error = [&](const MoonrakerError&) { refused = true; }});
+    CHECK(refused);
+    CHECK(last_temp_gcode(f.client).empty());
+}
+
+TEST_CASE("TemperatureController holds every heat route to the heater's limits",
+          "[temp_controller][indx][heat]") {
+    ControllerFixture f;
+    f.state.temperature_state().init_extruders({"extruder"});
+    f.state.set_klippy_state_sync(helix::KlippyState::READY);
+    SafetyLimits limits = f.api.get_safety_limits();
+    limits.set_max_temp_for("extruder", 300.0);
+    f.api.set_safety_limits(limits);
+
+    int refusals = 0;
+    const auto send = [&](double c) {
+        f.controller.set_target(
+            helix::HeaterType::Nozzle, c,
+            helix::SendOptions{.toast = false,
+                               .on_error = [&](const MoonrakerError&) { ++refusals; }});
+    };
+    const auto refused_all = [&]() {
+        f.client.clear_gcode_script_history();
+        refusals = 0;
+        send(400.0);
+        send(std::numeric_limits<double>::quiet_NaN());
+        send(std::numeric_limits<double>::infinity());
+        CHECK(refusals == 3);
+        CHECK(last_temp_gcode(f.client).empty());
+    };
+
+    SECTION("INDX's heat line") {
+        helix::test::RegisteredBackend<helix::test::GcodeCaptureBackend<helix::AmsBackendIndx>>
+            harness;
+        harness->set_discovery(indx_suite_discovery());
+        harness->feed(suite_heat_frame("INDX_SET_TEMP TARGET={temp}"));
+        refused_all();
+        send(300.0);
+        CHECK(last_temp_gcode(f.client) == "INDX_SET_TEMP TARGET=300");
+    }
+    SECTION("the plain heater command") {
+        refused_all();
+        send(300.0);
+        CHECK(last_temp_gcode(f.client) == "SET_HEATER_TEMPERATURE HEATER=extruder TARGET=300");
+    }
+}
+
+TEST_CASE("TemperatureController: INDX's heat line is its confirmed one, and a refusal is an error",
+          "[temp_controller][indx][heat]") {
+    ControllerFixture f;
+    f.state.temperature_state().init_extruders({"extruder"});
+    f.state.set_klippy_state_sync(helix::KlippyState::READY);
+    helix::test::RegisteredBackend<helix::test::GcodeCaptureBackend<helix::AmsBackendIndx>> harness;
+    harness->set_discovery(indx_suite_discovery());
+    harness->feed(
+        suite_heat_frame("INDX_SET_TEMP TARGET={temp}", "INDX_SET_TEMP TARGET={temp} CONFIRM=1"));
+
+    f.client.clear_gcode_script_history();
+    f.client.force_next_gcode_error(MoonrakerErrorType::JSON_RPC_ERROR, "INDX: no tool on the head",
+                                    "INDX_SET_TEMP");
+    bool ok = false;
+    bool failed = false;
+    f.controller.set_target(
+        helix::HeaterType::Nozzle, 215.0,
+        helix::SendOptions{.toast = false,
+                           .on_success = [&] { ok = true; },
+                           .on_error = [&](const MoonrakerError&) { failed = true; }});
+    CHECK(last_temp_gcode(f.client) == "INDX_SET_TEMP TARGET=215 CONFIRM=1");
+    CHECK(failed);
+    CHECK_FALSE(ok);
 }

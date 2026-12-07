@@ -31,10 +31,9 @@
  *    pops the modal unsuppressed.
  */
 
-#include "ui_update_queue.h"
-
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/ams_state_test_access.h"
+#include "../test_helpers/filament_sensor_manager_test_access.h"
 #include "../test_helpers/post_unload_grace_test_access.h"
 #include "../test_helpers/print_state_test_drivers.h"
 #include "../test_helpers/print_status_widget_test_access.h"
@@ -42,11 +41,13 @@
 #include "ams_state.h"
 #include "ams_types.h"
 #include "app_globals.h"
+#include "core/update_queue.h"
 #include "filament_sensor_manager.h"
 #include "filament_sensor_types.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
 #include "panel_widget_manager.h"
+#include "print_lifecycle_state.h"
 #include "printer_state.h"
 #include "runtime_config.h"
 
@@ -113,9 +114,7 @@ bool armed() {
 
 } // namespace
 
-// ============================================================================
 // 1. Arming — across a whole operation, not an edge
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "Post-unload grace arms when an operation ends after UNLOADING",
                  "[runout][grace][ams]") {
@@ -163,9 +162,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Post-unload grace arms when an operation ends
     ams.clear_backends();
 }
 
-// ============================================================================
 // 2. Consumption — one shot only
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "Post-unload grace is one-shot", "[runout][grace][ams]") {
     auto& ams = AmsState::instance();
@@ -266,9 +263,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Filament returning retires the post-unload gr
     ams.clear_backends();
 }
 
-// ============================================================================
 // 3. Bounds — time and lifetime
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "Post-unload grace expires instead of waiting forever",
                  "[runout][grace][ams]") {
@@ -347,9 +342,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "Teardown mid-unload leaves nothing to arm lat
     ams.clear_backends();
 }
 
-// ============================================================================
 // 4. PrintStatusWidget consumes it last
-// ============================================================================
 
 namespace {
 
@@ -375,8 +368,8 @@ class IdleRunoutGraceFixture : public LVGLTestFixture {
         auto& fsm = FilamentSensorManager::instance();
         PostUnloadGraceTestAccess::reset(fsm);
         fsm.set_master_enabled(true);
-        fsm.discover_sensors({SENSOR});
-        fsm.set_sensor_role(SENSOR, FilamentSensorRole::RUNOUT);
+        discover_filament_sensors(fsm, {SENSOR});
+        fsm.set_role(SENSOR, static_cast<uint8_t>(FilamentSensorRole::RUNOUT));
         // Baseline present, then empty — the state a runout leaves behind.
         fsm.update_from_status(sensor_status(true));
         fsm.update_from_status(sensor_status(false));
@@ -402,9 +395,7 @@ class IdleRunoutGraceFixture : public LVGLTestFixture {
     /// re-evaluates, so the assertion would fail as if the guard were missing.
     static void set_print_state(PrintJobState s) {
         helix::test::set_wire_state(get_printer_state(), s);
-        for (int i = 0; i < 8; ++i) {
-            helix::ui::UpdateQueue::instance().drain();
-        }
+        helix::ui::UpdateQueue::instance().drain_until_empty();
     }
 
     static constexpr const char* SENSOR = "filament_switch_sensor runout_sensor";
@@ -453,6 +444,41 @@ TEST_CASE_METHOD(IdleRunoutGraceFixture, "A runout during an active print does n
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
 
     // Still armed for the unload that comes after the print.
+    CHECK(ams.consume_post_unload_runout_grace());
+}
+
+TEST_CASE_METHOD(IdleRunoutGraceFixture,
+                 "Idle runout check bails during a host-side pre-print block",
+                 "[runout][grace][print_status_widget][print_state]") {
+    // A "load filament" dialog on top of a start the user just committed to. The
+    // wire says standby for the whole block; the lifecycle says Preparing.
+    struct RetirePreparing {
+        ~RetirePreparing() {
+            auto& ps = get_printer_state();
+            if (ps.print_state().has_preparing_job()) {
+                ps.print_state().retire_preparing(PreparingExit::Superseded);
+            }
+            ps.print_state().set_print_start_state(PrintStartPhase::IDLE, "", 0);
+            helix::ui::UpdateQueue::instance().drain_until_empty();
+        }
+    } retire;
+
+    auto& ams = AmsState::instance();
+    AmsStateTestAccess::arm_post_unload_runout_grace(ams);
+    set_print_state(PrintJobState::STANDBY);
+
+    auto& ps = get_printer_state();
+    ps.print_state().begin_preparing(PrintJobRef{"chosen.gcode", "", ""});
+    ps.print_state().set_print_start_state(PrintStartPhase::HOMING, "", 0);
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+    REQUIRE(ps.print_state().get_print_job_state() == PrintJobState::STANDBY);
+    REQUIRE(ps.print_state().get_print_lifecycle() == PrintState::Preparing);
+
+    PrintStatusWidget widget;
+    PrintStatusWidgetTestAccess::check_idle_runout(widget);
+
+    CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
+    // Still armed: bailing at the print-state gate must not burn the one-shot.
     CHECK(ams.consume_post_unload_runout_grace());
 }
 

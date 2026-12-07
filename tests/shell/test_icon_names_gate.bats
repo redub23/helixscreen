@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Meta-tests for scripts/check_icon_names.py — the icon-name resolution gate.
+# Meta-tests for the icon-names rule of scripts/check_xml_rules.py.
 #
 # `<icon src="NAME">` resolves NAME through helix::ui::icon::lookup_codepoint() at
 # runtime. A name absent from include/ui_icon_codepoints.h does not fail the
@@ -18,7 +18,7 @@
 # and a gate that guessed at those would fire on every component that takes an
 # icon as a prop — which is most of them — and would get switched off.
 
-GATE="scripts/check_icon_names.py"
+GATE="scripts/check_xml_rules.py --rule icon-names"
 
 setup() {
     load helpers
@@ -26,7 +26,7 @@ setup() {
     FIXTURE="${BATS_TEST_TMPDIR:-$(mktemp -d)}/icon_names"
     mkdir -p "$FIXTURE/ui_xml" "$FIXTURE/include"
     cat > "$FIXTURE/include/ui_icon_codepoints.h" <<'HDR'
-static const IconEntry ICON_MAP[] = {
+static const IconEntry kIconMap[] = {
     {"alert",        "\xF3\xB0\x80\xA6"},
     {"check_circle", "\xF3\xB0\x97\xA1"},
     {"info",         "\xF3\xB0\x8B\xBC"},
@@ -40,7 +40,7 @@ write_xml() {
 }
 
 run_gate() {
-    run python3 "$GATE" --root "$FIXTURE" --summary
+    run python3 $GATE --root "$FIXTURE"
 }
 
 # ------------------------------------------------ the shapes that ship broken
@@ -99,6 +99,33 @@ run_gate() {
 # drifted matcher and a healthy tree produce identical output. The corpus count
 # is the only thing that separates them, so an empty scan is a hard error and
 # NOT a pass.
+
+@test "lists the references on one line in one order, whatever the hash seed" {
+    # Three instance sites in one tag feed three <icon src="$param"> tags, so the
+    # listing ties on file and line. A tie left to insertion order follows the
+    # hash seed through the set of parameter names.
+    write_xml widget '<component>
+  <api>
+    <prop name="a" type="string" default="alert"/>
+    <prop name="b" type="string" default="check_circle"/>
+    <prop name="c" type="string" default="info"/>
+  </api>
+  <view><icon src="$a"/><icon src="$b"/><icon src="$c"/></view>
+</component>'
+    write_xml page '<component><view><widget a="wun" b="two" c="three"/></view></component>'
+    local seed first
+    for seed in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        run env PYTHONHASHSEED="$seed" python3 $GATE --root "$FIXTURE" --list
+        [ "$status" -eq 1 ] || fail "expected exit 1, got $status: $output"
+        if [ -z "${first:-}" ]; then first="$output"; fi
+        [ "$output" = "$first" ] || fail "seed $seed lists the line's references differently: $output"
+    done
+    # The three unregistered names are all reported, from that one line.
+    contains "page.xml:1" "$first"
+    contains "wun" "$first"
+    contains "two" "$first"
+    contains "three" "$first"
+}
 
 @test "reports the corpus size so a silent scan is visible" {
     write_xml panel '<component><view><icon src="alert"/></view></component>'

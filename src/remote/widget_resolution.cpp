@@ -3,7 +3,10 @@
 
 #include "widget_resolution.h"
 
+#include "ui_utils.h"
+
 #include "lvgl.h"
+#include "lvgl/src/misc/lv_area_private.h" // lv_area_intersect
 
 // lv_event_dsc_t's filter is not exposed by the public API, and
 // has_own_click_handler() needs it to tell a click target from scaffolding.
@@ -20,7 +23,7 @@ bool is_value_control(lv_obj_t* o) {
            lv_obj_check_type(o, &lv_dropdown_class) || lv_obj_check_type(o, &lv_textarea_class);
 }
 
-bool has_own_click_handler(lv_obj_t* o) {
+bool has_own_click_handler(lv_obj_t* o, lv_event_cb_t cb) {
     if (!o) {
         return false;
     }
@@ -34,8 +37,24 @@ bool has_own_click_handler(lv_obj_t* o) {
             continue;
         }
         uint32_t filter = dsc->filter & ~(LV_EVENT_PREPROCESS | LV_EVENT_MARKED_DELETING);
-        if (filter == LV_EVENT_ALL || filter == LV_EVENT_CLICKED) {
+        if ((filter == LV_EVENT_ALL || filter == LV_EVENT_CLICKED ||
+             filter == LV_EVENT_SHORT_CLICKED) &&
+            (cb == nullptr || lv_event_dsc_get_cb(dsc) == cb)) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool tap_reaches_handler(lv_obj_t* o) {
+    // A tap's events bubble from the pressed object up through every ancestor
+    // it reaches by EVENT_BUBBLE, so a handler anywhere on that chain answers it.
+    for (lv_obj_t* cur = o; cur; cur = lv_obj_get_parent(cur)) {
+        if (has_own_click_handler(cur)) {
+            return true;
+        }
+        if (!lv_obj_is_event_bubble(cur)) {
+            break;
         }
     }
     return false;
@@ -58,7 +77,7 @@ void collect_value_controls(lv_obj_t* parent, std::vector<lv_obj_t*>& out) {
     uint32_t count = lv_obj_get_child_count(parent);
     for (uint32_t i = 0; i < count; ++i) {
         lv_obj_t* child = lv_obj_get_child(parent, i);
-        if (!child || lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN)) {
+        if (!child || lv_obj_is_hidden(child)) {
             continue;
         }
         if (is_value_control(child)) {
@@ -74,11 +93,11 @@ void collect_value_controls(lv_obj_t* parent, std::vector<lv_obj_t*>& out) {
 
 } // namespace
 
-// `click row_foo` on a composite settings row used to send CLICKED to the row
-// container — which does nothing, because the control the user meant is the
-// switch nested inside it. Prefer a value-control descendant when the target
-// itself isn't one; fall back to the literal target (a category row that opens
-// an overlay is clickable and has no value-control, and must stay that way).
+// `click row_foo` on a composite settings row means the switch nested inside
+// it: CLICKED sent to the row container does nothing. Prefer a value-control
+// descendant when the target itself isn't one; fall back to the literal target
+// (a category row that opens an overlay is clickable and has no value-control,
+// and must stay that way).
 //
 // Descent is only ever a repair for a target that does nothing on its own. A
 // target with its own click handler is already the thing the caller addressed,
@@ -287,7 +306,7 @@ std::string path_of(lv_obj_t* o, lv_obj_t* base) {
 std::vector<Overflow> find_overflow(lv_obj_t* root) {
     std::vector<Overflow> found;
     std::function<void(lv_obj_t*)> walk = [&](lv_obj_t* o) {
-        if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
+        if (lv_obj_is_hidden(o)) {
             return;
         }
         // LVGL reports a short content box as a negative remainder.
@@ -343,7 +362,7 @@ void collect_widgets(lv_obj_t* root, const std::function<bool(const char* name)>
     const uint32_t count = lv_obj_get_child_count(root);
     for (uint32_t i = 0; i < count; ++i) {
         lv_obj_t* child = lv_obj_get_child(root, i);
-        if (!child || (!include_hidden && lv_obj_has_flag(child, LV_OBJ_FLAG_HIDDEN))) {
+        if (!child || (!include_hidden && lv_obj_is_hidden(child))) {
             continue;
         }
         char resolved[128];
@@ -404,14 +423,10 @@ const char* click_blocker(lv_obj_t* obj) {
     if (obj == nullptr) {
         return "not found";
     }
-    // Hidden is inherited: an object inside a hidden parent is not drawn and
-    // never hit-tested, however unhidden it is itself.
-    for (lv_obj_t* o = obj; o != nullptr; o = lv_obj_get_parent(o)) {
-        if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) {
-            return "hidden";
-        }
+    if (ui::hidden_ancestor(obj) != nullptr) {
+        return "hidden";
     }
-    if (!lv_obj_has_flag(obj, LV_OBJ_FLAG_CLICKABLE)) {
+    if (!lv_obj_is_clickable(obj)) {
         return "not clickable";
     }
     // Checked on the hit object only, which is what lv_indev.c does - a
@@ -420,6 +435,66 @@ const char* click_blocker(lv_obj_t* obj) {
         return "disabled";
     }
     return nullptr;
+}
+
+namespace {
+
+bool axis_shows(int32_t lo, int32_t hi, int32_t view_lo, int32_t view_hi) {
+    if (hi - lo <= view_hi - view_lo) {
+        return lo >= view_lo && hi <= view_hi;
+    }
+    return lo <= view_hi && hi >= view_lo;
+}
+
+} // namespace
+
+lv_obj_t* view_clipper(lv_obj_t* obj) {
+    if (obj == nullptr) {
+        return nullptr;
+    }
+    if (lv_obj_t* hidden = ui::hidden_ancestor(obj)) {
+        return hidden;
+    }
+    // Only the loaded screen and the layers drawn over it are on the display.
+    lv_obj_t* screen = lv_obj_get_screen(obj);
+    if (screen != lv_screen_active() && screen != lv_layer_top() && screen != lv_layer_sys()) {
+        return screen;
+    }
+    lv_obj_update_layout(obj);
+    lv_area_t box;
+    lv_obj_get_coords(obj, &box);
+    lv_area_t view{};
+    bool clipped = false;
+    for (lv_obj_t* a = lv_obj_get_parent(obj); a != nullptr; a = lv_obj_get_parent(a)) {
+        if (lv_obj_is_overflow_visible(a)) {
+            continue;
+        }
+        // What shows is the intersection of every clipping box on the way up.
+        lv_area_t own;
+        lv_obj_get_coords(a, &own);
+        if (!clipped) {
+            view = own;
+            clipped = true;
+        } else if (!lv_area_intersect(&view, &view, &own)) {
+            return a;
+        }
+        if (lv_area_get_width(&view) <= 0 || lv_area_get_height(&view) <= 0) {
+            return a;
+        }
+        if (!axis_shows(box.x1, box.x2, view.x1, view.x2) ||
+            !axis_shows(box.y1, box.y2, view.y1, view.y2)) {
+            return a;
+        }
+    }
+    return nullptr;
+}
+
+lv_obj_t* scroll_into_view(lv_obj_t* obj) {
+    if (obj == nullptr) {
+        return nullptr;
+    }
+    lv_obj_scroll_to_view_recursive(obj, LV_ANIM_OFF);
+    return view_clipper(obj);
 }
 
 } // namespace helix

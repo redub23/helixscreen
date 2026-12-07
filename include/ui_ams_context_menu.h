@@ -4,8 +4,10 @@
 #pragma once
 
 #include "ui_context_menu.h"
+#include "ui_widget_ref.h"
 
 #include "ams_types.h"
+#include "core/subject.h"
 #include "display_numbering.h"
 #include "i_moonraker_api.h"
 
@@ -13,7 +15,6 @@
 #include <lvgl.h>
 #include <optional>
 #include <string>
-#include <vector>
 
 // Forward declaration
 namespace helix {
@@ -31,10 +32,10 @@ namespace helix::ui {
  * edit, or assign a Spoolman spool. Automatically positions itself
  * relative to the target slot widget.
  *
- * Extends the generic ContextMenu with AMS-specific features:
- * - Slot loaded/can-load subjects for button states
- * - Tool mapping dropdown
- * - Endless spool backup dropdown
+ * Extends the generic ContextMenu with AMS-specific features: slot
+ * loaded/can-load subjects for button states. The menu is actions only; a
+ * lane's Assigned Tool and Endless Spool backup are edited in the spool editor
+ * (AmsEditOverlay, through helix::ui::lane_settings).
  *
  * ## Usage:
  * @code
@@ -47,28 +48,24 @@ namespace helix::ui {
  *         case MenuAction::SPOOLMAN: // show spoolman picker...
  *     }
  * });
- * menu.show_near_widget(parent, slot_index, slot_widget);
+ * menu.show_near_widget(parent, slot_index, slot_widget);  // around the slot
  * @endcode
  */
 class AmsContextMenu : public ContextMenu {
     HELIX_CONTEXT_MENU_KIND(AmsContextMenu)
 
   public:
-    /// Answers "may slot `candidate` stand in for slot `slot`?"
-    ///
-    /// Always AmsBackend::endless_spool_backup_eligibility() in production. Taken
-    /// as a parameter by the two pure functions below purely so they are testable
-    /// without a backend; the production call sites bind it to the virtual and to
-    /// nothing else.
-    using BackupEligibleFn =
-        std::function<helix::printer::BackupEligibility(int slot, int candidate)>;
-
     /// Init and publish the two XML subjects this menu's layout binds. Idempotent,
     /// and called from the constructor, so production never needs it. Public for
     /// tests that build ams_context_menu.xml without a menu instance: the names
     /// must resolve before lv_xml_create(), or the state bindings are silently
     /// dropped.
     static void init_subjects();
+
+    /// What the lane menus call the lane at @p slot_index: @p backend's own lane name
+    /// when it has one ("2B" on a CFS), else the numbered label ("Gate 3"). With no
+    /// backend, the active printer's word.
+    [[nodiscard]] static std::string lane_label_for(const AmsBackend* backend, int slot_index);
 
     friend class ::AmsContextMenuTestAccess;
 
@@ -79,7 +76,6 @@ class AmsContextMenu : public ContextMenu {
         UNLOAD,           ///< Unload filament from toolhead
         EJECT,            ///< Eject filament from lane (release spool)
         RECOVER_POSITION, ///< Retract filament stranded past the hub back into the lane
-        SELECT_GATE,      ///< Select this gate as the active gate (Happy Hare)
         CHECK_GATE,       ///< Check filament state of this gate (Happy Hare)
         PRELOAD,          ///< Park this lane's filament ready for a later load
         EDIT,             ///< Edit slot properties
@@ -87,7 +83,11 @@ class AmsContextMenu : public ContextMenu {
         SPOOLMAN,         ///< Assign Spoolman spool
         SCAN_QR,          ///< Scan QR code to assign spool
         PURGE,            ///< Purge the current filament through the nozzle
-        TOGGLE_BYPASS     ///< Engage or disengage bypass (external spool only)
+        TOGGLE_BYPASS,    ///< Engage or disengage bypass (external spool only)
+        MOUNT,            ///< Mount the tool this slot feeds
+        PARK,             ///< Put the mounted tool back in its dock
+        CLEAR_FAULT,      ///< Clear a fault the firmware still latches on this slot
+        MARK_AVAILABLE    ///< Tell the firmware a gate it marked empty has filament
     };
 
     using ActionCallback = std::function<void(MenuAction action, int slot_index)>;
@@ -107,30 +107,38 @@ class AmsContextMenu : public ContextMenu {
      * @brief Show context menu near a slot widget
      * @param parent Parent screen for the menu
      * @param slot_index Slot this menu is for (0-based)
-     * @param near_widget Widget to position menu near (typically slot widget)
+     * @param near_widget The slot's own widget, which the card goes around
+     *        without covering; or, with @p tap, a canvas drawing many slots
      * @param is_loaded True if the slot is loaded/active (enables Unload, suppresses Load)
-     * @param backend Optional backend pointer for tool mapping/endless spool features
+     * @param backend Optional backend the actions are gated on
+     * @param tap Display point of a tap on a canvas: the card hangs off it
+     *        (ContextMenu::AnchorMode::ClickPoint), since no widget stands for
+     *        the slot tapped
      * @return true if menu was shown successfully
      */
     bool show_near_widget(lv_obj_t* parent, int slot_index, lv_obj_t* near_widget,
-                          bool is_loaded = false, AmsBackend* backend = nullptr);
+                          bool is_loaded = false, AmsBackend* backend = nullptr,
+                          std::optional<lv_point_t> tap = std::nullopt);
 
     /**
      * @brief Show context menu for external spool (bypass/direct feed)
      *
      * Shows the bypass spool's own actions: the bypass toggle, Load, Unload and
-     * Purge against EXTERNAL_SPOOL_SLOT, plus the spool bookkeeping. The lane
-     * dropdowns and the cold lane ops do not apply and stay hidden.
+     * Purge against kExternalSpoolSlot, plus the spool bookkeeping. The cold
+     * lane ops do not apply and stay hidden.
      *
      * @param parent Parent screen for the menu
-     * @param anchor_widget Widget to position menu near (for click point)
+     * @param anchor_widget The spool's own widget, which the card goes around;
+     *        or, with @p tap, the canvas the spool is drawn on
      * @param offer_toggle Whether this surface can drive bypass. False hides the
      *        Enable/Disable Bypass entry — a visible entry the surface cannot
      *        act on would be a button that silently does nothing.
+     * @param tap Display point of a tap on a canvas, as for show_near_widget()
      * @return true if menu was shown successfully
      */
     bool show_for_external_spool(lv_obj_t* parent, lv_obj_t* anchor_widget,
-                                 bool offer_toggle = true);
+                                 bool offer_toggle = true,
+                                 std::optional<lv_point_t> tap = std::nullopt);
 
     /**
      * @brief Get slot index the menu is currently shown for
@@ -144,6 +152,15 @@ class AmsContextMenu : public ContextMenu {
      */
     void set_action_callback(ActionCallback callback);
 
+    // Pure: whether "Clear Spool" is offered for this slot, by the lane menus and
+    // by the slot editor.
+    //
+    // Deliberately independent of whether filament is physically present: a
+    // loaded spool's stale assignment is the one that does damage, since its
+    // metadata is printed with and an edit aims a Spoolman write at the previous
+    // spool. An empty lane's stale metadata is cosmetic.
+    static bool should_show_clear_spool(const SlotInfo& slot);
+
   protected:
     const char* xml_component_name() const override {
         return "ams_context_menu";
@@ -152,8 +169,24 @@ class AmsContextMenu : public ContextMenu {
     /// A tap outside a single-select action menu chooses nothing, so it reports
     /// CANCELLED through this menu's own callback rather than the base's.
     void on_backdrop_clicked() override;
+    /// Releases the slot it holds marked (ams_detail_mark_slot_menu()).
+    void on_hide() override;
 
   private:
+    /// Mark @p slot as the one this menu is open for, releasing any other.
+    void mark_slot(lv_obj_t* slot);
+    /// The slot widget held in its pressed look while this menu is open.
+    WidgetRef marked_slot_;
+    /// Watch (or stop watching) this menu's backdrop for a delete that skips hide().
+    void watch_backdrop(bool watch);
+    static void backdrop_deleted_cb(lv_event_t* e);
+    /// The backdrop the delete watch is on, while it is.
+    WidgetRef watched_backdrop_;
+
+    /// Around @p anchor, or hanging off @p tap when the anchor is a canvas.
+    bool show_anchored(lv_obj_t* parent, int item_index, lv_obj_t* anchor,
+                       std::optional<lv_point_t> tap);
+
     // === AMS-specific state ===
     ActionCallback action_callback_;
 
@@ -170,48 +203,74 @@ class AmsContextMenu : public ContextMenu {
     // AmsOverviewPanel, ExternalSpoolMenu) and all three publish the same two
     // names, so the last registration wins and the first owner to be destroyed
     // withdraws — or worse, silently outlives — a name the others still serve.
-    // Before this was static, a destroyed menu left "ams_slot_can_load" pointing
-    // into freed storage, and the next lv_xml_create() binding it wrote an
-    // observer through a reused allocation (nightly ASan, 2026-08-16).
+    // StaticSubjectRegistry releases them at exit.
     //
     // Sharing the values across the three owners is correct rather than merely
     // tolerable: only one context menu is on screen at a time, and both values
     // are set in on_created() immediately before the menu is shown.
-    static lv_subject_t slot_is_loaded_subject_; ///< 1 = loaded (Unload enabled), 0 = not loaded
-    static lv_subject_t slot_can_load_subject_;  ///< 1 = has filament (Load enabled), 0 = empty
+    static helix::Subject slot_is_loaded_subject_; ///< 1 = loaded (Unload enabled), 0 = not loaded
+    static helix::Subject slot_can_load_subject_;  ///< 1 = has filament (Load enabled), 0 = empty
     /// 1 = Purge enabled. External-spool menu only; the lane menu has no Purge
     /// entry, so nothing binds this there.
-    static lv_subject_t slot_can_purge_subject_;
-    /// 1 = this backend's load/unload mount and unmount a tool, so the menu
-    /// shows the tool wording instead of the filament wording.
-    static lv_subject_t slot_mounts_tool_subject_;
+    static helix::Subject slot_can_purge_subject_;
     /// One-line reason the unload is unavailable, and whether to show it.
     /// Text and visibility are separate because bind_flag needs an int.
-    static lv_subject_t slot_unload_hint_subject_;
-    static lv_subject_t slot_unload_hint_visible_subject_;
+    static helix::Subject slot_unload_hint_subject_;
+    static helix::Subject slot_unload_hint_visible_subject_;
     static char slot_unload_hint_buf_[128];
+    /// One-line reason Eject is unavailable (AmsBackend::eject_unavailable_reason), and
+    /// whether to show it.
+    static helix::Subject slot_eject_hint_subject_;
+    static helix::Subject slot_eject_hint_visible_subject_;
+    static char slot_eject_hint_buf_[128];
     /// 1 = Clear Spool enabled, 0 = the lane feeds the active print, so the
     /// clear must wait (clear_spool_blocked_by_print()). The reason rides the
     /// hint pair below, same shape as the unload hint.
-    static lv_subject_t slot_can_clear_subject_;
-    static lv_subject_t slot_clear_hint_subject_;
-    static lv_subject_t slot_clear_hint_visible_subject_;
+    static helix::Subject slot_can_clear_subject_;
+    static helix::Subject slot_clear_hint_subject_;
+    static helix::Subject slot_clear_hint_visible_subject_;
     static char slot_clear_hint_buf_[192];
     /// Preload row: 0 = hidden (backend has no lane preload), 1 = shown but
     /// disabled (busy, filament loaded, or a print blocks filament ops),
     /// 2 = enabled.
-    static lv_subject_t slot_preload_subject_;
-    static bool subjects_initialized_;
+    static helix::Subject slot_preload_subject_;
+    // Why this head's Load is unavailable, from decide_slot_actions().
+    static helix::Subject slot_load_hint_subject_;
+    static helix::Subject slot_load_hint_visible_subject_;
+    static char slot_load_hint_buf_[192];
+    // Mount and Park for a head whose filament is all by hand: 0 hidden,
+    // 1 disabled, 2 enabled.
+    static helix::Subject slot_mount_subject_;
+    static helix::Subject slot_park_subject_;
+    // Clear error for a fault that outlived its dialog
+    // (ILaneFaults::has_clearable_fault()): 0 hidden, 1 disabled, 2 enabled.
+    static helix::Subject slot_clear_error_subject_;
+    // Mark Available for a gate the firmware marked empty
+    // (IGateSelector::gate_marked_empty()): 0 hidden, 1 disabled, 2 enabled.
+    static helix::Subject slot_mark_available_subject_;
+    // Card header: the lane's own name, or "External Spool".
+    static helix::Subject slot_header_subject_;
+    static char slot_header_buf_[64];
+    // External-spool-only rows, 1 = shown: Purge, and the bypass toggle whose
+    // label names the action ("Enable Bypass" / "Disable Bypass").
+    static helix::Subject slot_purge_shown_subject_;
+    static helix::Subject slot_bypass_shown_subject_;
+    static helix::Subject slot_bypass_text_subject_;
+    static char slot_bypass_text_buf_[64];
+    // Check Slot (AmsBackend::supports_gate_check()): 0 hidden, 1 disabled, 2 enabled.
+    static helix::Subject slot_gate_check_subject_;
+    // 1 = the slot carries an assignment, so Clear Spool is offered.
+    static helix::Subject slot_clear_shown_subject_;
+    // Spoolman rows, 1 = shown. Snapshotted per show so the card is measured
+    // against the rows it will keep; Scan QR is also 0 on a build with no scanner.
+    static helix::Subject slot_spoolman_shown_subject_;
+    static helix::Subject slot_scan_qr_shown_subject_;
 
-    // === Backend reference for dropdown operations ===
+    /// Sets the Spoolman row subjects from printer_has_spoolman.
+    static void publish_spoolman_rows();
+
+    // === Backend the menu's actions are gated on ===
     AmsBackend* backend_ = nullptr;
-    int total_slots_ = 0;
-    /// Slot indices that are bays some unit reported, ascending.
-    std::vector<int> bays_;
-
-    // === Dropdown widget pointers ===
-    lv_obj_t* tool_dropdown_ = nullptr;
-    lv_obj_t* backup_dropdown_ = nullptr;
 
     // === Pending state for on_created ===
     // True when the slot is loaded/active per backend->can_unload_from_toolhead().
@@ -236,90 +295,31 @@ class AmsContextMenu : public ContextMenu {
     // === Event Handlers ===
     void handle_load();
     void handle_unload();
-    void handle_gate_select();
     void handle_gate_check();
     void handle_preload();
+    void handle_mount();
+    void handle_park();
     void handle_edit();
     void handle_clear_spool();
+    void handle_clear_fault();
+    void handle_mark_available();
     void handle_purge();
     void handle_bypass_toggle();
     void handle_spoolman();
     void handle_scan_qr();
-    void handle_tool_changed();
-    void handle_backup_changed();
 
-    // === Dropdown Configuration ===
-    void configure_dropdowns();
-    void populate_tool_dropdown();
-    void populate_backup_dropdown();
-    std::string build_tool_options() const;
-    std::string build_backup_options() const;
-    /// backend_->endless_spool_backup_eligibility() as a callable, or an
-    /// always-eligible stub when there is no backend (matching the old code,
-    /// which skipped every compatibility check in that case).
-    BackupEligibleFn backend_eligible_fn() const;
     /// The word this menu spells a position with. The backend the menu was
     /// shown for owns the answer; with none, the active printer's does.
-    LaneNoun menu_lane_noun() const;
-    int get_current_tool_for_slot() const;
-    int get_current_backup_for_slot() const;
+    LaneNoun menu_lane_noun(int slot_index) const;
+    /// What this menu calls the lane at @p slot_index: the backend's own lane
+    /// name when it has one ("2B" on a CFS), else the numbered label ("Gate 3").
+    std::string menu_lane_label(int slot_index) const;
+    /// Plugin items for the slot, in their own column beside Filament and Spool. A
+    /// lane menu only: the external spool takes no plugin items.
+    void append_slot_plugin_rows(lv_obj_t* menu_obj, int slot_index);
 
     // === Static Callback Registration ===
     static void register_callbacks();
-    // Pure: whether the context menu should offer "Clear Spool" for this slot.
-    //
-    // Deliberately independent of whether filament is physically present. The
-    // affordance was previously gated on an EMPTY slot, so it disappeared as soon
-    // as a spool went in — exactly when a stale assignment does damage, since that
-    // is when the wrong metadata is printed with and when an edit aims a Spoolman
-    // write at the previous spool. An empty lane's stale metadata is cosmetic.
-    static bool should_show_clear_spool(const SlotInfo& slot);
-
-    // Pure: should this slot's endless-spool backup row be shown at all?
-    //
-    // Availability alone is not enough. A read-only backend still earns the row
-    // (greyed out) so the user can SEE the backup the firmware is using - but
-    // only on a slot that actually has one. A read-only row on a slot with no
-    // edge could only ever read "None", which is indistinguishable from "no
-    // backup configured": stock CFS has no per-slot mapping at all, and the CFS
-    // fork publishes one edge, for the loaded slot only.
-    //
-    // @param caps The backend's capabilities.
-    // @param cfg  The backend's get_endless_spool_config().
-    // @param slot The slot this menu is for.
-    static bool decide_show_backup_row(const helix::printer::EndlessSpoolCapabilities& caps,
-                                       const helix::printer::EndlessSpoolConfig& cfg, int slot);
-
-    // Pure: the backup dropdown's option list, "(incompatible)"-tagged.
-    //
-    // The eligibility rule is the BACKEND's, reached through
-    // AmsBackend::endless_spool_backup_eligibility(). This used to call
-    // filament::are_materials_compatible() directly, which meant AD5X IFS's
-    // stricter firmware rule (exact material AND exact colour AND port present)
-    // could never reach the label, and no backend had any say. The base virtual
-    // IS the old material-compatibility rule, so AFC / Happy Hare / CFS options
-    // are byte-identical to before.
-    //
-    // @param noun        The word this backend spells a position with.
-    // @param candidates  The slots to offer, from backup_candidates_for().
-    // @param item_index  The slot the menu is open on.
-    // @param eligible    The backend's rule.
-    // @return Newline-separated dropdown options, starting with "None".
-    static std::string build_backup_options_for(LaneNoun noun, const std::vector<int>& candidates,
-                                                int item_index, const BackupEligibleFn& eligible);
-
-    // The backup dropdown's slots after "None", in order: every bay that
-    // exists except the one the menu is open on. The option labels, the
-    // preselection and the change handler all index this one list.
-    static std::vector<int> backup_candidates_for(const std::vector<int>& bays, int item_index);
-
-    // Pure: should the change-handler refuse this selection?
-    //
-    // Same rule as the option label, so a tagged option and a refused write can
-    // never disagree. "None" (backup < 0) is always allowed - clearing a backup
-    // needs no compatibility.
-    static bool decide_backup_refused(int item_index, int backup_slot,
-                                      const BackupEligibleFn& eligible);
 
     /// One slot's Load/Unload decision, in the terms the menu renders from.
     struct SlotOpDecision {
@@ -360,7 +360,8 @@ class AmsContextMenu : public ContextMenu {
     // covers the state by letting the firmware resolve the channel.
     static SlotOpDecision decide_slot_ops(const AmsBackend* backend, int slot_index,
                                           bool pending_is_loaded, bool system_busy,
-                                          bool print_blocks_op, bool toolhead_unaccounted);
+                                          bool print_blocks_op, bool toolhead_unaccounted,
+                                          std::optional<bool> print_blocks_load = std::nullopt);
 
     // Pure: selects the Unload button's operation for the open slot.
     //
@@ -373,8 +374,8 @@ class AmsContextMenu : public ContextMenu {
     // left to eject.
     //
     // @param toolhead_unload      Slot unloads via the heated toolhead path
-    // @param can_recover          backend_->can_recover_lane_position(slot_index)
-    // @param recovery_attributed  backend_->lane_recovery_is_attributed()
+    // @param can_recover          ILaneRecovery::can_recover_lane_position(slot_index)
+    // @param recovery_attributed  ILaneRecovery::lane_recovery_is_attributed()
     // @param supports_eject       backend_->supports_lane_eject()
     // @param slot_has_filament    SlotInfo::is_present() for this slot
     // @param supports_force_eject backend_->supports_force_eject()
@@ -400,8 +401,14 @@ class AmsContextMenu : public ContextMenu {
     // directions — offering what will be refused strands a runout-paused user
     // (bundle JX2FVRB9), and refusing what the backend accepts hides the
     // pause-then-swap recovery Klipper just told them to perform.
+    //
+    // `print_blocks_load` is helix::ui::print_blocks_load_now(): a paused job may
+    // load where the backend's firmware home is skipped on a homed toolhead.
+    // Unset, Load answers to print_blocks_op.
     static bool decide_can_load(bool system_busy, bool toolhead_unload,
-                                std::optional<bool> slot_has_filament, bool print_blocks_op);
+                                std::optional<bool> slot_has_filament, bool print_blocks_op,
+                                bool load_feeds_filament = false,
+                                std::optional<bool> print_blocks_load = std::nullopt);
 
     // Pure: whether the Unload button is offered for the open slot.
     //
@@ -432,17 +439,18 @@ class AmsContextMenu : public ContextMenu {
     static AmsContextMenu* get_active_instance();
     static void on_load_cb(lv_event_t* e);
     static void on_unload_cb(lv_event_t* e);
-    static void on_gate_select_cb(lv_event_t* e);
     static void on_gate_check_cb(lv_event_t* e);
     static void on_preload_cb(lv_event_t* e);
+    static void on_mount_cb(lv_event_t* e);
+    static void on_park_cb(lv_event_t* e);
     static void on_edit_cb(lv_event_t* e);
     static void on_clear_spool_cb(lv_event_t* e);
+    static void on_clear_fault_cb(lv_event_t* e);
+    static void on_mark_available_cb(lv_event_t* e);
     static void on_purge_cb(lv_event_t* e);
     static void on_bypass_toggle_cb(lv_event_t* e);
     static void on_spoolman_cb(lv_event_t* e);
     static void on_scan_qr_cb(lv_event_t* e);
-    static void on_tool_changed_cb(lv_event_t* e);
-    static void on_backup_changed_cb(lv_event_t* e);
 };
 
 class AmsOperationSidebar;
@@ -459,10 +467,11 @@ struct SlotMenuHost {
 };
 
 /// Wire @p menu's action callback to the shared slot actions (LOAD, UNLOAD, EDIT,
-/// SPOOLMAN, SCAN_QR plus the backend-only ones) and show it at @p near_widget.
-/// AmsPanel and AmsOverviewPanel both open slot menus through this.
+/// SPOOLMAN, SCAN_QR plus the backend-only ones) and show it at @p near_widget
+/// (AmsContextMenu::show_near_widget(): around a slot widget, or at @p tap on a
+/// canvas). AmsPanel and AmsOverviewPanel both open slot menus through this.
 void open_slot_context_menu(AmsContextMenu& menu, const SlotMenuHost& host, int slot_index,
-                            lv_obj_t* near_widget, lv_point_t click_pt);
+                            lv_obj_t* near_widget, std::optional<lv_point_t> tap = std::nullopt);
 
 /// Open the slot editor for @p slot_index and commit what the user saves.
 void open_slot_editor(lv_obj_t* parent_screen, IMoonrakerAPI* api, int slot_index,

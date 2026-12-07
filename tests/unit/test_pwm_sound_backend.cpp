@@ -3,6 +3,7 @@
 
 #include "../test_helpers/live_thread_count.h"
 #include "../test_helpers/pwm_sound_backend_test_access.h"
+#include "../test_helpers/render_source_probe.h"
 #include "../test_helpers/scoped_env.h"
 #include "pwm_sound_backend.h"
 
@@ -72,39 +73,32 @@ static void cleanup_mock_sysfs(const std::string& base) {
 // Sysfs path construction
 // ============================================================================
 
-TEST_CASE("PWM backend constructs correct channel path", "[sound][pwm]") {
-    PWMSoundBackend backend("/sys/class/pwm", 0, 6);
-    REQUIRE(backend.channel_path() == "/sys/class/pwm/pwmchip0/pwm6");
-}
-
-TEST_CASE("PWM backend path works with different chip/channel", "[sound][pwm]") {
-    PWMSoundBackend backend("/sys/class/pwm", 2, 3);
-    REQUIRE(backend.channel_path() == "/sys/class/pwm/pwmchip2/pwm3");
-}
-
-TEST_CASE("PWM backend path works with custom base path", "[sound][pwm]") {
-    PWMSoundBackend backend("/tmp/fake_sysfs", 1, 0);
-    REQUIRE(backend.channel_path() == "/tmp/fake_sysfs/pwmchip1/pwm0");
+TEST_CASE("PWM backend builds its channel path from base, chip and channel", "[sound][pwm]") {
+    struct Row {
+        const char* base;
+        int chip;
+        int channel;
+        const char* path;
+    };
+    for (const Row& r : {Row{"/sys/class/pwm", 0, 6, "/sys/class/pwm/pwmchip0/pwm6"},
+                         Row{"/sys/class/pwm", 2, 3, "/sys/class/pwm/pwmchip2/pwm3"},
+                         // FIXED_TMP_OK: read-only input: the backend only joins paths under it
+                         Row{"/tmp/fake_sysfs", 1, 0, "/tmp/fake_sysfs/pwmchip1/pwm0"}}) {
+        INFO(r.path);
+        PWMSoundBackend backend(r.base, r.chip, r.channel);
+        CHECK(backend.channel_path() == r.path);
+    }
 }
 
 // ============================================================================
 // Frequency to period conversion
 // ============================================================================
 
-TEST_CASE("freq_to_period_ns converts 440 Hz correctly", "[sound][pwm]") {
-    // 1e9 / 440 = 2272727.27... → 2272727
-    uint32_t period = PWMSoundBackend::freq_to_period_ns(440.0f);
-    REQUIRE(period == 2272727);
-}
-
-TEST_CASE("freq_to_period_ns converts 1000 Hz correctly", "[sound][pwm]") {
-    uint32_t period = PWMSoundBackend::freq_to_period_ns(1000.0f);
-    REQUIRE(period == 1000000);
-}
-
-TEST_CASE("freq_to_period_ns converts 20000 Hz correctly", "[sound][pwm]") {
-    uint32_t period = PWMSoundBackend::freq_to_period_ns(20000.0f);
-    REQUIRE(period == 50000);
+TEST_CASE("freq_to_period_ns converts a frequency to its period in nanoseconds", "[sound][pwm]") {
+    // 1e9 / 440 = 2272727.27... truncates to 2272727.
+    CHECK(PWMSoundBackend::freq_to_period_ns(440.0f) == 2272727);
+    CHECK(PWMSoundBackend::freq_to_period_ns(1000.0f) == 1000000);
+    CHECK(PWMSoundBackend::freq_to_period_ns(20000.0f) == 50000);
 }
 
 TEST_CASE("freq_to_period_ns returns 0 for zero frequency", "[sound][pwm]") {
@@ -245,23 +239,23 @@ TEST_CASE("min note floor defaults to 20 ms and HELIX_PWM_MIN_NOTE_MS clamps to 
 TEST_CASE("PCM sample rate is 8 kHz", "[sound][pwm]") {
     // Piezo roll-off is ~3-4 kHz; rendering faster buys no audible content
     // while halving the time each duty-cycle write gets.
-    REQUIRE(PWMSoundBackend::PCM_SAMPLE_RATE == 8000);
+    REQUIRE(PWMSoundBackend::kPcmSampleRate == 8000);
 }
 
 TEST_CASE("PCM carrier frequency stays at 62.5 kHz", "[sound][pwm]") {
-    REQUIRE(PWMSoundBackend::PCM_CARRIER_HZ == 62500);
+    REQUIRE(PWMSoundBackend::kPcmCarrierHz == 62500);
 }
 
 TEST_CASE("PCM pacing constants are pinned", "[sound][pwm]") {
-    REQUIRE(PWMSoundBackend::PCM_RENDER_BUFFER_FRAMES == 512);
-    REQUIRE(PWMSoundBackend::PCM_PARK_SILENT_BUFFERS == 8);
-    REQUIRE(PWMSoundBackend::PCM_PARK_POLL_NS == 10000000LL);
-    REQUIRE(PWMSoundBackend::PCM_CATCHUP_MAX_SAMPLES == 2);
-    REQUIRE(PWMSoundBackend::PCM_SPIN_BUDGET_NS == 20000LL);
+    REQUIRE(PWMSoundBackend::kPcmRenderBufferFrames == 512);
+    REQUIRE(PWMSoundBackend::kPcmParkSilentBuffers == 8);
+    REQUIRE(PWMSoundBackend::kPcmParkPollNs == 10000000LL);
+    REQUIRE(PWMSoundBackend::kPcmCatchupMaxSamples == 2);
+    REQUIRE(PWMSoundBackend::kPcmSpinBudgetNs == 20000LL);
 }
 
 TEST_CASE("park_probe_frames derives frames from poll interval and rate", "[sound][pwm]") {
-    // PCM_PARK_POLL_NS * PCM_SAMPLE_RATE / 1e9 = 10000000 * 8000 / 1e9 = 80
+    // kPcmParkPollNs * kPcmSampleRate / 1e9 = 10000000 * 8000 / 1e9 = 80
     REQUIRE(PWMSoundBackend::park_probe_frames() == 80);
 }
 
@@ -360,6 +354,7 @@ TEST_CASE("set_render_source is refused before initialize", "[sound][pwm]") {
 }
 
 TEST_CASE("PWM backend fails to initialize with missing sysfs paths", "[sound][pwm]") {
+    // FIXED_TMP_OK: read-only input: no sysfs is at this path
     PWMSoundBackend backend("/tmp/nonexistent_pwm_path_12345", 0, 6);
     REQUIRE_FALSE(backend.initialize());
 }
@@ -800,6 +795,7 @@ TEST_CASE("Changing frequency updates period in sysfs", "[sound][pwm]") {
 // ============================================================================
 
 TEST_CASE("set_tone before initialize does not crash", "[sound][pwm]") {
+    // FIXED_TMP_OK: read-only input: no sysfs is at this path
     PWMSoundBackend backend("/tmp/nonexistent", 0, 6);
 
     // Should not crash — just a no-op since not initialized
@@ -871,7 +867,7 @@ class VirtualClock {
     /// Virtual time starts here — far from machine-uptime-scale CLOCK_MONOTONIC
     /// values, so a schedule base wrongly derived from the real clock is
     /// trivially distinguishable.
-    static constexpr int64_t START_NS = 1000000000LL;
+    static constexpr int64_t kStartNs = 1000000000LL;
 
     int64_t read() {
         if (jump_armed_.exchange(false)) {
@@ -906,7 +902,7 @@ class VirtualClock {
   private:
     // now_/deadlines_ are only touched from the render thread (both seams run
     // there); the test thread only arms the jump and reads the counters.
-    int64_t now_ = START_NS;
+    int64_t now_ = kStartNs;
     int64_t jump_ns_ = 0;
     std::atomic<bool> jump_armed_{false};
     std::vector<int64_t> deadlines_;
@@ -962,6 +958,25 @@ bool wait_for(const std::function<bool()>& pred, int timeout_ms = 15000) {
 
 } // namespace
 
+// The source captures a tracker its owner destroys as soon as
+// clear_render_source() returns (prestonbrown/helixscreen#2010). The probe
+// is declared first, so it outlives the backend and whatever still runs the
+// source.
+TEST_CASE("PWMSoundBackend::clear_render_source waits out a render call in flight",
+          "[sound][pwm][2161]") {
+    helix::test::RenderSourceProbe probe;
+    PwmVirtualRun run(2);
+    run.backend->set_render_source(probe.source());
+
+    // A finished call behind it and one in flight.
+    REQUIRE(probe.wait_for_call_in_flight());
+
+    run.backend->clear_render_source();
+    CHECK(probe.captured_gone());
+    CHECK_FALSE(probe.in_call());
+    CHECK(probe.no_call_after(probe.calls()));
+}
+
 TEST_CASE("render loop parks after sustained silence", "[sound][pwm]") {
     PwmVirtualRun run(2);
     run.backend->set_render_source(
@@ -1016,7 +1031,7 @@ TEST_CASE("non-zero buffer resets the silence run", "[sound][pwm]") {
     std::atomic<bool> gate_open{false};
     PwmVirtualRun run(3);
     run.backend->set_render_source([&](float* buf, size_t frames, int) {
-        if (frames != static_cast<size_t>(PWMSoundBackend::PCM_RENDER_BUFFER_FRAMES)) {
+        if (frames != static_cast<size_t>(PWMSoundBackend::kPcmRenderBufferFrames)) {
             std::memset(buf, 0, frames * sizeof(float)); // probes stay silent
             return;
         }
@@ -1061,7 +1076,7 @@ TEST_CASE("catch-up drops samples instead of bursting", "[sound][pwm]") {
     PwmVirtualRun run(8); // non-zero content never parks
     PWMSoundBackend* backend = run.backend.get();
     run.backend->set_render_source([&](float* buf, size_t frames, int) {
-        if (frames != static_cast<size_t>(PWMSoundBackend::PCM_RENDER_BUFFER_FRAMES)) {
+        if (frames != static_cast<size_t>(PWMSoundBackend::kPcmRenderBufferFrames)) {
             return;
         }
         int n = full_buffers.fetch_add(1);
@@ -1076,7 +1091,7 @@ TEST_CASE("catch-up drops samples instead of bursting", "[sound][pwm]") {
         if (n == 2) {
             // Arm a +10-sample-interval jump: it fires on the render thread's
             // next now_fn() call, mid-buffer — a scheduling stall.
-            run.clock.arm_jump(10 * (1000000000LL / PWMSoundBackend::PCM_SAMPLE_RATE));
+            run.clock.arm_jump(10 * (1000000000LL / PWMSoundBackend::kPcmSampleRate));
         }
     });
 
@@ -1104,7 +1119,7 @@ TEST_CASE("steady playback paces from the virtual clock's base", "[sound][pwm]")
         }
     });
 
-    const int64_t interval = 1000000000LL / PWMSoundBackend::PCM_SAMPLE_RATE;
+    const int64_t interval = 1000000000LL / PWMSoundBackend::kPcmSampleRate;
     REQUIRE(wait_for([&] { return run.clock.deadline_count() >= 24; }));
     run.backend->clear_render_source();
 
@@ -1113,7 +1128,7 @@ TEST_CASE("steady playback paces from the virtual clock's base", "[sound][pwm]")
     // The schedule base must come from the injected clock (virtual start +
     // one sample interval for the first deadline). A CLOCK_MONOTONIC base
     // sits at machine-uptime scale — far outside this window.
-    REQUIRE(deadlines[0] - VirtualClock::START_NS <= 2 * interval);
+    REQUIRE(deadlines[0] - VirtualClock::kStartNs <= 2 * interval);
     // Steady pacing: every consecutive deadline is exactly one sample
     // interval after the previous one.
     for (size_t i = 1; i < deadlines.size(); i++) {
@@ -1126,7 +1141,7 @@ TEST_CASE("a render source that fills nothing parks - stale buffer content is no
     std::atomic<int> full_buffers{0};
     PwmVirtualRun run(2);
     run.backend->set_render_source([&full_buffers](float* buf, size_t frames, int) {
-        if (frames != static_cast<size_t>(PWMSoundBackend::PCM_RENDER_BUFFER_FRAMES)) {
+        if (frames != static_cast<size_t>(PWMSoundBackend::kPcmRenderBufferFrames)) {
             return; // probe calls: write nothing
         }
         // First buffer: real audio. Every later buffer: return without
@@ -1156,7 +1171,7 @@ TEST_CASE("clear_render_source joins the render thread even while parked", "[sou
     std::atomic<int> full_buffers{0};
     PwmVirtualRun run(2);
     run.backend->set_render_source([&full_buffers](float* buf, size_t frames, int) {
-        if (frames != static_cast<size_t>(PWMSoundBackend::PCM_RENDER_BUFFER_FRAMES)) {
+        if (frames != static_cast<size_t>(PWMSoundBackend::kPcmRenderBufferFrames)) {
             return;
         }
         if (full_buffers.fetch_add(1) == 0) {
@@ -1213,7 +1228,7 @@ TEST_CASE("render loop paces near 8 kHz with real clock", "[sound][pwm][slow]") 
     // it, and load can only make these writes slower. A loop that stops
     // pacing bursts them in a few ms; an over-sleep of orders of magnitude
     // (a unit error in the deadline) misses wait_for's timeout.
-    constexpr uint64_t WRITES = 800; // 100 ms of audio at 8 kHz
+    constexpr uint64_t kWrites = 800; // 100 ms of audio at 8 kHz
     const auto start = std::chrono::steady_clock::now();
     backend.set_render_source([](float* buf, size_t frames, int sr) {
         for (size_t i = 0; i < frames; i++) {
@@ -1222,7 +1237,7 @@ TEST_CASE("render loop paces near 8 kHz with real clock", "[sound][pwm][slow]") 
         }
     });
 
-    REQUIRE(wait_for([&] { return PWMSoundBackendTestAccess::duty_writes(backend) >= WRITES; }));
+    REQUIRE(wait_for([&] { return PWMSoundBackendTestAccess::duty_writes(backend) >= kWrites; }));
     const auto elapsed = std::chrono::steady_clock::now() - start;
     backend.clear_render_source();
 
@@ -1346,4 +1361,46 @@ TEST_CASE("resolve_channel skips a malformed value", "[sound][pwm]") {
     }
     CHECK(chip == -1); // a rejected value never half-writes the outputs
     CHECK_FALSE(PWMSoundBackend::resolve_channel("", nullptr, chip, channel));
+}
+
+// ============================================================================
+// open_named_channel: the named-buzzer step of SoundManager::create_backend
+// ============================================================================
+
+TEST_CASE("open_named_channel opens a configured channel whose sysfs node exists", "[sound][pwm]") {
+    auto base = create_mock_sysfs(1, 2);
+
+    auto pwm = PWMSoundBackend::open_named_channel("1:2", nullptr, base);
+    REQUIRE(pwm != nullptr);
+    CHECK(pwm->channel_path() == base + "/pwmchip1/pwm2");
+    // A channel named for HelixScreen alone: a Klipper M300 never displaces it.
+    CHECK_FALSE(pwm->owns_sysfs_pwm_channel());
+    pwm.reset();
+
+    cleanup_mock_sysfs(base);
+}
+
+TEST_CASE("open_named_channel offers nothing when no channel is configured", "[sound][pwm]") {
+    // A real channel sits under the root, so only the missing setting can refuse it.
+    auto base = create_mock_sysfs(0, 6);
+    std::ofstream(base + "/pwmchip0/export") << "42";
+
+    CHECK(PWMSoundBackend::open_named_channel("", nullptr, base) == nullptr);
+    CHECK(PWMSoundBackend::open_named_channel("", "", base) == nullptr);
+    CHECK(PWMSoundBackend::open_named_channel("garbage", nullptr, base) == nullptr);
+    CHECK(read_sysfs_file(base + "/pwmchip0/export") == "42");
+
+    cleanup_mock_sysfs(base);
+}
+
+TEST_CASE("open_named_channel falls through when the configured node is absent", "[sound][pwm]") {
+    std::string tmpl = "/tmp/pwm_test_XXXXXX";
+    char* dir = mkdtemp(tmpl.data());
+    REQUIRE(dir != nullptr);
+    std::string base(dir);
+
+    // No pwmchip under the root at all: a board without a sysfs PWM controller.
+    CHECK(PWMSoundBackend::open_named_channel("0:6", nullptr, base) == nullptr);
+
+    cleanup_mock_sysfs(base);
 }

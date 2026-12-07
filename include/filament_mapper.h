@@ -2,6 +2,7 @@
 #pragma once
 
 #include "display_numbering.h"
+#include "filament_variants.h"
 #include "firmware_routing.h"
 #include "tool_mapping_origin.h"
 
@@ -53,11 +54,10 @@ struct AvailableSlot {
     int unit_index = 0;       ///< Unit index within the backend
     int local_slot_index = 0; ///< Slot index within its unit (for display labels)
     /// Unit name for display (empty = single-unit backend).
-    /// Default-initialised, like every field added after this struct's original
-    /// positional initializers: an aggregate initializer that stops short of a
+    /// Default-initialised: an aggregate initializer that stops short of a
     /// member with no default warns under -Wmissing-field-initializers, and
-    /// there are 200-odd such call sites in the mapper tests alone. The value
-    /// is the same one aggregate initialisation already gave it.
+    /// there are 200-odd such call sites in the mapper tests alone. The default
+    /// equals what aggregate initialisation gives the member anyway.
     std::string unit_display_name = {};
     /// Comma-separated hex codes for multi-color spools (companion to color_rgb;
     /// empty = single-color). Mirrors SlotInfo::multi_color_hexes. Kept last so
@@ -72,9 +72,31 @@ struct AvailableSlot {
     /// aggregate initializers in the tests stay valid.
     float remaining_weight_g = -1.0f;
 
+    /// The loaded filament's surface finish, from its names (SlotInfo::finish()).
+    /// Kept late for the same reason multi_color_hexes is.
+    helix::FilamentFinish finish = helix::FilamentFinish::None;
+
+    /// SlotInfo::translucent: a clear or see-through filament. Defaulted for
+    /// the aggregate initializers.
+    bool translucent = false;
+
     /// The word this slot's backend uses for one position. Defaulted so the
     /// ~200 aggregate initializers in the mapper tests stay valid.
     helix::ui::LaneNoun noun = helix::ui::LaneNoun::Slot;
+
+    /// SlotInfo::material_required: the printer will not print from this slot
+    /// until its material is set. Defaulted for the aggregate initializers.
+    bool material_required = false;
+
+    /// An empty slot that keeps the identity of the spool taken out of it
+    /// (classify_lane() == LaneState::Ghosted, the rule the unit's drawing uses): shown as
+    /// that spool, dimmed. Defaulted for the aggregate initializers.
+    bool ghost = false;
+
+    /// Why this slot's presence cannot be judged: the unit's link refusal
+    /// (unit_link_refusal()'s user_msg) while it does not answer, else empty.
+    /// Defaulted for the aggregate initializers.
+    std::string unavailable_reason = {};
 
     /// Unique key for this slot across all backends
     SlotKey key() const {
@@ -85,9 +107,9 @@ struct AvailableSlot {
 /// What is wrong with pairing one tool with one lane.
 ///
 /// Produced by FilamentMapper::classify_mismatches() and adopted whole, so a
-/// seeding path cannot pick up one warning and quietly miss the other - which
-/// is exactly how the six hand-written copies of the material rule would have
-/// drifted the moment a second flag was added beside it.
+/// seeding path cannot pick up one warning and quietly miss the other.
+/// Hand-written copies of the material rule drift apart the moment a second
+/// flag is added beside it.
 struct MismatchFlags {
     bool material_mismatch = false;
     bool color_mismatch = false;
@@ -111,6 +133,12 @@ struct ToolMapping {
         FIRMWARE_MAPPING, ///< Matched via current firmware tool-to-slot mapping
         COLOR_MATCH,      ///< Matched by closest color
         AUTO,             ///< No explicit mapping, let firmware decide
+        /// No colour matched and the routed lane was empty or taken, so the
+        /// seed settled on some other free loaded lane. A guess, not a match:
+        /// it is carried out only where every seeded lane is
+        /// (helix::printer::remap_carries_out_seed()), never written to a
+        /// printer's mapping table.
+        FREE_LANE_FALLBACK,
     };
     MatchReason reason = MatchReason::AUTO;
 
@@ -119,7 +147,7 @@ struct ToolMapping {
     /// NOTHING READS THIS TODAY. The chip's surround derives the same answer at
     /// render time from the lane it just resolved, deliberately: a verdict stored
     /// here outlives the lane it judged, because refresh_slot_data() replaces the
-    /// slot vector and rebuilds with the mappings untouched. So this field is
+    /// slot vector while a user's pick stays where it is. So this field is
     /// written for symmetry with material_mismatch and nothing else - the pair is
     /// adopted or not as a unit, which is what makes "take material, forget
     /// colour" unexpressible at a call site (see set_mismatches()).
@@ -137,6 +165,20 @@ struct ToolMapping {
     /// late field in this header is: the tests positionally aggregate-initialise
     /// this struct, and a bool inserted mid-struct silently rebinds them.
     bool color_mismatch = false;
+
+    /// True once the user chose this tool's lane (or Auto) by hand. An entry
+    /// left false is the seed's, and follows the printer when its lanes or
+    /// tool table change; one set true is kept as chosen.
+    bool user_picked = false;
+};
+
+/// Whether a seed may put a tool with no colour match and no usable routed lane
+/// on some other free loaded lane (MatchReason::FREE_LANE_FALLBACK). Refused, the
+/// tool stays on the lane the firmware routes it to, empty or shared, so
+/// preflight judges the lane that will actually print.
+enum class FreeLaneGuess {
+    Allowed,
+    Refused,
 };
 
 /// Pure logic class for computing filament-to-tool mappings.
@@ -145,13 +187,35 @@ struct ToolMapping {
 class FilamentMapper {
   public:
     /// Compute default mappings for all tools.
-    /// Priority: firmware mapping -> color match -> auto
+    /// Priority: firmware mapping -> color match -> the lane @p routing sends the
+    /// tool to -> any free loaded lane (only when @p guess allows it) -> auto
     static std::vector<ToolMapping> compute_defaults(const std::vector<GcodeToolInfo>& tools,
-                                                     const std::vector<AvailableSlot>& slots);
+                                                     const std::vector<AvailableSlot>& slots,
+                                                     const FirmwareRouting& routing = {},
+                                                     FreeLaneGuess guess = FreeLaneGuess::Allowed);
+
+    /// Replace every entry of @p current the user did not pick with @p seed's
+    /// entry for the same tool. True when anything changed.
+    static bool follow_seed(std::vector<ToolMapping>& current,
+                            const std::vector<ToolMapping>& seed);
+
+    /// Lay every entry of @p picks the user picked over @p current's entry for
+    /// the same tool, leaving the rest of @p current as it is.
+    static void apply_picks(std::vector<ToolMapping>& current,
+                            const std::vector<ToolMapping>& picks);
+
+    /// Record the user's pick for one tool: lane @p slot_index on @p backend_index, or
+    /// Auto when @p is_auto. Marks it user_picked, and re-classifies the pairing against
+    /// @p slots (a pick of Auto, or of a lane no longer present, leaves no warnings). The
+    /// mapping modal's row picker and the FILAMENTS card's chip dropdown both record a
+    /// pick through here.
+    static void pick_slot(ToolMapping& mapping, const GcodeToolInfo& tool,
+                          const std::vector<AvailableSlot>& slots, int slot_index,
+                          int backend_index, bool is_auto);
 
     /// Check if two colors are within matching tolerance.
     /// Uses weighted RGB distance (luminance-weighted) with tolerance of
-    /// COLOR_MATCH_TOLERANCE (50) units.
+    /// kColorMatchTolerance (50) units.
     static bool colors_match(uint32_t color_a, uint32_t color_b);
 
     /// The warnings that apply to pairing @p tool with the lane it resolved to.
@@ -204,21 +268,23 @@ class FilamentMapper {
     /// Toggle-aware mapping: the single place that turns the auto-color-map
     /// preference into a mapping. When @p auto_color_map is true, firmware
     /// mappings are cleared so they don't pre-empt color/type matches and
-    /// compute_defaults runs; otherwise use_current_assignments (positional).
+    /// compute_defaults runs; otherwise use_current_assignments (each tool on the
+    /// lane @p routing sends it to).
     /// This is the hoisted equivalent of FilamentMappingCard's seeding logic,
     /// so the card, the print-file swatch/preflight, and the live render all
     /// resolve the same way. Pure; no LVGL/AMS/Settings dependency (caller
     /// passes the resolved bool).
-    static std::vector<ToolMapping> effective_mappings(const std::vector<GcodeToolInfo>& tools,
-                                                       const std::vector<AvailableSlot>& slots,
-                                                       bool auto_color_map,
-                                                       const FirmwareRouting& routing = {});
+    static std::vector<ToolMapping>
+    effective_mappings(const std::vector<GcodeToolInfo>& tools,
+                       const std::vector<AvailableSlot>& slots, bool auto_color_map,
+                       const FirmwareRouting& routing = {},
+                       FreeLaneGuess guess = FreeLaneGuess::Allowed);
 
     /// Render convenience: effective_mappings + resolve_display_colors, scattered
     /// into a DENSE vector indexed by logical tool number (size = max
     /// tool_index + 1). Tool numbers not present in @p tools get 0x808080; used
     /// tools with no matched lane keep their slicer color. Ready to hand to
-    /// ui_gcode_viewer_set_tool_colors (which is logical-tool-indexed). Returns
+    /// helix::ui::gcode_viewer_set_tool_colors (which is logical-tool-indexed). Returns
     /// empty when @p tools is empty. Pure; no LVGL/AMS.
     static std::vector<uint32_t> effective_tool_colors(const std::vector<GcodeToolInfo>& tools,
                                                        const std::vector<AvailableSlot>& slots,
@@ -292,12 +358,12 @@ class FilamentMapper {
     /// A reprint has no detail view, no swatch card and no picker, so nothing on
     /// that path can recompute a colour match — the only thing that knows how the
     /// job was routed is the printer, and only while the task was still
-    /// configured (AmsBackend::last_print_tool_mapping() is that snapshot).
+    /// configured (IPrintRouting::last_print_tool_mapping() is that snapshot).
     ///
     /// Named and pure for the same reason effective_routing() is: getting it
     /// wrong is silent. An empty remap flows into build_preprint_gcode(), which
     /// resolves a tool it is not told about to that tool's firmware-default head,
-    /// so "we do not know how this job was routed" was emitted as
+    /// so "we do not know how this job was routed" would be emitted as
     /// SET_PRINT_EXTRUDER_MAP CONFIG_EXTRUDER=n MAP_EXTRUDER=n — actively erasing
     /// the crossover the original print installed.
     ///
@@ -326,13 +392,15 @@ class FilamentMapper {
     ///
     /// Identity mappings are omitted: the firmware already routes a tool to
     /// @p routing.head(tool), so emitting them would be noise. Entries with no
-    /// real slot assignment (mapped_slot < 0) are skipped.
+    /// real slot assignment (mapped_slot < 0) are skipped, and so are entries on
+    /// a backend other than the primary (mapped_backend > 0): @p routing and the
+    /// slot numbers sent are the primary backend's.
     ///
     /// @p routing MUST be the same map the seed used, or a lane-per-tool
     /// identity reads as a genuine remap and gets emitted.
     ///
     /// Single source of truth for PrintSelectDetailView::get_effective_remap()
-    /// and the preprint-gcode builders, which used to each carry their own copy.
+    /// and the preprint-gcode builders.
     static std::map<int, int> identity_filtered_remap(const std::vector<ToolMapping>& mappings,
                                                       const FirmwareRouting& routing = {});
 
@@ -363,7 +431,15 @@ class FilamentMapper {
     [[nodiscard]] static const AvailableSlot*
     resolve_mapped_slot(const ToolMapping& mapping, const std::vector<AvailableSlot>& slots);
 
-    static constexpr int COLOR_MATCH_TOLERANCE = 50;
+    /// The lane @p mapping prints from: resolve_mapped_slot() for a pick, and for
+    /// Auto the lane @p routing sends the tool to on the primary backend, whose
+    /// routing it is. nullptr when that lane is not among @p slots. Aliases
+    /// @p slots like resolve_mapped_slot().
+    [[nodiscard]] static const AvailableSlot*
+    resolve_printing_slot(const ToolMapping& mapping, const std::vector<AvailableSlot>& slots,
+                          const FirmwareRouting& routing);
+
+    static constexpr int kColorMatchTolerance = 50;
 };
 
 } // namespace helix

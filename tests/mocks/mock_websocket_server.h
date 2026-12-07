@@ -23,6 +23,7 @@
  */
 
 #include "hv/WebSocketServer.h"
+#include "json_fwd.h"
 
 #include <atomic>
 #include <functional>
@@ -31,8 +32,6 @@
 #include <mutex>
 #include <string>
 #include <vector>
-
-#include "hv/json.hpp"
 
 using json = nlohmann::json;
 
@@ -188,6 +187,13 @@ class MockWebSocketServer {
         return connection_count_.load();
     }
 
+    /// @p name from the most recent connection's upgrade request, "" if it had none.
+    std::string last_upgrade_header(const std::string& name) const {
+        std::lock_guard<std::mutex> lock(channels_mutex_);
+        const auto it = last_upgrade_headers_.find(name);
+        return it == last_upgrade_headers_.end() ? std::string{} : it->second;
+    }
+
     /**
      * @brief Get total number of requests received
      */
@@ -220,8 +226,15 @@ class MockWebSocketServer {
     Handler fallback_handler_;
     mutable std::mutex handlers_mutex_;
 
-    std::vector<WebSocketChannelPtr> channels_;
+    /// A client and the server loop that owns its connection. libhv's channel
+    /// state belongs to that loop's thread: reading it anywhere else races.
+    struct OpenChannel {
+        WebSocketChannelPtr channel;
+        std::shared_ptr<hv::EventLoop> loop;
+    };
+    std::vector<OpenChannel> channels_;
     mutable std::mutex channels_mutex_;
+    http_headers last_upgrade_headers_; ///< Guarded by channels_mutex_.
 
     std::vector<std::string> received_methods_;
     mutable std::mutex methods_mutex_;
