@@ -456,7 +456,8 @@ jobs:
     # cost is that a green run's long pole starts after the shell suite, and the
     # benefit is that a red one reports in minutes instead of two hours.
     needs: [changes, test-shell, test-telemetry-worker]
-    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
+    # Forks ship to their printers only, never macOS (a dev platform here).
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' && github.repository == 'prestonbrown/helixscreen' }}
     timeout-minutes: 65
 
     steps:
