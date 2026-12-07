@@ -997,16 +997,16 @@ TEST_CASE("CFS fork: slot data is not a tag reading", "[ams][cfs][fork][tag_link
     CHECK_FALSE(backend.tag_reading(2));
 }
 
-// The fork's box.py registers NOZZLE_CLEAN and no error-clear, error-resume
-// or tag re-read command (Jacob10383/k2-plus-custom-firmware extras/box.py).
+// The fork's box.py registers NOZZLE_CLEAN and BOX_ERROR_CLEAR, and no stock
+// error-resume or tag re-read command (redub23/k2-plus-custom-firmware extras/box.py).
 TEST_CASE("CFS fork: buttons send only commands the fork registers", "[ams][cfs][fork]") {
     helix::test::StartedBackend<CfsRemapHelper> backend;
     backend.fire_status(make_cfs_notification(make_flat_fork_box()));
     backend.captured.clear();
 
-    SECTION("Reset sends no stock error clear") {
+    SECTION("Reset clears the fork's errors with BOX_ERROR_CLEAR") {
         REQUIRE(backend.reset().success());
-        CHECK(backend.captured.empty());
+        CHECK(backend.captured == std::vector<std::string>{"BOX_ERROR_CLEAR"});
     }
     SECTION("Recover resumes through RESUME") {
         REQUIRE(backend.recover().success());

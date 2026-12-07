@@ -249,6 +249,11 @@ CXXFLAGS += $(VERSION_DEFINES)
 ifneq ($(origin HELIX_R2_BASE_URL),undefined)
 CXXFLAGS += -DHELIX_DEFAULT_R2_BASE_URL=\"$(HELIX_R2_BASE_URL)\"
 endif
+# `make HELIX_UPDATE_REPO=owner/repo` points the updater's GitHub release
+# lookups at a fork; unset, it reads prestonbrown/helixscreen.
+ifneq ($(origin HELIX_UPDATE_REPO),undefined)
+CXXFLAGS += -DHELIX_UPDATE_REPO=\"$(HELIX_UPDATE_REPO)\"
+endif
 
 # Strict mode: -Werror plus additional useful warnings
 ifeq ($(WERROR),1)

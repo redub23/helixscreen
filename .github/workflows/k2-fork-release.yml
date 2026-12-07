@@ -110,6 +110,7 @@ jobs:
           helixscreen/toolchain-k2 \
           make PLATFORM_TARGET=k2 HELIX_PACKAGING=1 SKIP_OPTIONAL_DEPS=1 \
             HELIX_RELEASE_OWNER=${{ github.repository_owner }} HELIX_R2_BASE_URL= \
+            HELIX_UPDATE_REPO=${{ github.repository }} \
             -j$(nproc)
 
     - name: Fix build directory ownership

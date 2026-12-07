@@ -103,7 +103,7 @@ namespace {
 
 /// GitHub repository whose releases this build updates from (-DHELIX_UPDATE_REPO=...).
 #ifndef HELIX_UPDATE_REPO
-#define HELIX_UPDATE_REPO "redub23/helixscreen"
+#define HELIX_UPDATE_REPO "prestonbrown/helixscreen"
 #endif
 
 constexpr const char* kGithubApiUrl =
