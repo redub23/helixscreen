@@ -55,7 +55,25 @@ jobs:
         if: steps.check.outputs.has_changes == 'true'
         id: sync
         run: |
+          merged=false
           if git merge upstream/main --no-edit; then
+            merged=true
+          else
+            # ui_xml/translations/*.xml are generated from translations/*.yml:
+            # take upstream's copy and regenerate rather than leave markers.
+            gen=$(git diff --name-only --diff-filter=U -- 'ui_xml/translations/*.xml')
+            if [ -n "$gen" ]; then
+              git checkout --theirs -- $gen
+              python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+              python3 scripts/generate_translations.py
+              git add ui_xml/translations
+            fi
+            if [ -z "$(git diff --name-only --diff-filter=U)" ]; then
+              git commit --no-edit
+              merged=true
+            fi
+          fi
+          if [ "$merged" = true ]; then
             echo "sync_status=clean" >> "$GITHUB_OUTPUT"
           else
             echo "sync_status=conflicts" >> "$GITHUB_OUTPUT"
