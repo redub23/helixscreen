@@ -109,6 +109,14 @@ TEST_CASE_METHOD(NotificationRowFixture,
         CHECK(row_hidden_after_activate());
     }
 
+    SECTION("a second bell copy alone hides the row") {
+        nlohmann::json copy = bell(true, 0, 0);
+        copy["id"] = "notifications:2";
+        home.set(home_layout(nlohmann::json::array({bell(false, -1, -1), copy})));
+        REQUIRE_FALSE(bell_placed());
+        CHECK(row_hidden_after_activate());
+    }
+
     SECTION("a removed bell shows the row") {
         home.set(home_layout(nlohmann::json::array({bell(false, 0, 0)})));
         REQUIRE_FALSE(bell_placed());
@@ -195,4 +203,12 @@ TEST_CASE_METHOD(NotificationRowFixture,
         REQUIRE(row != nullptr);
         CHECK(clicks_run(row, cb));
     }
+}
+
+TEST_CASE_METHOD(NotificationRowFixture,
+                 "The calibration screen's First-layer coach tile has its callback registered",
+                 "[advanced][first_layer_coach]") {
+    // The tile lives on the calibration hub, whose XML names this callback;
+    // the Advanced panel registers it.
+    CHECK(lv_xml_get_event_cb(nullptr, "on_first_layer_coach_clicked") != nullptr);
 }

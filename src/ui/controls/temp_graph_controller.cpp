@@ -8,6 +8,7 @@
 #include "core/observer_factory.h"
 #include "core/update_queue.h"
 #include "i_moonraker_client.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
 #include "system/crash_handler.h"
 #include "temperature_history_manager.h"
@@ -22,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace helix::temp_graph_internal {
+namespace helix::temp_graph::detail {
 
 namespace {
 
@@ -79,7 +80,7 @@ std::vector<int> decimate_indices(const std::vector<int64_t>& timestamps_ms, int
     return keep;
 }
 
-} // namespace helix::temp_graph_internal
+} // namespace helix::temp_graph::detail
 
 namespace helix {
 
@@ -153,7 +154,7 @@ std::vector<TempGraphController*>& live_controllers() {
 TempGraphController::TempGraphController(lv_obj_t* container,
                                          const TempGraphControllerConfig& config)
     : config_(config), container_(container),
-      now_ms_fn_(config.now_ms ? config.now_ms : &temp_graph_internal::wall_clock_ms) {
+      now_ms_fn_(config.now_ms ? config.now_ms : &temp_graph::detail::wall_clock_ms) {
     live_controllers().push_back(this);
 
     create_graph();
@@ -815,7 +816,7 @@ void TempGraphController::backfill_history() {
         sample_ts.reserve(samples.size());
         for (const auto& sample : samples)
             sample_ts.push_back(sample.timestamp_ms);
-        auto kept = temp_graph_internal::decimate_indices(sample_ts, config_.point_count);
+        auto kept = temp_graph::detail::decimate_indices(sample_ts, config_.point_count);
         if (kept.empty())
             continue;
 

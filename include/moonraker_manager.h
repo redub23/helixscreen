@@ -34,8 +34,9 @@ class MoonrakerManagerTestAccess;
 class PrintStopReasonTracker;
 } // namespace helix
 
-// Need full enum definition for inline helper function
-#include "printer_state.h"
+// Need full enum definitions for inline helper functions
+#include "klippy_state.h"
+#include "print_job_state.h"
 
 namespace helix {
 /// Settle the saved printer type for a launch with HELIX_MOCK_PRINTER set.
@@ -83,6 +84,20 @@ class MoonrakerManager {
     MoonrakerManager& operator=(const MoonrakerManager&) = delete;
     MoonrakerManager(MoonrakerManager&&) = delete;
     MoonrakerManager& operator=(MoonrakerManager&&) = delete;
+
+    /**
+     * @brief A watch-only client for a printer other than the active one: the
+     *        multi-printer dashboard's view of it (MoonrakerClient::set_watch_only).
+     *
+     * Under --test it is a mock printer instead, picked by @p mock_seed so a
+     * dashboard of several printers shows several states: seed % 4 is 0 printing,
+     * 1 paused mid-print, 2 idle, 3 unreachable (nullptr, as a printer that never
+     * answers). Null on the ESP32 firmware, which has no dashboard.
+     *
+     * @param api_key The watched printer's Moonraker API key, empty for none.
+     */
+    static std::unique_ptr<helix::IMoonrakerClient> create_watch_client(std::string api_key,
+                                                                        int mock_seed);
 
     /**
      * @brief Initialize Moonraker client and API

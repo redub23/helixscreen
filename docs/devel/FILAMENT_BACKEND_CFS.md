@@ -80,6 +80,18 @@ start left pending, or the clear when the file's tools are unknown. A restart fr
 beginning (`restart_print_from_beginning()`) carries no routing and sends the clear
 after its cancel.
 
+**External spool in the map.** box.py loads an unmapped `T<n>` from slot `n`, so a print
+reaches the external spool only through the map, at the `index` of the `external: true`
+entry (`external_slot_index_`: 4 with one box, 8 with two). The remap names it with the
+`kExternalSpoolSlot` (-2) sentinel and `print_map_gcode()` sends that index in its place.
+`print_map_reaches_external_spool()` answers true only with `BOX_PRINT_MAP` and a reported
+external entry; without the entry a remap to -2 is refused by `check_preprint_remap()`.
+With the external spool engaged (`loaded_slot` naming the entry), a print whose file uses
+one known tool runs from that spool (`helix::external_spool_print_remap()`), and the normal
+start, the reprint and the restart from the beginning all send that tool at the external
+index; the restart reads the file's tools for it. A stock box has no print map and is
+unchanged.
+
 A `Flat` box whose module we cannot identify still has its control paths refused by `reject_if_flat_schema()`. Full field mapping, command signatures and remaining gaps: `printer-research/CREALITY_CFS_K2_INTERNALS.md` § "Community Kalico port".
 
 [`Jacob10383/kalico`](https://github.com/Jacob10383/kalico) is the Kalico (Danger-Klipper) fork the port builds on — it is the firmware *base*, and it does **not** contain the CFS modules. box.py and its siblings are dropped in by the port's installer and are not committed to any public repo, so the repo link is context rather than a source for the command surface. To read the modules themselves, fetch them from the port's content-addressed firmware store: `printer-research/CREALITY_CFS_K2_INTERNALS.md` § "Getting the module source".
@@ -365,6 +377,25 @@ a job ends (any move out of Preparing, Printing or Paused) after the box reporte
 `filament_useup` rising edge, or a `key8xx` `!!` line) it sends `reset_gcode()`
 (`AmsBackendCfs::on_print_lifecycle_changed`). A job with no fault sends nothing, and the Fork
 dialect has no clear to send.
+
+**A runout with no box fault still gets guidance.** The CFS declares
+`raises_runout_fault_during_job`, so HelixScreen's runout guidance waits for the box's own
+fault on a paused print. The box speaks only from `BOX_CHECK_MATERIAL_REFILL`, which runs
+after Klipper's `PAUSE`; a `PAUSE` macro that errors (a K2's stock `PAUSE_EXTERNAL` reading
+`printer.fan` on a machine with no `[fan]`) ends the script before it, and the box says
+nothing. When no CFS fault dialog is on screen or has appeared within the CFS's
+`runout_fault_grace_s` (30 s) of the pause, and the box is not moving filament or holding
+an auto-refill backup for the loaded lane, the guidance shows
+(`include/runout_surface_ownership.h`). A gcode or macro error dialog is not the box's
+fault and does not hold the guidance back.
+
+The 30 s grace (`AmsBackendCfs::kTraits`) is the K2's time from the pause sample to the box's give-up line, read from
+the stock `printer.cfg` and `gcode_macro.cfg`: Klipper waits `pause_delay` (0.5 s, unset so
+default), then `PAUSE_EXTERNAL` waits out the queued print moves (`M400`, up to 2 s of
+lookahead), retracts 3 mm (0.7 s), lifts Z to 50 mm at 10 mm/s (up to 5 s) and runs
+`BOX_GO_TO_EXTRUDE_POS`, `BOX_NOZZLE_CLEAN` and `BOX_MOVE_TO_SAFE_POS`; the runout gcode
+then purges 30 mm at F600 (3 s). That is 11.2 s before the park and wipe, which have not
+been timed on hardware, so the grace leaves them more than half of it.
 
 ### Bypass / external spool
 

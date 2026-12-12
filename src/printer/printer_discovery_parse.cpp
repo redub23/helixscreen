@@ -3,6 +3,7 @@
 // Out-of-line PrinterDiscovery members: the object-list scan and config parsers.
 
 #include "ace_vocabulary.h"         // ace::kInstanceObjectPrefix
+#include "afc_status_parse.h"       // afc::is_unit_lane_class_object
 #include "ams_types.h"              // ams_type_to_string
 #include "chamber_heater_backend.h" // chamber::match, chamber::keyword_confidence
 #include "core/text_io.h"
@@ -12,6 +13,7 @@
 #include "lane_status_parse.h"       // lane_status::kObject
 #include "macro_patterns.h"
 #include "openams_api.h" // OpenAMS claims only a manager speaking its API
+#include "printer_detector.h"
 #include "printer_discovery.h"
 #include "start_macro_injection.h"
 #include "toolchanger_addon.h" // zmod_c5_present
@@ -340,8 +342,8 @@ void PrinterDiscovery::parse_objects(const nlohmann::json& objects) {
                 mmu_servo_names_.push_back(servo_name);
             }
         }
-        // AFC_stepper: may be lanes (Box Turtle) or motor components (Vivid).
-        // Collected separately; only used as lanes if no AFC_lane objects exist.
+        // AFC_stepper: may be lanes (Box Turtle) or motor components (ViViD drive and
+        // selector). Collected separately and sorted out after the loop.
         else if (name.rfind("AFC_stepper ", 0) == 0) {
             std::string stepper_name = name.substr(12); // Remove "AFC_stepper " prefix
             if (!stepper_name.empty()) {
@@ -368,6 +370,11 @@ void PrinterDiscovery::parse_objects(const nlohmann::json& objects) {
             if (!lane_name.empty()) {
                 afc_lane_names_.push_back(lane_name);
             }
+        }
+        // A unit type's own lane class (`AFC_canvas_lane CANVAS_1`): the lane also
+        // registers as `AFC_lane <name>`, which names it above.
+        else if (helix::afc::is_unit_lane_class_object(name)) {
+            // Nothing to collect: the AFC_lane alias carries the lane.
         }
         // AFC unit-level objects (BoxTurtle, OpenAMS, ViViD, NightOwl, etc.)
         // Any AFC_ object not matching known component prefixes is a unit type
@@ -574,7 +581,9 @@ void PrinterDiscovery::parse_objects(const nlohmann::json& objects) {
     if (afc_lane_names_.empty() && !afc_stepper_names.empty()) {
         afc_lane_names_ = std::move(afc_stepper_names);
     } else if (!afc_lane_names_.empty() && !afc_stepper_names.empty()) {
-        // Mixed setup: merge AFC_stepper lane names not already in AFC_lane list
+        // Mixed rig (a Box Turtle beside a CANVAS, OpenAMS or ViViD): a stepper named
+        // lane* with no AFC_lane twin is a Box Turtle lane. Other steppers are motors
+        // (Vivid_1_drive, HTLF_Selector) or a lane's AFC_stepper alias (CANVAS_n).
         std::unordered_set<std::string> existing(afc_lane_names_.begin(), afc_lane_names_.end());
         for (auto& name : afc_stepper_names) {
             if (name.rfind("lane", 0) == 0 && existing.find(name) == existing.end()) {
@@ -1105,6 +1114,7 @@ std::vector<std::string> PrinterDiscovery::tool_extruder_names() const {
 void PrinterDiscovery::clear() {
     objects_.clear();
     sections_.clear();
+    has_respond_.reset();
 
     // Hardware lists
     heaters_.clear();
@@ -1221,6 +1231,7 @@ void PrinterDiscovery::clear() {
     software_version_.clear();
     moonraker_version_.clear();
     os_version_.clear();
+    os_codename_.clear();
     cpu_arch_.clear();
     kinematics_.clear();
     build_volume_ = BuildVolume{};
@@ -1276,6 +1287,10 @@ void PrinterDiscovery::parse_extruder_dimensions(const nlohmann::json& settings)
         }
     };
     read_positive("filament_diameter", filament_diameter_mm_);
+}
+
+void PrinterDiscovery::parse_respond(const nlohmann::json& settings) {
+    has_respond_ = helix::json_util::find_object(settings, "respond") != nullptr;
 }
 
 void PrinterDiscovery::parse_pa_test_size(const nlohmann::json& settings) {
@@ -1485,6 +1500,57 @@ bool PrinterDiscovery::contains_word(const std::string& name, const std::string&
         const bool left_ok = (pos == 0) || (name[pos - 1] == '_');
         const bool right_ok = (end == name.size()) || (name[end] == '_');
         if (left_ok && right_ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PrinterDiscovery::has_filament_system(AmsType type) const {
+    if (type == AmsType::NONE) {
+        return false;
+    }
+    return mmu_type_ == type || std::find(coexisting_systems_.begin(), coexisting_systems_.end(),
+                                          type) != coexisting_systems_.end();
+}
+
+bool PrinterDiscovery::has_macro(const std::string& name) const {
+    return macros_.count(helix::text_io::to_upper(name)) > 0;
+}
+
+std::string PrinterDiscovery::macro_config_name(const std::string& name) const {
+    auto it = macro_config_names_.find(helix::text_io::to_upper(name));
+    return it == macro_config_names_.end() ? std::string{} : it->second;
+}
+
+bool PrinterDiscovery::macro_restarts_host(const std::string& name) const {
+    return host_restarting_macros_.count(helix::text_io::to_upper(name)) > 0;
+}
+
+bool PrinterDiscovery::macro_halts_host(const std::string& name) const {
+    return host_halting_macros_.count(helix::text_io::to_upper(name)) > 0;
+}
+
+bool PrinterDiscovery::print_macros_drive_leds() const {
+    static constexpr const char* kPrintMacroNames[] = {
+        "PRINT_START", "START_PRINT", "_PRINT_START", "_START_PRINT",
+        "PRINT_END",   "END_PRINT",   "_PRINT_END",   "_END_PRINT"};
+    for (const char* name : kPrintMacroNames) {
+        if (led_driving_macros_.count(name) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PrinterDiscovery::has_helix_macro(const std::string& macro_name) const {
+    return helix_macros_.count(helix::text_io::to_upper(macro_name)) > 0;
+}
+
+bool PrinterDiscovery::matches_any(const std::string& name,
+                                   const std::vector<std::string>& patterns) {
+    for (const auto& pattern : patterns) {
+        if (name == pattern) {
             return true;
         }
     }

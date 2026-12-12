@@ -7,6 +7,7 @@
 #include "ui_callback_helpers.h"
 #include "ui_component_keypad.h"
 #include "ui_error_reporting.h"
+#include "ui_heater_row_fit.h"
 #include "ui_nav.h"
 #include "ui_next_tick.h"
 #include "ui_preset_button_fit.h"
@@ -26,6 +27,8 @@
 #include "observe_language.h"
 #include "panel_widget_manager.h"
 #include "preset_materials.h"
+#include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "printer_temperature_state.h"
 #include "settings_manager.h"
@@ -419,7 +422,7 @@ void TempGraphOverlay::on_deactivating(DeactivateReason) {
     // Clear any pinned caption before the controller (and its graph) are torn
     // down below.
     if (controller_ && controller_->is_valid()) {
-        helix::temp_graph_internal::temp_graph_tooltip_clear(controller_->graph());
+        helix::temp_graph::detail::temp_graph_tooltip_clear(controller_->graph());
     }
 
     language_observer_.reset();
@@ -1142,5 +1145,8 @@ void helix::ui::register_heater_row_callbacks() {
     });
     lv_xml_register_event_cb(nullptr, "on_heater_row_chamber", [](lv_event_t* e) {
         open_from_heater_row(e, TempGraphOverlay::Mode::Chamber);
+    });
+    lv_xml_register_event_cb(nullptr, "heater_row_fit", [](lv_event_t* e) {
+        fit_heater_row(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
     });
 }

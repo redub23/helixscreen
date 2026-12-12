@@ -10,6 +10,7 @@
 #include "helix_fs.h"
 #include "helix_version.h"
 #include "host_identity.h"
+#include "install_provenance.h"
 #include "local_plugin_installer.h"
 #include "lvgl.h"
 #include "memory_utils.h"
@@ -40,12 +41,6 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
-#endif
-
-#if !defined(ESP_PLATFORM)
-extern "C" {
-extern char** environ; // the libc environment, which install.sh inherits
-}
 #endif
 
 namespace hfs = helix::fs;
@@ -191,14 +186,8 @@ static WaitResult run_sh(const std::vector<std::string>& sh_args, int timeout_se
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
 
     // Built before the fork: the child of a threaded process may not allocate.
-    constexpr std::string_view kJobStateVar = "HELIX_JOB_STATE=";
-    std::vector<char*> envp;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        if (std::string_view(*e).substr(0, kJobStateVar.size()) != kJobStateVar) {
-            envp.push_back(*e);
-        }
-    }
-    envp.push_back(nullptr);
+    auto env = ChildEnvironment::snapshot();
+    env.unset("HELIX_JOB_STATE");
     std::vector<const char*> argv = {"sh"};
     for (const auto& arg : sh_args) {
         argv.push_back(arg.c_str());
@@ -207,7 +196,7 @@ static WaitResult run_sh(const std::vector<std::string>& sh_args, int timeout_se
     ChildIo io;
     io.stdout_fd = fds[1];
     io.stderr_fd = fds[1];
-    const pid_t pid = spawn_child("/bin/sh", argv.data(), envp.data(), io);
+    const pid_t pid = spawn_child("/bin/sh", argv.data(), env.envp(), io);
     if (pid < 0) {
         result.error = result.spawn_failed = true;
         result.error_message = strerror(errno);
@@ -363,6 +352,10 @@ void HelixPluginInstaller::set_script_timeout_seconds(int seconds) {
     script_timeout_seconds_ = seconds;
 }
 
+void HelixPluginInstaller::set_service_definition_root(const std::string& root) {
+    service_definition_root_ = root;
+}
+
 bool HelixPluginInstaller::is_local_moonraker() const {
     const std::string url = current_websocket_url();
     if (url.empty()) {
@@ -438,6 +431,12 @@ HelixPluginInstaller::run_local_install(const LocalInstallJob& job) {
     return run;
 }
 
+namespace {
+// install.sh --auto's exit code for a read-only Moonraker with no writable
+// layer over its components (moonraker-plugin/install.sh, EXIT_INSTALL_READ_ONLY).
+constexpr int kInstallExitReadOnly = 5;
+} // namespace
+
 HelixPluginInstaller::SyncInstallResult
 HelixPluginInstaller::finish_local_install(const LocalInstallJob& job, const LocalInstallRun& run) {
     if (job.script_path.empty()) {
@@ -463,6 +462,10 @@ HelixPluginInstaller::finish_local_install(const LocalInstallJob& job, const Loc
         return {false, lv_tr("Installation failed: ") + result.error};
     }
     spdlog::error("[PluginInstaller] Installation failed (exit code {})", result.exit_code);
+    if (result.exit_code == kInstallExitReadOnly) {
+        return {false, lv_tr("This printer's firmware keeps Moonraker read-only, so the "
+                             "HelixPrint plugin cannot be installed on it.")};
+    }
     return {false, lv_tr("Installation failed. Check logs for details.")};
 }
 
@@ -573,7 +576,7 @@ PluginLinkCheck relink_plugin(const std::string& script_path, int timeout_second
         return PluginLinkCheck::Failed;
     }
     const WaitResult result =
-        run_install_script(script_path, "--relink", timeout_seconds, "Plugin relink");
+        run_install_script(script_path, "--relink-owner", timeout_seconds, "Plugin relink");
     if (result.spawn_failed || result.timed_out || result.error) {
         log_script_output(result.output, false);
         return PluginLinkCheck::Failed;
@@ -790,6 +793,19 @@ std::string HelixPluginInstaller::bundled_plugin_file() const {
         return "";
     }
     return std::string(hfs::parent_path(script)) + "/helix_print.py";
+}
+
+install_provenance::ServiceClaim HelixPluginInstaller::install_claim() const {
+#if defined(ESP_PLATFORM)
+    return install_provenance::ServiceClaim::NamesNoInstall;
+#else
+    const std::string script = get_install_script_path();
+    if (script.empty()) {
+        return install_provenance::ServiceClaim::NamesNoInstall;
+    }
+    const std::string install_root(hfs::parent_path(hfs::parent_path(script)));
+    return install_provenance::service_claim(install_root, service_definition_root_);
+#endif
 }
 
 std::string HelixPluginInstaller::bundled_plugin_version() const {

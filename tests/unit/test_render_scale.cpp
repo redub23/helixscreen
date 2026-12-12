@@ -6,12 +6,13 @@
 #include "touch_calibration.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
 #include "../catch_amalgamated.hpp"
 
-TEST_CASE("Android render scale picks the scale for each panel class", "[render_scale]") {
+TEST_CASE("Android layout scale picks the scale for each panel class", "[render_scale]") {
     struct Row {
         const char* name;
         int native_w;
@@ -28,6 +29,8 @@ TEST_CASE("Android render scale picks the scale for each panel class", "[render_
         {"3000-wide hdpi tablet", 3000, 240.0f, 2.0f},
         {"unknown dpi", 1920, 0.0f, 2.0f},
         {"unknown dpi, wide", 4000, 0.0f, 3.0f},
+        {"4K TV at 320 dpi lays out at exactly 1920", 3840, 320.0f, 2.0f},
+        {"just past 4K at 320 dpi", 3842, 320.0f, 3.0f},
         {"225 dpi boundary", 1600, 225.0f, 1.0f},
         {"just over 225 dpi", 1600, 226.0f, 1.5f},
         {"260 dpi boundary", 1920, 260.0f, 1.5f},
@@ -39,12 +42,100 @@ TEST_CASE("Android render scale picks the scale for each panel class", "[render_
     }
 }
 
+TEST_CASE("Android layout scale does not change when the device turns", "[render_scale]") {
+    // A 4000x2160 surface at 320 dpi reads 3 on its long side; judged on the
+    // short side, turned upright, it would read 2.
+    CHECK(helix::android_layout_scale(4000, 2160, 320.0f) == 3.0f);
+    CHECK(helix::android_layout_scale(2160, 4000, 320.0f) == 3.0f);
+}
+
+TEST_CASE("Android layout scale is 1 while the surface size is unknown", "[render_scale]") {
+    CHECK(helix::android_layout_scale(0, 1080, 320.0f) == 1.0f);
+    CHECK(helix::android_layout_scale(1920, 0, 320.0f) == 1.0f);
+    CHECK(helix::android_layout_scale(1920, 1080, 320.0f) == 2.0f);
+}
+
 TEST_CASE("Render logical size rounds to the nearest pixel", "[render_scale]") {
     CHECK(helix_render_logical_size(1920, 1.5f) == 1280);
     CHECK(helix_render_logical_size(1200, 1.5f) == 800);
     CHECK(helix_render_logical_size(2560, 1.5f) == 1707);
     CHECK(helix_render_logical_size(2400, 2.0f) == 1200);
     CHECK(helix_render_logical_size(1001, 2.0f) == 501);
+}
+
+namespace {
+/// True when the placement's native rectangle lies inside the safe area.
+bool inside_safe_area(const helix_render_placement_t& p, int native_w, int native_h,
+                      helix_render_insets_t in) {
+    return p.x >= in.left && p.y >= in.top && p.x + p.w <= native_w - in.right &&
+           p.y + p.h <= native_h - in.bottom;
+}
+
+/// True when the placement's native rectangle is centred in the safe area, to a pixel.
+bool centred_in_safe_area(const helix_render_placement_t& p, int native_w, int native_h,
+                          helix_render_insets_t in) {
+    const int left = p.x - in.left;
+    const int right = (native_w - in.right) - (p.x + p.w);
+    const int top = p.y - in.top;
+    const int bottom = (native_h - in.bottom) - (p.y + p.h);
+    return std::abs(left - right) <= 1 && std::abs(top - bottom) <= 1;
+}
+} // namespace
+
+TEST_CASE("iOS canvas stays inside the safe area in both orientations", "[render_scale]") {
+    // iPhone 16, 1179x2556 native at 460 dpi: Dynamic Island 59 pt and home indicator 34 pt
+    // upright, 59 pt each side and 21 pt below turned, at 3 native pixels per point.
+    const helix_render_insets_t upright{0, 177, 0, 102};
+    const auto portrait = helix_render_safe_placement(1179, 2556, upright, 460.0f);
+    CHECK(portrait.scale == 2.0f);
+    CHECK(portrait.logical_w == 589);
+    CHECK(portrait.logical_h == 1138);
+    CHECK(inside_safe_area(portrait, 1179, 2556, upright));
+    CHECK(centred_in_safe_area(portrait, 1179, 2556, upright));
+    // The top inset is the larger, so the canvas sits lower than a centred one would.
+    CHECK(portrait.y >= 177);
+
+    const helix_render_insets_t turned{177, 0, 177, 63};
+    const auto landscape = helix_render_safe_placement(2556, 1179, turned, 460.0f);
+    CHECK(landscape.scale == 2.0f);
+    CHECK(landscape.logical_w == 1101);
+    CHECK(landscape.logical_h == 558);
+    CHECK(inside_safe_area(landscape, 2556, 1179, turned));
+    CHECK(centred_in_safe_area(landscape, 2556, 1179, turned));
+}
+
+TEST_CASE("iOS canvas fills the safe area at the render scale", "[render_scale]") {
+    // 1.5x: an odd safe width leaves at most one native pixel unused.
+    const helix_render_insets_t in{10, 20, 11, 30};
+    const auto p = helix_render_safe_placement(1640, 2360, in, 240.0f);
+    REQUIRE(p.scale == 1.5f);
+    CHECK(inside_safe_area(p, 1640, 2360, in));
+    CHECK(centred_in_safe_area(p, 1640, 2360, in));
+    CHECK(1640 - 21 - p.w <= 1);
+    CHECK(2360 - 50 - p.h <= 1);
+}
+
+TEST_CASE("iOS canvas is centred in the safe area's slack", "[render_scale]") {
+    // At 4x a 6999x3999 safe area holds a 1749x999 canvas, 3 native pixels short each way.
+    const helix_render_insets_t in{0, 1, 1, 0};
+    const auto p = helix_render_safe_placement(7000, 4000, in, 0.0f);
+    REQUIRE(p.scale == 4.0f);
+    CHECK(inside_safe_area(p, 7000, 4000, in));
+    CHECK(centred_in_safe_area(p, 7000, 4000, in));
+}
+
+TEST_CASE("iOS canvas keeps its scale when the device turns", "[render_scale]") {
+    // 3000x1800 at 240 dpi reads 2 on its long side; its short side alone would read 1.5.
+    const helix_render_insets_t none{0, 0, 0, 0};
+    CHECK(helix_render_safe_placement(3000, 1800, none, 240.0f).scale == 2.0f);
+    CHECK(helix_render_safe_placement(1800, 3000, none, 240.0f).scale == 2.0f);
+}
+
+TEST_CASE("iOS canvas ignores insets that leave no safe area", "[render_scale]") {
+    const helix_render_insets_t all{600, 0, 600, 0};
+    const auto p = helix_render_safe_placement(1179, 2556, all, 460.0f);
+    CHECK(p.x == 0);
+    CHECK(p.logical_w == 589);
 }
 
 TEST_CASE("Linux render scale: the environment, then the setting, then 1", "[render_scale]") {

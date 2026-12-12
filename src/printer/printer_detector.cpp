@@ -9,6 +9,7 @@
 #include "core/error_reporting.h"
 #include "core/file_io.h"
 #include "core/text_io.h"
+#include "discovery_wiring.h"
 #include "filament_sensor_manager.h"
 #include "helix_fs.h"
 #include "json_utils.h"
@@ -528,6 +529,8 @@ std::vector<std::string> get_field_data(const PrinterHardwareData& hardware,
         return {hardware.mcu};
     if (field == "cpu_arch")
         return {hardware.cpu_arch};
+    if (field == "os_codename")
+        return {hardware.os_codename};
 
     // Unknown field - return empty vector
     return {};
@@ -676,7 +679,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
             return kHeuristicExclude;
         }
     } else if (type == "led_exclude" || type == "sensor_exclude" || type == "fan_exclude" ||
-               type == "object_exclude") {
+               type == "object_exclude" || type == "os_codename_exclude") {
         // Presence as evidence against: the entry's machine never carries this
         // pattern, so a snapshot that has it is some other machine. The
         // counterpart of *_required for the sibling that lacks the hardware.
@@ -2039,6 +2042,7 @@ PrinterDetectionResult PrinterDetector::auto_detect(const helix::PrinterDiscover
     hw_data.mcu = discovery.mcu();
     hw_data.mcu_list = discovery.mcu_list();
     hw_data.cpu_arch = discovery.cpu_arch();
+    hw_data.os_codename = discovery.os_codename();
     hw_data.objects_reported = discovery.objects_reported();
 
     return detect(hw_data);

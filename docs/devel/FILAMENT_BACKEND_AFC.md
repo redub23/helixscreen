@@ -22,6 +22,7 @@ AFC hardware types register as different Klipper object prefixes:
 | CFS (Creality) | `AFC_CFS {name}` | `AFC_lane lane{N}` | `AFC_hub {name}` | From the unit's lanes and extruders |
 | HTLF, ViViD, Claymore | `AFC_HTLF {name}`, `AFC_vivid {name}`, `AFC_Claymore {name}` | `AFC_lane lane{N}` (the unit's own drive and selector are `AFC_stepper`) | `AFC_hub {name}` | From the unit's lanes and extruders |
 | NightOwl, QuattroBox, EMU | `AFC_NightOwl {name}`, `AFC_QuattroBox {name}`, `AFC_EMU {name}` | `AFC_stepper lane{N}` | `AFC_hub {name}` | From the unit's lanes and extruders |
+| Elegoo CANVAS (COSMOS's AFC fork) | `AFC_canvas CANVAS_1` | `AFC_canvas_lane CANVAS_{N}`, also `AFC_lane` and `AFC_stepper` | `AFC_hub toolhead_4way_hub` | HUB; see [Elegoo CANVAS](#elegoo-canvas-afc_canvas-name) |
 
 The rows after Toolchanger are read from the unit templates on AFC's DEV branch; ACE, ACE 2
 and CFS are not in v1.2.0. HelixScreen needs no per-type code for them: every AFC object that
@@ -249,6 +250,11 @@ writes `lane_data` on AFC. The lane shows what AFC reports (`AFC_stepper` / `AFC
   `SET_FILAMENT_INFO LANE=<lane> VENDOR=<vendor> NAME=<name>` (AFC #893) and keeps them across
   restarts; a Spoolman-linked lane takes both from Spoolman. On v1.2.0, and for a value
   `SET_FILAMENT_INFO` cannot carry, they stay in HelixScreen's record below.
+- **Orca filament id** goes out as `SET_FILAMENT_ID LANE=<lane> FILAMENT_ID=<id>` only when AFC
+  registers that command (`printer.gcode.help`); no AFC release has it today. The id is the linked
+  spool's `orca_filament_id`, else the catalog product's; a family's Generic preset is never sent.
+  It goes out when the edit changes it, and again after a spool fetch or unlink rewrites the lane;
+  an empty id clears it. HelixScreen never writes `lane_data`: AFC publishes the id itself.
 - **Fields AFC cannot hold** (color name, catalog pick, total weight, and the vendor and name
   above where AFC cannot take them) go to HelixScreen's extras namespace
   `helix-screen-afc-overrides`, read by the same 10 s poll as every lane record; a spool id,
@@ -994,8 +1000,11 @@ absent from `src/` and `include/`, and is recorded here so the reasoning is not 
 | Spoolman | Yes | -- |
 | Auto-Heat on Load | Yes | AFC uses `default_material_temps` from config |
 | Dryer | ACE units only | `AFC_ACE_DRY` / `AFC_ACE_DRY_STOP` on AFC's DEV branch (AFC #879; see [ACE Pro units](#ace-pro-units-afc_ace-name-afc_ace2-name)) |
-| Device Actions | Yes | Setup, Speed, Toolhead, Maintenance, Hub & Cutter, Tip Forming, Purge & Wipe (see [Device Operations Overlay](FILAMENT_MANAGEMENT.md#device-operations-overlay)) |
+| Device Actions | Yes | Setup, Speed, Toolhead, Maintenance, Hub & Cutter, Purge & Wipe, Print Behavior (see [Device Operations Overlay](FILAMENT_MANAGEMENT.md#device-operations-overlay)) |
 | Tip forming tuning | `ITipForming`, with `[AFC_form_tip]` and `form_tip_cmd: AFC` | `SET_TIP_FORMING` at runtime, `AFC_TOGGLE_MACRO FORM_TIP=` for unloads, AFC.cfg written on Save (`src/printer/ams_backend_afc_tip_forming.cpp`; the tuner is in [CALIBRATION.md](CALIBRATION.md#the-tip-forming-tuner)) |
+| Hub & Cutter settings | `cut`, `cut_dist`, `afc_bowden_length`, `assisted_retract` of the hub the bowden slider sets (`bowden_hub_unlocked`) | Read from and saved, one key at a time, to the file holding that hub's `[AFC_hub <name>]`: AFC.cfg, else any other `AFC/*.cfg`. AFC's installer puts it in the unit's own `AFC/AFC_<unit>.cfg` (templates/AFC_Turtle_1.cfg), reached through printer.cfg's `[include AFC/*.cfg]`, so HelixScreen lists `AFC/` rather than following AFC.cfg's includes (`src/printer/ams_backend_afc_config_files.cpp`) |
+| Config-backed settings | The hub settings above and `[AFC_poop] purge_length` in AFC.cfg | Each edit is written at once with `AfcConfigManager::write_key` (`AmsBackendAfc::write_config_setting`): the file is fetched again, only that key changes, and that is written back, so edits made in a web editor since connect stay. A file that no longer has the section, or the key the screen's copy had, is not written. Writes to one file run one at a time; a value the file already holds writes nothing. AFC reads these at startup, so a toast says the change applies after the next Klipper restart; only `afc_bowden_length` also goes live, through `SET_BOWDEN_LENGTH HUB=<hub> LENGTH=<mm>`. A failed or refused write shows an error toast and the copy returns to the file's value. The hub `cut` flag of any of these files also sets the tip method (`any_config_hub_cuts`) |
+| Tip forming values | `ramming_volume`, `unloading_speed_start`, `cooling_tube_length` and the rest | AFC reads them from `[AFC_form_tip]` in AFC.cfg, and the tip forming tuner edits them there (row above). AFC_Macro_Vars.cfg holds only macro variables and is not read |
 
 **Bypass: virtual switch or automatic hardware sensor.** AFC looks up
 `[filament_switch_sensor bypass]` at startup (AFC.py, where it sets `self.bypass`). With none
@@ -1109,7 +1118,68 @@ The `kShellRows` table in `src/ui/filament/ams_unit_shell.cpp` matches AFC's typ
 start of the unit's name: an `ACE <name>` or `ACE2 <name>` unit draws as the ACE Pro (one
 drawing serves the ACE Pro and the ACE Pro 2), and a `CFS <name>` unit as the CFS. A
 `Claymore` unit keeps the generic tray: no drawing of it exists, and the HTLF drawing is
-deliberately not matched to it.
+deliberately not matched to it. A `canvas <name>` unit draws as the Elegoo CANVAS.
+
+#### Elegoo CANVAS (`AFC_canvas <name>`)
+
+[OpenCentauri COSMOS](https://github.com/OpenCentauri/cosmos) runs the CANVAS, the four-lane
+unit of the Centauri Carbon 2 Combo (also fitted to the Centauri Carbon), through a fork of
+AFC: `suchmememanyskill/AFC-Klipper-Add-On` branch `DEV`, pinned by COSMOS's
+`meta-opencentauri/recipes-data/klipper-afc-addon/afc_0.1.bb` (SRCREV
+`b1e8e18ba0a155440f5903b6e1a7c07dd4ba7bc4` as read). The fork adds AFC_canvas.py
+(`afcCanvas(afcUnit)`, type `canvas`) and AFC_canvas_lane.py
+(`AFCCanvasLane(AFCLane)`, a DC motor per lane with a hall odometer, white and red LEDs).
+COSMOS includes `canvas.cfg` (per model, under `klipper-afc-addon/files/centauri-carbon-{1,2}/`)
+when `elegoo_canvas = True` in `cosmos.conf`; it keeps AFC's config read-only in
+`/etc/klipper/config/extras-readonly/`, so there is no `AFC/AFC.cfg`. On any AFC install, a
+config-backed device action whose file the printer answers is not there (`AfcConfigManager`
+`LoadState::Missing`), or whose hub's `[AFC_hub]` section no AFC file holds, is dropped. A fetch
+(or the listing of `AFC/`) that fails for another reason is retried once, and then its actions stay, disabled with "Could not
+read the AFC config"; while a fetch is pending they read "Loading configuration...".
+
+| Object | What it is |
+|--------|------------|
+| `AFC_canvas CANVAS_1` | The unit: AFC_unit's `lanes`, `extruders`, `hubs`, `buffers` |
+| `AFC_canvas_lane CANVAS_1`..`_4` | The lanes (T0-T3, `dist_hub` 1200, a prep sensor, no load sensor). Each registers itself again as `AFC_lane <name>` and `AFC_stepper <name>` (`_register_frontend_compat_aliases`): one Python object under three names. Its status adds `canvas_motor`, `odometer_count`, `odometer_distance` |
+| `AFC_hub toolhead_4way_hub` | The combiner, at the toolhead: its switch is the toolhead's pre-gear sensor (`hotend:PB1` on the CC2), `afc_bowden_length` 8 mm |
+| `AFC_extruder extruder` | `pin_tool_start` on the same pin, no `tool_end` |
+| `canvas_rfid CANVAS_1` | The unit's one RFID reader (COSMOS's canvas_rfid.py) |
+
+What HelixScreen does with it:
+
+- **Each lane once.** `afc::is_unit_lane_class_object` keeps `AFC_<type>_lane <name>` out of
+  the unit objects in discovery, and `afc::distinct_status_objects` subscribes each lane under
+  `AFC_lane` only (`src/printer/afc_status_parse.cpp#distinct_status_objects`).
+- **Lanes numbered 1-4.** The unit prints 1-4 over its lanes and names them `CANVAS_1`..`_4`,
+  so an all-CANVAS system sets `AmsSystemInfo::lanes_count_from_zero` false over AFC's
+  count-from-0 default (the user's own choice still wins). One row of `kAfcUnitTypeRows` in
+  `src/printer/ams_backend_afc.cpp` holds what a unit type differs in.
+- **No calibration.** AFC_canvas answers `UNIT_CALIBRATION`, lane, bowden and TD-1
+  calibration with "Canvas does not support calibration", so the calibration wizard is
+  disabled when every unit is a CANVAS (the same row).
+- **No bowden length sent.** The 8 mm hub-to-gears length lies below the bowden slider's
+  100-2000 mm range, and CANVAS co-feeds that length past the toolhead sensor on every load.
+  On any AFC unit, a slider whose value is outside its range stays, disabled, with its value
+  and why ("Set to 8 mm in the config, outside this control's range"), and the backend's
+  `bowden_length_` is unset until a hub's status states it, so the bowden sliders sit disabled
+  and `SET_BOWDEN_LENGTH` is refused until then. A disabled action is refused by
+  `device_action_refusal`, so neither path can send a value.
+- **No Reset Motor Timer.** AFC registers `AFC_RESET_MOTOR_TIME` only for a lane with an
+  espooler motor (AFC_assist.py); CANVAS lanes have none, so an all-CANVAS system drops the action.
+- **RFID.** COSMOS's `canvas_rfid.cfg` applies a scan to the next lane loaded within 120 s
+  (`AFC_POST_PREP`), or to the lane picked in its action prompt, with `SET_COLOR`,
+  `SET_MATERIAL`, `SET_WEIGHT` and `AFC_SET_SPOOL_TEMP`: the lane fields above carry it, and
+  nothing reads `canvas_rfid` directly.
+- **Cold unload.** COSMOS's `afc.cfg` renames `TOOL_UNLOAD` and adds `COLD_UNLOAD=1` when the
+  printer is idle and the nozzle cold (`supports_cold_unload: True`); the backend sends
+  `TOOL_UNLOAD` without preheating, so this needs nothing from it.
+- **Load and unload.** `canvas_tool_load` / `canvas_tool_unload` run behind the usual
+  `CHANGE_TOOL` / `TOOL_LOAD` / `TOOL_UNLOAD` / `LANE_UNLOAD`; `[AFC] tool_cut` is on with
+  `CUT_FILAMENT`.
+
+None of this has run against a real CANVAS: `tests/fixtures/afc_canvas_cc2.json` is built from
+the configs and `get_status()` methods above, and `HELIX_MOCK_AMS=canvas` (the `cc2` persona's
+default) publishes the same objects.
 
 #### Lane temperatures, vendor and filament name
 

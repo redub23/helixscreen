@@ -20,6 +20,7 @@
 #include "panel_widget_registry.h"
 #include "panel_widget_size.h"
 #include "printer_discovery.h"
+#include "printer_temperature_state.h"
 #include "temperature_sensor_manager.h"
 #include "tool_state.h"
 
@@ -456,8 +457,8 @@ TEST_CASE("TempGraphWidget: generation counter increments on config save path",
     // generation_ starts at 0 and is bumped on attach() and on config save.
     // We test that two widgets created independently get independent state.
 
-    TempGraphWidget w1("test_gen_1");
-    TempGraphWidget w2("test_gen_2");
+    TempGraphWidget w1("temp_graph");
+    TempGraphWidget w2("temp_graph:2");
 
     nlohmann::json cfg = {{"sensors",
                            {
@@ -1068,7 +1069,7 @@ bool series_visible(const TempGraphWidget& w, const std::string& klipper_name) {
     const SeriesId id = controller->series_id_for(klipper_name);
     if (id == SeriesId::None)
         return false;
-    const auto* meta = helix::temp_graph_internal::find_meta_by_id(controller->graph(), id);
+    const auto* meta = helix::temp_graph::detail::find_meta_by_id(controller->graph(), id);
     REQUIRE(meta != nullptr);
     return meta->visible;
 }

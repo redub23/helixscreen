@@ -18,12 +18,12 @@
 
 #include "lvgl/lvgl.h"
 
+#include <optional>
+
 // Include theme_loader for ModePalette and ThemeData definitions
 #include "theme_loader.h"
 
-// ============================================================================
 // Table-Driven Style System Types
-// ============================================================================
 
 /// Style roles - each represents a semantic style in the theme system.
 /// Used to index into the style table for O(1) lookups.
@@ -36,6 +36,11 @@ enum class StyleRole {
     Pressed,
     CardPressed,
     Focused,
+    FocusRing,     ///< key or D-pad focus (LV_STATE_FOCUS_KEY)
+    FocusEdit,     ///< a value widget a key press put in edit mode (LV_STATE_EDITED)
+    FocusKnob,     ///< key focus on a slider or arc, drawn around its knob
+    FocusKnobEdit, ///< a slider or arc in key edit mode, drawn around its knob
+    FocusTrack,    ///< a slider's or arc's track under key focus: no ring of its own
     TextPrimary,
     TextMuted,
     TextSubtle,
@@ -57,6 +62,14 @@ enum class StyleRole {
     ButtonOutline,
     ButtonSuccess,
     ButtonWarning,
+    /// The accent variants drawn solid whatever the theme's button_style: a
+    /// dialog's confirming action (ui_button solid="true").
+    ButtonPrimarySolid,
+    ButtonSecondarySolid,
+    ButtonTertiarySolid,
+    ButtonDangerSolid,
+    ButtonSuccessSolid,
+    ButtonWarningSolid,
     ButtonDisabled,
     ButtonPressed,
     SeverityInfo,
@@ -69,6 +82,8 @@ enum class StyleRole {
     Slider,
     Spinner,
     Arc,
+    ProgressTrack,     ///< a progress_bar's track (LV_PART_MAIN), per the theme's progress_style
+    ProgressIndicator, ///< a progress_bar's fill (LV_PART_INDICATOR)
     COUNT
 };
 
@@ -98,6 +113,10 @@ struct ThemePalette {
     int shadow_width = 0;
     int shadow_opa = 0;
     int shadow_offset_y = 2;
+    /// How the accent button variants are drawn (theme `button_style`).
+    helix::ButtonStyle button_style = helix::ButtonStyle::Solid;
+    /// How progress bars are drawn (theme `progress_style`).
+    helix::ProgressStyle progress_style = helix::ProgressStyle::Sweep;
     /// Glass appearance: the shared styles carry glass shadows and rims. Set by ThemeManager
     /// from set_glass(), never by a theme file.
     bool glass = false;
@@ -119,6 +138,21 @@ void configure_pressed_for_tier(lv_style_t* style, PlatformTier tier,
 
 /// The card Pressed role: configure_pressed_for_tier with the primary ring.
 void configure_card_pressed(lv_style_t* style, const ThemePalette& palette);
+
+/// The FocusRing role: the ring a key or D-pad focus wears.
+void configure_focus_ring(lv_style_t* style, const ThemePalette& palette);
+
+/// The FocusEdit role: the ring a value widget wears in key edit mode.
+void configure_focus_edit(lv_style_t* style, const ThemePalette& palette);
+
+/// The FocusKnob role: the focus ring around a slider's or arc's knob.
+void configure_focus_knob(lv_style_t* style, const ThemePalette& palette);
+
+/// The FocusKnobEdit role: the edit-mode ring around a slider's or arc's knob.
+void configure_focus_knob_edit(lv_style_t* style, const ThemePalette& palette);
+
+/// The FocusTrack role: clears the track's outline, so the knob alone shows focus.
+void configure_focus_track(lv_style_t* style, const ThemePalette& palette);
 
 /**
  * @brief Breakpoint suffix for the nav_width token, e.g. "_small".
@@ -301,10 +335,6 @@ class ThemeManager {
     void apply_palette(const ThemePalette& palette);
 };
 
-// ============================================================================
-// End Table-Driven Style System Types
-// ============================================================================
-
 // Theme colors: Use theme_manager_get_color() to retrieve from globals.xml
 // Available tokens: primary_color, text_primary, text_muted, success_color, etc.
 
@@ -414,9 +444,8 @@ void theme_manager_deinit();
  *                   breakpoint matched to the cramped axis).
  * @return one of "_micro", "_tiny", "_small", "_medium", "_large", "_xlarge",
  *         "_xxlarge". The band boundaries are the UI_BREAKPOINT_*_MAX defines in
- *         include/ui_breakpoint.h and are not repeated here - this list used to
- *         omit both "_micro" and "_xxlarge", which hid that a 480x272 screen
- *         (min dimension 272, so "_micro") is a tier of its own.
+ *         include/ui_breakpoint.h and are not repeated here. A 480x272 screen
+ *         (min dimension 272) is "_micro", a tier of its own.
  */
 const char* theme_manager_get_breakpoint_suffix(int32_t resolution);
 
@@ -605,7 +634,7 @@ void theme_manager_refresh_base_font(lv_display_t* display); // NAMESPACE_OK: th
  *
  * Both must follow LayoutManager::type() so a --layout override and the XML
  * that branches on them agree. LayoutManager isn't constructed until
- * Phase 8b, so the startup seed (theme_manager_init) still uses
+ * late startup (Application's Phase 8b), so the startup seed (theme_manager_init) still uses
  * detect_layout_type(); once LayoutManager is up, call this to publish the
  * override-aware value. theme_manager_refresh_layout_constants() also calls it
  * internally, but that runs before LayoutManager::init() on the startup
@@ -725,6 +754,19 @@ bool theme_preview_active();
  * nothing when no preview is on screen.
  */
 void theme_end_preview();
+
+/**
+ * @brief A named face at the UI scale, for code that picks a face by size
+ *
+ * The face an XML font token holding @p face resolves to: the nearest larger
+ * linked face when the UI scale is above 1, else @p face itself. Code that
+ * would name a font symbol (`&mdi_icons_24`) asks here instead, so its glyphs
+ * grow with the layout around them.
+ *
+ * @param face Registered face name (e.g. "mdi_icons_24", "noto_sans_14")
+ * @param fallback Returned when @p face is not registered (before theme init)
+ */
+const lv_font_t* theme_scaled_face(const char* face, const lv_font_t* fallback = nullptr);
 
 } // namespace helix
 
@@ -902,6 +944,87 @@ inline constexpr double kChartCurveContrastThreshold = 3.0;
 /// fill of its own and shows whichever one is behind it.
 lv_color_t field_outline_color(lv_color_t text_subtle, lv_color_t screen_bg, lv_color_t overlay_bg,
                                lv_color_t card_bg, lv_color_t elevated_bg);
+
+/// Contrast an accent-coloured label must reach on a button fill (WCAG AA body text).
+inline constexpr double kAccentTextContrastThreshold = 4.5;
+
+/// @p accent as button text on @p fill: unchanged when it already reaches
+/// kAccentTextContrastThreshold, else blended the least amount toward white
+/// (@p dark) or black (light mode) that does, else whichever pure pole reads best.
+lv_color_t readable_accent_text(lv_color_t accent, lv_color_t fill, bool dark);
+
+/// What a theme's button_style draws for one button variant. A shared variant
+/// style applies it; ui_button reads the text colour back for its labels.
+struct ButtonLook {
+    lv_color_t fill{};
+    lv_opa_t fill_opa = LV_OPA_COVER;
+    /// The label and icon colour; unset, ui_button picks one readable on the fill.
+    std::optional<lv_color_t> text;
+    /// A border the look draws; unset, the button keeps the theme's border.
+    std::optional<lv_color_t> border;
+    int border_width = 0;
+};
+
+/// The look of a button variant under @p palette's button_style. @p accent is the
+/// variant's colour (danger, primary, ...); a @p neutral variant (secondary) is
+/// drawn without it in every style but solid.
+ButtonLook button_look(const ThemePalette& palette, lv_color_t accent, bool neutral);
+
+/// A shared variant style: button_look() for @p accent, written into @p style.
+void apply_button_look(lv_style_t* style, const ThemePalette& palette, lv_color_t accent,
+                       bool neutral = false);
+
+/// The solid twin of an accent variant's style (ui_button solid="true"): filled
+/// with the palette's @p Accent colour whatever the theme's button_style.
+template <lv_color_t ThemePalette::*Accent>
+void configure_button_solid(lv_style_t* style, const ThemePalette& palette) {
+    ThemePalette solid = palette;
+    solid.button_style = ButtonStyle::Solid;
+    apply_button_look(style, solid, palette.*Accent);
+}
+
+/// What moves on a progress_bar with sheen="true" while it is part-way done.
+enum class ProgressMotion {
+    Still, ///< nothing moves
+    Sheen, ///< a soft light band glides along the fill
+    Pulse, ///< the leading-edge cap breathes
+};
+
+/// What a theme's progress_style draws for a progress_bar. The ProgressTrack and
+/// ProgressIndicator styles carry what a style can hold; the progress bar draws
+/// the rest (the fill's run from start to leading edge, the sheen, the cap).
+struct ProgressLook {
+    /// Spacing token for the bar's height.
+    const char* height_token = "progress_bar_height";
+    lv_color_t track{};
+    lv_opa_t track_opa = LV_OPA_COVER;
+    /// An inner shadow: this colour at the top of the track, fading out by its middle.
+    std::optional<lv_color_t> track_shade;
+    lv_opa_t track_shade_opa = LV_OPA_TRANSP;
+    /// The fill's colour at the start of the bar and at its leading edge, over
+    /// the filled length.
+    lv_color_t fill_start{};
+    lv_color_t fill_end{};
+    /// A fill lit from above: its colour along the top and bottom edges, with
+    /// fill_end across the middle.
+    struct Lit {
+        lv_color_t top;
+        lv_color_t bottom;
+    };
+    std::optional<Lit> fill_lit;
+    /// The fill's glow, in px; 0 draws none.
+    int glow_width = 0;
+    /// A bright round cap on the fill's leading edge, in this colour.
+    std::optional<lv_color_t> cap;
+    ProgressMotion motion = ProgressMotion::Still;
+};
+
+/// The look of a progress bar under @p palette's progress_style.
+ProgressLook progress_look(const ThemePalette& palette);
+
+/// The ProgressTrack and ProgressIndicator roles: progress_look() written into @p style.
+void configure_progress_track(lv_style_t* style, const ThemePalette& palette);
+void configure_progress_indicator(lv_style_t* style, const ThemePalette& palette);
 } // namespace helix
 
 /// Contrast a text colour must reach on its fill: 4:1, between WCAG AA
@@ -1191,9 +1314,7 @@ const lv_font_t* theme_manager_get_font(const char* token);
  */
 const char* theme_manager_size_to_font_token(const char* size, const char* default_size = "sm");
 
-// ============================================================================
 // Multi-File Responsive Constants API
-// ============================================================================
 // These functions extend the responsive constant system to work with ALL XML
 // files, not just globals.xml. Component-local constants are aggregated with
 // last-wins precedence (alphabetical order, so component files can override

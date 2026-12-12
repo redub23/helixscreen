@@ -11,6 +11,8 @@ Usage:
 """
 
 import argparse
+import os
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any
 import yaml
 
 from translations.locale_variants import resolve_variants
+from translations.plural_forms import PLURAL_CATEGORIES, load_plural_forms, with_plural_forms
 
 
 # =============================================================================
@@ -54,10 +57,6 @@ def is_plural_entry(value: Any) -> bool:
         True if value is a dict (plural form), False otherwise
     """
     return isinstance(value, dict)
-
-
-# CLDR plural categories a YAML plural mapping may name.
-PLURAL_CATEGORIES = ("zero", "one", "two", "few", "many", "other")
 
 
 def plural_variant_tag(key: str, category: str) -> str:
@@ -288,6 +287,10 @@ def load_translations_from_directory(path: Path) -> dict[str, dict[str, Any]]:
     """
     Load all YAML translation files from a directory.
 
+    A key with plural forms in ``plurals/<locale>.yml`` comes back as the full
+    mapping of CLDR categories, the locale file's value as ``other``
+    (translations/plural_forms.py).
+
     Args:
         path: Path to directory containing .yml files
 
@@ -301,9 +304,29 @@ def load_translations_from_directory(path: Path) -> dict[str, dict[str, Any]]:
         content = yaml_file.read_text(encoding="utf-8")
         parsed = parse_yaml_content(content)
         locale = parsed["locale"]
-        result[locale] = parsed["translations"]
+        result[locale] = with_plural_forms(parsed["translations"], load_plural_forms(path, locale))
 
     return result
+
+
+def write_atomic(path: Path, content: str) -> None:
+    """Write `content` to `path` so a concurrent reader sees the old file or the
+    new one, never a partial file. The temp file sits in the target's directory
+    so os.replace stays on one filesystem; the target always gets a fresh mtime,
+    which the Makefile's translations rule depends on."""
+    path = Path(path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(content)
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def write_xml_file(translations: dict[str, dict[str, str]], output_path: Path) -> None:
@@ -318,7 +341,7 @@ def write_xml_file(translations: dict[str, dict[str, str]], output_path: Path) -
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     xml_content = generate_lvgl_xml(translations)
-    output_path.write_text(xml_content, encoding="utf-8")
+    write_atomic(output_path, xml_content)
 
 
 def write_per_locale_xml(
@@ -347,7 +370,7 @@ def write_per_locale_xml(
     for locale in sorted(translations.keys()):
         single = {locale: translations[locale]}
         path = output_dir / f"{locale}.xml"
-        path.write_text(generate_lvgl_xml(single), encoding="utf-8")
+        write_atomic(path, generate_lvgl_xml(single))
         written.append(path)
     return written
 

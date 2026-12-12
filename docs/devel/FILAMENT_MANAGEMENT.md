@@ -2139,8 +2139,10 @@ Per-slot error indicators and per-unit error badges, driven by `SlotInfo.error` 
 Three backend sources (encoder, Flowguard, AFC buffer) feed one set of `clog_meter_*`
 subjects, derived in `AmsState::sync_clog_meter_from_info()`
 (`src/printer/ams_state_clog.cpp`). Source precedence is **flowguard > encoder > AFC
-buffer** (then the legacy `clog_detection` flag), overridable per widget via
-`set_source_override()` (0 auto, 1 encoder, 2 flowguard, 3 AFC). A buffer's
+buffer** (then the legacy `clog_detection` flag). Those subjects carry the unconfigured
+reading; each Clog Detection widget copy publishes its own reading under its configured
+source (0 auto, 1 encoder, 2 flowguard, 3 AFC) and danger threshold through
+`AmsState::publish_clog_meter()`, from the inputs of the last sync. A buffer's
 position is not clog detection and never reaches these subjects; see
 [Filament buffer reading](#filament-buffer-reading).
 
@@ -2419,7 +2421,7 @@ explains" has the mechanism.
 | Ledger | Window | Guards | Recorded by | Checked by |
 |--------|--------|--------|-------------|------------|
 | `rpc_error_correlation` (`src/api/rpc_error_correlation.cpp`) | 1.5 s | JSON-RPC error reply ↔ the `!!` broadcast of the same rejection | `MoonrakerRequestTracker::route_response()`, only when `rpc_error_policy::decide()` says someone is definitely reporting it | `GcodeErrorRouter::already_reported_via_rpc()` (`src/application/gcode_error_router.cpp#already_reported_via_rpc`), including a re-check when the deferred toast timer fires |
-| `fault_surface_correlation` (`src/application/fault_surface_correlation.cpp`) | 3 s | Channel A ↔ Channel B | `GcodeErrorRouter` records every detail it surfaces | `AmsErrorBridge`'s fallback toast, and the router's own toast arms (`src/application/gcode_error_router.cpp#process_line`) |
+| `fault_surface_correlation` (`src/ui/notify/fault_surface_correlation.cpp`) | 3 s | Channel A ↔ Channel B | `GcodeErrorRouter` records every detail it surfaces | `AmsErrorBridge`'s fallback toast, and the router's own toast arms (`src/application/gcode_error_router.cpp#process_line`) |
 
 A merely-`silent` request records **nothing** in the RPC ledger. `silent` means "no automatic toast from us", not "the user was told": recording on it would mute the `!!` copy for a failure that reached no one. Only a caller that declared `caller_surfaces_errors`, or the generic fallback actually firing, earns a record. See `RPC_ERROR_OWNERSHIP.md`.
 
@@ -2467,7 +2469,7 @@ spinner on the panel). The other three surfaces share one execution layer instea
 | Filament panel | `FilamentPanel::execute_load()` / `execute_unload()` | The Load / Unload buttons on the Filament nav panel | Yes - full ladder, `ParamPolicy::Prompt`, own execution |
 | AMS operation sidebar | `AmsOperationSidebar::handle_load_with_preheat(slot)` / `handle_unload(slot)` | Slot grid + context menu on the AMS panel and the AMS Overview panel (both own a `unique_ptr` to one) | Yes - full ladder, `ParamPolicy::Prompt`, own execution |
 | Mid-print runout dialog | `FilamentRunoutHandler::dispatch_load()` | `RunoutGuidanceModal`'s Load button during a print or runout pause | Yes - full ladder, `ParamPolicy::Suppress`, via `filament_op_execute.h` |
-| Idle runout dialog | `PrintStatusWidget::show_idle_runout_modal()` | A real runout detected while STANDBY / COMPLETE / CANCELLED | Yes - `PrintStatusWidget::dispatch_load()` calls `filament_op_execute.h` directly (`src/ui/panel_widgets/print_status_widget.cpp#set_config`); it does not hand off to the Filament panel |
+| Idle runout dialog | `PrintStatusWidget::show_idle_runout_modal()` | A real runout detected while STANDBY / COMPLETE / CANCELLED | Yes - `PrintStatusWidget::dispatch_load()` calls `filament_op_execute.h` directly (`src/ui/panel_widgets/print_status_widget.cpp#dispatch_load`); it does not hand off to the Filament panel |
 | Home tile | `FilamentSensorWidget::handle_click()` | Tap on the "Filament Sensor" home-panel tile | Depends on state - disabled sensor opens `SensorSettingsOverlay` (no dispatch); printing shows `RunoutGuidanceModal` status-only (no dispatch); otherwise the full Load/Unload/Purge modal dispatches via `filament_op_execute.h`, same as the runout dialogs |
 
 None of the five surfaces navigate away to dispatch anymore. `plan_load()` /
@@ -3398,6 +3400,19 @@ Happy Hare's filament dryer is driven by the `MMU_HEATER` command and configured
 
 > Note: the per-gate paths are unit-tested against synthetic status frames (scalar + 2-unit per-gate) and unverified on real hardware - we own no EMU rig. The QIDI Box (the common Happy-Hare-on-a-box case) is a single shared sensor.
 
+### Standalone dryers, keep-dry, faults and offline
+
+`DryerInfo` carries what a dryer outside the filament system needs (a zone host, see
+[FILAMENT_ENVIRONMENT_ZONES.md](FILAMENT_ENVIRONMENT_ZONES.md) § Zone hosts and standalone dryers):
+
+- `min_duration_min`: the shortest cycle accepted; `clamp_duration()` rounds up to at least it.
+- `supports_keep_dry` / `keep_dry` / `keep_dry_off_stops_cycle`: a dryer that starts cycles on
+  its own when the box passes a humidity limit. `IDryer::set_keep_dry(unit, on)` toggles it, and a
+  surface asks before turning it off while a cycle runs when `keep_dry_off_stops_cycle`.
+- `offline` and `faults` (`HeaterFault`, shared with the chamber heater): `start_blocked()` is
+  true while offline or while an over-temperature or sensor fault is reported. Other kinds
+  (`CommsLoss`, `Other`) show but do not block a start.
+
 ### Adding Dryer Support to a New Backend
 
 Inherit `IDryer` and return it from `capability()`. Implement `get_dryer_info()`, the UI polls this to drive the display, and `start_drying()` and `stop_drying()`, which make the controls functional. `update_drying()` and `get_drying_presets()` are optional enhancements.
@@ -3891,16 +3906,15 @@ The section lists live in `src/printer/afc_defaults.cpp` (`afc_default_sections(
 
 | Backend | Sections |
 |---------|----------|
-| AFC | **Setup**, **Speed**, **Toolhead**, **Maintenance**, **Hub & Cutter**, **Tip Forming**, **Purge & Wipe** (7) |
+| AFC | **Setup**, **Speed**, **Toolhead**, **Maintenance**, **Hub & Cutter**, **Purge & Wipe**, **Print Behavior** (7) |
 | Happy Hare | **Setup**, **Speed**, **Toolhead**, **Accessories**, **Maintenance** (5) |
 
 There is no separate "Calibration" or "LED & Modes" section on AFC. The calibration
-wizard, bowden length, LED toggles and quiet mode all live under **Setup**.
-`AmsBackendAfc::get_device_sections()` drops **Tip Forming** whenever
-`system_info_.tip_method != TipMethod::TIP_FORM`, which is the common case (the default
-capability set is `TipMethod::CUT`), so a stock Box Turtle shows six.
+wizard, bowden length, LED toggles and quiet mode all live under **Setup**. AFC's tip
+forming values have no section: the tip forming tuner edits `[AFC_form_tip]`
+([CALIBRATION.md](CALIBRATION.md#the-tip-forming-tuner)).
 
-Action counts are not fixed either. `afc_default_actions()` returns 26 static actions, and
+Action counts are not fixed. `afc_default_actions()` returns 23 static actions, and
 `AmsBackendAfc::get_device_actions()` then adds one **Hub Distance** slider per lane and,
 on a multi-extruder rig, swaps the single bowden / toolhead / toolhead-LED entries for
 per-extruder ones. On an AFC that registers `AFC_TOOLHEAD_CALIBRATION` (learned from
@@ -4330,6 +4344,7 @@ only if your hardware model diverges:
 - `recovers_filament_on_resume` (`kTraits`) -- True when Resume itself re-feeds filament (Snapmaker U1 runs `AUTO_FEEDING` then `RESUME`). Such backends present Resume as the runout dialog's primary action and demote manual Load/Unload/Purge. Default false, which keeps Load prominent. That is correct for AFC, Happy Hare, and every basic runout sensor.
 - `supports_per_tool_spool_assignment()` -- Whether each tool has a lane of its own, so Moonraker's active spool links to the lane feeding the mounted tool. Default is `is_tool_changer(get_type())`; no backend currently overrides it.
 - `lane_record_is_only_identity()` -- Whether HelixScreen's lane record is a lane's only identity (tool changers incl. MedusaHC and INDX, OpenAMS without `[openams_spoolman]`, ACE without ACEPRO). Only there does **Keep Spool Info on Eject** apply and show: when a lane stops holding filament, `AmsState::sync_lanes_emptied()` calls `lane_emptied()`, which writes the record's `loaded: false` and keeps its identity (setting on) or clears it (off). Firmware that holds the spool decides an eject itself; AFC's `remember_spool` keeps its own switch.
+- `ILaneEmptySettle` (`include/ams_lane_empty_settle.h`, through `as<>()`) -- How long a lane must keep reading empty, with Klipper ready, before `lane_emptied()` runs, for firmware that reports a lane empty for a moment when it is not. Without it, or at 0, the first empty frame empties the lane. Above 0, its `lane_reads_empty()` runs at the empty edge, one deadline covers every waiting lane and a new empty edge restarts it for all of them. A lane that reads filament again inside the settle keeps its record when the firmware states the same color and material as the record named at the empty edge (`remember_lane_spool()`), and is emptied at once when it states another spool (`lane_holds_another_spool()`). An edit that assigns the lane another spool inside the settle replaces the remembered one, so inserting that spool keeps the record. With Keep Spool Info on Eject on, a swap inside the settle keeps the record's identity and turns `loaded` false, as an eject longer than the settle does. A Klipper that leaves ready puts the waiting lanes back, so the next ready frame that reads one empty starts a full settle. A spool swapped while Klipper is down goes unseen: the lane reads filament on both sides of the outage, and nothing compares the spools across it. The tool changer returns 30 s on Z-Mod's Creator 5 (its IFS reads slots empty for a few seconds after Klipper starts).
 
 ### 4. Wire into the Factory
 

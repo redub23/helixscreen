@@ -14,8 +14,8 @@
  */
 
 #include "ams_type.h"
+#include "build_volume.h"
 #include "calibration_config_results.h"
-#include "core/text_io.h" // helix::text_io::to_upper
 #include "fan_heaters.h"
 #include "fan_tachometers.h"
 #include "filament_database.h" // filament::kDefaultDiameterMm
@@ -26,11 +26,8 @@
 #include "motor_ripple_types.h"
 #include "pa_tower_plan.h"
 #include "preprint_skip_wrappers.h"
-#include "printer_detector.h" // For BuildVolume struct
 #include "signal_macro_names.h"
 
-#include <algorithm>
-#include <cctype>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -141,9 +138,7 @@ class PrinterDiscovery {
      */
     void clear();
 
-    // ========================================================================
     // Hardware Lists
-    // ========================================================================
 
     [[nodiscard]] const std::vector<std::string>& heaters() const {
         return heaters_;
@@ -169,9 +164,7 @@ class PrinterDiscovery {
         return steppers_;
     }
 
-    // ========================================================================
     // Classified objects and config sections
-    // ========================================================================
 
     /// Objects from printer.objects.list whose class is one of @p kinds, in discovery order.
     [[nodiscard]] std::vector<std::string>
@@ -192,9 +185,7 @@ class PrinterDiscovery {
         return objects_of({hw::ObjectKind::Mcu});
     }
 
-    // ========================================================================
     // Capability Flags
-    // ========================================================================
 
     [[nodiscard]] bool has_qgl() const {
         return has_qgl_;
@@ -513,9 +504,7 @@ class PrinterDiscovery {
         return has_chamber_heater() || has_chamber_sensor();
     }
 
-    // ========================================================================
     // AMS/MMU Detection
-    // ========================================================================
 
     [[nodiscard]] AmsType mmu_type() const {
         return mmu_type_;
@@ -528,14 +517,7 @@ class PrinterDiscovery {
 
     /// @brief A filament system of @p type is on this printer: it is the
     /// detected system, or one that discovery found loaded beside it.
-    [[nodiscard]] bool has_filament_system(AmsType type) const {
-        if (type == AmsType::NONE) {
-            return false;
-        }
-        return mmu_type_ == type ||
-               std::find(coexisting_systems_.begin(), coexisting_systems_.end(), type) !=
-                   coexisting_systems_.end();
-    }
+    [[nodiscard]] bool has_filament_system(AmsType type) const;
 
     /// @brief Physical slot count for a detected QIDI Box (0 if none).
     ///
@@ -703,9 +685,7 @@ class PrinterDiscovery {
         return mmu_servo_names_;
     }
 
-    // ========================================================================
     // Macro Detection
-    // ========================================================================
 
     [[nodiscard]] const std::unordered_set<std::string>& macros() const {
         return macros_;
@@ -721,9 +701,7 @@ class PrinterDiscovery {
      * @param name Macro name to check
      * @return true if the macro exists
      */
-    [[nodiscard]] bool has_macro(const std::string& name) const {
-        return macros_.count(helix::text_io::to_upper(name)) > 0;
-    }
+    [[nodiscard]] bool has_macro(const std::string& name) const;
 
     /**
      * @brief The macro's name AS WRITTEN in printer.cfg, given any casing
@@ -742,10 +720,7 @@ class PrinterDiscovery {
      * Anything naming a macro to Klipper rather than calling it must go through
      * here. Empty when no such macro exists.
      */
-    [[nodiscard]] std::string macro_config_name(const std::string& name) const {
-        auto it = macro_config_names_.find(helix::text_io::to_upper(name));
-        return it == macro_config_names_.end() ? std::string{} : it->second;
-    }
+    [[nodiscard]] std::string macro_config_name(const std::string& name) const;
 
     /// Record the macros whose bodies reach SAVE_CONFIG / FIRMWARE_RESTART and
     /// friends, directly or through other macros. Computed from
@@ -758,9 +733,7 @@ class PrinterDiscovery {
     /// Whether running this macro takes the host down with it. A name-only
     /// check misses the wrapped case (ZMOD's AUTO_FULL_BED_LEVEL reaches
     /// SAVE_CONFIG two levels down), which is why confirmations ask this.
-    [[nodiscard]] bool macro_restarts_host(const std::string& name) const {
-        return host_restarting_macros_.count(helix::text_io::to_upper(name)) > 0;
-    }
+    [[nodiscard]] bool macro_restarts_host(const std::string& name) const;
 
     [[nodiscard]] const std::unordered_set<std::string>& host_restarting_macros() const {
         return host_restarting_macros_;
@@ -796,6 +769,15 @@ class PrinterDiscovery {
      * @param settings JSON object from a configfile.settings response
      */
     void parse_pa_test_size(const nlohmann::json& settings);
+
+    /// Record whether the config loads [respond], which echoes RESPOND lines
+    /// into the G-code response stream (the First-Layer Coach's strip markers).
+    void parse_respond(const nlohmann::json& settings);
+
+    /// Whether [respond] is loaded; nullopt until configfile.settings arrived.
+    [[nodiscard]] std::optional<bool> has_respond() const {
+        return has_respond_;
+    }
 
     /// [pa_test] size_x / size_y when the config sets both, else nullopt.
     [[nodiscard]] std::optional<std::pair<float, float>> pa_test_size_mm() const {
@@ -963,9 +945,7 @@ class PrinterDiscovery {
     /// Does this macro reach M112/SHUTDOWN/EMERGENCY_STOP, directly or through
     /// another macro? Separate from macro_restarts_host() because the two differ
     /// in what the user is promised once the rpc comes back dropped.
-    [[nodiscard]] bool macro_halts_host(const std::string& name) const {
-        return host_halting_macros_.count(helix::text_io::to_upper(name)) > 0;
-    }
+    [[nodiscard]] bool macro_halts_host(const std::string& name) const;
 
     [[nodiscard]] const std::unordered_set<std::string>& host_halting_macros() const {
         return host_halting_macros_;
@@ -1006,17 +986,7 @@ class PrinterDiscovery {
 
     /// Whether the print start or end macro sets LEDs itself. Those fire at the
     /// same state changes LedAutoState reacts to, so the two override each other.
-    [[nodiscard]] bool print_macros_drive_leds() const {
-        static constexpr const char* NAMES[] = {"PRINT_START",  "START_PRINT", "_PRINT_START",
-                                                "_START_PRINT", "PRINT_END",   "END_PRINT",
-                                                "_PRINT_END",   "_END_PRINT"};
-        for (const char* name : NAMES) {
-            if (led_driving_macros_.count(name) > 0) {
-                return true;
-            }
-        }
-        return false;
-    }
+    [[nodiscard]] bool print_macros_drive_leds() const;
 
     [[nodiscard]] std::string nozzle_clean_macro() const {
         return nozzle_clean_macro_;
@@ -1078,9 +1048,7 @@ class PrinterDiscovery {
      * @param macro_name Full macro name (e.g., "HELIX_BED_MESH_IF_NEEDED")
      * @return true if macro was detected
      */
-    [[nodiscard]] bool has_helix_macro(const std::string& macro_name) const {
-        return helix_macros_.count(helix::text_io::to_upper(macro_name)) > 0;
-    }
+    [[nodiscard]] bool has_helix_macro(const std::string& macro_name) const;
 
     /**
      * @brief Get total number of detected macros
@@ -1089,9 +1057,7 @@ class PrinterDiscovery {
         return macros_.size();
     }
 
-    // ========================================================================
     // Printer Info (populated from server.info / printer.info)
-    // ========================================================================
 
     /**
      * @brief Set printer hostname from printer.info
@@ -1201,6 +1167,17 @@ class PrinterDiscovery {
     }
 
     /**
+     * @brief Set the OS distribution codename from machine.system_info
+     */
+    void set_os_codename(const std::string& os_codename) {
+        os_codename_ = os_codename;
+    }
+
+    [[nodiscard]] const std::string& os_codename() const {
+        return os_codename_;
+    }
+
+    /**
      * @brief Set host CPU architecture from machine.system_info
      */
     void set_cpu_arch(const std::string& cpu_arch) {
@@ -1251,14 +1228,7 @@ class PrinterDiscovery {
     static bool contains_word(const std::string& name, const std::string& needle);
 
     // Helper: true when name equals one of patterns exactly
-    static bool matches_any(const std::string& name, const std::vector<std::string>& patterns) {
-        for (const auto& pattern : patterns) {
-            if (name == pattern) {
-                return true;
-            }
-        }
-        return false;
-    }
+    static bool matches_any(const std::string& name, const std::vector<std::string>& patterns);
 
     struct ClassifiedName {
         std::string name;
@@ -1361,6 +1331,7 @@ class PrinterDiscovery {
                                              ///< target, not the heater's.
     float filament_diameter_mm_ = filament::kDefaultDiameterMm; ///< [extruder] filament_diameter
     std::optional<std::pair<float, float>> pa_test_size_mm_;    ///< [pa_test] size_x, size_y
+    std::optional<bool> has_respond_;                           ///< [respond] loaded
     std::optional<helix::pa::PaTestConfig> pa_test_config_;     ///< [pa_test] knobs
     std::optional<calibration::ripple::MotorGeometry> stepper_x_geometry_;
     std::optional<calibration::ripple::MotorGeometry> stepper_y_geometry_;
@@ -1408,6 +1379,7 @@ class PrinterDiscovery {
     std::string moonraker_version_;
     bool server_takes_print_start_tools_ = false;
     std::string os_version_;
+    std::string os_codename_;
     std::string cpu_arch_;
     std::string kinematics_;
     BuildVolume build_volume_;
@@ -1417,41 +1389,6 @@ class PrinterDiscovery {
     std::vector<std::string> printer_objects_;
     bool objects_reported_ = false;
 };
-
-} // namespace helix
-
-// Forward declarations for init_subsystems_from_hardware
-namespace helix {
-class IMoonrakerAPI;
-class IMoonrakerClient;
-class PrinterState;
-} // namespace helix
-
-namespace helix {
-
-/**
- * @brief Initialize subsystems from hardware discovery
- *
- * Initializes AMS backend, filament sensor manager, and standard macros
- * based on discovered hardware.
- *
- * @param hardware Hardware discovery results
- * @param api IMoonrakerAPI instance
- * @param client MoonrakerClient instance
- */
-void init_subsystems_from_hardware(const PrinterDiscovery& hardware, IMoonrakerAPI* api,
-                                   IMoonrakerClient* client);
-
-/// Re-reads the settings a preset can change after startup already loaded them: the
-/// filament, probe and width sensor config (a preset assigns sensor roles after discovery)
-/// and the audio settings (a preset can ship sound off). Every path that applies a preset
-/// calls this, or those keep their pre-preset values until the next restart.
-/// UI thread only.
-void reload_settings_after_preset();
-
-/// Saves Klipper's hostname for the active printer, writing only when it changed. The
-/// connection-failed prompt re-finds the printer over mDNS by it (#1217).
-void remember_printer_hostname(const std::string& hostname);
 
 /**
  * @brief Case-insensitive search of Klipper object names

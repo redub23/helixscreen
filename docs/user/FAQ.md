@@ -37,6 +37,7 @@ HelixScreen works with any Klipper printer that runs Moonraker. This table gives
 | Creality Sonic Pad | **Supported** | Dedicated 32-bit build. Tested only on [SonicPad-Debian](https://github.com/Jpe230/SonicPad-Debian); stock Creality firmware is untested |
 | Creality Hi | **Preliminary** | Recognized automatically as a bed-slinger with an optional CFS. Not yet checked on hardware |
 | Elegoo Centauri Carbon | **Tested** | Needs [OpenCentauri COSMOS](https://docs.opencentauri.cc/klipper-conversion/cosmos/cosmos/) firmware 26.07.0 or newer |
+| Elegoo Centauri Carbon 2 | **Preliminary** | Recognized on OpenCentauri COSMOS, CANVAS included; not yet tested on the printer. See [Installing on the Centauri Carbon 2](guide/install-cc2.md) |
 | Snapmaker U1 (SnapSwap) | **Tested** | Needs SSH: stock firmware 1.2 or newer with its **Root access** option, or PAXX Extended Firmware. Tested on PAXX 1.2.x to 1.4.x; the stock-firmware path has not been checked on a real stock printer. Reinstall after a firmware update |
 | QIDI Q2 / Plus 5 / Max 4 | **Supported** | Stock firmware works, as do FreeDi and FreeQIDI. The Plus 4 and the 3-series models (X-Smart 3, X-Plus 3, X-Max 3, Q1 Pro) have a serial display, so on those HelixScreen can only run as a remote screen |
 | Anycubic Kobra 2 Pro / Kobra 3 / 3 V2 / 3 Max / S1 / S1 Max, Sovol SV06 ACE | **Community** | Needs community firmware such as [Rinkhals](https://github.com/jbatonnet/Rinkhals). The ACE Pro is supported. Not yet tested on the team's hardware |
@@ -257,11 +258,11 @@ Yes. Besides the Advanced screen's **Shutdown** and **Reboot** rows, you can put
 
 ### Can I customize the colors or layout?
 
-Yes. HelixScreen has a theme editor with 18 presets:
+Yes. HelixScreen has a theme editor with 20 presets:
 
 1. Go to **Settings > Appearance**.
 2. Tap **Theme Colors** to open the theme editor.
-3. Pick a preset: Ayu, Catppuccin, ChatGPT, Cupertino, Dracula, Everforest, Gruvbox, Hazard, HelixScreen (the default), Kanagawa, Material Design, Midnight, Nord, One Dark, Rose Pine, Solarized, Tokyo Night or Yami.
+3. Pick a preset: Ayu, Bamboo, Catppuccin, ChatGPT, Cupertino, Dracula, Everforest, Gruvbox, Hazard, HelixScreen (the default), Kanagawa, Material Design, Midnight, Nord, One Dark, Petrol, Rose Pine, Solarized, Tokyo Night or Yami.
 4. Switch between dark and light mode, and change individual colors if you like.
 
 For layout, use Edit Mode on the Home screen. **Settings > Display** also has a **UI Scale** choice, and each scale keeps its own home layout. See [Appearance](guide/settings/appearance.md).

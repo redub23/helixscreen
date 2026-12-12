@@ -11,6 +11,7 @@
 
 #include "../test_helpers/afc_wire.h"
 #include "../test_helpers/toolhead_widget_fixtures.h"
+#include "../ui_test_utils.h"
 #include "src/ui/panel_widgets/toolhead_widget.h"
 #include "toolhead_preset_config_modal.h"
 
@@ -50,7 +51,7 @@ struct PresetFixture : public PlateFixture {
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: a 2x3 shows the row, a 2x2 does not",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     CHECK(shown(part(h, "toolhead_presets")));
     CHECK(shown(part(h, "toolhead_lift_line")));
@@ -82,7 +83,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: a 2x3 shows the row, a 2x2 do
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: a position lifts off the plate first",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     // From Z 0.2 with nothing on the bed the move rises to the 5mm clearance.
     CHECK(subject_text("toolhead_lift_text").find("will lift to 5mm") != std::string::npos);
@@ -98,7 +99,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: a position lifts off the plat
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: a part too tall to clear is announced",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     // Z travel is 200mm; a 199.5mm part leaves under 1mm above it.
     bed->put(true, 199.5);
@@ -112,7 +113,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: Z down never ends below a par
         test_screen(),
         HarnessConfig{slots_config(
             {json{{"kind", "z_down"}}, json{{"kind", "z_up"}}, json{{"kind", "empty"}}})},
-        state());
+        "toolhead", state());
     set_position(10000, 10000, 2000);
     bed->put(true, 38.0);
     drain();
@@ -127,20 +128,98 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: Z down never ends below a par
     CHECK(xy_moves() == 0);
 }
 
+TEST_CASE_METHOD(PresetFixture, "toolhead presets: Z down that would end below Z 0 is refused",
+                 "[widget_size][toolhead][presets][z-floor]") {
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(),
+                                         HarnessConfig{slots_config({json{{"kind", "z_down"}}})},
+                                         "toolhead", state());
+    // position_min -5: Klipper would take the nozzle 5mm into the bed.
+    state().update_from_status(
+        {{"toolhead", {{"axis_minimum", {0, 0, -5, 0}}, {"axis_maximum", {250, 250, 200, 0}}}}});
+    set_position(10000, 10000, 500);
+    build_tall(h);
+    std::vector<std::string> warnings;
+    helix::ui::set_test_notification_warning_hook(
+        [&warnings](const std::string& msg) { warnings.push_back(msg); });
+
+    tap_slot(h, 0);
+    INFO(all_scripts());
+    CHECK(all_scripts().find(" Z") == std::string::npos);
+    REQUIRE(warnings.size() == 1);
+    CHECK(warnings[0].find("below 0") != std::string::npos);
+
+    // From Z 15 the same step lands at Z 5.
+    set_position(10000, 10000, 1500);
+    tap_slot(h, 0);
+    CHECK(all_scripts().find("Z5") != std::string::npos);
+
+    // Something else raises the head to 30: the step starts from the report, not from 5.
+    set_position(10000, 10000, 3000);
+    tap_slot(h, 0);
+    INFO(all_scripts());
+    CHECK(all_scripts().find("Z20") != std::string::npos);
+    CHECK(warnings.size() == 1);
+    helix::ui::set_test_notification_warning_hook(nullptr);
+}
+
+TEST_CASE_METHOD(PresetFixture, "toolhead presets: Z down judges the floor in G-code Z",
+                 "[widget_size][toolhead][presets][z-floor]") {
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(),
+                                         HarnessConfig{slots_config({json{{"kind", "z_down"}}})},
+                                         "toolhead", state());
+    state().update_from_status(
+        {{"toolhead", {{"axis_minimum", {0, 0, -5, 0}}, {"axis_maximum", {250, 250, 200, 0}}}}});
+    // The toolhead reads 15 (offset and mesh included); G-code Z is 5.
+    set_position(10000, 10000, 1500);
+    lv_subject_set_int(motion().get_gcode_position_z_subject(), 500);
+    drain();
+    build_tall(h);
+    std::vector<std::string> warnings;
+    helix::ui::set_test_notification_warning_hook(
+        [&warnings](const std::string& msg) { warnings.push_back(msg); });
+    tap_slot(h, 0);
+    helix::ui::set_test_notification_warning_hook(nullptr);
+    INFO(all_scripts());
+    REQUIRE(warnings.size() == 1);
+    CHECK(warnings[0].find("below 0") != std::string::npos);
+}
+
+TEST_CASE_METHOD(PresetFixture, "toolhead presets: a G-code offset change drops the counted Z",
+                 "[widget_size][toolhead][presets][z-floor]") {
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(),
+                                         HarnessConfig{slots_config({json{{"kind", "z_down"}}})},
+                                         "toolhead", state());
+    set_position(10000, 10000, 1500);
+    build_tall(h);
+    std::vector<std::string> warnings;
+    helix::ui::set_test_notification_warning_hook(
+        [&warnings](const std::string& msg) { warnings.push_back(msg); });
+    tap_slot(h, 0); // to Z 5, not yet reported
+    // The offset moves every reported Z: the next step starts from the report, 15.
+    lv_subject_set_int(motion().get_gcode_z_offset_subject(), 50);
+    drain();
+    tap_slot(h, 0);
+    helix::ui::set_test_notification_warning_hook(nullptr);
+    INFO(all_scripts());
+    CHECK(warnings.empty());
+}
+
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: Z up adds the step to the current height",
                  "[widget_size][toolhead][presets]") {
     PanelWidgetHarness<ToolheadWidget> h(
-        test_screen(), HarnessConfig{slots_config({json{{"kind", "z_up"}}})}, state());
+        test_screen(), HarnessConfig{slots_config({json{{"kind", "z_up"}}})}, "toolhead", state());
     set_position(10000, 10000, 2000);
     build_tall(h);
     tap_slot(h, 0);
     INFO(all_scripts());
-    CHECK(all_scripts().find("Z30") != std::string::npos);
+    // Relative: an absolute target from a stale-low Z would descend.
+    CHECK(all_scripts().find("G91") != std::string::npos);
+    CHECK(all_scripts().find("Z10") != std::string::npos);
 }
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: unhomed, the moving slots are inert",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     set_homed("");
     settle();
@@ -157,7 +236,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: unhomed, the moving slots are
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: the gear's picker changes a slot",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(h.widget().has_edit_configure());
     h.widget().on_edit_configure();
@@ -192,7 +271,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: the gear's picker changes a s
 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: detaching the widget closes its picker",
                  "[widget_size][toolhead][presets]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     h.widget().on_edit_configure();
     REQUIRE(h.widget().preset_config_modal() != nullptr);
@@ -205,7 +284,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: detaching the widget closes i
 
 TEST_CASE_METHOD(PresetFixture, "toolhead plate: the Move-here chip fits the plate at every rung",
                  "[widget_size][toolhead][interactive]") {
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     for (const Box& box : {kWide, kFull, kTall}) {
         INFO(box.w << "x" << box.h);
         h.resize(2, 2, box.w, box.h);
@@ -248,7 +327,7 @@ TEST_CASE_METHOD(PresetFixture,
     AmsState::instance().clear_backends();
     REQUIRE(AmsState::instance().get_backend() == nullptr);
 
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     CHECK(subject_text("toolhead_preset_2_label") == "Park");
     CHECK(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::Park);
@@ -276,7 +355,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: a saved Park stays Park on a 
         HarnessConfig{slots_config({json{{"kind", "position"}, {"position", "front"}},
                                     json{{"kind", "position"}, {"position", "center"}},
                                     json{{"kind", "park"}}})},
-        state());
+        "toolhead", state());
     build_tall(h);
     CHECK(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::Park);
     CHECK(subject_text("toolhead_preset_2_label") == "Park");
@@ -285,7 +364,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: a saved Park stays Park on a 
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: tapping Dock tool parks the mounted tool",
                  "[widget_size][toolhead][presets][dock]") {
     ToolChangerRig rig(3);
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::DockTool);
     REQUIRE(ToolState::instance().active_tool_index() == 0);
@@ -301,7 +380,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: tapping Dock tool parks the m
 TEST_CASE_METHOD(PresetFixture, "toolhead presets: Dock tool is refused while printing",
                  "[widget_size][toolhead][presets][dock]") {
     ToolChangerRig rig(3);
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     helix::test::set_wire_state(state(), PrintJobState::PRINTING);
     drain();
@@ -320,7 +399,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: Dock tool with nothing mounte
     std::vector<std::string> infos;
     helix::ui::set_test_notification_info_hook(
         [&infos](const std::string& msg) { infos.push_back(msg); });
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     ToolChangerRig::unmount();
     drain();
@@ -344,7 +423,7 @@ TEST_CASE_METHOD(PresetFixture,
         HarnessConfig{slots_config({json{{"kind", "position"}, {"position", "front"}},
                                     json{{"kind", "position"}, {"position", "center"}},
                                     json{{"kind", "tool_park"}}})},
-        state());
+        "toolhead", state());
     build_tall(h);
     REQUIRE(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::DockTool);
     CHECK(subject_int("toolhead_preset_2_state") == 0);
@@ -364,7 +443,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: Dock tool unmounts a tool cha
     ToolState::instance().update_from_status({{"toolchanger", {{"tool_number", 0}}}});
     drain();
 
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::DockTool);
     REQUIRE((*tc).get_current_slot() == 0);
@@ -383,7 +462,7 @@ TEST_CASE_METHOD(PresetFixture, "toolhead presets: Dock tool parks a U1's mounte
     ToolState::instance().update_from_status({{"toolchanger", {{"tool_number", 0}}}});
     drain();
 
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(h.widget().preset_slots()[2].kind == ToolheadPresetSlot::Kind::DockTool);
     REQUIRE((*u1).get_current_slot() == 0);
@@ -407,7 +486,7 @@ TEST_CASE_METHOD(
                                                        : helix::test::afc_boxturtle());
     drain();
 
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     CHECK(h.widget().preset_slots()[2].kind ==
           (toolchanger ? ToolheadPresetSlot::Kind::DockTool : ToolheadPresetSlot::Kind::Park));
@@ -421,7 +500,7 @@ TEST_CASE_METHOD(PresetFixture,
     ToolChangerRig rig(3);
     rig.backend->can_park = false;
     AmsState::instance().sync_from_backend();
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(subject_text("toolhead_preset_2_label") == "Park");
 
@@ -437,7 +516,7 @@ TEST_CASE_METHOD(PresetFixture,
                  "toolhead presets: Dock tool is disabled while a job holds the machine",
                  "[widget_size][toolhead][presets][dock]") {
     ToolChangerRig rig(3);
-    PanelWidgetHarness<ToolheadWidget> h(test_screen(), state());
+    PanelWidgetHarness<ToolheadWidget> h(test_screen(), "toolhead", state());
     build_tall(h);
     REQUIRE(subject_int("toolhead_preset_2_state") == 2);
 

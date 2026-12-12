@@ -20,6 +20,7 @@
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
 #include "printer_state.h"
+#include "scope_exit.h"
 
 #include "../catch_amalgamated.hpp"
 
@@ -29,11 +30,9 @@ namespace {} // namespace
 
 TEST_CASE("PanelWidget: supports_reuse defaults to true", "[panel_widget]") {
     struct TestWidget : PanelWidget {
+        TestWidget() : PanelWidget("test") {}
         void attach(lv_obj_t*, lv_obj_t*) override {}
         void detach() override {}
-        const char* id() const override {
-            return "test";
-        }
     };
     TestWidget w;
     REQUIRE(w.supports_reuse() == true);
@@ -256,6 +255,7 @@ namespace {
 // layout that the page container had at the moment its attach() ran, so the
 // test can assert children are created BEFORE the container becomes a grid.
 struct GridSpyWidget : helix::PanelWidget {
+    GridSpyWidget() : PanelWidget("clock") {}
     static int s_layout_at_attach; // lv_obj_get_style_layout of parent at attach
     static int s_attach_count;
     static lv_obj_t* s_attached_widget;
@@ -270,9 +270,6 @@ struct GridSpyWidget : helix::PanelWidget {
             parent ? static_cast<int>(lv_obj_get_style_layout(parent, LV_PART_MAIN)) : -1;
     }
     void detach() override {}
-    const char* id() const override {
-        return "clock";
-    }
     // Use a private, dependency-free inline XML component so we exercise the
     // real lv_xml_create() + attach() path without pulling in the clock's
     // subjects/bindings.
@@ -394,6 +391,7 @@ namespace {
 // (LV_LAYOUT_NONE) at the start of every (re)build so the container is not a live
 // grid while children attach.
 struct GridRebuildSpyWidget : helix::PanelWidget {
+    GridRebuildSpyWidget() : PanelWidget("clock") {}
     static int s_layout_at_last_attach; // container layout when the most recent attach() ran
     static int s_attach_count;
 
@@ -408,9 +406,6 @@ struct GridRebuildSpyWidget : helix::PanelWidget {
             lv_obj_update_layout(parent);
     }
     void detach() override {}
-    const char* id() const override {
-        return "clock";
-    }
     std::string get_component_name() const override {
         return "test_grid_rebuild_spy_widget";
     }
@@ -509,14 +504,12 @@ namespace {
 // persisted config (e.g. a temp_graph entry that hits a JSON type_error). Used
 // by the collection-loop guard regression test below.
 struct ThrowingConfigWidget : helix::PanelWidget {
+    ThrowingConfigWidget() : PanelWidget("clock") {}
     void set_config(const nlohmann::json&) override {
         throw std::runtime_error("simulated malformed widget config");
     }
     void attach(lv_obj_t*, lv_obj_t*) override {}
     void detach() override {}
-    const char* id() const override {
-        return "clock";
-    }
     std::string get_component_name() const override {
         return "test_grid_spy_widget";
     }
@@ -1226,25 +1219,21 @@ namespace {
 
 // Records attach/detach per widget id, on a dependency-free component.
 struct GateSwapSpyWidget : helix::PanelWidget {
-    explicit GateSwapSpyWidget(std::string id) : id_(std::move(id)) {}
+    explicit GateSwapSpyWidget(std::string id) : PanelWidget(id) {}
     static inline std::unordered_map<std::string, int> s_attached;
     static inline std::unordered_map<std::string, int> s_detached;
 
     void attach(lv_obj_t*, lv_obj_t*) override {
-        ++s_attached[id_];
+        ++s_attached[id()];
     }
     void detach() override {
-        ++s_detached[id_];
-    }
-    const char* id() const override {
-        return id_.c_str();
+        ++s_detached[id()];
     }
     std::string get_component_name() const override {
         return "test_gate_swap_widget";
     }
 
   private:
-    std::string id_;
 };
 
 lv_obj_t* find_tile(lv_obj_t* container, const char* id) {
@@ -1373,4 +1362,157 @@ TEST_CASE_METHOD(XMLTestFixture,
     helix::register_widget_factory("clock", orig_clock);
     helix::register_widget_factory("led", orig_led);
     mgr.clear_panel_config(panel_id);
+}
+
+namespace {
+helix::RuntimeWidgetDef retired_tile_def(const char* hidden_when_native) {
+    helix::RuntimeWidgetDef d;
+    d.id = "retire-plug__tile";
+    d.display_name = "Retire Tile";
+    d.icon = "puzzle_outline";
+    d.colspan = 2;
+    d.rowspan = 2;
+    d.hidden_when_native = hidden_when_native;
+    d.factory = [](const std::string&) -> std::unique_ptr<PanelWidget> { return nullptr; };
+    return d;
+}
+} // namespace
+
+TEST_CASE_METHOD(XMLTestFixture,
+                 "A widget whose hidden_when_native object is native is not drawn, and its saved "
+                 "placement stays",
+                 "[panel_widget][manager][plugin]") {
+    // The real clock widget is drawn here; its subjects must be live.
+    helix::test::init_panel_widget_subjects();
+    lv_xml_register_component_from_data(
+        "panel_widget_retire-plug__tile",
+        "<component><view extends=\"lv_obj\" width=\"100%\" height=\"100%\"/></component>");
+    helix::ScopeExit cleanup([] { helix::unregister_runtime_widget_def("retire-plug__tile"); });
+
+    const std::string panel_id = "test_retired_tile";
+    auto* cfg = Config::get_instance();
+    nlohmann::json widget_cfg = {{"main_page_index", 0},
+                                 {"next_page_id", 2},
+                                 {"pages",
+                                  {{{"id", "main"}, {"widgets", nlohmann::json::array()}},
+                                   {{"id", "p"},
+                                    {"widgets",
+                                     {{{"id", "clock"},
+                                       {"enabled", true},
+                                       {"col", 0},
+                                       {"row", 0},
+                                       {"colspan", 1},
+                                       {"rowspan", 1}},
+                                      {{"id", "retire-plug__tile"},
+                                       {"enabled", true},
+                                       {"col", 2},
+                                       {"row", 0},
+                                       {"colspan", 2},
+                                       {"rowspan", 2}}}}}}}};
+    cfg->set<nlohmann::json>(cfg->df() + "panel_widgets/" + panel_id, widget_cfg);
+    auto& mgr = PanelWidgetManager::instance();
+    mgr.get_widget_config(panel_id).mark_dirty();
+    mgr.clear_panel_config(panel_id);
+
+    lv_obj_t* container = lv_obj_create(test_screen());
+    lv_obj_set_size(container, 800, 480);
+    process_lvgl(10);
+
+    // ff_vds is a native dryer provider, on any printer.
+    REQUIRE(helix::register_runtime_widget_def(retired_tile_def("ff_vds")));
+    const auto native_ids = mgr.compute_visible_widget_ids(panel_id, 1);
+    CHECK(std::find(native_ids.begin(), native_ids.end(), "clock") != native_ids.end());
+    CHECK(std::find(native_ids.begin(), native_ids.end(), "retire-plug__tile") == native_ids.end());
+    auto widgets = mgr.populate_widgets(panel_id, container, 1);
+    CHECK(find_tile(container, "clock") != nullptr);
+    CHECK(find_tile(container, "retire-plug__tile") == nullptr);
+    // No card background is left behind for it: an unnamed grid child is a card.
+    auto card_count = [&] {
+        int cards = 0;
+        for (uint32_t i = 0; i < lv_obj_get_child_count(container); ++i) {
+            lv_obj_t* child = lv_obj_get_child(container, static_cast<int32_t>(i));
+            if (!lv_obj_get_name(child) && !lv_obj_is_hidden(child))
+                ++cards;
+        }
+        return cards;
+    };
+    const int native_cards = card_count();
+
+    // The placement is still saved.
+    const auto& saved = mgr.get_widget_config(panel_id).page_entries(1);
+    const auto it = std::find_if(saved.begin(), saved.end(),
+                                 [](const auto& e) { return e.id == "retire-plug__tile"; });
+    REQUIRE(it != saved.end());
+    CHECK(it->enabled);
+    CHECK(it->col == 2);
+
+    // The object stops being native: the same saved entry is drawn again.
+    REQUIRE(helix::register_runtime_widget_def(retired_tile_def("no_such_klipper_object")));
+    const auto live_ids = mgr.compute_visible_widget_ids(panel_id, 1);
+    CHECK(std::find(live_ids.begin(), live_ids.end(), "retire-plug__tile") != live_ids.end());
+    widgets = mgr.populate_widgets(panel_id, container, 1);
+    CHECK(find_tile(container, "retire-plug__tile") != nullptr);
+    CHECK(card_count() == native_cards + 1);
+}
+
+TEST_CASE_METHOD(XMLTestFixture,
+                 "A widget returning from native retirement yields cells another widget took",
+                 "[panel_widget][manager][plugin]") {
+    // The real clock widget is drawn here; its subjects must be live.
+    helix::test::init_panel_widget_subjects();
+    lv_xml_register_component_from_data(
+        "panel_widget_retire-plug__tile",
+        "<component><view extends=\"lv_obj\" width=\"100%\" height=\"100%\"/></component>");
+    helix::ScopeExit cleanup([] { helix::unregister_runtime_widget_def("retire-plug__tile"); });
+
+    // The returning widget is listed first, so seating in list order would give it the cells.
+    const std::string panel_id = "test_retired_yields";
+    auto* cfg = Config::get_instance();
+    nlohmann::json widget_cfg = {{"main_page_index", 0},
+                                 {"next_page_id", 2},
+                                 {"pages",
+                                  {{{"id", "main"}, {"widgets", nlohmann::json::array()}},
+                                   {{"id", "p"},
+                                    {"widgets",
+                                     {{{"id", "retire-plug__tile"},
+                                       {"enabled", true},
+                                       {"col", 2},
+                                       {"row", 0},
+                                       {"colspan", 2},
+                                       {"rowspan", 2}},
+                                      {{"id", "clock"},
+                                       {"enabled", true},
+                                       {"col", 2},
+                                       {"row", 0},
+                                       {"colspan", 2},
+                                       {"rowspan", 2}}}}}}}};
+    cfg->set<nlohmann::json>(cfg->df() + "panel_widgets/" + panel_id, widget_cfg);
+    auto& mgr = PanelWidgetManager::instance();
+    mgr.get_widget_config(panel_id).mark_dirty();
+    mgr.clear_panel_config(panel_id);
+
+    lv_obj_t* container = lv_obj_create(test_screen());
+    lv_obj_set_size(container, 800, 480);
+    process_lvgl(10);
+
+    REQUIRE(helix::register_runtime_widget_def(retired_tile_def("no_such_klipper_object")));
+    auto widgets = mgr.populate_widgets(panel_id, container, 1);
+    lv_obj_t* clock_tile = find_tile(container, "clock");
+    lv_obj_t* returned = find_tile(container, "retire-plug__tile");
+    REQUIRE(clock_tile != nullptr);
+    REQUIRE(returned != nullptr);
+    CHECK(lv_obj_get_style_grid_cell_column_pos(clock_tile, LV_PART_MAIN) == 2);
+    CHECK(lv_obj_get_style_grid_cell_row_pos(clock_tile, LV_PART_MAIN) == 0);
+
+    auto rect = [](lv_obj_t* t) {
+        return std::array<int, 4>{lv_obj_get_style_grid_cell_column_pos(t, LV_PART_MAIN),
+                                  lv_obj_get_style_grid_cell_row_pos(t, LV_PART_MAIN),
+                                  lv_obj_get_style_grid_cell_column_span(t, LV_PART_MAIN),
+                                  lv_obj_get_style_grid_cell_row_span(t, LV_PART_MAIN)};
+    };
+    const auto a = rect(clock_tile);
+    const auto b = rect(returned);
+    const bool disjoint =
+        a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1];
+    CHECK(disjoint);
 }

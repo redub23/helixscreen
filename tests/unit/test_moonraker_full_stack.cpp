@@ -36,6 +36,8 @@
 #include "../test_helpers/printer_state_test_access.h"
 #include "../ui_test_utils.h"
 #include "core/update_queue.h"
+#include "printer_discovery.h"
+#include "test_helpers/mock_client_subclass.h"
 
 #include <algorithm>
 #include <atomic>
@@ -288,6 +290,53 @@ TEST_CASE_METHOD(FullStackTestFixture, "Full stack: Bed mesh access through API"
     }
 }
 
+TEST_CASE_METHOD(FullStackTestFixture, "Full stack: bed mesh matrices skip non-numeric cells",
+                 "[connection][integration][bedmesh]") {
+    // Rows that are not arrays, cells that are not numbers and rows left empty are
+    // dropped from both the active matrix and each stored profile's matrix.
+    const json status = {
+        {"probed_matrix", json::array({json::array({0.5, nullptr, 0.25}), "junk",
+                                       json::array({"a", nullptr}), json::array({1.0})})},
+        {"profiles",
+         {{"stored",
+           {{"points", json::array({json::array({0.1, "x", 0.2}), 7, json::array()})},
+            {"mesh_params",
+             {{"min_x", 1.0},
+              {"min_y", 2.0},
+              {"max_x", 3.0},
+              {"max_y", 4.0},
+              {"x_count", 2},
+              {"y_count", 1}}}}},
+          {"empty", {{"points", json::array({json::array({"n"})})}}},
+          {"notobject", 5}}},
+    };
+
+    api_->advanced().update_bed_mesh(status);
+
+    const BedMeshProfile* active = api_->advanced().get_active_bed_mesh();
+    REQUIRE(active != nullptr);
+    REQUIRE(active->probed_matrix.size() == 2);
+    REQUIRE(active->probed_matrix[0] == std::vector<float>{0.5f, 0.25f});
+    REQUIRE(active->probed_matrix[1] == std::vector<float>{1.0f});
+    REQUIRE(active->y_count == 2);
+    REQUIRE(active->x_count == 2);
+
+    auto names = api_->advanced().get_bed_mesh_profiles();
+    std::sort(names.begin(), names.end());
+    REQUIRE(names == std::vector<std::string>{"empty", "notobject", "stored"});
+
+    const BedMeshProfile* stored = api_->advanced().get_bed_mesh_profile("stored");
+    REQUIRE(stored != nullptr);
+    REQUIRE(stored->probed_matrix.size() == 1);
+    REQUIRE(stored->probed_matrix[0] == std::vector<float>{0.1f, 0.2f});
+    REQUIRE(stored->mesh_min[0] == Catch::Approx(1.0f));
+    REQUIRE(stored->mesh_max[1] == Catch::Approx(4.0f));
+    REQUIRE(stored->x_count == 2);
+    REQUIRE(stored->y_count == 1);
+    REQUIRE(api_->advanced().get_bed_mesh_profile("empty") == nullptr);
+    REQUIRE(api_->advanced().get_bed_mesh_profile("notobject") == nullptr);
+}
+
 // Test Case 4: Event Emission and Handling
 
 /**
@@ -296,9 +345,9 @@ TEST_CASE_METHOD(FullStackTestFixture, "Full stack: Bed mesh access through API"
  * MoonrakerClient::emit_event() is protected to prevent external code from
  * emitting fake events. This subclass exposes it for testing purposes.
  */
-class TestableMoonrakerClientMock : public MoonrakerClientMock {
+class TestableMoonrakerClientMock : public helix::testing::MockClientSubclass {
   public:
-    using MoonrakerClientMock::MoonrakerClientMock;
+    using MockClientSubclass::MockClientSubclass;
 
     void test_emit_event(MoonrakerEventType type, const std::string& message, bool is_error = false,
                          const std::string& details = "") {
@@ -365,7 +414,7 @@ class EventIntegrationFixture : public LVGLTestFixture {
 
   protected:
     std::shared_ptr<MockPrinterState> shared_state_;
-    TestableMoonrakerClientMock client_;
+    helix::testing::ShutdownFirst<TestableMoonrakerClientMock> client_;
     PrinterState printer_state_;
     std::unique_ptr<MoonrakerAPIMock> api_;
     mutable std::mutex mutex_;

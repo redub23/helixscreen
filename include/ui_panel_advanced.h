@@ -13,6 +13,7 @@
 #include "core/subject.h"
 #include "helix_plugin_installer.h"
 #include "macro_manager.h"
+#include "preprint_skip_wrappers.h"
 
 #include <functional>
 #include <memory>
@@ -103,6 +104,10 @@ class AdvancedPanel : public PanelBase {
      * The row shows only while no notifications widget is placed on the home screen.
      */
     void on_activate() override;
+    /// A list of rows: deactivating it sends and cancels nothing.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return true;
+    }
 
     /// Release this panel's XML subjects; safe to call more than once.
     void deinit_subjects();
@@ -126,6 +131,8 @@ class AdvancedPanel : public PanelBase {
     void handle_history_clicked();
     void handle_pid_tuning_clicked();
     void handle_pa_tuning_clicked();
+    /// The calibration hub's First-layer coach tile: opens the coach.
+    void handle_first_layer_coach_clicked();
     void handle_timelapse_setup_clicked();
     void handle_helix_plugin_uninstall_clicked();
 

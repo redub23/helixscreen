@@ -5,6 +5,7 @@
 
 #include "core/observer_guard.h" // SubjectLifetime
 #include "core/subject.h"
+#include "led/chamber_light_sleep.h"
 #include "lvgl/lvgl.h"
 #include "persisted_setting.h"
 #include "region_defaults.h"
@@ -18,6 +19,10 @@ namespace helix {
 
 /** @brief Time display format (12-hour with AM/PM or 24-hour) */
 enum class TimeFormat { HOUR_12 = 0, HOUR_24 = 1 };
+
+/// The SDL_HINT_ORIENTATIONS value for a Screen Orientation choice (0 Auto, 1 Landscape,
+/// 2 Portrait), which the iOS app applies. SDL itself drops upside-down portrait on a phone.
+const char* sdl_orientations_for(int screen_orientation);
 
 /**
  * @brief Domain-specific manager for display/appearance settings
@@ -183,6 +188,25 @@ class DisplaySettingsManager {
         settings_.set(Key::ScreensaverClockFace, std::clamp(face, 0, 5));
     }
 
+    /// Whether the chamber light goes off a while after the screen sleeps on an idle printer
+    /// and comes back when the screen wakes.
+    bool get_chamber_light_sleep() const {
+        return settings_.get_bool(Key::ChamberLightSleep);
+    }
+    void set_chamber_light_sleep(bool enabled) {
+        settings_.set(Key::ChamberLightSleep, enabled);
+    }
+
+    /// That delay, as an index into helix::led::kChamberLightSleepDelaysSec.
+    int get_chamber_light_sleep_delay_index() const {
+        return std::clamp(settings_.get(Key::ChamberLightSleepDelay), 0,
+                          helix::led::kChamberLightSleepDelayCount - 1);
+    }
+    void set_chamber_light_sleep_delay_index(int index) {
+        settings_.set(Key::ChamberLightSleepDelay,
+                      std::clamp(index, 0, helix::led::kChamberLightSleepDelayCount - 1));
+    }
+
     // =========================================================================
     // UI PREFERENCES
     // =========================================================================
@@ -276,6 +300,19 @@ class DisplaySettingsManager {
     /** @brief Set keep-navbar-visible preference (updates subject + persists + JNI push) */
     void set_keep_navbar_visible(bool enabled);
 
+    /// How the screen follows the device's orientation, where the platform lets the app
+    /// choose (Android, iOS): 0 Auto (follows the sensor and the system rotation lock),
+    /// 1 locked to Landscape, 2 locked to Portrait. Elsewhere it is stored and unused.
+    /// Read from settings.json until the subjects exist: the iOS app applies it
+    /// before it creates its window.
+    int get_screen_orientation() const {
+        return std::clamp(subjects_initialized_ ? settings_.get(Key::ScreenOrientation)
+                                                : settings_.load(Key::ScreenOrientation),
+                          0, 2);
+    }
+    /// Stores the choice and hands it to the platform, which applies it at once.
+    void set_screen_orientation(int orientation);
+
     /** @brief The saved Glass Effects choice; glass shows only where the gate also passes */
     bool get_glass_effects() const {
         return settings_.get_bool(Key::GlassEffects);
@@ -300,6 +337,9 @@ class DisplaySettingsManager {
      * it needs the value before this manager is constructed.
      */
     int get_ui_scale_percent() const;
+
+    /** @brief True when the UI scale follows the panel (no explicit percentage) */
+    bool is_ui_scale_automatic() const;
 
     /** @brief Set the UI scale setting (persists; takes effect on next start) */
     void set_ui_scale_percent(int percent);
@@ -371,6 +411,22 @@ class DisplaySettingsManager {
     /** @brief Current timezone IANA ID (e.g., "America/New_York"), or "" while it follows the
      * system */
     std::string get_timezone() const;
+
+    /**
+     * @brief POSIX TZ rule of the zone this screen runs in now: the picked
+     * zone's table rule, or the host's (the /etc/localtime footer) while it
+     * follows System. "" when neither is known.
+     */
+    std::string active_posix_tz() const;
+
+    /** @brief The rule behind active_posix_tz(): @p iana_id's table rule, or
+     * @p system_tz for "" (System); "" for an id the table does not offer. */
+    static std::string posix_tz_for(const std::string& iana_id, const std::string& system_tz);
+
+    /** @brief Whether init_subjects() has run (and deinit_subjects() has not) */
+    bool are_subjects_initialized() const {
+        return subjects_initialized_;
+    }
 
     /** @brief Set timezone by IANA ID, applies via setenv/tzset, persists. "" selects System */
     void set_timezone(const std::string& iana_id);
@@ -564,6 +620,12 @@ class DisplaySettingsManager {
     lv_subject_t* subject_sleep_while_printing() {
         return settings_.subject(Key::SleepWhilePrinting);
     }
+    lv_subject_t* subject_chamber_light_sleep() {
+        return settings_.subject(Key::ChamberLightSleep);
+    }
+    lv_subject_t* subject_chamber_light_sleep_delay() {
+        return settings_.subject(Key::ChamberLightSleepDelay);
+    }
     lv_subject_t* subject_screensaver_print_progress() {
         return settings_.subject(Key::ScreensaverPrintProgress);
     }
@@ -619,6 +681,11 @@ class DisplaySettingsManager {
         return settings_.subject(Key::PrintStatusShowCamera);
     }
 
+    /** @brief Screen orientation subject (integer: 0=Auto, 1=Landscape, 2=Portrait) */
+    lv_subject_t* subject_screen_orientation() {
+        return settings_.subject(Key::ScreenOrientation);
+    }
+
     /** @brief Keep navbar visible subject (integer: 0=immersive, 1=always show) */
     lv_subject_t* subject_keep_navbar_visible() {
         return settings_.subject(Key::KeepNavbarVisible);
@@ -642,6 +709,11 @@ class DisplaySettingsManager {
     /** @brief Android platform flag (integer: 0=not Android, 1=Android) */
     lv_subject_t* subject_is_android() {
         return &is_android_subject_;
+    }
+
+    /** @brief App-store build flag (integer: 1=Android or iOS app, 0=host build) */
+    lv_subject_t* subject_is_sandboxed_app() {
+        return &is_sandboxed_app_subject_;
     }
 
     /** @brief Rotation setting availability (integer: 0=backend ignores it, 1=honored) */
@@ -731,6 +803,9 @@ class DisplaySettingsManager {
         TempUnit,
         DateFormat,
         ScreensaverClockFace,
+        ChamberLightSleep,
+        ChamberLightSleepDelay,
+        ScreenOrientation,
         COUNT
     };
     settings::PersistedSettings<Key, static_cast<size_t>(Key::COUNT)> settings_;
@@ -747,6 +822,7 @@ class DisplaySettingsManager {
     helix::Subject hardware_keyboard_present_subject_{};
     helix::Subject soft_keyboard_visible_subject_{};
     helix::Subject is_android_subject_{};
+    helix::Subject is_sandboxed_app_subject_{};
     helix::Subject rotation_available_subject_{};
     helix::Subject timezone_subject_{};
     /// The timezone dropdown's options, in row order (bind_options); its "System" row

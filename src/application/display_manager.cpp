@@ -13,9 +13,12 @@
 
 #include "display_manager.h"
 
+#include "ui_key_nav.h"
+
 #include "image_cache_env.h"
 #include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::timer_cb: LVGL has no getter
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 
 // Private LVGL header for direct flush_cb capture (matches application.cpp pattern)
 #include "ui_effects.h"
@@ -41,6 +44,7 @@
 #include "lvgl/src/misc/cache/instance/lv_image_header_cache.h" // not in the lvgl.h umbrella
 #include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::period; LVGL has no period getter
 #include "lvgl_log_handler.h"
+#include "main_loop_wake.h"
 #include "printer_state.h"
 #include "refresh_period_hold.h"
 #include "refresh_timing_env.h"
@@ -485,6 +489,11 @@ bool DisplayManager::init(const Config& config) {
     m_initialized = true;
     set_active_instance(this);
 
+    // Ctrl+Alt+Fn hands the screen to the console and back (#955). The wake pipe is
+    // made here because the signal handler that writes it must not construct it.
+    (void)helix::main_loop_wake::fd();
+    m_backend->enable_vt_switching(&helix::main_loop_wake::notify);
+
     // Install framebuffer color transform hook AFTER the backend's flush_cb
     // is set, so the splash-suspend path captures our wrapper (#803).
     install_color_transform_hook();
@@ -638,6 +647,7 @@ void DisplayManager::configure_pointer(int scroll_throw, int scroll_limit) {
 
 void DisplayManager::watch_pointer() {
     m_indev_delete_watch.watch(m_pointer, &m_pointer, &DisplayManager::on_pointer_deleted, this);
+    helix::ui::KeyNavigator::instance().watch_pointer(m_pointer);
 }
 
 void DisplayManager::on_pointer_deleted(void* ctx, const lv_indev_t* /*indev*/) {
@@ -786,6 +796,21 @@ void DisplayManager::finish_input_setup(int scroll_throw, int scroll_limit) {
     });
 }
 
+void DisplayManager::service_vt_switch() {
+    if (!m_backend) {
+        return;
+    }
+    if (m_backend->service_vt_switch() == helix::VtTransition::Released) {
+        // The console needs a lit panel.
+        wake_display();
+    }
+    if (!m_backend->owns_screen()) {
+        // No input reaches LVGL while the console has the screen, and the idle clock
+        // must not dim or sleep the panel under it.
+        lv_display_trigger_activity(m_display);
+    }
+}
+
 void DisplayManager::create_keyboard_input() {
     m_keyboard = m_backend->create_input_keyboard();
     DisplaySettingsManager::instance().set_hardware_keyboard_present(
@@ -805,6 +830,14 @@ void DisplayManager::setup_keyboard_group() {
     m_input_group = lv_group_create();
     lv_group_set_default(m_input_group);
     lv_indev_set_group(m_keyboard, m_input_group);
+    auto& keys = helix::ui::KeyNavigator::instance();
+    keys.attach(m_keyboard);
+    // A press on a sleeping, dimmed or screensaver screen wakes it and does nothing else,
+    // as a touch does.
+    keys.set_wake_hook([] {
+        DisplayManager* dm = DisplayManager::instance();
+        return dm != nullptr && dm->note_wake_key("keypad");
+    });
     spdlog::trace("[DisplayManager] Created default input group for keyboard");
 }
 

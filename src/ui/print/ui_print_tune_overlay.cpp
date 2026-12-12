@@ -4,6 +4,11 @@
 #include "ui_print_tune_overlay.h"
 
 #include "ui_callback_helpers.h"
+
+#include "printer_discovery.h"
+#include "printer_motion_state.h"
+#include "printer_profile_state.h"
+#include "printer_temperature_state.h"
 #if !defined(HELIX_PLATFORM_ESP32)
 #include "ui_overlay_pa_tuning.h"
 #endif
@@ -409,13 +414,21 @@ void PrintTuneOverlay::update_z_offset_display(int microns) {
 // EVENT HANDLERS
 
 void PrintTuneOverlay::handle_speed_adjust(int delta) {
-    speed_percent_ = helix::tune::clamp_speed_percent(speed_percent_ + delta);
+    const int next = helix::tune::step_speed_percent(speed_percent_, delta);
+    if (next == speed_percent_) {
+        return;
+    }
+    speed_percent_ = next;
     update_display();
     helix::tune::set_speed_percent(api_, speed_percent_);
 }
 
 void PrintTuneOverlay::handle_flow_adjust(int delta) {
-    flow_percent_ = helix::tune::clamp_flow_percent(flow_percent_ + delta);
+    const int next = helix::tune::step_flow_percent(flow_percent_, delta);
+    if (next == flow_percent_) {
+        return;
+    }
+    flow_percent_ = next;
     update_display();
     helix::tune::set_flow_percent(api_, flow_percent_);
 }

@@ -252,6 +252,7 @@ const KNOWN_PLATFORMS = new Set([
   "android",
   "armv7",
   "esp32",
+  "ios",
   "k2",
   "mips",
   "pi",
@@ -617,6 +618,24 @@ export function formatIssueBody(r: CrashReport, fingerprint: string, resolved: R
     }
     if (kill.memAvailableKb !== undefined) {
       md += `| **Available after the kill** | ${kill.memAvailableKb} kB |\n`;
+    }
+    if (kill.cmaFreeKb !== undefined && kill.cmaTotalKb) {
+      md += `| **CMA free after the kill** | ${kill.cmaFreeKb} kB of ${kill.cmaTotalKb} kB |\n`;
+    }
+    const after = [
+      kill.memFreeKb !== undefined ? `free ${kill.memFreeKb} kB` : "",
+      kill.shmemKb !== undefined ? `shmem ${kill.shmemKb} kB` : "",
+      kill.anonKb !== undefined ? `anon ${kill.anonKb} kB` : "",
+    ].filter(Boolean);
+    if (after.length) {
+      md += `| **Memory after the kill** | ${after.join(", ")} |\n`;
+    }
+    if (kill.gpuDrivers) {
+      const mem =
+        kill.gpuMemKb !== undefined
+          ? `${kill.gpuMemKb} kB at the last sample, peak ${kill.gpuMemPeakKb ?? kill.gpuMemKb} kB`
+          : "memory not reported by the driver";
+      md += `| **GPU (${kill.gpuDrivers})** | ${mem} |\n`;
     }
   }
 

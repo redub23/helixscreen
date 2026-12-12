@@ -38,6 +38,8 @@
 #include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "print_lifecycle_state.h"
+#include "print_start_phase.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include <lvgl/lvgl.h>
@@ -343,4 +345,31 @@ TEST_CASE_METHOD(DeviceOpsBypassFixture,
     const bool enabled = settle_until([this] { return backend->is_bypass_active(); });
     INFO("chain at expiry: " << chain_state());
     CHECK(enabled);
+}
+
+TEST_CASE_METHOD(DeviceOpsBypassFixture,
+                 "A layout rebuild of Device Operations mid-chain still enables the bypass",
+                 "[ui_integration][ams][bypass-device-ops][runtime-rotation]") {
+    std::vector<std::string> surfaced;
+    helix::ui::set_test_notification_event_hook(
+        [&surfaced](const helix::ui::NotificationEvent& e) { surfaced.push_back(e.message); });
+
+    lv_obj_t* toggle = show_and_find_toggle();
+    backend->close_gate();
+    tap(toggle);
+    REQUIRE(lv_subject_get_int(AmsState::instance().get_ams_action_subject()) ==
+            static_cast<int>(AmsAction::UNLOADING));
+
+    REQUIRE(get_ams_device_operations_overlay().rebuild());
+    settle();
+
+    backend->open_gate();
+    backend->wait_for_operation_thread();
+    settle();
+    const bool enabled = settle_until([this] { return backend->is_bypass_active(); });
+    helix::ui::set_test_notification_event_hook(nullptr);
+
+    INFO("chain at expiry: " << chain_state());
+    CHECK(enabled);
+    CHECK(std::find(surfaced.begin(), surfaced.end(), "Bypass canceled") == surfaced.end());
 }

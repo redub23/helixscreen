@@ -62,7 +62,8 @@ are in `docs/devel/SCRIPTS_REFERENCE.md`, and the script's own header carries th
 | `regen_images.sh` | Pre-render splash screen images to LVGL binary format |
 | `regen_placeholder_images.sh` | Generate placeholder/fallback images |
 | `regen_printer_images.sh` | Process printer model images for the printer database |
-| `trim_printer_images.py` | Crop printer images to visible content and remap `regions.json`; `--check` in quality-checks |
+| `trim_printer_images.py` | Crop printer images to visible content, remap `regions.json` and rebuild any filament mask from its moved spec; `--check` in quality-checks |
+| `printer_filament_mask.py` | A printer picture's live-filament mask from its spec in `printer_filament_specs/` (the spec is also its sidecar) (venv python); the output still needs a check against a photo. Format: `assets/images/printer_filament/README.md`; tests `tests/python/test_printer_filament_mask.py` |
 | `gen_splash_3d.py` | Composite 3D logo onto full-screen splash canvases |
 | `LVGLImage.py` | Python library for LVGL binary image format conversion |
 
@@ -82,9 +83,11 @@ are in `docs/devel/SCRIPTS_REFERENCE.md`, and the script's own header carries th
 |--------|---------|
 | `generate_translations.py` | Main translation generator: YAML to runtime XML packs |
 | `translation_packs.py` | The `ui_xml/translations/` files no locale loads (merged file, identity pack) |
+| `compact_translation_pack.py` | The translation packs the app loads (built by make, Gradle and the ESP32 stager): one key table, one value table per language |
 | `translation_sync.py` | Sync keys (XML/C++ → YAML); also `coverage`, `obsolete`, `glossary` (`--tbx` for Weblate) subcommands |
 | `translations/cjk_filename_fonts.py` | CJK glyphs and pixel sizes a print filename can need, for the filename font bins |
 | `translations/locale_variants.py` | Regional variants (`en-GB`): base language, the merged pack, inherited coverage |
+| `translations/plural_forms.py` | `translations/plurals/<locale>.yml`: the plural forms beside each locale file's `other` form, out of Weblate's reach |
 | `translations/yaml_manager.py` | Edits locale YAMLs by line splice, never a re-dump; refuses duplicate keys |
 | `translations/` | Python package: extractor, YAML manager, coverage, glossary, CLI |
 
@@ -127,10 +130,10 @@ elsewhere. Rows carry what a gate fails on and its opt-out marker.
 | `check_doc_refs.py` | Doc-reference gate: dead paths, links, `make` targets, docs/devel index, shipped counts |
 | `check_doc_images.py` | Fail if a user-facing page shows an image with no `docs/images/doc-screenshots.yml` entry, an entry's file is missing, or no doc shows an entry. Gated as `qc_doc_images` |
 | `gen_gallery.py` | Regenerates `docs/devel/GALLERY.md` from the doc-image manifest; `--check` exits 1 when stale |
-| `doc_anchors.py` | Resolves `path#scope` doc citations to today's line; `--check` itself always exits 0. Gated as `qc_doc_anchors`: strict, over the docs a change touches (staged at commit, changed since the fork point otherwise); `make check-doc-anchors` sweeps the whole tree |
+| `doc_anchors.py` | Resolves `path#scope` doc citations to today's line; `--check` exits 0 unless `--strict`; `--citing FILE...` lists (over every tracked `.md` except `lib/` and the `plans/` and `printer-research/` dirs of `docs/devel/`) the docs citing those files; `--only-files FILE...` narrows `--check` to citations into them. Gated as `qc_doc_anchors`: strict, over the docs a change touches plus every doc citing a file it touches, deletions and renames included (staged at commit, where a doc that only cites a staged file is judged on its citations into it; changed since the fork point otherwise, checked whole). CI sweeps the whole tree with `--check --strict`; `make check-doc-anchors` is the same sweep, advisory |
 | `check_translation_format_specifiers.py` | Fail on translated format strings whose placeholders differ from English |
 | `check_translation_packs_fresh.py` | Fail if the packs in the index are not what the index's `translations/*.yml` generates (`make translations`); also run by `pre-merge-commit` |
-| `check_translation_files.py` | Locale files in Weblate's shape (`--fix`), `locale:` matching the file name, no plural mapping collapsed. Also `tests/python/test_check_translation_files.py` |
+| `check_translation_files.py` | Locale files in Weblate's shape (`--fix`), `locale:` matching the file name, plural forms only in `translations/plurals/` (`--fix` moves them). Also `tests/python/test_check_translation_files.py` |
 | `check_weblate_component.py` | `translations/weblate/component.json` matches the locale files and TRANSLATION_SYSTEM.md; `--live` lists where the hosted component differs. Tests in `tests/python/test_check_weblate_component.py` |
 | `check_cjk_font_staleness.sh` + `check_cjk_font_coverage.py` | Fail if the runtime CJK fonts miss a codepoint translations or filenames need |
 | `check_update_queue_leaks.py` | Ratchet on cross-test UpdateQueue leaks vs a baseline |
@@ -139,6 +142,7 @@ elsewhere. Rows carry what a gate fails on and its opt-out marker.
 | `tsan_resplit_shard.sh` | `make test-tsan` retry that re-splits a shard killed by TSan's reporter abort |
 | `triage_shard.sh` | Unit sweep post-mortem for a failed shard: alone, pinned, repeated |
 | `flake_hunt.py` + `flake-hunt.sh` | `make flake-hunt`: the fast tier in random order for several rounds (216 shards, a logged seed per round), on the test host when one is set. Names every case that fails in some rounds and not others, and every shard that died, each with the command that runs its shard again. The nightly runs it. Tests: `tests/python/test_flake_hunt.py`, `tests/shell/test_flake_hunt.bats` |
+| `shard_plan.py` | The unit sweep's shards split by measured case time (`tests/shard_weights.tsv`, `make shard-weights`), one `--input-file` each; CI's unit legs run the plan land-gate's full sweep runs. Tests: `tests/python/test_shard_plan.py` |
 | `shard_budget.sh` | A sweep shard's time budget: the timeout stretched by the load other work puts on the host, at most to twice. Tests: `tests/shell/test_shard_batching.bats` |
 | `check_required_names.py` | Fail if a `find_required()` name is missing from the XML its unit creates |
 | `check_test_tmp_paths.py` | Fail on a `/tmp` path literal in a test that another test process can name too: no `XXXXXX` template, pid or `unique_suffix()`, and not only compared. A path a case only reads takes `// FIXED_TMP_OK: <reason>`. Per-file gate `qc_test_tmp_paths` |

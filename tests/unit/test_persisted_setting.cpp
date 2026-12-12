@@ -233,6 +233,16 @@ const std::vector<Row>& rows() {
         {"settings_screensaver_clock_face", Mgr::Display, false, "/display/screensaver_clock_face",
          false, 0, 0, 5, "screensaver_clock_face", true, SETI(dm().set_screensaver_clock_face),
          GET(dm().get_screensaver_clock_face), {}},
+        {"settings_chamber_light_sleep", Mgr::Display, false, "/display/chamber_light_sleep", true,
+         0, 0, 1, "chamber_light_sleep", true, SETB(dm().set_chamber_light_sleep),
+         GET(dm().get_chamber_light_sleep), SUBJ(dm().subject_chamber_light_sleep)},
+        {"settings_chamber_light_sleep_delay", Mgr::Display, false,
+         "/display/chamber_light_sleep_delay", false, 1, 0, 4, "chamber_light_sleep_delay", true,
+         SETI(dm().set_chamber_light_sleep_delay_index), GET(dm().get_chamber_light_sleep_delay_index),
+         SUBJ(dm().subject_chamber_light_sleep_delay)},
+        {"settings_screen_orientation", Mgr::Display, false, "/display/screen_orientation", false,
+         0, 0, 2, "screen_orientation", true, SETI(dm().set_screen_orientation),
+         GET(dm().get_screen_orientation), SUBJ(dm().subject_screen_orientation)},
 
         // SystemSettingsManager
         {"update_channel", Mgr::System, false, "/update/channel", false, 0, 0, 2, "update_channel",
@@ -303,7 +313,10 @@ const std::vector<Row>& rows() {
         {"show_printer_switcher", Mgr::Settings, false, "/printers/show_printer_switcher", true, 0,
          0, 1, "show_printer_switcher", true, SETB(sm().set_show_printer_switcher),
          GET(sm().get_show_printer_switcher), SUBJ(sm().subject_show_printer_switcher)},
-        {"show_widget_labels", Mgr::Settings, false, "/appearance/show_widget_labels", true, 0, 0,
+        {"start_on_dashboard", Mgr::Settings, false, "/appearance/start_on_dashboard", true, 0, 0,
+         1, "start_on_dashboard", true, SETB(sm().set_start_on_dashboard),
+         GET(sm().get_start_on_dashboard), SUBJ(sm().subject_start_on_dashboard)},
+        {"show_widget_labels", Mgr::Settings, false, "/appearance/show_widget_labels", true, 1, 0,
          1, "show_widget_labels", true, SETB(sm().set_show_widget_labels),
          GET(sm().get_show_widget_labels), SUBJ(sm().subject_show_widget_labels)},
         {"auto_color_map", Mgr::Settings, true, "filament/auto_color_map", true, 0, 0, 1,
@@ -689,6 +702,23 @@ TEST_CASE("Persisted settings: the test mirror matches the real tables",
         }
     }
     CHECK(rows().size() == total);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "PersistedSettings: load before init reads the saved value",
+                 "[persisted_setting]") {
+    enum class K : uint8_t { Count, COUNT };
+    static constexpr settings::PersistedSetting table[] = {
+        {"test_ps_load", "/test_ps/load", settings::Scope::Global, false, 42, 0, 100, nullptr},
+    };
+    settings::PersistedSettings<K, static_cast<size_t>(K::COUNT)> ps(table);
+    erase_path("/test_ps/load");
+    CHECK(ps.load(K::Count) == 42);
+    Config::get_instance()->set<int>("/test_ps/load", 7);
+    CHECK(ps.load(K::Count) == 7);
+    CHECK(ps.get(K::Count) == 42);
+    Config::get_instance()->set<int>("/test_ps/load", 500);
+    CHECK(ps.load(K::Count) == 100);
+    erase_path("/test_ps/load");
 }
 
 TEST_CASE("PersistedSettings: get before init returns the row default", "[persisted_setting]") {

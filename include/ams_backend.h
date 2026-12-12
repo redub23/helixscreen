@@ -105,6 +105,10 @@ struct BackendTraits {
     bool unloads_stand_alone = false;
     bool raises_runout_fault = false;
     bool raises_runout_fault_during_job = false;
+    /// How long, in seconds, a runout pause waits for this backend's own fault
+    /// before HelixScreen shows its runout guidance (helix::runout_ownership).
+    /// Read only when raises_runout_fault_during_job is set.
+    uint8_t runout_fault_grace_s = 30;
     bool parks_filament_off_toolhead_when_idle = false;
     bool sets_active_spool_on_link = false;
     bool print_routing_resets_to_identity = false;
@@ -197,6 +201,9 @@ class AmsBackend : public AmsCapabilityHost {
         "UNLOAD_COMPLETE";                                           ///< Unload operation finished
     static constexpr const char* kEventToolChanged = "TOOL_CHANGED"; ///< Tool change completed
     static constexpr const char* kEventError = "ERROR";              ///< Error occurred
+    /// The firmware answered a load, unload or tool change without ever
+    /// starting it: the action never left IDLE before the reply.
+    static constexpr const char* kEventOperationIgnored = "OPERATION_IGNORED";
     /// Klipper rejected an Endless Spool switch after it was sent: the switch the
     /// user flipped goes back to what the backend still reports.
     static constexpr const char* kEventEndlessSpoolRefused = "ENDLESS_SPOOL_REFUSED";
@@ -1058,8 +1065,7 @@ class AmsBackend : public AmsCapabilityHost {
      * What is NOT safe is a firmware macro that buries its own home. On
      * loadcell-Z printers a G28 probes the nozzle DOWN into the bed; issued while
      * a job owns the toolhead that is a collision, and on AD5X/ZMOD it trips
-     * ZCONTROL_AUTO into a Klipper shutdown needing a firmware restart to recover
-     * (bundle XWPBR2DX, commit 329e731e9).
+     * ZCONTROL_AUTO into a Klipper shutdown needing a firmware restart to recover.
      *
      * HelixScreen's OWN homing is already handled without this flag, in two
      * layers that both remain in force:
@@ -2192,6 +2198,17 @@ class AmsBackend : public AmsCapabilityHost {
      */
     [[nodiscard]] virtual bool is_bypass_active() const = 0;
 
+    /**
+     * @brief What the firmware itself reports about its external spool holder.
+     *
+     * Presence (SlotInfo::status) and any spool data the firmware keeps for the
+     * holder. nullopt when the firmware reports nothing about it, which is
+     * not the same as an empty holder: then nothing is known. Default: nullopt.
+     */
+    [[nodiscard]] virtual std::optional<SlotInfo> external_spool_reading() const {
+        return std::nullopt;
+    }
+
     // Environment zones
 
     /**
@@ -2612,6 +2629,19 @@ class AmsBackend : public AmsCapabilityHost {
      * whose table is identity but real.
      */
     [[nodiscard]] virtual bool owns_tool_mapping_table() const {
+        return false;
+    }
+
+    /**
+     * @brief Does each lane answer to at most one G-code tool number?
+     *
+     * True where the routing table gives a lane a single number, so two of a
+     * file's tools routed to one lane cannot both print from it: one of them
+     * would run on whatever lane the table moves it to. A print start refuses
+     * such a map (gate_shared_lane_remap()). Default false: a lane-multiplexing
+     * system feeds one lane to any number of tools.
+     */
+    [[nodiscard]] virtual bool lane_answers_to_one_tool() const {
         return false;
     }
 

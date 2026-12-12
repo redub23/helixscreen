@@ -27,6 +27,13 @@ A test translation unit (a tests/unit/**.cpp) is reached when:
      in that .cpp's own .d whose stem is the .cpp's stem, or failing that the
      longest stem that prefixes it at a '_' (printer_state_x.cpp implements
      printer_state.h);
+  3a. its .d lists the header of an owner of a changed class: a header that
+     forward-declares the class (a changed header, or one a changed .cpp
+     implements, named by its stem in CamelCase) and whose own implementing
+     .cpp includes the class's header. printer_state.h forward-declares
+     PrinterPrintState and printer_state.cpp includes printer_print_state.h,
+     so a test that includes printer_state.h alone still reaches
+     printer_print_state.cpp through PrinterState::print_state();
   4. a changed file is data the tests read at run time (ui_xml/, assets/,
      config/, translations/, tests/fixtures/, anything that is not C++ source),
      and the unit's text, or a tests/ header it includes, names the file (its
@@ -62,9 +69,10 @@ android/, firmware/, server/, .claude/, .githooks/.
 What the rule cannot see: data a loader names only in pieces (a directory and
 a file name joined at run time), and a production .cpp whose behaviour a test
 reaches only through another class (bar.cpp calls foo.cpp, the test includes bar.h
-alone). Rule 3 covers the class the .cpp implements, not its callers, and the
-selector does not follow callers: one hop would select most of the suite for
-any change to a class many others use. The backstop is CI: build.yml runs the
+alone). Rules 3 and 3a cover the class the .cpp implements and the classes
+that own it behind a forward declaration, not its callers, and the selector
+does not follow callers: one hop would select most of the suite for any change
+to a class many others use. The backstop is CI: build.yml runs the
 whole C++ suite on every push to main, so such a break reds main within the
 hour, and the nightly runs everything again.
 """
@@ -76,6 +84,9 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from catch2_shard_tests import spec_line  # noqa: E402
 
 MAX_CHANGED = 200
 # Where the data the app loads at run time lives, and how many data files a
@@ -325,6 +336,7 @@ class DepIndex:
         self._texts = {}
         self._stems = None
         self._data = None
+        self._prod_rev = None
         self.rev = {}
         for u, d in self.tests.items():
             for f in d:
@@ -367,6 +379,25 @@ class DepIndex:
             if len(words & set(self._data)) > LOADER_FANOUT:
                 continue
             out.append(src)
+        return out
+
+    def owner_headers(self, root, header):
+        """[(owner header, its implementing .cpp)] for the headers that forward-declare
+        `header`'s class (its stem in CamelCase) and whose implementing production
+        .cpp includes `header`: the classes that hold it behind a pointer."""
+        if self._prod_rev is None:
+            self._prod_rev = {}
+            for src, d in self.deps.items():
+                if not src.startswith('tests/') and src.endswith(('.cpp', '.c', '.cc', '.mm')):
+                    for f in d:
+                        self._prod_rev.setdefault(f, []).append(src)
+        cls = ''.join(part[:1].upper() + part[1:] for part in Path(header).stem.split('_'))
+        fwd = re.compile(r'(?<![\w:])(?:class|struct)\s+' + re.escape(cls) + r'\s*;')
+        out = []
+        for src in self._prod_rev.get(header, []):
+            for h in implemented_headers(src, self.deps[src]):
+                if h != header and fwd.search(read_text(root, h)):
+                    out.append((h, src))
         return out
 
     def headers_by_stem(self, root, cpp):
@@ -413,12 +444,17 @@ def select_units(root, changed, index):
         if c.endswith(SOURCE_EXT):
             for u in includers(c):
                 reach(u, f'includes {c}')
+            hdrs = [c] if c.endswith(HEADER_EXT) else []
             if c.endswith(('.cpp', '.c', '.cc', '.mm')):
                 own = deps.get(c)
                 hdrs = implemented_headers(c, own) if own else index.headers_by_stem(root, c)
                 for h in hdrs:
                     for u in includers(h):
                         reach(u, f'includes {h}, which {c} implements')
+            for h in hdrs:
+                for owner, src in index.owner_headers(root, h):
+                    for u in includers(owner):
+                        reach(u, f'includes {owner}, whose {src} owns {h}')
             continue
         # Data the tests read at run time.
         if c == 'ui_xml/globals.xml':
@@ -508,11 +544,6 @@ def list_cases(test_bin, spec):
     for tc in root.iter('TestCase'):
         out.append((tc.findtext('Name') or '', norm(tc.findtext('SourceInfo/File') or '')))
     return out
-
-
-def catch2_quote(name):
-    """One --input-file line naming exactly this case."""
-    return '"' + re.sub(r'([\\,\[\]"])', r'\\\1', name) + '"'
 
 
 # --------------------------------------------------------------------------
@@ -840,7 +871,7 @@ def cmd_cxx(root, args, changed):
         out.write_text('')
         print(f'NONE {sel.why}, but none has a case matching {args.filter}')
         return 0
-    out.write_text(''.join(catch2_quote(n) + '\n' for n, _ in cases))
+    out.write_text(''.join(spec_line(n) + '\n' for n, _ in cases))
     files = sorted({f for _, f in cases})
     print(f'SELECT {len(cases)} case(s) in {len(files)} file(s): {sel.why}')
     for f in files:

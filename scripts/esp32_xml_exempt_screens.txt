@@ -39,9 +39,14 @@ components/calibration_run_result_row.xml
 components/calibration_run_step_row.xml
 components/camera_config_modal.xml
 components/camera_fullscreen.xml
+components/dashboard_row.xml
+components/dashboard_tile.xml
 components/firmware_update_entry_row.xml
 components/firmware_update_image_row.xml
+components/first_layer_samples.xml
+components/first_layer_strip_map.xml
 components/heater_mpc_switch_steps.xml
+components/ipp_print_modal.xml
 components/pa_reference.xml
 components/panel_widget_camera.xml
 components/panel_widget_gcode_console.xml
@@ -54,6 +59,7 @@ components/vendor_tile.xml
 console_panel.xml
 console_settings_overlay.xml
 crash_report_modal.xml
+first_layer_coach_overlay.xml
 host_terminal_panel.xml
 input_shaper_panel.xml
 label_printer_settings.xml
@@ -62,6 +68,7 @@ motor_ripple_panel.xml
 pa_nonlinear_overlay.xml
 pa_tuning_overlay.xml
 panel_belt_tension.xml
+printer_dashboard_overlay.xml
 printer_image_tagger_overlay.xml
 qr_scanner_overlay.xml
 rotation_probe_screen.xml

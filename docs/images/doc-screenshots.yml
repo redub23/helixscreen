@@ -37,6 +37,22 @@ images:
     kind: manual
     source: captured by hand before the manifest existed
     recapture: turn into an app entry in its docs-sweep wave, or describe the capture here
+  - path: docs/images/readme-print-status.png
+    kind: manual
+    source: "Print Status (demo print-status) in tokyonight dark; the README's release shots: the headless app at 800x480 under HELIX_MOCK_AUTO_PRINT=1, paused at 43% into the mock print, with the 12x8 home layout (print_status 6x4, files/ams/tool_switcher 2x3, printer_image 6x7)"
+    recapture: "retake each release with HELIX_THEME and --dark/--light per shot, then ctl freeze + screenshot --stable"
+  - path: docs/images/readme-theme-editor.png
+    kind: manual
+    source: "Settings > Appearance > Theme > Edit in material-design light, idle; the README's release shots: the headless app at 800x480 under HELIX_MOCK_AUTO_PRINT=1, paused at 43% into the mock print, with the 12x8 home layout (print_status 6x4, files/ams/tool_switcher 2x3, printer_image 6x7)"
+    recapture: "retake each release with HELIX_THEME and --dark/--light per shot, then ctl freeze + screenshot --stable"
+  - path: docs/images/readme-theme-preview.png
+    kind: manual
+    source: "Settings > Appearance > Theme in material-design light, idle; the README's release shots: the headless app at 800x480 under HELIX_MOCK_AUTO_PRINT=1, paused at 43% into the mock print, with the 12x8 home layout (print_status 6x4, files/ams/tool_switcher 2x3, printer_image 6x7)"
+    recapture: "retake each release with HELIX_THEME and --dark/--light per shot, then ctl freeze + screenshot --stable"
+  - path: docs/images/readme-themes.png
+    kind: manual
+    source: "a 2x2 montage (ImageMagick, 6 px gaps) of the home screen in bamboo dark, tokyonight dark, catppuccin light, gruvbox dark; the README's release shots: the headless app at 800x480 under HELIX_MOCK_AUTO_PRINT=1, paused at 43% into the mock print, with the 12x8 home layout (print_status 6x4, files/ams/tool_switcher 2x3, printer_image 6x7)"
+    recapture: "retake each release with HELIX_THEME and --dark/--light per shot, then ctl freeze + screenshot --stable"
   - path: docs/images/screenshot-ams-panel.png
     kind: app
     recipe: ams
@@ -223,6 +239,21 @@ images:
       - navigate advanced
       - click row_calibration
       - click cal_tile_belt_compare
+  - path: docs/images/user/calibration-first-layer-coach-judging.png
+    kind: manual
+    source: the mock under --test --sim-speed 30 at 800x480, Too high answered, Back up one step at strip 3, the walk moved to strip 2 once the print ended
+    recapture: needs a running test print with a back-off, which manifest steps cannot wait for; drive it with ctl as source says
+  - path: docs/images/user/calibration-first-layer-coach-printing.png
+    kind: manual
+    source: the mock under --test --sim-speed 30 at 800x480, Too high answered, captured as strip 3 of 5 started
+    recapture: needs a running test print, which manifest steps cannot wait for; drive it with ctl as source says
+  - path: docs/images/user/calibration-first-layer-coach.png
+    kind: app
+    steps:
+      - navigate advanced
+      - click row_calibration
+      - click cal_tile_first_layer_coach
+      - click flc_answer_1
   - path: docs/images/user/calibration-guided-pick.png
     kind: app
     recipe: guided-run

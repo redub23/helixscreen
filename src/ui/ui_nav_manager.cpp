@@ -5,6 +5,7 @@
 
 #include "ui_emergency_stop.h"
 #include "ui_fonts.h"
+#include "ui_key_nav.h"
 #include "ui_keyboard_manager.h"
 #include "ui_modal.h"
 #include "ui_nav_switch_trace.h"
@@ -14,6 +15,7 @@
 #include "ui_panel_base.h"
 #include "ui_panel_home.h"
 #include "ui_utils.h"
+#include "ui_view_state_carry.h"
 
 #include "app_globals.h"
 #include "backdrop_blur.h"
@@ -23,12 +25,14 @@
 #include "core/static_subject_registry.h"
 #include "core/update_queue.h"
 #include "env_knobs.h"
+#include "helix-xml/src/xml/lv_xml.h"
 #include "layout_manager.h"
 #include "lvgl.h"
 #include "overlay_base.h"
 #include "overlay_class.h"
 #include "page_scroll_auto_inject.h"
 #include "platform_capabilities.h"
+#include "printer_network_state.h"
 #include "printer_state.h" // For KlippyState enum
 #include "sound_manager.h"
 #include "system/crash_handler.h"
@@ -434,6 +438,7 @@ void NavigationManager::backdrop_click_event_cb(lv_event_t* e) {
 
     // Regular backdrop click - close topmost overlay
     spdlog::trace("[NavigationManager] Backdrop clicked, closing topmost overlay");
+    mgr.mark_user_back();
     mgr.go_back();
 }
 
@@ -905,6 +910,10 @@ void NavigationManager::rekey_overlay_widget(lv_obj_t* old_widget, lv_obj_t* new
         overlay_close_callbacks_[new_widget] = std::move(cb);
     }
 
+    if (overlay_width_unmanaged_.erase(old_widget) > 0) {
+        overlay_width_unmanaged_.insert(new_widget);
+    }
+
     auto wc_it = overlay_geometry_.find(old_widget);
     if (wc_it != overlay_geometry_.end()) {
         // The new root has its XML's geometry until told its width class, and
@@ -1072,20 +1081,45 @@ void NavigationManager::scrub_deleted_widget(lv_obj_t* widget) {
                   (void*)widget);
 }
 
+lv_obj_t* NavigationManager::top_overlay() const {
+    if (panel_stack_.size() < 2) {
+        return nullptr;
+    }
+    lv_obj_t* top = panel_stack_.back();
+    return panels_.is_main_panel(top) ? nullptr : top;
+}
+
 void NavigationManager::publish_top_overlay() const {
     std::string id;
     if (panel_stack_.size() > 1 && panel_stack_.back()) {
         lv_obj_t* top = panel_stack_.back();
-        const IPanelLifecycle* lc = nullptr;
-        if (auto it = overlay_instances_.find(top); it != overlay_instances_.end()) {
-            lc = it->second;
-        } else if (auto pit = persistent_overlay_instances_.find(top);
-                   pit != persistent_overlay_instances_.end()) {
-            lc = pit->second;
-        }
-        id = helix::overlay_telemetry_id(lv_obj_get_name(top), lc ? lc->get_name() : nullptr);
+        id = overlay_usage_id(top, lifecycle_of(top));
+    }
+    // An empty stack is navigation teardown, which can run after the telemetry
+    // singleton is gone; nothing shows then, so there is no screen time to move.
+    if (!panel_stack_.empty()) {
+        TelemetryManager::instance().notify_top_overlay_changed(id);
     }
     helix::telemetry_context::set_top_overlay(std::move(id));
+    helix::ui::KeyNavigator::instance().scope_changed();
+}
+
+const IPanelLifecycle* NavigationManager::lifecycle_of(lv_obj_t* overlay) const {
+    if (auto it = overlay_instances_.find(overlay); it != overlay_instances_.end()) {
+        return it->second;
+    }
+    if (auto it = persistent_overlay_instances_.find(overlay);
+        it != persistent_overlay_instances_.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+std::string NavigationManager::overlay_usage_id(lv_obj_t* overlay, const IPanelLifecycle* lc) {
+    if (lc && lc->telemetry_id()) {
+        return lc->telemetry_id();
+    }
+    return helix::overlay_telemetry_id(lv_obj_get_name(overlay), lc ? lc->get_name() : nullptr);
 }
 
 void NavigationManager::overlay_delete_event_cb(lv_event_t* e) {
@@ -1132,29 +1166,62 @@ void NavigationManager::rebuild_views(bool rebuild_panel, bool rebuild_top_modal
     // Active main panel
     auto* p = rebuild_panel ? panels_.instance(static_cast<int>(active_panel_)) : nullptr;
     if (p) {
-        p->rebuild();
+        const auto carry = helix::ui::ViewStateCarry::capture(get_panel_widget(active_panel_));
+        if (p->rebuild()) {
+            carry.restore(get_panel_widget(active_panel_));
+        }
     }
 
     // All overlays — snapshot first because rebuild() mutates the maps via rekey.
-    std::vector<IPanelLifecycle*> overlays;
+    struct Snapshot {
+        IPanelLifecycle* inst;
+        lv_obj_t* root;
+        bool hidden;
+        helix::ui::ViewStateCarry carry;
+    };
+    std::vector<Snapshot> overlays;
     overlays.reserve(overlay_instances_.size() + persistent_overlay_instances_.size());
+    auto snapshot = [&overlays](lv_obj_t* root, IPanelLifecycle* inst) {
+        // A persistent overlay is in both maps and is rebuilt once.
+        if (!inst || std::any_of(overlays.begin(), overlays.end(),
+                                 [inst](const Snapshot& s) { return s.inst == inst; })) {
+            return;
+        }
+        overlays.push_back(
+            {inst, root, root && lv_obj_is_hidden(root), helix::ui::ViewStateCarry::capture(root)});
+    };
     for (auto& [w, inst] : overlay_instances_) {
-        if (inst)
-            overlays.push_back(inst);
+        snapshot(w, inst);
     }
-    // A persistent overlay is in both maps and is rebuilt once.
     for (auto& [w, inst] : persistent_overlay_instances_) {
-        if (inst && std::find(overlays.begin(), overlays.end(), inst) == overlays.end())
-            overlays.push_back(inst);
+        snapshot(w, inst);
     }
-    for (auto* inst : overlays) {
-        inst->rebuild();
+    for (const Snapshot& s : overlays) {
+        if (!s.inst->rebuild()) {
+            continue;
+        }
+        lv_obj_t* root = root_of(s.inst);
+        if (!root || root == s.root) {
+            continue;
+        }
+        s.carry.restore(root);
+        // An overlay left showing beneath the one above it stays showing.
+        lv_obj_set_hidden(root, s.hidden);
+        if (is_panel_in_stack(root)) {
+            // push_overlay() makes an open root claim the taps that miss its children.
+            lv_obj_set_clickable(root, true);
+        }
     }
     // A rebuilt root is created on top of the screen, over the chrome (the
     // E-stop). Stack the open overlays back in navigation order, chrome above
     // them; rebuild_top() below brings the modals back above all of it.
     for (size_t i = 1; i < panel_stack_.size(); ++i) {
         helix::ui::bring_to_front(panel_stack_[i]);
+    }
+    if (!panel_stack_.empty()) {
+        // The top layer is a new tree: page-scroll buttons and key focus move into it.
+        helix::ui::PageScrollAutoInject::instance().on_root_shown(panel_stack_.back());
+        helix::ui::KeyNavigator::instance().scope_changed();
     }
 
     // Top modal — rebuild via Modal::rebuild_top()
@@ -1163,10 +1230,26 @@ void NavigationManager::rebuild_views(bool rebuild_panel, bool rebuild_top_modal
     }
 }
 
-void NavigationManager::rebuild_for_layout_change() {
-    if (shutting_down_) {
+lv_obj_t* NavigationManager::root_of(const IPanelLifecycle* inst) const {
+    for (const auto* map : {&overlay_instances_, &persistent_overlay_instances_}) {
+        for (const auto& [root, candidate] : *map) {
+            if (candidate == inst) {
+                return root;
+            }
+        }
+    }
+    return nullptr;
+}
+
+void NavigationManager::rebuild_for_layout_change(helix::LayoutChange change) {
+    if (shutting_down_ || change == helix::LayoutChange::None) {
         return;
     }
+    spdlog::debug("[NavigationManager] Layout change: {}",
+                  change == helix::LayoutChange::Rotation ? "rotation" : "restyle");
+    // Held until the rebuild runs: a restyle arriving after a rotation still has
+    // the turned canvas under every open view.
+    layout_rebuild_rotation_ = layout_rebuild_rotation_ || change == helix::LayoutChange::Rotation;
     panels_.mark_stale_except(-1);
     layout_rebuild_pending_ = true;
     try_layout_rebuild();
@@ -1175,7 +1258,10 @@ void NavigationManager::rebuild_for_layout_change() {
 bool NavigationManager::layout_rebuild_is_safe() const {
     // A rebuild deactivates what it rebuilds, which expires the lifetime token
     // an open confirm checks, cancels a running measurement and drops edits.
-    if (suspended_ || panel_stack_.size() > 1 || !pending_pushes_.empty() ||
+    // After a rotation an open overlay is rebuilt in place rather than waited
+    // for: it is the screen being looked at, laid out for the other orientation.
+    const bool overlay_open = panel_stack_.size() > 1;
+    if (suspended_ || (overlay_open && !layout_rebuild_rotation_) || !pending_pushes_.empty() ||
         !queued_targets_.empty() || !ModalStack::instance().stack_empty() ||
         KeyboardManager::instance().is_visible()) {
         return false;
@@ -1189,7 +1275,19 @@ bool NavigationManager::layout_rebuild_is_safe() const {
             }
         }
     }
-    return true;
+    // Every open view must say a rebuild is safe: deactivating one that does
+    // not may cancel a calibration or send an abort. A stack entry with no
+    // lifecycle (the numeric keypad) cannot say so and holds the rebuild too.
+    // A closed view keeps the state its last run ended in (a result), which
+    // must not hold the rebuild forever, so only open views are asked.
+    for (size_t i = 1; i < panel_stack_.size(); ++i) {
+        const IPanelLifecycle* open = lifecycle_of(panel_stack_[i]);
+        if (!open || !open->rebuild_safe()) {
+            return false;
+        }
+    }
+    const auto* panel = panels_.instance(static_cast<int>(active_panel_));
+    return !panel || panel->rebuild_safe();
 }
 
 void NavigationManager::try_layout_rebuild() {
@@ -1205,9 +1303,10 @@ void NavigationManager::try_layout_rebuild() {
         return;
     }
     layout_rebuild_pending_ = false;
+    layout_rebuild_rotation_ = false;
     layout_rebuild_retry_.cancel();
-    // Nothing is open, so there is no modal to keep or overlay to re-stack. A
-    // panel shown while the rebuild waited was rebuilt by set_active().
+    // No modal is open, so there is none to keep. A panel shown while the
+    // rebuild waited was rebuilt by set_active().
     rebuild_views(panels_.is_stale(static_cast<int>(active_panel_)), false);
 }
 
@@ -1411,8 +1510,7 @@ void NavigationManager::push_overlay(lv_obj_t* overlay_panel, bool hide_previous
             }
 #endif
         }
-        std::string telemetry_id = helix::overlay_telemetry_id(lv_obj_get_name(overlay_panel),
-                                                               lc ? lc->get_name() : nullptr);
+        std::string telemetry_id = overlay_usage_id(overlay_panel, lc);
         if (telemetry_id == "unnamed") {
             spdlog::warn("[NavigationManager] push_overlay({}): root has no name and no "
                          "lifecycle; panel_usage will record it as 'unnamed'. Name the XML root "
@@ -1523,10 +1621,25 @@ void NavigationManager::unregister_overlay_close_callback(lv_obj_t* overlay_pane
     }
 }
 
+void NavigationManager::mark_user_back() {
+    user_back_target_ = panel_stack_.empty() ? nullptr : panel_stack_.back();
+    // A back callback asks for its pop within this same click; one that
+    // declines leaves nothing for a later close to claim.
+    helix::ui::queue_update("NavigationManager::user_back_expires",
+                            []() { NavigationManager::instance().user_back_target_.reset(); });
+}
+
+lv_obj_t* NavigationManager::take_user_back() {
+    lv_obj_t* target = user_back_target_.get();
+    user_back_target_.reset();
+    return target;
+}
+
 bool NavigationManager::go_back() {
     // In queue order the newest pending push lands first and this pops it, so
     // that pair cancels out. A duplicate push of a stacked overlay is a no-op
     // when it lands, so the pop still has to run.
+    lv_obj_t* user_target = take_user_back();
     if (!pending_pushes_.empty()) {
         lv_obj_t* newest = pending_pushes_.back().panel;
         if (!is_panel_in_stack(newest)) {
@@ -1535,7 +1648,9 @@ bool NavigationManager::go_back() {
         }
     }
     helix::ui::queue_update("NavigationManager::go_back",
-                            []() { NavigationManager::instance().go_back_now(); });
+                            [user_target = helix::ui::WeakWidget(user_target)]() {
+                                NavigationManager::instance().go_back_now(user_target.get());
+                            });
     return true;
 }
 
@@ -1558,8 +1673,9 @@ void NavigationManager::close_overlay(lv_obj_t* overlay_panel) {
         return;
     }
     cancel_pending_push(overlay_panel);
+    const bool by_user = take_user_back() == overlay_panel;
     const uint64_t target = track_queued_target(overlay_panel);
-    helix::ui::queue_update("NavigationManager::close_overlay", [target]() {
+    helix::ui::queue_update("NavigationManager::close_overlay", [target, by_user]() {
         // Decided here, in queue order: pushes queued ahead of this operation
         // have landed by now, so "on top" means what the user actually sees,
         // not what was on top when the caller asked.
@@ -1576,7 +1692,7 @@ void NavigationManager::close_overlay(lv_obj_t* overlay_panel) {
             return; // a main panel is not an overlay to close
         }
         if (it == mgr.panel_stack_.end() - 1) {
-            mgr.go_back_now(); // on top: normal pop with restore path
+            mgr.go_back_now(by_user ? root : nullptr); // on top: normal pop with restore path
             return;
         }
         // Buried: drop it from the stack and retire it without disturbing the
@@ -1587,7 +1703,7 @@ void NavigationManager::close_overlay(lv_obj_t* overlay_panel) {
     });
 }
 
-void NavigationManager::go_back_now() {
+void NavigationManager::go_back_now(lv_obj_t* user_target) {
     auto& mgr = NavigationManager::instance();
     {
         spdlog::trace("[NavigationManager] go_back executing, stack depth: {}",
@@ -1611,6 +1727,13 @@ void NavigationManager::go_back_now() {
 
         // Check if current top is an overlay
         const bool is_overlay = current_top && !mgr.panels_.is_main_panel(current_top);
+
+        // Only the pop the user's back press asked for, of the overlay it was on.
+        const bool by_user = current_top && user_target == current_top;
+        if (is_overlay) {
+            TelemetryManager::instance().notify_overlay_closed(
+                overlay_usage_id(current_top, mgr.lifecycle_of(current_top)), by_user);
+        }
 
         // Lifecycle: Deactivate the closing overlay before animation
         if (is_overlay && current_top) {
@@ -1894,6 +2017,19 @@ bool go_back() {
     return NavigationManager::instance().go_back();
 }
 
+void trigger_printer_switch(const std::string& printer_id) {
+    NavigationManager::instance().trigger_printer_switch(printer_id);
+}
+
+void register_user_back_callback() {
+    lv_xml_register_event_cb(nullptr, "on_header_back_user_input",
+                             [](lv_event_t*) { NavigationManager::instance().mark_user_back(); });
+}
+
+void register_navbar_callback() {
+    NavigationManager::register_navbar_callback();
+}
+
 void close_overlay(lv_obj_t* overlay) {
     NavigationManager::instance().close_overlay(overlay);
 }
@@ -1935,6 +2071,26 @@ void shutdown() {
     NavigationManager::instance().shutdown();
 }
 
+lv_obj_t* top_overlay() {
+    return NavigationManager::is_destroyed() ? nullptr
+                                             : NavigationManager::instance().top_overlay();
+}
+
+lv_obj_t* app_layout() {
+    return NavigationManager::is_destroyed() ? nullptr : NavigationManager::instance().app_layout();
+}
+
+bool is_backdrop(lv_obj_t* obj) {
+    if (obj == nullptr) {
+        return false;
+    }
+    if (!NavigationManager::is_destroyed() &&
+        NavigationManager::instance().is_overlay_backdrop(obj)) {
+        return true;
+    }
+    return ModalStack::instance().backdrop_for_backdrop(obj);
+}
+
 bool is_on_top(lv_obj_t* panel) {
     return NavigationManager::instance().is_panel_on_top(panel);
 }
@@ -1955,8 +2111,12 @@ bool is_push_pending(lv_obj_t* panel) {
     return NavigationManager::instance().is_push_pending(panel);
 }
 
+bool is_open(lv_obj_t* panel) {
+    return panel && (is_in_stack(panel) || is_push_pending(panel));
+}
+
 bool is_showing(lv_obj_t* panel) {
-    return panel && (is_in_stack(panel) || is_push_pending(panel) || !lv_obj_is_hidden(panel));
+    return is_open(panel) || (panel && !lv_obj_is_hidden(panel));
 }
 
 lv_subject_t* active_panel_subject() {

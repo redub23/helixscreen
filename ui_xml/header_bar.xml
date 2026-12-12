@@ -93,6 +93,8 @@
       <bind_style_if_eq name="header_title_inset_micro" subject="ui_breakpoint" ref_value="0"/>
       <bind_style_if_ge name="header_title_inset" subject="ui_breakpoint" ref_value="1"/>
       <bind_flag_if_eq subject="$back_hidden_subject" flag="clickable" ref_value="0"/>
+      <!-- First, so the pop the back callback asks for is known to be the user's. -->
+      <event_cb trigger="clicked" callback="on_header_back_user_input"/>
       <event_cb trigger="clicked" callback="$back_button_callback"/>
       <icon name="back_icon" src="back" size="lg" variant="text" clickable="false" event_bubble="true">
         <bind_flag_if_eq subject="$back_hidden_subject" flag="hidden" ref_value="1"/>
@@ -106,8 +108,8 @@
            long for its slot onto a second line mid-word. clip measures the text
            unwrapped, so the title stays one line and is cut at the slot edge. -->
       <text_heading name="header_title"
-                    long_mode="$title_long_mode" max_lines="$title_max_lines" bind_text="$title_subject" text="$title"
-                    translation_tag="$title_tag" text_transform="$title_transform" style_text_font="$title_font"
+                    long_mode="$title_long_mode" max_lines="$title_max_lines" text="$title" translation_tag="$title_tag"
+                    bind_text="$title_subject" text_transform="$title_transform" style_text_font="$title_font"
                     flex_grow="1" style_text_align="left" clickable="false" event_bubble="true" scrollable="false"/>
       <!-- Trailing badge (icon + label), see the props above. Sits after the
            title so the two parts read together as one mark. -->

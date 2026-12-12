@@ -110,8 +110,10 @@ const TextFontRow kTextFonts[] = {
     // lv_xml_get_font_silent() finds it, so registering them is what makes the
     // scaled selection possible. A platform that does not link them declares
     // HELIX_HAS_HIDPI_FONTS=0; its panels have no scale above 1.0 to reach them.
+    {"noto_sans_36", &noto_sans_36, 6},
     {"noto_sans_48", &noto_sans_48, 6},
     {"noto_sans_64", &noto_sans_64, 6},
+    {"noto_sans_bold_36", &noto_sans_bold_36, 6},
     {"noto_sans_bold_48", &noto_sans_bold_48, 6},
     {"noto_sans_bold_64", &noto_sans_bold_64, 6},
     {"noto_sans_light_32", &noto_sans_light_32, 6},
@@ -284,6 +286,7 @@ void AssetManager::register_images() {
     reg_img("flag_pt", "assets/images/flags/flag_pt.bin");
     reg_img("flag_it", "assets/images/flags/flag_it.bin");
     reg_img("flag_pl", "assets/images/flags/flag_pl.bin");
+    reg_img("flag_tr", "assets/images/flags/flag_tr.bin");
     reg_img("flag_zh", "assets/images/flags/flag_zh.bin");
     reg_img("flag_ja", "assets/images/flags/flag_ja.bin");
 

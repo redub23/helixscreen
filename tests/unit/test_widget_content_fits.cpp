@@ -58,6 +58,7 @@
 #include "panel_widget_manager.h"
 #include "panel_widget_registry.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "runtime_config.h"
 #include "src/ui/panel_widgets/content_chrome.h"
 #include "src/ui/panel_widgets/print_status_widget.h"
@@ -313,12 +314,6 @@ struct ContentFitsFixture : public LVGLUITestFixture {
         process_lvgl(30);
     }
     ~ContentFitsFixture() override {
-        // Before ToolState, and before the base fixture's reset_all() gets to
-        // it: PrintStatusWidget's formatter is a process-lifetime static whose
-        // observers sit on ToolState and PrinterState subjects. Tearing those
-        // subjects down first frees the observer nodes, and the formatter's
-        // guards then call lv_observer_delete() on freed memory.
-        PrintStatusWidget::destroy_formatter_for_test();
         ToolState::instance().deinit_subjects();
         helix::ui::UpdateQueue::instance().drain_until_empty();
         // The sweep drives the display through eight resolutions; put the token

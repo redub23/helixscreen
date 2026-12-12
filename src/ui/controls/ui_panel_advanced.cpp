@@ -5,7 +5,12 @@
 
 #include "ui_callback_helpers.h"
 #include "ui_modal.h"
+
+#include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #if !defined(HELIX_PLATFORM_ESP32)
+#include "ui_overlay_first_layer_coach.h"
 #include "ui_overlay_pa_tuning.h"
 #endif
 #include "ui_overlay_timelapse_install.h"
@@ -103,6 +108,8 @@ void AdvancedPanel::init_subjects() {
         {"on_pid_tuning_clicked", on_pid_tuning_clicked},
         {"on_pa_tuning_clicked",
          [](lv_event_t*) { get_global_advanced_panel().handle_pa_tuning_clicked(); }},
+        {"on_first_layer_coach_clicked",
+         [](lv_event_t*) { get_global_advanced_panel().handle_first_layer_coach_clicked(); }},
         {"on_timelapse_videos_clicked", on_timelapse_videos_clicked},
         {"on_timelapse_setup_clicked", on_timelapse_setup_clicked},
         {"on_advanced_shutdown_clicked", on_advanced_shutdown_clicked},
@@ -144,20 +151,6 @@ void AdvancedPanel::setup(lv_obj_t* panel, lv_obj_t* parent_screen) {
     // after the user has left the panel.
     wire_macro_restart_observer();
 
-#if defined(HELIX_PLATFORM_ESP32)
-    // v1 Core+AMS cut has no camera → no timelapse. Force-hide the Timelapse
-    // Videos row (its open handler is a no-op stub on this build). Imperative
-    // rather than a stacked bind_flag because the row already carries a
-    // printer_has_timelapse binding and this helix-xml build has no
-    // compound-condition (subject_expr/cond) support. Compiled out on desktop →
-    // zero desktop impact.
-    if (auto* timelapse_row =
-            helix::ui::find_required(panel_, "row_timelapse_videos", get_name())) {
-        // DECLARATIVE_OK: compile-time capability (#if), no runtime subject exists
-        lv_obj_set_hidden(timelapse_row, true);
-    }
-#endif
-
     spdlog::debug("[{}] Setup complete", get_name());
 }
 
@@ -175,7 +168,8 @@ void AdvancedPanel::refresh_notification_history_row() {
     // The home layout is only edited on the home screen, so reading it on
     // activation is always current while this panel is up.
     const bool bell_on_home =
-        PanelWidgetManager::instance().get_widget_config("home").is_placed("notifications");
+        PanelWidgetManager::instance().get_widget_config("home").is_any_copy_placed(
+            "notifications");
     lv_subject_set_int(&show_notification_history_subject_, bell_on_home ? 0 : 1);
 }
 
@@ -218,6 +212,17 @@ void AdvancedPanel::handle_pid_tuning_clicked() {
     auto& overlay = get_global_pid_cal_panel();
     overlay.set_api(api_);
     overlay.show(parent_screen_);
+}
+
+void AdvancedPanel::handle_first_layer_coach_clicked() {
+#if defined(HELIX_PLATFORM_ESP32)
+    // The coach is not in the v1 Core+AMS cut, and a reference here would link it.
+    helix::ui::show_feature_unavailable_toast();
+#else
+    auto& overlay = helix::ui::get_global_first_layer_coach_overlay();
+    overlay.set_api(api_);
+    overlay.show(parent_screen_);
+#endif
 }
 
 void AdvancedPanel::handle_pa_tuning_clicked() {

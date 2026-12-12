@@ -16,6 +16,7 @@ If you are a developer building from source, see [DEVELOPMENT.md](../devel/DEVEL
 - [Installer options](#installer-options)
 - [Remote Screen Setup (Run on a Separate Device)](#remote-screen-setup-run-on-a-separate-device)
 - [Android App (Experimental)](#android-app-experimental)
+- [iPhone and iPad App](#iphone-and-ipad-app)
 - [Generic Linux Install (Raspberry Pi, BTT, x86)](#generic-linux-install-raspberry-pi-btt-x86)
 - [First Boot & Setup Wizard](#first-boot--setup-wizard)
 - [Display Configuration](#display-configuration)
@@ -80,6 +81,7 @@ The command above works on every supported printer, but each family has its own 
 | Flashforge Adventurer 5X | [Adventurer 5X Install](guide/install-ad5x.md): the ZMOD firmware mod installs and updates HelixScreen |
 | Flashforge Creator 5 / Creator 5 Pro | The [Z-Mod wiki](https://wiki.zmod.link/C5PRO/): Z-Mod installs and updates HelixScreen itself. On [Reforge](https://github.com/Klipper4FlashForge/firmware), HelixScreen ships with the firmware |
 | Elegoo Centauri Carbon | [Centauri Carbon Install](guide/install-cc1.md): needs the OpenCentauri COSMOS firmware, 26.07.0 or newer |
+| Elegoo Centauri Carbon 2 | [Centauri Carbon 2 Install](guide/install-cc2.md): untested; needs OpenCentauri COSMOS with CC2 support |
 | Creality Sonic Pad | [Sonic Pad Install](guide/install-sonicpad.md): needs the SonicPad-Debian firmware |
 | QIDI Q2 / Max 4 / Plus 5 | [QIDI Install](guide/install-qidi.md): replaces QIDI's screen program. Read the QIDI Studio and cloud notice first |
 | Snapmaker U1 | [Snapmaker U1 Install](guide/install-u1.md): stock firmware 1.2 or newer with Root access, or PAXX Extended Firmware |
@@ -212,7 +214,7 @@ Ignore the `.aab` file on the release page. It is for publishing to Google Play 
 - **Updating means installing the new APK over the old one.** **Settings > Updates** tells you when a new version is out; installing it opens the release page, where you download the new APK.
 - **Your settings survive updates.** Installing a new APK over the old one keeps your settings and never overwrites a theme you made or edited. When Android's backup is on, your HelixScreen settings are backed up with the rest of the phone and come back on a new device restored from it.
 - **Foldables and unusual screen shapes** can show layout quirks when the device folds or resizes. Reports with a screenshot are welcome.
-- **Power controls are hidden.** An Android app cannot shut down or restart the device it runs on, so the shutdown widget never appears on the Home screen (the widget catalog marks it "Not available on Android") and the power section of the Advanced screen is hidden. Moonraker power devices, such as smart plugs, still work.
+- **Power controls reach the printer only.** An Android app cannot shut down or restart the device it runs on, so the Shutdown/Reboot widget and the power rows of the Advanced screen act on the printer alone, with no Screen or Both choice. Moonraker power devices, such as smart plugs, work too.
 
 ### Kiosk mode: a tablet that boots into HelixScreen
 
@@ -245,6 +247,14 @@ adb shell am start -n org.helixscreen.app/.KioskSwitchActivity --ez enable false
 A tablet left on its charger all the time ages its battery faster. A smart plug on a timer, or a charge limiter if the tablet has one, helps.
 
 **Google Play.** HelixScreen is on [Google Play](https://play.google.com/store/apps/details?id=org.helixscreen.app), which installs and updates it like any other app. An install from Play is signed differently from the APKs on the release page, so moving from a downloaded APK to the Play version means uninstalling first and setting the app up again.
+
+---
+
+## iPhone and iPad App
+
+HelixScreen is being built for iPhone and iPad as a remote screen, like the Android app: it talks to your printer's Moonraker over your network and installs nothing on the printer.
+
+**It is not published yet.** There is nothing to download today. When it is ready it will come through TestFlight and then the App Store, and this section will say how to get it.
 
 ---
 

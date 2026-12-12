@@ -416,6 +416,11 @@ class FilamentPanel : public PanelBase {
     // The closed dropdown's own text is owned by sync_tool_dropdown_text().
     helix::Subject target_tool_action_subject_{};
     helix::ui::ToolArrivalWait tool_arrival_;
+    /// A tool change this panel asked for has not been accepted, refused or
+    /// failed yet; tool_arrival_ covers the wait after acceptance.
+    bool pickup_requested_ = false;
+    /// A step waits on that requested pickup and runs once the tool arrives.
+    bool pickup_step_pending_ = false;
 
     // Clean beside Load/Unload/Purge: 1 while the CleanNozzle macro slot
     // resolves to something this printer runs, re-read whenever StandardMacros
@@ -456,6 +461,11 @@ class FilamentPanel : public PanelBase {
     void handle_target_tool_action();
     /// Drops a pickup's waiting step when the panel leaves the screen.
     void on_deactivating(DeactivateReason reason) override;
+    /// Deactivating withdraws a step waiting on a tool pickup; otherwise the
+    /// hosted guest decides.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return !tool_arrival_.armed() && !pickup_step_pending_ && side_band_.rebuild_safe();
+    }
     helix::ui::SideBand side_band_{helix::ui::SideBandContent::Ams,
                                    helix::ui::make_ams_side_band_guest(), "filament_side_band",
                                    "ams_in_side_band"};
@@ -463,12 +473,20 @@ class FilamentPanel : public PanelBase {
     [[nodiscard]] bool target_is_mounted() const;
     /// Whether the target is a different head from the one on the carriage.
     [[nodiscard]] bool target_needs_pickup() const;
+    /// Whether @p plan must wait for the target to be mounted: it names no
+    /// tool and the target is not on the carriage.
+    [[nodiscard]] bool op_needs_pickup(const helix::ui::FilamentOpPlan& plan) const;
     /// Withdraw a step waiting on a pickup, with a toast, when one is armed.
     void drop_pending_pickup(const char* why);
+    /// Withdraw the step waiting on a pickup, sent or not; false when none waits.
+    bool withdraw_pickup_step();
+    /// The requested pickup was declined or failed: nothing waits on it.
+    void forget_pickup_request();
     /// The preset's nozzle (target tool), bed and chamber targets.
     void send_preset_targets();
     /// Pick the target up, then run @p then once ToolState reports it mounted.
-    /// A declined, failed or timed-out change runs nothing.
+    /// A declined, failed or timed-out change runs nothing, and a call while an
+    /// earlier pickup is still on its way is ignored.
     void with_target_mounted(std::function<void()> then);
     /// Publish what the Pick up / Park button offers for the current target.
     void update_target_tool_action();
@@ -546,6 +564,9 @@ class FilamentPanel : public PanelBase {
     /// Whether the purge started before its preamble is still the op on screen.
     [[nodiscard]] bool purge_still_running() const;
     void handle_operation_timeout(); ///< main-thread: toast + tear down the stalled op
+    /// main-thread: the backend reported the firmware answered the op without
+    /// starting it (AmsState's ams_operation_ignored ticked).
+    void handle_backend_not_started();
 
     // Extrude length state
     int extrude_length_index_ = 1; ///< length button chosen; its length is a setting
@@ -701,7 +722,8 @@ class FilamentPanel : public PanelBase {
     ObserverGuard ams_type_observer_;       ///< Adjusts temp card size when AMS hidden
     ObserverGuard chamber_temp_observer_;   ///< Chamber temperature observer
     ObserverGuard chamber_target_observer_; ///< Chamber target temperature observer
-    ObserverGuard ams_action_observer_; ///< Ends operation guard when AMS action returns to idle
+    ObserverGuard ams_action_observer_;  ///< Ends operation guard when AMS action returns to idle
+    ObserverGuard ams_ignored_observer_; ///< Fails a backend op the firmware never started
     ObserverGuard
         orientation_observer_; ///< Rebinds widgets after the portrait/landscape <if> rebuild
     ObserverGuard breakpoint_observer_; ///< Rebinds widgets after the ui_breakpoint <if> rebuilds

@@ -78,7 +78,8 @@ struct PanelWidgetDef {
     int min_rowspan = 0;         // Minimum rows (0 = use rowspan)
     int max_colspan = 0;         // Maximum columns (0 = use colspan, i.e. not scalable)
     int max_rowspan = 0;         // Maximum rows (0 = use rowspan, i.e. not scalable)
-    bool multi_instance = false; // Allows dynamic instance creation with base_id:N IDs
+    bool multi_instance = true;  // Copies may be placed, as base_id:N; false where copies would
+                                 // fight over one resource or share subject names
     /// Whether this widget resolves to half a cell on the column / row axis.
     ///
     /// An axis gets half-cell resolution when half a cell of extra room shows
@@ -121,6 +122,11 @@ struct PanelWidgetDef {
     /// two fields above it.
     WidgetScope scope = WidgetScope::Printer;
 
+    /// Klipper object whose native support retires this widget: while the app reads it
+    /// natively the widget is out of the catalog and home does not draw it, and the saved
+    /// placement stays. nullptr = never retired.
+    const char* hidden_when_native = nullptr;
+
     // Resolved accessors (0 = "use default colspan/rowspan")
     int effective_min_colspan() const {
         return min_colspan > 0 ? min_colspan : colspan;
@@ -148,6 +154,13 @@ const WidgetCategoryDef* find_widget_category(WidgetCategory id);
 const std::vector<PanelWidgetDef>& get_all_widget_defs();
 const PanelWidgetDef* find_widget_def(std::string_view id);
 
+/// The registry id an instance id was made from: "fan" for "fan:2" and for "fan".
+std::string_view widget_type_id(std::string_view instance_id);
+
+/// The XML component a copy builds unless its widget names another: "panel_widget_"
+/// plus the type id, so every copy of "fan" builds panel_widget_fan.
+std::string widget_component_name(std::string_view instance_id);
+
 /// Number of grid tracks that make up one authored cell. Authored spans (in the
 /// registry, in default_layout.json and in a saved layout) count cells; the grid
 /// lays out tracks.
@@ -171,6 +184,8 @@ struct RuntimeWidgetDef {
     std::string display_name;
     std::string icon;
     std::string description;
+    /// Klipper object whose native support retires this widget; empty = never.
+    std::string hidden_when_native;
     int colspan = 2, rowspan = 2, max_colspan = 0, max_rowspan = 0;
     bool supports_half_col = false, supports_half_row = false;
     WidgetFactory factory;

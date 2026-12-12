@@ -59,7 +59,43 @@ static void android_set_navbar_always_visible(bool enabled) {
 
     env->CallStaticVoidMethod(cls, method, static_cast<jboolean>(enabled));
 }
+
+/// Push the screen orientation choice (0 Auto, 1 Landscape, 2 Portrait) into
+/// HelixActivity, which turns it into the activity's requested orientation.
+static void android_set_orientation_policy(int policy) {
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    if (!env)
+        return;
+
+    jclass cls = helix::android::helix_activity_class(env);
+    if (!cls)
+        return;
+
+    jmethodID method = env->GetStaticMethodID(cls, "setOrientationPolicy", "(I)V");
+    if (!method) {
+        env->ExceptionClear();
+        return;
+    }
+
+    env->CallStaticVoidMethod(cls, method, static_cast<jint>(policy));
+}
 #endif // __ANDROID__
+
+#ifdef HELIX_PLATFORM_IOS
+#include "system/ios_orientation.h"
+#endif
+
+namespace helix {
+const char* sdl_orientations_for(int screen_orientation) {
+    // SDL_HINT_ORIENTATIONS words, indexed by the setting: Auto, Landscape, Portrait.
+    static constexpr const char* kSdlOrientations[] = {
+        "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown",
+        "LandscapeLeft LandscapeRight",
+        "Portrait PortraitUpsideDown",
+    };
+    return kSdlOrientations[std::clamp(screen_orientation, 0, 2)];
+}
+} // namespace helix
 
 using namespace helix;
 
@@ -255,6 +291,16 @@ static constexpr settings::PersistedSetting kDisplaySettings[] = {
     // The analog clock saver's face: 0-4 the faces in AnalogStyle order, 5 Shuffle
     {"settings_screensaver_clock_face", "/display/screensaver_clock_face", Scope::Global, false, 0,
      0, 5, "screensaver_clock_face"},
+    // Off by default; the light follows the screen's sleep only for a printer that has one
+    {"settings_chamber_light_sleep", "/display/chamber_light_sleep", Scope::Global, true, 0, 0, 1,
+     "chamber_light_sleep"},
+    // Index into helix::led::kChamberLightSleepDelaysSec: how long after the screen sleeps
+    {"settings_chamber_light_sleep_delay", "/display/chamber_light_sleep_delay", Scope::Global,
+     false, helix::led::kChamberLightSleepDefaultDelayIndex, 0,
+     helix::led::kChamberLightSleepDelayCount - 1, "chamber_light_sleep_delay"},
+    // 0=Auto, 1=Landscape, 2=Portrait; applied by the platform (Android)
+    {"settings_screen_orientation", "/display/screen_orientation", Scope::Global, false, 0, 0, 2,
+     "screen_orientation"},
 };
 
 DisplaySettingsManager& DisplaySettingsManager::instance() {
@@ -391,11 +437,19 @@ void DisplaySettingsManager::init_subjects() {
 
 #ifdef __ANDROID__
     android_set_navbar_always_visible(get_keep_navbar_visible());
+    android_set_orientation_policy(get_screen_orientation());
+#elif defined(HELIX_PLATFORM_IOS)
+    ios_set_orientations(sdl_orientations_for(get_screen_orientation()));
 #endif
 
-    // Platform flag for XML conditional visibility (ephemeral, not persisted)
+    // Platform flags for XML conditional visibility (ephemeral, not persisted):
+    // settings_is_sandboxed_app for anything every app-store build hides,
+    // settings_is_android for what only Android has.
     int is_android = helix::is_android_platform() ? 1 : 0;
     UI_MANAGED_SUBJECT_INT(is_android_subject_, is_android, "settings_is_android", subjects_);
+    int is_app = helix::is_sandboxed_app_platform() ? 1 : 0;
+    UI_MANAGED_SUBJECT_INT(is_sandboxed_app_subject_, is_app, "settings_is_sandboxed_app",
+                           subjects_);
 
     // Screen rotation availability for XML row visibility (ephemeral). The
     // rotation VALUE needs no subject: it is applied once at display init and
@@ -847,6 +901,17 @@ bool DisplaySettingsManager::get_glass_available() const {
            lv_subject_get_int(const_cast<lv_subject_t*>(&glass_available_subject_)) != 0;
 }
 
+void DisplaySettingsManager::set_screen_orientation(int orientation) {
+    const int clamped = std::clamp(orientation, 0, 2);
+    settings_.set(Key::ScreenOrientation, clamped);
+
+#ifdef __ANDROID__
+    android_set_orientation_policy(clamped);
+#elif defined(HELIX_PLATFORM_IOS)
+    ios_set_orientations(sdl_orientations_for(clamped));
+#endif
+}
+
 void DisplaySettingsManager::set_keep_navbar_visible(bool enabled) {
     settings_.set(Key::KeepNavbarVisible, enabled);
 
@@ -858,6 +923,10 @@ void DisplaySettingsManager::set_keep_navbar_visible(bool enabled) {
 int DisplaySettingsManager::get_ui_scale_percent() const {
     return Config::get_instance()->get<int>("/display/ui_scale_percent",
                                             helix::DisplayMetrics::kScaleSettingAutomatic);
+}
+
+bool DisplaySettingsManager::is_ui_scale_automatic() const {
+    return get_ui_scale_percent() == helix::DisplayMetrics::kScaleSettingAutomatic;
 }
 
 void DisplaySettingsManager::set_ui_scale_percent(int percent) {
@@ -1021,6 +1090,22 @@ std::string DisplaySettingsManager::get_timezone() const {
         return "";
     }
     return kTimezoneEntries[row - kTimezoneRowOffset].iana_id;
+}
+
+std::string DisplaySettingsManager::posix_tz_for(const std::string& iana_id,
+                                                 const std::string& system_tz) {
+    if (iana_id.empty()) {
+        return system_tz;
+    }
+    const int entry = find_timezone_entry(iana_id);
+    return entry < 0 ? std::string() : std::string(kTimezoneEntries[entry].posix_tz);
+}
+
+std::string DisplaySettingsManager::active_posix_tz() const {
+    const auto inherited = helix::timezone_env::inherited_tz();
+    return posix_tz_for(get_timezone(), helix::timezone_env::system_posix_tz(
+                                            inherited ? inherited->c_str() : nullptr)
+                                            .value_or(""));
 }
 
 void DisplaySettingsManager::set_timezone(const std::string& iana_id) {
