@@ -11,6 +11,7 @@
 #include "lane_translation.h"
 #include "moonraker_error.h"
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "toolhead_homing.h"
 
@@ -616,6 +617,11 @@ void AmsSubscriptionBackend::lane_emptied(int slot_index, bool keep_identity) {
         helix::ams::save_override_async(override_store_.get(), slot_index, it->second,
                                         backend_log_tag(), "eject");
     }
+}
+
+void AmsSubscriptionBackend::forget_edit_awaiting_echo(int slot_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    translucency_awaiting_echo_.erase(slot_index);
 }
 
 bool AmsSubscriptionBackend::mirror_firmware_identity_locked(int slot_index, uint32_t color,

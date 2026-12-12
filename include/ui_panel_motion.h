@@ -212,6 +212,11 @@ class MotionPanel : public OverlayBase {
     // === Lifecycle hooks ===
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
+    /// Deactivating stops a hold-repeat and forgets the move ack; a sent move
+    /// still runs. Nothing is sent or cancelled on the printer.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return true;
+    }
     void on_ui_destroyed() override;
 
     // === Public API ===
@@ -301,6 +306,10 @@ class MotionPanel : public OverlayBase {
     /// The Refuse notice: a part on the bed is too tall to clear. The home Toolhead
     /// widget's plate raises it too.
     static void notify_part_too_tall();
+
+    /// The notice for a Z jog refused for ending below Z 0 (helix::z_jog_below_floor).
+    /// The home Toolhead widget's Z step raises it too.
+    static void notify_z_jog_floor();
 
     /// Bed tab: one pointer event at @p screen_point on the touch surface
     /// @p area. A tap moves on release to the press point; travel past a few

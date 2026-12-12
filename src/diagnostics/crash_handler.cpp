@@ -9,6 +9,7 @@
 #include "helix_version.h"
 #include "system/crash_record.h"
 #include "system/crash_version_lines.h"
+#include "vt_terminal.h"
 
 #include <spdlog/spdlog.h>
 
@@ -735,6 +736,9 @@ static void write_unwound_backtrace(int fd) {
 
 /// The signal handler itself -- async-signal-safe ONLY
 static void crash_signal_handler(int sig, siginfo_t* info, void* ucontext) {
+    // A console left in KD_GRAPHICS stays blank after the process dies.
+    helix::restore_text_console_after_crash();
+
     // If write_exception_record already laid down a crash file (e.g. the
     // C++ terminate_handler ran before falling through to abort()), don't
     // trample it — the EXCEPTION record is strictly more informative than
@@ -781,6 +785,7 @@ static void crash_signal_handler(int sig, siginfo_t* info, void* ucontext) {
     safe_write(fd, "timestamp:");
     safe_write(fd, int_to_str(num_buf, sizeof(num_buf), static_cast<long>(now)));
     safe_write(fd, "\n");
+    safe_write(fd, helix::crash_record::boot_id_line());
 
     // Write uptime (monotonic — immune to the NTP step, see s_start_mono_ms)
     long uptime = uptime_seconds();
@@ -1763,6 +1768,8 @@ void crash_handler::install(const std::string& crash_file_path) {
     s_crash_path[copy_len] = '\0';
 
     s_start_mono_ms = monotonic_ms_now();
+    // Cached now: the signal handler only copies the line out.
+    (void)helix::crash_record::boot_id_line();
 
     // Discover ELF load base for ASLR address resolution
     // Must be done before signal handler runs (dl_iterate_phdr is NOT async-signal-safe)
@@ -1910,6 +1917,7 @@ void crash_handler::write_exception_record(const char* what) noexcept {
     safe_write(fd, "timestamp:");
     safe_write(fd, int_to_str(num_buf, sizeof(num_buf), static_cast<long>(now)));
     safe_write(fd, "\n");
+    safe_write(fd, helix::crash_record::boot_id_line());
 
     long uptime = uptime_seconds();
     safe_write(fd, "uptime:");
@@ -1993,10 +2001,14 @@ nlohmann::json crash_handler::read_crash_file(const std::string& crash_file_path
             } else if (key == "lvgl_version") {
                 result["lvgl_version"] = value;
             } else if (key == "kill_cause" || key == "kill_oom_invoker" ||
-                       key == "kill_oom_function") {
+                       key == "kill_oom_function" || key == "kill_gpu_drivers") {
                 result[key] = value;
             } else if (key == "kill_oom_order" || key == "kill_peak_rss_kb" ||
-                       key == "kill_mem_total_kb" || key == "kill_mem_available_kb") {
+                       key == "kill_mem_total_kb" || key == "kill_mem_available_kb" ||
+                       key == "kill_mem_free_kb" || key == "kill_mem_cma_total_kb" ||
+                       key == "kill_mem_cma_free_kb" || key == "kill_mem_shmem_kb" ||
+                       key == "kill_mem_anon_kb" || key == "kill_gpu_mem_kb" ||
+                       key == "kill_gpu_mem_peak_kb") {
                 // The watchdog's numbers about a SIGKILL; a value that is not one is dropped.
                 if (const auto n = helix::text_io::parse_leading<long long>(value); n && *n >= 0) {
                     result[key] = *n;

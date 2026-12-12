@@ -35,12 +35,11 @@ namespace helix::settings {
 
 namespace {
 
-/// Explicit UI scale steps offered below Automatic, in dropdown order. 100% is
-/// a real choice rather than a synonym for Automatic: it pins a high-DPI panel
-/// back to authored sizing. The top of the range is
-/// DisplayMetrics::kMaxScaleSettingPercent, so the dropdown cannot ask for a
-/// scale the curve itself would refuse.
-constexpr int kUiScalePercents[] = {100, 125, 150, 175, 200};
+/// Explicit UI scale steps, percentages of the device's normal size (the layout
+/// factor), in dropdown order after Automatic. A device offers only the steps
+/// whose effective scale lies in [1, kMaxScale] (offered_ui_scale_percents()), so
+/// a printer sees 100-200% and a factor-2 Android TV 50-100%.
+constexpr int kUiScalePercents[] = {50, 75, 100, 125, 150, 175, 200};
 static_assert(kUiScalePercents[0] == helix::DisplayMetrics::kMinScaleSettingPercent);
 static_assert(kUiScalePercents[std::size(kUiScalePercents) - 1] ==
               helix::DisplayMetrics::kMaxScaleSettingPercent);
@@ -64,7 +63,8 @@ lv_obj_t* screensaver_rows_root(lv_obj_t* obj) {
 }
 
 int display_auto_percent() {
-    return static_cast<int>(std::lround(helix::DisplayMetrics::auto_scale() * 100.0));
+    return auto_ui_scale_percent(helix::DisplayMetrics::auto_scale(),
+                                 helix::DisplayMetrics::layout_factor());
 }
 
 } // namespace
@@ -107,6 +107,19 @@ void DisplaySettingsOverlay::register_callbacks() {
          [](lv_event_t* e) {
              DisplaySettingsManager::instance().set_screensaver_print_progress(event_checked(e));
          }},
+        {"on_chamber_light_sleep_changed",
+         [](lv_event_t* e) {
+             DisplaySettingsManager::instance().set_chamber_light_sleep(event_checked(e));
+         }},
+        {"on_chamber_light_sleep_delay_changed",
+         [](lv_event_t* e) {
+             DisplaySettingsManager::instance().set_chamber_light_sleep_delay_index(
+                 event_selected(e));
+         }},
+        {"on_screen_orientation_changed",
+         [](lv_event_t* e) {
+             DisplaySettingsManager::instance().set_screen_orientation(event_selected(e));
+         }},
         {"on_screensaver_clock_face_changed",
          [](lv_event_t* e) {
              DisplaySettingsManager::instance().set_screensaver_clock_face(event_selected(e));
@@ -128,6 +141,11 @@ void DisplaySettingsOverlay::register_callbacks() {
                  spdlog::warn("[DisplaySettings] DisplayManager not available, cannot preview "
                               "screensaver");
                  return;
+             }
+             // Testing a saver listed as too slow tries it again, rather than its fallback.
+             if (ScreensaverManager::instance().retry_too_heavy(
+                     static_cast<ScreensaverType>(type))) {
+                 publish_screensaver_choices();
              }
              dm->preview_screensaver(type);
          }},
@@ -222,13 +240,31 @@ void select_sleep_row(lv_obj_t* root) {
     }
 }
 
-std::vector<int> fitting_ui_scale_percents(int width, int height) {
-    const int long_side = std::max(width, height);
-    const int short_side = std::min(width, height);
+int auto_ui_scale_percent(double auto_scale, double layout_factor) {
+    const double factor = layout_factor > 1.0 ? layout_factor : 1.0;
+    return static_cast<int>(std::lround(auto_scale / factor * 100.0));
+}
+
+std::vector<int> offered_ui_scale_percents(double layout_factor) {
     std::vector<int> out;
     for (int percent : kUiScalePercents) {
-        if (long_side * 100 >= UI_SCREEN_MICRO_W * percent &&
-            short_side * 100 >= UI_SCREEN_MICRO_H * percent) {
+        const double scale = helix::DisplayMetrics::setting_scale(percent, layout_factor);
+        if (scale >= 1.0 - 1e-9 && scale <= helix::DisplayMetrics::kMaxScale + 1e-9) {
+            out.push_back(percent);
+        }
+    }
+    return out;
+}
+
+std::vector<int> fitting_ui_scale_percents(int width, int height, double layout_factor) {
+    const double long_side = std::max(width, height);
+    const double short_side = std::min(width, height);
+    std::vector<int> out;
+    for (int percent : offered_ui_scale_percents(layout_factor)) {
+        // The layout this step leaves, in layout pixels, must still hold the smallest one.
+        const double scale = helix::DisplayMetrics::setting_scale(percent, layout_factor);
+        if (long_side >= UI_SCREEN_MICRO_W * scale - 1e-6 &&
+            short_side >= UI_SCREEN_MICRO_H * scale - 1e-6) {
             out.push_back(percent);
         }
     }
@@ -245,15 +281,16 @@ bool fitting_ui_scale_has_choice() {
 }
 
 std::vector<int> ui_scale_percents(UiScaleOffer offer) {
+    const double factor = helix::DisplayMetrics::layout_factor();
     if (offer == UiScaleOffer::All) {
-        return {std::begin(kUiScalePercents), std::end(kUiScalePercents)};
+        return offered_ui_scale_percents(factor);
     }
     lv_display_t* display = lv_display_get_default();
     if (!display) {
         return {};
     }
     return fitting_ui_scale_percents(lv_display_get_horizontal_resolution(display),
-                                     lv_display_get_vertical_resolution(display));
+                                     lv_display_get_vertical_resolution(display), factor);
 }
 
 void populate_ui_scale_row(lv_obj_t* root, UiScaleOffer offer) {
@@ -377,19 +414,21 @@ void publish_screensaver_choices() {
     lv_subject_set_int(&subs.index, 0);
 #else
     const ScreensaverType configured = ScreensaverManager::configured_type();
-    const ScreensaverManager::SettingsDropdown listed =
-        ScreensaverManager::settings_dropdown(configured);
+    const helix::ui::ScreensaverDropdown listed = ScreensaverManager::settings_dropdown(configured);
     std::string options;
     std::string closed_text;
-    for (ScreensaverType type : listed.choices) {
+    for (size_t i = 0; i < listed.choices.size(); i++) {
+        const helix::ui::ScreensaverChoice& choice = listed.choices[i];
         if (!options.empty()) {
             options += "\n";
         }
-        const char* label = lv_tr(helix::ui::screensaver_label_key(type));
+        const char* label = lv_tr(helix::ui::screensaver_label_key(choice.type));
         options += label;
-        if (type == listed.runs && listed.runs_too_heavy) {
+        if (choice.too_slow) {
             options += std::string(" (") + lv_tr("too slow") + ")";
-            closed_text = label;
+            if (i == listed.selected) {
+                closed_text = label;
+            }
         }
     }
     // The list first, then the selection, so the selection lands on the new list. What did
@@ -401,8 +440,7 @@ void publish_screensaver_choices() {
     if (closed_text != lv_subject_get_string(&subs.closed_text)) {
         lv_subject_set_string(&subs.closed_text, closed_text.c_str());
     }
-    const int index =
-        static_cast<int>(helix::ui::screensaver_choice_index(listed.choices, listed.runs));
+    const int index = static_cast<int>(listed.selected);
     if (index != lv_subject_get_int(&subs.index)) {
         lv_subject_set_int(&subs.index, index);
     } else if (list_changed) {
@@ -410,9 +448,8 @@ void publish_screensaver_choices() {
         lv_subject_notify(&subs.index);
     }
 
-    spdlog::debug("[{}] Screensaver row: {} of {} savers offered, stored type {} runs as {}",
-                  kOwner, listed.choices.size() - 1, helix::ui::kScreensaverCount,
-                  static_cast<int>(configured), static_cast<int>(listed.runs));
+    spdlog::debug("[{}] Screensaver row: {} options, stored type {} selected at {}", kOwner,
+                  listed.choices.size(), static_cast<int>(configured), index);
 #endif
 }
 
@@ -447,16 +484,19 @@ void apply_screensaver_pick(lv_obj_t* root, int index) {
 #else
     // The row lists what settings_dropdown() gives for the stored type, and only a pick
     // changes that type, so the list is the same one the row was built from.
-    const std::vector<ScreensaverType> choices =
+    const std::vector<helix::ui::ScreensaverChoice> choices =
         ScreensaverManager::settings_dropdown(ScreensaverManager::configured_type()).choices;
     if (index < 0 || static_cast<size_t>(index) >= choices.size()) {
         spdlog::warn("[{}] Screensaver dropdown index {} is outside the {} offered", kOwner, index,
                      choices.size());
         return;
     }
-    DisplaySettingsManager::instance().set_screensaver_type(
-        static_cast<int>(choices[static_cast<size_t>(index)]));
-    // A choice can change what the list offers: Off drops a too-slow stored saver.
+    const helix::ui::ScreensaverChoice& choice = choices[static_cast<size_t>(index)];
+    // Choosing a saver listed as too slow is asking to try it again.
+    if (choice.too_slow) {
+        ScreensaverManager::instance().retry_too_heavy(choice.type);
+    }
+    DisplaySettingsManager::instance().set_screensaver_type(static_cast<int>(choice.type));
     populate_screensaver_row(root);
     if (!root) {
         return;

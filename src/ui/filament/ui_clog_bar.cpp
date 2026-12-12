@@ -13,7 +13,7 @@
 
 namespace helix::ui {
 
-UiClogBar::UiClogBar(lv_obj_t* parent) {
+UiClogBar::UiClogBar(lv_obj_t* parent, ClogMeterFeed feed) {
     if (!parent) {
         spdlog::error("[ClogBar] NULL parent");
         return;
@@ -41,7 +41,7 @@ UiClogBar::UiClogBar(lv_obj_t* parent) {
     // track's realised pixel width.
     lv_obj_add_event_cb(track_, on_track_size_changed, LV_EVENT_SIZE_CHANGED, this);
 
-    model_.emplace([this](const ClogMeterSample&) { relayout(); });
+    model_.emplace([this](const ClogMeterSample&) { relayout(); }, std::move(feed));
     relayout();
     spdlog::debug("[ClogBar] Initialized");
 }
@@ -117,8 +117,8 @@ void UiClogBar::relayout() {
     place(peak_, g.peak_x, s.peak_pct > 0 ? kClogBarTickW : 0);
 
     if (fill_) {
-        // DECLARATIVE_OK: the indicator colour is a function of the live
-        // reading; resolve_clog_tint() is the same rule the arc paints with.
+        // The indicator color follows the live reading through resolve_clog_tint(), the rule the
+        // arc paints with. DECLARATIVE_OK: a computed color has no subject to bind
         lv_obj_set_style_bg_color(fill_, resolve_clog_tint(s.mode, s.value, s.warning), 0);
     }
 }

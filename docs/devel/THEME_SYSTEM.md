@@ -91,7 +91,7 @@ theme_manager_notify_change()            ← bumps the theme-changed subject (ge
 
 ### The Palette in Moonraker
 
-`ThemePalettePublisher` (`include/theme_palette_publisher.h`) writes the palette on screen to Moonraker's database, namespace `helixscreen`, key `theme`, for companion displays such as helix-knomi: `{"version": 1, "mode": "dark"|"light"}` plus `primary`, `secondary`, `success`, `warning`, `danger`, `info`, `screen_bg` and `text` as uppercase `#RRGGBB`. It writes once per connection and again on each theme-changed notification that changes the record, and leaves a stored record that already matches alone. Previews are not published: `theme_manager_preview()` marks the screen as previewing (`helix::theme_preview_active()`) until `theme_manager_apply_theme()` or `helix::theme_end_preview()` ends it, and the end of a preview publishes whatever was kept. Moonraker sends no notification for a database change, so readers poll the entry.
+`ThemePalettePublisher` (`include/theme_palette_publisher.h`) writes the palette on screen to Moonraker's database, namespace `helixscreen`, key `theme`, for companion displays such as helix-knomi: `{"version": 1, "mode": "dark"|"light"}` plus `primary`, `secondary`, `success`, `warning`, `danger`, `info`, `screen_bg` and `text` as uppercase `#RRGGBB`, and, when HelixScreen's host has one, `tz`: the POSIX TZ string (`"EST5EDT,M3.2.0,M11.1.0"`) of the zone HelixScreen itself runs in (`DisplaySettingsManager::active_posix_tz()`): the picked zone's rule from the settings table, or, while the setting follows System, the TZ the process inherited (a POSIX rule itself, or a zone file or name read as glibc would), else the footer line of `/etc/localtime`'s TZif (v2+) file (`helix::timezone_env::tzif_posix_footer()`), so a companion display with no time zone database shows the same local time. The record is written again when the zone setting changes. `tz` is left out when neither gives a rule or the rule is not a plausible TZ string (1-63 printable ASCII characters, no space, `;`, `"` or `\`). The field is additive and optional, so the record stays at version 1: readers ignore keys they do not know. It writes once per connection and again on each theme-changed notification that changes the record, and leaves a stored record that already matches alone. Previews are not published: `theme_manager_preview()` marks the screen as previewing (`helix::theme_preview_active()`) until `theme_manager_apply_theme()` or `helix::theme_end_preview()` ends it, and the end of a preview publishes whatever was kept. Moonraker sends no notification for a database change, so readers poll the entry.
 
 ### Authored Inline Colors
 
@@ -230,16 +230,16 @@ scale = 1.0                            for dpi <= 225
 scale = dpi / 225                      above, capped at 2.0
 ```
 
-The deadband covers every measured printer (CC1 131, SonicPad 170, CB1 187, Pi 206, K1C/K2+ 218, AD5M 221 true DPI), so all of them resolve to exactly 1.0 and are bit-identical to an unscaled build. A denser panel draws every authored length at the physical size a 225 DPI printer panel draws it: a 405 DPI panel drawn at its native resolution resolves to 1.8. The Android SDL driver never draws a phone that way: above 225 DPI it renders at half the native resolution or less and upscales, so the curve sees the logical pixel's DPI (a 480 DPI Galaxy Z Flip 7 at 1260x540 is 240, scale 1.067).
+The deadband covers every measured printer (CC1 131, SonicPad 170, CB1 187, Pi 206, K1C/K2+ 218, AD5M 221 true DPI), so all of them resolve to exactly 1.0 and are bit-identical to an unscaled build. A denser panel draws every authored length at the physical size a 225 DPI printer panel draws it: a 405 DPI panel drawn at its native resolution resolves to 1.8. On Android the density picks a layout scale (`helix_render_scale_for_density()`: 2 for phones and TVs above 260 DPI), and the SDL driver always draws at the native resolution, so the UI scale supplies it: the curve judges the DPI per layout pixel and multiplies the result by the layout scale (`decide_scale`'s `layout_factor`), capped at 2. A 320 DPI 1080p TV draws natively at UI scale 2.0, the size a 2x pixel-doubling upscale would give it, with sharp text.
 
 **What the scale multiplies**
 
 | Thing | Where |
 |-------|-------|
-| Every `<px>` token, responsive and static alike | `helix::theme_detail::scale_px_token()` (`src/ui/theme/theme_responsive.cpp`), shared by both registration paths |
+| Every `<px>` token, responsive and static alike | `helix::theme::detail::scale_px_token()` (`src/ui/theme/theme_responsive.cpp`), shared by both registration paths |
 | A component's own `<px>` consts (globals.xml's included) | the helix-xml `lv_xml_set_px_const_transform()` hook, installed by `helix::install_xml_px_scale()`: a component's consts shadow the theme's scaled copies, so they scale as they register |
 | Grid cell track edge | `GridLayout::get_dimensions()` |
-| Font tokens, whatever they are named (`font_body`, `cal_font_title`, `keypad_title_font`) | remapped to the nearest **larger** linked face by `DisplayMetrics::scaled_font_name()`, through `theme_detail::scaled_linked_face()`; a token is a font when its value is a face name (`DisplayMetrics::is_font_face_name()`). The theme's base font goes the same way |
+| Font tokens, whatever they are named (`font_body`, `cal_font_title`, `keypad_title_font`) | remapped to the nearest **larger** linked face by `DisplayMetrics::scaled_font_name()`, through `theme::detail::scaled_linked_face()`; a token is a font when its value is a face name (`DisplayMetrics::is_font_face_name()`). The theme's base font goes the same way |
 | Font registration | `AssetManager::register_fonts_for_tier()` registers every tier under a scale above 1.0, since a scaled face can sit in any tier above its own |
 
 Static (non-suffixed) tokens scale too. They are fixed-size boxes - icon badges, chips, swatches, column widths - holding scaled text, so exempting them just makes glyphs overflow their containers. The one exemption is any token whose name ends `_opacity` or `_opa`: those are declared `<px>` but hold an 0-255 alpha, and multiplying one sails past opaque.
@@ -259,7 +259,7 @@ So DPI is resolved from trusted sources only, most trusted first:
 | Source | Notes |
 |--------|-------|
 | `--dpi <n>` / stored override | Always wins; ignored if outside the 60-700 plausibility band |
-| Platform measurement | Android only (`SDL_GetDisplayDPI`), converted to the DPI of the logical surface the SDL driver draws and upscales (`DisplayMetrics::logical_dpi`), still plausibility-checked |
+| Platform measurement | Android only (`SDL_GetDisplayDPI`), converted to the DPI of the surface LVGL draws (`DisplayMetrics::logical_dpi`; native on Android, so unchanged), still plausibility-checked |
 | Known-panel table | Integrated panels keyed on platform: `ad5m`, `cc1`, `k1`, `k2`. Platforms driving a user-chosen display (`pi`, `pi32`, `x86`) deliberately have no entry |
 | Fallback | The 160 DPI authoring reference, i.e. scale 1.0 |
 
@@ -267,7 +267,7 @@ Startup logs which source won: `[Application] Display metrics: dpi=... (source=.
 
 **Fonts above the authored ladder**
 
-The tier ladder tops out at `noto_sans_40` (26 for light), so the scale needs larger faces to step into: `noto_sans_48/64`, `noto_sans_bold_48/64`, `noto_sans_light_32/40`. These live in `FONTS_XXLARGE` only (`mk/fonts.mk`), and no printer platform in `mk/cross.mk` declares the xxlarge tier, so the constrained targets link none of them. Android builds via CMake, which globs `assets/fonts/*.c`, and picks them up automatically. A scaled face is adopted only after `lv_xml_get_font_silent()` confirms it is linked, so a build that pruned them degrades to the unscaled tier font rather than losing text.
+The tier ladder tops out at `noto_sans_40` (26 for light), so the scale needs larger faces to step into: `noto_sans_36/48/64`, `noto_sans_bold_36/48/64`, `noto_sans_light_32/40`. These live in `FONTS_XXLARGE` only (`mk/fonts.mk`), and no printer platform in `mk/cross.mk` declares the xxlarge tier, so the constrained targets link none of them. Android builds via CMake, which globs `assets/fonts/*.c`, and picks them up automatically. A scaled face is adopted only after `lv_xml_get_font_silent()` confirms it is linked, so a build that pruned them degrades to the unscaled tier font rather than losing text.
 
 Testing note: `[content_fits]` cannot cover the scale, because the scale is process-wide while the sweep varies geometry per row. Verify scaled rendering against a running instance: `-s 1080x2400 --dpi 405`.
 
@@ -808,7 +808,7 @@ A theme JSON carries only the 16 palette colors (`ModePalette::color_names()` in
 | `src/ui/theme/theme_color_math.cpp` | Hex parsing, brightness, saturation, WCAG contrast helpers |
 | `include/glass_shading.h`, `include/glass_painter.h`, `include/glass_gate.h` | Glass appearance: the derived stops, the draw-task painter and families, the gate and live switching |
 | `src/ui/overlay_geometry.cpp` | Nav width ladder, overlay widths and heights, `ui_set_overlay_geometry()` |
-| `src/ui/theme/theme_manager_internal.h` | `helix::theme_detail`: what these files share. Not public API |
+| `src/ui/theme/theme_manager_internal.h` | `helix::theme::detail`: what these files share. Not public API |
 | `src/content/theme_loader.cpp`, `include/theme_loader.h` | Parses theme JSON into `ThemeData` / `ModePalette` |
 | `src/content/active_theme.cpp`, `include/active_theme.h` | The applied `ThemeData`: the theme manager writes it, display settings and telemetry read it |
 | `ui_xml/globals.xml` | Spacing, font, and icon token definitions |

@@ -27,6 +27,8 @@
 #include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
+#include "printer_capabilities_state.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 
@@ -144,7 +146,8 @@ TEST_CASE_METHOD(HelixTestFixture, "motion layout setting defaults to the pad an
 
 namespace {
 
-/// Records every relative move and home, acking at once.
+/// Records every move as the travel it makes, and every home, acking at once. A Z jog goes
+/// out as an absolute target; its travel is the target less the Z it starts from.
 class RecordingMotionAPI : public MoonrakerMotionAPI {
   public:
     using MoonrakerMotionAPI::MoonrakerMotionAPI;
@@ -154,6 +157,16 @@ class RecordingMotionAPI : public MoonrakerMotionAPI {
     void move_relative(double dx, double dy, double dz, double, double, SuccessCallback on_success,
                        ErrorCallback) override {
         moves.push_back({dx, dy, dz});
+        if (on_success)
+            on_success();
+    }
+    void move_to(const helix::AxisTarget& target, double, double, SuccessCallback on_success,
+                 ErrorCallback, std::optional<double> start_z) override {
+        REQUIRE(target.z.has_value());
+        REQUIRE(start_z.has_value());
+        REQUIRE_FALSE(target.x.has_value());
+        REQUIRE_FALSE(target.y.has_value());
+        moves.push_back({0.0, 0.0, *target.z - *start_z});
         if (on_success)
             on_success();
     }

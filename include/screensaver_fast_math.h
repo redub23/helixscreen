@@ -26,7 +26,7 @@ inline constexpr int kFastExpN = 512;
 /// e^-s reads as 0 past this.
 inline constexpr double kFastExpMax = 9.0;
 
-namespace fast_math_detail {
+namespace fast_math::detail {
 
 constexpr double sin_series(double x) {
     // x in [-pi, pi]: the Taylor series converges to float precision in a dozen terms.
@@ -49,7 +49,7 @@ constexpr double exp_series(double x) {
     return sum;
 }
 
-} // namespace fast_math_detail
+} // namespace fast_math::detail
 
 struct FastSinTable {
     float v[kFastSinN + 1];
@@ -63,7 +63,7 @@ constexpr FastSinTable make_fast_sin_table() {
         if (a > pi) {
             a -= 2.0 * pi;
         }
-        t.v[i] = static_cast<float>(fast_math_detail::sin_series(a));
+        t.v[i] = static_cast<float>(fast_math::detail::sin_series(a));
     }
     return t;
 }
@@ -76,7 +76,7 @@ constexpr FastExpTable make_fast_exp_table() {
     FastExpTable t{};
     for (int i = 0; i <= kFastExpN; i++) {
         t.v[i] = static_cast<float>(
-            1.0 / fast_math_detail::exp_series(kFastExpMax * static_cast<double>(i) / kFastExpN));
+            1.0 / fast_math::detail::exp_series(kFastExpMax * static_cast<double>(i) / kFastExpN));
     }
     return t;
 }
@@ -137,6 +137,34 @@ inline float fast_sin(float x) {
 
 inline float fast_cos(float x) {
     return fast_sin(x + 1.57079632679490f);
+}
+
+/**
+ * @brief std::atan2(y, x) within 2e-5 rad, without a libm call
+ *
+ * A minimax polynomial for atan on [-1, 1], folded out to the four quadrants. atan2(0, 0) is 0.
+ */
+inline float fast_atan2(float y, float x) {
+    const float ax = std::fabs(x);
+    const float ay = std::fabs(y);
+    if (ax == 0.0f && ay == 0.0f) {
+        return 0.0f;
+    }
+    const bool steep = ay > ax;
+    const float t = steep ? ax / ay : ay / ax;
+    const float t2 = t * t;
+    float a =
+        t *
+        (0.99997726f +
+         t2 * (-0.33262347f +
+               t2 * (0.19354346f + t2 * (-0.11643287f + t2 * (0.05265332f - t2 * 0.0117212f)))));
+    if (steep) {
+        a = 0.5f * kSaverPi - a;
+    }
+    if (x < 0.0f) {
+        a = kSaverPi - a;
+    }
+    return y < 0.0f ? -a : a;
 }
 
 /// e^-s for s >= 0, 0 past kFastExpMax.

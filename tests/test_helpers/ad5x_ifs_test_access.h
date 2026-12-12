@@ -80,6 +80,15 @@ class Ad5xIfsTestAccess {
         b.has_ifs_vars_ = has_ifs_vars;
         b.ifs_backup_variable_ = backup_variable;
     }
+    /// Name the filament in lane @p slot.
+    static void set_lane_filament(AmsBackendAd5xIfs& b, int slot, const std::string& material,
+                                  const std::string& catalog_id) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        if (auto* lane = b.slots_.get_mut(slot)) {
+            lane->info.material = material;
+            lane->info.catalog_id = catalog_id;
+        }
+    }
     static std::string build_types(const AmsBackendAd5xIfs& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.build_type_list_value();
@@ -199,6 +208,10 @@ class Ad5xIfsTestAccess {
     static void set_has_ifs_vars(AmsBackendAd5xIfs& b, bool val) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.has_ifs_vars_ = val;
+    }
+    static void set_direct_feed_store(AmsBackendAd5xIfs& b,
+                                      std::unique_ptr<zmod_direct_feed::SavedSettingsStore> store) {
+        b.direct_feed_store_ = std::move(store);
     }
     static void set_ifs_macro_confirmed_missing(AmsBackendAd5xIfs& b, bool val) {
         std::lock_guard<std::mutex> lock(b.mutex_);

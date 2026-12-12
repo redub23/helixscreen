@@ -18,6 +18,7 @@
 #include "core/update_queue.h"
 #include "moonraker_api.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "temperature_controller.h"
@@ -43,7 +44,7 @@ void drain() {
 }
 
 struct BedDryingFixture : public LVGLTestFixture {
-    ConfigfileMockClient client;
+    helix::testing::ShutdownFirst<ConfigfileMockClient> client;
     PrinterState state;
     MoonrakerAPI api;
     TemperatureController tc;

@@ -4,6 +4,7 @@
 
 #include "helix_thread.h"
 #include "lvgl.h"
+#include "printer_capabilities_state.h"
 
 #if HELIX_HAS_CAMERA
 
@@ -13,6 +14,7 @@
 #include "hv/requests.h"
 #include "i_moonraker_api.h"
 #include "json_utils.h"
+#include "platform_build.h"
 #include "printer_state.h"
 #include "scope_exit.h"
 #include "spdlog/spdlog.h"
@@ -20,8 +22,8 @@
 #include "system/platform_tls.h"
 #include "webcam_selection.h"
 
-#ifdef __ANDROID__
-#include "system/http_android.h"
+#ifdef HELIX_SANDBOXED_APP_BUILD
+#include "system/platform_https.h"
 #endif
 
 #include <algorithm>
@@ -98,6 +100,14 @@ CameraFrame CameraStream::latest_running_frame(const WebcamInfo& feed, int max_w
                              max_w, max_h);
     }
     return {};
+}
+
+bool CameraStream::is_streaming(const WebcamInfo& feed) {
+    std::lock_guard<std::mutex> reg(g_streams_mutex);
+    return std::any_of(g_streams.begin(), g_streams.end(), [&feed](const CameraStream* s) {
+        return s->running_.load() && s->stream_url_ == feed.stream_url &&
+               s->snapshot_url_ == feed.snapshot_url;
+    });
 }
 
 CameraStream::~CameraStream() {
@@ -188,6 +198,7 @@ void CameraStream::start(const std::string& stream_url, const std::string& snaps
     on_error_ = std::move(on_error);
     stream_fail_count_ = 0;
     snapshot_fail_count_ = 0;
+    fallback_since_ns_.store(0, std::memory_order_relaxed);
     running_.store(true);
     {
         std::lock_guard<std::mutex> reg(g_streams_mutex);
@@ -196,7 +207,7 @@ void CameraStream::start(const std::string& stream_url, const std::string& snaps
 
     spdlog::info("[CameraStream] Starting — stream={}, snapshot={}", stream_url_, snapshot_url_);
 
-#ifdef __ANDROID__
+#ifdef HELIX_SANDBOXED_APP_BUILD
     const bool http_client_has_tls = HV_WITH_SSL;
 #else
     // No platform bridge to fall back to: an https stream goes to libhv as is.
@@ -438,6 +449,10 @@ void CameraStream::stream_thread_func() {
                 }
 
                 if (state == HP_HEADERS_COMPLETE) {
+                    // libhv re-sends a request once when its connection drops, and the
+                    // new response starts a new multipart stream: a part the dropped one
+                    // left half-read must not be joined to it.
+                    recv_buf_.clear();
                     std::string content_type = resp->GetHeader("Content-Type");
                     boundary_ = parse_boundary(content_type);
                     if (boundary_.empty()) {
@@ -523,6 +538,10 @@ void CameraStream::stream_thread_func() {
                          stream_fail_count_);
             if (!snapshot_url_.empty()) {
                 report_error(thread_token, "Stream failed, trying snapshots...");
+                fallback_since_ns_.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count(),
+                                         std::memory_order_relaxed);
                 snapshot_poll_loop();
             } else {
                 report_error(thread_token, "Stream unavailable");
@@ -676,11 +695,11 @@ void CameraStream::fetch_snapshot() {
 
     std::string body;
     bool fetched = false;
-#ifdef __ANDROID__
+#ifdef HELIX_SANDBOXED_APP_BUILD
     if (needs_platform_tls(snapshot_url_, HV_WITH_SSL)) {
-        fetched =
-            android::https_get_bytes(snapshot_url_, HELIX_USER_AGENT, kPlatformSnapshotTimeoutSec,
-                                     kMaxPlatformSnapshotBytes, body);
+        fetched = platform_https::https_get_bytes(snapshot_url_, HELIX_USER_AGENT,
+                                                  kPlatformSnapshotTimeoutSec,
+                                                  kMaxPlatformSnapshotBytes, body);
     } else
 #endif
     {
@@ -912,8 +931,7 @@ void CameraStream::transform_pixels(const uint8_t* src, int src_w, int src_h, in
 // Decode-time Downscaling
 
 CameraStream::ScaledSize CameraStream::compute_scaled_size(int src_w, int src_h) const {
-    int tw = target_w_.load();
-    int th = target_h_.load();
+    auto [tw, th] = unpack_size(target_size_.load());
 
     if (tw <= 0 || th <= 0 || !fn_get_scaling_factors_) {
         return {src_w, src_h};
@@ -1153,7 +1171,13 @@ void CameraStream::deliver_frame() {
 // Allocate a draw buffer using the system allocator (calloc/free) instead of
 // lv_draw_buf_create which calls lv_malloc — LVGL's allocator is NOT
 // thread-safe and these run on the background stream thread.
+std::atomic<int> CameraStream::failing_allocations_{0};
+
 lv_draw_buf_t* CameraStream::create_draw_buf(uint32_t w, uint32_t h, lv_color_format_t cf) {
+    if (failing_allocations_.load(std::memory_order_relaxed) > 0 &&
+        failing_allocations_.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        return nullptr;
+    }
     auto* buf = static_cast<lv_draw_buf_t*>(calloc(1, sizeof(lv_draw_buf_t)));
     if (!buf)
         return nullptr;
@@ -1189,16 +1213,20 @@ void CameraStream::ensure_buffers(int width, int height) {
     spdlog::debug("[CameraStream] Allocating buffers for {}x{}", width, height);
     has_frame_ = false;
 
-    // Retire old front buffer — LVGL may still reference it via lv_image_set_src
-    // until the widget processes the next frame and updates the source pointer.
-    // Retired buffers are freed in free_buffers() after the thread joins.
-    if (front_buf_) {
-        retired_bufs_.push_back(front_buf_);
-        front_buf_ = nullptr;
-    }
-    if (back_buf_) {
-        destroy_draw_buf(back_buf_);
-        back_buf_ = nullptr;
+    // A view's image may still show either buffer, the newest frame or the one
+    // before it whose replacement has not drained yet. The retire handler
+    // takes them when there is one; otherwise they are kept and freed in
+    // free_buffers() after the thread joins.
+    for (lv_draw_buf_t** buf : {&front_buf_, &back_buf_}) {
+        if (!*buf) {
+            continue;
+        }
+        if (on_retire_) {
+            on_retire_(*buf);
+        } else {
+            retired_bufs_.push_back(*buf);
+        }
+        *buf = nullptr;
     }
 
     auto w = static_cast<uint32_t>(width);

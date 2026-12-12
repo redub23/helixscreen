@@ -20,7 +20,10 @@
 #include "klippy_state.h"
 #include "moonraker_client_mock.h"
 #include "power_device_state.h"
+#include "printer_discovery.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
+#include "test_helpers/mock_client_subclass.h"
 
 #include <string>
 
@@ -36,9 +39,9 @@ constexpr const char* kConfigError =
 
 /// Runs the REAL discovery sequence; MoonrakerClientMock overrides
 /// discover_printer() and would skip the gate.
-class GateClient : public MoonrakerClientMock {
+class GateClient : public helix::testing::MockClientSubclass {
   public:
-    using MoonrakerClientMock::MoonrakerClientMock;
+    using MockClientSubclass::MockClientSubclass;
     void discover_printer_real() {
         MoonrakerClient::discover_printer([] {}, [](const std::string&) {});
     }
@@ -113,7 +116,7 @@ TEST_CASE("Discovery onto an errored Klippy fetches its state and reason",
     ps.init_subjects(false);
     ps.network_state().reset_klippy_state_freshness();
 
-    GateClient client;
+    helix::testing::ShutdownFirst<GateClient> client;
     client.set_klippy_state(MoonrakerClientMock::KlippyState::ERROR);
     client.set_klippy_error_message(kConfigError);
 
@@ -376,7 +379,7 @@ TEST_CASE("Discovery learns which power devices stop Klipper",
         }
     } power_reset;
 
-    GateClient client;
+    helix::testing::ShutdownFirst<GateClient> client;
     client.set_klippy_state(MoonrakerClientMock::KlippyState::ERROR);
     client.set_klippy_error_message(kConfigError);
     client.discover_printer_real();

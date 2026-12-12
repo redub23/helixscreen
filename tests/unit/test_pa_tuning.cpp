@@ -180,14 +180,14 @@ TEST_CASE("BandLog merges consecutive layers with one K", "[pa_tuning]") {
 
     const auto bands = log.bands();
     REQUIRE(bands.size() == 3);
-    CHECK(bands[0].first_layer == 1);
-    CHECK(bands[0].last_layer == 2);
-    CHECK(bands[0].z_low == Catch::Approx(0.0f));
-    CHECK(bands[0].z_high == Catch::Approx(0.45f));
-    CHECK(bands[1].k == Catch::Approx(0.01f));
-    CHECK(bands[1].z_low == Catch::Approx(0.45f));
-    CHECK(bands[1].z_high == Catch::Approx(0.85f));
-    CHECK(bands[2].first_layer == 5);
+    CHECK(bands[0].first == 1);
+    CHECK(bands[0].last == 2);
+    CHECK(bands[0].low == Catch::Approx(0.0f));
+    CHECK(bands[0].high == Catch::Approx(0.45f));
+    CHECK(bands[1].value == Catch::Approx(0.01f));
+    CHECK(bands[1].low == Catch::Approx(0.45f));
+    CHECK(bands[1].high == Catch::Approx(0.85f));
+    CHECK(bands[2].first == 5);
 }
 
 TEST_CASE("BandLog keeps the latest report per layer and orders by layer", "[pa_tuning]") {
@@ -197,8 +197,8 @@ TEST_CASE("BandLog keeps the latest report per layer and orders by layer", "[pa_
     log.record(3, 0.45f, 0.65f, 0.05f);
     const auto bands = log.bands();
     REQUIRE(bands.size() == 2);
-    CHECK(bands[0].first_layer == 1);
-    CHECK(bands[1].k == Catch::Approx(0.05f));
+    CHECK(bands[0].first == 1);
+    CHECK(bands[1].value == Catch::Approx(0.05f));
     log.record(0, 0.0f, 0.0f, 0.9f);
     CHECK(log.bands().size() == 2);
     log.clear();
@@ -298,10 +298,10 @@ TEST_CASE("the band log records the K the printer reported, not the plan",
     REQUIRE(rig.session.state() == TuningSession::State::Picking);
     const auto bands = rig.session.bands();
     REQUIRE(bands.size() == 2);
-    CHECK(bands[0].k == Catch::Approx(0.0f));
-    CHECK(bands[0].last_layer == 21);
-    CHECK(bands[1].k == Catch::Approx(0.0123f));
-    CHECK(bands[1].first_layer == 22);
+    CHECK(bands[0].value == Catch::Approx(0.0f));
+    CHECK(bands[0].last == 21);
+    CHECK(bands[1].value == Catch::Approx(0.0123f));
+    CHECK(bands[1].first == 22);
 }
 
 TEST_CASE("picking a band applies its K as the result", "[pa_tuning][pa_session]") {
@@ -432,13 +432,24 @@ TEST_CASE("the Moonraker record keeps every filament and extruder it has seen", 
 
 namespace {
 
+/// Each param is "NAME", or "NAME|default" for one the macro reads with a default.
 MacroParamsLookup lookup(std::map<std::string, std::vector<std::string>> macros) {
-    return [macros](const std::string& name) -> std::optional<std::vector<std::string>> {
+    return [macros](const std::string& name) -> std::optional<std::vector<helix::MacroParam>> {
         auto it = macros.find(name);
         if (it == macros.end()) {
             return std::nullopt;
         }
-        return it->second;
+        std::vector<helix::MacroParam> params;
+        for (const auto& spec : it->second) {
+            const auto bar = spec.find('|');
+            helix::MacroParam p;
+            p.name = spec.substr(0, bar);
+            if (bar != std::string::npos) {
+                p.default_value = spec.substr(bar + 1);
+            }
+            params.push_back(p);
+        }
+        return params;
     };
 }
 
@@ -455,13 +466,18 @@ TEST_CASE("the printer's own start and end macros are picked with their temperat
     CHECK(m.start_bed_param == "BED");
     CHECK(m.start_nozzle_param == "EXTRUDER");
     CHECK(m.end == "END_PRINT");
-    CHECK(start_macro_call(m, 60, 215) == "START_PRINT BED=60 EXTRUDER=215");
+    CHECK(start_macro_call(m, 60, 215) == "START_PRINT BED=60 EXTRUDER=215 CHAMBER=0");
 
     SECTION("the explicit spelling wins when a macro takes both") {
         auto both = pick_machine_macros(
             kStart, kEnd, lookup({{"PRINT_START", {"BED", "BED_TEMP", "EXTRUDER_TEMP"}}}));
         CHECK(both.start_bed_param == "BED_TEMP");
         CHECK(both.end.empty());
+    }
+    SECTION("a chamber target the macro defaults keeps its own default") {
+        auto soak = pick_machine_macros(
+            kStart, kEnd, lookup({{"PRINT_START", {"BED", "EXTRUDER", "CHAMBER|45"}}}));
+        CHECK(start_macro_call(soak, 100, 250) == "PRINT_START BED=100 EXTRUDER=250");
     }
     SECTION("a macro with no recognisable temperatures is called bare") {
         auto bare = pick_machine_macros(kStart, kEnd, lookup({{"PRINT_START", {"MESH"}}}));
@@ -601,9 +617,9 @@ TEST_CASE("fit_bands merges the closest neighbours and keeps late nudges", "[pa_
     const auto fitted = fit_bands(bands, 7);
     REQUIRE(fitted.size() == 7);
     // 0.050 and 0.051 merged, taking the taller band's K; the last stays.
-    CHECK(fitted[5].k == Catch::Approx(0.05f));
-    CHECK(fitted[5].last_layer == 62);
-    CHECK(fitted.back().k == Catch::Approx(0.09f));
+    CHECK(fitted[5].value == Catch::Approx(0.05f));
+    CHECK(fitted[5].last == 62);
+    CHECK(fitted.back().value == Catch::Approx(0.09f));
     CHECK(fit_bands(bands, 100).size() == bands.size());
     CHECK(fit_bands(bands, 0).empty());
 }
@@ -626,7 +642,7 @@ TEST_CASE("nothing logs or nudges once the tower is done", "[pa_tuning][pa_sessi
     rig.session.nudge(0.01f);
     CHECK(rig.sent.size() == n);
     rig.session.on_print_ended();
-    CHECK(rig.session.bands().back().k == Catch::Approx(0.09f));
+    CHECK(rig.session.bands().back().value == Catch::Approx(0.09f));
 }
 
 TEST_CASE("the restore arriving ahead of the end marker does not overwrite the top band",
@@ -643,7 +659,7 @@ TEST_CASE("the restore arriving ahead of the end marker does not overwrite the t
     rig.session.on_layer(157);
     rig.session.on_print_ended();
     REQUIRE(rig.session.state() == TuningSession::State::Picking);
-    CHECK(rig.session.bands().back().k == Catch::Approx(0.09f));
+    CHECK(rig.session.bands().back().value == Catch::Approx(0.09f));
     CHECK(rig.session.ending_k() == Catch::Approx(0.09f));
 
     SECTION("a nudge back to the original on the top layer is still logged") {
@@ -653,7 +669,7 @@ TEST_CASE("the restore arriving ahead of the end marker does not overwrite the t
         n.layer_and_echo(156);
         REQUIRE(n.session.nudge(0.04f - 0.09f));
         n.session.on_k_reported(0.04f);
-        CHECK(n.session.bands().back().k == Catch::Approx(0.04f));
+        CHECK(n.session.bands().back().value == Catch::Approx(0.04f));
     }
 }
 

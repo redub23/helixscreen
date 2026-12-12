@@ -16,6 +16,7 @@ HelixScreen's translation system is built on LVGL's native XML translations. Sou
 | pl   | Polish     |
 | pt   | Portuguese |
 | ru   | Russian    |
+| tr   | Turkish    |
 | zh   | Chinese    |
 
 ## Architecture
@@ -37,21 +38,27 @@ HelixScreen's translation system is built on LVGL's native XML translations. Sou
 ┌───────────────────────────┐      ┌──────────────────────────────┐
 │  translations.xml         │      │  <lang>.xml (per-locale)     │
 │  (combined LVGL XML pack) │      │  en.xml, de.xml, zh.xml, ... │
-└─────────────┬─────────────┘      └───────────────┬──────────────┘
-              │                                     │
-              ▼                                     ▼
+│  committed, never loaded  │      │  committed                   │
+└───────────────────────────┘      └───────────────┬──────────────┘
+                                                    │ make (compact_translation_pack.py)
+                                                    ▼
+                                   ┌──────────────────────────────┐
+                                   │  _keys.hxtr + <lang>.hxtr    │
+                                   │  build output, gitignored    │
+                                   └───────────────┬──────────────┘
+                                                    ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                          Runtime (Application)                          │
-│  • App loads the active locale's pack via the locale loader             │
-│    (lv_translation_set_language + lv_xml_register_translation_from_file) │
+│  • App loads the active locale's compact pack via the locale loader     │
+│    (compact_pack::register_language + lv_translation_set_language)      │
 │  • XML parser resolves translation_tag / placeholder_tag via lv_tr()    │
 │  • C++ resolves strings with lv_tr("English text") (English fallback)   │
 │  • Plural rules applied per-language                                    │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-> The generator emits only the runtime XML packs. The app reads them through
-> LVGL's native `lv_translation_*` API.
+> The generator emits the XML packs, which are checked in. The build turns them
+> into compact packs, the only form the app reads, on every platform.
 
 ## Source Files (YAML)
 
@@ -79,25 +86,36 @@ translations:
 
 - **Keys are English text** - The translation key is the English version of the string
 - **Singular translations** - Direct string-to-string mapping
-- **Plural translations** - A locale whose count words inflect beyond one/other turns the
-  plural key's value into a dictionary of CLDR categories (see [Plural Rules](#plural-rules))
+- **Plural translations** - A locale file holds every value flat. For a count string that
+  is the `other` form; a locale whose count words inflect beyond that adds its other CLDR
+  categories in `translations/plurals/<locale>.yml` (see [Plural Rules](#plural-rules))
 - **One line per entry** - `key: value` on one line, never folded, in the shape Weblate
   writes (see [Weblate](#weblate)); `make translation-normalize` fixes a file that drifted
 
 ### Example: Russian with Complex Plurals
 
-Russian uses one/few/many categories for whole numbers:
+Russian uses one/few/many categories for whole numbers. The locale file carries the
+`other` form, the plural file the rest:
 
 ```yaml
+# translations/ru.yml
 locale: ru
 translations:
   "1 print": "1 печать"            # the singular key, used for exactly 1
+  "{} prints": "{} печати"         # other: the fallback for any category without a form
+
+# translations/plurals/ru.yml
+locale: ru
+translations:
   "{} prints":
     one: "{} печать"                # 21, 31, 101...
     few: "{} печати"                # 2-4, 22-24...
     many: "{} печатей"              # 0, 5-20, 25-30...
-    other: "{} печати"              # required: the fallback for any missing category
 ```
+
+A mapping written straight into `ru.yml` (`"{} prints": {one: ..., other: ...}`) is what
+`make translation-normalize` splits into the two files; `qc_translation_files` refuses it
+in the locale file, for the reason under [Weblate](#weblate).
 
 ## Regional Variants
 
@@ -155,8 +173,8 @@ and `tests/fixtures/translation_key_cases.json` so it is never extracted as a ke
 region writes dates or reads the clock differently from the base, give it a row in
 `kLanguageDefaults`. The first-run picker (`ui_xml/wizard_language_chooser.xml`) takes a button
 whose `user_data` is the Settings index, plus a flag image registered in
-`src/application/asset_manager.cpp`. Packaging needs nothing: every packager ships every
-`<lang>.xml` but the merged catalogue and `en.xml`.
+`src/application/asset_manager.cpp`. Packaging needs nothing: the build writes a compact pack
+for every `<lang>.xml` but the merged catalogue and `en.xml`, and every package ships the packs.
 
 ## Weblate
 
@@ -166,13 +184,18 @@ instead of in git. Weblate never touches the build: it commits translation chang
 a pull request, and that pull request runs the same Code Quality checks as any other, so the
 format-specifier, coverage, CJK font and locale-file gates still decide what lands.
 
-**Never press "Reset and reapply translations" or "Force synchronization" on this component.**
-Weblate's YAML format has no plural support, so it stores `''` for every plural key, a nested
-`one`/`few`/`many`/`other` mapping in a locale file, and keeps it read-only. A normal Weblate
-commit writes only the units translators edited, so the stored `''` never reaches git. Both of
-those buttons write every unit, read-only ones included, and replace each plural mapping with
-`''`. Pull request #2241 was exactly that. To clear a stuck repository, use plain **Reset**,
-which resets Weblate's copy to main and re-reads main's files.
+**Plural forms stay out of the files Weblate reads.** Weblate's YAML format (translate-toolkit's
+`YAMLFile`) reads a mapping value as one unit per category (`translations->{} prints->one`),
+and its template-driven view ignores units the English file lacks. The string `{} prints`
+itself then has no unit in the locale file, so Weblate shows it untranslated, and any write of
+that string (an edit, a flag or state change, "Reset and reapply translations") adds it as
+`''` in place of the whole mapping. Pull requests #2241 and #2247 were exactly that. So a
+locale file holds only flat strings, a count string's `other` form among them, and the other
+categories live in `translations/plurals/<locale>.yml`, which the file mask
+`translations/*.yml` does not reach (Weblate expands it as a glob, where `*` stops at `/`).
+The generator joins the two (`scripts/translations/plural_forms.py`). Translators edit the
+`other` form on Weblate; `one`/`few`/`many` are edited in git. translate-toolkit's writer, run
+over every locale file with every template unit set, gives each file back byte for byte.
 
 ### How our Weblate component is set up
 
@@ -236,20 +259,18 @@ live component, not from the documentation.
 translate-toolkit flattens nested keys with `->`, so the string for `Cancel` has the ID
 `translations->Cancel`, and the top-level `locale` field shows up as a string of its own
 with the ID `locale` (it is not nested under `translations`).
-Two kinds of string need the `read-only` flag, set on the source string (Weblate's
-"Edit string flags" on the English string, or Bulk edit with a `key:` search):
+One string needs the `read-only` flag, set on the source string (Weblate's
+"Edit string flags" on the English string):
 
 - **`locale`.** Weblate would offer it for translation. A changed value would make
   `make translation-sync` treat that file as the wrong language; `scripts/check_translation_files.py`
   fails one that no longer matches its file name.
-- **Plural keys.** Weblate's YAML format has no plural support. A locale that writes a
-  key as a mapping of CLDR categories (`one:`/`few:`/`many:`/`other:`, see
-  [Plural Rules](#plural-rules)) has no unit matching the flat English source, so Weblate
-  lists the string as untranslated, and translating it there replaces the whole mapping with
-  one flat string. `scripts/check_translation_files.py --list-plural-keys` prints the current
-  set; mark those read-only and edit their plural forms in git. The gate also compares each
-  locale with the branch's fork point and fails a pull request in which a plural mapping
-  became a flat string.
+
+Plural keys need no flag: their locale-file value is a flat `other` form like any other
+string (see [Weblate](#weblate)). `scripts/check_translation_files.py` fails a mapping in a
+locale file, a plural file entry whose key its locale file lacks or that names `other`, and,
+measured against the branch's fork point, a key that is still translated but lost its plural
+forms.
 
 ### The file shape Weblate writes
 
@@ -311,7 +332,7 @@ file; the glossary component's description links to it.
 
 ### What a Weblate pull request must also carry
 
-Weblate edits `translations/*.yml` only. The XML packs the app loads
+Weblate edits `translations/*.yml` only. The XML packs the build compacts
 (`ui_xml/translations/*.xml`) are generated from them and checked in, and
 `qc_translation_packs_fresh` fails any pull request whose packs are behind its YAML. So a
 Weblate pull request is red on that one gate until someone regenerates the packs. The step,
@@ -338,7 +359,7 @@ would not rerun the pull request's checks without a personal token. Decide once 
 Weblate pull request shows its branch; until then the manual step above is the process.
 
 Every other gate runs on the pull request as on any other, with no configuration:
-`qc_translation_files` (shape, `locale:` field, collapsed plurals), `qc_translation_fmt`
+`qc_translation_files` (shape, `locale:` field, plural files), `qc_translation_fmt`
 (format specifiers), `qc_translation_coverage`, `qc_base_locale` and `qc_cjk_fonts` all run
 in the Code Quality workflow on every pull request to `main`. Whether Weblate's own
 serialization stays inside the shape gate was measured, not assumed: a one-value edit
@@ -350,32 +371,29 @@ the table above.
 
 Steps that remain with the maintainer, in order. `scripts/check_weblate_component.py --live`
 also fails on a cleanup add-on, a language the filter hides (`en-GB`) and a read-only string
-count that differs from `locale` plus the plural keys; run it after each step and expect
-only the checkmark.
+count other than one (`locale`); run it after each step and expect only the checkmark.
 
 1. Upload the glossary TBX to the `glossary` component (see [Glossary](#glossary)); it
    holds no strings today. Its description links to `translations/GLOSSARY.md`.
-2. After a plural key is added, set the `read-only` flag on its English unit (`locale` and
-   each key from `scripts/check_translation_files.py --list-plural-keys` carry it today;
-   `--live` compares the counts, not which units).
-3. Put the project URL in the "On Weblate" paragraph of
+2. Put the project URL in the "On Weblate" paragraph of
    [TRANSLATION_CONTRIBUTOR_GUIDE.md](TRANSLATION_CONTRIBUTOR_GUIDE.md#on-weblate) and the README
    when the project is ready to announce.
-4. Merge the first Weblate pull request only after the packs commit above and a green Code
+3. Merge the first Weblate pull request only after the packs commit above and a green Code
    Quality run.
 
 ## Build Pipeline
 
 ### Generator Script
 
-`scripts/generate_translations.py` is the main pack generator. It reads all YAML files and produces the runtime XML translation packs:
+`scripts/generate_translations.py` is the main pack generator. It reads all YAML files and produces the XML translation packs, which are checked in:
 
 | Output | Path | Purpose |
 |--------|------|---------|
 | `translations.xml` | `ui_xml/translations/translations.xml` | Combined LVGL XML pack (all languages) |
-| `<lang>.xml` | `ui_xml/translations/<lang>.xml` | Per-locale packs (`en.xml`, `de.xml`, `zh.xml`, …) loaded individually at runtime |
+| `<lang>.xml` | `ui_xml/translations/<lang>.xml` | Per-locale packs (`en.xml`, `de.xml`, `zh.xml`, …), the input of the compact packs |
 
-These are the generator's only outputs.
+These are the generator's only outputs. `make` then writes the compact packs from the
+per-locale XML ([Compact packs](#compact-packs)).
 
 ### Makefile Integration
 
@@ -385,7 +403,18 @@ Translation generation is integrated into the build via `mk/translations.mk`:
 # Regenerate the XML packs if the YAML, the script or HELIX_LANG changes
 $(TRANS_XML): $(TRANS_YAML) $(TRANS_SCRIPT) $(TRANS_LANG_STAMP)
     $(VENV_PYTHON_TRANS) $(TRANS_SCRIPT) $(TRANS_LANG_FLAG)
+
+# Rewrite the compact packs if a per-locale XML or the writer changes
+$(TRANS_HXTR): $(TRANS_XML) $(TRANS_PACK_INPUTS)
+    python3 scripts/compact_translation_pack.py write ui_xml/translations
 ```
+
+`translation-packs` (the phony name for `$(TRANS_HXTR)`) is a prerequisite of every goal that
+runs or ships the app: `all`, the test binary, `make install`, every `release-*`, every
+asset-copying `deploy-*` and `lab-payload`. The Android build runs the same writer
+(`genTranslationPacks` in `android/app/build.gradle`), and CI jobs that run a binary built in
+another job write them with `.github/actions/translation-packs`. Editing a translation and
+running `make` is enough.
 
 `HELIX_LANG` limits which locales a build packs; the stamp file forces a regeneration when it
 changes.
@@ -414,10 +443,11 @@ LVGL's native XML translation format. Each `<translation>` element maps a tag to
 ### Per-locale packs (`<lang>.xml`)
 
 Alongside the combined `translations.xml`, the generator emits one pack per
-locale (`en.xml`, `de.xml`, `zh.xml`, …). At runtime the app loads only the
-active locale's pack via the locale loader (`src/core/translation_loader.cpp`,
-`helix::ui::ensure_translation_loaded()` → `lv_xml_register_translation_from_file()`),
-so it never has to parse every language up front.
+locale (`en.xml`, `de.xml`, `zh.xml`, …). The build compacts each into a `.hxtr`
+pack ([Compact packs](#compact-packs)); at runtime the app loads only the active
+locale's compact pack via the locale loader (`src/core/translation_loader.cpp`,
+`helix::ui::ensure_translation_loaded()` → `compact_pack::register_language()`),
+so it never has to read every language up front. The app never reads the XML.
 
 **English never loads a pack.** English tags ARE the English UI text, and
 `lv_translation_get()` returns the tag unchanged when no pack matches, so
@@ -440,6 +470,61 @@ returns the text after the bar wherever no translation exists, English included.
 The key is still identity in `en.yml`, the extractor reads `tr_context()` literals,
 and Weblate shows the context in the source string; a translator writes only the
 word. XML has no context form, so a two-sense word in XML text keeps the plain tag.
+
+### Compact packs
+
+Every XML pack repeats the English tags, about half its bytes, and the ESP32
+firmware's `storage` partition cannot hold them at all. So on every platform the
+app loads compact packs, which `scripts/compact_translation_pack.py` writes from
+each `<lang>.xml` (all but `en.xml` and `translations.xml`):
+
+- `ui_xml/translations/_keys.hxtr`: every tag once, sorted.
+- `ui_xml/translations/<lang>.hxtr`: string i translates key i; empty where the
+  language has no value.
+- `ui_xml/translations/_keys.<lang>.hxtr`: the own key table of a language
+  translating under half the keys (en-GB), so choosing it never loads the shared one.
+
+Both are a 16-byte header, then exactly `count` NUL-terminated UTF-8 strings:
+
+| Bytes | Field |
+|-------|-------|
+| 0-3 | magic, `HXK1` (keys) or `HXV1` (values) |
+| 4-7 | `count`, u32 little-endian |
+| 8-11 | FNV-1a of the key table's body: pairs a value table with its key table |
+| 12-15 | FNV-1a of this file's body |
+
+```
+_keys.hxtr  HXK1 | 7 | 8230d071 | 8230d071 | "%s" failed to load\0 Cancel\0 ...
+qx.hxtr     HXV1 | 7 | 8230d071 | 6ec7206d | "%s" ne se charge pas\0 Annuler\0 ...
+```
+
+- Where they live: beside the XML in `ui_xml/translations/`, gitignored. `make`
+  writes them there (`translation-packs`, [Makefile Integration](#makefile-integration)),
+  so the dev run and every copy of `ui_xml/` (release zips, `make install`, the
+  deploys, the APK) carry them. The ESP32 stager (`scripts/esp32_stage_assets.py`)
+  writes its own set, without the CJK languages, into its staging tree.
+- The writer decodes every pack it writes and compares it with the XML; any
+  difference fails the build or the staging.
+- Packages carry the packs and no translation XML. `compact_translation_pack.py ship`
+  (release staging, `make install`) fails the package when a language with a locale
+  file (`translations/*.yml`) has no XML or no pack, or its pack is damaged or differs
+  from its XML, then deletes the XML; the deploys and the APK exclude it. `[translation]`
+  fails when a selectable language has no pack in the tree.
+- Installs that only add files (tar deploys, the Android extractor) can keep an own
+  key table a language has outgrown. `register_language()` then falls back to
+  `_keys.hxtr`, and the Android extractor clears `ui_xml/translations/` before each
+  extraction.
+- `ensure_translation_loaded()` registers the pair with
+  `compact_pack::register_pack()` (`src/core/compact_translation_pack.cpp`) as an
+  LVGL static pack. The file bytes are the strings, so nothing is copied; the
+  key table is read once and indexed again for each language registered from it.
+- A missing pack, or one that fails its hash, count or pairing, registers
+  nothing: the loader logs an error and the UI stays English.
+- A key without a value is left out of the pack, so the lookup falls back to the
+  key, exactly as with the XML pack.
+- Translations do not hot-reload: the XML hot reloader skips `translations/`, a
+  locale registers once, and LVGL cannot remove a pack. Edit the YAML, run
+  `make`, restart.
 
 ## XML Usage
 
@@ -552,12 +637,12 @@ wrapped literal is also picked up by `make translation-sync`.
 ### Loading a locale and changing language
 
 The active locale's pack is loaded on demand and made active. The locale loader
-registers the per-locale XML pack, and `lv_translation_set_language()` switches
+registers the locale's compact pack, and `lv_translation_set_language()` switches
 the active language for all `lv_tr()` lookups:
 
 ```cpp
 // In system_settings_manager.cpp / application.cpp
-helix::ui::ensure_translation_loaded(lang);   // registers ui_xml/translations/<lang>.xml
+helix::ui::ensure_translation_loaded(lang);   // registers ui_xml/translations/<lang>.hxtr
 lv_translation_set_language(lang.c_str());     // switch active language
 lv_obj_invalidate(lv_screen_active());         // refresh visible UI
 ```
@@ -615,7 +700,8 @@ fmt::format(fmt::runtime(helix::ui::tr_plural(nullptr, "{} critical issues", n))
    language, when that language's pack carries one;
 3. otherwise `lv_tr(other_key)`.
 
-The generator flattens a YAML plural dictionary into those tags: `other` becomes the plain
+The generator joins each locale file with its plural file (`plural_forms.with_plural_forms()`)
+and flattens every resulting plural dictionary into those tags: `other` becomes the plain
 `other_key` tag, and every other category becomes `<other_key>_<category>` (`"{} prints_few"`).
 A dictionary without `other`, or with a category outside `zero one two few many other`, fails
 generation. Locales with flat strings get no variant tags and keep their one/other behaviour.
@@ -682,7 +768,8 @@ This shows what keys would be added without modifying files.
 
 | Target | Description |
 |--------|-------------|
-| `make translations` | Regenerate the XML translation packs from YAML |
+| `make translations` | Regenerate the XML translation packs from YAML, then the compact packs |
+| `make translation-packs` | Write the compact packs (`*.hxtr`) from the XML; `make` runs it when an XML changes |
 | `make translation-sync` | Extract strings from XML, merge new keys to YAML |
 | `make translation-sync-dry-run` | Preview sync without modifying files |
 | `make translation-coverage` | Show translation coverage statistics |
@@ -760,15 +847,19 @@ The setup wizard's Appearance & Region step (`src/ui/wizard/ui_wizard_appearance
 | File | Purpose |
 |------|---------|
 | `translations/*.yml` | Source translation files (one per language or regional variant) |
+| `translations/plurals/*.yml`, `scripts/translations/plural_forms.py` | Plural forms other than `other`, kept out of Weblate's file mask |
 | `scripts/translations/locale_variants.py`, `include/core/locale_code.h` | Regional variants: base language, pack merge, coverage inheritance |
 | `translations/GLOSSARY.md` | Canonical per-language renderings of recurring terms (generated) |
-| `scripts/check_translation_files.py` | Locale files in Weblate's shape, `locale:` matching the file name, no collapsed plural entry |
+| `scripts/check_translation_files.py` | Locale files in Weblate's shape, `locale:` matching the file name, no plural mapping in a locale file, plural files that fit their locale file |
 | `scripts/generate_translations.py` | Main pack generator |
 | `scripts/translation_sync.py` | String extraction, sync, and glossary tool |
 | `scripts/translations/` | Support modules for sync tool |
 | `mk/translations.mk` | Makefile integration |
 | `ui_xml/translations/translations.xml` | Generated combined LVGL XML pack |
-| `ui_xml/translations/<lang>.xml` | Generated per-locale packs (loaded at runtime) |
+| `ui_xml/translations/<lang>.xml` | Generated per-locale packs, the compact packs' input |
+| `scripts/compact_translation_pack.py`, `scripts/translation_packs.py` | Compact pack writer, checker and the "which files get a pack" rule |
+| `ui_xml/translations/*.hxtr` | Compact packs the app loads (build output, gitignored) |
+| `src/core/compact_translation_pack.cpp` | Compact pack reader |
 | `src/core/translation_loader.cpp` | Per-locale pack loader (`ensure_translation_loaded()`) |
 | `include/core/temperature_units.h`, `include/core/temp_unit_subject.h` | Celsius/Fahrenheit conversion and the unit-change observer |
 | `include/region_defaults.h`, `src/settings/region_defaults.cpp` | Region defaults for temperature unit and date order |
@@ -781,8 +872,8 @@ The setup wizard's Appearance & Region step (`src/ui/wizard/ui_wizard_appearance
 
 1. Check the key exists in `translations/en.yml`
 2. Verify `translation_tag` matches the key exactly
-3. Run `make translations` to regenerate
-4. Rebuild the application
+3. Run `make` (regenerates the XML and the compact packs) and restart the app
+4. A log line `No usable translation pack` means the language's `.hxtr` is missing: `make translation-packs`
 
 ### Missing translation warning
 
@@ -803,6 +894,7 @@ Print filenames are user text, so they get a second, larger set whatever the UI 
 ### Plural form not working
 
 1. Verify the call site uses `helix::ui::tr_plural()` with the plural key as a literal
-2. Verify the dictionary sits on the plural (`other_key`) entry and has an `other` form
+2. Verify the forms sit under the plural (`other_key`) entry in `translations/plurals/<lang>.yml`
+   and the locale file's value for that key (the `other` form) is not blank
 3. Check the language has a rule in `helix::ui::plural_category()` (`src/core/i18n_plural.cpp`)
 4. Check the regenerated `ui_xml/translations/<lang>.xml` carries the `<key>_<category>` tags

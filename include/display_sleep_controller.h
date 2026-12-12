@@ -168,6 +168,9 @@ class DisplaySleepController {
 
     DisplaySleepHost m_host;
 
+    /// tick() is this plus the telemetry publish, which every return path owes.
+    void tick_decide_and_act();
+
     bool m_display_sleeping = false;
     bool m_display_dimmed = false;
     bool m_wake_requested = false;     // set by note_press() while asleep or dimmed
@@ -178,6 +181,10 @@ class DisplaySleepController {
     /// The print lifecycle the previous tick read. Idle at construction, before any
     /// connection, so a job the screen first hears of mid-print counts as a start.
     PrintState m_last_print_lifecycle = PrintState::Idle;
+    /// Lapses the awake holds after a long Moonraker or Klipper outage; see
+    /// helix::DisconnectedHoldLapse.
+    DisconnectedHoldLapse m_disconnected_hold_lapse;
+    bool m_holds_applied = true; // the previous tick's verdict, for the transition log
     // The next wake ends panel power-off for this session: touch was lost under it.
     bool m_stop_power_off_on_wake = false;
     int m_dim_timeout_sec = 600;
@@ -210,6 +217,9 @@ class DisplaySleepController {
 #if HELIX_ENABLE_SCREENSAVER
     bool m_screensaver_active = false;
     bool m_screensaver_is_preview = false;
+    /// The ScreensaverType HELIX_SCREENSAVER_NOW asked for, as an int, until it starts; 0
+    /// (OFF) when none is owed.
+    int m_forced_saver_type = 0;
     /// Tick the preview started at, so the click that launched it cannot dismiss it.
     uint32_t m_preview_start_tick_ms = 0;
     /// True while a lifecycle suspend this controller requested is outstanding.

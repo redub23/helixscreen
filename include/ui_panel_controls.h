@@ -116,6 +116,10 @@ class ControlsPanel : public PanelBase {
      */
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
+    /// The panel itself sends nothing on deactivation; the hosted guest decides.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return side_band_.rebuild_safe();
+    }
 
     /// On ultrawide the Motion panel fills the side band beside the content.
     [[nodiscard]] bool uses_full_content_width() const override {
@@ -190,6 +194,7 @@ class ControlsPanel : public PanelBase {
     ObserverGuard fan_observer_;
     ObserverGuard fans_version_observer_;      // Multi-fan list changes
     ObserverGuard temp_sensor_count_observer_; // Temp sensor list changes
+    ObserverGuard language_observer_;          // Re-formats lv_tr() text on a switch
 
     bool fans_rebuild_pending_ = false; ///< Coalesces rapid fans_version observer notifications
 

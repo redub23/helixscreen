@@ -73,6 +73,11 @@ class HomePanel : public PanelBase {
     void repopulate() override;
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
+    /// Deactivating sends nothing and widgets are rebuilt from config; only an
+    /// open layout-edit session would end.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return !grid_edit_mode_.is_active();
+    }
     const char* get_name() const override {
         return "Home Panel";
     }
@@ -138,6 +143,9 @@ class HomePanel : public PanelBase {
 
     // Grid edit mode state machine (long-press to rearrange widgets)
     helix::GridEditMode grid_edit_mode_;
+    /// The home layout as edit mode found it, so leaving edit mode can tell
+    /// whether the session changed anything.
+    std::string layout_at_edit_entry_;
 
     // Where the latest press on the grid landed, recorded on its PRESSED. A
     // press that drifted from there is not a hold, which edit-mode entry
@@ -156,6 +164,10 @@ class HomePanel : public PanelBase {
 
     // Image change observer (triggers printer image refresh)
     ObserverGuard image_changed_observer_;
+    /// Rebuilds the pages when a theme change brings a different grid look.
+    ObserverGuard theme_observer_;
+    void observe_theme_look();
+    void rebuild_for_theme_look();
 
     // Multi-page carousel state
     lv_obj_t* carousel_ = nullptr;
@@ -184,6 +196,8 @@ class HomePanel : public PanelBase {
         std::map<std::string, nlohmann::json> built_configs;
         /// PanelWidgetManager::widget_config_saves() when built_configs was recorded.
         uint64_t config_saves = 0;
+        /// The theme's grid look (gutter, card style) the page was built under.
+        std::optional<helix::GridLayout::Look> look;
     };
     /// One per config page, in page order.
     std::vector<CarouselPage> pages_;

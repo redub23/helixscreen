@@ -191,7 +191,7 @@ bool read_zmod_color_object(const json& obj, ZColorSilentResult& result,
     }
     // FFMInfo.channel, the same value parse_adventurer_json() reads. Handed
     // back rather than applied: adopting it as the seated lane is head-gated
-    // (#1065 Bug 3) and that gate lives in the file path.
+    // (#1065) and that gate lives in the file path.
     if (const auto chan_it = helix::json_util::read_integer_field(obj, "channel")) {
         channel = *chan_it;
     }
@@ -445,6 +445,7 @@ SaveVariables parse_save_variables(const json& vars, const std::string& known_pr
     if (const auto it = helix::json_util::read_integer_field(vars, (p + "_external").c_str())) {
         out.external = *it != 0;
     }
+    out.zmod_feed = zmod_direct_feed::read_settings(vars);
     return out;
 }
 

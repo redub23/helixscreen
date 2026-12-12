@@ -14,8 +14,11 @@
 #include "display_settings_manager.h"
 #include "lock_manager.h"
 #include "print_lifecycle_state.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "screen_hide_hold.h"
+#include "system/telemetry_manager.h"
 
 #if HELIX_ENABLE_SCREENSAVER
 #include "screensaver.h"
@@ -148,6 +151,24 @@ static void android_set_window_dim(bool dim) {
 }
 #endif // __ANDROID__
 
+#ifdef HELIX_PLATFORM_IOS
+#include "application.h"
+
+#include <SDL.h>
+#endif
+
+#ifdef HELIX_SANDBOXED_APP_BUILD
+/// A counter the OS advances each time it hands the screen back to the app.
+static int host_resume_seq() {
+#ifdef __ANDROID__
+    return android_get_resume_seq();
+#else
+    // Locking the screen backgrounds an iOS app and unlocking brings it back.
+    return Application::foreground_seq();
+#endif
+}
+#endif
+
 namespace helix {
 
 DisplaySleepController::DisplaySleepController(DisplaySleepHost host) : m_host(std::move(host)) {}
@@ -189,7 +210,7 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
     kiosk = android_is_kiosk_mode();
 #endif
     SleepMechanism mechanism =
-        helix::select_sleep_mechanism(helix::platform_is_android(), m_use_hardware_blank,
+        helix::select_sleep_mechanism(helix::platform_host_owns_panel(), m_use_hardware_blank,
                                       m_use_power_off && backend != nullptr, timeout_sec, kiosk);
 
     switch (mechanism) {
@@ -228,8 +249,8 @@ void DisplaySleepController::enter_sleep(int timeout_sec) {
         //
         // The resume counter tells the pause/resume round trip that follows apart
         // from "still waiting for Android's timeout".
-#ifdef __ANDROID__
-        m_resume_seq_at_sleep = android_get_resume_seq();
+#ifdef HELIX_SANDBOXED_APP_BUILD
+        m_resume_seq_at_sleep = host_resume_seq();
 #endif
         set_keep_screen_on(false);
         hide_screen_for_dark_panel();
@@ -274,6 +295,19 @@ void DisplaySleepController::set_keep_screen_on(bool keep_on) {
     m_keep_screen_on = keep_on;
     android_set_keep_screen_on(keep_on);
     spdlog::info("[DisplaySleep] Android keep-screen-on: {}", keep_on);
+#elif defined(HELIX_PLATFORM_IOS)
+    if (m_keep_screen_on == keep_on) {
+        return;
+    }
+    m_keep_screen_on = keep_on;
+    // SDL's screensaver switch is UIKit's idle timer: disabled, Auto-Lock never
+    // runs; enabled, the device locks on its own schedule.
+    if (keep_on) {
+        SDL_DisableScreenSaver();
+    } else {
+        SDL_EnableScreenSaver();
+    }
+    spdlog::info("[DisplaySleep] iOS idle timer {}", keep_on ? "disabled" : "enabled");
 #else
     // Nothing else runs a display timeout behind our back — we own the panel on
     // every non-Android target, so the flag has no meaning and stays asserted.
@@ -393,24 +427,34 @@ void DisplaySleepController::restore_flush_after_sleep() {
 // Idle tick
 
 void DisplaySleepController::tick() {
+    tick_decide_and_act();
+    const int sleep_code =
+        helix::display_sleep_code(m_display_sleeping, m_display_dimmed, m_last_sleep_mechanism);
+    helix::telemetry_context::display_sleep.publish(sleep_code);
+#if HELIX_ENABLE_SCREENSAVER
+    helix::telemetry_context::screensaver_active.store(m_screensaver_active,
+                                                       std::memory_order_relaxed);
+#endif
+    // Dimmed, asleep or under a screensaver (which dims): nobody is looking.
+    TelemetryManager::instance().notify_screen_idle(sleep_code != 0);
+}
+
+void DisplaySleepController::tick_decide_and_act() {
     BacklightBackend* backlight = m_host.backlight.get();
 #if HELIX_ENABLE_SCREENSAVER
     ScreensaverManager::instance().on_idle_check_tick();
-    // HELIX_SCREENSAVER_NOW: start a screensaver on the first tick. A registered saver name
-    // picks that saver; any other value the configured one, or flying toasters.
+    // HELIX_SCREENSAVER_NOW: owe a screensaver from the first tick; decide_idle() starts it
+    // once startup's activity has passed. A registered saver name picks that saver; any other
+    // value the configured one, or flying toasters.
     static bool screensaver_force_checked = false;
     if (!screensaver_force_checked) {
         screensaver_force_checked = true;
-        const char* env = std::getenv("HELIX_SCREENSAVER_NOW");
-        if (env) {
+        if (const char* env = std::getenv("HELIX_SCREENSAVER_NOW")) {
             const ScreensaverType force_type =
                 helix::ui::resolve_screensaver_now(env, ScreensaverManager::configured_type());
             spdlog::info("[DisplaySleep] HELIX_SCREENSAVER_NOW={}, forcing screensaver type {}",
                          env, static_cast<int>(force_type));
-            m_display_dimmed = true;
-            ScreensaverManager::instance().start(force_type);
-            m_screensaver_active = true;
-            return;
+            m_forced_saver_type = static_cast<int>(force_type);
         }
     }
 #endif
@@ -434,13 +478,38 @@ void DisplaySleepController::tick() {
         lv_display_trigger_activity(lv_display_get_default());
     }
 
+    // A job or a waiting view holds the screen up only while the screen can still see the
+    // job: Moonraker up and Klipper ready, which is what nav_buttons_enabled means. After a
+    // long outage of either, the last-known print may have ended long ago.
+    const bool job_visible =
+        lv_subject_get_int(get_printer_state().network_state().get_nav_buttons_enabled_subject()) ==
+        1;
+    const bool holds_apply = m_disconnected_hold_lapse.holds_apply(job_visible, lv_tick_get());
+    {
+        namespace tc = helix::telemetry_context;
+        tc::job_holding_machine.store(job_holds_machine(lifecycle), std::memory_order_relaxed);
+        tc::awake_hold_held.store(helix::display_awake_hold().is_held(), std::memory_order_relaxed);
+        tc::awake_holds_lapsed.store(!holds_apply, std::memory_order_relaxed);
+    }
+    if (holds_apply != m_holds_applied) {
+        m_holds_applied = holds_apply;
+        if (holds_apply) {
+            spdlog::info("[DisplaySleep] Moonraker and Klipper are back; awake holds apply again");
+        } else {
+            spdlog::info("[DisplaySleep] Moonraker or Klipper down for {}s; awake holds lapse "
+                         "(job held: {}, awake hold: {})",
+                         helix::kDisconnectedHoldLapseMs / 1000, job_holds_machine(lifecycle),
+                         helix::display_awake_hold().is_held());
+        }
+    }
+
     // If sleep-while-printing is disabled, inhibit *entering* sleep/dim during
     // active prints. We still need to honor wake-from-sleep touches: the
     // display may have entered sleep BEFORE the print started, and bailing out
     // here would strand the user on a blank screen for the duration of the
     // print.
     bool inhibit_sleep_entry = false;
-    if (!DisplaySettingsManager::instance().get_sleep_while_printing()) {
+    if (holds_apply && !DisplaySettingsManager::instance().get_sleep_while_printing()) {
         // Lifecycle: a user who turned off sleep-while-printing wants the
         // screen up through the pre-print homing too, which is when they are
         // most likely to be watching.
@@ -451,7 +520,7 @@ void DisplaySleepController::tick() {
         }
     }
     // A view waiting on the user mid-operation holds the screen up regardless.
-    if (helix::display_awake_hold().is_held()) {
+    if (holds_apply && helix::display_awake_hold().is_held()) {
         lv_display_trigger_activity(lv_display_get_default());
         inhibit_sleep_entry = true;
     }
@@ -489,10 +558,10 @@ void DisplaySleepController::tick() {
     if (!m_display_sleeping) {
         set_keep_screen_on(true);
     }
-#ifdef __ANDROID__
+#ifdef HELIX_SANDBOXED_APP_BUILD
     else if (m_last_sleep_mechanism == SleepMechanism::HostSleep) {
         resumed_from_host_sleep =
-            host_sleep_needs_wake(true, m_resume_seq_at_sleep, android_get_resume_seq());
+            host_sleep_needs_wake(true, m_resume_seq_at_sleep, host_resume_seq());
     }
 #endif
 
@@ -516,6 +585,7 @@ void DisplaySleepController::tick() {
     in.saver_running = m_screensaver_active;
     in.is_preview = m_screensaver_is_preview;
     in.preview_elapsed_ms = DisplayManager::get_ticks() - m_preview_start_tick_ms;
+    in.saver_forced = m_forced_saver_type != static_cast<int>(ScreensaverType::OFF);
 #endif
 
     // Wake on a request from sleep_aware_read_cb (embedded) or on LVGL activity (SDL, where
@@ -560,14 +630,19 @@ void DisplaySleepController::tick() {
         // invalidate the UI underneath the screensaver.
         NavigationManager::instance().suspend_active();
         m_lifecycle_suspended = true;
-        ScreensaverManager::instance().start(ScreensaverManager::configured_type());
+        ScreensaverManager::instance().start(in.saver_forced
+                                                 ? static_cast<ScreensaverType>(m_forced_saver_type)
+                                                 : ScreensaverManager::configured_type());
+        m_forced_saver_type = static_cast<int>(ScreensaverType::OFF);
         m_screensaver_active = true;
         if (backlight) {
             // The screensaver needs enough brightness to be seen, but a higher dim
             // setting wins.
             backlight->set_brightness(std::max(m_dim_brightness_percent, 50));
         }
-        if (decision.sleep_held) {
+        if (in.saver_forced) {
+            spdlog::info("[DisplaySleep] Screensaver started for HELIX_SCREENSAVER_NOW");
+        } else if (decision.sleep_held) {
             spdlog::info("[DisplaySleep] Screensaver started in place of sleep (remote viewer)");
         } else {
             spdlog::info("[DisplaySleep] Screensaver started after {}s inactivity",
@@ -670,6 +745,8 @@ void DisplaySleepController::wake() {
                                                               : helix::SaverRunEnd::OTHER);
         m_screensaver_active = false;
     }
+    // Told now, with the screen awake, rather than over the saver that replaced it.
+    ScreensaverManager::instance().announce_too_heavy();
     // Resume only a suspend this manager requested. enter_sleep() stops the
     // screensaver without resuming, so gating on m_screensaver_active alone
     // would leave the view deactivated after a sleep that followed a dim — but

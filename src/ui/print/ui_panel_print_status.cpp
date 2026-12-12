@@ -24,6 +24,7 @@
 #include "ui_toast_manager.h"
 #include "ui_utils.h"
 
+#include "active_print_render.h"
 #include "ams_state.h"
 #include "app_constants.h"
 #include "app_globals.h"
@@ -63,11 +64,17 @@
 #include "print_start_checks.h"
 #include "print_status_layout_decision.h"
 #include "print_status_preview_decision.h"
+#include "printer_capabilities_state.h"
+#include "printer_fan_state.h"
+#include "printer_motion_state.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "runtime_config.h"
 #include "settings_manager.h"
 #include "system/crash_handler.h"
 #include "system/subject_registry.h"
+#include "system/usage_actions.h"
 #include "target_tool.h"
 #include "theme_manager.h"
 #include "tool_state.h"
@@ -274,10 +281,6 @@ PrintStatusPanel::PrintStatusPanel(PrinterState& printer_state, IMoonrakerAPI* a
                              [this]() { return lifecycle_.flow_percent(); },
                              [this]() { return std::string(progress_text_.speed_text()); }}) {
     preview_.set_api(api);
-#if HELIX_HAS_CAMERA
-    // Another view taking the camera over; the card restarts on reactivation.
-    camera_view_.on_preempted([this]() { stop_preview_camera(); });
-#endif
     // Pre-init local subject used by observer callback below (fires immediately on subscribe)
     exclude_objects_available_subject_.init_int(0);
 
@@ -1024,10 +1027,9 @@ lv_obj_t* PrintStatusPanel::create(lv_obj_t* parent) {
     // create() replaces it. Logged once nothing below can fail.
     const bool replaces_previous_tree = delete_hook_root_ != nullptr;
 
-    // A rebuild reaches create() with the hook still on the previous root:
-    // OverlayBase::rebuild() condemns that tree only AFTER create() has pointed
-    // the panel at the successor, and safe_delete_subtree() defers the actual
-    // deletion. Left installed, that late event would fire into a panel whose
+    // create() can be reached with the hook still on a previous root whose
+    // deletion safe_delete_subtree() has deferred. Left installed, that late
+    // event would fire into a panel whose
     // uninstall paths only know delete_hook_root_ — which by then names the
     // successor — so nothing could ever take it off, and a shutdown before the
     // async tick would reach a freed `this`. Take it off first, the way
@@ -1094,10 +1096,14 @@ lv_obj_t* PrintStatusPanel::create(lv_obj_t* parent) {
             },
             this);
 
-        exclude_manager_ = std::make_unique<helix::ui::PrintExcludeObjectManager>(
-            api_, printer_state_, gcode_viewer_);
-        exclude_manager_->init();
-        spdlog::debug("[{}]   ✓ Created and initialized exclude object manager", get_name());
+        if (exclude_manager_) {
+            exclude_manager_->set_gcode_viewer(gcode_viewer_);
+        } else {
+            exclude_manager_ = std::make_unique<helix::ui::PrintExcludeObjectManager>(
+                api_, printer_state_, gcode_viewer_);
+            exclude_manager_->init();
+            spdlog::debug("[{}]   ✓ Created and initialized exclude object manager", get_name());
+        }
 
         // The strip is a flex sibling BELOW the preview here, so this measures no
         // overlap and the render stays centred. Wired anyway so a layout change
@@ -1116,6 +1122,8 @@ lv_obj_t* PrintStatusPanel::create(lv_obj_t* parent) {
                 panel->show_gcode_viewer(false);
                 panel->lifecycle_.set_gcode_loaded(false);
                 panel->preview_.forget_gcode();
+                // The home tile drops back to the thumbnail in the same turn.
+                helix::ui::ActivePrintRender::instance().refresh();
             },
             this);
     } else {
@@ -1339,8 +1347,11 @@ void PrintStatusPanel::on_deactivating(DeactivateReason reason) {
     spdlog::debug("[{}] on_deactivating()", get_name());
     sync_inline_tune();
 
-    // The panel is no longer visible: drop the queued G-code load
-    preview_.cancel_pending_load();
+    // The panel is no longer visible: drop the queued G-code load, unless its
+    // 2D render feeds the home tile while hidden.
+    if (!preview_.load_while_hidden()) {
+        preview_.cancel_pending_load();
+    }
 
     // Note: bar animation cancellation is handled by lv_bar_destructor()
     // when widgets are deleted. Manual lv_anim_delete(bar_ptr) uses the wrong
@@ -1399,7 +1410,11 @@ void PrintStatusPanel::on_ui_destroyed() {
     uninstall_root_delete_hook(delete_hook_root_, on_root_deleted, this);
 
     // Drops the queued and in-flight G-code load, the viewer reference and both
-    // markers, so the next open reloads everything.
+    // markers, so the next open reloads everything. A rebuilt tree adopts the
+    // parsed file instead.
+    if (rebuilding_tree()) {
+        preview_.park_for_new_tree();
+    }
     preview_.on_tree_destroyed();
 
     // Note: LVGL animations are already cancelled by lv_obj_delete() in the base
@@ -1407,11 +1422,8 @@ void PrintStatusPanel::on_ui_destroyed() {
 
     exclude_mode_.hide();
 
-    // Deinit exclude manager (holds gcode_viewer_ reference)
-    if (exclude_manager_) {
-        exclude_manager_->deinit();
-        exclude_manager_.reset();
-    }
+    // The exclude manager outlives the tree, so an exclusion in its undo window
+    // is still sent; forget_cached_widgets() below detaches it from the viewer.
 
     tiles_.on_tree_destroyed();
     more_menu_.set_action_callback(nullptr);
@@ -1690,7 +1702,11 @@ void PrintStatusPanel::show_gcode_viewer(bool show) {
         preview_.reapply_thumbnail_if_blank();
     }
 
-    apply_gcode_viewer_pause();
+    // An inactive panel's viewer was paused by on_deactivating() and stays so:
+    // a load landing while hidden must not start drawing an unseen viewer.
+    if (is_active_) {
+        apply_gcode_viewer_pause();
+    }
 
     spdlog::trace("[{}] G-code viewer mode: {} ({})", get_name(), mode,
                   mode == 0 ? "thumbnail" : (mode == 1 ? "3D" : "2D"));
@@ -1950,6 +1966,7 @@ void PrintStatusPanel::handle_reprint_button() {
 
     ui_set_button_enabled(btn_cancel_, false);
 
+    helix::usage::count(helix::usage::Action::ReprintFromStatus);
     reprint_through(print_start_controller_for(printer_state_, api_), target);
 }
 

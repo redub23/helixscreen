@@ -10,6 +10,7 @@
 #include "panel_widget_registry.h"
 #include "printer_image_regions.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "src/ui/panel_widgets/printer_image_widget.h"
 
 #include "../catch_amalgamated.hpp"
@@ -42,7 +43,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     const bool prev_animations = display.get_animations_enabled();
     display.set_animations_enabled(true);
 
-    PrinterImageWidget widget;
+    PrinterImageWidget widget("printer_image");
     auto* comp =
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "panel_widget_printer_image", nullptr));
     REQUIRE(comp);

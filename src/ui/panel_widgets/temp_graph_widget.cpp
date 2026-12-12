@@ -62,8 +62,8 @@ using namespace helix;
 
 // Construction / Destruction
 
-TempGraphWidget::TempGraphWidget(const std::string& instance_id) : instance_id_(instance_id) {
-    spdlog::debug("[TempGraphWidget] Created instance '{}'", instance_id_);
+TempGraphWidget::TempGraphWidget(const std::string& instance_id) : PanelWidget(instance_id) {
+    spdlog::debug("[TempGraphWidget] Created instance '{}'", id());
 }
 
 TempGraphWidget::~TempGraphWidget() {
@@ -77,16 +77,21 @@ TempGraphWidget::~TempGraphWidget() {
 
 // PanelWidget interface
 
-std::string TempGraphWidget::get_component_name() const {
-    return "panel_widget_temp_graph";
-}
-
 namespace {
 
 /// The config key and value that make a graph follow the active tool: the Print
 /// Status widget's nozzle choice.
 constexpr const char* kNozzleToolKey = "nozzle_tool_override";
 constexpr const char* kFollowActiveTool = "auto";
+
+/// One entry of the config's `sensors` array.
+nlohmann::json sensor_row(const std::string& name, bool enabled, uint32_t color) {
+    return helix::json_util::ObjectBuilder()
+        .add("name", name)
+        .add("enabled", enabled)
+        .add("color", static_cast<std::int64_t>(color))
+        .build();
+}
 
 bool config_follows_active_tool(const nlohmann::json& config) {
     return config.is_object() &&
@@ -135,8 +140,7 @@ void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     const bool merged = merge_discovered_extruders(config_, true);
     if (adopt_follow_default() || merged) {
         save_widget_config(config_);
-        spdlog::info("[TempGraphWidget] '{}' auto-upgraded config with discovered extruders",
-                     instance_id_);
+        spdlog::info("[TempGraphWidget] '{}' auto-upgraded config with discovered extruders", id());
     }
 
     // Seed features from the measured 800x480 two-span (colspan=2/rowspan=2)
@@ -222,7 +226,7 @@ void TempGraphWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
     lv_obj_add_style(widget_obj_, ThemeManager::instance().get_style(StyleRole::Card),
                      LV_PART_MAIN);
 
-    spdlog::debug("[TempGraphWidget] Attached '{}' (seed {}x{}px)", instance_id_, kSeedWidthPx,
+    spdlog::debug("[TempGraphWidget] Attached '{}' (seed {}x{}px)", id(), kSeedWidthPx,
                   kSeedHeightPx);
 }
 
@@ -238,15 +242,15 @@ void TempGraphWidget::detach() {
     widget_obj_ = nullptr;
     parent_screen_ = nullptr;
 
-    spdlog::debug("[TempGraphWidget] Detached '{}'", instance_id_);
+    spdlog::debug("[TempGraphWidget] Detached '{}'", id());
 }
 
 void TempGraphWidget::on_size_changed(int colspan, int rowspan, int width_px, int height_px) {
     if (controller_) {
         uint32_t features = features_for_size(width_px, height_px);
         controller_->set_features(features);
-        spdlog::debug("[TempGraphWidget] '{}' resized to {}x{} ({}x{}px), features=0x{:x}",
-                      instance_id_, colspan, rowspan, width_px, height_px, features);
+        spdlog::debug("[TempGraphWidget] '{}' resized to {}x{} ({}x{}px), features=0x{:x}", id(),
+                      colspan, rowspan, width_px, height_px, features);
     }
 }
 
@@ -294,7 +298,7 @@ void TempGraphWidget::rebuild_in_place() {
     detach();
     if (!current_widget) {
         spdlog::warn("[TempGraphWidget] '{}' rebuild: widget container gone, skipping reattach",
-                     instance_id_);
+                     id());
         return;
     }
     attach(current_widget, current_parent);
@@ -337,7 +341,7 @@ void TempGraphWidget::run_discovery_rebuild() {
     adopt_follow_default();
 
     save_widget_config(config_);
-    spdlog::info("[TempGraphWidget] '{}' rebuilding: discovery added extruders", instance_id_);
+    spdlog::info("[TempGraphWidget] '{}' rebuilding: discovery added extruders", id());
     rebuild_in_place();
 }
 
@@ -498,7 +502,7 @@ void TempGraphWidget::apply_followed_tool() {
             controller_->set_series_visible(*name, *name == followed);
         }
     }
-    spdlog::debug("[TempGraphWidget] '{}' follows {}", instance_id_, followed);
+    spdlog::debug("[TempGraphWidget] '{}' follows {}", id(), followed);
 }
 
 // Default config
@@ -517,9 +521,7 @@ void TempGraphWidget::build_default_config() {
     const auto& exts = get_printer_state().temperature_state().extruders();
     if (exts.empty()) {
         // Pre-discovery / single-extruder fallback
-        sensors.push_back({{"name", "extruder"},
-                           {"enabled", true},
-                           {"color", temp_graph_series_hex(color_idx++)}});
+        sensors.push_back(sensor_row("extruder", true, temp_graph_series_hex(color_idx++)));
     } else {
         std::vector<std::string> extruder_names;
         extruder_names.reserve(exts.size());
@@ -527,18 +529,14 @@ void TempGraphWidget::build_default_config() {
             extruder_names.push_back(name);
         std::sort(extruder_names.begin(), extruder_names.end());
         for (const auto& name : extruder_names) {
-            sensors.push_back(
-                {{"name", name}, {"enabled", true}, {"color", temp_graph_series_hex(color_idx++)}});
+            sensors.push_back(sensor_row(name, true, temp_graph_series_hex(color_idx++)));
         }
     }
-    sensors.push_back(
-        {{"name", "heater_bed"}, {"enabled", true}, {"color", temp_graph_series_hex(color_idx++)}});
+    sensors.push_back(sensor_row("heater_bed", true, temp_graph_series_hex(color_idx++)));
 
     lv_subject_t* chamber_gate = lv_xml_get_subject(nullptr, "printer_has_chamber");
     if (chamber_gate && lv_subject_get_int(chamber_gate) != 0) {
-        sensors.push_back({{"name", "chamber"},
-                           {"enabled", false},
-                           {"color", temp_graph_series_hex(color_idx++)}});
+        sensors.push_back(sensor_row("chamber", false, temp_graph_series_hex(color_idx++)));
     }
 
     auto& sensor_mgr = sensors::TemperatureSensorManager::instance();
@@ -547,11 +545,8 @@ void TempGraphWidget::build_default_config() {
         // The chamber's own objects are the "chamber" row above.
         if (!sensor.enabled || sensor.role == sensors::TemperatureSensorRole::CHAMBER)
             continue;
-        sensors.push_back({
-            {"name", sensor.klipper_name},
-            {"enabled", false},
-            {"color", temp_graph_series_hex(color_idx++)},
-        });
+        sensors.push_back(
+            sensor_row(sensor.klipper_name, false, temp_graph_series_hex(color_idx++)));
     }
 
     config_["sensors"] = sensors;
@@ -561,7 +556,7 @@ void TempGraphWidget::build_default_config() {
     default_config_built_ = true;
     adopt_follow_default();
     spdlog::debug("[TempGraphWidget] Built default config with {} sensors for '{}'", sensors.size(),
-                  instance_id_);
+                  id());
 }
 
 bool TempGraphWidget::merge_discovered_extruders(nlohmann::json& config, bool enabled) {
@@ -582,11 +577,7 @@ bool TempGraphWidget::merge_discovered_extruders(nlohmann::json& config, bool en
         if (existing.count(name))
             continue;
         const uint32_t color_hex = temp_graph_series_hex(color_idx);
-        nlohmann::json row;
-        row["name"] = name;
-        row["enabled"] = enabled;
-        row["color"] = color_hex;
-        arr.push_back(std::move(row));
+        arr.push_back(sensor_row(name, enabled, color_hex));
         ++color_idx;
         added = true;
     }
@@ -668,11 +659,8 @@ void TempGraphWidget::TempGraphConfigModal::on_ok() {
     nlohmann::json sensors = nlohmann::json::array();
     for (size_t i = 0; i < rows_.size(); ++i) {
         const auto& row = rows_[i];
-        sensors.push_back({
-            {"name", row.name},
-            {"enabled", lv_subject_get_int(s_cfg_on.at(i)) != 0},
-            {"color", series_rgb(row.color_idx)},
-        });
+        sensors.push_back(sensor_row(row.name, lv_subject_get_int(s_cfg_on.at(i)) != 0,
+                                     series_rgb(row.color_idx)));
     }
 
     nlohmann::json new_config = config_;
@@ -863,6 +851,7 @@ void TempGraphWidget::on_temp_graph_widget_clicked(lv_event_t* e) {
     if (!self || !self->parent_screen_)
         return;
 
-    spdlog::debug("[TempGraphWidget] Clicked '{}', opening overlay", self->instance_id_);
+    self->record_interaction();
+    spdlog::debug("[TempGraphWidget] Clicked '{}', opening overlay", self->id());
     get_global_temp_graph_overlay().open(TempGraphOverlay::Mode::GraphOnly, self->parent_screen_);
 }

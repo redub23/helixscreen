@@ -6,6 +6,7 @@
 #include "ui_overlay_ipv4_settings.h"
 #include "ui_panel_spoolman.h"
 #include "ui_spoolman_overlay.h"
+#include "ui_tap_audit.h"
 
 #include "app_globals.h"
 #include "bluetooth_loader.h"
@@ -69,6 +70,13 @@ void note(const char*, const char*, long) noexcept {}
 // demanded hooks here.
 void TelemetryManager::record_error(const std::string&, const std::string&, const std::string&) {}
 void TelemetryManager::notify_overlay_opened(const std::string&) {}
+void TelemetryManager::notify_top_overlay_changed(const std::string&) {}
+void TelemetryManager::notify_screen_idle(bool) {}
+void TelemetryManager::notify_modal_opened(const std::string&) {}
+void TelemetryManager::notify_overlay_closed(const std::string&, bool) {}
+void TelemetryManager::notify_modal_closed(const std::string&, bool) {}
+void TelemetryManager::notify_wizard_step(const std::string&, int) {}
+void TelemetryManager::notify_wizard_finished() {}
 void TelemetryManager::notify_connection_state_changed(int) {}
 void TelemetryManager::record_hardware_profile() {}
 
@@ -89,12 +97,14 @@ namespace helix {
 bool is_android_platform() {
     return false;
 }
-bool platform_host_power_supported() {
-    // Mirrors src/platform/platform_info.cpp (excluded from this cut): host power
-    // is available everywhere except Android. show_shutdown_dialog()'s backstop
-    // (e49f8968e) is the first kept TU to reach this — ESP32 drives the printer
-    // host's machine.shutdown/reboot over WiFi, so the answer is true here.
-    return !is_android_platform();
+bool is_sandboxed_app_platform() {
+    return false;
+}
+// src/platform/platform_info.cpp is not in this cut. The panel cannot power
+// itself (no SystemPower in the firmware), so its power dialog is printer-only:
+// machine.shutdown/reboot over WiFi.
+bool platform_screen_power_supported() {
+    return false;
 }
 } // namespace helix
 
@@ -688,10 +698,23 @@ namespace telemetry_context {
 std::atomic<int> print_state_int{-1};
 std::atomic<int> active_panel_int{-1};
 std::atomic<bool> gcode_renderer_loaded{false};
+std::atomic<int> klippy_state_int{-1};
+TimedState conn_state{-1};
+TimedState display_sleep{0};
+std::atomic<bool> screensaver_active{false};
+std::atomic<bool> awake_hold_held{false};
+std::atomic<bool> job_holding_machine{false};
+std::atomic<bool> awake_holds_lapsed{false};
+std::atomic<int> gcode_viewer_render_mode{0};
+std::atomic<uint32_t> gcode_watchdog_kicks{0};
 // NavigationManager records the top overlay for the hang reporter; the
 // firmware has no telemetry, so the record goes nowhere.
 void set_top_overlay(std::string) {}
 std::string top_overlay() {
+    return {};
+}
+void set_top_modal(std::string) {}
+std::string top_modal() {
     return {};
 }
 } // namespace telemetry_context
@@ -814,3 +837,8 @@ nlohmann::json TelemetryManager::get_queue_snapshot() const {
 std::vector<UsbGcodeFile> UsbManager::scan_for_gcode(const std::string&, int) const {
     return {};
 }
+
+// The firmware sends no telemetry, so taps are not audited.
+namespace helix::tap_audit {
+void on_pointer_sample(lv_indev_t*, bool, lv_point_t) {}
+} // namespace helix::tap_audit

@@ -20,7 +20,9 @@
 #include "core/update_queue.h"
 #include "mock/moonraker_client_mock_impl.h"
 #include "moonraker_client_mock.h"
+#include "printer_capabilities_state.h"
 #include "printer_state.h"
+#include "test_helpers/mock_client_subclass.h"
 #include "webcam_selection.h"
 
 #include <chrono>
@@ -35,7 +37,7 @@ using json = nlohmann::json;
 
 namespace {
 
-class WebcamListClient : public MoonrakerClientMock {
+class WebcamListClient : public helix::testing::MockClientSubclass {
   public:
     explicit WebcamListClient(json webcams) : webcams_(std::move(webcams)) {}
 
@@ -108,7 +110,7 @@ struct DiscoveryRun {
         get_printer_state().capabilities_state().set_webcam_available(false);
         helix::ui::UpdateQueue::instance().drain();
     }
-    WebcamListClient client;
+    helix::testing::ShutdownFirst<WebcamListClient> client;
 };
 
 } // namespace
@@ -178,6 +180,14 @@ TEST_CASE("Mock webcam spec parses into a Moonraker-shaped list", "[mock][webcam
     CHECK(cams[2].snapshot_url == "/webcam3/?action=snapshot");
     CHECK(MoonrakerClientMock::Impl::parse_mock_webcams(nullptr).empty());
     CHECK(MoonrakerClientMock::Impl::parse_mock_webcams("").empty());
+
+    auto local = MoonrakerClientMock::Impl::parse_mock_webcams(
+        "Bed:ustreamer=http://127.0.0.1:8099/stream,Nozzle");
+    REQUIRE(local.size() == 2);
+    CHECK(local[0].name == "Bed");
+    CHECK(local[0].service == "ustreamer");
+    CHECK(local[0].stream_url == "http://127.0.0.1:8099/stream");
+    CHECK(local[1].stream_url == "/webcam2/?action=stream");
 }
 
 TEST_CASE("Discovery marks an unreachable absolute snapshot URL and moves on",

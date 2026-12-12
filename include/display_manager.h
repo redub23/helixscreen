@@ -229,9 +229,7 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_first_boot_orientation;
     }
 
-    // ========================================================================
     // Display Sleep Management
-    // ========================================================================
 
     /**
      * @brief Check inactivity and trigger display sleep if timeout exceeded
@@ -253,6 +251,14 @@ class DisplayManager : public helix::ICalibrationSink {
      * input is disabled for 200ms so the wake touch doesn't trigger UI actions.
      */
     void wake_display();
+
+    /**
+     * @brief Act on Ctrl+Alt+Fn VT switch signals (#955). Main loop, every pass.
+     *
+     * A switch away wakes the panel for the console and keeps it awake until the
+     * screen comes back. A no-op on backends without VT switching.
+     */
+    void service_vt_switch();
 
     /**
      * @brief Force display ON at startup, at the saved brightness
@@ -434,9 +440,7 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_color_transform;
     }
 
-    // ========================================================================
     // Touch Calibration
-    // ========================================================================
 
     /**
      * @brief Apply touch calibration at runtime
@@ -556,9 +560,7 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     void run_rotation_probe();
 
-    // ========================================================================
     // Static Timing Functions (portable across platforms)
-    // ========================================================================
 
     /**
      * @brief Get current tick count in milliseconds
@@ -586,9 +588,7 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     void wait_for_work(uint32_t ms);
 
-    // ========================================================================
     // Window Resize Handler (Desktop/SDL)
-    // ========================================================================
 
     /**
      * @brief Callback type for resize notifications

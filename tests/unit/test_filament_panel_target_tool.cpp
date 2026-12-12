@@ -16,6 +16,7 @@
 #include "../test_helpers/modal_answer.h"
 #include "../test_helpers/scoped_shared_resource.h"
 #include "../test_helpers/zero_lane_numbering.h"
+#include "ams_backend_mock.h"
 #include "ams_state.h"
 #include "app_globals.h"
 #include "core/update_queue.h"
@@ -26,7 +27,9 @@
 #include "moonraker_client_mock.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "safety_settings_manager.h"
+#include "standard_macros.h"
 #include "target_tool.h"
 #include "target_tool_selection.h"
 #include "temperature_controller.h"
@@ -440,4 +443,197 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     REQUIRE(lv_obj_is_hidden(pickup));
 
     CHECK(with_park == with_pickup);
+}
+
+namespace {
+
+/// A filament system that feeds nothing itself (a tool changer without a
+/// firmware feed command), or one that owns the load when `owns_load` is set.
+/// It mounts a tool the way the tool changer backend does: a Tn to Klipper.
+class ToolChangerLikeBackend : public helix::AmsBackendMock {
+  public:
+    explicit ToolChangerLikeBackend(IMoonrakerAPI& api) : helix::AmsBackendMock(3), api_(api) {}
+    bool owns_load = false;
+    int load_calls = 0;
+    int change_tool_calls = 0;
+    [[nodiscard]] bool requires_slot_selection_for_load() const override {
+        return owns_load;
+    }
+    [[nodiscard]] bool needs_unload_before_load(const helix::AmsSystemInfo&, int) const override {
+        return false;
+    }
+    helix::AmsError load_filament(int) override {
+        ++load_calls;
+        return helix::AmsErrorHelper::success();
+    }
+    helix::AmsError change_tool(int tool) override {
+        ++change_tool_calls;
+        api_.execute_gcode("T" + std::to_string(tool), nullptr, nullptr);
+        return helix::AmsErrorHelper::success();
+    }
+
+  private:
+    IMoonrakerAPI& api_;
+};
+
+/// Installs the backend for one case and clears the user's macro choice after.
+struct FilamentSystem {
+    ToolChangerLikeBackend* backend = nullptr;
+    explicit FilamentSystem(TargetToolHarness& h) {
+        auto owned = std::make_unique<ToolChangerLikeBackend>(h.api);
+        backend = owned.get();
+        helix::AmsState::instance().set_backend(std::move(owned));
+    }
+    ~FilamentSystem() {
+        StandardMacros::instance().set_macro(StandardMacroSlot::LoadFilament, "");
+        StandardMacros::instance().set_macro(StandardMacroSlot::UnloadFilament, "");
+    }
+};
+
+/// Index of the first sent line containing @p needle, or -1.
+int sent_index(const TargetToolHarness& h, const std::string& needle) {
+    const auto& hist = h.client.gcode_script_history();
+    for (size_t i = 0; i < hist.size(); ++i) {
+        if (hist[i].find(needle) != std::string::npos) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+/// A macro the printer does not describe opens the Run Macro prompt; run it.
+void run_macro_prompt(TargetToolHarness& h) {
+    REQUIRE(ModalStack::instance().top_dialog() != nullptr);
+    helix::test::answer_top_modal("btn_primary");
+    settle(h, 200);
+}
+
+} // namespace
+
+// The user's Load or Unload macro takes no tool argument: it feeds whichever head
+// is mounted, so the chosen tool goes on first even though a backend exists.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Filament panel: a user's load or unload macro runs on the chosen tool",
+                 "[filament][target_tool]") {
+    TargetToolHarness h(*this);
+    ConfirmSetting confirm(false);
+    FilamentSystem fs(h);
+    h.state.update_from_status(
+        {{"extruder1", {{"temperature", 220.0}}}, {"extruder2", {{"temperature", 220.0}}}});
+    settle(h);
+
+    SECTION("Load") {
+        StandardMacros::instance().set_macro(StandardMacroSlot::LoadFilament, "MY_LOAD");
+        h.choose(2);
+        h.client.clear_gcode_script_history();
+        TA::handle_load_button(*h.panel);
+        settle(h);
+        REQUIRE(h.sent_line("T2"));
+        CHECK_FALSE(h.sent("MY_LOAD"));
+        h.mount(2);
+        settle(h, 200);
+        run_macro_prompt(h);
+        REQUIRE(sent_index(h, "MY_LOAD") >= 0);
+        CHECK(sent_index(h, "T2") < sent_index(h, "MY_LOAD"));
+    }
+    SECTION("Unload") {
+        StandardMacros::instance().set_macro(StandardMacroSlot::UnloadFilament, "MY_UNLOAD");
+        h.choose(2);
+        h.client.clear_gcode_script_history();
+        TA::handle_unload_button(*h.panel, 2);
+        settle(h);
+        REQUIRE(h.sent_line("T2"));
+        CHECK_FALSE(h.sent("MY_UNLOAD"));
+        h.mount(2);
+        settle(h, 200);
+        run_macro_prompt(h);
+        REQUIRE(sent_index(h, "MY_UNLOAD") >= 0);
+        CHECK(sent_index(h, "T2") < sent_index(h, "MY_UNLOAD"));
+    }
+    SECTION("the chosen tool already mounted: no tool change") {
+        StandardMacros::instance().set_macro(StandardMacroSlot::LoadFilament, "MY_LOAD");
+        h.client.clear_gcode_script_history();
+        TA::handle_load_button(*h.panel);
+        settle(h, 200);
+        run_macro_prompt(h);
+        CHECK(h.sent("MY_LOAD"));
+        CHECK_FALSE(h.sent_line("T1"));
+    }
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Filament panel: a backend-owned load mounts nothing from the panel",
+                 "[filament][target_tool]") {
+    TargetToolHarness h(*this);
+    ConfirmSetting confirm(false);
+    FilamentSystem fs(h);
+    fs.backend->owns_load = true;
+    h.state.update_from_status({{"extruder2", {{"temperature", 220.0}}}});
+    settle(h);
+    h.choose(2);
+    h.client.clear_gcode_script_history();
+    TA::handle_load_button(*h.panel);
+    settle(h, 200);
+    CHECK(fs.backend->load_calls == 1);
+    CHECK(fs.backend->change_tool_calls == 0);
+}
+
+namespace {
+
+int count_sent(const TargetToolHarness& h, const std::string& needle) {
+    const auto& hist = h.client.gcode_script_history();
+    return static_cast<int>(std::count_if(hist.begin(), hist.end(), [&](const std::string& l) {
+        return l.find(needle) != std::string::npos;
+    }));
+}
+
+} // namespace
+
+// A tap while a pickup is on its way withdraws the step waiting on it, even
+// before the change is accepted; it never asks for the tool again.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Filament panel: a second tap while the tool is on its way changes tool once",
+                 "[filament][target_tool]") {
+    TargetToolHarness h(*this);
+    ConfirmSetting confirm(false);
+    FilamentSystem fs(h);
+    h.state.update_from_status({{"extruder2", {{"temperature", 220.0}}}});
+    settle(h);
+    StandardMacros::instance().set_macro(StandardMacroSlot::LoadFilament, "MY_LOAD");
+    h.choose(2);
+    h.client.clear_gcode_script_history();
+
+    SECTION("Load tapped again before the change is accepted") {
+        TA::handle_load_button(*h.panel);
+        TA::handle_load_button(*h.panel);
+        settle(h);
+        h.mount(2);
+        settle(h, 200);
+        CHECK(count_sent(h, "T2") == 1);
+        CHECK_FALSE(h.sent("MY_LOAD"));
+        CHECK(ModalStack::instance().top_dialog() == nullptr);
+    }
+    SECTION("Pick up tapped twice") {
+        TA::handle_target_tool_action(*h.panel);
+        TA::handle_target_tool_action(*h.panel);
+        settle(h);
+        CHECK(count_sent(h, "T2") == 1);
+    }
+}
+
+// No macro and a backend that does not feed: the raw fallback extrudes from
+// whichever head is mounted, so it waits for the chosen one too.
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Filament panel: the raw load fallback on a filament system picks the target up",
+                 "[filament][target_tool]") {
+    TargetToolHarness h(*this);
+    ConfirmSetting confirm(false);
+    FilamentSystem fs(h);
+    REQUIRE(StandardMacros::instance().get(StandardMacroSlot::LoadFilament).is_empty());
+    h.choose(2);
+    h.client.clear_gcode_script_history();
+    TA::handle_load_button(*h.panel);
+    settle(h);
+    CHECK(h.sent_line("T2"));
+    CHECK(fs.backend->load_calls == 0);
 }

@@ -20,6 +20,8 @@
 #include "../test_helpers/sample_checks.h"
 #include "core/update_queue.h"
 #include "print_lifecycle_state.h"
+#include "print_start_phase.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include "../catch_amalgamated.hpp"
@@ -383,6 +385,8 @@ constexpr GuardedFile kGuardedFiles[] = {
     {"ui_xml/guided_load_modal.xml", 2},
     {"ui_xml/header_bar.xml", 1},
     {"ui_xml/pa_nonlinear_overlay.xml", 1},
+    // Start only: the back-off controls act during the coach's own print.
+    {"ui_xml/first_layer_coach_overlay.xml", 1},
     {"ui_xml/pa_tuning_overlay.xml", 1},
     {"ui_xml/plr_wizard_overlay.xml", 3},
     {"ui_xml/motion_panel.xml", 8},
@@ -501,6 +505,8 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/context_menu_backdrop.xml",
     "ui_xml/components/context_menu_card.xml",
     "ui_xml/components/custom_color_swatch.xml",
+    "ui_xml/components/dashboard_row.xml",
+    "ui_xml/components/dashboard_tile.xml",
     "ui_xml/components/dialog_frame.xml",
     "ui_xml/components/exclude_object_map.xml",
     "ui_xml/components/exclude_object_rect.xml",
@@ -562,6 +568,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/panel_widget_filament.xml",
     "ui_xml/components/panel_widget_filament_buffer.xml",
     "ui_xml/components/panel_widget_filament_ops.xml",
+    "ui_xml/components/panel_widget_files.xml",
     "ui_xml/components/panel_widget_firmware_restart.xml",
     "ui_xml/components/panel_widget_gcode_console.xml",
     "ui_xml/components/panel_widget_host_health.xml",
@@ -578,6 +585,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/panel_widget_print_stats.xml",
     "ui_xml/components/panel_widget_print_status.xml",
     "ui_xml/components/panel_widget_printer_image.xml",
+    "ui_xml/components/panel_widget_printer_state.xml",
     "ui_xml/components/panel_widget_shutdown.xml",
     "ui_xml/components/panel_widget_speed_flow.xml",
     "ui_xml/components/panel_widget_temp_graph.xml",
@@ -595,8 +603,6 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/preview_stack.xml",
     "ui_xml/components/print_gate_choice_modal.xml",
     "ui_xml/components/print_status_actions.xml",
-    "ui_xml/components/print_status_detailed_active.xml",
-    "ui_xml/components/print_status_detailed_idle.xml",
     "ui_xml/components/print_status_job_stats.xml",
     "ui_xml/components/print_status_preview_card.xml",
     "ui_xml/components/print_status_printer_tile.xml",
@@ -605,7 +611,6 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/print_status_up_next.xml",
     "ui_xml/components/printer_switch_row.xml",
     "ui_xml/components/printer_type_row.xml",
-    "ui_xml/components/progress_bar.xml",
     "ui_xml/components/progress_bar_estimate.xml",
     "ui_xml/components/spaghetti_detection_modal.xml",
     "ui_xml/components/speed_flow_part.xml",
@@ -721,10 +726,10 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/print_file_detail.xml",
     "ui_xml/print_file_list_row.xml",
     "ui_xml/print_select_panel.xml",
-    "ui_xml/print_status_configure_picker.xml",
     "ui_xml/print_status_more_menu.xml",
     "ui_xml/print_status_panel.xml",
     "ui_xml/print_tune_panel.xml",
+    "ui_xml/printer_dashboard_overlay.xml",
     "ui_xml/printer_image_list_item.xml",
     "ui_xml/printer_image_overlay.xml",
     "ui_xml/printer_image_tagger_overlay.xml",

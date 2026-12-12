@@ -396,6 +396,7 @@ exit 1
 """
 BASELINE_RECORD = Path("build/mutate-baseline-secs.json")
 WHOLE_KEY = "catch2 shards=1 ~[.]~[slow]"
+KEPT_SECS = 600   # longer than any --max-minutes these tests give
 
 
 def test_a_baseline_the_cap_cut_off_is_not_started_again_when_it_cannot_fit(tmp_path):
@@ -404,13 +405,15 @@ def test_a_baseline_the_cap_cut_off_is_not_started_again_when_it_cannot_fit(tmp_
     first = _mutate(work, "--base", "main", "--max-minutes", "0.05")
     assert first.returncode == 3, first.stdout
     assert "during the baseline" in first.stdout
-    kept = json.loads((work / BASELINE_RECORD).read_text())[WHOLE_KEY]["secs"]
-    assert kept >= 2, kept
+    record = json.loads((work / BASELINE_RECORD).read_text())
+    assert record[WHOLE_KEY]["secs"] > 0, record
+    # The kept time is however far the cut-off run got, which depends on host load.
+    # Fix it at a time no later cap can contain, so the rest does not.
+    record[WHOLE_KEY]["secs"] = KEPT_SECS
+    (work / BASELINE_RECORD).write_text(json.dumps(record))
     (work / ".mutant-suite-starts").unlink()
-    t0 = time.monotonic()
     again = _mutate(work, "--base", "main", "--max-minutes", "0.04")
     assert again.returncode == 3, again.stdout
-    assert time.monotonic() - t0 < 10, "a baseline known not to fit was started"
     assert not (work / ".mutant-suite-starts").exists(), again.stdout
     assert "baseline not started: the catch2 baseline for '~[.]~[slow]' took" in again.stdout
     assert "UNEXAMINED    src/feature.cpp:1" in again.stdout
@@ -420,7 +423,7 @@ def test_a_baseline_the_cap_cut_off_is_not_started_again_when_it_cannot_fit(tmp_
     roomy = _mutate(work, "--base", "main", "--no-record")
     assert roomy.returncode == 0, roomy.stdout
     entry = json.loads((work / BASELINE_RECORD).read_text())[WHOLE_KEY]
-    assert entry["secs"] < kept and not entry["refused"], entry
+    assert entry["secs"] < KEPT_SECS and not entry["refused"], entry
 
 
 def _seed_baseline(work, key=WHOLE_KEY, secs=99999):
@@ -2772,12 +2775,15 @@ def test_auto_filter_adds_the_cases_elsewhere_of_a_tag_its_files_own():
 
 
 def test_printer_print_state_reaches_every_remap_restart_case():
-    # The session-wiring and retarget cases reach printer_print_state.cpp only
-    # through the PrinterState facade every test includes.
+    # The session-wiring case reaches printer_print_state.cpp only through the
+    # PrinterState facade. Whatever filter judges the file's mutants runs it:
+    # the whole --tests when too many test files name the file for a filter of
+    # its own, else a filter carrying its [remap-restart] tag.
     path = "src/printer/printer_print_state.cpp"
-    filt = md.auto_tests_filter(path, md._test_sources(REPO_ROOT),
-                                source_text=(REPO_ROOT / path).read_text())
-    assert "[remap-restart]~[.]~[slow]" in filt, filt
+    whole = "~[.]~[slow]"
+    filt, why = md.filter_for(path, [], True, md._test_sources(REPO_ROOT), whole,
+                              source_text=(REPO_ROOT / path).read_text())
+    assert (filt, why) == (whole, "--tests") or "[remap-restart]~[.]~[slow]" in filt, filt
 
 
 # ---------------------------------------------------------------------------
@@ -2869,10 +2875,29 @@ def test_a_filter_that_keeps_slow_cases_asks_nothing_more(tmp_path):
     assert "[slow]" not in r.stdout
 
 
-def test_a_slow_companion_matching_no_case_is_named_and_changes_no_verdict(tmp_path):
+def test_a_slow_companion_matching_no_case_asks_nothing_and_changes_no_verdict(tmp_path):
+    # The filter's files hold no [slow] case: no failure to report.
     work = _slow_blind_fixture(tmp_path, listing="0")
     r = _mutate(work, "--no-record")
     assert r.returncode == 1, r.stdout
-    assert "[slow] cases not judged" in r.stdout, r.stdout
-    assert "matches no test case" in r.stdout, r.stdout
+    assert "[slow] cases not judged" not in r.stdout, r.stdout
+    assert "matches no test case" not in r.stdout, r.stdout
     assert re.search(r"SURVIVED\s+src/feature\.cpp:1", r.stdout), r.stdout
+
+
+@linux_only
+def test_a_pool_slow_companion_matching_no_case_is_no_failure(tmp_path):
+    work, base = _two_hunk_fixture(tmp_path, FAST_MAKEFILE)
+    suite = work / "build" / "bin" / "helix-tests"
+    suite.write_text(SLOW_BLIND_SUITE.replace("{listing}", "0"))
+    r = _pool(work, "--base", base, "--no-record")
+    assert "FAIL for" not in r.stdout, r.stdout
+    assert "matches no test case" not in r.stdout, r.stdout
+    assert len(re.findall(r"SURVIVED\s+src/\w+\.cpp:1", r.stdout)) == 2, r.stdout
+
+
+def test_a_filter_asked_for_that_matches_no_case_is_still_refused(tmp_path):
+    work = _slow_blind_fixture(tmp_path, listing="0")
+    r = _mutate(work, "--no-record", "--tests", "[slow]")
+    assert r.returncode != 0, r.stdout
+    assert "matches no test case" in r.stdout, r.stdout

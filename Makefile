@@ -374,6 +374,21 @@ FLAGS_STAMP := $(OBJ_DIR)/.build-flags
 # incremental tree never does. mk/rules.mk fills in the flag text below.
 $(shell mkdir -p $(OBJ_DIR); [ -e $(FLAGS_STAMP) ] || : > $(FLAGS_STAMP))
 
+# $(eval $(call write_flags_stamp,STAMP,TEXT_VAR)): rewrite STAMP with the value
+# of TEXT_VAR when it differs, so objects naming STAMP rebuild on a flag change.
+# The dry-run, concurrency and creation rules are explained at $(FLAGS_STAMP) in
+# mk/rules.mk.
+define write_flags_stamp
+$$(shell mkdir -p $$(dir $(1)); [ -e $(1) ] || : > $(1))
+ifeq ($$(findstring n,$$(firstword -$$(MAKEFLAGS)))$$(findstring q,$$(firstword -$$(MAKEFLAGS))),)
+FLAGS_STAMP_TMP := $(1).new.$$(shell echo $$$$PPID)
+$$(file >$$(FLAGS_STAMP_TMP),$$($(2)))
+$$(shell cmp -s $$(FLAGS_STAMP_TMP) $(1) || mv -f $$(FLAGS_STAMP_TMP) $(1); rm -f $$(FLAGS_STAMP_TMP))
+else ifneq ($$(file <$(1)),$$($(2)))
+.PHONY: $(1)
+endif
+endef
+
 # LVGL
 LVGL_DIR := lib/lvgl
 # LVGL config discovery. Defined here (not further down) so it can travel inside
@@ -1508,6 +1523,15 @@ $(GIT_HASH_H): force-git-hash
 # written. OBJ_DIR follows the sanitizer variants, so this covers those too.
 $(OBJ_DIR)/core/helix_version.o: $(GIT_HASH_H)
 
+# Generated list of the static name="..." attributes in ui_xml, which tap
+# telemetry accepts as control names. Rewritten only when the list changes.
+XML_NAMES_INC := $(BUILD_DIR)/generated/xml_static_names.inc
+
+$(XML_NAMES_INC): $(shell find ui_xml -name '*.xml' 2>/dev/null) scripts/gen-xml-names.sh
+	$(Q)BUILD_DIR=$(BUILD_DIR) ./scripts/gen-xml-names.sh
+
+$(OBJ_DIR)/ui/ui_tap_audit.o: $(XML_NAMES_INC)
+
 # Refresh CONTRIBUTORS.txt from git history (respects .mailmap).
 # Unions primary authors (%aN) with Co-authored-by trailer names so pair- and
 # co-authored work is credited too. Run before release to pick up new
@@ -1637,7 +1661,7 @@ $(foreach f,$(filter $(TEST_DIR)/%,$(F)),$(eval print-compile-command/$(f).pcc: 
 # generated headers under $(BUILD_DIR)/generated. A syntax-only check of a tree
 # that was never built makes this and nothing else.
 .PHONY: compile-prereqs
-compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) $(PATCH_MARKER_STAMP) $(CONTRIBUTORS_H) $(GIT_HASH_H)
+compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) $(PATCH_MARKER_STAMP) $(CONTRIBUTORS_H) $(GIT_HASH_H) $(XML_NAMES_INC)
 
 # =============================================================================
 # Install target — stages binary + assets under $(DESTDIR)/opt/helixscreen/
@@ -1649,7 +1673,7 @@ compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(
 # Layout:
 #   $(DESTDIR)/opt/helixscreen/
 #     bin/          helix-screen, helix-splash, helix-watchdog, libhelix-bluetooth.so (if built)
-#     ui_xml/       runtime XML layouts (components, panels, translations)
+#     ui_xml/       runtime XML layouts (components, panels) and compact translation packs
 #     assets/
 #       fonts/      (only tiers enabled for this platform)
 #       images/     LVGL bitmaps, SVGs
@@ -1661,7 +1685,7 @@ compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(
 # create /data/helixscreen/{config,cache,log}/ on first boot.
 # =============================================================================
 .PHONY: install
-install:
+install: translation-packs
 	@if [ -z "$(DESTDIR)" ]; then \
 		echo "$(RED)error: DESTDIR is required (e.g. make install DESTDIR=/tmp/staging)$(RESET)" >&2; \
 		exit 1; \
@@ -1694,6 +1718,8 @@ install:
 	@find "$(DESTDIR)/opt/helixscreen/ui_xml" \
 		\( -name '*.c' -o -name '*.h' -o -name 'CMakeLists.txt' -o -name '*.cmake' \) \
 		-type f -delete
+	@# The app reads the compact translation packs; the XML they come from stays behind.
+	@python3 scripts/compact_translation_pack.py ship ui_xml/translations "$(DESTDIR)/opt/helixscreen/ui_xml/translations"
 	@echo "  → ui_xml/"
 	@# assets: fonts, images, sounds, config, plus root-level runtime files
 	@install -d "$(DESTDIR)/opt/helixscreen/assets"

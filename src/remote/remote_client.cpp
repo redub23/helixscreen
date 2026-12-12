@@ -96,8 +96,9 @@ static const HelpEntry HELP[] = {
     {nullptr, "wake", "Reset idle timer / dismiss the screensaver", nullptr},
     {nullptr, "screensaver <name|off>", "Preview a screensaver by name, as Test Screensaver does",
      "toasters, starfield, pipes, bounce, fireworks, logo, maze,\n"
-     "hyperspace, flipclock, fireflies, aqua, highfly, nixie; a saver\n"
-     "too heavy for the board runs its fallback. `off` is wake"},
+     "hyperspace, flipclock, fireflies, aqua, highfly, nixie, analog,\n"
+     "eyes; a saver too heavy for the board runs its fallback. `off` is\n"
+     "wake"},
     {nullptr, "demo <name>", "Show a sample-data overlay unreachable in mock mode",
      "preflight-check, runout-modal, lock-screen, print-status,\n"
      "print-live, print-tune, ams, camera"},
@@ -157,6 +158,8 @@ static const HelpEntry HELP[] = {
     {nullptr, "release [x y]", "Lift it, at x,y if given, else where it is",
      "e.g. long-press: press 100 300; sleep 0.6; release"},
     {nullptr, "tap <x> <y>", "Press and release at x,y (also: click <x> <y>)", nullptr},
+    {nullptr, "key <name>...", "Press keys as a TV remote does: up down left right ok back",
+     "also backspace, tab, shift-tab. Prints the focused widget after"},
 
     {"Diagnostics & lifecycle", "wait_idle [--timeout N]",
      "Block until UpdateQueue and HttpExecutor are both quiet",
@@ -668,6 +671,13 @@ static nlohmann::json build_request_from_tokens(const std::vector<std::string>& 
         }
         return build_request("pointer_tap", {{"x", std::atoi(tokens[1].c_str())},
                                              {"y", std::atoi(tokens[2].c_str())}});
+    } else if (cmd == "key") {
+        if (tokens.size() < 2) {
+            fprintf(stderr, "Error: key requires at least one key name\n");
+            return {};
+        }
+        return build_request(
+            "key", {{"keys", std::vector<std::string>(tokens.begin() + 1, tokens.end())}});
     } else if (cmd == "overflow") {
         return build_request("overflow", tokens.size() >= 2 ? target_param(tokens[1])
                                                             : nlohmann::json::object());
@@ -890,6 +900,7 @@ static const char* kReplCommands[] = {"ping",
                                       "set_value",
                                       "focus",
                                       "tap",
+                                      "key",
                                       "overflow",
                                       "home",
                                       "press",

@@ -76,10 +76,37 @@ extern "C" int helix_render_logical_size(int native, float scale) {
 extern "C" float helix_render_scale_for_density(int native_w, float ddpi) {
     const float minimum = minimum_scale_for(ddpi);
     for (float s : kCandidates) {
-        if (s >= minimum && helix_render_logical_size(native_w, s) < kLogicalWidthMax)
+        if (s >= minimum && helix_render_logical_size(native_w, s) <= kLogicalWidthMax)
             return s;
     }
     return kCandidates[sizeof(kCandidates) / sizeof(kCandidates[0]) - 1];
+}
+
+extern "C" helix_render_placement_t
+helix_render_safe_placement(int native_w, int native_h, helix_render_insets_t insets, float hdpi) {
+    helix_render_placement_t p{};
+    p.scale = helix_render_scale_for_density(native_w > native_h ? native_w : native_h, hdpi);
+    int safe_w = native_w - insets.left - insets.right;
+    int safe_h = native_h - insets.top - insets.bottom;
+    if (safe_w <= 0 || safe_h <= 0) {
+        insets = {};
+        safe_w = native_w;
+        safe_h = native_h;
+    }
+    // Rounded down on both sides of the scale, so the canvas never outgrows the safe area.
+    p.logical_w = static_cast<int32_t>(static_cast<float>(safe_w) / p.scale);
+    p.logical_h = static_cast<int32_t>(static_cast<float>(safe_h) / p.scale);
+    p.w = static_cast<int32_t>(static_cast<float>(p.logical_w) * p.scale);
+    p.h = static_cast<int32_t>(static_cast<float>(p.logical_h) * p.scale);
+    p.x = insets.left + (safe_w - p.w) / 2;
+    p.y = insets.top + (safe_h - p.h) / 2;
+    return p;
+}
+
+float helix::android_layout_scale(int native_w, int native_h, float ddpi) {
+    if (native_w <= 0 || native_h <= 0)
+        return 1.0f;
+    return helix_render_scale_for_density(native_w > native_h ? native_w : native_h, ddpi);
 }
 
 int32_t helix::render_native_to_logical(int32_t native, int32_t native_len, int32_t logical_len) {

@@ -19,6 +19,7 @@
 #include "json_utils.h"
 #include "moonraker_error.h"
 #include "print_lifecycle_state.h"
+#include "print_start_phase.h"
 #include "printer_state.h" // For enum definitions
 #include "state/subject_macros.h"
 
@@ -422,6 +423,7 @@ void PrinterPrintState::reset_for_new_print() {
     // DON'T clear estimated_print_time_ - it belongs to the file, not the session
     // Reset the estimator so it seeds from the first real measurement
     eta_estimator_.reset();
+    eta_prep_end_ = {};
     refresh_layer_pause();
     spdlog::trace("[PrinterPrintState] Reset print progress for new print (slicer_est={}s)",
                   estimated_print_time_);
@@ -471,6 +473,7 @@ void PrinterPrintState::clear_print_exception() {
     print_exception_code_ = -1;
     print_exception_message_.clear();
     print_exception_reason_.clear();
+    print_exception_json_.clear();
     print_exception_runout_lane_ = -1;
     if (lv_subject_get_int(&print_exception_) != -1) {
         lv_subject_set_int(&print_exception_, -1);
@@ -1157,6 +1160,17 @@ void PrinterPrintState::publish_lifecycle_state() {
     const int holds = job_holds_machine(static_cast<PrintState>(derived)) ? 1 : 0;
     lv_subject_set_int(&job_holds_machine_, holds);
     publish_machine_motion_blocked();
+
+    // print_duration starts at the first extrusion, so a PRINT_START that
+    // extrudes and then keeps preparing has put time on it that the rate must
+    // leave out.
+    if (current == static_cast<int>(PrintState::Preparing) &&
+        derived == static_cast<int>(PrintState::Printing)) {
+        eta_prep_end_.clock_s = lv_subject_get_int(&print_duration_);
+        eta_prep_end_.file_fraction = file_progress_fraction_;
+        spdlog::debug("[PrinterPrintState] Preparation ended at print_duration={}s, file {:.4f}",
+                      eta_prep_end_.clock_s, eta_prep_end_.file_fraction);
+    }
 
     if (current != derived) {
         // Previous first, so an observer of the current value already sees a

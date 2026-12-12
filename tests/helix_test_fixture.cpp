@@ -5,6 +5,7 @@
 
 #include "ui_ams_edit_overlay.h"
 #include "ui_ams_lane_pull_out_modal.h"
+#include "ui_ams_sidebar.h"
 #include "ui_animations_pref.h"
 #include "ui_insert_notice.h"
 #include "ui_modal.h"
@@ -25,6 +26,7 @@
 #include "config.h"
 #include "core/http_executor.h"
 #include "core/observer_guard.h"
+#include "core/static_subject_registry.h"
 #include "core/temp_unit_subject.h"
 #include "core/temperature_units.h"
 #include "core/update_queue.h"
@@ -34,6 +36,7 @@
 #include "filament_database.h"
 #include "filament_slot_override_store.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "hv/hlog.h"
 #include "lane_source_store.h"
 #include "led/led_controller.h"
 #include "logging_init.h"
@@ -45,6 +48,7 @@
 #include "post_op_cooldown_manager.h"
 #include "printer_discovery.h"
 #include "printer_image_manager.h"
+#include "printer_print_state.h"
 #include "region_defaults.h"
 #include "rpc_error_correlation.h"
 #include "runtime_config.h"
@@ -129,6 +133,21 @@ struct ForceDummyVideoDriver {
     }
 };
 const ForceDummyVideoDriver g_force_dummy_video_driver;
+
+// Create libhv's default logger before main(), while this is the only thread.
+// libhv creates it lazily, with no lock, on its first log call
+// (hv_default_logger() in lib/libhv/base/hlog.c), and every hloop_new() logs.
+// A fixture that starts a libhv server (whose loop thread builds an event loop)
+// and then an event loop of its own on the main thread, as the first libhv user
+// in the process, sends both threads into that first call at once: both may
+// create a logger, and both run logger_create()'s timezone setup (tzset(),
+// gmtime()'s shared buffer, the static gmtoff) together (ThreadSanitizer, #2177). The app creates
+// it in logging::init_early().
+struct CreateLibhvLogger {
+    CreateLibhvLogger() : logger(hv_default_logger()) {}
+    logger_t* logger;
+};
+const CreateLibhvLogger g_create_libhv_logger;
 
 namespace fs = std::filesystem;
 
@@ -226,6 +245,10 @@ void restore_default_logger() {
 
 namespace helix::test {
 
+logger_s* libhv_logger_created_before_main() {
+    return g_create_libhv_logger.logger;
+}
+
 const std::string& config_sandbox_dir() {
     return g_config_sandbox.dir;
 }
@@ -258,6 +281,7 @@ void reset_config_singleton() {
     helix::ConfigTestAccess::data(*cfg) = nlohmann::json::object();
     helix::ConfigTestAccess::active_printer_id(*cfg).clear();
     helix::ConfigTestAccess::read_only_mode(*cfg) = false;
+    cfg->set_writes_shared_backups(true);
 
     // Drop any file a previous test's save() left behind, so a test that
     // re-init()s the singleton at this path sees a fresh install.
@@ -305,10 +329,13 @@ bool same_theme(const helix::ThemeData& a, const helix::ThemeData& b) {
     const auto& pb = b.properties;
     return a.name == b.name && a.filename == b.filename &&
            std::tie(pa.border_radius_size, pa.border_width, pa.border_opacity, pa.shadow_intensity,
-                    pa.shadow_opa, pa.shadow_offset_y, pa.handle_style, pa.handle_color) ==
+                    pa.shadow_opa, pa.shadow_offset_y, pa.handle_style, pa.handle_color,
+                    pa.widget_spacing, pa.card_style, pa.button_style, pa.progress_style,
+                    pa.button_radius_size) ==
                std::tie(pb.border_radius_size, pb.border_width, pb.border_opacity,
                         pb.shadow_intensity, pb.shadow_opa, pb.shadow_offset_y, pb.handle_style,
-                        pb.handle_color);
+                        pb.handle_color, pb.widget_spacing, pb.card_style, pb.button_style,
+                        pb.progress_style, pb.button_radius_size);
 }
 
 // Every field a theme sets. glass and dark are the manager's own flags,
@@ -327,9 +354,11 @@ bool same_palette(const ThemePalette& a, const ThemePalette& b) {
         }
     }
     return std::tie(a.border_radius, a.button_radius, a.border_width, a.border_opacity,
-                    a.shadow_width, a.shadow_opa, a.shadow_offset_y) ==
-           std::tie(b.border_radius, b.button_radius, b.border_width, b.border_opacity,
-                    b.shadow_width, b.shadow_opa, b.shadow_offset_y);
+                    a.shadow_width, a.shadow_opa, a.shadow_offset_y, a.button_style,
+                    a.progress_style) == std::tie(b.border_radius, b.button_radius, b.border_width,
+                                                  b.border_opacity, b.shadow_width, b.shadow_opa,
+                                                  b.shadow_offset_y, b.button_style,
+                                                  b.progress_style);
 }
 
 } // namespace
@@ -598,7 +627,9 @@ void HelixTestFixture::reset_all(bool case_start) {
     // use. The first case start brings it up on the sandbox directory helix-tests
     // pins, so a case that points HELIX_CACHE_DIR at a directory of its own and
     // reaches the cache first cannot leave it writing into a path gone after it.
-    (void)get_thumbnail_cache();
+    // Its renders are keyed by file name and judged fresh to the second, so one
+    // left by an earlier case would stand in for this case's file of the same name.
+    get_thumbnail_cache().clear_cache();
     // The heating rates are process-wide and price every pre-print phase and
     // its fallback timeout, so a rate one test set would stretch or shorten
     // the next test's deadlines.
@@ -853,6 +884,15 @@ void HelixTestFixture::reset_all(bool case_start) {
     // dozens of tests in a fast suite. A record left by an error-routing test
     // would silence AmsErrorBridge's fallback toast in an unrelated later one.
     helix::fault_surface_correlation::clear_for_test();
+
+    // The app arms the language refresh once per session. Left armed by one case,
+    // a lane-numbering default a later case's backend sets re-syncs AmsState from
+    // that backend mid-test, overwriting an action the case set by hand.
+    StaticSubjectRegistry::instance().deinit_one("LanguageRefresh");
+
+    // A sidebar load left waiting on a busy filament system by one case must not
+    // dispatch into the next case's backend.
+    helix::ui::drop_busy_load_wait();
 
     // rpc_error_correlation records expire on wall clock too: a caller-handled
     // message left by one test suppresses the same message's router toast in

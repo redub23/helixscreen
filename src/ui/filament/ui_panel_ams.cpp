@@ -5,6 +5,7 @@
 
 #include "ui_ams_detail.h"
 #include "ui_ams_device_operations_overlay.h"
+#include "ui_ams_dryer_entry.h"
 #include "ui_ams_environment_overlay.h"
 #include "ui_ams_sidebar.h"
 #include "ui_ams_slot.h"
@@ -46,6 +47,7 @@
 #include "lvgl.h"
 #include "overlay_base.h"
 #include "printer_detector.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "spoolman_manager.h"
@@ -123,6 +125,7 @@ void ensure_ams_widgets_registered() {
     // Register AMS overlay callbacks BEFORE XML parsing
     helix::ui::get_ams_device_operations_overlay().register_callbacks();
     helix::ui::get_ams_environment_overlay().register_callbacks();
+    helix::ui::ams_dryer_entry_register_callbacks();
 
     // Context menu callbacks registered by helix::ui::AmsContextMenu class
     // Slot editor and color picker callbacks registered by helix::ui::AmsEditOverlay class
@@ -607,6 +610,11 @@ void AmsPanel::sync_spoolman_active_spool() {
     }
 }
 
+bool AmsPanel::rebuild_safe() const {
+    return !helix::nav::is_open(panel_) && !(context_menu_ && context_menu_->is_visible()) &&
+           !(selector_menu_ && selector_menu_->is_visible());
+}
+
 void AmsPanel::on_deactivating(DeactivateReason) {
     if (holds_poll_ref_) {
         SpoolmanManager::instance().stop_spoolman_polling();
@@ -646,7 +654,7 @@ void AmsPanel::hand_off_if_multi_unit(const helix::AmsSystemInfo& info) {
 void AmsPanel::on_closed() {
     // A close callback can run after a reopen has already pushed the panel again.
     // Its own callback was consumed by that run, so arm the next close again.
-    if (panel_ && (helix::nav::is_in_stack(panel_) || helix::nav::is_push_pending(panel_))) {
+    if (helix::nav::is_open(panel_)) {
         helix::nav::on_close(panel_, &AmsPanel::run_close);
         return;
     }

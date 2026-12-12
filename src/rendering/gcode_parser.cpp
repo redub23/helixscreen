@@ -356,19 +356,22 @@ bool GCodeParser::parse_movement_command(std::string_view line) {
         new_position.z = is_absolute_positioning_ ? value : current_position_.z + value;
         has_movement = true;
 
-        // Layer change detection:
-        // If we have LAYER_CHANGE markers, only start a new layer when we see one
-        // Otherwise fall back to Z-based detection (for older G-code without markers)
-        if (std::abs(new_position.z - current_position_.z) > 0.001f) {
-            if (use_layer_markers_) {
-                if (pending_layer_marker_) {
-                    start_new_layer(new_position.z);
-                    pending_layer_marker_ = false;
-                }
-                // Otherwise ignore Z movement (it's a z-hop or adjustment)
-            } else {
-                start_new_layer(new_position.z);
+        if (use_layer_markers_) {
+            // The marker rule is shared with the streaming index, so both split
+            // a marked file at the same lines. A marked layer sits at the Z the
+            // slicer named after the marker, which steps by a whole layer height
+            // even where the moves climb continuously (spiral vase).
+            if (z_move_starts_layer(true, pending_layer_marker_, new_position.z, 0.0f)) {
+                start_new_layer(marked_layer_z(pending_layer_z_, new_position.z));
+                pending_layer_marker_ = false;
+                pending_layer_z_.reset();
             }
+        } else if (std::abs(new_position.z - current_position_.z) > kLayerZEpsilon) {
+            // No markers: any Z change, up or down, starts a layer. The
+            // streaming index instead starts one only on a climb above the
+            // current layer (z_move_starts_layer), so a z-hop splits the two
+            // differently in a marker-less file.
+            start_new_layer(new_position.z);
         }
     }
 
@@ -677,6 +680,14 @@ void GCodeParser::parse_metadata_comment(const std::string& line) {
     }
     std::string_view trimmed_content = after_semi.substr(ws_start);
 
+    // ";Z:0.4" after a layer marker names the layer's height.
+    if (pending_layer_marker_) {
+        if (const auto z = layer_z_comment(line_sv)) {
+            pending_layer_z_ = z;
+            return;
+        }
+    }
+
     // Quick uppercase check for LAYER markers without allocating a string
     // LAYER_CHANGE starts with 'L'/'l', LAYER: also starts with 'L'/'l'
     if (!trimmed_content.empty() && (trimmed_content[0] == 'L' || trimmed_content[0] == 'l')) {
@@ -686,6 +697,7 @@ void GCodeParser::parse_metadata_comment(const std::string& line) {
         if (content_upper.find("LAYER_CHANGE") == 0 || content_upper.find("LAYER:") == 0) {
             use_layer_markers_ = true;
             pending_layer_marker_ = true;
+            pending_layer_z_.reset();
             spdlog::trace("[GCode Parser] Layer marker detected: '{}' (use_markers={}, pending={})",
                           line, use_layer_markers_, pending_layer_marker_);
             return;
@@ -2078,19 +2090,19 @@ namespace {
 /// A tool selected by a macro: SELECT_TOOL, ACTIVATE_EXTRUDER, MMU_CHANGE_TOOL,
 /// or KTC_T<n>.
 bool is_tool_select_macro(std::string_view line) {
-    using pause_scan_detail::first_word_is;
+    using pause_scan::detail::first_word_is;
     if (first_word_is(line, "select_tool") || first_word_is(line, "activate_extruder") ||
         first_word_is(line, "mmu_change_tool")) {
         return true;
     }
     size_t pos = 0;
-    const std::string_view word = pause_scan_detail::next_word(line, pos);
+    const std::string_view word = pause_scan::detail::next_word(line, pos);
     constexpr std::string_view kKtc = "ktc_t";
     if (word.size() <= kKtc.size()) {
         return false;
     }
     for (size_t k = 0; k < kKtc.size(); ++k) {
-        if (pause_scan_detail::ascii_lower(word[k]) != kKtc[k]) {
+        if (pause_scan::detail::ascii_lower(word[k]) != kKtc[k]) {
             return false;
         }
     }
@@ -2120,7 +2132,7 @@ int manual_change_tool(std::string_view line) {
         return -1;
     }
     for (size_t k = 0; k < kTag.size(); ++k) {
-        if (pause_scan_detail::ascii_lower(line[i + k]) != kTag[k]) {
+        if (pause_scan::detail::ascii_lower(line[i + k]) != kTag[k]) {
             return -1;
         }
     }

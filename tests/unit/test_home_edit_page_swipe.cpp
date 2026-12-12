@@ -194,13 +194,11 @@ class ScopedHomeConfig {
 /// carries the configure button beside the remove button.
 class ConfigurableTestWidget : public helix::PanelWidget {
   public:
+    ConfigurableTestWidget() : PanelWidget("temperature") {}
     void attach(lv_obj_t* /*widget_obj*/, lv_obj_t* /*parent_screen*/) override {}
     void detach() override {}
     bool has_edit_configure() const override {
         return true;
-    }
-    const char* id() const override {
-        return "temperature";
     }
     /// Counts the configure requests; false asks for no rebuild.
     bool on_edit_configure() override {
@@ -298,13 +296,9 @@ constexpr const char* kFocusControl = "focus_control";
 /// created from @p component.
 class StandInWidget : public helix::PanelWidget {
   public:
-    StandInWidget(std::string id, const char* component)
-        : id_(std::move(id)), component_(component) {}
+    StandInWidget(std::string id, const char* component) : PanelWidget(id), component_(component) {}
     void attach(lv_obj_t* /*widget_obj*/, lv_obj_t* /*parent_screen*/) override {}
     void detach() override {}
-    const char* id() const override {
-        return id_.c_str();
-    }
     void on_edit_mode_exited() override {
         ++edit_mode_exits;
     }
@@ -323,7 +317,6 @@ class StandInWidget : public helix::PanelWidget {
     }
 
   private:
-    std::string id_;
     const char* component_;
 };
 
@@ -5166,6 +5159,25 @@ TEST_CASE_METHOD(XMLTestFixture, "the page badge tracks edit mode and populated 
     }
 
     lv_subject_set_int(edit_mode, 0);
+}
+
+TEST_CASE_METHOD(XMLTestFixture, "a page badge built on a numbered page shows that page",
+                 "[1638][edit-swipe][home][bind_flag]") {
+    ScopedHomeConfig home_config(2);
+    app_globals_init_subjects();
+    HomePanel& panel = get_global_home_panel();
+    // The page is numbered before the home panel's XML exists, as when the
+    // panel is rebuilt over a session that already turned pages.
+    HomePanelTestAccess::fire_page_changed(panel, 0);
+    HomePanelTestAccess::fire_page_changed(panel, 1);
+
+    REQUIRE(register_component("home_panel"));
+    lv_obj_t* root = create_component("home_panel");
+    REQUIRE(root != nullptr);
+    lv_obj_t* badge = lv_obj_find_by_name(root, "page_badge");
+    REQUIRE(badge != nullptr);
+    CHECK(std::string(lv_label_get_text(badge)) == "2 / 2");
+    HomePanelTestAccess::fire_page_changed(panel, 0);
 }
 
 TEST_CASE_METHOD(XMLTestFixture, "deinit_subjects withdraws the page badge subjects",

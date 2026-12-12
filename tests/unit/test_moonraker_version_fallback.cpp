@@ -16,8 +16,10 @@
 #include "app_globals.h"
 #include "core/update_queue.h"
 #include "moonraker_client_mock.h"
+#include "printer_discovery.h"
 #include "printer_state.h"
 #include "printer_versions_state.h"
+#include "test_helpers/mock_client_subclass.h"
 
 #include <string>
 
@@ -98,9 +100,9 @@ namespace {
 
 /// Runs the real discovery sequence; server.info reports "?" and
 /// machine.update.status answers with the tagless checkout.
-class TaglessMoonrakerClient : public MoonrakerClientMock {
+class TaglessMoonrakerClient : public helix::testing::MockClientSubclass {
   public:
-    using MoonrakerClientMock::MoonrakerClientMock;
+    using MockClientSubclass::MockClientSubclass;
 
     void discover_printer_real(helix::SharedCallback<void()> on_complete,
                                helix::SharedCallback<void(const std::string&)> on_error) {
@@ -167,7 +169,7 @@ TEST_CASE("Discovery reads a placeholder version from update_manager",
     PrinterState& state = get_printer_state();
     PrinterStateTestAccess::reset(state);
     state.init_subjects(false);
-    TaglessMoonrakerClient client;
+    helix::testing::ShutdownFirst<TaglessMoonrakerClient> client;
     client.set_klippy_state(MoonrakerClientMock::KlippyState::READY);
     bool completed = false;
     const auto discover = [&] {
@@ -202,7 +204,7 @@ TEST_CASE("Versions publish while Klippy is not ready",
     PrinterState& state = get_printer_state();
     PrinterStateTestAccess::reset(state);
     state.init_subjects(false);
-    TaglessMoonrakerClient client;
+    helix::testing::ShutdownFirst<TaglessMoonrakerClient> client;
     client.set_klippy_state(klippy);
     const auto discover = [&] {
         bool completed = false;
@@ -238,7 +240,7 @@ TEST_CASE("A printer.info reply from a superseded pass publishes no version",
     PrinterState& state = get_printer_state();
     PrinterStateTestAccess::reset(state);
     state.init_subjects(false);
-    TaglessMoonrakerClient client;
+    helix::testing::ShutdownFirst<TaglessMoonrakerClient> client;
     client.moonraker_placeholder = false;
     client.set_klippy_state(MoonrakerClientMock::KlippyState::ERROR);
     const auto discover = [&] {

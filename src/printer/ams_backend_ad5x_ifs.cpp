@@ -29,11 +29,14 @@
 #include "lane_apply.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
+#include "max_flow.h"
 #include "notice.h"
 #include "post_op_cooldown_manager.h"
 #include "print_lifecycle_state.h"
 #include "print_start_params.h"
+#include "printer_calibration_state.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "temperature_rules.h"
@@ -219,8 +222,9 @@ AmsBackendAd5xIfs::AmsBackendAd5xIfs(IMoonrakerAPI* api, helix::IMoonrakerClient
     system_info_.type = AmsType::AD5X_IFS;
     system_info_.type_name = "AD5X IFS";
     system_info_.total_slots = kDefaultPorts;
-    // No bypass on this machine: every path into the hub runs through a lane
-    // of the IFS, and there is no external direct-feed spool entry.
+    // The IFS has no direct-feed entry of its own, so bypass stays behind the
+    // user's "Enable Bypass Controls" override. What it switches is the
+    // firmware's mode: stock zMod's direct feed or the plugin's `external`.
     system_info_.supports_bypass = false;
     // The ENABLE bit only; AVAILABILITY comes from
     // get_endless_spool_capabilities(), which reads the _IFS_VARS latch. False
@@ -230,8 +234,6 @@ AmsBackendAd5xIfs::AmsBackendAd5xIfs(IMoonrakerAPI* api, helix::IMoonrakerClient
 }
 
 AmsBackendAd5xIfs::~AmsBackendAd5xIfs() = default;
-
-// --- Sensor Ownership (#1054) ---
 
 bool AmsBackendAd5xIfs::owns_filament_sensor(const std::string& bare_name,
                                              const helix::PrinterDiscovery& discovery) {
@@ -347,18 +349,23 @@ std::string AmsBackendAd5xIfs::bin_purge_preamble(const BinPurgeMacros& macros,
     return job_holds_machine ? "_GOTO_TRASH" : "_G28\n_GOTO_TRASH";
 }
 
-std::string AmsBackendAd5xIfs::runout_purge_gcode(const BinPurgeMacros& macros) {
+std::string AmsBackendAd5xIfs::runout_purge_gcode(const BinPurgeMacros& macros,
+                                                  float max_flow_mm3_s,
+                                                  float filament_diameter_mm) {
     if (macros.bin_route() && macros.stock_purge) {
         return bin_purge_preamble(macros, /*job_holds_machine=*/true) + "\nPURGE_FILAMENT";
     }
     return "M83\nG1 E" + std::to_string(kRunoutPurgeMm) + " F" +
-           std::to_string(kRunoutPurgeFeedrateMmMin);
+           std::to_string(helix::max_flow::hold_feed_rate_mm_min(
+               kRunoutPurgeFeedrateMmMin, max_flow_mm3_s, filament_diameter_mm));
 }
 
 void AmsBackendAd5xIfs::set_discovery(const helix::PrinterDiscovery& discovery) {
     bin_purge_macros_ = bin_purge_macros(discovery);
     print_start_takes_tool_slots_ = helix::print_start::takes_tool_slots(discovery);
     keeps_afc_lane_map_ = discovery.has_zmod_afc();
+    has_zmod_settings_macro_ = discovery.has_macro(zmod_direct_feed::kSaveMacro);
+    has_ifs_vars_macro_ = discovery.has_macro("_IFS_VARS");
     lane_writer_awaited_ = helix::lane_writer::firmware_may_write_lane_records(discovery);
     lane_writer_objects_ = helix::lane_writer::required_status_objects(discovery);
     spdlog::debug("{} Purge bin route: _G28={} _GOTO_TRASH={} PURGE_FILAMENT={}", backend_log_tag(),
@@ -369,8 +376,6 @@ void AmsBackendAd5xIfs::set_discovery(const helix::PrinterDiscovery& discovery) 
 std::string AmsBackendAd5xIfs::purge_preamble_gcode(bool job_holds_machine) const {
     return bin_purge_preamble(bin_purge_macros_, job_holds_machine);
 }
-
-// --- Lifecycle ---
 
 void AmsBackendAd5xIfs::on_started() {
     vendor_push_.reset();
@@ -623,8 +628,6 @@ void AmsBackendAd5xIfs::request_resync() {
     schedule_zcolor_query("manual_resync");
 }
 
-// --- Status parsing ---
-
 void AmsBackendAd5xIfs::handle_status(const json& status) {
     // First, so the frame's slot readings meet the store this answer opens.
     apply_lane_writer_status(status);
@@ -649,6 +652,27 @@ void AmsBackendAd5xIfs::handle_status(const json& status) {
 
     if (frame.save_variables) {
         apply_save_variables_locked(*frame.save_variables);
+        settle_bypass_pending_locked();
+        // A frame out of direct feed with no write of ours pending: the user
+        // left it in Z-Mod's own menu, so a record from before is stale.
+        if (!bypass_pending_ && zmod_direct_feed_applies_locked() &&
+            !zmod_direct_feed::feeds_direct(frame.save_variables->zmod_feed)) {
+            lifetime_.defer("AmsBackendAd5xIfs::drop_stale_direct_feed_record", [this]() {
+                {
+                    std::lock_guard<std::mutex> relock(mutex_);
+                    if (bypass_pending_ || !zmod_feed_ ||
+                        zmod_direct_feed::feeds_direct(*zmod_feed_)) {
+                        return;
+                    }
+                }
+                if (direct_feed_store_->load()) {
+                    spdlog::info("{} Direct feed was left outside HelixScreen; dropping the "
+                                 "saved settings",
+                                 backend_log_tag());
+                    direct_feed_store_->clear();
+                }
+            });
+        }
         state_changed = true;
     }
 
@@ -693,13 +717,13 @@ void AmsBackendAd5xIfs::handle_status(const json& status) {
         // During a purge, ifs_motion_sensor activity means filament is still
         // moving — the purge is progressing, not stalled. Reset the timeout
         // clock so a long-but-healthy purge isn't falsely failed; the PURGING
-        // budget then measures time since the last motion (#1065 Bug 2).
+        // budget then measures time since the last motion (#1065).
         if (system_info_.action == AmsAction::PURGING && detected) {
             action_start_time_ = std::chrono::steady_clock::now();
         }
         // Motion-sensor activity means filament is still moving — a genuine
         // progress signal for the indeterminate detector, for any phase of a
-        // tracked op (#1065 row 14), so a busy-but-moving op never reads as a
+        // tracked op (#1065), so a busy-but-moving op never reads as a
         // frozen "Working…".
         if (phase_tracker_.active && detected) {
             note_phase_progress_locked();
@@ -726,7 +750,7 @@ void AmsBackendAd5xIfs::handle_status(const json& status) {
         // Latch the SWITCH sensor's own authority, separate from the conflated
         // head_filament_ (which the motion sensor also writes, false-negating
         // while loaded-idle). Only the switch's reading can authoritatively say
-        // the head is empty for the #1065 row 28 head-gate and for the runout
+        // the head is empty for the #1065 head-gate and for the runout
         // detector (#1250). Maintain the runout edge state BEFORE overwriting
         // the latch - note_head_switch_reading_locked needs the previous value.
         note_head_switch_reading_locked(detected);
@@ -774,7 +798,7 @@ void AmsBackendAd5xIfs::handle_status(const json& status) {
     // indeterminate flag across the call: a frozen-feed frame that changed
     // nothing else can still flip "Working…" on/off, and the UI only sees it via
     // an EVENT_STATE_CHANGED -> sync_from_backend refresh, so treat a toggle as a
-    // state change worth publishing (#1065 row 14).
+    // state change worth publishing (#1065).
     const bool indet_before = system_info_.operation_indeterminate;
     const AmsAction action_before_timeout = system_info_.action;
     // A frame that ends the Z-Mod change also reads idle; apply_zmod_change_macro
@@ -806,10 +830,10 @@ void AmsBackendAd5xIfs::handle_status(const json& status) {
     // IFS_STATUS / GET_ZCOLOR responses carry, so it lands through the same
     // apply path with no second parser. Additive on purpose: the macro and
     // Adventurer5M.json paths still run, because FFMInfo.channel adoption
-    // (the seated-lane authority, #1065 Bug 3) is head-gated inside
-    // parse_adventurer_json and has no equivalent here yet. Retiring those
-    // polls is prestonbrown/helixscreen#1344's second half, and wants a rig
-    // running the released firmware to prove equivalence first.
+    // (the seated-lane authority, #1065) is head-gated inside
+    // parse_adventurer_json and has no equivalent here. Retiring those
+    // polls (#1344) needs a rig running the released firmware to prove
+    // equivalence first.
     apply_zmod_status_objects(status);
 
     // The standalone IFS module's pushed state (`ifs` / `ifs_materials`), on
@@ -928,7 +952,7 @@ void AmsBackendAd5xIfs::apply_save_variables_locked(const ad5x::SaveVariables& p
     // get_supported_materials() so the edit modal's dropdown isn't restricted
     // to the firmware whitelist (PLA, PLA-CF, SILK, TPU, ABS, PETG, PETG-CF) —
     // PLA+, rPLA, PETG-Pro etc. round-trip cleanly through zmod's COLOR macro
-    // and don't get silently normalized to PLA on save (#904 root cause #2).
+    // and don't get silently normalized to PLA on save (#904).
     // Always read regardless of has_ifs_vars_: user-defined types are
     // orthogonal to plugin activation.
     if (parsed.custom_types) {
@@ -948,6 +972,7 @@ void AmsBackendAd5xIfs::apply_save_variables_locked(const ad5x::SaveVariables& p
     // and apply_zcolor_result() read them only while the module is live.
     module_at_hub_ = parsed.module_at_hub;
     module_loaded_ = parsed.module_loaded;
+    zmod_feed_ = parsed.zmod_feed;
 
     // NOTE on colors/types: <prefix>_colors and <prefix>_types live in the
     // lessWaste/bambufy plugin's PRIVATE save_variables namespace. zmod does
@@ -1613,8 +1638,6 @@ void AmsBackendAd5xIfs::on_lane_records_read_locked() {
     }
 }
 
-// --- Lane record writer ---
-
 namespace {
 /// Whether @p err says Klipper is not there to answer (restarting, or Moonraker
 /// not connected to it), as opposed to a printer that answered or timed out.
@@ -1927,8 +1950,6 @@ std::string AmsBackendAd5xIfs::firmware_identity_params_locked(
     return helix::lane_writer::slot_identity_params(identity);
 }
 
-// --- State queries ---
-
 helix::FirmwareRouting AmsBackendAd5xIfs::firmware_default_routing() const {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -1966,6 +1987,12 @@ AmsSystemInfo AmsBackendAd5xIfs::get_system_info() const {
         unit.connected = ifs_answering();
     }
 
+    // Bypass the firmware reports on is always offered, so a user who switched
+    // it on outside HelixScreen can see it and switch it off.
+    if (bypass_pending_.value_or(firmware_bypass_locked())) {
+        info.supports_bypass = true;
+    }
+
     info.tool_to_slot_map.clear();
     for (int t = 0; t < kToolMapSize; ++t) {
         int port = tool_map_[static_cast<size_t>(t)];
@@ -1979,9 +2006,36 @@ AmsSystemInfo AmsBackendAd5xIfs::get_system_info() const {
     return info;
 }
 
+bool AmsBackendAd5xIfs::zmod_direct_feed_applies_locked() const {
+    return has_zmod_settings_macro_ && !has_ifs_vars_macro_ && !has_ifs_vars_ &&
+           !ifs_module_live_.load();
+}
+
+bool AmsBackendAd5xIfs::firmware_bypass_locked() const {
+    if (zmod_direct_feed_applies_locked()) {
+        return zmod_feed_ && zmod_direct_feed::feeds_direct(*zmod_feed_);
+    }
+    return external_mode_;
+}
+
+void AmsBackendAd5xIfs::settle_bypass_pending_locked() {
+    if (!bypass_pending_) {
+        return;
+    }
+    // A frame from before the firmware ran the write says nothing about it.
+    if (firmware_bypass_locked() == *bypass_pending_ || bypass_write_answered_) {
+        bypass_pending_.reset();
+    }
+}
+
 bool AmsBackendAd5xIfs::is_bypass_active() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return external_mode_;
+    // The write is asked for but not yet echoed: a caller acting on the
+    // toggle (the external spool's Load) reads the state it asked for.
+    if (bypass_pending_) {
+        return *bypass_pending_;
+    }
+    return firmware_bypass_locked();
 }
 
 bool AmsBackendAd5xIfs::can_unload_from_toolhead(int slot_index) const {
@@ -2032,8 +2086,6 @@ bool AmsBackendAd5xIfs::can_unload_from_toolhead(int slot_index) const {
     return AmsBackend::can_unload_from_toolhead(slot_index);
 }
 
-// --- Path visualization ---
-
 PathSegment AmsBackendAd5xIfs::get_filament_segment() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (head_reads_loaded_locked()) {
@@ -2073,7 +2125,6 @@ PathSegment AmsBackendAd5xIfs::get_slot_filament_segment(int slot_index) const {
     if (is_active) {
         return PathSegment::LANE;
     }
-    // Non-active slots with filament detected at gate — show at hub
     return PathSegment::HUB;
 }
 
@@ -2081,8 +2132,6 @@ PathSegment AmsBackendAd5xIfs::infer_error_segment() const {
     // IFS doesn't report fine-grained error segments
     return PathSegment::NONE;
 }
-
-// --- Filament operations ---
 
 AmsError AmsBackendAd5xIfs::do_load_filament(int slot_index) {
     if (auto err = validate_slot_index(slot_index); !err.success()) {
@@ -2689,7 +2738,7 @@ AmsError AmsBackendAd5xIfs::eject_lane(int slot_index) {
         bool changed = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            // Belt-and-suspenders (#1065 row 28): the firmware doesn't blank
+            // Belt-and-suspenders (#1065): the firmware doesn't blank
             // FFMInfo.channel / IFS_STATUS Chan on eject, so if a stale seated
             // pointer targets the just-ejected lane, kill the Unload affordance
             // now instead of waiting for the next head-gated poll.
@@ -2715,8 +2764,6 @@ AmsError AmsBackendAd5xIfs::eject_lane(int slot_index) {
     }
     return err39;
 }
-
-// --- Recovery ---
 
 AmsError AmsBackendAd5xIfs::recover() {
     // Clear any latched ERROR state first — recovery is the explicit user
@@ -2890,8 +2937,6 @@ AmsError AmsBackendAd5xIfs::do_cancel() {
         std::lock_guard<std::mutex> lock(mutex_);
         system_info_.action = AmsAction::IDLE;
         clear_runout_locked("cancel()");
-        // Tear down any in-flight phase tracking + clear the step index so the
-        // tracker resets to "no active step" on an explicit cancel.
         if (phase_tracker_.active) {
             end_phase_tracking_locked();
             set_operation_detail_locked("");
@@ -2901,8 +2946,6 @@ AmsError AmsBackendAd5xIfs::do_cancel() {
     }
     return execute_gcode(cancel_cmd);
 }
-
-// --- Error-center bridge ---
 
 std::vector<helix::RecoveryAction>
 AmsBackendAd5xIfs::runout_recovery_actions(const RunoutRecoveryInputs& in) {
@@ -2962,7 +3005,13 @@ std::vector<helix::RecoveryAction> AmsBackendAd5xIfs::build_recovery_actions() c
     // toolhead is homed. A home there would probe the nozzle into the part.
     RunoutRecoveryInputs in;
     in.head_has_filament = head_switch_seen_ && head_switch_present_;
-    in.purge_gcode = runout_purge_gcode(bin_purge_macros_);
+    // The lane that ran out held the strand being purged out.
+    float runout_limit_mm3_s = 0.0f;
+    if (const SlotInfo* lane = slot_info_locked(runout_slot_)) {
+        runout_limit_mm3_s = helix::max_flow::limit_for(lane->material, lane->catalog_id, 0).mm3_s;
+    }
+    in.purge_gcode = runout_purge_gcode(bin_purge_macros_, runout_limit_mm3_s,
+                                        get_printer_state().get_discovery().filament_diameter_mm());
     in.unlock_gcode = unlock_cmd;
     in.unit_offline = !ifs_answering();
     const bool load_blocked = print_blocks_filament_load(
@@ -3168,8 +3217,6 @@ std::string AmsBackendAd5xIfs::clear_toolhead_gcode(bool module_live, int nozzle
     return "_REMOVE_PRUTOK_IFS PRUTOK=0 TEMP=" + std::to_string(temp_c);
 }
 
-// --- Plugin visibility (lessWaste / bambufy auto switchover) ---
-
 AmsBackendAd5xIfs::IfsPlugin AmsBackendAd5xIfs::get_plugin() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!has_ifs_vars_) {
@@ -3223,7 +3270,8 @@ bool AmsBackendAd5xIfs::apply_ifs_vars_macro_locked(const ad5x::IfsVarsMacro& ma
     // IFS_F18 after display_off_timeout). Log-only visibility, no state
     // subjects consume it: when a runout investigation lands on a device where
     // this is off, the bundle must show it, because a plain reboot may itself
-    // change IFS behavior (clamped lanes) and confound a screen A/B (#1247).
+    // change IFS behavior (clamped lanes) and confound a comparison against
+    // the stock screen (#1247).
     // The plugin owns the unlock; HelixScreen does not send hardware motion
     // unprompted.
     if (const auto parsed = macro.unlock_after_boot; parsed && parsed != ifs_unlock_after_boot_) {
@@ -3235,8 +3283,6 @@ bool AmsBackendAd5xIfs::apply_ifs_vars_macro_locked(const ad5x::IfsVarsMacro& ma
 
     return changed;
 }
-
-// --- Backend-driven operation step model ---
 
 OperationStepModel AmsBackendAd5xIfs::get_operation_step_model(StepOperationType op) const {
     // The AD5X synthesizes three firmware phases for each direction (see
@@ -3266,10 +3312,7 @@ lv_subject_t* AmsBackendAd5xIfs::get_operation_step_index_subject(StepOperationT
     return AmsState::instance().get_ams_operation_phase_subject();
 }
 
-// --- Configuration ---
-
 std::optional<std::vector<std::string>> AmsBackendAd5xIfs::get_supported_materials() const {
-    // Stock AD5X firmware whitelist — see kStockWhitelist in the header.
     std::vector<std::string> result(kStockWhitelist.begin(), kStockWhitelist.end());
 
     // Append user-defined types from bambufy_custom_types (save_variables) and
@@ -3553,7 +3596,9 @@ bool AmsBackendAd5xIfs::remap_ready() const {
 
 helix::PrintStartParams
 AmsBackendAd5xIfs::print_start_params(const std::map<int, int>& tool_slots) const {
-    if (!print_start_takes_tool_slots_) {
+    // A start that carries a lane map turns the IFS on for that print
+    // (Z-Mod adds SILENT=1), which is what bypass is there to stop.
+    if (!print_start_takes_tool_slots_ || is_bypass_active()) {
         return {};
     }
     std::map<int, int> ports;
@@ -3699,12 +3744,16 @@ AmsError AmsBackendAd5xIfs::reset_tool_mappings() {
     return execute_gcode("IFS_MAP_TOOL RESET=1");
 }
 
-// --- Bypass ---
-
 AmsError AmsBackendAd5xIfs::enable_bypass() {
     auto err = check_preconditions();
     if (!err.success())
         return err;
+    // The firmware reads these settings at every colour change and print start.
+    if (auto printing = refuse_if_printing(/*paused_blocks=*/true); !printing.success()) {
+        return printing;
+    }
+    bool direct_feed = false;
+    zmod_direct_feed::Settings current;
     {
         // The head reading the unload routing trusts: filament there is
         // unloaded before bypass takes the path.
@@ -3714,33 +3763,102 @@ AmsError AmsBackendAd5xIfs::enable_bypass() {
                             lv_tr("Filament is still loaded. Unload it before enabling bypass."),
                             "");
         }
+        direct_feed = zmod_direct_feed_applies_locked();
+        if (direct_feed && !zmod_feed_) {
+            // Saving defaults as the user's values would restore over their own.
+            return AmsErrorHelper::wrong_state("Z-Mod settings not read yet",
+                                               "a save_variables frame");
+        }
+        current = zmod_feed_.value_or(zmod_direct_feed::Settings{});
     }
 
     spdlog::info("{} Enabling bypass (external) mode", backend_log_tag());
+    if (direct_feed) {
+        // Saved before the write, so a write that lands and an app that dies
+        // before the next frame still leave the user's values to restore.
+        // Settings already feeding direct are not the user's: a second enable
+        // keeps the first one's record.
+        if (!zmod_direct_feed::feeds_direct(current)) {
+            direct_feed_store_->save(current);
+        }
+        return send_bypass_write(zmod_direct_feed::enable_gcode(), true);
+    }
     if (!has_ifs_vars_) {
-        // Native ZMOD has no external/bypass mode variable — update local state only
+        // No firmware bypass to switch: the mode is ours alone.
         std::lock_guard<std::mutex> lock(mutex_);
         external_mode_ = true;
         return AmsErrorHelper::success();
     }
-    return write_ifs_var("external", "1");
+    return send_bypass_write("_IFS_VARS external=1", true);
 }
 
 AmsError AmsBackendAd5xIfs::disable_bypass() {
     auto err = check_preconditions();
     if (!err.success())
         return err;
+    if (auto printing = refuse_if_printing(/*paused_blocks=*/true); !printing.success()) {
+        return printing;
+    }
+    bool direct_feed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        direct_feed = zmod_direct_feed_applies_locked();
+    }
 
     spdlog::info("{} Disabling bypass (external) mode", backend_log_tag());
+    if (direct_feed) {
+        const auto saved = direct_feed_store_->load();
+        // The record goes only once the firmware has taken the values back
+        // (the completion runs on main); a failed write keeps it for the next
+        // attempt, and the router puts Klipper's refusal on screen.
+        std::function<void()> on_restored;
+        if (saved) {
+            on_restored = [this]() { direct_feed_store_->clear(); };
+        }
+        return send_bypass_write(zmod_direct_feed::restore_gcode(saved), false,
+                                 std::move(on_restored));
+    }
     if (!has_ifs_vars_) {
         std::lock_guard<std::mutex> lock(mutex_);
         external_mode_ = false;
         return AmsErrorHelper::success();
     }
-    return write_ifs_var("external", "0");
+    return send_bypass_write("_IFS_VARS external=0", false);
 }
 
-// --- Private helpers ---
+AmsError AmsBackendAd5xIfs::send_bypass_write(const std::string& gcode, bool target,
+                                              std::function<void()> on_answered) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bypass_pending_ = target;
+        bypass_write_answered_ = false;
+    }
+    // Both continuations run on main, behind the frames that came before them.
+    AmsError sent = execute_gcode(
+        gcode,
+        [this, on_answered = std::move(on_answered)]() {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                bypass_write_answered_ = true;
+            }
+            if (on_answered) {
+                on_answered();
+            }
+        },
+        [this](const MoonrakerError&) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                bypass_pending_.reset();
+            }
+            emit_event(EVENT_STATE_CHANGED);
+        },
+        /*silent=*/true);
+    if (!sent.success()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bypass_pending_.reset();
+    }
+    return sent;
+}
 
 std::string AmsBackendAd5xIfs::build_color_list_value() const {
     return build_ifs_list_value(/*colors=*/true);
@@ -4248,8 +4366,8 @@ void AmsBackendAd5xIfs::poll_adventurer_json() {
     // Standalone module: ifs_materials re-reads Adventurer5M.json when its
     // mtime changes and pushes the diff by subscription, so the loopback HTTP
     // poll buys nothing on a 2-core board that is also feeding the MCU step
-    // queue. This is the stand-down #1344 wants for zmod's objects. It is
-    // possible here because the module also carries the seated lane
+    // queue. Standing down is possible here (#1344) because the module also
+    // carries the seated lane
     // (ifs_loaded); zmod's objects have no equivalent for FFMInfo.channel.
     if (ifs_module_live_.load())
         return;
@@ -4509,8 +4627,6 @@ bool AmsBackendAd5xIfs::on_gcode_response_line(const std::string& line) {
                 const bool slot_valid = valid_slot(slot0);
                 const bool has_params = parsed_type.has_value() || parsed_hex.has_value();
 
-                // Decide under the lock whether there's real work: applying
-                // freshly-parsed TYPE=/HEX= parameters to colors_/materials_.
                 bool mutated = false;
                 if (slot_valid) {
                     std::lock_guard<std::mutex> lock(mutex_);
@@ -4566,8 +4682,6 @@ bool AmsBackendAd5xIfs::on_gcode_response_line(const std::string& line) {
                     }
 
                     if (mutated) {
-                        // Re-run the lane resolve + slot-state derivation so
-                        // the UI-visible SlotInfo picks up the new values.
                         update_slot_from_state(slot0);
                     }
                 }
@@ -4744,7 +4858,7 @@ void AmsBackendAd5xIfs::register_zcolor_listener() {
                 (line.find("Unknown command:\"_IFS_VARS\"") != std::string::npos);
             // Phase-tracker corroboration tokens (target temp + op direction).
             // String .find() on the LOCAL line only — no member access on the
-            // bg thread (L081/L072 safe). Must mirror the parse triggers in
+            // bg thread. Must mirror the parse triggers in
             // on_gcode_response_line.
             const bool is_phase_token = (line.find("Heating the nozzle to") != std::string::npos ||
                                          line.find("Unloading filament") != std::string::npos ||
@@ -5454,7 +5568,7 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
             // after ejecting cold lane 1 while lane 2 stayed seated at the head.
             // Adopting that as the seated channel moves "seated" onto an empty lane
             // and reclassifies the genuinely-seated lane as a cold eject, grinding
-            // its un-cut filament (#1065 Bug 3). The same IFS_STATUS frame carries
+            // its un-cut filament (#1065). The same IFS_STATUS frame carries
             // the silk-sensor Ports presence, so reject a non-zero Chan that THIS
             // frame shows as an empty lane. Chan==0 (nothing engaged) and frames
             // without a Ports reading apply unchanged — the seated channel only
@@ -5472,7 +5586,7 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
                 return port_presence_[static_cast<size_t>(slot0)];
             };
 
-            // Eject-stale rejection (#1065 Bug 3) trusts ONLY this frame's Ports
+            // Eject-stale rejection (#1065) trusts ONLY this frame's Ports
             // snapshot — never the last-known port_presence_, which lags and would
             // wrongly reject a freshly-seated Chan on a frame that carried no Ports
             // reading (the plugin path applies Chan without Ports).
@@ -5505,14 +5619,14 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
             // _IFS_REMOVE_CURRENT_PRUTOK unload macro resolves from. It stays put
             // while idle, unlike IFS_STATUS "Chan", which tracks the LAST lane the
             // switching mechanism referenced — including a zmod COLOR-menu slot
-            // SELECTION that moves no filament (#1065 Bug 3: editing lane 3's
+            // SELECTION that moves no filament (#1065: editing lane 3's
             // colour makes Chan=3 while FFMInfo.channel stays 2, and adopting
             // Chan would wrongly move current_slot onto lane 3). So a
             // known FFMInfo.channel is the seated authority and a divergent Chan is
             // ignored; Chan is only consulted when FFMInfo.channel is absent (0 —
             // nothing seated yet, or the firmware forgot it across a reboot, where
             // the persisted-lane floor below takes over).
-            // Head-gate (#1065 row 28): FFMInfo.channel is sticky — the firmware
+            // Head-gate (#1065): FFMInfo.channel is sticky — the firmware
             // does NOT blank it on eject/unload (same as ffmColor/ffmType). After
             // ejecting a cold lane whose FFMInfo.channel still points at it, an
             // un-gated adoption re-seats that now-empty lane and keeps offering
@@ -5609,7 +5723,7 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
                        persisted_seated_slot_.has_value()) {
                 // Forget the remembered lane on a confirmed-empty head — either a
                 // clean idle Chan==0 clear, or the switch authoritatively empty
-                // while a sticky FFMInfo.channel was just rejected (#1065 row 28) —
+                // while a sticky FFMInfo.channel was just rejected (#1065) —
                 // so a later boot doesn't resurrect a lane that is no longer loaded.
                 persisted_seated_slot_.reset();
                 persist_seated_slot_locked(-1);
@@ -5714,12 +5828,12 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
                 }
             }
 
-            // Belt-and-suspenders head-loaded derivation (BUG-B). Run it HERE in
+            // Belt-and-suspenders head-loaded derivation. Run it HERE in
             // Phase 1 — after seated_chan_/port_presence_ were updated above but
             // before the slot-state refresh below — so a frame carrying BOTH the
             // IFS_STATUS Chan and the GET_ZCOLOR Extruder summary doesn't first
             // emit a slot update with a stale head_filament_ and only correct it
-            // in Phase 2 (BUG-2, transient spurious LOADED to sync observers).
+            // in Phase 2, which briefly shows a spurious LOADED to sync observers.
             // For a frame with no Extruder summary this is a no-op; the Phase 2
             // call covers GET_ZCOLOR-only frames.
             if (derive_head_loaded_from_summary_locked(result)) {
@@ -5883,7 +5997,7 @@ void AmsBackendAd5xIfs::apply_zcolor_result(const ZColorSilentResult& result) {
             }
         }
 
-        // Head-loaded state from GET_ZCOLOR's "Extruder:" summary (BUG-B). For
+        // Head-loaded state from GET_ZCOLOR's "Extruder:" summary. For
         // frames that also carried IFS_STATUS Chan this already ran in Phase 1
         // (so it is a no-op here); this call covers GET_ZCOLOR-only frames. The
         // C1/C2 presence corroboration lives in the helper.
@@ -5913,7 +6027,7 @@ void AmsBackendAd5xIfs::clear_head_loaded_after_unload_locked() {
 bool AmsBackendAd5xIfs::derive_head_loaded_from_summary_locked(const ZColorSilentResult& result) {
     // Native Z-Mod's head switch/motion sensors don't reliably push under the
     // stock filament_*_sensor sections, so head_filament_ can be unwritten even
-    // with filament at the toolhead (BUG-B, #1065). GET_ZCOLOR's "Extruder: N"
+    // with filament at the toolhead (#1065). GET_ZCOLOR's "Extruder: N"
     // summary is zmod's live at-extruder view and the belt-and-suspenders head
     // signal. Gated on saw_extruder_summary so a frame without the summary line
     // (IFS_STATUS-only, or slot-lines-only) can't act on a coincidentally-absent
@@ -6094,7 +6208,7 @@ void AmsBackendAd5xIfs::parse_adventurer_json(const std::string& content) {
         }
 
         // FFMInfo.channel is the firmware's own record of the seated toolhead lane
-        // (1-based; 0 = none). It is the seated-lane authority (#1065 Bug 3) — see
+        // (1-based; 0 = none). It is the seated-lane authority (#1065) — see
         // the override in apply_zcolor_result, where it beats a dialog-tracked
         // IFS_STATUS Chan. Read it here so a file poll updates the seated lane
         // promptly (and remembers it for the post-reboot floor) without waiting for
@@ -6108,7 +6222,7 @@ void AmsBackendAd5xIfs::parse_adventurer_json(const std::string& content) {
             const int fw_chan = *file->channel;
             ffm_channel_ = valid_port(fw_chan) ? fw_chan : 0;
             ffm_file_channel_ = ffm_channel_;
-            // Head-gate (#1065 row 28): the file's FFMInfo.channel is sticky and
+            // Head-gate (#1065): the file's FFMInfo.channel is sticky and
             // survives an eject, so a plain poll re-reads a stale channel. Adopt it
             // as seated ONLY when the toolhead SWITCH sensor corroborates filament
             // at the head; when the switch authoritatively reads empty, treat the
@@ -6161,7 +6275,7 @@ void AmsBackendAd5xIfs::parse_adventurer_json(const std::string& content) {
         // accepted external edit. If anything synced or anything ejected,
         // mirror the new colors_/materials_ snapshot into the
         // lessWaste/bambufy plugin's _IFS_VARS save_variables — those don't
-        // self-sync against zmod's truth (audited 2026-05-04: neither
+        // self-sync against zmod's truth (neither
         // Hrybmo/lesswaste nor function3d/bambufy listens for CHANGE_ZCOLOR).
         // Without this push, the plugin's runout-recovery alternate-port
         // lookup, smart-purge skip decision, and color-assign dialog all run
@@ -6214,15 +6328,13 @@ void AmsBackendAd5xIfs::parse_adventurer_json(const std::string& content) {
     }
 }
 
-// === Live load/unload progress phase tracker ===
-
 void AmsBackendAd5xIfs::begin_phase_tracking_locked(bool is_unload) {
     phase_tracker_ = IfsPhaseTracker{};
     phase_tracker_.active = true;
     phase_tracker_.is_unload = is_unload;
     // Seed the indeterminate detector: op just started, so the no-progress clock
     // starts now and the last-progress temp baseline is cleared so the first real
-    // extruder frame counts as a value change (#1065 row 14).
+    // extruder frame counts as a value change (#1065).
     last_progress_temp_deci_ = 0;
     note_phase_progress_locked();
     // Seed the heat target from the last-known extruder target if we have one;
@@ -6261,7 +6373,7 @@ void AmsBackendAd5xIfs::on_extruder_temp_locked(int temp_deci, int target_deci) 
     // indeterminate ("Working…") clock. Gating on a value change (not merely on a
     // frame arriving) is what lets a frozen temp subject trip the detector: when
     // the feed starves the value stops changing and the clock elapses past the
-    // threshold (#1065 row 14). Healthy heating pushes ~1-4 changing frames/sec,
+    // threshold (#1065). Healthy heating pushes ~1-4 changing frames/sec,
     // so a normal heat keeps resetting and never trips.
     if (temp_deci != last_progress_temp_deci_) {
         last_progress_temp_deci_ = temp_deci;
@@ -6289,7 +6401,7 @@ void AmsBackendAd5xIfs::on_head_transition_locked(bool detected) {
         return;
     }
     // A head-sensor transition (cut/retract begun or filament reached nozzle) is
-    // a genuine progress signal for the indeterminate detector (#1065 row 14).
+    // a genuine progress signal for the indeterminate detector (#1065).
     note_phase_progress_locked();
     if (!detected) {
         // Head sensor cleared: cut + retract underway (unload) — advance to the
@@ -6320,8 +6432,6 @@ void AmsBackendAd5xIfs::on_head_transition_locked(bool detected) {
                      ")",
                      backend_log_tag(), phase_tracker_.is_unload ? "" : " — LOAD swap clock reset");
     } else {
-        // Head sensor tripped: filament reached the nozzle (load) — advance to
-        // the purge phase.
         phase_tracker_.seen_head_rise = true;
         spdlog::info("{} Phase: head sensor rose (filament at nozzle)", backend_log_tag());
     }
@@ -6394,7 +6504,7 @@ bool AmsBackendAd5xIfs::apply_phase_action_locked() {
         // rather than inheriting elapsed time from the long heat-up.
         action_start_time_ = std::chrono::steady_clock::now();
         // A phase transition is a genuine progress signal for the indeterminate
-        // detector (#1065 row 14).
+        // detector (#1065).
         note_phase_progress_locked();
         changed = true;
     }
@@ -6447,8 +6557,6 @@ void AmsBackendAd5xIfs::detect_load_unload_completion(bool head_detected) {
         schedule_zcolor_query("unload_complete_head");
     }
 }
-
-// === Unattended runout detection (#1250, reported as #1247) ===
 
 void AmsBackendAd5xIfs::note_head_switch_reading_locked(bool detected) {
     // Reads the PREVIOUS latch values; handle_status calls this before it
@@ -6850,7 +6958,7 @@ void AmsBackendAd5xIfs::sync_remembered_lane_to_module_locked() {
 // ensure_homed_then() provided by AmsSubscriptionBackend
 
 void AmsBackendAd5xIfs::check_action_timeout(bool zmod_change_ending) {
-    // Indeterminate ("Working…") detector (#1065 row 14). While a phase-tracked
+    // Indeterminate ("Working…") detector (#1065). While a phase-tracked
     // load/unload is in flight, if no genuine progress signal (temp-VALUE change,
     // head transition, motion, or phase change) has landed within the short
     // INDETERMINATE_THRESHOLD, the shared main-thread status feed has starved and
@@ -6898,10 +7006,9 @@ void AmsBackendAd5xIfs::check_action_timeout(bool zmod_change_ending) {
 
     // HEATING from cold legitimately takes ~158s (longer for high-temp
     // materials), so it gets a longer dedicated budget. PURGING likewise runs
-    // well past 90s and its clock is reset on motion-sensor activity (#1065
-    // Bug 2). LOADING with swap_expected gets the extended swap budget so the
-    // implicit unload before the load doesn't blow the 90s default. Every
-    // other phase has its clock reset on transition (see
+    // well past 90s and its clock is reset on motion-sensor activity (#1065). LOADING with
+    // swap_expected gets the extended swap budget so the implicit unload before the load doesn't
+    // blow the 90s default. Every other phase has its clock reset on transition (see
     // apply_phase_action_locked) and keeps the short 90s window.
     int limit = kActionTimeoutSeconds;
     if (a == AmsAction::HEATING) {

@@ -18,7 +18,10 @@
 #include "core/subject.h"
 #include "core/temp_unit_subject.h"
 #include "printer_cache_registry.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "settings_manager.h"
 #include "state/subject_macros.h"
 
@@ -88,6 +91,7 @@ void AmsState::init_subjects(bool register_xml) {
     // Backend registry subjects
     INIT_SUBJECT_INT(backend_count, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_data_revision, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_operation_ignored, 0, subjects_, register_xml);
 
     // System-level subjects
     INIT_SUBJECT_INT(ams_type, static_cast<int>(AmsType::NONE), subjects_, register_xml);
@@ -289,6 +293,8 @@ void AmsState::init_subjects(bool register_xml) {
     INIT_SUBJECT_STRING(clog_meter_label_right, "", subjects_, register_xml);
     INIT_SUBJECT_INT(clog_meter_note_kind, 0, subjects_, register_xml);
     INIT_SUBJECT_STRING(clog_meter_note_text, "", subjects_, register_xml);
+    // Observed by configured clog meters (AmsState::publish_clog_meter), never bound in XML.
+    INIT_SUBJECT_INT(clog_meter_revision, 0, subjects_, false);
 
     // Filament buffer reading, system level
     INIT_SUBJECT_INT(buffer_present, 0, subjects_, register_xml);
@@ -684,8 +690,10 @@ void AmsState::install_klippy_state_observer() {
             self->last_klippy_state_ = state;
             constexpr int kReady = static_cast<int>(KlippyState::READY);
             if (state != kReady) {
-                // A Klipper that is not ready runs no load or unload.
+                // A Klipper that is not ready runs no load or unload, and its
+                // lane readings are no lane truth.
                 self->clear_heat_hold();
+                self->rearm_lanes_emptying();
                 return;
             }
             const bool restarted = self->klippy_ready_seen_ && prev != -1 && prev != kReady;
@@ -782,6 +790,7 @@ void AmsState::register_xml_subject_names() {
     // Backend registry subjects
     helix::xml::register_subject_in_current_scope("backend_count", &backend_count_);
     helix::xml::register_subject_in_current_scope("ams_data_revision", &ams_data_revision_);
+    helix::xml::register_subject_in_current_scope("ams_operation_ignored", &ams_operation_ignored_);
 
     // System-level subjects
     helix::xml::register_subject_in_current_scope("ams_type", &ams_type_);

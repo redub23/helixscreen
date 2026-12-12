@@ -45,7 +45,7 @@ using namespace helix;
 
 namespace tio = helix::text_io;
 
-using namespace helix::config_detail;
+using namespace helix::config::detail;
 
 using app_constants::update::config_backup_fallback;
 using app_constants::update::config_backup_primary;
@@ -67,7 +67,7 @@ bool is_default_cooldown_gcode(const std::string& gcode) {
 
 } // namespace helix
 
-namespace helix::config_detail {
+namespace helix::config::detail {
 
 /// The unescaped reference tokens of @p ptr, or nullopt where
 /// json::json_pointer's constructor would throw: a non-empty pointer without a
@@ -150,7 +150,7 @@ json* node_for_write(json& root, const std::string& ptr, const char** why) {
     return &root[json::json_pointer(ptr)];
 }
 
-} // namespace helix::config_detail
+} // namespace helix::config::detail
 
 namespace {
 
@@ -347,7 +347,7 @@ bool has_value_at(const json& data, const json::json_pointer& ptr) {
 
 } // namespace
 
-namespace helix::config_detail {
+namespace helix::config::detail {
 
 /// Migrate config keys from old paths to new paths
 ///
@@ -412,7 +412,7 @@ bool migrate_config_keys(json& data,
     return any_migrated;
 }
 
-} // namespace helix::config_detail
+} // namespace helix::config::detail
 
 namespace {
 
@@ -441,7 +441,7 @@ bool run_display_migrations_for_test(nlohmann::json& data) {
 }
 } // namespace helix::config_testing
 
-namespace helix::config_detail {
+namespace helix::config::detail {
 
 /// Resolve which entry of /printers the config's /active_printer_id refers to,
 /// applying the "empty or dangling → first printer object" fallback.
@@ -477,7 +477,7 @@ std::string find_active_printer_key(const json& config, const std::string& prefe
     return "";
 }
 
-} // namespace helix::config_detail
+} // namespace helix::config::detail
 
 namespace {
 
@@ -1032,7 +1032,7 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
                     data = std::move(fresh);
                     config_modified = true;
                 } else {
-                    helix::config_detail::run_versioned_migrations(data, path);
+                    helix::config::detail::run_versioned_migrations(data, path);
                 }
                 // safe_int, not data["config_version"] — operator[] on the non-const
                 // `data` VIVIFIES a null if a migration failed to stamp the version,
@@ -1165,12 +1165,12 @@ void Config::init(const std::string& config_path, LoadPolicy policy) {
     // the user never explicitly saves settings.  Skip when the loaded config is
     // a tarball default (wizard not yet completed, no real user data) to avoid
     // poisoning the backup with preset defaults that would break future recovery.
-    if (backups_enabled() && !is_wizard_required() && !read_only_load) {
+    if (writes_backups() && !is_wizard_required() && !read_only_load) {
         write_rolling_backup(path, config_backup_primary(), config_backup_fallback());
     }
 
     // Back up helixscreen.env outside install dir (env only changes at startup via launcher)
-    if (backups_enabled() && !read_only_load) {
+    if (writes_backups() && !read_only_load) {
         std::string env_path = hfs::join_path(hfs::parent_path(path), "helixscreen.env");
         write_rolling_backup(env_path, env_backup_primary(), env_backup_fallback());
     }
@@ -1584,7 +1584,7 @@ bool Config::save() {
     // startup backup in init() — a wizard-incomplete config holds preset
     // defaults, not user data, and must never overwrite the one good recovery
     // copy.
-    if (backups_enabled() && !is_wizard_required()) {
+    if (writes_backups() && !is_wizard_required()) {
         write_rolling_backup(path, config_backup_primary(), config_backup_fallback());
     }
     return true;
@@ -1592,6 +1592,14 @@ bool Config::save() {
 
 bool Config::is_read_only() const {
     return read_only_mode_;
+}
+
+void Config::set_writes_shared_backups(bool writes) {
+    writes_shared_backups_ = writes;
+}
+
+bool Config::writes_backups() const {
+    return backups_enabled() && writes_shared_backups_;
 }
 
 bool Config::has_preset() const {
@@ -2094,9 +2102,12 @@ void Config::reset_to_defaults() {
     // later loss of the file. No settings backup is written afterwards: init()
     // and save() both refuse to back up a wizard-incomplete document, which the
     // defaults are. The env backup comes back on the next start from the
-    // unchanged helixscreen.env, which a factory reset does not touch.
-    remove_backups(config_backup_search_paths());
-    remove_backups(env_backup_search_paths());
+    // unchanged helixscreen.env, which a factory reset does not touch. A copy
+    // that is not the printer's install leaves the install's backups alone.
+    if (writes_backups()) {
+        remove_backups(config_backup_search_paths());
+        remove_backups(env_backup_search_paths());
+    }
 
     spdlog::info("[Config] Configuration reset to defaults. Wizard will run on next startup.");
 }

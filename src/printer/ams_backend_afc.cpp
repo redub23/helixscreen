@@ -18,6 +18,8 @@
 #include "dryer_request.h"
 #include "error_wording.h"
 #include "fault_path_position.h"
+#include "filament_slot_override.h"
+#include "filament_slot_override_store.h"
 #include "filament_variants.h"
 #include "gcode_help.h"
 #include "gcode_response_lines.h"
@@ -32,6 +34,7 @@
 #include "notice.h"
 #include "print_lifecycle_state.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "system/afc_message_dedup.h"
@@ -69,8 +72,60 @@ bool is_ace_unit_type(const std::string& type) {
     return type.rfind("ACE", 0) == 0;
 }
 
-/// The section of AFC_Macro_Vars.cfg holding the tip-forming variables.
-constexpr const char* kMacroVarsSection = "gcode_macro AFC_MacroVars";
+/// Why the bowden length cannot be set yet. Translated where it is shown.
+constexpr const char* kBowdenUnknownReason = TR_NOOP("Waiting for the hub's bowden length");
+
+/// What an AFC unit type differs in from AFC's defaults. A type with no row has none.
+struct AfcUnitTypeRow {
+    const char* type; ///< AFC.units' type token
+    /// UNIT_CALIBRATION and the lane, bowden and TD-1 calibrations only answer that the
+    /// unit has none.
+    bool refuses_calibration;
+    /// The unit prints its lanes 1 to N, as its lane names count them.
+    bool lanes_count_from_one;
+    /// Its lanes have no espooler motor, so AFC registers no AFC_RESET_MOTOR_TIME.
+    bool no_lane_motor_timer;
+    /// Its lanes have no prep switch (AFC_lane.py's ONLY_LOAD_TYPES): a lane's runout is
+    /// raised from its load switch, in the same sentence a prep runout uses.
+    bool no_prep_switch;
+};
+
+constexpr AfcUnitTypeRow kAfcUnitTypeRows[] = {
+    // Elegoo CANVAS (COSMOS's AFC_canvas.py): CALIBRATION_UNSUPPORTED; its lanes are
+    // CANVAS_1..4 under labels 1-4 on its front, each driven by a DC motor, not an espooler.
+    // canvas.cfg gives each lane `prep: !canvas:FILAMENT0`, so it keeps its prep switch.
+    {"canvas", true, true, true, false},     {"HTLF", false, false, false, true},
+    {"Claymore", false, false, false, true}, {"OpenAMS", false, false, false, true},
+    {"ACE", false, false, false, true},      {"ACE2", false, false, false, true},
+};
+
+const AfcUnitTypeRow* afc_unit_type_row(const std::string& type) {
+    for (const auto& row : kAfcUnitTypeRows) {
+        if (type == row.type) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+/// Whether @p lane sits in a unit whose lanes have a prep switch. A lane no unit lists has one.
+bool lane_has_prep_switch(const std::vector<AfcUnitInfo>& units, const std::string& lane) {
+    for (const AfcUnitInfo& unit : units) {
+        if (std::find(unit.lanes.begin(), unit.lanes.end(), lane) != unit.lanes.end()) {
+            const AfcUnitTypeRow* row = afc_unit_type_row(unit.type);
+            return !(row && row->no_prep_switch);
+        }
+    }
+    return true;
+}
+
+/// Whether every unit in @p units is a type whose row says @p field.
+bool every_unit_type(const std::vector<AfcUnitInfo>& units, bool AfcUnitTypeRow::*field) {
+    return !units.empty() && std::all_of(units.begin(), units.end(), [field](const AfcUnitInfo& u) {
+        const AfcUnitTypeRow* row = afc_unit_type_row(u.type);
+        return row && row->*field;
+    });
+}
 
 // Extract trailing numeric suffix from a string (e.g., "lane12" → 12, "Turtle_1" → 1).
 // Returns INT_MAX if no digits found, so non-numeric names sort last.
@@ -181,9 +236,7 @@ std::string afc_state_detail(std::string_view raw) {
 
 } // namespace
 
-// ============================================================================
 // Construction / Destruction
-// ============================================================================
 
 AmsBackendAfc::AmsBackendAfc(IMoonrakerAPI* api, IMoonrakerClient* client)
     : AmsSubscriptionBackend(api, client) {
@@ -216,9 +269,7 @@ AmsBackendAfc::~AmsBackendAfc() {
     lifetime_.invalidate();
 }
 
-// ============================================================================
 // Sensor Ownership (#1054)
-// ============================================================================
 
 bool AmsBackendAfc::owns_filament_sensor(const std::string& bare_name,
                                          const helix::PrinterDiscovery& discovery) {
@@ -264,9 +315,7 @@ bool AmsBackendAfc::owns_filament_sensor(const std::string& bare_name,
     return ends_with(bare_name, "_home_pin");
 }
 
-// ============================================================================
 // Capability queries
-// ============================================================================
 
 bool AmsBackendAfc::auto_unloads_after_print() const {
     // AFC's post-print unload depends on the user's end-of-print macros, so
@@ -274,9 +323,7 @@ bool AmsBackendAfc::auto_unloads_after_print() const {
     return SettingsManager::instance().get_unload_after_print();
 }
 
-// ============================================================================
 // Lifecycle Management
-// ============================================================================
 
 void AmsBackendAfc::on_started() {
     // Version is informational only (see apply_afc_version_response) — nothing
@@ -432,7 +479,7 @@ nlohmann::json AmsBackendAfc::required_status_objects(const std::vector<std::str
     static const json unit_fields = afc::unit_object_fields();
 
     json objects = json::object();
-    for (const auto& name : afc_objects) {
+    for (const auto& name : afc::distinct_status_objects(afc_objects)) {
         if (name == "AFC" || name == "afc") {
             objects[name] = state_fields;
         } else if (name.rfind("AFC_stepper ", 0) == 0 || name.rfind("AFC_lane ", 0) == 0) {
@@ -505,15 +552,11 @@ void AmsBackendAfc::set_discovered_sensors(const std::vector<std::string>& senso
 
 // stop(), release_subscriptions(), is_running() provided by AmsSubscriptionBackend
 
-// ============================================================================
 // Event System
-// ============================================================================
 
 // set_event_callback() and emit_event() provided by AmsSubscriptionBackend
 
-// ============================================================================
 // State Queries
-// ============================================================================
 
 void AmsBackendAfc::refresh_translated_texts() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -574,8 +617,9 @@ AmsSystemInfo AmsBackendAfc::get_system_info() const {
         float speed = 100.0f;
         if (afc_config_ && afc_config_->is_loaded())
             speed = afc_config_->parser().get_float("AFC", "long_moves_speed", speed);
-        if (speed > 0.0f && bowden_length_ > 0.0f)
-            info.bowden_move_ms = static_cast<int>(bowden_length_ / speed * 1000.0f);
+        const auto bowden = hub_bowden_length_unlocked(bowden_hub_unlocked(-1));
+        if (speed > 0.0f && bowden && *bowden > 0.0f)
+            info.bowden_move_ms = static_cast<int>(*bowden / speed * 1000.0f);
     }
     // Each unit with a toolhead sensor carries its reading, for the path to draw.
     const bool head_reads = toolhead_sensor_reads_locked();
@@ -834,8 +878,19 @@ PathSegment AmsBackendAfc::infer_error_segment() const {
 
 bool AmsBackendAfc::slot_has_prep_sensor(int slot_index) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    // AFC always has prep sensors on all lanes
-    return slot_index >= 0 && slot_index < system_info_.total_slots;
+    if (slot_index < 0 || slot_index >= system_info_.total_slots)
+        return false;
+    return lane_has_prep_switch(unit_infos_, slots_.name_of(slot_index));
+}
+
+InsertIdentity AmsBackendAfc::slot_insert_identity(int /*slot_index*/) const {
+    return InsertIdentity::NotRead;
+}
+
+std::optional<bool> AmsBackendAfc::slot_insert_presence(int slot_index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const SlotInfo* slot = slot_info_locked(slot_index);
+    return slot ? slot_status_reports_filament(slot->status) : std::nullopt;
 }
 
 bool AmsBackendAfc::slot_has_load_sensor(int slot_index) const {
@@ -1876,9 +1931,7 @@ PathSegment AmsBackendAfc::compute_filament_segment_unlocked() const {
     return PathSegment::NONE;
 }
 
-// ============================================================================
 // Moonraker Status Update Handling
-// ============================================================================
 
 void AmsBackendAfc::handle_status(const nlohmann::json& params) {
     bool state_changed = false;
@@ -2972,7 +3025,7 @@ void AmsBackendAfc::apply_afc_state(const afc::StateDelta& afc, std::string& def
     apply_toolchange_hold_locked(action_at_frame_start, detail_at_frame_start);
     apply_load_target_locked();
 
-    // --- Stuck-action bookkeeping (see check_action_timeout) ----------------
+    // Stuck-action bookkeeping (see check_action_timeout)
     //
     // Re-assert the latch last so it outranks both the state->action mapping
     // above and the AFC.message block, which also writes operation_detail.
@@ -2993,9 +3046,7 @@ void AmsBackendAfc::apply_afc_state(const afc::StateDelta& afc, std::string& def
     }
 }
 
-// ============================================================================
 // AFC Object Parsing (AFC_stepper, AFC_hub, AFC_extruder)
-// ============================================================================
 
 void AmsBackendAfc::apply_lane_status(int slot_index, const std::string& lane_name,
                                       const afc::LaneStatusDelta& data) {
@@ -3516,12 +3567,30 @@ void AmsBackendAfc::apply_hub(const std::string& hub_name, const afc::HubDelta& 
         refresh_tip_method_locked();
     }
 
-    // Store bowden length from hub — in multi-hub setups, all hubs share the same
-    // bowden tube to the toolhead so last-writer-wins is acceptable here
+    // Kept per hub: a CANVAS's 8 mm hub at the toolhead and a Box Turtle's long bowden can
+    // sit on one printer, and each slider must show and set its own hub's length.
     if (data.bowden_length) {
-        bowden_length_ = *data.bowden_length;
-        spdlog::trace("[AMS AFC] Hub bowden length: {}mm", bowden_length_);
+        hub_bowden_lengths_[hub_name] = *data.bowden_length;
+        spdlog::trace("[AMS AFC] Hub {} bowden length: {}mm", hub_name, *data.bowden_length);
     }
+}
+
+std::string AmsBackendAfc::bowden_hub_unlocked(int tool_index) const {
+    if (tool_index >= 0 && tool_index < static_cast<int>(extruders_.size())) {
+        const std::string& ext_name = extruders_[static_cast<size_t>(tool_index)].name;
+        for (const auto& unit : unit_infos_) {
+            if (!unit.hubs.empty() && std::find(unit.extruders.begin(), unit.extruders.end(),
+                                                ext_name) != unit.extruders.end()) {
+                return unit.hubs[0];
+            }
+        }
+    }
+    return hub_names_.empty() ? std::string() : hub_names_[0];
+}
+
+std::optional<float> AmsBackendAfc::hub_bowden_length_unlocked(const std::string& hub) const {
+    const auto it = hub_bowden_lengths_.find(hub);
+    return it == hub_bowden_lengths_.end() ? std::nullopt : std::optional<float>(it->second);
 }
 
 void AmsBackendAfc::apply_buffer(const std::string& buffer_name, const afc::BufferDelta& data) {
@@ -4050,13 +4119,16 @@ void AmsBackendAfc::rebuild_unit_map_from_klipper() {
 
             spdlog::debug("[AMS AFC] Reorganized {} units from unit-level objects",
                           unit_infos_.size());
+            if (every_unit_type(unit_infos_, &AfcUnitTypeRow::lanes_count_from_one)) {
+                system_info_.lanes_count_from_zero = false;
+            } else {
+                system_info_.lanes_count_from_zero.reset();
+            }
         }
     }
 }
 
-// ============================================================================
 // Version Detection
-// ============================================================================
 
 bool AmsBackendAfc::apply_afc_version_response(const nlohmann::json& response) {
     const nlohmann::json& value = afc::database_item_value(response);
@@ -4260,23 +4332,24 @@ bool AmsBackendAfc::apply_gcode_help_response(const nlohmann::json& response) {
     // under the bare name.
     const bool has_spool_temp = gcode_help_lists(response, "AFC_SET_SPOOL_TEMP").value_or(false);
     const bool has_filament_info = gcode_help_lists(response, "SET_FILAMENT_INFO").value_or(false);
+    const bool has_filament_id = gcode_help_lists(response, "SET_FILAMENT_ID").value_or(false);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         has_toolhead_calibration_ = *has_toolhead_cal;
         has_spool_temp_command_ = has_spool_temp;
         has_filament_info_command_ = has_filament_info;
+        has_filament_id_command_ = has_filament_id;
     }
     spdlog::debug("[AMS AFC] AFC_TOOLHEAD_CALIBRATION {}, AFC_SET_SPOOL_TEMP {}, "
-                  "SET_FILAMENT_INFO {}",
+                  "SET_FILAMENT_INFO {}, SET_FILAMENT_ID {}",
                   *has_toolhead_cal ? "available" : "not registered",
                   has_spool_temp ? "available" : "not registered",
-                  has_filament_info ? "available" : "not registered");
+                  has_filament_info ? "available" : "not registered",
+                  has_filament_id ? "available" : "not registered");
     return true;
 }
 
-// ============================================================================
 // Initial State Query
-// ============================================================================
 
 void AmsBackendAfc::query_initial_state() {
     if (!client_) {
@@ -4348,9 +4421,7 @@ void AmsBackendAfc::query_initial_state() {
         });
 }
 
-// ============================================================================
 // Lane Data Queries
-// ============================================================================
 
 void AmsBackendAfc::query_lane_data() {
     if (!client_) {
@@ -4966,7 +5037,7 @@ bool AmsBackendAfc::toolhead_sensor_known_fitted() const {
 }
 
 void AmsBackendAfc::apply_mount_state(bool extruder_set_active_slot, bool afc_stated_unloaded) {
-    // --- AFC's own carriage signal, preferred where it exists ---
+    // AFC's own carriage signal, preferred where it exists
     //
     // Gated on more than one extruder. A Box Turtle has a single extruder and no
     // carriage at all; if AFC publishes on_shuttle:false there, reading it would
@@ -5386,9 +5457,7 @@ void AmsBackendAfc::reorganize_slots() {
                  system_info_.total_slots);
 }
 
-// ============================================================================
 // Filament Operations
-// ============================================================================
 
 // check_preconditions() provided by AmsSubscriptionBackend
 
@@ -5637,9 +5706,7 @@ AmsError AmsBackendAfc::do_change_tool(int tool_number) {
     return dispatch_operation(std::move(cmd), AmsAction::SELECTING);
 }
 
-// ============================================================================
 // Recovery Operations
-// ============================================================================
 
 AmsError AmsBackendAfc::recover() {
     {
@@ -6107,6 +6174,8 @@ SlotError AmsBackendAfc::lane_error_locked(const std::string& lane) const {
         lanes.push_back(slots_.name_of(i));
     err.sensor =
         faultpath::lane_sensor_at(last_seen_message_, lane, lane == current_lane_name_, lanes);
+    if (err.sensor == LaneSensor::PREP && !lane_has_prep_switch(unit_infos_, lane))
+        err.sensor = LaneSensor::LOAD;
     return err;
 }
 
@@ -6363,9 +6432,7 @@ AmsError AmsBackendAfc::do_cancel() {
                                 lv_tr("AFC failure reset failed"));
 }
 
-// ============================================================================
 // Configuration Operations
-// ============================================================================
 
 namespace {
 
@@ -6407,6 +6474,15 @@ float set_weight_grams(float grams) {
 std::string set_weight_command(const std::string& lane_name, float remaining_weight_g) {
     return fmt::format("SET_WEIGHT LANE={} WEIGHT={:.0f}", lane_name,
                        set_weight_grams(remaining_weight_g));
+}
+
+/// The OrcaSlicer filament preset id AFC's lane carries for @p info: the linked
+/// spool's own id, else the catalog product's. A family's Generic preset is a
+/// material claim the lane's own type already makes, so it is empty here.
+std::string afc_filament_id(const SlotInfo& info) {
+    const auto orca = helix::ams::orca_filament_id_for(
+        helix::ams::user_override_from_slot_info(info, info.material, nullptr));
+    return orca.generic ? std::string() : orca.id;
 }
 
 /// AFC_SET_SPOOL_TEMP for an edit that changed a stated temperature, or for any
@@ -6618,6 +6694,24 @@ AmsError AmsBackendAfc::apply_user_edit(int slot_index, const SlotInfo& info) {
                 execute_gcode(fmt::format("SET_FILAMENT_INFO LANE={} VENDOR={} NAME={}", lane_name,
                                           quoted(info.brand),
                                           quoted(info.firmware_filament_name())));
+            }
+
+            // The Orca filament id, where AFC has a lane field for it. Only an
+            // id the edit changed goes out, or one AFC just wiped (a spool fetch
+            // rewrites the lane, an unlink runs clear_values()). An empty id
+            // clears the field.
+            if (has_filament_id_command_) {
+                const std::string filament_id = afc_filament_id(info);
+                const bool wiped = fetch_spool || unlinking;
+                if (filament_id != afc_filament_id(before) || (wiped && !filament_id.empty())) {
+                    if (filament_id.empty() || IMoonrakerAPI::is_safe_gcode_param(filament_id)) {
+                        execute_gcode(fmt::format("SET_FILAMENT_ID LANE={} FILAMENT_ID={}",
+                                                  lane_name, filament_id));
+                    } else {
+                        spdlog::warn("[AMS AFC] Skipping SET_FILAMENT_ID - unsafe id: {}",
+                                     filament_id);
+                    }
+                }
             }
 
             // Tool mapping (lane → tool number) via SET_MAP.
@@ -6836,9 +6930,7 @@ AmsError AmsBackendAfc::set_tool_mapping_impl(int tool_number, int slot_index) {
     return AmsErrorHelper::success();
 }
 
-// ============================================================================
 // Bypass Mode Operations
-// ============================================================================
 
 AmsError AmsBackendAfc::enable_bypass() {
     {
@@ -6922,9 +7014,7 @@ AmsError AmsBackendAfc::can_load_lane(int /*slot_index*/) const {
     return lane_load_refusal_locked();
 }
 
-// ============================================================================
 // Endless Spool Operations
-// ============================================================================
 
 helix::printer::EndlessSpoolCapabilities AmsBackendAfc::get_endless_spool_capabilities() const {
     // AFC has no global on/off switch: a lane either names a runout lane or it
@@ -6937,9 +7027,7 @@ helix::printer::EndlessSpoolCapabilities AmsBackendAfc::get_endless_spool_capabi
             .editability = helix::printer::EndlessSpoolEditability::PerSlot};
 }
 
-// ============================================================================
 // Tool Mapping Operations
-// ============================================================================
 
 std::vector<int> AmsBackendAfc::get_tool_mapping() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -7066,9 +7154,7 @@ AmsError AmsBackendAfc::reset_tool_mappings() {
 // the runout lanes, and the "loop the setter with -1" fallback is
 // AmsBackend::reset_endless_spool() for every editable backend.
 
-// ============================================================================
 // AFC Config File Management
-// ============================================================================
 
 void AmsBackendAfc::load_afc_configs() {
     if (configs_loading_.load() || configs_loaded_.load()) {
@@ -7084,13 +7170,10 @@ void AmsBackendAfc::load_afc_configs() {
 
     // Create managers if not yet created (share lifetime token for callback safety)
     if (!afc_config_) {
-        afc_config_ = std::make_unique<AfcConfigManager>(api_, lifetime_.token());
-    }
-    if (!macro_vars_config_) {
-        macro_vars_config_ = std::make_unique<AfcConfigManager>(api_, lifetime_.token());
+        afc_config_ = std::make_unique<AfcConfigManager>(api_, lifetime_.token(), "AFC/AFC.cfg");
     }
 
-    // Track completion of both loads
+    // Track completion of AFC.cfg and the unit files
     auto loads_remaining = std::make_shared<std::atomic<int>>(2);
 
     // Callbacks from download_file run on the libhv background thread.
@@ -7106,7 +7189,7 @@ void AmsBackendAfc::load_afc_configs() {
             return;
         }
         token.defer("AmsBackendAfc::load_afc_configs_done", [this]() {
-            // Both loads complete — release barrier ensures parser state is visible
+            // Every load complete — release barrier ensures parser state is visible
             configs_loading_.store(false, std::memory_order_relaxed);
             configs_loaded_.store(true, std::memory_order_release);
             spdlog::info("[AMS AFC] Config files loaded");
@@ -7128,27 +7211,7 @@ void AmsBackendAfc::load_afc_configs() {
         check_done();
     });
 
-    macro_vars_config_->load(
-        "AFC/AFC_Macro_Vars.cfg", [check_done](bool ok, const std::string& err) {
-            if (!ok) {
-                spdlog::warn("[AMS AFC] Failed to load AFC_Macro_Vars.cfg: {}", err);
-            }
-            check_done();
-        });
-}
-
-float AmsBackendAfc::get_macro_var_float(const std::string& key, float default_val) const {
-    if (!macro_vars_config_ || !macro_vars_config_->is_loaded()) {
-        return default_val;
-    }
-    return macro_vars_config_->parser().get_float(kMacroVarsSection, key, default_val);
-}
-
-bool AmsBackendAfc::get_macro_var_bool(const std::string& key, bool default_val) const {
-    if (!macro_vars_config_ || !macro_vars_config_->is_loaded()) {
-        return default_val;
-    }
-    return macro_vars_config_->parser().get_bool(kMacroVarsSection, key, default_val);
+    load_afc_unit_configs(check_done);
 }
 
 void AmsBackendAfc::update_tip_method_from_config() {
@@ -7165,14 +7228,9 @@ void AmsBackendAfc::update_tip_method_from_config() {
         TipConfig cfg;
         // Toolhead cutting (pin-based cutter at the nozzle) from the [AFC] section.
         cfg.tool_cut = parser.get_bool("AFC", "tool_cut", false);
-        // Hub cutting from [AFC_hub *] sections, where AFC.cfg carries them; the hub's own
-        // status names it wherever it is configured (apply_hub()).
-        for (const auto& section : parser.get_sections_matching("AFC_hub")) {
-            if (parser.get_bool(section, "cut", false)) {
-                cfg.hub_cut = true;
-                break;
-            }
-        }
+        // Hub cutting from [AFC_hub *] sections in AFC.cfg or a unit file; the hub's own
+        // status names it too once it arrives (apply_hub()).
+        cfg.hub_cut = any_config_hub_cuts();
         cfg.form_tip = parser.get_bool("AFC", "form_tip", false);
         tip_config_ = cfg;
     }
@@ -7209,30 +7267,22 @@ void AmsBackendAfc::refresh_tip_method_locked() {
     system_info_.tip_method = method;
 }
 
-// ============================================================================
 // Device Actions (AFC-specific calibration and speed settings)
-// ============================================================================
 
 std::vector<helix::printer::DeviceSection> AmsBackendAfc::get_device_sections() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    auto sections = helix::printer::afc_default_sections();
-
-    // AFC forms the tip whenever form_tip is on, after the cut where tool_cut is on too.
-    if (!unload_tip_steps_locked().form_tip) {
-        sections.erase(std::remove_if(sections.begin(), sections.end(),
-                                      [](const helix::printer::DeviceSection& s) {
-                                          return s.id == "tip_forming";
-                                      }),
-                       sections.end());
-    }
-
-    return sections;
+    return helix::printer::afc_default_sections();
 }
 
 namespace {
 
 /// A bowden length outside 100mm to the larger of 2000mm and 1.5x the current length.
-AmsError check_bowden_length(float length, float current) {
+AmsError check_bowden_length(float length, std::optional<float> known) {
+    if (!known) {
+        return AmsError(AmsResult::WRONG_STATE, "Bowden length not reported yet",
+                        lv_tr("Not available now"), lv_tr(kBowdenUnknownReason));
+    }
+    const float current = *known;
     const float max_len = std::max(2000.0f, current * 1.5f);
     if (length >= 100.0f && length <= max_len) {
         return AmsErrorHelper::success();
@@ -7252,9 +7302,9 @@ void erase_action_ids(std::vector<helix::printer::DeviceAction>& actions,
                   actions.end());
 }
 
-/// Where a config-backed action reads its value: the first [AFC_hub] section, a
-/// named section of AFC.cfg, or a variable of AFC_Macro_Vars.cfg.
-enum class ConfigSource : uint8_t { Hub, Afc, Macro };
+/// Where a config-backed action reads its value: the [AFC_hub] section of the hub the bowden
+/// slider sets, in whichever AFC file holds it, or a named section of AFC.cfg.
+enum class ConfigSource : uint8_t { Hub, Afc };
 
 struct ConfigBackedAction {
     const char* id;
@@ -7272,10 +7322,6 @@ constexpr ConfigBackedAction kConfigBackedActions[] = {
     {"hub_cut_dist",            ConfigSource::Hub,   nullptr,    "cut_dist",                         false, 0.0f,   "cut distance"},
     {"hub_bowden_length",       ConfigSource::Hub,   nullptr,    "afc_bowden_length",                false, 450.0f, "bowden length"},
     {"assisted_retract",        ConfigSource::Hub,   nullptr,    "assisted_retract",                 true,  0.0f,   "assisted retract"},
-    {"ramming_volume",          ConfigSource::Macro, nullptr,    "variable_ramming_volume",          false, 0.0f,   "value"},
-    {"unloading_speed_start",   ConfigSource::Macro, nullptr,    "variable_unloading_speed_start",   false, 0.0f,   "value"},
-    {"cooling_tube_length",     ConfigSource::Macro, nullptr,    "variable_cooling_tube_length",     false, 0.0f,   "value"},
-    {"cooling_tube_retraction", ConfigSource::Macro, nullptr,    "variable_cooling_tube_retraction", false, 0.0f,   "value"},
     {"purge_enabled",           ConfigSource::Afc,   "AFC",      "poop",                             true,  0.0f,   "purge state"},
     {"purge_length",            ConfigSource::Afc,   "AFC_poop", "purge_length",                     false, 70.0f,  "purge length"},
     {"brush_enabled",           ConfigSource::Afc,   "AFC",      "wipe",                             true,  0.0f,   "brush state"},
@@ -7300,16 +7346,6 @@ std::vector<helix::printer::DeviceAction> AmsBackendAfc::get_device_actions() co
 
     auto actions = helix::printer::afc_default_actions();
 
-    // get_device_sections() drops the tip_forming section unless AFC forms tips;
-    // the section's actions go with it. An action whose section is not declared
-    // renders nowhere.
-    if (!unload_tip_steps_locked().form_tip) {
-        actions.erase(
-            std::remove_if(actions.begin(), actions.end(),
-                           [](const DeviceAction& a) { return a.section == "tip_forming"; }),
-            actions.end());
-    }
-
     if (has_toolhead_calibration_) {
         helix::printer::afc_add_toolhead_calibration_action(actions);
     }
@@ -7325,8 +7361,10 @@ std::vector<helix::printer::DeviceAction> AmsBackendAfc::get_device_actions() co
     // Overlay dynamic values onto default actions
     for (auto& a : actions) {
         if (a.id == "bowden_length") {
-            a.current_value = bowden_length_;
-            a.max_value = std::max(2000.0f, bowden_length_ * 1.5f);
+            if (const auto bowden = hub_bowden_length_unlocked(bowden_hub_unlocked(-1))) {
+                a.current_value = *bowden;
+                a.max_value = std::max(2000.0f, *bowden * 1.5f);
+            }
         }
         if (a.id == "unload_at_end") {
             a.current_value = SettingsManager::instance().get_unload_after_print();
@@ -7355,11 +7393,11 @@ std::vector<helix::printer::DeviceAction> AmsBackendAfc::get_device_actions() co
     if (num_extruders_ > 1 && !extruders_.empty()) {
         erase_action_ids(actions, {"bowden_length"});
         for (int i = 0; i < static_cast<int>(extruders_.size()); ++i) {
-            DeviceAction a =
-                DeviceAction::slider("bowden_T" + std::to_string(i), "Bowden Length", "setup",
-                                     bowden_length_, // shared default until per-extruder tracking
-                                     100.0f, std::max(2000.0f, bowden_length_ * 1.5f), "mm",
-                                     "ruler", "Bowden tube length to this tool");
+            const auto bowden = hub_bowden_length_unlocked(bowden_hub_unlocked(i));
+            DeviceAction a = DeviceAction::slider("bowden_T" + std::to_string(i), "Bowden Length",
+                                                  "setup", bowden.value_or(100.0f), 100.0f,
+                                                  std::max(2000.0f, bowden.value_or(0.0f) * 1.5f),
+                                                  "mm", "ruler", "Bowden tube length to this tool");
             a.tool_index = i;
             a.extruder = klipper_extruder_name_unlocked(extruders_[static_cast<size_t>(i)].name);
             actions.push_back(std::move(a));
@@ -7425,46 +7463,47 @@ std::vector<helix::printer::DeviceAction> AmsBackendAfc::get_device_actions() co
         actions.push_back(std::move(a));
     }
 
-    // ---- Overlay dynamic values from config onto default actions ----
+    // Overlay dynamic values from config onto default actions
 
     // Acquire barrier pairs with release in load_afc_configs() to ensure
     // parser state written on bg thread is visible here on the main thread.
     bool loaded = configs_loaded_.load(std::memory_order_acquire);
     bool cfg_ready = loaded && afc_config_ && afc_config_->is_loaded();
-    bool macro_ready = loaded && macro_vars_config_ && macro_vars_config_->is_loaded();
-    std::string not_loaded_reason = TR_NOOP("Loading configuration...");
+    using LoadState = AfcConfigManager::LoadState;
+    const auto state_of = [loaded](const std::unique_ptr<AfcConfigManager>& m) {
+        return loaded && m ? m->load_state() : LoadState::Pending;
+    };
+    const LoadState cfg_state = state_of(afc_config_);
 
-    std::string hub_section;
-    if (cfg_ready) {
-        auto hubs = afc_config_->parser().get_sections_matching("AFC_hub");
-        if (!hubs.empty()) {
-            hub_section = hubs[0];
-        }
-    }
-    bool hub_ready = cfg_ready && !hub_section.empty();
-
-    bool has_changes = (afc_config_ && afc_config_->has_unsaved_changes()) ||
-                       (macro_vars_config_ && macro_vars_config_->has_unsaved_changes());
+    // The hub the bowden slider sets, in whichever file holds its section (AFC.cfg, or the
+    // unit's own AFC_<unit>.cfg as AFC's installer writes it).
+    const std::string hub_name = bowden_hub_unlocked(-1);
+    const bool hub_found = loaded && hub_config_unlocked(hub_name).config != nullptr;
+    const bool hub_failed = loaded && hub_config_fetch_failed(hub_found);
+    const bool hub_ready = hub_found && !hub_failed;
 
     for (auto& a : actions) {
         const auto* row = find_config_backed_action(a.id);
         if (row == nullptr) {
             continue;
         }
-        const bool ready = row->source == ConfigSource::Hub     ? hub_ready
-                           : row->source == ConfigSource::Macro ? macro_ready
-                                                                : cfg_ready;
+        // A section AFC.cfg lacks has nothing to edit: upstream's AFC.cfg has no [AFC_poop].
+        const bool ready = row->source == ConfigSource::Hub
+                               ? hub_ready
+                               : cfg_ready && afc_config_->parser().has_section(row->section);
         a.enabled = ready;
         if (!ready) {
-            a.disable_reason = not_loaded_reason;
+            const bool failed =
+                row->source == ConfigSource::Hub ? hub_failed : cfg_state == LoadState::Failed;
+            a.disable_reason = failed ? TR_NOOP("Could not read the AFC config")
+                                      : TR_NOOP("Loading configuration...");
             continue;
         }
-        if (row->source == ConfigSource::Macro) {
-            a.current_value = std::any(get_macro_var_float(row->key, row->fallback));
-            continue;
-        }
-        const auto& parser = afc_config_->parser();
-        const std::string section = row->source == ConfigSource::Hub ? hub_section : row->section;
+        // A hub's key reads from the file whose value Klipper uses.
+        const bool on_hub = row->source == ConfigSource::Hub;
+        const HubConfig hub = on_hub ? hub_config_unlocked(hub_name, row->key) : HubConfig{};
+        const auto& parser = on_hub ? hub.config->parser() : afc_config_->parser();
+        const std::string section = on_hub ? hub.section : row->section;
         if (row->is_bool) {
             a.current_value = std::any(parser.get_bool(section, row->key, row->fallback != 0.0f));
         } else {
@@ -7472,7 +7511,169 @@ std::vector<helix::printer::DeviceAction> AmsBackendAfc::get_device_actions() co
         }
     }
 
+    // A setting whose file the printer does not have, or whose section no loaded file holds,
+    // has nothing to edit (COSMOS keeps AFC's config read-only elsewhere, with no AFC/
+    // directory), so it goes. A fetch that failed keeps it, disabled, saying so.
+    actions.erase(std::remove_if(actions.begin(), actions.end(),
+                                 [&](const DeviceAction& a) {
+                                     const auto* row = find_config_backed_action(a.id);
+                                     if (!row || a.enabled) {
+                                         return false;
+                                     }
+                                     if (row->source == ConfigSource::Hub) {
+                                         return loaded && !hub_failed;
+                                     }
+                                     return cfg_state == LoadState::Missing || cfg_ready;
+                                 }),
+                  actions.end());
+
+    // Until its hub states its bowden length a slider has none to edit, and a default shown
+    // in its place would be sent on the first touch.
+    for (auto& a : actions) {
+        const bool single = a.id == "bowden_length";
+        if (!single && a.id.rfind("bowden_T", 0) != 0) {
+            continue;
+        }
+        const int tool =
+            single ? -1 : helix::text_io::parse_leading<int>(a.id.substr(8)).value_or(-1);
+        if (!hub_bowden_length_unlocked(bowden_hub_unlocked(tool))) {
+            a.enabled = false;
+            a.disable_reason = kBowdenUnknownReason;
+        }
+    }
+
+    // A slider cannot show a value outside its range, and the first touch would send one
+    // inside it: a CANVAS's hub sits at the toolhead, 8 mm from the gears, under a bowden
+    // slider that starts at 100 mm. Such a row stays, disabled, saying why.
+    for (auto& a : actions) {
+        const auto* v = std::any_cast<float>(&a.current_value);
+        if (a.type == ActionType::SLIDER && a.enabled && v &&
+            (*v < a.min_value || *v > a.max_value)) {
+            a.enabled = false;
+            a.disable_reason = fmt::format(
+                fmt::runtime(lv_tr("Set to {} in the config, outside this control's range")),
+                fmt::format("{:g} {}", *v, a.unit));
+        }
+    }
+
+    if (every_unit_type(unit_infos_, &AfcUnitTypeRow::no_lane_motor_timer)) {
+        erase_action_ids(actions, {"reset_motor"});
+    }
+
+    // AFC answers a calibration request on these units with a prompt saying they have none.
+    if (every_unit_type(unit_infos_, &AfcUnitTypeRow::refuses_calibration)) {
+        for (auto& a : actions) {
+            if (a.id == "calibration_wizard") {
+                a.enabled = false;
+                a.disable_reason = TR_NOOP("This unit has no calibration");
+            }
+        }
+    }
+
     return actions;
+}
+
+AmsError AmsBackendAfc::write_config_setting(const std::string& action_id, const std::any& value) {
+    const auto* found_row = find_config_backed_action(action_id);
+    if (found_row == nullptr) {
+        return AmsErrorHelper::not_supported("Unknown action: " + action_id);
+    }
+    const ConfigBackedAction& row = *found_row;
+    // AFC reads these at startup. Only the hub's bowden length has a command that applies
+    // it now (SET_BOWDEN_LENGTH, muxed on the hub's name); the others wait for a restart.
+    const bool live =
+        row.source == ConfigSource::Hub && std::string_view(row.key) == "afc_bowden_length";
+    AfcConfigManager* config = nullptr;
+    std::string section;
+    std::string hub_name;
+    std::optional<float> live_length;
+    switch (row.source) {
+    case ConfigSource::Hub: {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // The hub the bowden slider sets, in the file whose value Klipper uses.
+        if (configs_loaded_.load(std::memory_order_acquire)) {
+            HubConfig found = hub_config_unlocked(bowden_hub_unlocked(-1), row.key);
+            config = found.config;
+            section = std::move(found.section);
+        }
+        if (!config) {
+            return AmsError(AmsResult::WRONG_STATE, "No hub section found in AFC config",
+                            lv_tr("No hub configured"), lv_tr("Check AFC configuration"));
+        }
+        if (hub_config_fetch_failed(true)) {
+            return AmsError(AmsResult::WRONG_STATE, "An AFC unit file did not load",
+                            lv_tr("Could not read the AFC config"), "");
+        }
+        hub_name = hub_name_of_section(section);
+        live_length = hub_bowden_length_unlocked(hub_name);
+        break;
+    }
+    case ConfigSource::Afc:
+        config = afc_config_.get();
+        section = row.section;
+        break;
+    }
+    if (!config || !config->is_loaded()) {
+        return AmsError(AmsResult::WRONG_STATE, "AFC config not loaded",
+                        lv_tr("Configuration not available"), lv_tr("Wait for config to load"));
+    }
+
+    const auto& parser = config->parser();
+    const auto keys = parser.get_keys(section);
+    const bool has_key = std::find(keys.begin(), keys.end(), row.key) != keys.end();
+    std::string text;
+    bool unchanged = false;
+    if (row.is_bool) {
+        const auto [val, value_err] = printer::device_action_value<bool>(value, row.what);
+        if (!value_err) {
+            return value_err;
+        }
+        text = val ? "True" : "False";
+        unchanged = has_key && parser.get_bool(section, row.key, !val) == val;
+    } else {
+        const auto [val, value_err] = printer::device_action_value<float>(value, row.what);
+        if (!value_err) {
+            return value_err;
+        }
+        text = fmt::format("{:g}", val);
+        unchanged = has_key && parser.get_float(section, row.key, val + 1.0f) == val;
+        if (live) {
+            // Unknown until the hub reports it: then the slider's own 100-2000 mm.
+            if (AmsError range_err = check_bowden_length(val, live_length.value_or(0.0f));
+                !range_err) {
+                return range_err;
+            }
+        }
+        // The running length is the hub's own, which a SET_BOWDEN_LENGTH since startup moves
+        // away from the file's.
+        if (live && live_length) {
+            if (*live_length != val) {
+                if (AmsError err = execute_gcode(
+                        fmt::format("SET_BOWDEN_LENGTH HUB={} LENGTH={}", hub_name, text));
+                    !err) {
+                    return err;
+                }
+            }
+        }
+    }
+    if (unchanged) {
+        return AmsErrorHelper::success();
+    }
+
+    const std::string file = config->loaded_filename();
+    config->write_key(section, row.key, text,
+                      [file, key = std::string(row.key)](bool ok, const std::string& err) {
+                          if (!ok) {
+                              NOTIFY_ERROR("{}: {}", lv_tr("Failed to save configuration"), err);
+                              spdlog::error("[AMS AFC] Writing {} to {} failed: {}", key, file,
+                                            err);
+                          }
+                      });
+    // The control's own confirmation carries the note, so one toast says both. A bowden length
+    // with no running length to set applies after a restart too.
+    return live && live_length ? AmsErrorHelper::success()
+                               : AmsError(AmsResult::SUCCESS, "", "",
+                                          lv_tr("Applies after the next Klipper restart"));
 }
 
 AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
@@ -7501,14 +7702,15 @@ AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
             return value_err;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (AmsError range_err = check_bowden_length(length, bowden_length_); !range_err) {
+        // AFC uses SET_BOWDEN_LENGTH HUB={hub_name} LENGTH={mm}, to the hub the slider shows.
+        const std::string hub_name = bowden_hub_unlocked(-1);
+        if (AmsError range_err = check_bowden_length(length, hub_bowden_length_unlocked(hub_name));
+            !range_err) {
             return range_err;
         }
-        // AFC uses SET_BOWDEN_LENGTH HUB={hub_name} LENGTH={mm}
-        if (!hub_names_.empty()) {
-            std::string hub_name = hub_names_[0];
+        if (!hub_name.empty()) {
             return execute_gcode("SET_BOWDEN_LENGTH HUB=" + hub_name +
-                                 " LENGTH=" + std::to_string(static_cast<int>(length)));
+                                 fmt::format(" LENGTH={:g}", length));
         }
         return AmsErrorHelper::not_supported("No AFC hubs configured");
     } else if (action_id.rfind("bowden_T", 0) == 0) {
@@ -7519,30 +7721,21 @@ AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
             return value_err;
         }
         std::lock_guard<std::mutex> lock(mutex_);
-        if (AmsError range_err = check_bowden_length(length, bowden_length_); !range_err) {
-            return range_err;
-        }
         // Extract tool index from action_id (e.g., "bowden_T0" -> 0)
         const int tool_idx = helix::text_io::parse_leading<int>(action_id.substr(8)).value_or(-1);
         if (tool_idx >= 0 && tool_idx < static_cast<int>(extruders_.size())) {
-            // Find the hub for this extruder by matching unit membership
-            std::string hub_name;
-            const std::string& ext_name = extruders_[tool_idx].name;
-            for (const auto& unit : unit_infos_) {
-                auto it = std::find(unit.extruders.begin(), unit.extruders.end(), ext_name);
-                if (it != unit.extruders.end() && !unit.hubs.empty()) {
-                    hub_name = unit.hubs[0];
-                    break;
-                }
-            }
-            if (hub_name.empty() && !hub_names_.empty()) {
-                hub_name = hub_names_[0];
-            }
+            // The hub of this extruder's unit, whose length the slider showed.
+            const std::string hub_name = bowden_hub_unlocked(tool_idx);
             if (hub_name.empty()) {
                 return AmsErrorHelper::not_supported("No AFC hub found for extruder");
             }
+            if (AmsError range_err =
+                    check_bowden_length(length, hub_bowden_length_unlocked(hub_name));
+                !range_err) {
+                return range_err;
+            }
             return execute_gcode("SET_BOWDEN_LENGTH HUB=" + hub_name +
-                                 " LENGTH=" + std::to_string(static_cast<int>(length)));
+                                 fmt::format(" LENGTH={:g}", length));
         }
         return AmsErrorHelper::not_supported("Invalid extruder index: " + std::to_string(tool_idx));
     } else if (action_id == "speed_fwd" || action_id == "speed_rev") {
@@ -7661,7 +7854,7 @@ AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
         return AmsErrorHelper::success();
     }
 
-    // ---- Toolhead distance actions (single + multi-extruder) ----
+    // Toolhead distance actions (single + multi-extruder)
     // Longest-prefix-first: tool_stn is a prefix of tool_stn_unload
     auto parse_toolhead_action = [](const std::string& id) -> std::pair<std::string, int> {
         static const std::vector<std::string> fields = {"tool_sensor_after_extruder",
@@ -7723,46 +7916,7 @@ AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
         return AmsErrorHelper::success();
     }
 
-    // ---- Config-backed hub and tip-forming macro var actions ----
-    // Each marks its file dirty; the user saves the changes together.
-    if (const auto* row = find_config_backed_action(action_id);
-        row != nullptr && row->source != ConfigSource::Afc) {
-        const bool hub = row->source == ConfigSource::Hub;
-        AfcConfigManager* config = hub ? afc_config_.get() : macro_vars_config_.get();
-        if (!config || !config->is_loaded()) {
-            return AmsError(AmsResult::WRONG_STATE,
-                            hub ? "AFC config not loaded" : "Macro vars config not loaded",
-                            lv_tr("Configuration not available"), lv_tr("Wait for config to load"));
-        }
-        std::string section = kMacroVarsSection;
-        if (hub) {
-            auto hubs = config->parser().get_sections_matching("AFC_hub");
-            if (hubs.empty()) {
-                return AmsError(AmsResult::WRONG_STATE, "No hub section found in AFC config",
-                                lv_tr("No hub configured"), lv_tr("Check AFC configuration"));
-            }
-            section = std::move(hubs[0]);
-        }
-        std::string text;
-        if (row->is_bool) {
-            const auto [val, value_err] = printer::device_action_value<bool>(value, row->what);
-            if (!value_err) {
-                return value_err;
-            }
-            text = val ? "True" : "False";
-        } else {
-            const auto [val, value_err] = printer::device_action_value<float>(value, row->what);
-            if (!value_err) {
-                return value_err;
-            }
-            text = fmt::format("{:g}", val);
-        }
-        config->parser().set(section, row->key, text);
-        config->mark_dirty();
-        return AmsErrorHelper::success();
-    }
-
-    // ---- Purge/wipe toggles — immediate via AFC_TOGGLE_MACRO G-code ----
+    // Purge/wipe toggles — immediate via AFC_TOGGLE_MACRO G-code
     if (action_id == "purge_enabled") {
         const auto [val, value_err] = printer::device_action_value<bool>(value, "purge state");
         if (!value_err) {
@@ -7780,23 +7934,9 @@ AmsError AmsBackendAfc::do_execute_device_action(const std::string& action_id,
         return AmsErrorHelper::success();
     }
 
-    // ---- Purge length — config-backed, no runtime G-code available ----
-    if (action_id == "purge_length") {
-        if (!afc_config_ || !afc_config_->is_loaded()) {
-            return AmsError(AmsResult::WRONG_STATE, "AFC config not loaded",
-                            lv_tr("Configuration not available"), lv_tr("Wait for config to load"));
-        }
-        const auto [val, value_err] = printer::device_action_value<float>(value, "purge length");
-        if (!value_err) {
-            return value_err;
-        }
-        afc_config_->parser().set("AFC_poop", "purge_length", fmt::format("{:g}", val));
-        afc_config_->mark_dirty();
-        afc_config_->save("AFC/AFC.cfg", [](bool ok, const std::string& err) {
-            if (!ok)
-                spdlog::error("[AMS AFC] Failed to save purge_length: {}", err);
-        });
-        return AmsErrorHelper::success();
+    // The other config-backed settings are written at once to the file that holds them.
+    if (find_config_backed_action(action_id) != nullptr) {
+        return write_config_setting(action_id, value);
     }
 
     return AmsErrorHelper::not_supported("Unknown action: " + action_id);

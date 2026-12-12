@@ -20,6 +20,7 @@
 #include "../test_helpers/config_test_access.h"
 #include "../test_helpers/press_wash_probe.h"
 #include "../test_helpers/process_async_timers.h"
+#include "../test_helpers/scoped_single_instance_def.h"
 #include "config.h"
 #include "core/update_queue.h"
 #include "display_settings_manager.h"
@@ -568,13 +569,13 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
                  "Widget catalog: selecting a widget inside a category closes both levels",
                  "[widget_catalog][1016]") {
-    // Find a single-instance, ungated widget and make sure it reads as unplaced,
-    // so its row is clickable rather than dimmed.
+    // Find an ungated widget and make sure it reads as unplaced, so its row is
+    // clickable rather than dimmed.
     const PanelWidgetDef* target = nullptr;
     const WidgetCategoryDef* target_cat = nullptr;
     for (const auto& cat : get_widget_categories()) {
         for (const auto* def : WidgetCatalogOverlay::widgets_in_category(cat.id)) {
-            if (!def->multi_instance && def->hardware_gate_subject == nullptr) {
+            if (def->hardware_gate_subject == nullptr) {
                 target = def;
                 target_cat = &cat;
                 break;
@@ -610,9 +611,10 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     lv_obj_send_event(row, LV_EVENT_CLICKED, nullptr);
     settle();
 
-    // The selection is reported exactly once, with the id of the row tapped.
+    // The selection is reported exactly once, for the widget whose row was tapped
+    // (a placed multi-instance widget comes back as a new copy's instance id).
     REQUIRE(selected_ids_.size() == 1);
-    CHECK(selected_ids_[0] == std::string(target->id));
+    CHECK(std::string(widget_type_id(selected_ids_[0])) == std::string(target->id));
 
     // And both overlays are gone, with the close reported exactly once.
     CHECK(close_count_ == 1);
@@ -990,16 +992,17 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
 TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
                  "Widget catalog: search results keep placed widgets dimmed with their badge",
                  "[widget_catalog][1016][search]") {
-    // Find a placed, single-instance, ungated widget: its search row must be
-    // visible but not tappable, and carry the "Placed" marker.
+    // A placed, ungated widget made single-instance for the case: its search
+    // row must be visible but not tappable, and carry the "Placed" marker.
     const PanelWidgetDef* target = nullptr;
     for (const auto& def : get_all_widget_defs()) {
-        if (!def.multi_instance && !def_is_gated_here(def) && widget_config_->is_placed(def.id)) {
+        if (!def_is_gated_here(def) && widget_config_->is_placed(def.id)) {
             target = &def;
             break;
         }
     }
     REQUIRE(target != nullptr); // proves the placed branch is reachable at all
+    ScopedSingleInstanceDef single(target->id);
     INFO("placed widget: " << target->id);
 
     open_catalog();
@@ -1449,4 +1452,38 @@ TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
     unregister_runtime_widget_def("rt-hash-tile");
     deliver_defs_change();
     settle();
+}
+
+TEST_CASE_METHOD(WidgetCatalogCategoryFixture,
+                 "Widget catalog: a widget whose hidden_when_native object is native is left out",
+                 "[widget_catalog][widget_registry][plugin]") {
+    helix::ScopeExit cleanup([] {
+        unregister_runtime_widget_def("rt-retired-tile");
+        unregister_runtime_widget_def("rt-kept-tile");
+    });
+    auto retired = make_runtime_def("rt-retired-tile", "Qz Retired Tile");
+    retired.hidden_when_native = "ff_vds"; // a native dryer provider
+    auto kept = make_runtime_def("rt-kept-tile", "Qz Kept Tile");
+    kept.hidden_when_native = "no_such_klipper_object";
+    REQUIRE(register_runtime_widget_def(retired));
+    REQUIRE(register_runtime_widget_def(kept));
+
+    open_catalog();
+    build_search_rows();
+
+    std::vector<std::string> plugin_ids;
+    for (const auto* def : WidgetCatalogOverlay::widgets_in_category(WidgetCategory::Plugins)) {
+        plugin_ids.emplace_back(def->id);
+    }
+    CHECK(std::find(plugin_ids.begin(), plugin_ids.end(), "rt-retired-tile") == plugin_ids.end());
+    CHECK(std::find(plugin_ids.begin(), plugin_ids.end(), "rt-kept-tile") != plugin_ids.end());
+
+    type_query("Qz");
+    CHECK(visible_rows(search_results()) == 1);
+    CHECK_FALSE(lv_obj_is_hidden(lv_obj_find_by_name(search_results(), "rt-kept-tile")));
+
+    // The browse page of the Plugins category lists only the kept one.
+    type_query("");
+    dive_category(*find_widget_category(WidgetCategory::Plugins));
+    CHECK(visible_rows(category_scroll()) == 1);
 }

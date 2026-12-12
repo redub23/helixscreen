@@ -10,6 +10,7 @@
 #include "display_format.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl.h"
+#include "printer_plugin_status_state.h"
 #include "printer_state.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -174,7 +175,7 @@ void StorageSettingsOverlay::confirm_cleanup(std::size_t index) {
 }
 
 void StorageSettingsOverlay::run_cleanup(std::size_t index) {
-    if (busy_ || !service_) {
+    if (!service_) {
         return;
     }
     busy_ = true;

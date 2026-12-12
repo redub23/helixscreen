@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <string>
 
-namespace helix::theme_detail {
+namespace helix::theme::detail {
 
 /// Canonical ui_xml directory for token discovery, resolved once through the
 /// asset-root seam. On CWD-less targets (ESP-IDF VFS) this is an absolute path
@@ -37,6 +37,10 @@ int64_t set_token_racy_window_ns(int64_t ns);
 inline constexpr const char* kSizeSuffixes[] = {"_micro", "_tiny",   "_small",  "_medium",
                                                 "_large", "_xlarge", "_xxlarge"};
 inline constexpr int kSizeSuffixCount = sizeof(kSizeSuffixes) / sizeof(kSizeSuffixes[0]);
+
+/// Drop the live recolor's memo of the faces the muted text tokens name, so the
+/// next recolor reads them again; called whenever those tokens are re-pointed.
+void invalidate_muted_text_fonts();
 
 /// Tier number of a size suffix, or -1 when `suffix` is not on the ladder.
 int tier_for_suffix(const char* suffix);
@@ -181,4 +185,4 @@ struct ThemeSubjects {
 
 ThemeSubjects& subjects();
 
-} // namespace helix::theme_detail
+} // namespace helix::theme::detail

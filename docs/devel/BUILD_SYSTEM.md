@@ -342,6 +342,11 @@ make deploy-pi-fg                 # Deploy and run in foreground (debug)
 make deploy-pi PI_HOST=192.168.1.50 PI_USER=pi
 ```
 
+A `PI_DEPLOY_DIR` other than the printer's install puts a second copy beside it. That copy
+leaves the printer's user config, the rolling settings backups, Moonraker's plugin link and the
+Moonraker service to the install
+the host's service starts: `docs/devel/HELIXCTL.md` § "Running a fully isolated second instance".
+
 **Using make targets for AD5M:**
 ```bash
 # Full cycle: remote build on thelio + deploy + run
@@ -1228,6 +1233,9 @@ YAML instead:
   commit with the fix: `make translations && git add ui_xml/translations && git commit`. A
   rebase or cherry-pick that kept one side's packs fails it at the next push the
   same way.
+- The compact translation packs (`ui_xml/translations/*.hxtr`) are not committed: `make`
+  writes them from the XML, and packages carry them in place of the XML
+  (`docs/devel/TRANSLATION_SYSTEM.md` § "Compact packs").
 - `qc_cjk_fonts` fails a CJK bake that lacks a glyph the strings use: `make
   regen-text-fonts`, then commit `assets/fonts/cjk/`. A merge commit passes it with a
   warning, since the bake takes minutes; the push to main, `make land-gate` and CI fail
@@ -2089,7 +2097,8 @@ Usually invoked after editing icons/images. See **[Font Generation](#font-genera
 | `make validate-fonts` | Verify every codepoint is present in the compiled fonts |
 | `make regen-images` | Regenerate pre-rendered splash images (all sizes) |
 | `make gen-printer-images` | Pre-render printer DB images |
-| `make translations` | Regenerate translation tables from YAML |
+| `make translations` | Regenerate translation tables from YAML, then the compact packs |
+| `make translation-packs` | Write `ui_xml/translations/*.hxtr` from the per-locale XML (a prerequisite of every goal that runs or ships the app) |
 | `make translation-coverage` | Show per-language translation coverage |
 
 ### Cross-compile, deploy & remote build
@@ -2456,14 +2465,16 @@ target's tiers silently fails to register on that target, and the token falls ba
 down the ladder. If you add a font token for a large tier, check it against the
 tier list of the smallest device that will run it.
 
-`FONTS_XXLARGE` additionally carries six faces above the authored ladder —
-`noto_sans_48/64`, `noto_sans_bold_48/64`, `noto_sans_light_32/40` — which exist only
+`FONTS_XXLARGE` additionally carries eight faces above the authored ladder —
+`noto_sans_36/48/64`, `noto_sans_bold_36/48/64`, `noto_sans_light_32/40` — which exist only
 for the high-DPI UI scale factor to step into on phone-class panels. No printer target
-declares the `xxlarge` tier, so none of them links these (~11MB of `.rodata`). Android
-does not build through this Makefile at all: `android/app/jni/CMakeLists.txt` globs
-`assets/fonts/*.c` wholesale, so every face including these six is linked, and its
+declares the `xxlarge` tier, so none of them links these (~11MB of `.rodata`). The
+Android and iOS apps do not build through this Makefile at all: their shared
+`cmake/helix_app.cmake` globs `assets/fonts/*.c` wholesale, so every face including these six is linked, and its
 `target_compile_definitions` declares `HELIX_MAX_FONT_TIER=6` to match, and
 `HELIX_HAS_HIDPI_FONTS` keeps its default of 1 from `include/helix_features.h`.
+
+The iOS app's build, bundle layout and signing are in [IOS.md](IOS.md).
 
 ### Feature gates
 
@@ -2483,7 +2494,8 @@ image tagger, the hi-DPI font rungs, CJK) take their defaults from `include/heli
 one `#ifndef` block each. `lvgl_pch.h` brings that header into every C++ source in all three
 builds, so a gate a build does not pass keeps its default instead of reading as 0 in `#if`.
 The Makefile reads the defaults from it into make variables, `mk/cross.mk` turns gates off per
-platform, and the Android and firmware CMakeLists list only what they change.
+platform, and the app (`cmake/helix_app.cmake` plus each app's own CMakeLists) and firmware
+CMake files list only what they change.
 `scripts/check_feature_gates.py` (`qc_feature_gates`) keeps the header the one place a default
 lives. Presence flags the build sets by probing the host (`HELIX_HAS_SOUND`, `HELIX_HAS_ALSA`,
 `HELIX_HAS_SYSTEMD`, ...) are tested with `#ifdef` and are never passed as `=0`.

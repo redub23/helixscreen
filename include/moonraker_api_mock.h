@@ -342,6 +342,31 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
         return config_downloads_;
     }
 
+    /// Make upload_file(root == "config", @p path) fail with @p error; the file keeps
+    /// its content.
+    void set_config_upload_error(const std::string& path, MoonrakerError error) {
+        config_upload_errors_[path] = std::move(error);
+    }
+
+    /// Make later upload_file(root == "config") calls record and wait, as writes still in
+    /// flight: nothing is stored and neither callback runs until release_held_config_uploads().
+    void mock_hold_config_uploads(bool hold = true) {
+        hold_config_uploads_ = hold;
+    }
+
+    /// Store and answer every held config upload, in the order they were asked. One a
+    /// callback asks for while this runs waits for the next release.
+    void release_held_config_uploads();
+
+    [[nodiscard]] size_t held_config_uploads() const {
+        return held_config_uploads_.size();
+    }
+
+    /// Every config-root path upload_file() was asked to write, in call order.
+    [[nodiscard]] const std::vector<std::string>& config_uploads() const {
+        return config_uploads_;
+    }
+
     // ========================================================================
     // Overridden HTTP File Transfer Methods (use local files instead of HTTP)
     // ========================================================================
@@ -524,6 +549,16 @@ class MoonrakerFileTransferAPIMock : public MoonrakerFileTransferAPI {
     /// Config paths whose download fails, and how.
     std::map<std::string, MoonrakerError> config_file_errors_;
     std::vector<std::string> config_downloads_;
+    /// Config paths whose upload fails, and how.
+    std::map<std::string, MoonrakerError> config_upload_errors_;
+    std::vector<std::string> config_uploads_;
+    bool hold_config_uploads_ = false;
+    struct HeldConfigUpload {
+        std::string path;
+        std::string content;
+        SuccessCallback on_success;
+    };
+    std::vector<HeldConfigUpload> held_config_uploads_;
 
     /// Recorded upload_file_from_path() calls (test spy)
     std::vector<PathUploadRecord> path_uploads_;
@@ -737,6 +772,11 @@ class MoonrakerAPIMock : public MoonrakerAPI {
                          std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
                          helix::SharedCallback<void(const MoonrakerError&)> on_error) override;
 
+    /// Test spy: how many times get_gcode_store() was called.
+    [[nodiscard]] size_t gcode_store_calls() const {
+        return gcode_store_calls_;
+    }
+
     // ========================================================================
     // Overridden Power Device Methods (return mock data)
     // ========================================================================
@@ -908,4 +948,6 @@ class MoonrakerAPIMock : public MoonrakerAPI {
     // Test spy state for suppress_disconnect_modal()
     size_t suppress_disconnect_modal_calls_ = 0;
     uint32_t last_suppress_disconnect_modal_ms_ = 0;
+    // Test spy state for get_gcode_store()
+    size_t gcode_store_calls_ = 0;
 };

@@ -11,6 +11,7 @@
 #include "printer_state.h"
 #include "system/crash_handler.h"
 #include "system/telemetry_manager.h"
+#include "system/usage_history.h"
 #include "temperature_controller.h"
 #include "usb_manager.h"
 
@@ -18,7 +19,9 @@
 // The real src/app_globals.cpp is the Linux app-lifecycle hub (includes
 // <SDL.h>, MoonrakerAPI wiring, signal handling). The slice needs only the
 // PrinterState singleton accessor; definition copied from its pattern.
-// ~13KB: PSRAM keeps it out of internal DRAM. App state, constructed on first
+// PSRAM keeps it out of internal DRAM; the domain components it owns are
+// heap-allocated, and malloc places them in PSRAM too
+// (CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0). App state, constructed on first
 // call, never touched by DMA or an ISR.
 helix::PrinterState& get_printer_state() {
     static HELIX_PSRAM_BSS helix::PrinterState instance;
@@ -74,7 +77,7 @@ void register_previous_tag_ring(volatile const char* const*, volatile const uint
 // --- telemetry seam (Task 2 bucket D: hv/requests.h) -----------------------
 // Telemetry posts over libhv HTTP; a port would use esp_http_client. The
 // subject pipeline calls notify_* hooks unconditionally — no-op them.
-// ~8.6KB of members this seam never uses: PSRAM, not internal DRAM.
+// The members this seam never uses sit in PSRAM, not internal DRAM.
 TelemetryManager& TelemetryManager::instance() {
     static HELIX_PSRAM_BSS TelemetryManager t;
     return t;
@@ -119,11 +122,13 @@ static helix::Subject g_notification_subject;
 static helix::Subject g_show_beta_features_subject;
 static helix::Subject g_home_edit_mode_subject;
 static helix::Subject g_home_edit_page_deletable_subject;
-static helix::Subject g_host_power_supported_subject;
+static helix::Subject g_screen_power_supported_subject;
 static helix::Subject g_platform_extras_subject;
 static helix::Subject g_camera_supported_subject;
 static helix::Subject g_console_supported_subject;
 static helix::Subject g_host_terminal_supported_subject;
+static helix::Subject g_timelapse_viewer_supported_subject;
+static helix::Subject g_update_channels_supported_subject;
 static helix::Subject g_u1_restore_stock_offered_subject;
 static bool g_subjects_initialized = false;
 
@@ -184,6 +189,15 @@ void app_globals_init_subjects() {
     // The K-Touch feature profile leaves the G-code console out (HELIX_HAS_CONSOLE=0).
     g_console_supported_subject.init_int(0);
     lv_xml_register_subject(nullptr, "platform_console_supported", &g_console_supported_subject);
+    // The firmware cut has no timelapse viewer (HELIX_HAS_TIMELAPSE_VIEWER=0): the Timelapse
+    // Videos row binds hidden.
+    g_timelapse_viewer_supported_subject.init_int(0);
+    lv_xml_register_subject(nullptr, "platform_timelapse_viewer_supported",
+                            &g_timelapse_viewer_supported_subject);
+    // The firmware follows every channel the picker offers.
+    g_update_channels_supported_subject.init_int(1);
+    lv_xml_register_subject(nullptr, "platform_update_channels_supported",
+                            &g_update_channels_supported_subject);
     // No pty on the firmware (HELIX_HAS_HOST_TERMINAL=0): the Host Terminal rows bind hidden.
     g_host_terminal_supported_subject.init_int(0);
     lv_xml_register_subject(nullptr, "platform_host_terminal_supported",
@@ -192,10 +206,10 @@ void app_globals_init_subjects() {
     g_u1_restore_stock_offered_subject.init_int(0);
     lv_xml_register_subject(nullptr, "u1_restore_stock_offered",
                             &g_u1_restore_stock_offered_subject);
-    // The shutdown home widget's hardware gate reads it by name.
-    g_host_power_supported_subject.init_int(helix::platform_host_power_supported() ? 1 : 0);
-    lv_xml_register_subject(nullptr, "platform_host_power_supported",
-                            &g_host_power_supported_subject);
+    // The Safety overlay hides its shutdown/reboot target row on 0.
+    g_screen_power_supported_subject.init_int(helix::platform_screen_power_supported() ? 1 : 0);
+    lv_xml_register_subject(nullptr, "platform_screen_power_supported",
+                            &g_screen_power_supported_subject);
     // overlay_panel.xml binds square corners below STANDARD.
     g_platform_tier_subject.init_int(static_cast<int>(helix::PlatformCapabilities::detect().tier));
     lv_xml_register_subject(nullptr, "platform_tier", &g_platform_tier_subject);

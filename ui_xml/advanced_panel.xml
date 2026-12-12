@@ -109,7 +109,7 @@
         <!-- Timelapse Videos -->
         <setting_action_row name="row_timelapse_videos"
                             label="Timelapse Videos" icon="video" description="Browse and play recorded timelapses">
-          <bind_flag_if_eq subject="printer_has_timelapse" flag="hidden" ref_value="0"/>
+          <bind_flag_if cond="printer_has_timelapse eq 0 or platform_timelapse_viewer_supported eq 0" flag="hidden"/>
           <event_cb trigger="clicked" callback="on_timelapse_videos_clicked"/>
         </setting_action_row>
       </setting_group>
@@ -283,12 +283,8 @@
       <!-- Both rows open the same dialog the home-panel power widget uses,
            which handles single-/dual-host scope and confirms the action. With
            Safety's power confirmation off, a single-host screen skips the
-           dialog and runs the row's own action.
-           Hidden whole (header + rows) on platforms without host power
-           controls (Android) — see platform_host_power_supported in
-           app_globals.cpp. -->
+           dialog and runs the row's own action. -->
       <setting_group name="group_power">
-        <bind_flag_if_eq subject="platform_host_power_supported" flag="hidden" ref_value="0"/>
         <setting_group_header title="POWER" icon="power" hide_icon="false"/>
         <!-- Shutdown / Reboot — both rows open the same dialog (which presents
            both actions plus, on dual-host, the printer/screen/both scope). -->
@@ -310,7 +306,7 @@
             height="content" flex_flow="row_wrap" style_pad_left="#space_md" style_pad_right="#space_md"
             style_pad_top="#space_sm" style_pad_bottom="#space_sm" style_pad_gap="#space_sm" scrollable="false">
       <ui_button name="advanced_estop_btn"
-                 height="#button_height_sm" icon="alert_octagon" text="E-Stop (M112)" variant="danger">
+                 height="#button_height_sm" icon="alert_octagon" text="E-Stop (M112)" variant="danger" solid="true">
         <style name="estop_btn_inline"/>
         <event_cb trigger="clicked" callback="advanced_estop_clicked"/>
       </ui_button>

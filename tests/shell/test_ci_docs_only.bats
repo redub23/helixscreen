@@ -40,7 +40,7 @@ docs_only() { python3 "$SELECT" docs-only --changed "$1"; }
 # The jobs a docs-only push skips: each needs `changes` and tests its output
 # alongside success(), since a custom `if:` drops the implicit success check.
 @test "every compile and link job is gated on the docs-only verdict" {
-    for job in compile-ubuntu build-macos build-android link-aux-binaries; do
+    for job in compile-ubuntu build-macos build-ios build-android link-aux-binaries; do
         body=$(awk -v j="  $job:" '$0 == j { f = 1; next } f && /^  [a-z]/ { exit } f' "$BUILD")
         contains "changes" "$(grep -m1 '^    needs:' <<<"$body")"
         contains "success() && needs.changes.outputs.docs_only != 'true'" "$(grep -m1 '^    if:' <<<"$body")"
@@ -74,7 +74,7 @@ docs_only() { python3 "$SELECT" docs-only --changed "$1"; }
 docs_push_repo() { # <docs|code>: BEFORE is a code commit, HEAD changes docs or code
     T="$BATS_TEST_TMPDIR/push"
     mkdir -p "$T/src" "$T/docs" "$T/scripts"
-    cp "$SELECT" "$T/scripts/"
+    cp "$SELECT" "$REPO_ROOT/scripts/catch2_shard_tests.py" "$T/scripts/"
     git -C "$T" init -q
     echo a >"$T/src/a.cpp"
     git -C "$T" add -A

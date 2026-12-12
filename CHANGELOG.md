@@ -5,6 +5,239 @@ All notable changes to HelixScreen will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0-alpha.10] - 2026-12-11
+
+The tenth alpha of the 1.2 line, published to the dev channel only. The big changes are a Printers dashboard that shows every configured printer at once, support for Elegoo's CANVAS multi-filament unit on the Centauri Carbon running COSMOS, the Petrol theme, and compact translation packs on every platform. It also draws the Flashforge VDS dryer, shows the real spool colors in the printer picture, and fixes the Chronograph clock face on small tiles. Alphas are development builds: expect rough edges, and stay on the stable or beta channel for a printer you depend on.
+
+### Added
+
+**Printers**
+
+- **Printers dashboard** - with two or more printers configured, a new screen shows them all at a glance: each one's state, progress, time left and the file it is printing, over its live camera or, without one, its picture. Tiles size to the screen, and a dense rows view fits more. A printer that is offline shows when it last answered. Tap one to switch to it. Open it from the printer badge, or turn on Start on Printers in the printer list to open it at startup.
+
+**Filament**
+
+- **Elegoo CANVAS** - the four-lane CANVAS unit on a Centauri Carbon 2 Combo, or a Centauri Carbon fitted with one, running COSMOS shows on the filament screen: its four lanes numbered 1 to 4 as on the unit, their colors and materials (including RFID-tagged spools), and the hub at the toolhead. Calibration and the bowden length, which CANVAS does not use, are greyed out with the reason. Not yet tested on a real CC2: reports welcome.
+- **Centauri Carbon 2 support** - a Centauri Carbon 2 running COSMOS is recognized as a CC2 instead of the original Centauri Carbon, and has its own install guide.
+- **Live spool colors in the printer picture** (#2309) - the printer picture on Home and Print Status paints each spool in its loaded color and leaves empty slots empty, on the AD5X and the Centauri Carbon 2 Combo. Thanks to djbill99-hue.
+- **Flashforge VDS dryer** - the VDS dryer page draws the dryer with its two chambers and stand-in spools, Keep dry sits beside Start Drying, and Stop shows its icon when there is room.
+
+**Themes**
+
+- **Petrol theme** - deep petrol blue with a brass accent and tonal buttons, in light and dark.
+
+### Changed
+
+- **Compact translation packs on every platform** - the app loads small prebuilt language packs instead of the translation XML, so installs and updates carry about 3 MB instead of 12 MB.
+- **Clock picker** - a clock face too big for its tile is marked "Needs a bigger tile" instead of being swapped silently.
+
+### Fixed
+
+- **Chronograph on small tiles** - the Chronograph face on the default 2x1 clock tile draws as a plain dial instead of falling back to the text clock; its subdials appear on a tile 110 px across or larger.
+- **Print time left** (#2310) - the estimate leaves the preparation phase (heating, homing, leveling) out, so it no longer starts too long. Thanks to djbill99-hue.
+- **Printer switch memory** - switching printers frees the setup wizard's printer list and the names its steps published, closing a leak and a crash after a switch.
+- **Filament panel** - the environment pill stays with its panel after a layout change.
+- **AFC settings** - a setting whose config file the printer does not have is no longer stuck on "Loading configuration...", a bowden length outside the slider's range is shown with the reason instead of being overwritten, and a printer with two hubs sets each hub's own length.
+- **A light theme with black text** keeps its own colors.
+
+## [1.2.0-alpha.9] - 2026-12-10
+
+The ninth alpha of the 1.2 line, published to the dev channel only. The big changes are screen rotation while the app runs, a home screen where every widget can be placed more than once, a rebuilt Print Status tile that can show a live 3D or 2D render, Android TV support with remote and D-pad navigation, and sharp native-resolution drawing on Android. It also carries LVGL 9.6, Turkish, and a long list of fixes, among them the connection crash on the Pi (#2283) and the screen staying awake after the printer drops off the network (#2215). Alphas are development builds: expect rough edges, and stay on the stable or beta channel for a printer you depend on.
+
+### Added
+
+**Home screen**
+
+- **Every home widget can be added more than once** (#2306) - place two Filament tiles, two temperature widgets or several copies of any other widget, each with its own settings. The Camera widget is the one exception.
+- **Rebuilt Print Status tile** - the tile now scales through a ladder of sizes, shows the file name across the top, a chevron that opens Print Status, a Skip button beside Pause and Stop when the print has objects to skip, and lays out preparing and paused prints correctly. The finish-time clock follows a pause.
+- **Live render in the Print Status tile** - the tile shows the same live 3D (or 2D) view as the Print Status screen in place of the thumbnail, scaled and cropped to the model, with rounded corners and the theme's tint. It stays off when there is no tile to show it.
+- **Tall printer picture with a side column of callouts** (#2305) - a tall printer picture gets its compact callouts in a column beside it, level with their points, and a larger tile never lays them out worse than a smaller one. The picture now spans the full grid.
+- **Printer State widget** - a dot and one word for what the machine is doing.
+- **Files tile** - opens the print file list.
+- **Widget labels default to on**, and the home grid has theme-controlled spacing and separate cards.
+
+**Screen and display**
+
+- **Screen rotation while the app runs** (#1261) - Settings > Display > Screen Orientation picks Auto, Landscape or Portrait on Android. A rotation rebuilds the screens you have open in place and keeps your scroll position, typed text and focus. The Android orientation lock is kept across restarts and holds from the first frame. The web settings page sets the same option.
+- **Switching to a text console with Ctrl+Alt+Fn** (#955) - on boards that draw through DRM and EGL, the screen hands over to the console and takes it back, and a crash puts the console back in text mode.
+- **Turkish** - Turkish is available as a language, with its own dates and weekday names, and it is back on the ESP32 firmware.
+
+**Android**
+
+- **Android TV** (#1871) - HelixScreen installs from the Android TV launcher with its own banner, and works with a remote or D-pad. Arrows move between controls, a held arrow repeats, the focus ring is visible across a room, a slider edits with the arrows, and Back goes back one step. Back at the home screen sends the app to the background instead of closing it.
+- **Printer power from Android** - Shutdown and Reboot now work from Android. On a screen that cannot power itself, the dialog names only the printer.
+
+**Themes**
+
+- **Bamboo theme** - Bambu Lab green on graphite.
+- **Button and progress styles in themes** - themes can set the button style, button corner size and progress bar style.
+
+### Fixed
+
+**Printing and motion**
+
+- **Z jogs never go below Z 0** (#2292) - a jog that would end below zero is refused, and a Z-up jog stays relative so a stale position estimate can no longer send the head down. The Z floor notice in Japanese uses glyphs the screen can draw.
+- **Speed and flow steps on the Tune screen** (#2302) - a step never moves the value against the button you pressed, and speed steps now go down to 10%.
+- **Toolchanger tool remaps** (#2297) - remapping a tool to another tool's number is a swap through a spare, each remap has its own script, and a print that would put two file tools on one toolhead is stopped with a clear message.
+- **Toolchanger load and unload** - a macro load or unload mounts the selected tool first, and tapping again during a pickup that is still being sent withdraws the step instead of changing tool a second time.
+- **Test prints on printers with a chamber start macro** - a start macro that reads a chamber target keeps its own default, and the test prints pass CHAMBER=0 where the macro needs it.
+- **Calibration hub on endstop-only printers** - the hub offers the Z offset step.
+- **Calibration stop buttons and every E-Stop button** stay solid red under any button style.
+
+**Filament**
+
+- **Runout guidance on K2 CFS** - when the printer pauses for a runout and the CFS never raises its own fault, HelixScreen now shows its guidance after 30 seconds instead of leaving you on a paused print with nothing on screen. Only the filament system's own dialog holds the guidance back.
+- **Spool kept through a brief empty reading** (#2275) - a lane that reads empty for a moment no longer clears its spool, including across a Klipper restart or a spool assigned during the settle.
+- **Runout dialog after an unload** - an unload's grace period covers every Print Status copy, so a second copy no longer raises the idle runout dialog.
+- **A second AMS tile builds** (#2306) - and a bell copy hides the history row.
+
+**Connection, crashes and downloads**
+
+- **Crash when the connection is made on the Pi** (#2283) - the 1.1.1 and 1.1.2 crash in the HTTP client (a restart of the app at random) happened once the process held more than 1024 open connections or files. Connects and Wi-Fi control requests no longer overrun the stack.
+- **Awake hold after the printer disconnects** (#2215) - after 10 minutes without Moonraker, a print or screen hold no longer keeps the display awake, and holds also lapse when Klipper is not ready. They return as soon as the connection does.
+- **Cut-off downloads and thumbnails** (#2215) - a download, camera stream, plugin request or thumbnail that is cut off before its end now reports it, says how much arrived, and retries from the start instead of showing a short file or "unsupported image".
+- **Printer detection on Z-Mod** (#1881) - the Creator 5 and Creator 5 Pro are told apart, and detection waits for the system info it needs.
+- **Updates** (#2299) - the updater starts its installer and tools from a prepared environment, so a rare hang or crash while updating is gone, a tool not on the path is never run from the current folder, and a failed start names what failed.
+- **COSMOS plugin** - the HelixPrint plugin installs and uninstalls on COSMOS through an overlay, a Klipper restart ends every print link that is not printing (#2298), and a print link never outlives its staged copy.
+- **Touch input** (#2284) - a libinput rescan with no context no longer errors.
+
+**Screensaver**
+
+- **Too-slow screensavers** (#2303) - the list shows a saver the speed check turned off as "(too slow)", and choosing it or pressing Test judges it again. The notice names the button and the saver it fell back to.
+- **Eyes screensaver** - much cheaper to draw, repainting only what moves, drawing correctly on 16-bit screens, and each pair of eyes holds for 20 to 40 seconds.
+
+**Display and layout**
+
+- **Android draws sharp at native resolution** - on TVs and high-density screens the UI is drawn at the device's real resolution, and the UI scale setting is now a percentage of the device's normal size. A surface exactly 1920 wide takes the lower scale.
+- **Print Status layout rebuilds** (#1261) - a rotation no longer loses a pending exclusion, parsed preview, queued start, or bypass.
+- **Sliders** - the fill starts at the track's end, and a key edit saves release-commit settings.
+- **Keyboard and key navigation** (#1871) - arrows work in the setup wizard and the first-run tour, the lock screen outranks a keyboard under it, Back on a closed dropdown goes back, and a wake touch hides the focus ring.
+- **Theme colors** - muted text is readable and primary colors visible across themes, Bamboo dark follows the printer screen's colors, and Gruvbox and Solarized pair blue with their usual second accent.
+- **Clock and tool switcher on the home screen** - a one-track clock keeps the time on one line, and the tool switcher drops parts by size instead of showing dots.
+- **Power dialog** - with confirmation off, Ask and Printer targets act at once on a printer-only screen.
+- **Print file list** - a file shown in a detail view reads only its own tools and preview.
+
+### Changed
+
+- **LVGL 9.6** - the UI library is updated to 9.6 with its latest fixes.
+- **ESP32 firmware** (#2300) - translations ship as compact packs and the app image is smaller, which makes room for Turkish.
+- **3D preview** - the 3D renderer draws a frame scaled and cropped to the model, and the 2D viewer zooms a scaled frame to the whole model.
+- **Telemetry** (#2215) - when turned on, memory reports also say what holds the screen awake, and viewer counts clear when a viewer is deleted.
+
+## [1.2.0-alpha.8] - 2026-12-09
+
+The eighth alpha of the 1.2 line, published to the dev channel only. It brings standalone filament dryers, the Eyes screensaver, a First-Layer Coach, a coarser 3D preview instead of the 2D fallback on slow GPUs, the 3D preview back on Mali boards that use the panfrost driver, and an external-spool option for the K2 Plus on the community firmware, along with the fixes headed for stable 1.1.3. Alphas are development builds: expect rough edges, and stay on the stable or beta channel for a printer you depend on.
+
+### Added
+
+- **Standalone filament dryers** - dryers that are not part of a filament system now appear in HelixScreen. The Flashforge VDS is read natively from Klipper, plugins can add their own dryers through the new `helix.dryer` API, and the Dryer widget and the box list show every dryer with its zones. The box screen starts, stops and keeps a dryer dry, words offline states and faults, and refuses targets above the dryer's own limits, with a host ceiling of 120 °C and 48 hours. When the filament system has no box of its own, the Filament panel offers the standalone dryers instead.
+- **Eyes screensaver** - a pair of cartoon eyes that dart, blink and change style, in 24 styles with short animated beats. The mood follows the print, and a small clock sits in a corner and moves at each style change.
+- **First-Layer Coach** (#1840) - a guided screen that asks what the first layer looks like, prints a strip map with back-off, walks you through judging the strips, refines the offset and saves it.
+- **Coarser 3D preview instead of 2D on slow GPUs** - when a G-code file has too many triangles for the GPU to draw in time, the preview now builds a lighter 3D model rather than falling back to the 2D view. It draws every few layers as a band, up to 3 mm deep, and on files that need it draws outer walls as flat ribbons that cost far fewer triangles than tubes. Bands are shaded per printed layer so they still look like layers.
+- **External spool on the K2 Plus community firmware** (#2295) - on Jacobean's community firmware, a print running from the engaged external spool is mapped onto it on a normal start, a reprint and a restart from the beginning. Filament Mapping also offers the external spool for any tool of a multi-tool print, reads what the firmware reports in the holder, and names it in warnings. Stock CFS firmware behaves as before.
+- **Pause causes in Printer Events** (#2256) - when the firmware says why a print paused, Printer Events records the cause and words it.
+- **Chamber light follows the screen's sleep** (#2255) - an option, off by default, turns the chamber light off when the screen sleeps on an idle printer and back on when it wakes.
+- **Max volumetric flow per material** (#2178) - purges and the prime line stay within the material's max volumetric flow, read from the lane's catalog product and the printer's filament diameter.
+- **Thumbnails for calibration prints and thumbnail-less files** (#2172) - generated test prints embed Orca-style isometric thumbnails, and files without a thumbnail get a shaded isometric one.
+- **Orca filament ID for AFC** (#2171) - HelixScreen sends the Orca filament ID to a lane when AFC supports SET_FILAMENT_ID.
+- **Chamber temperature in the product editor** (#2277) - the filament product edit modal takes a chamber temperature.
+
+### Fixed
+
+**3D preview**
+
+- **3D preview back on panfrost Mali boards** (#966) - boards such as the Orange Pi 4 (RK3399) and BTT CB1 that use Mesa's panfrost driver were refused the 3D preview after driver crashes. The crash was Mesa before 25.0 failing to allocate a draw's buffer. Draws are now split so no single allocation is large, and the GPU is flushed between layers, so these boards draw 3D again.
+- **Filament colors in the preview** - the 3D lighting no longer tints a saturated filament toward its opposite hue, and on GPUs with low-precision shaders walls no longer all glow at their edges. The 2D view keeps the filament's hue the same way.
+- **Spiral vase files** - a spiral vase that climbs only a tiny amount per move now splits into its layers.
+
+**Printing, filament and setup**
+
+- **.3mf plate colors on slow reads** - when a .3mf file's summary arrived after its detail view had already opened, the view never got the plate's colors and tools. It does now.
+- **Belt Tension keeps the E-Stop** (#2243) - a resonance sweep counts as motion in flight, so Back keeps the E-Stop available.
+- **Home layout and open dialogs** (#2232) - a late layout update no longer closes a dialog that is open on the home screen.
+- **Slot picker columns line up** - the material and reason columns in the Filament Mapping slot picker align across rows.
+- **Plugins read print history** (#2289) - plugins can read Moonraker's print history without write permission; deleting a job or resetting totals still needs it.
+- **A second HelixScreen copy leaves the printer alone** - a copy run beside the printer's installed HelixScreen, such as a test build, no longer links its settings into the printer's config, writes the shared settings backups, or points Moonraker's plugin at itself.
+
+### Changed
+
+- **Telemetry** - telemetry, when you have turned it on, now also counts screen time, feature use, dialogs closed within a few seconds, taps on greyed-out controls, how system alerts are answered, camera stream health and setup wizard progress. Session reports name the board, SoC and GPU driver. Every field is a count or a value from a fixed list: no text, file names, printer names or network details. The privacy policy and docs/user/TELEMETRY.md list every field.
+
+## [1.2.0-alpha.7] - 2026-12-07
+
+The seventh alpha of the 1.2 line, published to the dev channel only. It brings an E-Stop on the lock screen that fires only on a hold, colors for printed toolheads, staggered spool rows for tool changers, a shared screen for calibration routines and a UI scale that lays out the whole screen, along with the fixes headed for stable 1.1.3. Alphas are development builds: expect rough edges, and stay on the stable or beta channel for a printer you depend on.
+
+### Added
+
+- **Hold to fire the lock screen E-Stop** (#2258) - the E-Stop on the lock screen now fires only after a 2 second hold. A ring around the button fills while your finger stays down, releasing early empties it, and a "Hold to stop" hint sits under it. A tap on a locked screen can no longer kill a print. If the print ends while the button is held, the hold is dropped instead of sending an emergency stop to an idle printer. The E-Stop elsewhere is unchanged.
+- **Colors for printed toolheads** (#2127) - Mini Stealthburner, Stealthburner, Dragon Burner, A4T, XOL, Jabberwocky, AntHead and MedusaHC take the colors you pick for the head's main body, accent and panels. A head's card in Settings > Printing > Toolhead offers its colors, and a long press on a head's drawing opens that head's Colors row. Heads on a tool changer, on the overview's tool row and in the unit view are each drawn in their own extruder's colors instead of the active head's.
+- **Staggered spool rows for tool changers** (#2280) - when a tool changer's or INDX's loose spools don't fit in one row at full size, the spools stand in two staggered rows, each back spool's tube running down between two front spools to its own head. Tapping a back tube reaches its own lane. Rows that would still be too small scroll sideways.
+- **Moonraker is down** - when Moonraker is not running on the printer the screen runs on, the connection-failed prompt now says "Moonraker Isn't Running" and offers Restart Moonraker. It is offered only where the signed-in user is allowed to restart the service. Remote printers get the message without the button, and platforms with no known way to restart offer Reconnect.
+- **Z offset by material lists every stored material** (#2271) - the rows come from the printer's own table, so custom materials from `_START_PRINT_VARS` appear and can be edited, and "Add material" creates a new one. A value written to the config file that Klipper has not read yet stays listed, marked as applying after the restart. The Web Setup page lists the same rows. PEBA is added to the material list.
+- **Calibration routines on their own screen** (#2150) - firmware calibration routines now share one routine screen with a numbered intro, a header that names the routine and a footer that shows the time. A routine that needs a power cycle remembers where it was and offers Continue once the printer is really back. The K2 on the Kalico port gains motor, extruder and probe scan routines, a finished belt comparison goes into the calibration history, and Belt Tension's start page shows when the belts were last compared. Bed screws and the Vertical Artifact Check open on the same intro.
+- **UI scale lays out the whole screen** - a UI scale above 100% now makes the layout, fonts, icons, switches, corner radius and navigation strip grow together, as if the screen were smaller. The automatic scale on a dense panel such as a phone follows its DPI, so it is the size of a printer panel instead of physically smaller. Linux framebuffer and DRM screens also get a render scale setting that draws at a lower resolution and enlarges it, and touch calibration follows it.
+- **Hardware volume keys** - on Linux framebuffer and DRM screens, volume keys step the volume in 5% increments and show a volume indicator that fades after a moment. The level is saved after the last press. The QR scanner screen leaves the volume keys alone.
+- **A quieter remote screen viewer** - while someone watches through the viewer page, fan icons stop spinning and temperature readouts keep their value until the reading moves more than 0.3 degrees, so the viewer is sent far fewer pictures. A viewer that already has the current picture gets a short reply instead of another copy. With nobody watching, nothing changes.
+- **Debug bundles name an out-of-memory kill** (#2259) - a process killed by the kernel's OOM killer is now filed as one, naming the process that triggered it, and the bundle adds the network drivers, the free-memory reserve and the dead run's system log. MAC addresses are left out. After such a kill the watchdog waits until the kills stop before relaunching the screen.
+
+### Fixed
+
+**Printing and tool changes**
+
+- **Z-Mod AD5X multi-color .3mf plates** - a plate whose filaments aren't numbered from 1, such as one that uses filaments 2 to 4, now starts from the screen. It used to fail with "CHANNEL 3 is out of range". A start that can't read the plate's tool numbers lets Z-Mod map the file itself, and a plate that prints two filaments through manual changes on a one-extruder printer is asked about instead of refused.
+- **Creator 5 Pro tool changes after a printer-started swap** (#2278) - a swap the printer started itself, such as the pick at the start of a print, left the screen reading "filament system busy" until the app restarted, and every later tool change was refused. The swap now ends once Klipper goes idle, or after a quiet 30 seconds.
+- **Park shows a garage icon** - the Park button no longer shows an eject icon on any screen that parks a tool, and rows of heads below 800x480 show Pick up and Park as icons when the labels don't fit.
+
+**Connection and recovery**
+
+- **K2 screen recovers when discovery stalls** (#2273) - after a Klipper restart, a startup step whose reply never came left the screen with no updates until the app restarted. A stalled step is now started again after a timeout, waits longer each time, and after three tries reports a failed connection instead of sitting silent.
+- **Wi-Fi drops no longer cut off an on-printer screen** - a screen that runs on the printer and was saved with the printer's own Wi-Fi address now talks to Moonraker over the machine's loopback address, so a Wi-Fi outage mid-print no longer loses it. If Moonraker refuses loopback, it falls back to the saved address for the session. A remote printer is reached as saved.
+- **Klipper fault dialogs** - a fault held while Klipper moves on shows the state Klipper is in now: a recovered printer raises no dialog, and an error that follows a shutdown is shown as an error. A restart into a persistent fault shows the recovery dialog at once instead of when the restart window runs out.
+- **Recovery script survives a Moonraker web update** - an update through Moonraker could delete the recovery helper `helix-recover.sh`. It now ships with the update and is written back.
+- **Macros list fills in after a first connect** - the Macros list refills once discovery completes instead of staying empty.
+
+**Installer and updates**
+
+- **Uninstall restores KlipperScreen** (#2279) - `install.sh --uninstall` now starts the screen UI it puts back instead of leaving the screen dark until a reboot. Without an install record it puts back one screen UI instead of every one it finds, so the next boot no longer brings up two screens. Hosts whose mod owns the screen, such as Z-Mod, are not scanned.
+- **In-app updates on unrecognized hosts** - an update from the app installs the build for the app's own platform when the installer can't detect one, as on a Fire HD 10 running Arch Linux ARM. A package names the Pi build only if its own release information says it is one, and reading it writes nothing before the confirm step.
+- **Community K2 image** (#2257) - the installer keeps the image's cameras and HelixScreen units, and no longer installs the stock recovery helper or deploy hooks or prints stock-K2 notices there.
+- **FLSUN T1 restarts and updates** (#2252) - Restart HelixScreen no longer ends in a black screen on the FLSUN T1. An update managed by an outside updater leaves Moonraker's HelixScreen entry alone, a hand-written path such as `~/helixscreen` is recognized as this install, and the screen restarts Moonraker's service when its plugin version does not answer. A companion such as moonraker-obico restarting no longer re-triggers that restart at every app start.
+- **Plugins follow their updates** (#2254) - a plugin linked into a git clone re-syncs when Moonraker's update manager finishes pulling it.
+
+**K-Touch Wi-Fi**
+
+- **K-Touch rejoins the right access point** - on a network whose access points read alike, the screen kept joining one that stalls Moonraker and dropped three times before leaving it, on every boot. It now remembers the access point it abandoned, skips it for the next 10 starts, and joins the strongest one that is left.
+- **K-Touch Wi-Fi joins no longer erase flash under the display** - the Wi-Fi driver keeps its station settings in RAM, so joins stop filling flash pages with writes that glitched the screen while a sector was erased.
+
+**Filament and AMS**
+
+- **Happy Hare drying started elsewhere** - a drying cycle started from the console or another client shows Happy Hare's own time left, length, temperature and humidity target, and "Drying" instead of "0:00 left" when the time is unknown. The cycle ends when Happy Hare says it ended.
+- **Happy Hare alerts are toasts** - Alert and Warning lines from Happy Hare show as brief warnings instead of a sticky Printer Error dialog, and the bare "Load sequence failed" header no longer opens a second dialog beside Happy Hare's own.
+- **K2 CFS cutter and calibration** (#2261, #2262) - the CFS menu offers the K2 cutter calibration under the same rule as the Calibration screen, including on the Kalico port, and a belt or cutter calibration run from the CFS menu is recorded in the calibration history. The cutter's object rule applies only on Kalico.
+- **K2 CFS auto-refill after a box fault** (#2250) - a print that ends after a box fault clears the box's latched error, so the next runout re-arms the toolhead sensor instead of silently skipping auto-refill. The bypass setting is stored as false instead of deleted, which stops Moonraker logging a not-found error every ten seconds, and two screens converge on the same bypass value.
+- **Tool changer heads and rows** - heads grow into their lanes, so six heads no longer stand about 15 px wide under lanes 59 px apart, and the Filament panel's head column is wider. Heads keep the lanes' sensor row above them, and crowded tool rows give Park's label to the tool cells while 480x400 keeps Extrude and Retract.
+
+**Calibration, probing and settings**
+
+- **Calibration routines** (#2150) - a routine finishes only on the firmware's own word and never leaves the firmware armed without telling you. The motor routine follows MOTOR_CALIBRATE's replies, offers Z1 only where the config has a second Z stepper, and remembers an armed run across app restarts. A routine that is waiting yields to a print that starts. Intros fit 480x272 and portrait layouts.
+- **Probe shown correctly** (#2263) - the Z offset and the probe list use the active probe, so a Cartographer is no longer shown only as a load cell.
+- **Bed mesh time estimate** (#2268) - the guided bed mesh run estimates probing from the probe type and grid instead of a flat five minutes. A scanning probe such as Cartographer or Beacon counts one sweep.
+- **Bed screws re-probe** (#2272) - re-probing no longer runs a full home each time. It homes Z alone where the config says where Z homes, and waits until the printer is homed.
+- **Build volume on Jacobean K2** (#2264) - the K2 Plus and K2 Pro on Jacobean firmware show the nominal build volume instead of 353x352x353 read from stepper travel.
+- **Input shaper intro** (#2265) - the intro names the accelerometer chip the sweep actually uses, and labels the X and Y chips when they differ.
+- **Network test** (#2266) - the test shows which step failed and why, instead of leaving the gateway step spinning and Internet pending. A gateway that drops ping no longer hides the internet check. The result lines are translated.
+
+**Screens and controls**
+
+- **Console scroll** (#2270) - tapping a sent command to paste it no longer scrolls the log to the top.
+- **Crash in dropdown lists on K2 and AMS slot editors** (#2260) - an option list that changed while its list was shown could read freed text and crash on musl-based printers. This also fixes a dropdown that showed stale options.
+- **Chamber light default** (#2244) - with no chamber or case light configured, the default light is a device named as a light, then an automatic LED strip, before the first strip, so a Voron's light button no longer switches the Stealthburner LEDs.
+- **Fan rename from the Fans screen** (#2245) - the Rename and Cancel buttons work when a rename starts from a long press on a fan in the Fans control screen.
+- **HelixPrint overview** (#2267) - an unavailable setting's row no longer leads the overview or opens a Settings page that hides it.
+- **Home image without a printer type** - a printer whose type was never detected shows the generic printer picture on platforms that ship only prerendered images, instead of failing to load it.
+- **Webcams** - the camera check runs off the main connection, follows redirects, wants an image back, and no longer hides a camera whose stream answers when its snapshot URL hangs. A remote screen does not probe its own loopback address for a camera.
+- **Input** - a disabled input device no longer keeps a sleeping screen awake.
+
 ## [1.2.0-alpha.6] - 2026-12-03
 
 The sixth alpha of the 1.2 line, published to the dev channel only. It brings a tip forming tuner and a hub-blocked recovery dialog for AFC, custom icons you can add yourself, timelapse videos that play from a remote printer without downloading first, more settings in Web Setup, a faster screen saver, and the fixes from stable 1.1.2. Alphas are development builds: expect rough edges, and stay on the stable or beta channel for a printer you depend on.
@@ -11281,6 +11514,10 @@ Initial tagged release. Foundation for all subsequent development.
 - Automated GitHub Actions release pipeline
 - One-liner installation script with platform auto-detection
 
+[1.2.0-alpha.10]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.9...v1.2.0-alpha.10
+[1.2.0-alpha.9]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.8...v1.2.0-alpha.9
+[1.2.0-alpha.8]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.7...v1.2.0-alpha.8
+[1.2.0-alpha.7]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.6...v1.2.0-alpha.7
 [1.2.0-alpha.6]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.5...v1.2.0-alpha.6
 [1.2.0-alpha.5]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.4...v1.2.0-alpha.5
 [1.2.0-alpha.4]: https://github.com/prestonbrown/helixscreen/compare/v1.2.0-alpha.3...v1.2.0-alpha.4

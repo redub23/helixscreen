@@ -26,7 +26,9 @@
 #include "core/observer_factory.h"
 #include "core/static_panel_registry.h"
 #include "display_numbering.h"
+#include "helix-xml/src/xml/lv_xml.h"
 #include "lvgl.h"
+#include "notice.h"
 #include "print_lifecycle_state.h"
 #include "tool_state.h"
 #include "ui/ui_widget_helpers.h"
@@ -78,8 +80,10 @@ lv_obj_t* AmsDeviceSectionDetailOverlay::create(lv_obj_t* parent) {
     }
 
     // The dynamic actions container
-    actions_container_ =
-        helix::ui::find_required(overlay_root_, "section_actions_container", get_name());
+    actions_container_ = lv_xml_component_get_slot(overlay_root_, "section_actions");
+    if (!actions_container_) {
+        spdlog::error("[{}] no section_actions slot", get_name());
+    }
     return overlay_root_;
 }
 
@@ -255,6 +259,17 @@ std::string device_action_disabled_cond(const helix::printer::DeviceAction& acti
 }
 
 namespace {
+
+/// A control's confirmation toast, with the backend's note (its success suggestion, such
+/// as when the change takes effect) as the toast's second line.
+void confirm_done(const AmsError& result, const std::string& message) {
+    if (result.suggestion.empty()) {
+        NOTIFY_INFO("{}", message);
+        return;
+    }
+    spdlog::info("[USER] {} ({})", message, result.suggestion);
+    helix::publish_detail_notification(helix::NoticeSeverity::INFO, message, result.suggestion);
+}
 
 /// The slider positions one unit of @p action's value spans.
 SliderScale slider_scale(const helix::printer::DeviceAction& action) {
@@ -517,6 +532,7 @@ void AmsDeviceSectionDetailOverlay::show_slider_value(lv_obj_t* row,
     if (lv_obj_t* field = helix::ui::find_required(row, "value_field", get_name())) {
         // required-names: setting_value_field
         if (lv_obj_t* value = helix::ui::find_required(field, "value", get_name())) {
+            // DECLARATIVE_OK: a slider row generated per device action, its value tracks the drag
             lv_label_set_text(value, text.c_str());
         }
     }
@@ -541,8 +557,9 @@ void AmsDeviceSectionDetailOverlay::apply_slider_value(const helix::printer::Dev
     // The value travels as float, the type the section's sliders have always sent.
     AmsError result = execute(action, std::any(static_cast<float>(sent)));
     if (result.success()) {
-        NOTIFY_INFO(lv_tr("{} set to {}"), device_action_label(action),
-                    slider_value_text(sent, scale, action.unit));
+        confirm_done(result,
+                     fmt::format(fmt::runtime(lv_tr("{} set to {}")), device_action_label(action),
+                                 slider_value_text(sent, scale, action.unit)));
     } else if (slider) {
         // The backend kept its old value; so does the row.
         const double kept =
@@ -605,9 +622,11 @@ void AmsDeviceSectionDetailOverlay::on_toggle_changed(lv_event_t* e) {
         const bool new_value = lv_obj_has_state(sw, LV_STATE_CHECKED);
         spdlog::debug("[AmsDeviceSectionDetailOverlay] Toggle changed: {} = {}", action->id,
                       new_value);
-        if (overlay.execute(*action, std::any(new_value)).success()) {
-            NOTIFY_INFO(new_value ? lv_tr("{} enabled") : lv_tr("{} disabled"),
-                        device_action_label(*action));
+        if (const AmsError result = overlay.execute(*action, std::any(new_value));
+            result.success()) {
+            confirm_done(result, fmt::format(fmt::runtime(new_value ? lv_tr("{} enabled")
+                                                                    : lv_tr("{} disabled")),
+                                             device_action_label(*action)));
         } else if (new_value) {
             lv_obj_remove_state(sw, LV_STATE_CHECKED);
         } else {

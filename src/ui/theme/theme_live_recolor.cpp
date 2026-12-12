@@ -23,7 +23,7 @@
 #include <vector>
 
 using namespace helix;
-using helix::theme_detail::runtime;
+using helix::theme::detail::runtime;
 
 // Color-swap map for container theming (replaces name-based heuristics)
 struct ColorSwapEntry {
@@ -71,6 +71,12 @@ static bool is_walker_replaced_style(const lv_style_t* style) {
         StyleRole::ButtonOutline,
         StyleRole::ButtonSuccess,
         StyleRole::ButtonWarning,
+        StyleRole::ButtonPrimarySolid,
+        StyleRole::ButtonSecondarySolid,
+        StyleRole::ButtonTertiarySolid,
+        StyleRole::ButtonDangerSolid,
+        StyleRole::ButtonSuccessSolid,
+        StyleRole::ButtonWarningSolid,
         StyleRole::ButtonDisabled,
         StyleRole::ButtonPressed,
     };
@@ -136,7 +142,7 @@ static void set_palette_color(lv_obj_t* obj, lv_style_prop_t prop, lv_color_t co
     lv_obj_set_local_style_prop(obj, prop, value, selector);
 }
 
-namespace helix::theme_detail {
+namespace helix::theme::detail {
 
 void set_swap_maps(const helix::ModePalette* old_palette, const helix::ModePalette& new_palette) {
     bg_swap_map.clear();
@@ -158,7 +164,7 @@ void set_swap_maps(const helix::ModePalette* old_palette, const helix::ModePalet
     swap_map_add(border_swap_map, p(old_mp.border.c_str()), p(new_mp.border.c_str()), "border");
 }
 
-} // namespace helix::theme_detail
+} // namespace helix::theme::detail
 
 /**
  * Walk widget tree and force style refresh on each widget
@@ -265,6 +271,22 @@ static void apply_button_text_contrast(lv_obj_t* btn) {
     }
 }
 
+namespace {
+/// The faces font_small, font_xs and font_heading resolve to, read on first use
+/// after each re-pointing of those tokens.
+struct MutedTextFonts {
+    const lv_font_t* small = nullptr;
+    const lv_font_t* xs = nullptr;
+    const lv_font_t* heading = nullptr;
+    bool resolved = false;
+};
+MutedTextFonts s_muted_fonts;
+} // namespace
+
+void helix::theme::detail::invalidate_muted_text_fonts() {
+    s_muted_fonts = MutedTextFonts{};
+}
+
 /**
  * Check if a font is a "small" semantic font (text_small, text_xs, text_heading use muted color)
  * Returns true for fonts that should use text_muted color
@@ -273,26 +295,21 @@ static bool is_muted_text_font(const lv_font_t* font) {
     if (!font)
         return false;
 
-    static const lv_font_t* font_small = nullptr;
-    static const lv_font_t* font_xs = nullptr;
-    static const lv_font_t* font_heading = nullptr;
-    static bool fonts_initialized = false;
-
-    if (!fonts_initialized) {
+    if (!s_muted_fonts.resolved) {
         const char* small_name = lv_xml_get_const(nullptr, "font_small");
         const char* xs_name = lv_xml_get_const(nullptr, "font_xs");
         const char* heading_name = lv_xml_get_const(nullptr, "font_heading");
         if (small_name)
-            font_small = lv_xml_get_font(nullptr, small_name);
+            s_muted_fonts.small = lv_xml_get_font(nullptr, small_name);
         if (xs_name)
-            font_xs = lv_xml_get_font(nullptr, xs_name);
+            s_muted_fonts.xs = lv_xml_get_font(nullptr, xs_name);
         if (heading_name)
-            font_heading = lv_xml_get_font(nullptr, heading_name);
-        fonts_initialized = true;
+            s_muted_fonts.heading = lv_xml_get_font(nullptr, heading_name);
+        s_muted_fonts.resolved = true;
     }
 
     // text_small, text_xs, and text_heading all use muted color (per ui_text.cpp)
-    return font == font_small || font == font_xs || font == font_heading;
+    return font == s_muted_fonts.small || font == s_muted_fonts.xs || font == s_muted_fonts.heading;
 }
 
 void theme_apply_palette_to_widget(lv_obj_t* obj, const helix::ModePalette& palette) {

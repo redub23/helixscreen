@@ -897,14 +897,13 @@ TEST_CASE("default_layout: a variant disables a widget per breakpoint",
 // default_layout.json predate the object form and the file is runtime-editable.
 TEST_CASE("default_layout: a variant accepts both the array and object shapes, and anchor config",
           "[default_layout][portrait]") {
-    // An anchor may carry per-widget config (how portrait ships print_status in
-    // its Detailed layout without a C++ branch per widget).
+    // An anchor may carry per-widget config, handed to the widget as its own.
     const char* as_array = R"({
         "anchors": [],
         "variants": { "portrait": [
             { "id": "printer_image",
               "placements": { "tiny": { "col": 1, "row": 2, "colspan": 4, "rowspan": 4 } } },
-            { "id": "print_status", "config": { "layout_style": "detailed" },
+            { "id": "print_status", "config": { "zz_key": "zz_value" },
               "placements": { "tiny": { "col": 0, "row": 6, "colspan": 8, "rowspan": 4 } } }
         ] }
     })";
@@ -913,7 +912,7 @@ TEST_CASE("default_layout: a variant accepts both the array and object shapes, a
         "variants": { "portrait": { "anchors": [
             { "id": "printer_image",
               "placements": { "tiny": { "col": 1, "row": 2, "colspan": 4, "rowspan": 4 } } },
-            { "id": "print_status", "config": { "layout_style": "detailed" },
+            { "id": "print_status", "config": { "zz_key": "zz_value" },
               "placements": { "tiny": { "col": 0, "row": 6, "colspan": 8, "rowspan": 4 } } }
         ] } }
     })";
@@ -932,31 +931,8 @@ TEST_CASE("default_layout: a variant accepts both the array and object shapes, a
         const auto* ps = find_entry(entries, "print_status");
         REQUIRE(ps);
         REQUIRE(ps->config.is_object());
-        CHECK(ps->config.value("layout_style", std::string{}) == "detailed");
+        CHECK(ps->config.value("zz_key", std::string{}) == "zz_value");
     }
-}
-
-// An anchor may carry per-widget config, which is how portrait ships
-// print_status in its Detailed layout without a C++ branch per widget.
-// The shipped portrait table must actually ship Detailed — the whole reason the
-// anchor config plumbing exists. Library clips its last action row at every
-// measured geometry.
-TEST_CASE("default_layout: the shipped portrait print_status is Detailed",
-          "[default_layout][portrait][shipped]") {
-    nlohmann::json layout = load_shipped_layout();
-
-    const auto& node = layout["variants"]["portrait"];
-    const nlohmann::json& anchors = node.is_object() ? node.at("anchors") : node;
-    bool seen = false;
-    for (const auto& a : anchors) {
-        if (a.value("id", std::string{}) != "print_status") {
-            continue;
-        }
-        seen = true;
-        REQUIRE(a.contains("config"));
-        CHECK(a["config"].value("layout_style", std::string{}) == "detailed");
-    }
-    CHECK(seen);
 }
 
 // The shipped landscape anchors must fit each breakpoint's grid on both axes
@@ -1215,6 +1191,9 @@ TEST_CASE("default_layout: every grid-qualified table fits the grid it names",
                     continue;
                 }
                 const auto& p = anchor["placements"][key];
+                if (!p.is_object()) {
+                    continue;
+                }
                 if (anchor.contains("slot")) {
                     // A slot's region holds its place on the grid like an anchor;
                     // what fills it is checked by the slot cases below.
@@ -1498,7 +1477,7 @@ AnchorRect rect_of(const std::string& id, const nlohmann::json& p) {
     return {id, p.value("col", 0), p.value("row", 0), p.value("colspan", 1), p.value("rowspan", 1)};
 }
 
-bool cells_fit(const nlohmann::json& alternative, int w, int h) {
+bool alternative_fits(const nlohmann::json& alternative, int w, int h) {
     for (const auto& cell : alternative["cells"]) {
         const auto& at = cell["at"];
         if (at[0].get<int>() + at[2].get<int>() > w || at[1].get<int>() + at[3].get<int>() > h) {
@@ -1546,11 +1525,14 @@ TEST_CASE("default_layout: every shipped slot alternative stays inside its regio
             REQUIRE(entry.contains("alternatives"));
             REQUIRE_FALSE(entry["alternatives"].empty());
             for (auto key = entry["placements"].begin(); key != entry["placements"].end(); ++key) {
+                if (!key.value().is_object()) {
+                    continue;
+                }
                 const AnchorRect region = rect_of("slot:" + slot, key.value());
                 bool any_fits = false;
                 for (const auto& alt : entry["alternatives"]) {
                     REQUIRE_FALSE(alt["cells"].empty());
-                    if (!cells_fit(alt, region.colspan, region.rowspan)) {
+                    if (!alternative_fits(alt, region.colspan, region.rowspan)) {
                         continue; // the resolver passes over it for this region
                     }
                     any_fits = true;
@@ -1610,6 +1592,9 @@ TEST_CASE("default_layout: every shipped span is one its widget can take",
             if (!entry.contains("slot")) {
                 const std::string id = entry["id"].get<std::string>();
                 for (const auto& p : entry["placements"]) {
+                    if (!p.is_object()) {
+                        continue;
+                    }
                     check_span(id, p["colspan"].get<int>(), p["rowspan"].get<int>());
                     ++spans;
                 }
@@ -1734,13 +1719,13 @@ TEST_CASE("default_layout: every shipped slot's last alternative fits every regi
                 for (const auto& [c, r] : {std::pair{0, 0}, std::pair{cols, rows}}) {
                     const std::string key = helix::layout::choose_placement_key(
                         entry["placements"], static_cast<UiBreakpoint>(bp), c, r);
-                    if (key.empty()) {
+                    if (key.empty() || !entry["placements"][key].is_object()) {
                         continue;
                     }
                     const AnchorRect region = rect_of("region", entry["placements"][key]);
                     INFO("table " << t.name << " slot " << entry["slot"].get<std::string>()
                                   << " tier " << kBpNames[bp] << " key " << key);
-                    CHECK(cells_fit(last, region.colspan, region.rowspan));
+                    CHECK(alternative_fits(last, region.colspan, region.rowspan));
                     ++checked;
                 }
             }
@@ -1793,7 +1778,7 @@ TEST_CASE("default_layout: every shipped slot stays empty with every gate closed
                 }
                 const std::string key = helix::layout::choose_placement_key(
                     entry["placements"], static_cast<UiBreakpoint>(bp), g.cols, g.rows);
-                if (key.empty()) {
+                if (key.empty() || !entry["placements"][key].is_object()) {
                     continue;
                 }
                 const AnchorRect region = rect_of("region", entry["placements"][key]);
@@ -2163,7 +2148,7 @@ TrackSet slot_regions(const nlohmann::json& table, int bp, int cols, int rows,
         }
         const std::string key = helix::layout::choose_placement_key(
             entry["placements"], static_cast<UiBreakpoint>(bp), cols, rows, subjects_of(caps));
-        if (key.empty()) {
+        if (key.empty() || !entry["placements"][key].is_object()) {
             continue;
         }
         const auto& p = entry["placements"][key];
