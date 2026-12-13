@@ -55,6 +55,8 @@ jobs:
         if: steps.check.outputs.has_changes == 'true'
         id: sync
         run: |
+          # The translation tools below: generation needs PyYAML, adding keys ruamel.yaml.
+          python3 -m pip install --quiet --break-system-packages pyyaml ruamel.yaml
           merged=false
           if git merge upstream/main --no-edit; then
             merged=true
@@ -64,7 +66,6 @@ jobs:
             gen=$(git diff --name-only --diff-filter=U -- 'ui_xml/translations/*.xml')
             if [ -n "$gen" ]; then
               git checkout --theirs -- $gen
-              python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
               python3 scripts/generate_translations.py
               git add ui_xml/translations
             fi
@@ -76,7 +77,6 @@ jobs:
           if [ "$merged" = true ]; then
             # A locale upstream added lacks the fork's own strings; give it
             # the English text so the key-set and coverage gates stay green.
-            python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
             python3 scripts/translation_sync.py sync
             python3 scripts/fork_fill_locales.py
             if ! git diff --quiet -- translations; then
