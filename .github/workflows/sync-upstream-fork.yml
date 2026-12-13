@@ -74,6 +74,16 @@ jobs:
             fi
           fi
           if [ "$merged" = true ]; then
+            # A locale upstream added lacks the fork's own strings; give it
+            # the English text so the key-set and coverage gates stay green.
+            python3 -c 'import yaml' 2>/dev/null || pip install --quiet pyyaml
+            python3 scripts/translation_sync.py sync
+            python3 scripts/fork_fill_locales.py
+            if ! git diff --quiet -- translations; then
+              python3 scripts/generate_translations.py
+              git add translations ui_xml/translations
+              git commit -m "chore(upstream): carry the fork's strings into new locales"
+            fi
             echo "sync_status=clean" >> "$GITHUB_OUTPUT"
           else
             echo "sync_status=conflicts" >> "$GITHUB_OUTPUT"
