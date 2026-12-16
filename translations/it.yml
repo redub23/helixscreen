@@ -6790,6 +6790,8 @@ translations:
   Modifying G-code is not available on this device. Printing original file.: 'La modifica del G-code non è disponibile su questo dispositivo. Verrà stampato il file originale.'
   Modifying G-code needs the HelixPrint plugin. Printing original file.: La modifica del G-code richiede il plugin HelixPrint. Verrà stampato il file originale.
   Monitor for print abnormalities (K2 Plus camera-based): Monitora le anomalie di stampa (basato sulla camera del K2 Plus)
+  First-layer check: "Controllo primo strato"
+  Print a test row and pick the first-layer height with the toolhead camera: "Stampa una fila di prova e sceglie l'altezza del primo strato con la telecamera della testina"
   Monitor for print abnormalities (camera-based): 'Monitora le anomalie di stampa (basato sulla camera)'
   on unit {}: 'sull''unità {}'
   one look at each tower: "uno sguardo a ogni torre"

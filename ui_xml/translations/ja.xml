@@ -2116,6 +2116,7 @@
   <translation tag="Firmware restarting..." ja="ファームウェア再起動中..."/>
   <translation tag="Firmware saved X = Y&apos;s value; the measured X result was discarded" ja="ファームウェアは X の値として Y の値を保存しました。測定された X の結果は破棄されました。"/>
   <translation tag="First pull" ja="最初の引き抜き"/>
+  <translation tag="First-layer check" ja="1層目チェック"/>
   <translation tag="Fit how the part fan cools the nozzle" ja="パーツファンによるノズルの冷却を測定"/>
   <translation tag="Fit the heater model with the part fan off" ja="パーツファンをオフにしてヒーターモデルを測定"/>
   <translation tag="Fit the induction heater&apos;s safety model" ja="誘導ヒーターの安全モデルを測定"/>
@@ -3904,6 +3905,7 @@
   <translation tag="Print Tower" ja="タワーを印刷"/>
   <translation tag="Print Tuning" ja="印刷チューニング"/>
   <translation tag="Print Was Terminated" ja="印刷が中止されました"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" ja="テスト列を印刷し、ツールヘッドカメラで1層目の高さを選びます"/>
   <translation tag="Print a test tower and tune K by eye" ja="テストタワーを印刷して目視でKを調整"/>
   <translation tag="Print a test tower instead" ja="代わりにテストタワーを印刷"/>
   <translation tag="Print canceled" ja="印刷がキャンセルされました"/>

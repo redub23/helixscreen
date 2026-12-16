@@ -2116,6 +2116,7 @@
   <translation tag="Firmware restarting..." en="Firmware restarting..."/>
   <translation tag="Firmware saved X = Y&apos;s value; the measured X result was discarded" en="Firmware saved X = Y&apos;s value; the measured X result was discarded"/>
   <translation tag="First pull" en="First pull"/>
+  <translation tag="First-layer check" en="First-layer check"/>
   <translation tag="Fit how the part fan cools the nozzle" en="Fit how the part fan cools the nozzle"/>
   <translation tag="Fit the heater model with the part fan off" en="Fit the heater model with the part fan off"/>
   <translation tag="Fit the induction heater&apos;s safety model" en="Fit the induction heater&apos;s safety model"/>
@@ -3904,6 +3905,7 @@
   <translation tag="Print Tower" en="Print Tower"/>
   <translation tag="Print Tuning" en="Print Tuning"/>
   <translation tag="Print Was Terminated" en="Print Was Terminated"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" en="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" en="Print a test tower and tune K by eye"/>
   <translation tag="Print a test tower instead" en="Print a test tower instead"/>
   <translation tag="Print canceled" en="Print canceled"/>

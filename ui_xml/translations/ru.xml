@@ -2161,6 +2161,7 @@
   <translation tag="Firmware restarting..." ru="Перезапуск прошивки..."/>
   <translation tag="Firmware saved X = Y&apos;s value; the measured X result was discarded" ru="Прошивка сохранила для X значение Y; результат измерения X был отброшен"/>
   <translation tag="First pull" ru="Первый отвод"/>
+  <translation tag="First-layer check" ru="Проверка первого слоя"/>
   <translation tag="Fit how the part fan cools the nozzle" ru="Определить, как обдув охлаждает сопло"/>
   <translation tag="Fit the heater model with the part fan off" ru="Определить модель нагревателя при выключенном обдуве"/>
   <translation tag="Fit the induction heater&apos;s safety model" ru="Определить модель безопасности индукционного нагревателя"/>
@@ -3958,6 +3959,7 @@
   <translation tag="Print Tower" ru="Печать башни"/>
   <translation tag="Print Tuning" ru="Настройка печати"/>
   <translation tag="Print Was Terminated" ru="Печать была прекращена"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" ru="Печатает тестовый ряд и подбирает высоту первого слоя по камере печатающей головки"/>
   <translation tag="Print a test tower and tune K by eye" ru="Напечатать тестовую башню и подобрать K на глаз"/>
   <translation tag="Print a test tower instead" ru="Напечатать тестовую башню"/>
   <translation tag="Print canceled" ru="Печать отменена"/>

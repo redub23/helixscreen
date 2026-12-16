@@ -719,6 +719,7 @@ TEST_CASE("PrePrintOptionsRenderer: default icon per option id", "[pre_print_opt
     CHECK(PrePrintOptionsRenderer::default_icon_for("bed_mesh") == "grid_large");
     CHECK(PrePrintOptionsRenderer::default_icon_for("flow_calibrate") == "gauge");
     CHECK(PrePrintOptionsRenderer::default_icon_for("timelapse") == "camera_timer");
+    CHECK(PrePrintOptionsRenderer::default_icon_for("first_layer_check") == "layers");
     CHECK(PrePrintOptionsRenderer::default_icon_for("u1_timelapse") == "camera_timer");
     CHECK(PrePrintOptionsRenderer::default_icon_for("ai_detect") == "robot");
     CHECK(PrePrintOptionsRenderer::default_icon_for("qgl") == "spirit_level");

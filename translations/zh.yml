@@ -6790,6 +6790,8 @@ translations:
   Modifying G-code is not available on this device. Printing original file.: '此设备不支持修改 G-code。将打印原始文件。'
   Modifying G-code needs the HelixPrint plugin. Printing original file.: 修改 G-code 需要 HelixPrint 插件。将打印原始文件。
   Monitor for print abnormalities (K2 Plus camera-based): 监测打印异常（基于 K2 Plus 摄像头）
+  First-layer check: "首层检查"
+  Print a test row and pick the first-layer height with the toolhead camera: "打印测试行，并用打印头摄像头选择首层高度"
   Monitor for print abnormalities (camera-based): '监测打印异常（基于摄像头）'
   on unit {}: '在单元 {}'
   one look at each tower: "每个测试塔看一眼"

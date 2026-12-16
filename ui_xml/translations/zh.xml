@@ -2116,6 +2116,7 @@
   <translation tag="Firmware restarting..." zh="固件重启中..."/>
   <translation tag="Firmware saved X = Y&apos;s value; the measured X result was discarded" zh="固件将 X 轴保存为 Y 轴的值；实测的 X 轴结果已被丢弃"/>
   <translation tag="First pull" zh="首次回抽"/>
+  <translation tag="First-layer check" zh="首层检查"/>
   <translation tag="Fit how the part fan cools the nozzle" zh="测定模型风扇对喷嘴的冷却效果"/>
   <translation tag="Fit the heater model with the part fan off" zh="在模型风扇关闭时测定加热器模型"/>
   <translation tag="Fit the induction heater&apos;s safety model" zh="测定感应加热器的安全模型"/>
@@ -3904,6 +3905,7 @@
   <translation tag="Print Tower" zh="打印测试塔"/>
   <translation tag="Print Tuning" zh="打印调优"/>
   <translation tag="Print Was Terminated" zh="打印已终止"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" zh="打印测试行，并用打印头摄像头选择首层高度"/>
   <translation tag="Print a test tower and tune K by eye" zh="打印测试塔并目测调整K值"/>
   <translation tag="Print a test tower instead" zh="改为打印测试塔"/>
   <translation tag="Print canceled" zh="打印已取消"/>

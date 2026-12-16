@@ -3237,6 +3237,8 @@ translations:
   Modifying G-code is not available on this device. Printing original file.: Modifying G-code is not available on this device. Printing original file.
   Modifying G-code needs the HelixPrint plugin. Printing original file.: Modifying G-code needs the HelixPrint plugin. Printing original file.
   Monitor for print abnormalities (K2 Plus camera-based): Monitor for print abnormalities (K2 Plus camera-based)
+  First-layer check: "First-layer check"
+  Print a test row and pick the first-layer height with the toolhead camera: "Print a test row and pick the first-layer height with the toolhead camera"
   Monitor for print abnormalities (camera-based): 'Monitor for print abnormalities (camera-based)'
   Monitoring: Monitoring
   Month: Month

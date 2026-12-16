@@ -6882,6 +6882,8 @@ translations:
   Modifying G-code is not available on this device. Printing original file.: 'Изменение G-code недоступно на этом устройстве. Будет напечатан исходный файл.'
   Modifying G-code needs the HelixPrint plugin. Printing original file.: Для изменения G-code нужен плагин HelixPrint. Печатается исходный файл.
   Monitor for print abnormalities (K2 Plus camera-based): Отслеживание дефектов печати (на основе камеры K2 Plus)
+  First-layer check: "Проверка первого слоя"
+  Print a test row and pick the first-layer height with the toolhead camera: "Печатает тестовый ряд и подбирает высоту первого слоя по камере печатающей головки"
   Monitor for print abnormalities (camera-based): 'Отслеживание дефектов печати (на основе камеры)'
   on unit {}: 'на блоке {}'
   one look at each tower: "один взгляд на каждую башню"

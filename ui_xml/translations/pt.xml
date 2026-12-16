@@ -2116,6 +2116,7 @@
   <translation tag="Firmware restarting..." pt="Reiniciando firmware..."/>
   <translation tag="Firmware saved X = Y&apos;s value; the measured X result was discarded" pt="O firmware salvou o valor de Y para X; o resultado medido de X foi descartado"/>
   <translation tag="First pull" pt="Primeira retração"/>
+  <translation tag="First-layer check" pt="Verificação da primeira camada"/>
   <translation tag="Fit how the part fan cools the nozzle" pt="Ajustar como a ventoinha da peça resfria o bico"/>
   <translation tag="Fit the heater model with the part fan off" pt="Ajustar o modelo do aquecedor com a ventoinha da peça desligada"/>
   <translation tag="Fit the induction heater&apos;s safety model" pt="Ajustar o modelo de segurança do aquecedor por indução"/>
@@ -3904,6 +3905,7 @@
   <translation tag="Print Tower" pt="Imprimir torre"/>
   <translation tag="Print Tuning" pt="Ajuste de Impressão"/>
   <translation tag="Print Was Terminated" pt="A impressão foi terminada"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" pt="Imprime uma fileira de teste e escolhe a altura da primeira camada com a câmera do cabeçote"/>
   <translation tag="Print a test tower and tune K by eye" pt="Imprima uma torre de teste e ajuste K a olho"/>
   <translation tag="Print a test tower instead" pt="Imprimir uma torre de teste"/>
   <translation tag="Print canceled" pt="Impressão cancelada"/>
