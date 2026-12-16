@@ -119,7 +119,9 @@ jobs:
 
     - name: Run quality checks
       id: quality
-      timeout-minutes: 5
+      # A fork's upstream-sync PR measures every fork change against upstream,
+      # a wider diff than any one change: it gets more time.
+      timeout-minutes: ${{ (github.head_ref == 'automated-upstream-sync' || startsWith(github.head_ref, 'upstream-')) && 12 || 5 }}
       continue-on-error: ${{ startsWith(github.ref, 'refs/heads/devel/') || startsWith(github.base_ref, 'devel/') }}
       run: |
         # Use shared script - single source of truth for pre-commit and CI
