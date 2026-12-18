@@ -1477,6 +1477,17 @@ bool PrintStartController::apply_filament_remaps() {
         }
     }
 
+    // Firmware that resets its own map at the job's end is owed no restore,
+    // and any record kept for it would only replay over a later remap.
+    if (backend->firmware_resets_tool_mapping_at_job_end()) {
+        spdlog::info("[PrintStartController] Sent {} remap command(s); the firmware resets "
+                     "its map when the print ends, so no restore is kept",
+                     remaps_sent);
+        ams.clear_pending_tool_map_restore();
+        clear_persisted_remap_state();
+        return false;
+    }
+
     if (remaps_sent > 0) {
         spdlog::info("[PrintStartController] Sent {} remap command(s)", remaps_sent);
         persist_remap_state();

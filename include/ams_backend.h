@@ -2439,6 +2439,20 @@ class AmsBackend : public AmsCapabilityHost {
     }
 
     /**
+     * @brief Does the firmware put its tool map back to 1:1 when a job ends?
+     *
+     * Where it does, a print-start remap owes no restore: the printer's own
+     * reset returns the map. A restore armed anyway can only do harm, since one
+     * that fires before the job ends writes the old map over the remap the
+     * print is about to use.
+     *
+     * Default false.
+     */
+    [[nodiscard]] virtual bool firmware_resets_tool_mapping_at_job_end() const {
+        return false;
+    }
+
+    /**
      * @brief Monotonic count of firmware-sourced tool-mapping writes.
      *
      * Meaningful only when reports_firmware_tool_mapping() is true. Advances

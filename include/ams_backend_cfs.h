@@ -439,6 +439,12 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     [[nodiscard]] bool owns_tool_mapping_table() const override {
         return true;
     }
+
+    /// Fork firmware clears BOX_SET_ROUTING when a print completes, errors or
+    /// is cancelled (extras/box_routing.py), so a remap needs no restore.
+    [[nodiscard]] bool firmware_resets_tool_mapping_at_job_end() const override {
+        return macro_variant_ == CfsMacroVariant::Fork;
+    }
     // Stock CFS firmware unloads filament from the toolhead at end-of-print and
     // reloads it as part of the next print-start sequence, so the toolhead is
     // expected to be empty at print-start and the pre-print runout warning is
