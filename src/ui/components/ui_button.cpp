@@ -20,6 +20,7 @@
 #include "lvgl/lvgl.h"
 #include "lvgl/src/core/lv_obj_private.h"       // obj->styles: LVGL has no style iterator
 #include "lvgl/src/core/lv_obj_style_private.h" // _lv_obj_style_t fields
+#include "panel_widget_size.h"
 #include "sound_manager.h"
 #include "theme_manager.h"
 #include "ui/ui_widget_helpers.h"
@@ -27,6 +28,7 @@
 #include <spdlog/spdlog.h>
 
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <unordered_set>
 #include <vector>
@@ -312,26 +314,42 @@ void clear_local_prop(lv_obj_t* obj, lv_style_prop_t prop) {
     }
 }
 
-/**
- * The text colour a button's author put on it: a local style_text_color, or an XML
- * style bound onto it (bind_style) that carries one, in its default state. The shared
- * variant styles do not count, so a variant's own colour still yields to the contrast
- * pick. Styles are searched in precedence order, local first.
- */
-std::optional<lv_color_t> authored_text_color(const lv_obj_t* btn) {
+/// The theme's shared variant styles: the accent variants first (those a theme's
+/// button_style draws), then their solid twins, then the rest.
+constexpr StyleRole kAccentVariantRoles[] = {StyleRole::ButtonPrimary,  StyleRole::ButtonSecondary,
+                                             StyleRole::ButtonTertiary, StyleRole::ButtonDanger,
+                                             StyleRole::ButtonSuccess,  StyleRole::ButtonWarning};
+constexpr StyleRole kOtherVariantRoles[] = {StyleRole::Button,
+                                            StyleRole::ButtonGhost,
+                                            StyleRole::ButtonTransparent,
+                                            StyleRole::ButtonOutline,
+                                            StyleRole::ButtonPrimarySolid,
+                                            StyleRole::ButtonSecondarySolid,
+                                            StyleRole::ButtonTertiarySolid,
+                                            StyleRole::ButtonDangerSolid,
+                                            StyleRole::ButtonSuccessSolid,
+                                            StyleRole::ButtonWarningSolid,
+                                            StyleRole::ButtonDisabled,
+                                            StyleRole::ButtonPressed};
+
+bool is_role_style(const lv_style_t* style, const StyleRole* roles, size_t count) {
     auto& tm = ThemeManager::instance();
-    const StyleRole variant_roles[] = {StyleRole::Button,
-                                       StyleRole::ButtonPrimary,
-                                       StyleRole::ButtonSecondary,
-                                       StyleRole::ButtonTertiary,
-                                       StyleRole::ButtonDanger,
-                                       StyleRole::ButtonGhost,
-                                       StyleRole::ButtonTransparent,
-                                       StyleRole::ButtonOutline,
-                                       StyleRole::ButtonSuccess,
-                                       StyleRole::ButtonWarning,
-                                       StyleRole::ButtonDisabled,
-                                       StyleRole::ButtonPressed};
+    for (size_t i = 0; i < count; i++) {
+        if (style == tm.get_style(roles[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_variant_style(const lv_style_t* style) {
+    return is_role_style(style, kAccentVariantRoles, std::size(kAccentVariantRoles)) ||
+           is_role_style(style, kOtherVariantRoles, std::size(kOtherVariantRoles));
+}
+
+/// The button's styles in precedence order (local first) that apply to its main
+/// part in the default state.
+template <typename Fn> void for_each_default_style(const lv_obj_t* btn, Fn&& fn) {
     for (uint32_t i = 0; i < btn->style_cnt; i++) {
         const _lv_obj_style_t& entry = btn->styles[i];
         if (entry.is_theme || entry.is_trans || entry.is_disabled || !entry.style) {
@@ -341,20 +359,55 @@ std::optional<lv_color_t> authored_text_color(const lv_obj_t* btn) {
             lv_obj_style_get_selector_state(entry.selector) != LV_STATE_DEFAULT) {
             continue;
         }
-        bool is_variant = false;
-        for (StyleRole role : variant_roles) {
-            is_variant = is_variant || entry.style == tm.get_style(role);
-        }
-        if (is_variant) {
-            continue;
-        }
-        lv_style_value_t value;
-        if (lv_style_get_prop(entry.style, LV_STYLE_TEXT_COLOR, &value) == LV_STYLE_RES_FOUND) {
-            return value.color;
+        if (fn(entry.style)) {
+            return;
         }
     }
-    return std::nullopt;
 }
+
+/**
+ * The text colour a button's author put on it: a local style_text_color, or an XML
+ * style bound onto it (bind_style) that carries one, in its default state. The shared
+ * variant styles do not count, so a variant's own colour still yields to the contrast
+ * pick. Styles are searched in precedence order, local first.
+ */
+std::optional<lv_color_t> authored_text_color(const lv_obj_t* btn) {
+    std::optional<lv_color_t> found;
+    for_each_default_style(btn, [&](const lv_style_t* style) {
+        lv_style_value_t value;
+        if (!is_variant_style(style) &&
+            lv_style_get_prop(style, LV_STYLE_TEXT_COLOR, &value) == LV_STYLE_RES_FOUND) {
+            found = value.color;
+        }
+        return found.has_value();
+    });
+    return found;
+}
+
+} // namespace
+
+// The accent variant style is checked against the button's own fill, so a fill an
+// author bound on top of it (bind_style) falls back to the contrast pick.
+// NAMESPACE_OK: joins this header's global ui_button_* free-function API
+std::optional<lv_color_t> ui_button_themed_text_color(lv_obj_t* btn) {
+    std::optional<lv_color_t> found;
+    for_each_default_style(btn, [&](const lv_style_t* style) {
+        if (!is_role_style(style, kAccentVariantRoles, std::size(kAccentVariantRoles))) {
+            return false;
+        }
+        lv_style_value_t text;
+        lv_style_value_t fill;
+        if (lv_style_get_prop(style, LV_STYLE_TEXT_COLOR, &text) == LV_STYLE_RES_FOUND &&
+            lv_style_get_prop(style, LV_STYLE_BG_COLOR, &fill) == LV_STYLE_RES_FOUND &&
+            lv_color_eq(fill.color, lv_obj_get_style_bg_color(btn, LV_PART_MAIN))) {
+            found = text.color;
+        }
+        return true;
+    });
+    return found;
+}
+
+namespace {
 
 /**
  * @brief Update button text color for contrast against the button background
@@ -390,6 +443,9 @@ void update_button_text_contrast(lv_obj_t* btn) {
     lv_color_t text_color;
     if (const auto authored = authored_text_color(btn)) {
         text_color = *authored;
+    } else if (const auto themed = ui_button_themed_text_color(btn)) {
+        // A disabled accent button drops its accent, so it never reads as live.
+        text_color = is_disabled ? theme_manager_get_color("text_muted") : *themed;
     } else if (is_ghost) {
         text_color = theme_manager_get_color("text");
     } else {
@@ -758,6 +814,34 @@ lv_obj_t* create_button_icon(lv_obj_t* btn, const char* icon_name,
     return icon;
 }
 
+/// The shared style role for a variant name; @p solid picks an accent variant's
+/// solid twin. An unknown name is primary.
+StyleRole button_variant_role(const char* variant, bool solid) {
+    struct Row {
+        const char* name;
+        StyleRole role;
+        StyleRole solid_role;
+    };
+    static constexpr Row kRows[] = {
+        {"primary", StyleRole::ButtonPrimary, StyleRole::ButtonPrimarySolid},
+        {"secondary", StyleRole::ButtonSecondary, StyleRole::ButtonSecondarySolid},
+        {"tertiary", StyleRole::ButtonTertiary, StyleRole::ButtonTertiarySolid},
+        {"danger", StyleRole::ButtonDanger, StyleRole::ButtonDangerSolid},
+        {"success", StyleRole::ButtonSuccess, StyleRole::ButtonSuccessSolid},
+        {"warning", StyleRole::ButtonWarning, StyleRole::ButtonWarningSolid},
+        {"ghost", StyleRole::ButtonGhost, StyleRole::ButtonGhost},
+        {"transparent", StyleRole::ButtonTransparent, StyleRole::ButtonTransparent},
+        {"outline", StyleRole::ButtonOutline, StyleRole::ButtonOutline},
+    };
+    for (const Row& row : kRows) {
+        if (strcmp(variant, row.name) == 0) {
+            return solid ? row.solid_role : row.role;
+        }
+    }
+    spdlog::warn("[ui_button] Unknown variant '{}', defaulting to primary", variant);
+    return solid ? StyleRole::ButtonPrimarySolid : StyleRole::ButtonPrimary;
+}
+
 /**
  * @brief XML create callback for <ui_button> widget
  *
@@ -788,11 +872,47 @@ lv_obj_t* create_button_icon(lv_obj_t* btn, const char* icon_name,
  * @param attrs XML attributes
  * @return Created button object
  */
+namespace {
+
+/**
+ * The theme's button padding (LVGL's PAD_SMALL, about 9px a side at 480x272) leaves a
+ * 24-26px micro button too little room for its 18px icon, so at the micro breakpoint every
+ * ui_button takes micro_button_pad_ver instead. It is a shared style added when the button
+ * is created, ahead of its XML styles, so a <style> or style_pad_* on the button still
+ * wins; at every other breakpoint it is empty and the theme's padding stands.
+ */
+lv_style_t* micro_button_pad_style() {
+    static lv_style_t style;
+    static bool initialized = false;
+    if (!initialized) {
+        lv_style_init(&style);
+        initialized = true;
+    }
+    const bool micro = helix::widget_size::current_breakpoint() == UiBreakpoint::Micro;
+    lv_style_value_t current{};
+    const bool has = lv_style_get_prop(&style, LV_STYLE_PAD_TOP, &current) == LV_STYLE_RES_FOUND;
+    if (micro) {
+        const auto pad = static_cast<int32_t>(theme_manager_get_spacing("micro_button_pad_ver"));
+        if (!has || current.num != pad) {
+            lv_style_set_pad_ver(&style, pad);
+            lv_obj_report_style_change(&style);
+        }
+    } else if (has) {
+        lv_style_remove_prop(&style, LV_STYLE_PAD_TOP);
+        lv_style_remove_prop(&style, LV_STYLE_PAD_BOTTOM);
+        lv_obj_report_style_change(&style);
+    }
+    return &style;
+}
+
+} // namespace
+
 void* ui_button_create(lv_xml_parser_state_t* state, const char** attrs) {
     lv_obj_t* parent = static_cast<lv_obj_t*>(lv_xml_state_get_parent(state));
 
     lv_obj_t* btn = lv_button_create(parent);
     lv_obj_set_height(btn, theme_manager_get_spacing("button_height"));
+    lv_obj_add_style(btn, micro_button_pad_style(), LV_PART_MAIN);
 
     // If focusable="false", remove from default input group
     // This prevents keyboard Tab navigation focus (and focus ring)
@@ -810,30 +930,11 @@ void* ui_button_create(lv_xml_parser_state_t* state, const char** attrs) {
         variant_str = "primary";
     }
 
-    auto& tm = ThemeManager::instance();
-    lv_style_t* style = nullptr;
-    if (strcmp(variant_str, "primary") == 0) {
-        style = tm.get_style(StyleRole::ButtonPrimary);
-    } else if (strcmp(variant_str, "secondary") == 0) {
-        style = tm.get_style(StyleRole::ButtonSecondary);
-    } else if (strcmp(variant_str, "danger") == 0) {
-        style = tm.get_style(StyleRole::ButtonDanger);
-    } else if (strcmp(variant_str, "success") == 0) {
-        style = tm.get_style(StyleRole::ButtonSuccess);
-    } else if (strcmp(variant_str, "tertiary") == 0) {
-        style = tm.get_style(StyleRole::ButtonTertiary);
-    } else if (strcmp(variant_str, "warning") == 0) {
-        style = tm.get_style(StyleRole::ButtonWarning);
-    } else if (strcmp(variant_str, "ghost") == 0) {
-        style = tm.get_style(StyleRole::ButtonGhost);
-    } else if (strcmp(variant_str, "transparent") == 0) {
-        style = tm.get_style(StyleRole::ButtonTransparent);
-    } else if (strcmp(variant_str, "outline") == 0) {
-        style = tm.get_style(StyleRole::ButtonOutline);
-    } else {
-        spdlog::warn("[ui_button] Unknown variant '{}', defaulting to primary", variant_str);
-        style = tm.get_style(StyleRole::ButtonPrimary);
-    }
+    // solid="true" keeps an accent variant solid whatever the theme's button_style:
+    // a dialog's confirming action.
+    const char* solid_str = lv_xml_get_value_of(attrs, "solid");
+    const bool solid = solid_str && lv_xml_to_bool(solid_str);
+    lv_style_t* style = ui_button_variant_style(variant_str, solid);
 
     if (style) {
         lv_obj_add_style(btn, style, LV_PART_MAIN);
@@ -1548,6 +1649,12 @@ void ui_button_apply(lv_xml_parser_state_t* state, const char** attrs) {
 }
 
 } // namespace
+
+// NAMESPACE_OK: joins this header's global ui_button_* free-function API
+lv_style_t* ui_button_variant_style(const char* variant, bool solid) {
+    return ThemeManager::instance().get_style(
+        button_variant_role(variant ? variant : "primary", solid));
+}
 
 // Exported for teardown paths that null user_data across a widget tree (see
 // Modal::disarm_tree): they must leave ui_button's own allocation in place so

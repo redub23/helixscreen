@@ -62,6 +62,7 @@
 #include "macro_manager.h"
 #include "timelapse_state.h"
 #include "touch_calibration_wrapper.h"
+#include "wizard_step.h"
 
 // ===========================================================================
 // Global-scope panel / overlay instance accessors (raw-storage references).
@@ -330,8 +331,11 @@ void MacroManager::remove_skips(SuccessCallback, ErrorCallback) {}
 } // namespace helix
 
 // The firmware runs no first-run wizard, so the registry's Appearance, Screen & Power and
-// Preferences steps never run; the accessors only have to resolve.
+// Preferences steps never run, and no step is named for telemetry; these only have to resolve.
 namespace helix::wizard {
+std::string telemetry_key(StepId) {
+    return {};
+}
 WizardAppearanceStep* get_wizard_appearance_step() {
     return nullptr;
 }
@@ -394,6 +398,9 @@ void SideBand::on_host_deactivate(DeactivateReason) {}
 bool SideBand::uses_full_width() const {
     return false;
 }
+bool SideBand::rebuild_safe() const {
+    return true;
+}
 void SideBand::refresh() {}
 bool SideBand::take_open_request(SideBandContent) {
     return false;
@@ -423,3 +430,34 @@ bool gcode_viewer_adopt_handoff(lv_obj_t*, const std::string&, std::string*) {
 void gcode_viewer_discard_handoff() {}
 } // namespace helix::ui
 #endif // !HELIX_HAS_GCODE_VIEWER
+
+// ===========================================================================
+// The pause countdown (HELIX_HAS_PAUSE_COUNTDOWN=0): AMS display polish kept off
+// the image for size. Its two subjects still register, empty and 0, so the
+// pause_countdown_line the paused print card and the fault dialogs carry stays
+// hidden.
+// ===========================================================================
+#if !HELIX_HAS_PAUSE_COUNTDOWN
+#include "ui_ams_pause_countdown.h"
+
+#include "core/subject.h"
+#include "subject_managed_panel.h"
+#include "widget_subjects.h"
+namespace helix::ui {
+namespace {
+helix::Subject s_pause_countdown{};
+char s_pause_countdown_buf[8] = {};
+helix::Subject s_pause_countdown_shown{};
+helix::WidgetSubjects s_pause_countdown_subjects{"AmsPauseCountdownSubjects"};
+} // namespace
+void ams_pause_countdown_init_subjects() {
+    s_pause_countdown_subjects.ensure_init([] {
+        UI_MANAGED_SUBJECT_STRING(s_pause_countdown, s_pause_countdown_buf, "",
+                                  "ams_pause_countdown", s_pause_countdown_subjects);
+        UI_MANAGED_SUBJECT_INT(s_pause_countdown_shown, 0, "ams_pause_countdown_shown",
+                               s_pause_countdown_subjects);
+    });
+}
+void ams_pause_countdown_refresh() {}
+} // namespace helix::ui
+#endif // !HELIX_HAS_PAUSE_COUNTDOWN

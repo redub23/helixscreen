@@ -13,7 +13,9 @@
 #include "core/update_queue.h"
 #include "helix_version.h"
 #include "platform_table.h"
+#include "printer_plugin_status_state.h"
 #include "printer_state.h"
+#include "printer_versions_state.h"
 #include "system/debug_bundle_collector.h"
 #include "system/kernel_log.h"
 #include "system/log_collector.h"
@@ -21,6 +23,7 @@
 #include "test_helpers/scoped_env.h"
 #include "test_helpers/scoped_update_urls.h"
 #include "test_helpers/unique_temp_dir.h"
+#include "timezone_env.h"
 
 #include <spdlog/spdlog.h>
 
@@ -41,9 +44,7 @@
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-// ============================================================================
 // Fixture: isolated temp directory for settings/crash file tests
-// ============================================================================
 
 class DebugBundleTestFixture {
   public:
@@ -67,9 +68,7 @@ class DebugBundleTestFixture {
     fs::path temp_dir_;
 };
 
-// ============================================================================
 // collect() tests [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: a local log fallback names its file and its age",
           "[debug-bundle]") {
@@ -107,9 +106,7 @@ TEST_CASE("DebugBundleCollector: collect() returns valid JSON with expected keys
     REQUIRE_FALSE(bundle["timestamp"].get<std::string>().empty());
 }
 
-// ============================================================================
 // collect_system_info() tests [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: collect_system_info() projects its Diagnostics",
           "[debug-bundle]") {
@@ -218,9 +215,7 @@ TEST_CASE("DebugBundleCollector: system section agrees with diagnostics section"
           json(static_cast<int>(mach.at("uptime_seconds").get<double>())));
 }
 
-// ============================================================================
 // collect_sanitized_settings() tests [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: sanitize strips sensitive keys", "[debug-bundle]") {
     // Test the sanitization logic directly via collect() with a known JSON structure
@@ -247,9 +242,7 @@ TEST_CASE("DebugBundleCollector: sanitize strips sensitive keys", "[debug-bundle
     REQUIRE(settings.is_object());
 }
 
-// ============================================================================
 // gzip_compress() tests [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: gzip_compress() round-trips correctly", "[debug-bundle]") {
     std::string original = "Hello, this is a test string for gzip compression. "
@@ -289,9 +282,7 @@ TEST_CASE("DebugBundleCollector: gzip_compress() handles empty input", "[debug-b
     REQUIRE_FALSE(compressed.empty());
 }
 
-// ============================================================================
 // BundleOptions defaults [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: BundleOptions defaults are reasonable", "[debug-bundle]") {
     helix::BundleOptions opts;
@@ -299,9 +290,7 @@ TEST_CASE("DebugBundleCollector: BundleOptions defaults are reasonable", "[debug
     REQUIRE(opts.include_moonraker_logs == false);
 }
 
-// ============================================================================
 // BundleResult defaults [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: BundleResult defaults are reasonable", "[debug-bundle]") {
     helix::BundleResult result;
@@ -310,9 +299,7 @@ TEST_CASE("DebugBundleCollector: BundleResult defaults are reasonable", "[debug-
     REQUIRE(result.error_message.empty());
 }
 
-// ============================================================================
 // collect_printer_info() basic test [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: collect_printer_info() returns valid JSON", "[debug-bundle]") {
     // Printer may not be connected, but should not crash
@@ -378,9 +365,7 @@ TEST_CASE("DebugBundleCollector: collect_printer_info() renders a snapshot witho
     }
 }
 
-// ============================================================================
 // walk_include_tree() — the traversal that shipped a UAF in v0.99.112
-// ============================================================================
 
 namespace {
 /// Fetcher backed by a table; anything not in the table is a 404.
@@ -475,9 +460,7 @@ TEST_CASE("DebugBundleCollector: walk_include_tree reports HTTP errors but skips
     CHECK(files["broken.cfg"]["error"] == "HTTP 500");
 }
 
-// ============================================================================
 // Klipper/Moonraker stubs [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: klipper log tail returns empty when not connected",
           "[debug-bundle]") {
@@ -491,9 +474,7 @@ TEST_CASE("DebugBundleCollector: moonraker log tail returns empty when not conne
     REQUIRE(log.empty());
 }
 
-// ============================================================================
 // sanitize_value() tests [debug-bundle][sanitize]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: sanitize_value redacts secrets and identifiers",
           "[debug-bundle][sanitize][privacy][1352]") {
@@ -650,9 +631,7 @@ TEST_CASE("DebugBundleCollector: sanitize_value passes diagnostic text through",
     }
 }
 
-// ============================================================================
 // IP addresses and hardware serials (#1352)
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: sanitize_json redacts hardware serial numbers",
           "[debug-bundle][privacy][1352]") {
@@ -737,9 +716,7 @@ TEST_CASE("DebugBundleCollector: is_sensitive_key matches serial_number but not 
     REQUIRE(out["mcu host"]["serial"].get<std::string>() != "[REDACTED]");
 }
 
-// ============================================================================
 // collect_moonraker_info() tests [debug-bundle][moonraker]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: collect_moonraker_info returns object with expected keys",
           "[debug-bundle][moonraker]") {
@@ -797,9 +774,7 @@ TEST_CASE("DebugBundleCollector: collect includes moonraker section", "[debug-bu
     REQUIRE(bundle["moonraker"].is_object());
 }
 
-// ============================================================================
 // collect_filament_system_info(json::array()) tests [debug-bundle][filament]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: collect_filament_system_info returns object with expected keys",
           "[debug-bundle][filament]") {
@@ -1068,9 +1043,7 @@ TEST_CASE("DebugBundleCollector: extract_gcode_macro_names handles empty and non
     CHECK(macros[0].get<std::string>() == "KEPT");
 }
 
-// ============================================================================
 // printer.cfg + [include] tree [debug-bundle][printer-config]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: parse_include_patterns finds Klipper includes",
           "[debug-bundle][printer-config]") {
@@ -1193,9 +1166,7 @@ TEST_CASE("DebugBundleCollector: config bodies sanitize per line, not whole-file
     CHECK(clean.find("[REDACTED_EMAIL]") != std::string::npos);
 }
 
-// ============================================================================
 // Realistic Moonraker config sanitization [debug-bundle][sanitize]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: sanitize_json handles realistic moonraker config",
           "[debug-bundle][sanitize]") {
@@ -1275,9 +1246,7 @@ TEST_CASE("DebugBundleCollector: sanitize_json handles realistic moonraker confi
             "mainsail-crew/mainsail");
 }
 
-// ============================================================================
 // collect_crash_report_txt() tests [debug-bundle][crash]
-// ============================================================================
 
 TEST_CASE_METHOD(DebugBundleTestFixture,
                  "DebugBundleCollector: collect_crash_report_txt reads the report if present",
@@ -1290,9 +1259,7 @@ TEST_CASE_METHOD(DebugBundleTestFixture,
         std::string::npos);
 }
 
-// ============================================================================
 // collect_device_id() tests [debug-bundle]
-// ============================================================================
 
 TEST_CASE_METHOD(DebugBundleTestFixture,
                  "DebugBundleCollector: collect_device_id hashes the telemetry device id",
@@ -1308,9 +1275,7 @@ TEST_CASE_METHOD(DebugBundleTestFixture,
     CHECK(result.find("550e8400") == std::string::npos); // never the raw UUID
 }
 
-// ============================================================================
 // collect_log_tail() path fixes [debug-bundle][log]
-// ============================================================================
 
 TEST_CASE_METHOD(DebugBundleTestFixture,
                  "DebugBundleCollector: collect_log_tail finds helix.log in XDG path",
@@ -1348,14 +1313,12 @@ TEST_CASE_METHOD(DebugBundleTestFixture,
     CHECK(result.find("fallback line 1") != std::string::npos);
 }
 
-// ============================================================================
 // log_tail / crash section sanitization [debug-bundle][privacy]
 //
 // These sections used to be inserted into the bundle verbatim while every
 // other text section went through the sanitizer — and log_tail is the section
 // densest in identifying data, because the ring captures at debug regardless
 // of the user's configured verbosity (#1191).
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: sanitize_text_block redacts per line", "[debug-bundle][privacy]") {
     // The 4 KB ReDoS guard in sanitize_value() would swallow a whole log as one
@@ -1407,7 +1370,42 @@ TEST_CASE_METHOD(DebugBundleTestFixture,
     REQUIRE(result.find("[REDACTED_MAC]") != std::string::npos);
 }
 
-// ============================================================================
+TEST_CASE("DebugBundleCollector: the watchdog's OOM report leaves crash_txt for its own field",
+          "[debug-bundle][oom_kill]") {
+    std::string crash_txt = "signal:9\n"
+                            "name:SIGKILL\n"
+                            "timestamp:1797030013\n"
+                            "kill_cause:oom_kill_on_system\n"
+                            "kill_oom_report:[ 1530.1] kthreadd invoked oom-killer: order=0\n"
+                            "kill_oom_report:[ 1530.2] Out of memory: Killed process 1708\n";
+    const auto report = helix::DebugBundleCollector::take_kill_oom_report(crash_txt);
+    REQUIRE(report.size() == 2);
+    CHECK(report[0] == "[ 1530.1] kthreadd invoked oom-killer: order=0");
+    CHECK(report[1] == "[ 1530.2] Out of memory: Killed process 1708");
+    CHECK(crash_txt == "signal:9\nname:SIGKILL\ntimestamp:1797030013\n"
+                       "kill_cause:oom_kill_on_system\n");
+    CHECK(helix::DebugBundleCollector::crash_record_epoch(crash_txt) == 1797030013);
+
+    std::string plain = "signal:11\nname:SIGSEGV\n";
+    CHECK(helix::DebugBundleCollector::take_kill_oom_report(plain).empty());
+    CHECK(plain == "signal:11\nname:SIGSEGV\n");
+    CHECK(helix::DebugBundleCollector::crash_record_epoch(plain) == -1);
+}
+
+TEST_CASE_METHOD(DebugBundleTestFixture,
+                 "DebugBundleCollector: the crash record is chosen by rotation, not its clock",
+                 "[debug-bundle][oom_kill]") {
+    // A board without an RTC stamps a crash before NTP with its boot-time clock, so the
+    // newest record can carry the oldest stamp.
+    write_file("crash_1.txt", "signal:9\nname:SIGKILL\ntimestamp:1797030013\n");
+    write_file("crash_2.txt", "signal:6\nname:SIGABRT\ntimestamp:1797039999\n");
+    CHECK(helix::DebugBundleCollector::find_crash_txt(temp_dir_.string()).find("SIGKILL") !=
+          std::string::npos);
+    write_file("crash.txt", "signal:11\nname:SIGSEGV\ntimestamp:1600000000\n");
+    CHECK(helix::DebugBundleCollector::find_crash_txt(temp_dir_.string()).find("SIGSEGV") !=
+          std::string::npos);
+}
+
 // Update diagnostics [debug-bundle][update]
 //
 // Bundle 3Q2GB74K ("cannot update HelixScreen", pi32) was undiagnosable because
@@ -1415,7 +1413,6 @@ TEST_CASE_METHOD(DebugBundleTestFixture,
 // About overlay binds both "Check for Updates" and "Install Update" to
 // show_update_settings = !update_install_suppressed(); when that is true the
 // rows are absent and the user has no in-app path to an update at all.
-// ============================================================================
 
 namespace {
 
@@ -1637,7 +1634,6 @@ TEST_CASE("app_globals: compute_update_install_suppressed truth table", "[debug-
     REQUIRE(compute_update_install_suppressed(true, false) == true);  // both
 }
 
-// ----------------------------------------------------------------------------
 // The diagnostics snapshot must survive "no check has ever run"
 //
 // UpdateChecker keeps two Config-derived caches. cached_channel_ /
@@ -1648,7 +1644,6 @@ TEST_CASE("app_globals: compute_update_install_suppressed truth table", "[debug-
 // check_for_updates() would leave every bundle from a device that never checked
 // reporting an empty channel — which is precisely the device filing a "cannot
 // update" report.
-// ----------------------------------------------------------------------------
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "DebugBundleCollector: update section is populated by init() alone",
@@ -1713,9 +1708,7 @@ TEST_CASE("DebugBundleCollector: build_update_info reports an unsnapshotted upda
     REQUIRE(upd["r2_base_url"].get<std::string>() == "unknown");
 }
 
-// ============================================================================
 // condense_klipper_log — repeating-shape collapse
-// ============================================================================
 
 namespace {
 
@@ -1874,9 +1867,7 @@ TEST_CASE("DebugBundleCollector: condense_klipper_log handles degenerate input",
     REQUIRE(count_lines_with(all, "Stats ") == 5);
 }
 
-// ============================================================================
 // resolve_log_tail_lines — ship the whole ring, not the floor
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: log_tail ships the whole ring, not the 2000-line floor",
           "[debug-bundle][klippy]") {
@@ -1903,9 +1894,7 @@ TEST_CASE("DebugBundleCollector: log_tail ships the whole ring, not the 2000-lin
     }
 }
 
-// ============================================================================
 // pick_rotated_sibling — reach the log the crash actually landed in
-// ============================================================================
 
 namespace {
 
@@ -2015,9 +2004,7 @@ TEST_CASE("DebugBundleCollector: pick_rotated_sibling finds the crash's real log
     }
 }
 
-// ============================================================================
 // condense_klipper_log — threshold tuning for moonraker.log
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: condense threshold preserves EVERY proc_stats shutdown block",
           "[debug-bundle][klippy]") {
@@ -2065,9 +2052,7 @@ TEST_CASE("DebugBundleCollector: condense threshold preserves EVERY proc_stats s
     }
 }
 
-// ============================================================================
 // condense_klipper_log — Klipper config-dump elision
-// ============================================================================
 
 namespace {
 
@@ -2298,9 +2283,7 @@ TEST_CASE("DebugBundleCollector: a printer's Moonraker API key never reaches a b
     CHECK(out.dump().find("0123456789abcdef0123456789abcdef") == std::string::npos);
 }
 
-// ============================================================================
 // kernel_log [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: kernel_log keeps kill and crash lines only", "[debug-bundle]") {
     using helix::DebugBundleCollector;
@@ -2917,9 +2900,7 @@ TEST_CASE("DebugBundleCollector: collect() always carries a kernel_log section",
         CHECK(bundle["kernel_log"].contains("note"));
 }
 
-// ============================================================================
 // klipper_log freshness [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: the running klippy.py's -l names its live log", "[debug-bundle]") {
     using helix::DebugBundleCollector;
@@ -2970,20 +2951,6 @@ TEST_CASE("DebugBundleCollector: a klippy.log tail's newest wall-clock stamp is 
               .empty());
 }
 
-namespace {
-std::time_t local_time_of(int y, int mo, int d, int h, int mi, int s) {
-    std::tm tm{};
-    tm.tm_year = y - 1900;
-    tm.tm_mon = mo - 1;
-    tm.tm_mday = d;
-    tm.tm_hour = h;
-    tm.tm_min = mi;
-    tm.tm_sec = s;
-    tm.tm_isdst = -1;
-    return std::mktime(&tm);
-}
-} // namespace
-
 TEST_CASE("DebugBundleCollector: Klippy's latest connection comes from moonraker.log or the "
           "journal",
           "[debug-bundle]") {
@@ -2996,24 +2963,85 @@ TEST_CASE("DebugBundleCollector: Klippy's latest connection comes from moonraker
         "2026-11-14 14:07:00,193 [klippy_connection.py:_do_connect()] - Klippy Connection "
         "Established\n"
         "2026-11-14 14:08:00,000 [server.py:x()] - unrelated\n";
+    constexpr std::time_t kConnectedUtc = 1794665220; // 2026-11-14 14:07:00 UTC
     std::string from;
-    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {}, true, &from) ==
-          local_time_of(2026, 11, 14, 14, 7, 0));
+    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {}, "UTC0", &from) == kConnectedUtc);
     CHECK(from == "moonraker.log");
 
-    // A remote printer's local-time stamps cannot be placed on this clock.
-    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {}, false, &from) == 0);
+    // A remote printer's stamps are in a zone we do not know.
+    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {}, nullptr, &from) == 0);
     CHECK(from.empty());
 
     helix::JournalEntry ready;
     ready.kind = helix::journal_kind::kReady;
-    ready.time = static_cast<double>(local_time_of(2026, 11, 14, 15, 0, 0));
+    ready.time = static_cast<double>(kConnectedUtc + 3600);
     helix::JournalEntry shutdown;
     shutdown.kind = helix::journal_kind::kShutdown;
-    shutdown.time = static_cast<double>(local_time_of(2026, 11, 14, 16, 0, 0));
-    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {ready, shutdown}, true, &from) ==
-          local_time_of(2026, 11, 14, 15, 0, 0));
+    shutdown.time = static_cast<double>(kConnectedUtc + 7200);
+    CHECK(DebugBundleCollector::last_klippy_connection(mr_log, {ready, shutdown}, "UTC0", &from) ==
+          kConnectedUtc + 3600);
     CHECK(from == "event_journal");
+}
+
+namespace {
+std::string tzif_fixture_path(const char* name) {
+    std::string dir = __FILE__;
+    const auto pos = dir.rfind("/tests/unit/");
+    dir = pos != std::string::npos ? dir.substr(0, pos) + "/tests/fixtures/tzif/"
+                                   : "tests/fixtures/tzif/";
+    return dir + name;
+}
+} // namespace
+
+TEST_CASE("DebugBundleCollector: moonraker.log is read in the host's zone while the screen "
+          "shows the user's",
+          "[debug-bundle][log-zone]") {
+    // 4DVFM577: a UTC host (Moonraker, Klippy and the launcher all log UTC)
+    // whose screen shows New York time. Read in the screen's zone, Klippy's
+    // connection lands five hours late, after the bundle, and calls the
+    // running klippy.log stale.
+    using helix::DebugBundleCollector;
+    struct Restore {
+        ~Restore() {
+            ::tzset();
+            helix::timezone_env::reset_probe_state();
+        }
+    } restore;
+    helix::ScopedEnv tz("TZ", nullptr);
+    helix::timezone_env::reset_probe_state();
+    helix::timezone_env::apply("America/New_York"); // the zone the user picked
+
+    const std::string mr_log =
+        "2026-12-12 21:46:15,100 [klippy_connection.py:_do_connect()] - Klippy Connection "
+        "Established\n";
+    constexpr std::time_t kConnectedUtc = 1797111975; // 2026-12-12 21:46:15 UTC
+    constexpr std::time_t kBundleAt = kConnectedUtc + 263;
+    const std::string utc_host = tzif_fixture_path("utc.tzif");
+    const std::string ny_host = tzif_fixture_path("new_york.tzif");
+    std::string from;
+
+    const std::time_t connected = DebugBundleCollector::klippy_connected_for_bundle(
+        mr_log, {}, /*moonraker_same_host=*/true, kBundleAt, &from, utc_host.c_str());
+    CHECK(connected == kConnectedUtc);
+    CHECK(from == "moonraker.log");
+    const DebugBundleCollector::LogOrigin live{"moonraker", "", kConnectedUtc + 268};
+    CHECK(DebugBundleCollector::assess_klipper_log(live, "2026-12-12 21:46:15", connected,
+                                                   from)["stale"] == false);
+
+    // A host that really is in New York stamps the same wall time five hours on.
+    CHECK(DebugBundleCollector::klippy_connected_for_bundle(
+              mr_log, {}, true, kConnectedUtc + 6 * 3600, &from, ny_host.c_str()) ==
+          kConnectedUtc + 5 * 3600);
+
+    // A connection after the bundle's own time cannot have happened: it is
+    // discarded, never shown as a stale log.
+    CHECK(DebugBundleCollector::klippy_connected_for_bundle(mr_log, {}, true, kBundleAt, &from,
+                                                            ny_host.c_str()) == 0);
+    CHECK(from.empty());
+
+    // A remote Moonraker's zone is unknown.
+    CHECK(DebugBundleCollector::klippy_connected_for_bundle(mr_log, {}, false, kBundleAt, &from,
+                                                            utc_host.c_str()) == 0);
 }
 
 TEST_CASE("DebugBundleCollector: a klippy.log written before Klippy's connection is stale",
@@ -3058,9 +3086,7 @@ TEST_CASE("DebugBundleCollector: klipper_log_meta scrubs the log path", "[debug-
     CHECK(meta["path"].get<std::string>().find("someone@example.com") == std::string::npos);
 }
 
-// ============================================================================
 // launcher_log [debug-bundle]
-// ============================================================================
 
 TEST_CASE("DebugBundleCollector: launcher_log tails the freshest launcher log, capped and "
           "scrubbed",

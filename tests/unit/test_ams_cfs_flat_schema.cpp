@@ -1437,3 +1437,130 @@ TEST_CASE("CFS flat schema: a k2-improvements revision 1 payload has a present u
     CHECK(info.units[0].connected);
     CHECK_FALSE(info.units[0].absent);
 }
+
+// The module's clog detector (load_path.clog_detection) feeds the clog meter's
+// encoder reading. The idle frames below are from two bundles; only "inactive"
+// has been seen as a state, so a counting detector is any other state with an
+// extruder delta.
+TEST_CASE_METHOD(CfsGoldenFixture, "CFS flat: the box clog detector is the encoder clog reading",
+                 "[ams][cfs][flat][clog]") {
+    json full = load_box_fixture("cfs_fork_four_box_L8MMBCCK.json");
+    full["load_path"]["clog_detection"] = json::parse(R"({
+        "baseline_ready": false, "enabled": true, "encoder_delta_mm": null,
+        "encoder_reset_mm": 18.0, "event_count": 1, "extruder_delta_mm": null,
+        "extruder_threshold_mm": 80.0,
+        "last_event": {"encoder_mm": 0.025390625, "extruder_mm": 80.90250000000015},
+        "state": "inactive", "triggered": false})");
+    feed(box_frame(full));
+
+    SECTION("an idle detector is enabled and not counting") {
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK(clog.enabled);
+        CHECK_FALSE(clog.tracking);
+        CHECK_FALSE(clog.is_warning());
+        CHECK(clog.detection_length == 80.0f);
+    }
+
+    SECTION("a counting detector leaves the threshold less what the extruder fed") {
+        json counting = full;
+        auto& det = counting["load_path"]["clog_detection"];
+        det["state"] = "active";
+        det["baseline_ready"] = true;
+        det["extruder_delta_mm"] = 20.0;
+        det["encoder_delta_mm"] = 0.0;
+        feed(box_frame(klipper_delta(full, counting)));
+
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK(clog.tracking);
+        CHECK(clog.headroom == 60.0f);
+        CHECK(clog.get_clog_pct() == 25);
+        CHECK_FALSE(clog.is_warning());
+    }
+
+    SECTION("a tripped detector is a warning") {
+        json tripped = full;
+        auto& det = tripped["load_path"]["clog_detection"];
+        det["state"] = "active";
+        det["extruder_delta_mm"] = 80.9;
+        det["triggered"] = true;
+        feed(box_frame(klipper_delta(full, tripped)));
+
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK(clog.headroom == 0.0f);
+        CHECK(clog.is_warning());
+    }
+
+    SECTION("a tripped detector that stopped counting still reads as spent") {
+        json tripped = full;
+        auto& det = tripped["load_path"]["clog_detection"];
+        det["triggered"] = true; // state "inactive", extruder_delta_mm null
+        feed(box_frame(klipper_delta(full, tripped)));
+
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK_FALSE(clog.tracking);
+        CHECK(clog.headroom == 0.0f);
+        CHECK(clog.get_clog_pct() == 100);
+        CHECK(clog.is_warning());
+    }
+
+    SECTION("a detector standing down for a runout is not counting") {
+        json runout = full;
+        auto& det = runout["load_path"]["clog_detection"];
+        det["state"] = "disabled";
+        det["extruder_delta_mm"] = 20.0;
+        feed(box_frame(klipper_delta(full, runout)));
+
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK(clog.enabled);
+        CHECK_FALSE(clog.tracking);
+    }
+
+    SECTION("after a runout the detector counts again from a fresh baseline") {
+        json counting = full;
+        auto& det = counting["load_path"]["clog_detection"];
+        det["state"] = "active";
+        det["baseline_ready"] = true;
+        det["extruder_delta_mm"] = 60.0;
+        feed(box_frame(klipper_delta(full, counting)));
+        json runout = counting;
+        runout["load_path"]["clog_detection"]["state"] = "disabled";
+        runout["load_path"]["clog_detection"]["baseline_ready"] = false;
+        runout["load_path"]["clog_detection"]["extruder_delta_mm"] = nullptr;
+        feed(box_frame(klipper_delta(counting, runout)));
+        REQUIRE_FALSE(backend.get_system_info().encoder_info.tracking);
+
+        json rearming = runout;
+        rearming["load_path"]["clog_detection"]["state"] = "active";
+        feed(box_frame(klipper_delta(runout, rearming)));
+        CHECK_FALSE(backend.get_system_info().encoder_info.tracking);
+
+        json fresh = rearming;
+        fresh["load_path"]["clog_detection"]["baseline_ready"] = true;
+        fresh["load_path"]["clog_detection"]["extruder_delta_mm"] = 0.0;
+        feed(box_frame(klipper_delta(rearming, fresh)));
+        const auto clog = backend.get_system_info().encoder_info;
+        CHECK(clog.tracking);
+        CHECK(clog.headroom == 80.0f);
+        CHECK(clog.min_headroom == 80.0f);
+    }
+
+    SECTION("a box that speaks stock again has no detector") {
+        REQUIRE(backend.get_system_info().encoder_info.enabled);
+        feed(box_frame(make_stock_box_json()));
+        CHECK_FALSE(backend.get_system_info().clog_sources().encoder);
+    }
+
+    SECTION("a build without the enabled flag still reports its detector") {
+        json older = full;
+        older["load_path"]["clog_detection"].erase("enabled");
+        feed(box_frame(klipper_delta(full, older)));
+        CHECK(backend.get_system_info().encoder_info.enabled);
+    }
+
+    SECTION("a disabled detector feeds no reading") {
+        json off = full;
+        off["load_path"]["clog_detection"]["enabled"] = false;
+        feed(box_frame(klipper_delta(full, off)));
+        CHECK_FALSE(backend.get_system_info().clog_sources().encoder);
+    }
+}

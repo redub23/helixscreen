@@ -13,6 +13,7 @@
 #include "../test_helpers/modal_answer.h"
 #include "../test_helpers/print_state_test_drivers.h"
 #include "../test_helpers/tool_switcher_rig.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "safety_settings_manager.h"
 #include "spool_latch_gate.h"
@@ -28,9 +29,7 @@ using helix::ui::decide_tool_change;
 using helix::ui::ToolChangeInputs;
 using helix::ui::ToolChangeVerdict;
 
-// ============================================================================
 // decide_tool_change(): pure
-// ============================================================================
 
 namespace {
 ToolChangeInputs idle_inputs() {
@@ -167,9 +166,7 @@ TEST_CASE("decide_tool_change: a refusal outranks busy", "[tool_change][decision
     CHECK(decide_tool_change(in).verdict == ToolChangeVerdict::RefuseSpoolsOnBed);
 }
 
-// ============================================================================
 // offer_tool_change(): the dispatch every surface shares
-// ============================================================================
 
 namespace {
 

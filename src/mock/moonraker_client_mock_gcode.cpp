@@ -1462,6 +1462,7 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
 
     gcode_skip_wrappers(g);
     gcode_layer_pause(g);
+    gcode_led_idle(g);
     if (is_mock_ifs_module() &&
         (r = gcode_each_command(g, &MoonrakerClientMock::Impl::apply_ifs_module_gcode))) {
         return *r;
@@ -1519,6 +1520,18 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
         return *r;
     }
     if ((r = gcode_u1_purifier(g))) {
+        return *r;
+    }
+    if ((r = gcode_u1_phase_stepping(g))) {
+        return *r;
+    }
+    if ((r = gcode_u1_machine_state(g))) {
+        return *r;
+    }
+    if ((r = gcode_ff_vds(g))) {
+        return *r;
+    }
+    if ((r = gcode_lanetag(g))) {
         return *r;
     }
 
@@ -1655,7 +1668,7 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
         if (mm > 0.0) {
             {
                 std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
-                nozzle_props_[0].first = mm;
+                fitted_nozzles_[0].diameter_mm = mm;
             }
             dispatch_status_update({{"extruder", {{"nozzle_diameter", mm}}}});
             spdlog::info("[MoonrakerClientMock] SET_NOZZLE_DIAMETER: {}", mm);

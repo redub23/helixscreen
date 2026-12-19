@@ -24,6 +24,7 @@
 #include "core/update_queue.h"
 #include "display_manager.h"
 #include "first_run_tour.h"
+#include "helix_features.h"
 #include "input_settings_manager.h"
 #include "lock_manager.h"
 #include "panel_widget_config.h"
@@ -35,6 +36,7 @@
 #include "spoolman_manager.h"
 #include "src/ui/panel_widgets/print_status_widget.h"
 #include "src/ui/panel_widgets/printer_image_widget.h"
+#include "system/usage_actions.h"
 #include "theme_manager.h"
 #include "ui/ui_widget_helpers.h"
 
@@ -137,6 +139,16 @@ void HomePanel::init_subjects() {
         {"on_home_grid_released", on_home_grid_released},
         {"on_home_grid_press_cancelled", on_home_grid_press_cancelled},
         {"on_add_page_clicked", [](lv_event_t*) { get_global_home_panel().add_page_from_slot(); }},
+        {"on_edit_layout_clicked",
+         [](lv_event_t*) { get_global_home_panel().open_layout_picker(/*adding=*/false); }},
+        {"on_home_layout_chosen",
+         [](lv_event_t* e) {
+             if (const auto choice = helix::ui::event_user_int(e)) {
+                 get_global_home_panel().on_layout_chosen(*choice);
+             }
+         }},
+        {"on_home_layout_cancel",
+         [](lv_event_t*) { get_global_home_panel().close_layout_picker(); }},
         {"on_home_arrow_left",
          [](lv_event_t*) {
              auto& panel = get_global_home_panel();
@@ -207,6 +219,13 @@ void HomePanel::init_panel_subjects() {
     UI_MANAGED_SUBJECT_STRING(page_badge_subject_, page_badge_buf_, "", "home_page_badge",
                               panel_subjects_);
     UI_MANAGED_SUBJECT_INT(populated_pages_subject_, 0, "home_populated_pages", panel_subjects_);
+    UI_MANAGED_SUBJECT_INT(layout_templates_shipped_subject_,
+                           helix::PanelWidgetConfig::template_available("glance") ? 1 : 0,
+                           "home_layout_templates_shipped", panel_subjects_);
+    UI_MANAGED_SUBJECT_INT(layout_choice_subject_, -1, "home_layout_choice", panel_subjects_);
+    UI_MANAGED_SUBJECT_INT(layout_pro_offered_subject_, 0, "home_layout_pro_offered",
+                           panel_subjects_);
+    UI_MANAGED_SUBJECT_INT(layout_adding_subject_, 0, "home_layout_adding", panel_subjects_);
 }
 
 void HomePanel::update_page_badge() {
@@ -673,6 +692,7 @@ bool HomePanel::populate_page(int page_index, bool force) {
     pages_[idx].config_saves = helix::PanelWidgetManager::instance().widget_config_saves();
     pages_[idx].visible_ids = std::move(snapshot_ids);
     pages_[idx].widget_gen = helix::runtime_widget_generation();
+    pages_[idx].look = helix::GridLayout::current_look();
 
     populating_widgets_ = false;
     return true;
@@ -833,13 +853,24 @@ void HomePanel::delete_edit_page(const std::string& page_id) {
 }
 
 void HomePanel::add_page_from_slot() {
+    if (HELIX_HAS_LAYOUT_TEMPLATES && lv_subject_get_int(&layout_templates_shipped_subject_) == 1) {
+        open_layout_picker(/*adding=*/true);
+        return;
+    }
+    add_page_and_land({}, {});
+}
+
+void HomePanel::add_page_and_land(const std::string& template_name, helix::GridDimensions grid) {
     auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
     helix::PageSetChange change;
     change.page_count = static_cast<int>(config.page_count());
     change.page_added = true;
     // The slot's tile names the page the + creates, as a drag's landing does.
     change.focus_page = change.page_count;
-    if (config.add_page(config.generate_page_id()) < 0) {
+    const int added = !HELIX_HAS_LAYOUT_TEMPLATES || template_name.empty()
+                          ? config.add_page(config.generate_page_id())
+                          : config.add_page_from_template(template_name, -1, grid.cols, grid.rows);
+    if (added < 0) {
         return;
     }
     config.save();
@@ -986,8 +1017,41 @@ void HomePanel::finalize_setup() {
 
     register_config_rebuild_callback();
     wire_grid_edit_page_callbacks();
+    observe_theme_look();
 
     spdlog::debug("[{}] Finalize complete", get_name());
+}
+
+void HomePanel::observe_theme_look() {
+    // The theme's spacing and card style shape the grid itself, so a theme that
+    // changes either re-lays the pages. The subject also fires on subscription
+    // and on every palette-only change; those match the built look and do nothing.
+    theme_observer_ = helix::ui::observe<int>(
+        theme_manager_get_changed_subject(), this,
+        [](HomePanel* self, int /*generation*/) {
+            helix::ui::run_next_tick(self->lifetime_.token(),
+                                     [self]() { self->rebuild_for_theme_look(); });
+        },
+        subject_never_freed());
+}
+
+void HomePanel::rebuild_for_theme_look() {
+    const auto look = helix::GridLayout::current_look();
+    const bool stale = std::any_of(pages_.begin(), pages_.end(), [&look](const CarouselPage& p) {
+        return p.look && *p.look != look;
+    });
+    if (!stale) {
+        return;
+    }
+    if (grid_edit_mode_.is_active()) {
+        spdlog::debug("[{}] Deferring theme grid rebuild until edit mode ends", get_name());
+        config_rebuild_deferred_ = true;
+        return;
+    }
+    spdlog::debug("[{}] Theme grid look now gutter {}px, {} cards; rebuilding the pages",
+                  get_name(), look.gutter,
+                  look.cards == helix::CardStyle::Separate ? "separate" : "fused");
+    populate_widgets(/*force=*/true);
 }
 
 void HomePanel::register_config_rebuild_callback() {
@@ -1093,28 +1157,28 @@ void HomePanel::apply_printer_config() {
 }
 
 void HomePanel::refresh_printer_image() {
-    // Search all pages for the PrinterImageWidget.
+    // Every copy of the printer image, on every page.
     //
-    // id() is the widget's factory-registration key, and the registry is a
-    // one-to-one map: an id names exactly one concrete PanelWidget subclass.
-    // Matching on it and then static_cast'ing is therefore equivalent to the
-    // dynamic_cast this replaces, and works under -fno-rtti (firmware).
+    // type_id() is the widget's factory-registration key, and the registry is a
+    // one-to-one map: a type id names exactly one concrete PanelWidget subclass.
+    // Matching on it and then static_cast'ing is therefore equivalent to a
+    // dynamic_cast, and works under -fno-rtti (firmware).
     for (auto& page : pages_) {
         for (auto& w : page.widgets) {
-            if (w && std::strcmp(w->id(), helix::PrinterImageWidget::kWidgetId) == 0) {
+            if (w && w->type_id() == helix::PrinterImageWidget::kWidgetId) {
                 static_cast<helix::PrinterImageWidget*>(w.get())->refresh_printer_image();
-                return;
             }
         }
     }
 }
 
 void HomePanel::trigger_idle_runout_check() {
-    // Search all pages for the PrintStatusWidget (see refresh_printer_image()
-    // for why the id() match stands in for a dynamic_cast).
+    // The first PrintStatusWidget on any page: the check raises one prompt
+    // however many copies are placed (see refresh_printer_image() for why the
+    // type_id() match stands in for a dynamic_cast).
     for (auto& page : pages_) {
         for (auto& w : page.widgets) {
-            if (w && std::strcmp(w->id(), helix::PrintStatusWidget::kWidgetId) == 0) {
+            if (w && w->type_id() == helix::PrintStatusWidget::kWidgetId) {
                 static_cast<helix::PrintStatusWidget*>(w.get())->trigger_idle_runout_check();
                 return;
             }
@@ -1234,8 +1298,10 @@ void HomePanel::on_home_grid_long_press(lv_event_t* e) {
 
             // Enter edit mode on the active page container
             auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
+            const std::string layout_before = config.published_pages().dump();
             if (container &&
                 panel.grid_edit_mode_.enter(container, &config, panel.active_page_index_)) {
+                panel.layout_at_edit_entry_ = layout_before;
                 // Enter() disarmed clicks on the entry page only; a swipe can
                 // settle on any other page mid-session, and its widgets must
                 // not fire their real handlers while edit mode is live.
@@ -1361,6 +1427,10 @@ void HomePanel::exit_grid_edit_mode() {
     // carried back to its page before the session is gone.
     grid_edit_mode_.end_gesture_uncommitted();
     grid_edit_mode_.exit();
+    if (helix::PanelWidgetManager::instance().get_widget_config("home").published_pages().dump() !=
+        layout_at_edit_entry_) {
+        helix::usage::count(helix::usage::Action::HomeLayoutEdited);
+    }
     // The widgets are left as edit mode arranged them; every page was disarmed
     // at entry, so every page is armed again.
     for (const CarouselPage& page : pages_) {
@@ -1403,6 +1473,187 @@ void HomePanel::open_widget_catalog() {
 void HomePanel::request_delete_edit_page() {
     grid_edit_mode_.request_delete_page();
 }
+
+#if HELIX_HAS_LAYOUT_TEMPLATES
+
+namespace {
+
+/// The picker's choices, in its order; Empty is no template.
+constexpr const char* kLayoutChoices[] = {"glance", "balanced", "pro"};
+constexpr int kLayoutChoiceEmpty = 3;
+
+} // namespace
+
+void HomePanel::open_layout_picker(bool adding) {
+    // A backdrop tap or Escape closes the dialog without a callback; the
+    // reference clears when it is deleted, and only an open one is on top.
+    if (layout_picker_ && Modal::get_top() == layout_picker_.get()) {
+        return;
+    }
+    // Replacing works on the edit session's page; adding, from either mode, on
+    // the page in view, whose grid the new page shares.
+    if (!adding && !grid_edit_mode_.is_active()) {
+        return;
+    }
+    layout_picker_page_ =
+        grid_edit_mode_.is_active() ? grid_edit_mode_.page_index() : active_page_index_;
+    // A session resting on the next-page slot has no grid of its own: a page
+    // added from there takes the last page's.
+    if (adding && !pages_.empty()) {
+        layout_picker_page_ = std::min(layout_picker_page_, static_cast<int>(pages_.size()) - 1);
+    }
+    auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
+    const auto page = static_cast<size_t>(layout_picker_page_);
+    int checked = -1;
+    if (!adding && page < config.page_count() && config.page_is_unedited(page)) {
+        const std::string current = config.page_template(page);
+        const std::string name = current.empty() ? "balanced" : current;
+        for (int i = 0; i < static_cast<int>(std::size(kLayoutChoices)); ++i) {
+            if (name == kLayoutChoices[i]) {
+                checked = i;
+            }
+        }
+    }
+    lv_subject_t* bp = theme_manager_get_breakpoint_subject();
+    const UiBreakpoint breakpoint =
+        bp ? as_breakpoint(lv_subject_get_int(bp)) : UiBreakpoint::Medium;
+    lv_subject_set_int(&layout_choice_subject_, checked);
+    lv_subject_set_int(&layout_adding_subject_, adding ? 1 : 0);
+    lv_subject_set_int(&layout_pro_offered_subject_,
+                       helix::PanelWidgetConfig::template_offered("pro", breakpoint) &&
+                               helix::PanelWidgetConfig::template_available("pro")
+                           ? 1
+                           : 0);
+    layout_picker_ = helix::ui::ComponentModal::show_owned("home_layout_picker_modal");
+    if (layout_picker_) {
+        fill_layout_maps(layout_picker_, static_cast<int>(page));
+    }
+}
+
+void HomePanel::fill_layout_maps(lv_obj_t* dialog, int page) {
+    const helix::GridDimensions grid = page_grid(page);
+    if (grid.cols <= 0 || grid.rows <= 0 || grid.cols > helix::GridLayout::kMaxTracks ||
+        grid.rows > helix::GridLayout::kMaxTracks) {
+        return;
+    }
+    lv_obj_t* container = pages_[static_cast<size_t>(page)].container;
+    const int page_w = lv_obj_get_width(container);
+    const int page_h = lv_obj_get_height(container);
+    if (page_w <= 0 || page_h <= 0) {
+        return;
+    }
+    std::fill_n(layout_map_cols_.begin(), grid.cols, LV_GRID_FR(1));
+    layout_map_cols_[static_cast<size_t>(grid.cols)] = LV_GRID_TEMPLATE_LAST;
+    std::fill_n(layout_map_rows_.begin(), grid.rows, LV_GRID_FR(1));
+    layout_map_rows_[static_cast<size_t>(grid.rows)] = LV_GRID_TEMPLATE_LAST;
+    lv_obj_update_layout(dialog);
+
+    struct Card {
+        const char* obj_name;
+        const char* template_name; ///< nullptr: the Empty card, a blank map
+    };
+    static constexpr Card kCards[] = {{"layout_card_glance", "glance"},
+                                      {"layout_card_balanced", "balanced"},
+                                      {"layout_card_pro", "pro"},
+                                      {"layout_card_empty", nullptr}};
+    const auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
+    for (const Card& card : kCards) {
+        lv_obj_t* card_obj = lv_obj_find_by_name(dialog, card.obj_name);
+        lv_obj_t* map = card_obj ? lv_obj_find_by_name(card_obj, "layout_map") : nullptr;
+        if (!map || lv_obj_is_hidden(card_obj)) {
+            continue;
+        }
+        // DECLARATIVE_OK: measured layout; the map takes the page's proportions
+        // and the page's track grid, which only the live page knows.
+        lv_obj_set_height(map, lv_obj_get_content_width(map) * page_h / page_w);
+        lv_obj_set_layout(map, LV_LAYOUT_GRID);
+        lv_obj_set_grid_dsc_array(map, layout_map_cols_.data(), layout_map_rows_.data());
+        if (!card.template_name) {
+            continue;
+        }
+        for (const auto& entry :
+             config.template_preview(card.template_name, grid.cols, grid.rows)) {
+            const helix::PanelWidgetDef* def = helix::find_widget_def(entry.id);
+            const char* attrs[] = {"icon", def && def->icon ? def->icon : "view_dashboard",
+                                   nullptr};
+            auto* tile = static_cast<lv_obj_t*>(lv_xml_create(map, "home_layout_map_tile", attrs));
+            if (tile) {
+                lv_obj_set_grid_cell(tile, LV_GRID_ALIGN_STRETCH, entry.col, entry.colspan,
+                                     LV_GRID_ALIGN_STRETCH, entry.row, entry.rowspan);
+            }
+        }
+    }
+}
+
+void HomePanel::close_layout_picker() {
+    lv_obj_t* dialog = layout_picker_.get();
+    layout_picker_ = nullptr;
+    if (dialog && Modal::get_top() == dialog) {
+        Modal::hide(dialog);
+    }
+}
+
+void HomePanel::on_layout_chosen(int choice) {
+    close_layout_picker();
+    if (choice < 0 || choice > kLayoutChoiceEmpty) {
+        return;
+    }
+    auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
+    const int page = layout_picker_page_;
+    const helix::GridDimensions grid = page_grid(page);
+    const std::string name = choice == kLayoutChoiceEmpty ? std::string{} : kLayoutChoices[choice];
+
+    if (lv_subject_get_int(&layout_adding_subject_) == 1) {
+        add_page_and_land(name, grid);
+        return;
+    }
+
+    if (page < 0 || static_cast<size_t>(page) >= config.page_count() ||
+        !grid_edit_mode_.is_active()) {
+        return;
+    }
+    // A page the user arranged asks first; an untouched or empty one switches.
+    const auto& entries = config.page_entries(static_cast<size_t>(page));
+    const bool has_tiles =
+        std::any_of(entries.begin(), entries.end(),
+                    [](const helix::PanelWidgetEntry& e) { return e.is_placed(); });
+    if (!config.page_is_unedited(static_cast<size_t>(page)) && has_tiles) {
+        helix::ui::ConfirmOptions opts;
+        opts.owner_token = lifetime_.token();
+        helix::ui::modal_confirm(
+            lv_tr("Replace this page?"),
+            lv_tr("Your arrangement on this page is replaced. Widget settings stay."),
+            ModalSeverity::Warning, lv_tr("Replace"),
+            [this, page, name]() { apply_layout_template(page, name); }, opts);
+        return;
+    }
+    apply_layout_template(page, name);
+}
+
+void HomePanel::apply_layout_template(int page, const std::string& name) {
+    if (!grid_edit_mode_.is_active() || grid_edit_mode_.page_index() != page) {
+        return;
+    }
+    auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
+    const helix::GridDimensions grid = page_grid(page);
+    if (!config.apply_template(static_cast<size_t>(page), name, grid.cols, grid.rows)) {
+        return;
+    }
+    // The page's entries were replaced: leave the session, and its exit
+    // rebuilds every page from the config.
+    config_rebuild_deferred_ = true;
+    exit_grid_edit_mode();
+}
+
+#else
+
+void HomePanel::open_layout_picker(bool /*adding*/) {}
+
+void HomePanel::close_layout_picker() {}
+
+void HomePanel::on_layout_chosen(int /*choice*/) {}
+
+#endif // HELIX_HAS_LAYOUT_TEMPLATES
 
 // Global instance
 

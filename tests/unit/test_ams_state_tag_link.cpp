@@ -18,6 +18,7 @@
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_spoolman.h"
+#include "printer_capabilities_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "spoolman_manager.h"
@@ -238,6 +239,23 @@ TEST_CASE_METHOD(TagLinkFixture, "a tag naming a Spoolman spool links its lane l
     CHECK(slot.brand == "Prusament");
     CHECK(slot.material == "PETG");
     CHECK(count_containing(infos, "#" + std::to_string(kTaggedSpool)) == 1);
+    CHECK(warnings.empty());
+}
+
+TEST_CASE_METHOD(TagLinkFixture, "a tag seen on a lane holding a registry spool leaves it",
+                 "[ams][tag_link][local_spools]") {
+    SlotInfo slot = backend->get_slot_info(0);
+    helix::set_spool_link(slot, helix::LinkedSpool::local(7));
+    REQUIRE(helix::test::apply_edit(*backend, 0, slot).success());
+    REQUIRE(backend->get_slot_info(0).local_spool_id == 7);
+
+    backend->tag_ids[0] = kTaggedSpool;
+    frame();
+    frame();
+
+    CHECK(backend->get_slot_info(0).local_spool_id == 7);
+    CHECK(linked() == 0);
+    CHECK(infos.empty());
     CHECK(warnings.empty());
 }
 

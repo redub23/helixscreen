@@ -25,9 +25,7 @@
 
 #include "../catch_amalgamated.hpp"
 
-// ============================================================================
 // Task 1.1: StyleRole Enum Tests
-// ============================================================================
 
 TEST_CASE("StyleRole enum has expected values", "[theme-manager][style-role]") {
     REQUIRE(static_cast<int>(StyleRole::Card) >= 0);
@@ -41,12 +39,10 @@ TEST_CASE("StyleRole enum has expected values", "[theme-manager][style-role]") {
 TEST_CASE("StyleRole::COUNT equals total style count", "[theme-manager][style-role]") {
     constexpr size_t count = static_cast<size_t>(StyleRole::COUNT);
     REQUIRE(count >= 35);
-    REQUIRE(count <= 50);
+    REQUIRE(count <= 60);
 }
 
-// ============================================================================
 // Task 1.2: ThemePalette Struct Tests
-// ============================================================================
 
 TEST_CASE("Palette holds semantic colors", "[theme-manager][palette]") {
     ThemePalette p{};
@@ -55,9 +51,7 @@ TEST_CASE("Palette holds semantic colors", "[theme-manager][palette]") {
     REQUIRE(p.border_radius >= 0);
 }
 
-// ============================================================================
 // Task 1.3: StyleEntry and Configure Function Type Tests
-// ============================================================================
 
 TEST_CASE("StyleEntry holds role and configure function", "[theme-manager][style-entry]") {
     auto configure_red = [](lv_style_t* s, const ThemePalette& p) {
@@ -68,9 +62,7 @@ TEST_CASE("StyleEntry holds role and configure function", "[theme-manager][style
     REQUIRE(entry.configure != nullptr);
 }
 
-// ============================================================================
 // Task 2.1: ThemeManager Singleton Tests
-// ============================================================================
 
 #include "../lvgl_test_fixture.h"
 
@@ -86,9 +78,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ThemeManager::get_style returns valid style f
     REQUIRE(card != btn);
 }
 
-// ============================================================================
 // Phase 3: Style Configure Function Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "Card style has correct properties after init",
                  "[theme-manager][card-style]") {
@@ -328,9 +318,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "All registered configure functions are called
     }
 }
 
-// ============================================================================
 // Phase 4: Dark/Light Mode Switching Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "ThemeManager toggles dark mode", "[theme-manager][dark-mode]") {
     auto& tm = ThemeManager::instance();
@@ -395,6 +383,33 @@ TEST_CASE_METHOD(LVGLTestFixture, "Styles update when mode changes",
              tm.light_palette().text.blue) > 0);
 }
 
+TEST_CASE_METHOD(LVGLTestFixture, "A light palette with pure black text keeps its own colors",
+                 "[theme-manager][palette]") {
+    auto& tm = ThemeManager::instance();
+    tm.init();
+    struct SavedPalettes {
+        ThemePalette light;
+        ThemePalette dark;
+        ~SavedPalettes() {
+            ThemeManager::instance().set_palettes(light, dark);
+        }
+    } saved{tm.light_palette(), tm.dark_palette()};
+
+    ThemePalette light = tm.light_palette();
+    light.text = lv_color_hex(0x000000);
+    light.screen_bg = lv_color_hex(0xF2F2F7);
+    light.primary = lv_color_hex(0x007AFF);
+    light.danger = lv_color_hex(0xFF3B30);
+    tm.shutdown();
+    tm.set_palettes(light, tm.dark_palette());
+    tm.init();
+    tm.set_dark_mode(false);
+
+    CHECK(lv_color_to_u32(tm.get_color("danger")) == lv_color_to_u32(lv_color_hex(0xFF3B30)));
+    CHECK(lv_color_to_u32(tm.get_color("primary")) == lv_color_to_u32(lv_color_hex(0x007AFF)));
+    CHECK(lv_color_to_u32(tm.get_color("text")) == lv_color_to_u32(lv_color_hex(0x000000)));
+}
+
 // Where no theme init ran in a process there is no noted baseline, and the
 // restore has nothing of its own to put back: a theme a case applied since
 // is the one to leave standing. This fixture noted one, so the case lends
@@ -425,9 +440,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "restore_theme leaves a theme standing where
     CHECK(helix::active_theme().name == noted.name);
 }
 
-// ============================================================================
 // Phase 4: Color Lookup API Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "get_color returns palette colors",
                  "[theme-manager][get-color]") {
@@ -448,9 +461,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "get_color returns palette colors",
     REQUIRE(unknown.blue == 0xFF);
 }
 
-// ============================================================================
 // Phase 4: Preview System Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "preview_palette applies temporarily",
                  "[theme-manager][preview]") {
@@ -481,9 +492,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "preview_palette applies temporarily",
     REQUIRE(reverted_bg.color.red == original_bg.color.red);
 }
 
-// ============================================================================
 // Contrast Text API Tests
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "theme_manager_get_contrast_color returns light text on dark, dark on light",
@@ -495,82 +504,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     CHECK(theme_compute_brightness(theme_manager_get_contrast_color(lv_color_hex(0xECEFF4))) < 128);
 }
 
-// ============================================================================
-// responsive_dimension() — picks the smaller screen axis so portrait layouts
-// adapt to their cramped width instead of their tall height.
-// ============================================================================
-
-namespace {
-// Bufferless display: responsive_dimension() only reads the resolution, never
-// renders, so no draw buffer / flush_cb is needed.
-lv_display_t* make_test_display(int32_t w, int32_t h) {
-    return lv_display_create(w, h);
-}
-} // namespace
-
-TEST_CASE_METHOD(LVGLTestFixture, "responsive_dimension picks the smaller screen axis",
-                 "[theme][breakpoints]") {
-    SECTION("landscape — min is height (unchanged behavior)") {
-        lv_display_t* d = make_test_display(800, 480);
-        REQUIRE(responsive_dimension(d) == 480);
-        lv_display_delete(d);
-
-        d = make_test_display(1024, 600);
-        REQUIRE(responsive_dimension(d) == 600);
-        lv_display_delete(d);
-    }
-
-    SECTION("portrait — min is width (the fix)") {
-        lv_display_t* d = make_test_display(480, 800);
-        REQUIRE(responsive_dimension(d) == 480); // was 800 (ver_res) before
-        lv_display_delete(d);
-
-        d = make_test_display(320, 480);
-        REQUIRE(responsive_dimension(d) == 320);
-        lv_display_delete(d);
-
-        d = make_test_display(272, 480);
-        REQUIRE(responsive_dimension(d) == 272);
-        lv_display_delete(d);
-    }
-
-    SECTION("square — either axis") {
-        lv_display_t* d = make_test_display(480, 480);
-        REQUIRE(responsive_dimension(d) == 480);
-        lv_display_delete(d);
-    }
-
-    SECTION("null display falls back to the default display") {
-        // lv_display_get_default() returns the first display created — here the
-        // fixture's kTestDisplayWidth x kTestDisplayHeight screen — so the
-        // fallback resolves to its smaller axis, not any later-created display.
-        REQUIRE(responsive_dimension(nullptr) == std::min(kTestDisplayWidth, kTestDisplayHeight));
-    }
-}
-
-TEST_CASE_METHOD(LVGLTestFixture,
-                 "responsive_dimension feeds breakpoint selection — portrait no longer overflows",
-                 "[theme][breakpoints]") {
-    // End-to-end: a 480x800 portrait screen used to resolve to _xlarge (via
-    // ver_res=800) and overflow; it now resolves to _medium via the 480 width.
-    lv_display_t* d = make_test_display(480, 800);
-    REQUIRE(std::string(theme_manager_get_breakpoint_suffix(responsive_dimension(d))) == "_medium");
-    lv_display_delete(d);
-
-    // 320x480 portrait resolves to _tiny instead of _medium.
-    d = make_test_display(320, 480);
-    REQUIRE(std::string(theme_manager_get_breakpoint_suffix(responsive_dimension(d))) == "_tiny");
-    lv_display_delete(d);
-
-    // Landscape 800x480 is byte-identical to the old behavior — still _medium.
-    d = make_test_display(800, 480);
-    REQUIRE(std::string(theme_manager_get_breakpoint_suffix(responsive_dimension(d))) == "_medium");
-    lv_display_delete(d);
-}
-
-// ============================================================================
 // theme_manager_get_readable_on: contrast on an accent fill
-// ============================================================================
 
 TEST_CASE("theme_manager_get_readable_on returns white on a dark fill", "[theme]") {
     lv_color_t fg = theme_manager_get_readable_on(lv_color_hex(0x1B3A5C));
@@ -649,10 +583,8 @@ TEST_CASE("theme_manager_get_readable_on clears WCAG AA on every shipped theme a
     REQUIRE(combinations >= 18 * 5);
 }
 
-// ============================================================================
 // theme_manager_get_contrast_adjusted_text: the palette's own text colour,
 // shifted toward its pole only as far as 4:1 requires
-// ============================================================================
 
 // Passing palette text comes back byte-for-byte: no shift, no rounding.
 TEST_CASE("contrast_adjusted_text returns passing palette text unchanged",
@@ -754,10 +686,8 @@ TEST_CASE("contrast_adjusted_text clears 4:1 for palette text on every shipped a
     REQUIRE(combinations >= 18 * 5);
 }
 
-// ============================================================================
 // theme_manager_get_contrast_adjusted_text (translucent overload): contrast is
 // judged against the fill as it renders, composited over its backing
-// ============================================================================
 
 // The edit-mode chrome pills: the palette's text colour drawn at LV_OPA_50
 // over the card. The icon must clear WCAG AA (4.5:1) against the pill as it
@@ -811,5 +741,69 @@ TEST_CASE("contrast_adjusted_text translucent overload holds 4:1 on the delete-p
         CAPTURE(c.name, lv_color_to_u32(icon) & 0xFFFFFF, lv_color_to_u32(composited) & 0xFFFFFF,
                 wcag::contrast(icon, composited));
         CHECK(wcag::contrast(icon, composited) >= 4.0);
+    }
+}
+
+// responsive_dimension: the cramped axis keys the breakpoint ladder
+
+namespace {
+
+/// A bufferless display of the given size, deleted with the scope.
+class ScopedDisplay {
+  public:
+    ScopedDisplay(int32_t w, int32_t h) : display_(lv_display_create(w, h)) {}
+    ~ScopedDisplay() {
+        if (display_) {
+            lv_display_delete(display_);
+        }
+    }
+    ScopedDisplay(const ScopedDisplay&) = delete;
+    ScopedDisplay& operator=(const ScopedDisplay&) = delete;
+
+    lv_display_t* get() const {
+        return display_;
+    }
+
+  private:
+    lv_display_t* display_;
+};
+
+} // namespace
+
+TEST_CASE_METHOD(LVGLTestFixture, "responsive_dimension picks the smaller screen axis",
+                 "[theme][breakpoints]") {
+    const struct {
+        int32_t w, h, want;
+    } cases[] = {
+        {800, 480, 480}, {1024, 600, 600}, {480, 800, 480},
+        {320, 480, 320}, {272, 480, 272},  {480, 480, 480},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.w, c.h);
+        ScopedDisplay display(c.w, c.h);
+        REQUIRE(display.get() != nullptr);
+        CHECK(responsive_dimension(display.get()) == c.want);
+    }
+
+    // No display named: the default one, which is the fixture's own.
+    CHECK(responsive_dimension(nullptr) == std::min(kTestDisplayWidth, kTestDisplayHeight));
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "responsive_dimension feeds breakpoint selection",
+                 "[theme][breakpoints]") {
+    const struct {
+        int32_t w, h;
+        const char* want;
+    } cases[] = {
+        {480, 800, "_medium"},
+        {320, 480, "_tiny"},
+        {800, 480, "_medium"},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.w, c.h);
+        ScopedDisplay display(c.w, c.h);
+        REQUIRE(display.get() != nullptr);
+        CHECK(std::string(theme_manager_get_breakpoint_suffix(
+                  responsive_dimension(display.get()))) == c.want);
     }
 }

@@ -10,15 +10,15 @@
 LVGL_PATCHED_FILES := \
 	src/drivers/sdl/lv_sdl_window.c \
 	src/drivers/sdl/lv_sdl_sw.c \
+	src/drivers/sdl/lv_sdl_keyboard.c \
 	src/themes/default/lv_theme_default.c \
 	src/core/lv_observer.c \
 	src/display/lv_display.c \
-	src/widgets/canvas/lv_canvas.c \
-	src/widgets/dropdown/lv_dropdown.c \
 	src/widgets/slider/lv_slider.c \
 	src/stdlib/builtin/lv_string_builtin.c \
 	src/stdlib/clib/lv_string_clib.c \
 	src/draw/sw/blend/lv_draw_sw_blend.c \
+	src/draw/sw/blend/lv_draw_sw_blend_private.h \
 	src/draw/sw/blend/lv_draw_sw_blend_to_a8.c \
 	src/draw/sw/blend/lv_draw_sw_blend_to_al88.c \
 	src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c \
@@ -48,15 +48,16 @@ LVGL_PATCHED_FILES := \
 	src/draw/lv_draw_buf.c \
 	include/lvgl/drivers/indev/lv_evdev.h \
 	src/drivers/evdev/lv_evdev.c \
+	src/drivers/libinput/lv_libinput.c \
 	src/drivers/opengles/lv_opengles_egl.c \
 	src/drivers/opengles/lv_opengles_egl.h \
 	src/drivers/display/drm/lv_linux_drm_egl_private.h \
 	src/drivers/display/drm/lv_linux_drm_egl_upload.h \
-	src/drivers/opengles/lv_opengles_texture.c \
-	src/drivers/opengles/lv_opengles_texture_private.h \
 	include/lvgl/drivers/opengles/lv_opengles_driver.h \
 	src/drivers/opengles/assets/lv_opengles_shader.c \
 	src/drivers/opengles/lv_opengles_driver.c \
+	src/drivers/opengles/lv_opengles_texture.c \
+	src/drivers/opengles/lv_opengles_texture_private.h \
 	src/draw/sdl/lv_draw_sdl.c \
 	src/core/lv_obj.c \
 	src/core/lv_obj_tree.c \
@@ -97,7 +98,6 @@ LVGL_PATCHED_FILES := \
 LIBHV_PATCHED_FILES := \
 	Makefile \
 	Makefile.in \
-	http/client/requests.h \
 	base/hsocket.c \
 	base/hsocket.h \
 	base/hplatform.h \
@@ -105,8 +105,6 @@ LIBHV_PATCHED_FILES := \
 	base/dns_resolv.c \
 	base/dns_resolv.h \
 	cpputil/hthreadpool.h \
-	event/hevent.h \
-	event/hloop.c \
 	evpp/EventLoop.h \
 	evpp/EventLoopThread.h \
 	evpp/TcpClient.h \
@@ -577,6 +575,7 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(ECHO) "$(CYAN)Checking LVGL patches...$(RESET)"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_sdl_window.patch "LVGL SDL window patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_sdl_sw.patch "LVGL SDL SW partial upload + blendmode fix patch"
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_sdl_keyboard_select.patch "LVGL SDL keyboard SELECT key patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_theme_breakpoints.patch "LVGL theme breakpoints patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_observer_debug.patch "LVGL observer debug info patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_observer_remove_null_guard.patch "LVGL observer remove NULL guard patch"
@@ -598,8 +597,8 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_img_null_guard.patch "LVGL img goto_xy NULL guard patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_style_invalidate_drawn_only.patch "LVGL style change skips never-drawn widgets"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_display_matrix_rotation_getter.patch "LVGL matrix-rotation getter without matrix transforms"
-	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_canvas_destructor_cache_drop.patch "LVGL canvas destructor cache drop"
-	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_dropdown_list_label_options.patch "LVGL dropdown list label follows the options (#2260)"
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_libinput_rescan_null_context.patch "LVGL libinput rescan NULL context guard" "Without it a rescan that cannot create a libinput context (no file descriptors or memory left) hands NULL to libinput_path_add_device(), which faults (#2284)."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_draw_sw_asm_custom_include.patch "LVGL SW blend custom ASM include" "Without it LV_DRAW_SW_ASM_CUSTOM never includes LV_DRAW_SW_ASM_CUSTOM_INCLUDE from the blend sources, so the ESP32 S3 blend hooks have no prototypes and the firmware does not compile."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_img_warn_obj_name.patch "LVGL image-warn obj-name patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_blur_null_guard.patch "LVGL blur goto_xy NULL guard patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_obj_pos_null_guards.patch "LVGL obj_pos NULL guards patch (blur_walk_cb + layout_update_core)"
@@ -612,8 +611,6 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-fbdev-render-scale.patch "LVGL fbdev render scale patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-egl-partial-upload.patch "LVGL EGL partial upload patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-egl-xrgb-shader.patch "LVGL EGL XRGB display shader patch"
-	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-opengles-texture-align.patch "LVGL OpenGL ES texture buffer alignment patch"
-	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-opengles-quarter-turn-direction.patch "LVGL OpenGL ES quarter-turn direction patch"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_draw_sdl_stride_fix.patch "LVGL draw_sdl aligned stride fix"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_obj_delete_null_guards.patch "LVGL obj destructor NULL guard patch (obj_destructor_null telemetry)"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_obj_delete_async_dedup.patch "LVGL obj delete async dedup patch (dedup + diagnostics)"
@@ -646,16 +643,13 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_style_report_refreshes_every_part.patch "LVGL style report refreshes every part's cache mask"
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_observer_obj_hold.patch "LVGL widget observer hold patch (#2037)" "Without it a sleeping display keeps updating widgets nobody can see."
 	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_subject_string_dedup.patch "LVGL string subject unchanged-text dedup patch" "Without it managed string subjects without a prev_buf notify on identical text."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl_indev_active_cleared.patch "LVGL active-indev cleared patch (#2177)" "Without it lv_indev_active() can name a disabled or freed input device outside any read."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-drm-vt-switch.patch "LVGL DRM VT switch patch (#955)" "Without it the DRM backend cannot hand the screen to another VT"
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-egl-upload-in-place-rotation.patch "LVGL EGL in-place upload under rotation patch" "Without it a GPU-rotated display uploads the whole frame on every flush."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-opengles-quarter-turn-direction.patch "LVGL OpenGL ES quarter-turn direction patch" "Without it touch on a GPU-rotated display is reversed on both axes."
+	$(Q)$(APPLY_PATCH) $(LVGL_DIR) $(PATCH_DIR)/lvgl-opengles-texture-align.patch "LVGL OpenGL ES texture buffer alignment patch" "Without it a 32-bit target fails the draw-buffer alignment check at display creation and on every rotation."
 	$(ECHO) "$(CYAN)Checking libhv patches...$(RESET)"
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-openssl-static-link.patch "libhv OpenSSL/static build hook patch"
-	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-streaming-upload.patch "libhv streaming upload patch"
-	$(Q)if [ -d "$(LIBHV_DIR)/include/hv" ]; then \
-		if ! diff -q "$(LIBHV_DIR)/http/client/requests.h" "$(LIBHV_DIR)/include/hv/requests.h" >/dev/null 2>&1; then \
-			echo "$(YELLOW)→ Syncing patched requests.h to include/hv/$(RESET)"; \
-			cp "$(LIBHV_DIR)/http/client/requests.h" "$(LIBHV_DIR)/include/hv/requests.h" && \
-			echo "$(GREEN)✓ Patched header synced$(RESET)"; \
-		fi \
-	fi
 	@# The libhv patches take the same verdict as the LVGL ones, with one
 	@# addition: the note names what breaks if the patch is missing, because
 	@# libhv headers are -isystem, so a silently missing patch changes nothing
@@ -665,9 +659,8 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-websocket-backoff-on-upgrade.patch "libhv WebSocket backoff patch" "Without it a failed WS upgrade reconnects at 5Hz."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-hthreadpool-wait-lock.patch "libhv HThreadPool locking patch" "Without it wait() races a worker's pop_front() (nightly TSAN via ThumbnailProcessor::wait_for_completion), and stop() can lose its wakeup and stall 60s joining an idle worker."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-hlog-thread-safe-localtime.patch "libhv hlog localtime_r patch" "Without it every logging thread races on localtime()'s shared struct tm and tzset's TZ string (nightly TSAN, logger_print)."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-hlog-fsync-flag-lock.patch "libhv hlog fsync flag lock patch" "Without it HttpServer's loop thread turns the log fsync flag off while another thread's log write reads it (TSAN in test_moonraker_connect_createsocket_race)."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-http-request-cancel-atomic.patch "libhv HttpRequest cancel atomic patch" "Without it CameraStream::stop() races the stream thread's ParseUrl() (nightly TSAN in HttpRequest::Cancel)."
-	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-hloop-preallocate-ios.patch "libhv hloop ios preallocation patch" "Without it a client connecting right after its loop thread starts can lose its io to a concurrent first allocation and fault in iowatcher_add_event."
-	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-hloop-status-atomic.patch "libhv hloop status atomic patch" "Without it hloop_stop() and hloop_resume() write the loop's status from the calling thread while hloop_run() reads it on the loop thread under no lock, and the thread id hloop_run() stores is read the same way: both are data races ThreadSanitizer reports once libhv is instrumented."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-websocket-open-install-once.patch "libhv WebSocketClient install-once patch" "Without it a reconnect from another thread overwrites onConnection while the loop thread is running it, and a redirect reassigns onMessage from inside onMessage."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-outbound-socket-hook.patch "libhv outbound socket hook patch" "Without it the Android app cannot route LAN printer sockets over a Wi-Fi that has no internet."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-http-request-hook.patch "libhv HTTP request hook patch" "Without it no HTTP request carries the Moonraker API key, so a printer with force_logins rejects every one."
@@ -676,6 +669,7 @@ $(PATCHES_STAMP): $(PATCH_FILES) $(LVGL_HEAD) $(LIBHV_HEAD) $(LUA_HEAD) $(APPLIE
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-websocket-dial-on-loop-thread.patch "libhv WebSocketClient dial-on-loop patch" "Without it open() creates the socket on the caller's thread while the loop runs: the loop's epoll_ctl on that descriptor races its socket() (nightly TSAN, force_reconnect), and the deferred close kills the retry chain connect() just armed."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-chunk-size.patch "libhv HTTP chunk size patch" "Without it a chunk size of 2^31 or more turns negative in an int, the body reserve throws std::length_error out of http_parser's C callback, and the request's thread aborts (tests/unit/test_tls_trust.cpp sends one)."
 	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-recv-idle-timeout.patch "libhv sync receive idle timeout patch" "Without it a sync response that stalls after its headers waits out the whole request timeout (an hour for a release download) before failing, and a cancel cannot land while the receive blocks (tests/unit/test_tls_trust.cpp stalls one)."
+	$(Q)$(APPLY_PATCH) $(LIBHV_DIR) $(PATCH_DIR)/libhv-http-truncated-body-error.patch "libhv truncated HTTP body patch" "Without it a sync request whose connection closes before the body reaches its Content-Length or final chunk returns the cut-off body as a success (tests/unit/test_moonraker_transfer_range.cpp cuts one)."
 	$(Q)if [ -d "$(LIBHV_DIR)/include/hv" ]; then \
 		for h in evpp/EventLoop.h evpp/EventLoopThread.h evpp/TcpClient.h http/client/WebSocketClient.h cpputil/hthreadpool.h http/HttpMessage.h base/hsocket.h http/client/HttpClient.h; do \
 			base=$$(basename $$h); \

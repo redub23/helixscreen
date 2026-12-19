@@ -31,6 +31,7 @@
 #include "preheat_widget.h"
 #include "printer_discovery.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "settings_manager.h"
 #include "src/ui/panel_widgets/fan_stack_widget.h"
 #include "src/ui/panel_widgets/fan_widget.h"
@@ -96,7 +97,6 @@ struct LanguageSwitchFixture : public LVGLUITestFixture {
     ~LanguageSwitchFixture() override {
         SystemSettingsManager::instance().set_language("en");
         helix::ui::UpdateQueue::instance().drain_until_empty();
-        PrintStatusWidget::destroy_formatter_for_test();
         ToolState::instance().deinit_subjects();
         BedMeshState::instance().deinit_subjects();
         helix::ui::UpdateQueue::instance().drain_until_empty();
@@ -205,7 +205,7 @@ TEST_CASE_METHOD(LanguageSwitchFixture, "preheat's tool target re-translates on 
     PanelWidgetManager::instance().init_widget_subjects();
     seed_two_hotends(state());
 
-    PanelWidgetHarness<PreheatWidget> h(test_screen(), state());
+    PanelWidgetHarness<PreheatWidget> h(test_screen(), "preheat", state());
     lv_obj_t* label = h.child("tool_target_label");
     REQUIRE(label != nullptr);
     REQUIRE(std::string(lv_label_get_text(label)) == "All (2)");
@@ -437,7 +437,7 @@ TEST_CASE_METHOD(LanguageSwitchFixture, "the temp graph legend re-translates its
     TempGraphController* controller = TempGraphWidgetTestAccess::controller(h.widget());
     REQUIRE(controller != nullptr);
     auto name_of = [controller](const char* klipper) {
-        const auto* meta = helix::temp_graph_internal::find_meta_by_id(
+        const auto* meta = helix::temp_graph::detail::find_meta_by_id(
             controller->graph(), controller->series_id_for(klipper));
         return meta ? std::string(meta->name) : std::string("(no series)");
     };

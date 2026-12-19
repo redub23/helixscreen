@@ -132,15 +132,33 @@ suite (CMake + Unity). See [helix-xml Engine Tests](#helix-xml-engine-tests-sepa
 
 ## Parallel Execution
 
-Tests run in parallel by default using Catch2's sharding. Each shard runs in a separate process with its own LVGL instance.
+Tests run in parallel in shards, each a separate process with its own LVGL instance. A sweep
+in declaration order splits by measured time: `scripts/shard_plan.py` places whole test files
+(by their `-#` filename tag) heaviest first on the least-loaded shard, from the case times in
+`tests/shard_weights.tsv`, and checks through the binary that the shards hold every selected
+case once. Catch2's own `--shard-count` splits by case count, and the sweep's wall time is then
+its heaviest run of files. CI's unit legs run the plan land-gate's full `CI_SHARDS` sweep
+runs; a selected gate sweep plans only the cases it selected.
+
+Only a sweep of at most `SHARD_PLAN_MAX` shards (default `nproc`, never below `CI_SHARDS`, so
+land-gate's sweep matches CI's composition on any host) is planned. With more shards
+than cores the shards queue for the CPU and the slowest no longer sets the wall time, so the plan's
+listing (about 6 s at 96 shards) only adds to it: the local sweep's three shards per core split by
+position, and land-gate's `CI_SHARDS` sweep is planned.
 
 ```bash
-# What make unit-sweep does internally:
+# What a planned sweep (NPROCS shards, at most SHARD_PLAN_MAX) does internally:
+python3 scripts/shard_plan.py plan --bin ./build/bin/helix-tests --weights tests/shard_weights.tsv \
+    --shards $NPROCS --out "$dir/plan" -- "~[.] ~[slow]"
 for i in $(seq 0 $((NPROCS-1))); do
-    ./build/bin/helix-tests "~[.] ~[slow]" --shard-count $NPROCS --shard-index $i &
+    ./build/bin/helix-tests -# --input-file "$dir/plan/$i.txt" &
 done
 wait
 ```
+
+`SHARD_PLAN=0` splits by position instead. `make shard-weights` rewrites the weights (on a
+quiet zeus); until then a new case costs the default weight, which degrades the balance and
+never drops the case.
 
 | Machine | Serial | Parallel | Speedup |
 |---------|--------|----------|---------|
@@ -161,7 +179,7 @@ first, stopping at the first way that fails:
 |-------|-----------|
 | `alone` | only the failing case(s), via `--input-file` |
 | `alone-pinned` | the same on one CPU (`taskset -c N`) |
-| `composition` | the whole shard again: same filter, order flags, `--shard-count`/`--shard-index` |
+| `composition` | the whole shard again: same filter, order flags, `--shard-count`/`--shard-index`, or the shard's plan file |
 | `composition-pinned` | the whole shard on one CPU |
 
 ```
@@ -172,7 +190,7 @@ shard 95
   ran 194 test case(s) -> /tmp/helix-shards-TINI6P/95.tests (build/bin/helix-tests --input-file replays it)
   failing assertion(s): tests/unit/test_widget_content_fits.cpp:858
   failing case(s) -> /tmp/helix-shards-TINI6P/95.failed:
-    firmware_restart tile fits its cell
+    "firmware_restart tile fits its cell"
   shard repro: build/bin/helix-tests '~[.] ~[slow]' --shard-count 96 --shard-index 95
   alone: failed 0/3
   alone-pinned: failed 0/3
@@ -214,12 +232,14 @@ shard 95
   Set `SHARD_ARTIFACT_ROOT=$(PWD)/build` in CI to collect them as artifacts.
 - **A shard that dies with no `FAILED` marker** crashed *after* its assertions
   passed — a teardown or static-destructor fault. It is reported as a warning
-  and does not fail the run; only the composition stages can re-run it.
+  and does not fail the run; only the composition stages can re-run it. A
+  shard split by measured time that ran fewer cases than its plan lists (one
+  that died between cases prints no totals) fails the run, crash or not.
 
-> **Shard numbers are not stable.** Catch2 distributes test cases across shards
-> by position, so adding or removing *any* test reshuffles every shard's
-> contents. A failure moving from shard 51 to shard 85 between runs is not
-> evidence that your change caused it — the isolation re-run is.
+> **Shard numbers are not stable.** Adding or removing *any* test, or new
+> weights, can move files between shards. A failure moving from shard 51 to
+> shard 85 between runs is not evidence that your change caused it; the
+> isolation re-run is.
 
 ### A red that goes away: `make flake-hunt`
 
@@ -406,7 +426,7 @@ standalone CMake + Unity suite under `lib/helix-xml/tests/`. `make test` never b
 `helix-tests` only reaches the engine through the app, so a submodule pointer bump that
 regresses the parser is invisible to every Catch2 gate here.
 
-The suite builds the engine against a **pinned upstream LVGL v9.5.0** pulled by CMake
+The suite builds the engine against a **pinned upstream LVGL v9.6.0** pulled by CMake
 `FetchContent`, not against our patched `lib/lvgl`. That is the point: the engine is a
 library, and its tests must not depend on the consuming application.
 
@@ -686,7 +706,28 @@ they arrive in changes.
 
 **A run is bounded, and any stop leaves the tree as it found it.**
 
-- `--max-minutes N` (default and maximum 45; `--release` lifts the cap, and
+- A run is sized to its change and its measured build, under a hard ceiling of 2 hours.
+  Each run keeps in the checkout's build directory, as mutate-run-cost.json, its setup (run start to the
+  first mutant starting, not counting time at the `--max-hunks` prompt) and, per kind of hunk
+  (`catch2-filtered`, `catch2-whole`, `bats`, `pytest`, or a mix), the median wall seconds one
+  worker spends on a judged hunk, each with when it was measured and with how many workers. A
+  kind is kept once two of its hunks were judged. A hunk whose baseline was refused is not a
+  sample, and a hunk is timed from when its baseline is in hand; a `[slow]` companion baseline
+  is taken inside the first hunk that needs it, so it stays in that hunk's time. A run cut off
+  before its first mutant keeps its setup as a lower bound, never below what was kept. The test
+  host's mutate checkout keeps `build/` between runs, and a new checkout starts from a copy of
+  another tree's, record included, so the printed age says how old the numbers are.
+- Before it builds, a run prints `projection: ~Xm (setup ~Am + baselines ~Cm + N <kind> x Bs
+  ..., over W workers; measured 3h ago)`: setup, the kept seconds of the per-filter baselines a
+  pooled run still has to establish, and each kind's hunks shared among the workers. A kind with
+  no recorded cost adds nothing and is named. A merge-path run whose projection exceeds the
+  ceiling is refused (exit 2) only when every kind in it has a recorded cost: narrow it with
+  `--only` or `--tests-for`, run it anyway under the cap with `--ignore-projection`, or pass
+  `--release`. With no record it says so and runs. A projection past the `--max-minutes`
+  actually passed prints one warning line. During the run, once enough hunks are judged, one
+  line says when the measured pace passes the cap and about how many hunks will be left. A run
+  split into serial groups projects and records nothing.
+- `--max-minutes N` (default and maximum 120; `--release` lifts the ceiling, and
   only then does `0` mean none) caps the whole run, baseline included. At the
   cap the in-flight hunk is stopped and restored, and it and
   every hunk after it are listed `UNEXAMINED`: the run is `INCOMPLETE`, never
@@ -782,7 +823,7 @@ slow. A bats or pytest case red at baseline (inside the test container some fail
 the environment alone: root, no jobpool) is set aside by name, printed, and every other
 case judges; a red Catch2 baseline still stops the run. Files sharing what judges
 them run as one group, each group a child run with its own baseline, inside the one
-45-minute budget; the worst group's exit is the run's. `--no-auto-tests` puts every file on
+`--max-minutes` budget; the worst group's exit is the run's. `--no-auto-tests` puts every file on
 `--tests`, `--shell-tests` and `--python-tests`.
 Generated output (`src/generated/`, `ui_xml/translations/`) is not mutated: its source is,
 and the regeneration gates pin the two together.

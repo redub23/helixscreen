@@ -23,6 +23,7 @@
 #include "macro_param_modal.h"
 #include "moonraker_client_mock.h"
 #include "panel_widget_manager.h"
+#include "printer_discovery.h"
 #if HELIX_HAS_IMAGE_ICONS
 #include "ui_user_icons.h"
 
@@ -68,9 +69,7 @@ TEST_CASE_METHOD(XMLTestFixture, "favorite_macro_config_modal instantiates + tab
     lv_obj_delete(dlg);
 }
 
-// =============================================================================
 // Saved parameter defaults on the widget's run path
-// =============================================================================
 
 namespace {
 
@@ -209,9 +208,7 @@ TEST_CASE_METHOD(FavoriteMacroRunFixture,
     helix::MacroParamDefaults::instance().clear("MY_MACRO");
 }
 
-// =============================================================================
 // Options tab: the "Default Parameters" entry and its editor
-// =============================================================================
 
 namespace {
 

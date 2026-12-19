@@ -20,12 +20,10 @@
 using namespace helix;
 using helix::wizard::StepId;
 
-// ----------------------------------------------------------------------------
 // Id-based navigation test helpers. The wizard uses a StepId registry; these
 // tests build a full STEP_COUNT-entry skip vector and flip named steps off, mirroring
 // what the registry produces. `id()` is shorthand for StepId(int) so the
 // step-index comments below still read clearly.
-// ----------------------------------------------------------------------------
 static StepId id(int i) {
     return static_cast<StepId>(i);
 }
@@ -43,9 +41,7 @@ static void skip(std::vector<StepSkip>& v, StepId s) {
             e.skipped = true;
 }
 
-// ============================================================================
 // Platform Detection Tests
-// ============================================================================
 
 TEST_CASE("Platform detection defaults to non-Android on macOS/Linux", "[android][platform]") {
     // Reset any previous override
@@ -83,9 +79,29 @@ TEST_CASE("Platform override reset to -1 restores compile-time default", "[andro
     REQUIRE(is_android_platform() == false);
 }
 
-// ============================================================================
+// The app-store builds share every "no host of our own" rule, and only Android
+// answers the Android-only questions (its nav bar, its keyboard, Play updates).
+TEST_CASE("An iOS build is a sandboxed app like Android, and not Android", "[platform][ios]") {
+    set_app_platform_override(AppPlatform::Ios);
+    CHECK(is_sandboxed_app_platform());
+    CHECK_FALSE(is_android_platform());
+    CHECK_FALSE(platform_screen_power_supported());
+    CHECK_FALSE(platform_host_terminal_supported());
+    CHECK_FALSE(platform_update_channels_supported());
+
+    set_app_platform_override(AppPlatform::Android);
+    CHECK(is_sandboxed_app_platform());
+    CHECK(is_android_platform());
+    CHECK(platform_update_channels_supported());
+
+    set_app_platform_override(std::nullopt);
+    CHECK_FALSE(is_sandboxed_app_platform());
+    CHECK(platform_screen_power_supported());
+
+    set_platform_override(-1);
+}
+
 // Wizard Step Logic -- Total Steps (id-based registry navigation)
-// ============================================================================
 
 TEST_CASE("Wizard total steps with no skips is STEP_COUNT", "[android][wizard]") {
     REQUIRE(wizard_visible_count(all_steps()) == helix::wizard::STEP_COUNT);
@@ -106,12 +122,10 @@ TEST_CASE("Wizard total steps with wifi + touch_cal + language skipped is three 
     REQUIRE(wizard_visible_count(v) == helix::wizard::STEP_COUNT - 3);
 }
 
-// ============================================================================
 // Wizard Step Logic -- Display Step Numbers
 //
 // wizard_display_number() returns a 1-based display number: 1 + the number of
 // visible entries strictly before the given step.
-// ============================================================================
 
 TEST_CASE("Display step calculation with wifi skipped", "[android][wizard]") {
     auto v = all_steps();
@@ -139,9 +153,7 @@ TEST_CASE("Display step at calibration (last) with wifi skipped is the last numb
     REQUIRE(wizard_display_number(StepId::Calibration, v) == helix::wizard::STEP_COUNT - 1);
 }
 
-// ============================================================================
 // Wizard Step Logic -- Navigation Forward
-// ============================================================================
 
 TEST_CASE("wizard_next(ScreenPower, wifi skipped) returns Connection", "[android][wizard]") {
     auto v = all_steps();
@@ -172,9 +184,7 @@ TEST_CASE("wizard_next reports done at end", "[android][wizard]") {
     REQUIRE_FALSE(wizard_next(StepId::Calibration, v).has_value());
 }
 
-// ============================================================================
 // Wizard Step Logic -- Navigation Backward
-// ============================================================================
 
 TEST_CASE("wizard_prev(Connection, wifi skipped) returns ScreenPower", "[android][wizard]") {
     auto v = all_steps();
@@ -217,9 +227,7 @@ TEST_CASE("wizard_prev reports none at beginning", "[android][wizard]") {
     REQUIRE_FALSE(wizard_prev(StepId::TouchCalibration, v).has_value());
 }
 
-// ============================================================================
 // Multiple Skips -- Display Step Verification
-// ============================================================================
 
 TEST_CASE("Multiple skips: wifi + ams + led, display number at FilamentSensor",
           "[android][wizard]") {
@@ -236,9 +244,7 @@ TEST_CASE("Multiple skips: wifi + ams + led, display number at FilamentSensor",
     REQUIRE(wizard_visible_count(v) == helix::wizard::STEP_COUNT - 3);
 }
 
-// ============================================================================
 // Combined Android Scenario
-// ============================================================================
 
 TEST_CASE("Android scenario: wifi skipped when platform is Android",
           "[android][platform][wizard]") {
@@ -262,9 +268,7 @@ TEST_CASE("Android scenario: wifi skipped when platform is Android",
     set_platform_override(-1);
 }
 
-// ============================================================================
 // is_printer_embedded()
-// ============================================================================
 //
 // The first-run wizard asks for a Moonraker address. On a package that runs ON
 // the printer, Moonraker is on the same box and the question has exactly one

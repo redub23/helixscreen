@@ -28,12 +28,14 @@
 #include "lane_translation.h"
 #include "lvgl.h"
 #include "macro_param_cache.h"
+#include "material_settings_manager.h"
 #include "moonraker_error.h"
 #include "notice.h"
 #include "post_op_cooldown_manager.h"
 #include "print_lifecycle_state.h" // PrintState, job_holds_machine
 #include "printer_detector.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h" // get_print_lifecycle_subject: the insert-probe gate
 #include "system/telemetry_manager.h"
 #include "temperature_rules.h"
@@ -60,8 +62,6 @@
 namespace helix::printer {
 
 using json = nlohmann::json;
-
-// --- CFS Error Decoder ---
 
 namespace {
 
@@ -108,36 +108,36 @@ ObservedMaterialCodes collect_observed_material_codes(const nlohmann::json& box_
         const json* material_types = helix::json_util::find_array(*unit_json, "material_type");
         if (!material_types)
             continue;
-        for (const auto& code_val : *material_types) {
+        helix::json_util::for_each_element(*material_types, [&](const json& code_val) {
             if (!code_val.is_string())
-                continue;
-            const std::string code = code_val.get<std::string>();
+                return;
+            const std::string code = helix::json_util::as_string(code_val);
             if (is_material_code_sentinel(code))
-                continue;
+                return;
             const std::string id = CfsMaterialDb::strip_code(code);
             if (id.empty())
-                continue;
+                return;
             out.by_id.emplace(id, code);
             if (const auto* f = catalog.resolve_code("cfs", id)) {
                 out.by_brand_type.emplace(f->brand + "|" + f->type, code);
                 out.by_type.emplace(f->type, code);
             }
-        }
+        });
     }
     // same_material groups (["101001", "0FF0000", ["T1A"], "PLA"]) give a
     // material-family name for codes our catalog cannot resolve — the K1C
     // dumps in #968 show the box reporting these alongside the slot arrays.
     // Covers the type-only lookup for codes that have no catalog entry.
     if (const json* same_material = helix::json_util::find_array(box_json, "same_material")) {
-        for (const auto& group : *same_material) {
+        helix::json_util::for_each_element(*same_material, [&](const json& group) {
             if (!group.is_array() || group.size() < 4 || !group[0].is_string() ||
                 !group[3].is_string())
-                continue;
-            const std::string code = group[0].get<std::string>();
+                return;
+            const std::string code = helix::json_util::as_string(group[0]);
             if (is_material_code_sentinel(code) || CfsMaterialDb::strip_code(code).empty())
-                continue;
-            out.by_type.emplace(group[3].get<std::string>(), code);
-        }
+                return;
+            out.by_type.emplace(helix::json_util::as_string(group[3]), code);
+        });
     }
     return out;
 }
@@ -190,10 +190,6 @@ std::optional<AmsAlert> CfsErrorDecoder::decode(const std::string& key_code, int
     return alert;
 }
 
-// =============================================================================
-// AmsBackendCfs — Main CFS backend class
-// =============================================================================
-
 nlohmann::json AmsBackendCfs::required_status_objects(const helix::PrinterDiscovery& hw) {
     if (hw.mmu_type() == AmsType::CFS) {
         return helix::json_util::null_object({"box", "motor_control"});
@@ -235,7 +231,7 @@ AmsBackendCfs::AmsBackendCfs(IMoonrakerAPI* api, helix::IMoonrakerClient* client
     // section is byte-identical to K1's. is_creality_k1() matches on the literal
     // "k1", so a "k2 se" type would silently land on CR_BOX_* and every command
     // would come back "Unknown command" — exactly the Creality Hi bug above.
-    // Latent today only because no creality_k2_se entry exists yet. #1278.
+    // No creality_k2_se entry exists today, so this is latent (#1278).
     macro_variant_ = (PrinterDetector::is_creality_k1() || PrinterDetector::is_creality_hi())
                          ? CfsMacroVariant::K1
                          : CfsMacroVariant::K2;
@@ -244,8 +240,6 @@ AmsBackendCfs::AmsBackendCfs(IMoonrakerAPI* api, helix::IMoonrakerClient* client
     spdlog::info("[AMS CFS] Backend created — macro variant: {}",
                  macro_variant_ == CfsMacroVariant::K1 ? "K1 (BOX_*)" : "K2 (CR_BOX_*)");
 }
-
-// --- Sensor Ownership (#1054) ---
 
 bool AmsBackendCfs::owns_filament_sensor(const std::string& bare_name,
                                          const helix::PrinterDiscovery& discovery) {
@@ -324,8 +318,6 @@ void AmsBackendCfs::query_box_state() {
             });
     }
 }
-
-// --- Static parser ---
 
 CfsSchema AmsBackendCfs::detect_schema(const nlohmann::json& box_json) {
     if (!box_json.is_object()) {
@@ -473,8 +465,6 @@ int AmsBackendCfs::firmware_slot_locked(int bay) const {
     return macro_variant_ != CfsMacroVariant::Fork || system_info_.slot_exists(bay) ? bay : -1;
 }
 
-// --- Flat schema (community Kalico box.py reimplementations) ---------------
-
 // The flat schema's colour, as a SlotInfo value.
 //
 // The grammar is helix::ams::read_lane_color's, which is every lane-shaped
@@ -551,6 +541,77 @@ static std::string flat_text_field(const nlohmann::json& slot_json, const char* 
     return v == "None" ? std::string{} : v;
 }
 
+// One Flat slots[] entry's spool and presence, bay or external holder alike.
+static void read_flat_slot(const nlohmann::json& slot_json, SlotInfo& slot) {
+    // text fields: flat_text_field above owns the "None"-means-absent
+    // rule this module's null-to-"None" stringification creates.
+    slot.material = flat_text_field(slot_json, "material");
+    slot.brand = flat_text_field(slot_json, "brand");
+    slot.spool_name = flat_text_field(slot_json, "name");
+    // Colors need no such guard: "None" is not six hex digits, so
+    // parse_flat_slot_color already falls back to the default.
+    slot.color_rgb = parse_flat_slot_color(helix::json_util::safe_string(slot_json, "color"));
+    // Spoolman handles ship as null until the user links a spool.
+    slot.spoolman_id = helix::json_util::safe_int(slot_json, "spoolman_id", 0);
+    const bool present = helix::json_util::safe_bool(slot_json, "present", false);
+    const bool loaded = helix::json_util::safe_bool(slot_json, "loaded", false);
+    slot.status =
+        loaded ? SlotStatus::LOADED : (present ? SlotStatus::AVAILABLE : SlotStatus::EMPTY);
+}
+
+// What a Flat payload's `external: true` entry reports about the external spool
+// holder, or nullopt when it lists none.
+static std::optional<SlotInfo> find_external_slot_reading(const nlohmann::json& box_json) {
+    auto* it = helix::json_util::find_array(box_json, "slots");
+    if (it == nullptr) {
+        return std::nullopt;
+    }
+    for (const auto& slot_json : *it) {
+        if (slot_json.is_object() && helix::json_util::safe_bool(slot_json, "external", false)) {
+            SlotInfo reading;
+            reading.slot_index = helix::ui::kExternalSpoolSlot;
+            reading.global_index = helix::ui::kExternalSpoolSlot;
+            read_flat_slot(slot_json, reading);
+            return reading;
+        }
+    }
+    return std::nullopt;
+}
+
+/// The fork's clog detector (load_path.clog_detection): it pauses once the
+/// extruder has fed extruder_threshold_mm while the CFS encoder saw no refill.
+/// Headroom is what the extruder may still feed before that trip. The detector
+/// counts only while it has a baseline: state "inactive" or "disabled", or no
+/// extruder delta, means it is not watching (an external spool, the tube's tail
+/// after a runout).
+static EncoderClogInfo flat_clog_detection(const nlohmann::json& path) {
+    EncoderClogInfo clog;
+    const auto* det = helix::json_util::find_object(path, "clog_detection");
+    if (det == nullptr) {
+        return clog;
+    }
+    // Earlier module builds publish the detector without an `enabled` flag.
+    clog.enabled = helix::json_util::safe_bool(*det, "enabled", true);
+    clog.triggered = helix::json_util::safe_bool(*det, "triggered", false);
+    const auto threshold = helix::json_util::read_field<double>(*det, "extruder_threshold_mm");
+    const auto fed = helix::json_util::read_field<double>(*det, "extruder_delta_mm");
+    clog.detection_length = threshold && *threshold > 0 ? static_cast<float>(*threshold) : 0.0f;
+    // "disabled" is a detector switched off or standing down through a runout.
+    const std::string state = helix::json_util::safe_string(*det, "state");
+    clog.tracking = fed.has_value() && state != "inactive" && state != "disabled";
+    if (clog.triggered) {
+        // A trip spends the headroom, whether or not the detector still counts.
+        clog.headroom = 0.0f;
+    } else if (clog.tracking && clog.detection_length > 0) {
+        clog.headroom = std::clamp(clog.detection_length - static_cast<float>(*fed), 0.0f,
+                                   clog.detection_length);
+    } else {
+        clog.headroom = clog.detection_length;
+    }
+    clog.min_headroom = clog.headroom;
+    return clog;
+}
+
 AmsSystemInfo AmsBackendCfs::parse_flat_box_status(const nlohmann::json& box_json) {
     AmsSystemInfo info;
     info.type = AmsType::CFS;
@@ -603,15 +664,16 @@ AmsSystemInfo AmsBackendCfs::parse_flat_box_status(const nlohmann::json& box_jso
     std::unordered_map<std::string, int> material_temps;
     auto* materials_it = helix::json_util::find_object(box_json, "materials");
     if (materials_it != nullptr) {
-        for (const auto& [name, spec] : materials_it->items()) {
-            if (!spec.is_object()) {
-                continue;
-            }
-            int t = helix::json_util::safe_int(spec, "target_temp", 0);
-            if (t > 0) {
-                material_temps[name] = t;
-            }
-        }
+        helix::json_util::for_each_member(
+            *materials_it, [&](const std::string& name, const json& spec) {
+                if (!spec.is_object()) {
+                    return;
+                }
+                int t = helix::json_util::safe_int(spec, "target_temp", 0);
+                if (t > 0) {
+                    material_temps[name] = t;
+                }
+            });
     }
 
     // What every box shares: the payload states one driver, one environment
@@ -632,6 +694,7 @@ AmsSystemInfo AmsBackendCfs::parse_flat_box_status(const nlohmann::json& box_jso
         const auto& path = *path_it;
 
         unit.has_encoder = helix::json_util::find_object(path, "encoder") != nullptr;
+        info.encoder_info = flat_clog_detection(path);
         unit.has_toolhead_sensor =
             helix::json_util::find_object(path, "printhead_sensor") != nullptr;
 
@@ -699,29 +762,12 @@ AmsSystemInfo AmsBackendCfs::parse_flat_box_status(const nlohmann::json& box_jso
             // schema states no map of its own, so that pass hands every lane
             // the 1:1 default, which is box.py's own T<n> = slot n.
 
-            // text fields: flat_text_field above owns the "None"-means-absent
-            // rule this module's null-to-"None" stringification creates.
-            slot.material = flat_text_field(slot_json, "material");
-            slot.brand = flat_text_field(slot_json, "brand");
-            slot.spool_name = flat_text_field(slot_json, "name");
-            // Colors need no such guard: "None" is not six hex digits, so
-            // parse_flat_slot_color already falls back to the default.
-            slot.color_rgb =
-                parse_flat_slot_color(helix::json_util::safe_string(slot_json, "color"));
-
+            read_flat_slot(slot_json, slot);
             if (auto temp_it = material_temps.find(slot.material);
                 temp_it != material_temps.end()) {
                 slot.nozzle_temp_min = temp_it->second;
                 slot.nozzle_temp_max = temp_it->second;
             }
-
-            // Spoolman handles ship as null until the user links a spool.
-            slot.spoolman_id = helix::json_util::safe_int(slot_json, "spoolman_id", 0);
-
-            const bool present = helix::json_util::safe_bool(slot_json, "present", false);
-            const bool loaded = helix::json_util::safe_bool(slot_json, "loaded", false);
-            slot.status =
-                loaded ? SlotStatus::LOADED : (present ? SlotStatus::AVAILABLE : SlotStatus::EMPTY);
         }
     }
 
@@ -976,8 +1022,6 @@ static std::string build_cfs_flat_slot_uid(const nlohmann::json& slot_json) {
                                 color.kind == helix::ams::ColorReadingKind::Observed, color.rgb);
 }
 
-// --- handle_status ---
-
 /// What one full `box` frame carries from the parse to the locked steps that
 /// apply it.
 struct AmsBackendCfs::BoxFrame {
@@ -1005,6 +1049,8 @@ struct AmsBackendCfs::BoxFrame {
     AmsSystemInfo new_info;
     /// The external-holder slot index of a flat payload, -1 otherwise.
     int external_index = -1;
+    /// What a flat payload's external-holder entry reports, nullopt otherwise.
+    std::optional<SlotInfo> external_reading;
     ObservedMaterialCodes observed_codes;
     /// Per-bay RFID fingerprints of every unit this frame described. A bay it
     /// did not describe is absent, and an empty fingerprint is a no-op in
@@ -1275,6 +1321,12 @@ void AmsBackendCfs::handle_box_frame(const nlohmann::json& box, bool print_holds
         return;
     }
 
+    if (is_flat) {
+        watch_flat_runout_episode(state);
+    } else {
+        flat_runout_open_ = false;
+    }
+
     // Snapshot under the lock: pushed_material_codes_ is written by
     // push_slot_identity_to_firmware on the UI thread, and the parse
     // itself deliberately runs before the lock taken below. At most one
@@ -1318,6 +1370,7 @@ void AmsBackendCfs::handle_box_frame(const nlohmann::json& box, bool print_holds
     // Payload reads happen before the lock; the values converge under it with
     // everything else below.
     frame.external_index = is_flat ? find_external_slot_index(state) : -1;
+    frame.external_reading = is_flat ? find_external_slot_reading(state) : std::nullopt;
 
     // Firmware-sourced mapping tick. box.map is what the CFS itself
     // reports — verified on a live K2: BOX_MODIFY_TN T1A=T1B echoed back
@@ -1596,6 +1649,9 @@ void AmsBackendCfs::apply_box_frame_locked(BoxFrame& f) {
     *f.insert_probes = collect_insert_probes_locked(f.bay_venders);
 
     converge_box_bypass_locked(f);
+    // Every frame parses the merged box, so its clog detector is whole. A stock
+    // box has none, which clears what a flat session left.
+    system_info_.encoder_info = f.new_info.encoder_info;
     const bool runout_field_present = apply_box_runout_locked(f);
     gate_insert_probes_locked(f);
     apply_box_active_slot_locked(f);
@@ -1830,6 +1886,7 @@ void AmsBackendCfs::converge_box_bypass_locked(BoxFrame& f) {
     //    command (Creality's own UI drives the box over RS-485), so
     //    enable_bypass() is a declaration backed by that sensor, not a
     //    gcode.
+    external_spool_reading_ = f.external_reading;
     if (is_flat) {
         external_slot_index_ = external_index;
         // The declaration is a stock-dialect concept; drop it if the
@@ -2068,7 +2125,6 @@ void AmsBackendCfs::apply_filament_sensor(const cfs::FilamentSensorDelta& sensor
     // gcode-script success callback, which fires when Klipper drains the *entire*
     // script. We just mirror the live filament-present flag.
 
-    // Drive phase synthesis off the transition.
     if (detected != last_filament_detected_) {
         on_filament_transition_locked(detected);
     }
@@ -2138,8 +2194,6 @@ void AmsBackendCfs::apply_seated_slot_stamp_locked() {
     slot->status = SlotStatus::LOADED;
 }
 
-// --- State queries ---
-
 double AmsBackendCfs::printable_y_shrink_mm() const {
     return cfs_k1_upgrade_y_shrink_mm(PrinterDetector::is_creality_k1());
 }
@@ -2162,8 +2216,6 @@ SlotInfo* AmsBackendCfs::cached_slot_locked(int slot_index) {
     return system_info_.get_slot_global(slot_index);
 }
 
-// --- Path segments ---
-
 PathSegment AmsBackendCfs::get_filament_segment() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return system_info_.filament_loaded ? PathSegment::NOZZLE : PathSegment::NONE;
@@ -2181,11 +2233,9 @@ PathSegment AmsBackendCfs::get_slot_filament_segment(int slot_index) const {
     switch (slot->status) {
     case SlotStatus::AVAILABLE:
     case SlotStatus::FROM_BUFFER:
-        // Active slot with filament loaded at nozzle = full path
         if (is_active && system_info_.filament_loaded) {
             return PathSegment::NOZZLE;
         }
-        // Active slot during loading = show at hub (in transit)
         if (is_active && system_info_.action == AmsAction::LOADING) {
             return PathSegment::HUB;
         }
@@ -2209,8 +2259,6 @@ PathSegment AmsBackendCfs::infer_error_segment() const {
     }
     return PathSegment::NONE;
 }
-
-// --- Operations ---
 
 bool AmsBackendCfs::flat_schema_verified() const {
     // A flat box paired with the Fork dialect is fully driveable — the command
@@ -2445,8 +2493,6 @@ AmsError AmsBackendCfs::do_cancel() {
     return execute_gcode("CANCEL_PRINT");
 }
 
-// --- apply_user_edit ---
-
 namespace {
 
 /// Put @p info's filament fields on @p bay, covering every SlotInfo field the
@@ -2594,11 +2640,6 @@ void AmsBackendCfs::expect_box_to_restate_locked(int slot_index, std::string uid
         std::move(uid), std::chrono::steady_clock::now() + helix::ams::kPendingWriteTimeout};
 }
 
-void AmsBackendCfs::notify_slot_daemon(const helix::cfs::DaemonMaterial& material) {
-    helix::cfs::post_daemon_frame(daemon_endpoint_, {material.box_id, material.slot_id},
-                                  helix::cfs::encode_modify_material(material));
-}
-
 AmsError AmsBackendCfs::push_slot_identity_to_firmware(
     int global_index, const SlotInfo& info, helix::SharedCallback<void()> on_written,
     helix::SharedCallback<void(const MoonrakerError&)> on_rejected) {
@@ -2697,20 +2738,25 @@ AmsError AmsBackendCfs::push_slot_identity_to_firmware(
         // untagged remain_len fallback.
         const auto base = rfid_tracker_.baseline(global_index);
         base_material = base ? base->substr(0, base->find('|')) : std::string{};
+        // Creality's daemon hears of a write that sets both a material and a
+        // color; one that empties either is not an edit it has a notice for.
+        if (material_data != "-1" && helix::ams::is_declarable_color(info.color_rgb)) {
+            helix::cfs::SlotWrite write;
+            write.global_index = global_index;
+            write.slot = system_info_.get_slot_global(global_index);
+            write.material = info.material;
+            write.brand = info.brand;
+            write.catalog_id = info.catalog_id;
+            write.written_code = material_data;
+            write.held_code = base_material;
+            write.color_rgb = info.color_rgb;
+            daemon_record = helix::cfs::daemon_material_for(write);
+        }
         if (material_data.empty() || material_data == "-1") {
             pushed_material_codes_.erase(global_index);
         } else if (is_material_code_sentinel(base_material) ||
                    pushed_material_codes_.count(global_index) != 0) {
             pushed_material_codes_[global_index] = material_data;
-        }
-
-        // On a color-only write base_material is still the code the box
-        // reported before it, which the write leaves in place. Every notice
-        // carries a material and a colour, so a write emptying either sends none.
-        if (material_data != "-1" && helix::ams::is_declarable_color(info.color_rgb)) {
-            daemon_record = helix::cfs::daemon_material_for(
-                global_index, system_info_.get_slot_global(global_index), info.material, info.brand,
-                info.catalog_id, material_data, base_material, info.color_rgb);
         }
     }
 
@@ -2738,17 +2784,17 @@ AmsError AmsBackendCfs::push_slot_identity_to_firmware(
                   global_index, material_data.empty() ? "(record only)" : material_data,
                   color_data);
 
-    // The daemon hears about the edit only once Klipper has acknowledged the
-    // write that is the source of truth; a rejected or failed write sends
-    // nothing.
+    // The daemon is told only once Klipper has acknowledged the write: a rejected
+    // or undispatched one changes nothing for it to report.
     if (daemon_record) {
-        on_written = [this, record = *daemon_record, on_written]() {
-            if (on_written) {
-                on_written();
+        on_written = [this, caller = std::move(on_written), record = *daemon_record]() {
+            if (caller) {
+                caller();
             }
             notify_slot_daemon(record);
         };
     }
+
     if (auto err = execute_gcode(gcode, on_written, on_rejected, /*silent=*/false);
         !err.success()) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2776,6 +2822,11 @@ AmsError AmsBackendCfs::push_slot_identity_to_firmware(
     // Fire-and-forget like the vendor's own call.
     execute_gcode("BOX_UPDATE_SAME_MATERIAL_LIST");
     return AmsErrorHelper::success();
+}
+
+void AmsBackendCfs::notify_slot_daemon(const helix::cfs::DaemonMaterial& material) {
+    helix::cfs::post_daemon_frame(daemon_endpoint_, {material.box_id, material.slot_id},
+                                  helix::cfs::encode_modify_material(material));
 }
 
 AmsError AmsBackendCfs::can_set_tool_mapping(int tool_number, int slot_index) const {
@@ -2893,8 +2944,6 @@ AmsError AmsBackendCfs::set_tool_mapping_impl(int tool_number, int slot_index) {
     }
     return execute_gcode(cmd);
 }
-
-// --- Bypass / external spool ---
 
 void AmsBackendCfs::derive_stock_bypass_locked() {
     // Stock-dialect bypass state machine, driven by the two signals no stock
@@ -3171,6 +3220,11 @@ AmsError AmsBackendCfs::disable_bypass() {
     return AmsErrorHelper::success();
 }
 
+std::optional<SlotInfo> AmsBackendCfs::external_spool_reading() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return external_spool_reading_;
+}
+
 bool AmsBackendCfs::is_bypass_active() const {
     std::lock_guard<std::mutex> lock(mutex_);
     // Fork: purely firmware-reported (loaded_slot named the external entry).
@@ -3179,8 +3233,6 @@ bool AmsBackendCfs::is_bypass_active() const {
     // the external spool is the only path, loaded or not.
     return system_info_.current_slot == -2 || bypass_declared_ || system_info_.external_spool_only;
 }
-
-// --- GCode helpers ---
 
 namespace {
 
@@ -3355,19 +3407,42 @@ std::string AmsBackendCfs::build_preprint_gcode(const std::set<int>& tools_used,
     if (!fork_print_map_) {
         return "";
     }
-    if (auto err = check_preprint_remap(tools_used, remap); !err.success()) {
+    // One read of the external slot answers both the check and the map.
+    int external_slot = -1;
+    AmsError err = AmsErrorHelper::success();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        external_slot = external_slot_index_;
+        err = check_preprint_remap_locked(tools_used, remap, external_slot);
+    }
+    if (!err.success()) {
         spdlog::warn("[AMS CFS] BOX_PRINT_MAP not sent, clearing any pending map: {}",
                      err.technical_msg);
         return kClearPrintMapGcode;
     }
-    std::string gcode = print_map_gcode(tools_used, remap);
+    std::string gcode = print_map_gcode(tools_used, remap, external_slot);
     return gcode.empty() ? kClearPrintMapGcode : gcode;
+}
+
+bool AmsBackendCfs::print_map_reaches_external_spool() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return fork_print_map_ && external_slot_index_ >= 0;
 }
 
 AmsError AmsBackendCfs::check_preprint_remap(const std::set<int>& tools_used,
                                              const std::map<int, int>& remap) const {
     std::lock_guard<std::mutex> lock(mutex_);
+    return check_preprint_remap_locked(tools_used, remap, external_slot_index_);
+}
+
+AmsError AmsBackendCfs::check_preprint_remap_locked(const std::set<int>& tools_used,
+                                                    const std::map<int, int>& remap,
+                                                    int external_slot) const {
     for (const auto& [tool, slot] : remap) {
+        if (tool >= 0 && slot == helix::ui::kExternalSpoolSlot &&
+            print_map_names_tool(tools_used, tool) && external_slot < 0) {
+            return firmware_slot_unknown(slot);
+        }
         if (tool < 0 || slot < 0 || slot == tool || !print_map_names_tool(tools_used, tool)) {
             continue;
         }
@@ -3387,7 +3462,7 @@ bool AmsBackendCfs::print_map_names_tool(const std::set<int>& tools_used, int to
 }
 
 std::string AmsBackendCfs::print_map_gcode(const std::set<int>& tools_used,
-                                           const std::map<int, int>& remap) {
+                                           const std::map<int, int>& remap, int external_slot) {
     std::map<int, int> resolved;
     for (const int tool : tools_used) {
         if (tool >= 0) {
@@ -3395,7 +3470,8 @@ std::string AmsBackendCfs::print_map_gcode(const std::set<int>& tools_used,
         }
     }
     bool remapped = false;
-    for (const auto& [tool, slot] : remap) {
+    for (const auto& [tool, mapped] : remap) {
+        const int slot = mapped == helix::ui::kExternalSpoolSlot ? external_slot : mapped;
         if (tool < 0 || slot < 0 || !print_map_names_tool(tools_used, tool)) {
             continue;
         }
@@ -3715,7 +3791,7 @@ AmsError AmsBackendCfs::dispatch_action_script(std::string gcode) {
     };
 
     auto on_error = [this, token](const MoonrakerError& err) {
-        // L081 Mechanism C: marshal member writes (system_info_) to main.
+        // Marshal member writes (system_info_) to the main thread.
         token.defer("AmsBackendCfs::action_err", [this, err]() {
             abort_action_state(err);
 
@@ -3773,7 +3849,6 @@ AmsError AmsBackendCfs::dispatch_action_script(std::string gcode) {
                              std::move(on_predispatch_error));
 }
 
-// ============================================================================
 // Sub-phase synthesis
 //
 // CFS macros decompose into Heat → Cut → Retract → Feed → Purge but the
@@ -3787,7 +3862,6 @@ AmsError AmsBackendCfs::dispatch_action_script(std::string gcode) {
 //
 // Heat anchoring lives in the UI (AmsOperationSidebar) and overrides any
 // action we publish here while current_temp < target - 5°C.
-// ============================================================================
 
 void AmsBackendCfs::begin_phase_tracking() {
     phase_tracker_ = PhaseTracker{};
@@ -4114,8 +4188,7 @@ std::optional<helix::ErrorEvent> AmsBackendCfs::current_error() const {
     // The firmware's own retry lever, BOX_TNN_RETRY_PROCESS, is deliberately
     // not wired: it can move axes, heat, flush, AND resume a paused print on
     // success. That last side effect makes it a poor fit for a button on a
-    // "load failed" modal, and nobody on the project has a CFS to prove it out.
-    // Tracked with the rest of the K1 hardware work in #968.
+    // "load failed" modal, and it has not been proven on hardware (#968).
     std::vector<helix::RecoveryAction> actions;
     if (const std::string clear = reset_gcode(macro_variant_); !clear.empty()) {
         actions.push_back({lv_tr("Reset CFS"), clear, "cfs::error_clear", "danger"});
@@ -4211,6 +4284,9 @@ void AmsBackendCfs::watch_print_lifecycle() {
 void AmsBackendCfs::on_print_lifecycle_changed(PrintState now) {
     const PrintState prev = last_lifecycle_;
     last_lifecycle_ = now;
+    if (!job_holds_machine(now)) {
+        tube_runout_warned_.clear();
+    }
     if (!job_end_clears_box_error(prev, now, box_fault_reported_))
         return;
     const std::string clear = reset_gcode(macro_variant_);
@@ -4248,8 +4324,6 @@ std::string AmsBackendCfs::recover_gcode(CfsMacroVariant variant) {
     return variant == CfsMacroVariant::K2 ? "BOX_ERROR_RESUME_PROCESS" : "RESUME";
 }
 
-// --- Error-center bridge ---
-
 std::vector<helix::RecoveryAction> AmsBackendCfs::build_recovery_actions() const {
     // Caller holds mutex_.
     std::vector<helix::RecoveryAction> actions;
@@ -4278,6 +4352,83 @@ std::vector<helix::RecoveryAction> AmsBackendCfs::build_recovery_actions() const
     return actions;
 }
 
+/// The global bay a box.py line names as "Box <n>, slot <m>" (both 1-based,
+/// any case, like the matches that call it), or nullopt when the line names none.
+static std::optional<int> flat_box_slot_named(std::string_view line) {
+    const std::string lowered = helix::text_io::to_lower(line);
+    const size_t at = lowered.find("box ");
+    if (at == std::string::npos) {
+        return std::nullopt;
+    }
+    std::string_view rest = std::string_view(lowered).substr(at + 4);
+    const auto box = helix::text_io::scan_number<int>(rest);
+    if (!box || rest.substr(0, 7) != ", slot ") {
+        return std::nullopt;
+    }
+    rest.remove_prefix(7);
+    const auto slot = helix::text_io::scan_number<int>(rest);
+    if (!slot || *box < 1 || *slot < 1 || *slot > kBaysPerBox) {
+        return std::nullopt;
+    }
+    return (*box - 1) * kBaysPerBox + (*slot - 1);
+}
+
+/// box.py's own runout as its status shows it: the clog detector stands down
+/// (state "disabled" while enabled) and the tube's leftover may be counted.
+static bool flat_runout_open(const nlohmann::json& state) {
+    if (const auto* path = helix::json_util::find_object(state, "load_path")) {
+        if (const auto* det = helix::json_util::find_object(*path, "clog_detection")) {
+            if (helix::json_util::safe_bool(*det, "enabled", false) &&
+                helix::json_util::safe_string(*det, "state") == "disabled") {
+                return true;
+            }
+        }
+    }
+    const auto* runout = helix::json_util::find_object(state, "runout");
+    return runout != nullptr &&
+           helix::json_util::read_field<double>(*runout, "leftover_mm").has_value();
+}
+
+/// The bay box.py is feeding the print from, or nullopt while it tracks none.
+static std::optional<int> flat_tracked_slot(const nlohmann::json& state) {
+    const auto* path = helix::json_util::find_object(state, "load_path");
+    if (path == nullptr || !helix::json_util::safe_bool(*path, "tracking_active", false)) {
+        return std::nullopt;
+    }
+    const auto slot = helix::json_util::read_field<int>(*path, "source_slot");
+    if (!slot || *slot < 0) {
+        return std::nullopt;
+    }
+    return slot;
+}
+
+void AmsBackendCfs::watch_flat_runout_episode(const nlohmann::json& state) {
+    const bool open = flat_runout_open(state);
+    const bool was_open = std::exchange(flat_runout_open_, open);
+    if (open || !was_open) {
+        return;
+    }
+    // A runout box.py closes without tracking the bay any more is a tail that
+    // ran out or became the external spool: the warning still holds.
+    const auto slot = flat_tracked_slot(state);
+    if (!slot) {
+        return;
+    }
+    if (tube_runout_warned_.erase(*slot) == 0) {
+        return;
+    }
+    const std::string label = helix::ui::lane_label(lane_noun(), *slot);
+    spdlog::info("{} runout on {} cleared with the bay still feeding; clog detection resumes",
+                 backend_log_tag(), label);
+    helix::Notice notice{
+        helix::NoticeSeverity::INFO,
+        fmt::format(
+            fmt::runtime(lv_tr("The CFS runout on {} cleared. Printing continues normally.")),
+            label)};
+    notice.keep_in_history = true;
+    helix::publish_notice(notice);
+}
+
 std::optional<helix::ErrorEvent>
 AmsBackendCfs::classify_error(const std::string& raw_line,
                               const helix::ClassifyContext& ctx) const {
@@ -4296,6 +4447,45 @@ AmsBackendCfs::classify_error(const std::string& raw_line,
             box_fault_reported_ = true;
         }
         return std::nullopt;
+    }
+
+    // box.py keeps printing when a slot runs dry, on the filament still in the
+    // tube, and says so only on the console: "[BOX]: Box 1, slot 2 ran out.
+    // The print carries on with the filament left in the tube." Its clog
+    // detector cannot count meanwhile, so the user is warned the way the stock
+    // box's runout is (handle_box_frame). A notice, not an ErrorEvent: the
+    // router presents every event as an error. Nothing is claimed, so the line
+    // still reaches every other reader.
+    const std::string_view text = helix::strip_respond_info_prefix(raw_line);
+    if (helix::text_io::contains_ignore_case(text, "Loading Box ")) {
+        if (const auto loaded = flat_box_slot_named(text)) {
+            tube_runout_warned_.erase(*loaded);
+        }
+    }
+    if (ctx.is_printing && !ctx.is_paused) {
+        if (helix::text_io::contains_ignore_case(text, "ran out") &&
+            helix::text_io::contains_ignore_case(text, "carries on")) {
+            const auto bay = flat_box_slot_named(text);
+            // box.py repeats the line while the tube runs down: one warning a runout.
+            if (!tube_runout_warned_.insert(bay.value_or(-1)).second) {
+                return std::nullopt;
+            }
+            const std::string label = bay ? helix::ui::lane_label(lane_noun(), *bay) : "";
+            spdlog::info("{} box ran out on {} mid-job; printing from the tube", backend_log_tag(),
+                         label.empty() ? "?" : label);
+            helix::Notice notice{
+                helix::NoticeSeverity::WARNING,
+                label.empty() ? std::string(lv_tr("The CFS ran out of filament. Printing "
+                                                  "continues on what is left in the tube."))
+                              : fmt::format(fmt::runtime(lv_tr("The CFS ran out of filament in {}. "
+                                                               "Printing continues on what is left "
+                                                               "in the tube.")),
+                                            label),
+                10000};
+            notice.keep_in_history = true;
+            helix::publish_notice(notice);
+            return std::nullopt;
+        }
     }
 
     // The box only ever reaches these messages from its runout handler, and that
@@ -4388,8 +4578,6 @@ AmsBackendCfs::classify_error(const std::string& raw_line,
     e.raw_detail = detail;
     return e;
 }
-
-// --- Capabilities ---
 
 helix::printer::EndlessSpoolCapabilities AmsBackendCfs::get_endless_spool_capabilities() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -4690,9 +4878,7 @@ AmsError AmsBackendCfs::do_execute_device_action(const std::string& action_id,
     return AmsErrorHelper::not_supported("Unknown action: " + action_id);
 }
 
-// ============================================================================
 // Cutter / purge-chute calibration and K2 belt tensioning
-// ============================================================================
 //
 // The K1 flows are the stock screen's verified choreography for a K1 Max
 // + CFS on fw 2.3.5.33 (prestonbrown/helixscreen#1282); the chute flow gates on
@@ -4860,12 +5046,12 @@ AmsError AmsBackendCfs::jog_chute_axis(char axis, float delta_mm) {
     return execute_gcode(script);
 }
 
-AmsError AmsBackendCfs::jog_chute_y(float delta_mm) {
-    return jog_chute_axis('Y', delta_mm);
-}
-
 AmsError AmsBackendCfs::jog_chute_x(float delta_mm) {
     return jog_chute_axis('X', delta_mm);
+}
+
+AmsError AmsBackendCfs::jog_chute_y(float delta_mm) {
+    return jog_chute_axis('Y', delta_mm);
 }
 
 AmsError AmsBackendCfs::save_chute_position(std::function<void()> on_saved,
@@ -5039,10 +5225,6 @@ AmsError AmsBackendCfs::repark_chute() {
     return execute_gcode("BOX_CUSTOM_COMMAND CMD=Y_SAFE");
 }
 
-// ============================================================================
-// Override layering (shared FilamentSlotOverrideStore)
-// ============================================================================
-
 std::map<int, int>
 AmsBackendCfs::collect_insert_probes_locked(const std::vector<cfs::BayVender>& bays) {
     std::map<int, int> probes;
@@ -5205,7 +5387,7 @@ bool AmsBackendCfs::clear_stale_override_on_removal_locked(SlotInfo& slot, int s
     // leaves brand/spool_name/ids all empty and would fall through to the
     // auto-mirror-residue verdict below. Nothing but a user pick can ever write
     // it — the mirror has no notion of a catalog product.
-    if (!o.brand.empty() || !o.spool_name.empty() || o.spoolman_id != 0 ||
+    if (!o.brand.empty() || !o.spool_name.empty() || has_tracked_spool(o) ||
         o.spoolman_vendor_id != 0 || !o.catalog_id.empty() || !o.product_name.empty()) {
         return false;
     }
@@ -5413,18 +5595,19 @@ void AmsBackendCfs::strip_spoolman_link_on_runout_locked(SlotInfo& slot, int slo
         return;
     }
     auto& o = it->second;
-    if (o.spoolman_id == 0 && o.spoolman_vendor_id == 0) {
+    if (!has_tracked_spool(o) && o.spoolman_vendor_id == 0) {
         // No remembered link on this lane; the episode stays armed in case a
         // link appears before the latch clears.
         return;
     }
 
-    const int old_id = o.spoolman_id;
-    // Drop ONLY the Spoolman handle. Brand, material, color, catalog pick,
+    const LinkedSpool old_link = spool_link_of(o);
+    note_local_link_dropped_locked(slot_index);
+    // Drop ONLY the spool's handle. Brand, material, color, catalog pick,
     // declarations and temperatures describe the lane's contents and survive -
     // the fresh spool the user loads keeps inheriting a correctly-labeled
     // lane while the exhausted spool's id stops being re-asserted onto it.
-    o.spoolman_id = 0;
+    set_spool_link(o, LinkedSpool{});
     o.spoolman_filament_id = 0;
     o.spoolman_vendor_id = 0;
     o.spoolman_orca_filament_id.clear();
@@ -5434,7 +5617,7 @@ void AmsBackendCfs::strip_spoolman_link_on_runout_locked(SlotInfo& slot, int slo
     // which is what the retraction below is for. The three handles die together:
     // a filament definition id whose spool id is gone names nothing, and the
     // paint would put it back on the very next poll.
-    slot.spoolman_id = 0;
+    set_spool_link(slot, LinkedSpool{});
     slot.spoolman_filament_id = 0;
     slot.spoolman_vendor_id = 0;
     slot.spoolman_orca_filament_id.clear();
@@ -5446,14 +5629,15 @@ void AmsBackendCfs::strip_spoolman_link_on_runout_locked(SlotInfo& slot, int slo
     // record the binding they chose, the server's the spool it named.
     helix::ams::retract_lane_declarations(lane_id(slot_index), [](helix::ams::Observation& kept) {
         kept.spoolman_id.reset();
+        kept.local_spool_id.reset();
         kept.spoolman_filament_id.reset();
         kept.spoolman_vendor_id.reset();
         kept.spoolman_orca_filament_id.reset();
     });
 
     spdlog::info("{} slot {} reads empty after a confirmed runout - dropping the remembered "
-                 "Spoolman link (spool {}), keeping identity",
-                 backend_log_tag(), slot_index, old_id);
+                 "spool link (Spoolman {}, registry {}), keeping identity",
+                 backend_log_tag(), slot_index, old_link.spoolman_id, old_link.local_spool_id);
 
     if (override_store_) {
         // POST the whole stripped record - clear_async would DELETE the

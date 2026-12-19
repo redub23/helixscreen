@@ -99,9 +99,7 @@ std::optional<int> priority_to_lead(const std::vector<std::pair<std::string, int
 } // namespace helix::wifi::detail
 
 #ifndef __APPLE__
-// ============================================================================
 // Linux Implementation: Full wpa_supplicant integration
-// ============================================================================
 
 #include "hv/EventLoop.h"
 #include "hv/EventLoopThread.h"
@@ -190,12 +188,12 @@ enum class ScanTrigger {
 ScanTrigger classify_scan_reply(const std::string& reply);
 
 enum class CtrlRequestOutcome {
-    Reply,    ///< wpa_ctrl_request() returned a reply datagram.
+    Reply,    ///< wpa_ctrl_fd_request() returned a reply datagram.
     TimedOut, ///< No reply within wpa_ctrl's 10 s; the daemon may still answer late.
     Failed,   ///< send/select/recv error; nothing is left in flight.
 };
 
-/// Classify a wpa_ctrl_request() return code (0, -2 timeout, -1 or other errors).
+/// Classify a wpa_ctrl_fd_request() return code (0, -2 timeout, -1 or other errors).
 ///
 /// wpa_ctrl has no request ids: a request takes the first non-event datagram
 /// on the socket as its reply. A TimedOut request leaves its reply owed, and
@@ -218,7 +216,7 @@ CtrlRequestOutcome classify_ctrl_request(int wpa_ctrl_rc);
  * - Inherits privately from hv::EventLoopThread for async I/O
  * - Dual wpa_ctrl connections: control (commands) + monitor (events)
  * - Event callbacks broadcast to registered handlers
- * - Commands sent synchronously via wpa_ctrl_request()
+ * - Commands sent synchronously via wifi::wpa_ctrl_fd_request()
  *
  * Usage:
  * @code
@@ -292,9 +290,7 @@ class WifiBackendWpaSupplicant : public WifiBackend, private hv::EventLoopThread
      */
     ~WifiBackendWpaSupplicant();
 
-    // ========================================================================
     // WifiBackend Interface Implementation
-    // ========================================================================
 
     /**
      * @brief Initialize and start wpa_supplicant backend
@@ -345,9 +341,7 @@ class WifiBackendWpaSupplicant : public WifiBackend, private hv::EventLoopThread
      */
     std::string send_command(const std::string& cmd);
 
-    // ========================================================================
     // Clean Abstraction API - Hides wpa_supplicant ugliness
-    // ========================================================================
 
     WiFiError trigger_scan() override;
     WiFiError get_scan_results(std::vector<WiFiNetwork>& networks) override;
@@ -377,9 +371,7 @@ class WifiBackendWpaSupplicant : public WifiBackend, private hv::EventLoopThread
     WiFiError set_country(const std::string& code) override;
 
   private:
-    // ========================================================================
     // System Validation and Permission Checking
-    // ========================================================================
 
     /**
      * @brief Check system prerequisites before starting backend
@@ -409,9 +401,7 @@ class WifiBackendWpaSupplicant : public WifiBackend, private hv::EventLoopThread
      */
     WiFiError check_wifi_hardware();
 
-    // ========================================================================
     // wpa_supplicant Communication
-    // ========================================================================
 
     /**
      * @brief Initialize wpa_supplicant connection (runs in event loop thread)

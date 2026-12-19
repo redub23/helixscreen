@@ -521,22 +521,20 @@ TEST_CASE("Happy Hare endless spool edits on a single unit send MMU_ENDLESS_SPOO
     }
 }
 
-TEST_CASE_METHOD(HhHelper, "Happy Hare endless spool is read-only on multi-unit",
+TEST_CASE_METHOD(HhHelper, "Happy Hare endless spool spans every unit's gates",
                  "[ams][happy_hare][endless_spool]") {
     helper.initialize_test_gates_multi({4, 4});
 
     auto caps = helper.get_endless_spool_capabilities();
-    CHECK(caps.available());
-    CHECK_FALSE(caps.editable());
-    CHECK_FALSE(caps.switchable);
-    CHECK(caps.restriction == helix::printer::EndlessSpoolRestriction::MultiUnit);
+    CHECK(caps.editable());
+    CHECK(caps.switchable);
 
-    // MMU_ENDLESS_SPOOL has no UNIT= param, so every edit is refused on multi-unit.
-    auto result = helper.set_endless_spool_backup(0, 1);
-    CHECK_FALSE(result.success());
-    CHECK(result.result == AmsResult::NOT_SUPPORTED);
-    CHECK_FALSE(helper.set_endless_spool_enabled(true).success());
-    CHECK(helper.captured_gcodes.empty());
+    // GROUPS= carries one id per gate of the whole machine, so a gate on the
+    // second unit joins a group on the first.
+    REQUIRE(helper.set_endless_spool_backup(5, 1).success());
+    CHECK(helper.has_gcode("MMU_ENDLESS_SPOOL QUIET=1 GROUPS=0,1,2,3,4,1,6,7"));
+    REQUIRE(helper.set_endless_spool_enabled(false).success());
+    CHECK(helper.has_gcode("MMU_ENDLESS_SPOOL ENABLE=0 QUIET=1"));
 }
 
 // Bypass: Happy Hare's selector sits on the bypass position and reports gate -2.
@@ -578,6 +576,49 @@ TEST_CASE_METHOD(HhHelper,
     REQUIRE_FALSE(result.success());
     REQUIRE(result.result == AmsResult::WRONG_STATE);
     REQUIRE_FALSE(helper.has_gcode_containing("MMU_UNLOAD"));
+}
+
+TEST_CASE_METHOD(HhFourGates, "Happy Hare loads the gate it is asked for, wherever the selector is",
+                 "[ams][happy_hare][load][2328]") {
+    // MMU_LOAD loads the selected gate and ignores GATE=, so a gate the selector
+    // is not on has to go through a tool mapped to it.
+    struct Row {
+        const char* name;
+        int selector_gate;
+        int current_tool;
+        std::vector<int> ttg_map;
+        int target;
+        const char* sent; // "" = refused, nothing sent
+    };
+    const Row rows[] = {
+        {"selector on the gate", 0, 0, {0, 1, 2, 3}, 0, "MMU_LOAD"},
+        {"selector on another gate", 3, 3, {0, 1, 2, 3}, 0, "T0"},
+        {"a remapped tool", 3, 3, {2, 1, 0, 3}, 0, "T2"},
+        {"the current tool among several", 3, 1, {0, 0, 2, 3}, 0, "T1"},
+        {"from bypass", -2, -2, {0, 1, 2, 3}, 1, "T1"},
+        {"no tool maps to it", 3, 3, {0, 0, 2, 3}, 1, ""},
+    };
+    for (const auto& row : rows) {
+        INFO(row.name);
+        helper.captured_gcodes.clear();
+        helper.set_running(true);
+        helper.feed_mmu_status({{"gate", row.selector_gate},
+                                {"tool", row.current_tool},
+                                {"ttg_map", row.ttg_map},
+                                {"filament", "Unloaded"}});
+
+        const AmsError err = helper.load_filament(row.target);
+        helix::ui::UpdateQueue::instance().drain();
+        if (std::string(row.sent).empty()) {
+            CHECK_FALSE(err.success());
+            CHECK_FALSE(helper.can_load_lane(row.target).success());
+            CHECK(helper.captured_gcodes.empty());
+        } else {
+            CHECK(err.success());
+            CHECK(helper.can_load_lane(row.target).success());
+            CHECK(helper.captured_gcodes == std::vector<std::string>{row.sent});
+        }
+    }
 }
 
 TEST_CASE("Happy Hare eject_lane and clear_fault address one gate or refuse",
@@ -828,6 +869,19 @@ TEST_CASE_METHOD(HhFourGatesWithClient,
     helix::test::apply_edit(helper, 3, funnel_cleared_copy(helper.get_slot_info(3)));
     CHECK(helper.has_gcode("MMU_GATE_MAP GATE=3 MATERIAL= COLOR= NAME= VENDOR= SPOOLID=-1 "
                            "WEIGHT=-1 INITIAL_WEIGHT=-1 QUIET=1"));
+}
+
+TEST_CASE_METHOD(HhFourGatesWithClient,
+                 "Happy Hare Clear Spool empties a gate that held only a registry spool",
+                 "[ams][happy_hare][gate_weights][local_spools]") {
+    connect_with_fixture(helper, client, happy_hare_fixture_at("4.2.0"));
+    helper.get_mutable_slot(3)->material.clear();
+    helper.get_mutable_slot(3)->local_spool_id = 7;
+    REQUIRE(helper.get_slot_info(3).local_spool_id == 7);
+    helper.clear_captured_gcodes();
+
+    helix::test::apply_edit(helper, 3, funnel_cleared_copy(helper.get_slot_info(3)));
+    CHECK(helper.has_gcode_containing("MMU_GATE_MAP GATE=3 MATERIAL= COLOR= NAME= VENDOR="));
 }
 
 TEST_CASE_METHOD(HhFourGatesWithClient,

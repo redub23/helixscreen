@@ -11,6 +11,7 @@
 #include "lane_translation.h"
 #include "moonraker_error.h"
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "toolhead_homing.h"
 
@@ -74,8 +75,9 @@ AmsError AmsSubscriptionBackend::start() {
             return extra_check;
         }
 
-        helix::SubscriptionId id = client_->register_notify_update(
-            [this, token = lifetime_.token()](const nlohmann::json& notification) {
+        helix::SubscriptionId id =
+            client_->register_notify_update([this, token = lifetime_.token(), clock = local_clock_](
+                                                const nlohmann::json& notification) {
                 // L081 Mechanism C: handle_status_update mutates members + emits events.
                 // High-volume WS notify path: every status frame goes through queue_update,
                 // matching the rest of printer state which is already main-thread-marshaled.
@@ -83,8 +85,14 @@ AmsError AmsSubscriptionBackend::start() {
                 // subscription frame from Klipper) across the splash→home scoped_freeze():
                 // defer buffers rather than drops, and buffered callbacks splice back into
                 // pending_ when the freeze releases.
+                // The arrival is stamped here, as the frame comes in: the main thread may
+                // run it seconds later, and the reactor clock reads arrival - eventtime.
+                // The clock is the callback's own copy: `this` may already be gone.
+                const auto arrived = clock();
                 token.defer("AmsSubscriptionBackend::notify_update",
-                            [this, notification]() { handle_status_update(notification); });
+                            [this, notification, arrived]() {
+                                handle_status_update(notification, arrived);
+                            });
             });
 
         if (id == helix::kInvalidSubscriptionId) {
@@ -124,6 +132,11 @@ SlotInfo AmsSubscriptionBackend::get_slot_info(int slot_index) const {
 }
 
 void AmsSubscriptionBackend::handle_status_update(const nlohmann::json& notification) {
+    handle_status_update(notification, local_clock_());
+}
+
+void AmsSubscriptionBackend::handle_status_update(
+    const nlohmann::json& notification, helix::ReactorClock::LocalClock::time_point arrived) {
     auto params = notification.find("params");
     if (params == notification.end() || !params->is_array() || params->empty() ||
         !(*params)[0].is_object()) {
@@ -134,6 +147,7 @@ void AmsSubscriptionBackend::handle_status_update(const nlohmann::json& notifica
     bool tags_changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        reactor_clock_.observe(status_eventtime_, arrived);
         tags_changed = lane_tags_.apply((*params)[0]);
         if (tags_changed) {
             for (const auto& [source, tags] : lane_tags_.sources()) {
@@ -174,7 +188,15 @@ void AmsSubscriptionBackend::stop() {
     on_stopped();
 }
 
+void AmsSubscriptionBackend::note_local_link_dropped_locked(int slot_index) {
+    const auto it = overrides_.find(slot_index);
+    if (it != overrides_.end() && it->second.local_spool_id > 0) {
+        note_dropped_local_link(slot_index, it->second.local_spool_id);
+    }
+}
+
 void AmsSubscriptionBackend::clear_override_locked(int slot_index, SlotInfo* slot) {
+    note_local_link_dropped_locked(slot_index);
     overrides_.erase(slot_index);
     // The next read counts as a change, so a clear that did not land repaints
     // the record it left.
@@ -603,6 +625,7 @@ void AmsSubscriptionBackend::lane_emptied(int slot_index, bool keep_identity) {
         // Lane Status Surface: an empty lane keeps its record, with nothing known. The
         // lane's sources and the painted slot let go of the spool at once, as
         // a clear does.
+        note_local_link_dropped_locked(slot_index);
         helix::ams::FilamentSlotOverride emptied;
         emptied.fingerprint = it->second.fingerprint;
         it->second = emptied;
@@ -616,6 +639,11 @@ void AmsSubscriptionBackend::lane_emptied(int slot_index, bool keep_identity) {
         helix::ams::save_override_async(override_store_.get(), slot_index, it->second,
                                         backend_log_tag(), "eject");
     }
+}
+
+void AmsSubscriptionBackend::forget_edit_awaiting_echo(int slot_index) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    translucency_awaiting_echo_.erase(slot_index);
 }
 
 bool AmsSubscriptionBackend::mirror_firmware_identity_locked(int slot_index, uint32_t color,

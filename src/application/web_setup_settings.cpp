@@ -44,9 +44,7 @@ namespace helix::web_setup {
 
 namespace {
 
-// ---------------------------------------------------------------------------
 // The C++ half: what each row's callback runs, and what stays off the browser
-// ---------------------------------------------------------------------------
 
 DisplaySettingsManager& display() {
     return DisplaySettingsManager::instance();
@@ -213,6 +211,10 @@ const std::vector<SettingAction> kActions = {
      [](int v) { display().set_screensaver_print_progress(v != 0); }, nullptr},
     {"row_sleep_while_printing", "/display/sleep_while_printing",
      [](int v) { display().set_sleep_while_printing(v != 0); }, nullptr},
+    {"row_chamber_light_sleep", "/display/chamber_light_sleep",
+     [](int v) { display().set_chamber_light_sleep(v != 0); }, nullptr},
+    {"row_chamber_light_sleep_delay", "/display/chamber_light_sleep_delay",
+     [](int v) { display().set_chamber_light_sleep_delay_index(v); }, nullptr},
     // Appearance
     {"row_dark_mode", "/dark_mode", [](int v) { settings::apply_dark_mode(v != 0); }, nullptr},
     {"row_glass_effects", "/display/glass_effects",
@@ -249,6 +251,8 @@ const std::vector<SettingAction> kActions = {
      [](int i) { input().set_keypad_layout(static_cast<KeypadLayout>(i)); }, nullptr},
     {"row_system_keyboard", "/display/use_system_keyboard",
      [](int v) { display().set_use_system_keyboard(v != 0); }, nullptr},
+    {"row_screen_orientation", "/display/screen_orientation",
+     [](int i) { display().set_screen_orientation(i); }, nullptr},
     {"row_hide_keyboard_with_hardware", "/display/hide_keyboard_with_hardware",
      [](int v) { display().set_hide_keyboard_with_hardware(v != 0); }, nullptr},
     {"row_keep_navbar", "/display/keep_navbar_visible",
@@ -418,9 +422,7 @@ const std::vector<SubPage> kSubPages = {
 
 constexpr const char* kHub = "settings_panel";
 
-// ---------------------------------------------------------------------------
 // The XML half: a page parsed into a small tree with expat
-// ---------------------------------------------------------------------------
 
 struct Node {
     std::string tag;
@@ -1044,9 +1046,7 @@ xml_node_text(const std::function<std::optional<std::string>(const std::string& 
     return std::nullopt;
 }
 
-// ---------------------------------------------------------------------------
 // SettingsEndpoint
-// ---------------------------------------------------------------------------
 
 namespace {
 

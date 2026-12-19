@@ -39,6 +39,7 @@
 #include "memory_utils.h"
 #include "moonraker_api.h"
 #include "moonraker_manager.h"
+#include "printer_capabilities_state.h"
 #include "printer_state.h"
 #include "refresh_period_hold.h"
 #include "remote_screen_service.h"
@@ -123,13 +124,10 @@ bool Application::init_translations() {
     helix::logging::set_suppress_translation_warnings(true);
 
     // All language switching goes through lv_translation_set_language and the
-    // per-locale XML files loaded below.
+    // per-locale compact packs loaded below.
 
-    // Load ONLY the current locale's translations. Parsing the combined
-    // translations.xml with all 9 languages at startup burns ~500-700 KB of
-    // heap in lv_translation_pack_t. Loading a single locale uses ~60-80 KB,
-    // and other locales load on demand when the user switches language.
-    // See helix::ui::ensure_translation_loaded().
+    // Load ONLY the current locale's translations; other locales load on demand
+    // when the user switches language. See helix::ui::ensure_translation_loaded().
     std::string lang = m_config->get_language();
     helix::ui::ensure_translation_loaded(lang);
 

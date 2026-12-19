@@ -6,9 +6,7 @@
 # assignment through qc_trigger_re.
 # shellcheck disable=SC2034,SC2154
 
-# ====================================================================
 # Spacing and sizing go through design tokens, not raw pixel literals
-# ====================================================================
 qc_design_pixels() {
   local EXIT_CODE=0
 # HelixScreen ships on 480x272 through 1440p. A literal style_pad_all="12" is
@@ -66,7 +64,7 @@ else
   PW_SCROLLABLE_ARGS=""
 fi
 # shellcheck disable=SC2086
-if python3 scripts/check_panel_widget_scrollable.py --max-allowed 5 --summary $PW_SCROLLABLE_ARGS \
+if python3 scripts/check_panel_widget_scrollable.py --max-allowed 4 --summary $PW_SCROLLABLE_ARGS \
     >/tmp/panel_widget_scrollable.out 2>&1; then
   tail -1 /tmp/panel_widget_scrollable.out
 else

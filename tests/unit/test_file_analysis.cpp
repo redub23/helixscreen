@@ -23,6 +23,7 @@
 #include "moonraker_client_mock.h"
 #include "motor_ripple_store.h"
 #include "print_start_inputs.h"
+#include "printer_plugin_status_state.h"
 #include "printer_state.h"
 
 #include <memory>
@@ -90,9 +91,7 @@ json ready(json record) {
 
 } // namespace
 
-// ============================================================================
 // Decision
-// ============================================================================
 
 TEST_CASE("file analysis is asked of the plugin only while the feature is ready",
           "[plugin_file_analysis]") {
@@ -121,9 +120,7 @@ TEST_CASE("file analysis is asked of the plugin only while the feature is ready"
     }
 }
 
-// ============================================================================
 // Reply
-// ============================================================================
 
 TEST_CASE("a ready reply carries the record", "[plugin_file_analysis]") {
     const FileAnalysisReply reply = helix::parse_file_analysis_reply(ready(record_json()));
@@ -145,6 +142,29 @@ TEST_CASE("a ready reply carries the record", "[plugin_file_analysis]") {
     CHECK(rec.layer_count == 3);
     CHECK(rec.layer_index == ".helix_index/part.gcode.layers.jsonl");
     CHECK(rec.pauses == 1);
+}
+
+TEST_CASE("a record's lists keep their valid entries and drop the rest", "[plugin_file_analysis]") {
+    json rec = record_json();
+    rec["commanded_tools"] = json::array({0, 2, -1, 300, 1.5, "x", 3});
+    rec["manual_change_tools"] = json::array({1, 7, "y", -2});
+    rec["tool_select_macros"] = true;
+    rec["header"] = {{"printer_model", "X1C"},
+                     {"nozzle_diameters", json::array({0.4, "x", 0.6})},
+                     {"nozzle_volume_types", json::array({"High Flow", 5, "weird", "Standard"})}};
+    rec["objects"]["list"][0]["polygon"] = json::array({{1, 2}, {3}, {4, 5}, "x"});
+
+    const auto reply = helix::parse_file_analysis_reply(ready(rec));
+    REQUIRE(reply.record.has_value());
+    const auto& r = *reply.record;
+    CHECK(r.objects[0].polygon == std::vector<std::pair<double, double>>{{1, 2}, {4, 5}});
+    REQUIRE(r.fit.sent.has_value());
+    CHECK(r.fit.sent->tools == std::set<int>{0, 2, 3});
+    CHECK(r.fit.sent->manual_change_tools == std::set<int>{1, 7});
+    CHECK(r.fit.sent->tool_select_macros);
+    CHECK(r.fit.printer_model == "X1C");
+    CHECK(r.fit.nozzle_diameters == std::vector<double>{0.4, 0.6});
+    CHECK(r.fit.nozzle_volume_types == std::vector<std::string>{"high_flow", "", "", "standard"});
 }
 
 TEST_CASE("a record's unknown values stay unknown", "[plugin_file_analysis]") {
@@ -176,9 +196,7 @@ TEST_CASE("pending, disabled and unreadable replies carry no record", "[plugin_f
           FileAnalysisReply::Status::Invalid);
 }
 
-// ============================================================================
 // Merge
-// ============================================================================
 
 TEST_CASE("the record answers per field; what it leaves open keeps the metadata's",
           "[plugin_file_analysis]") {
@@ -219,9 +237,7 @@ TEST_CASE("a record with no tools changes nothing", "[plugin_file_analysis]") {
     CHECK(facts.palette.colors == std::vector<std::string>{"#ABCDEF"});
 }
 
-// ============================================================================
 // FileStartFactsLoader
-// ============================================================================
 
 namespace {
 
@@ -413,9 +429,7 @@ TEST_CASE_METHOD(AnalysisLoaderFixture,
     }
 }
 
-// ============================================================================
 // Layer index sidecar fetch
-// ============================================================================
 
 TEST_CASE_METHOD(AnalysisLoaderFixture, "the sidecar the record names reaches the load",
                  "[plugin_file_analysis][layer_index]") {

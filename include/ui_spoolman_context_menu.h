@@ -5,6 +5,7 @@
 
 #include "ui_context_menu.h"
 
+#include "spool_source.h"
 #include "spoolman_types.h"
 
 #include <functional>
@@ -41,6 +42,9 @@ class SpoolmanContextMenu : public ContextMenu {
     HELIX_CONTEXT_MENU_KIND(SpoolmanContextMenu)
 
   public:
+    /// A Spoolman server does everything the menu offers.
+    static constexpr helix::SpoolSourceCaps kSpoolmanCaps = helix::full_spool_source_caps();
+
     enum class MenuAction {
         CANCELLED,   ///< User dismissed menu without action
         SET_ACTIVE,  ///< Set this spool as active
@@ -48,7 +52,8 @@ class SpoolmanContextMenu : public ContextMenu {
         PRINT_LABEL, ///< Print a label for this spool
         DUPLICATE,   ///< Create a fresh copy of this spool
         ARCHIVE,     ///< Archive this spool (hide it from the list)
-        DELETE       ///< Delete this spool
+        DELETE,      ///< Delete this spool
+        NEXT_LOAD    ///< Assign this spool to whichever lane is loaded next
     };
 
     using ActionCallback = std::function<void(MenuAction action, int spool_id)>;
@@ -72,10 +77,12 @@ class SpoolmanContextMenu : public ContextMenu {
      *        feeds the printer.
      * @param currency Spoolman's currency code for the price line; the line is
      *        hidden when the spool and its filament carry no price.
+     * @param caps What the spool's source can do; an item it cannot do is left out.
      * @return true if menu was shown successfully
      */
     bool show_for_spool(lv_obj_t* parent, const SpoolInfo& spool, lv_obj_t* near_widget,
-                        bool allow_archive = true, const std::string& currency = {});
+                        bool allow_archive = true, const std::string& currency = {},
+                        const helix::SpoolSourceCaps& caps = kSpoolmanCaps);
 
     /**
      * @brief Get spool ID the menu is currently shown for
@@ -96,34 +103,37 @@ class SpoolmanContextMenu : public ContextMenu {
     void on_backdrop_clicked() override;
 
   private:
-    // === Spoolman-specific state ===
+    // Spoolman-specific state
     ActionCallback action_callback_;
     SpoolInfo pending_spool_;     ///< Spool info stored between show and on_created
     bool archive_allowed_ = true; ///< show_for_spool's allow_archive, consumed in on_created
     std::string currency_;        ///< show_for_spool's currency, consumed in on_created
+    helix::SpoolSourceCaps caps_ = kSpoolmanCaps; ///< show_for_spool's caps, consumed in on_created
 
     /**
      * @brief Common dispatch: hide, then invoke the callback with the spool id
      */
     void dispatch_spoolman_action(MenuAction action);
 
-    // === Event Handlers ===
+    // Event Handlers
     void handle_set_active();
+    void handle_next_load();
     void handle_edit();
     void handle_print_label();
     void handle_duplicate();
     void handle_archive();
     void handle_delete();
 
-    // === Static Callback Registration ===
+    // Static Callback Registration
     static void register_callbacks();
     static bool callbacks_registered_;
 
-    // === Static Callbacks ===
+    // Static Callbacks
     /// The menu on screen as a SpoolmanContextMenu, or nullptr. Thin wrapper over
     /// ContextMenu::active_as() that also logs the unexpected empty case.
     static SpoolmanContextMenu* get_active_instance();
     static void on_set_active_cb(lv_event_t* e);
+    static void on_next_load_cb(lv_event_t* e);
     static void on_edit_cb(lv_event_t* e);
     static void on_print_label_cb(lv_event_t* e);
     static void on_duplicate_cb(lv_event_t* e);

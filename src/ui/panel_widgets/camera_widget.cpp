@@ -36,37 +36,16 @@
 #include <utility>
 #include <vector>
 
-// Module-level subjects the camera components bind. Static: the home grid
-// holds one camera tile, and one fullscreen view is open at a time.
-static helix::Subject s_camera_status_subject;
-static char s_camera_status_buffer[64];
-// 1 while the tile shows its icon-and-status overlay instead of a frame.
-static helix::Subject s_camera_overlay_shown_subject;
-// 1 while the tile is too narrow to stream, which hides the status line.
-static helix::Subject s_camera_compact_subject;
+// The fullscreen view's subject. Static: one fullscreen view is open at a
+// time. Each tile's own subjects are per instance (see CameraWidget()).
 // 1 until the open fullscreen view draws its first frame.
 static helix::Subject s_camera_fullscreen_connecting_subject;
 static helix::WidgetSubjects s_subjects{"CameraWidgetSubjects"};
 static const char* const kDefaultCameraStatusKey = TR_NOOP("No Camera");
-// The translation key the status text was produced from, so a language switch
-// can render it again; nullptr while it shows text that is not a key.
-static const char* s_camera_status_key = kDefaultCameraStatusKey;
+static constexpr size_t kStatusCapacity = 64;
 
 static void camera_widget_init_subjects() {
     s_subjects.ensure_init([] {
-        // The key belongs to the subject's lifetime: a printer switch re-inits
-        // the subjects after a frame or stream status has left it nullptr.
-        s_camera_status_key = kDefaultCameraStatusKey;
-        s_camera_status_subject.init_string(s_camera_status_buffer, nullptr,
-                                            sizeof(s_camera_status_buffer),
-                                            lv_tr(s_camera_status_key));
-        s_subjects.publish("camera_status_text", &s_camera_status_subject);
-        HELIX_SUBJECT_DEBUG_REGISTER(&s_camera_status_subject, "camera_status_text",
-                                     LV_SUBJECT_TYPE_STRING);
-        s_camera_overlay_shown_subject.init_int(1);
-        s_subjects.publish("camera_overlay_shown", &s_camera_overlay_shown_subject);
-        s_camera_compact_subject.init_int(0);
-        s_subjects.publish("camera_compact", &s_camera_compact_subject);
         s_camera_fullscreen_connecting_subject.init_int(1);
         s_subjects.publish("camera_fullscreen_connecting", &s_camera_fullscreen_connecting_subject);
 
@@ -75,7 +54,8 @@ static void camera_widget_init_subjects() {
 }
 
 static void set_camera_subject(lv_subject_t* subject, int value) {
-    if (s_subjects.initialized()) {
+    if (subject &&
+        (subject != s_camera_fullscreen_connecting_subject.get() || s_subjects.initialized())) {
         lv_subject_set_int(subject, value);
     }
 }
@@ -100,8 +80,9 @@ static void on_camera_fullscreen_close(lv_event_t* /*e*/) {
 
 namespace helix {
 void register_camera_widget() {
-    register_widget_factory("camera",
-                            [](const std::string&) { return std::make_unique<CameraWidget>(); });
+    register_widget_factory("camera", [](const std::string& instance_id) {
+        return std::make_unique<CameraWidget>(instance_id);
+    });
     register_widget_subjects("camera", camera_widget_init_subjects);
     lv_xml_register_event_cb(nullptr, "on_camera_clicked", CameraWidget::on_camera_clicked);
     lv_xml_register_event_cb(nullptr, "on_camera_fullscreen_close", on_camera_fullscreen_close);
@@ -127,9 +108,20 @@ void CameraWidget::on_camera_clicked(lv_event_t* e) {
     self->open_fullscreen();
 }
 
-CameraWidget::CameraWidget() {
-    // Another view taking this camera over; on_activate() starts it again.
-    view_.on_preempted([this]() { stop_stream(); });
+// The icon form's content, measured like any icon tile: the glyph over a
+// caption that follows show_widget_labels.
+CameraWidget::CameraWidget(const std::string& instance_id)
+    : TiledPanelWidget(instance_id, TileSizing::Content{"", "", "Camera", false}) {
+    // Before the manager parses the component, which drops a binding whose
+    // subject is missing at parse time.
+    icon_form_subject_ = instance_subjects().add_int("icon_form", 0);
+    // 1 while the tile shows its icon-and-status overlay instead of a frame.
+    overlay_shown_subject_ = instance_subjects().add_int("overlay_shown", 1);
+    // 1 while the tile is too narrow to stream, which hides the status line.
+    compact_subject_ = instance_subjects().add_int("compact", 0);
+    status_key_ = kDefaultCameraStatusKey;
+    status_subject_ =
+        instance_subjects().add_string("status_text", kStatusCapacity, lv_tr(status_key_));
 }
 
 CameraWidget::~CameraWidget() {
@@ -150,11 +142,11 @@ void CameraWidget::attach(lv_obj_t* widget_obj, lv_obj_t* parent_screen) {
 
     camera_image_ = lv_obj_find_by_name(widget_obj_, "camera_image");
     // A fresh tile has no frame yet, even when the stream outlived the old one.
-    set_camera_subject(&s_camera_overlay_shown_subject, 1);
+    set_camera_subject(overlay_shown_subject_, 1);
 
     language_observer_ = helix::ui::observe_language_change(this, [](CameraWidget* self) {
-        if (s_camera_status_key) {
-            self->set_status_key(s_camera_status_key);
+        if (self->status_key_) {
+            self->set_status_key(self->status_key_);
         }
     });
 
@@ -238,6 +230,12 @@ void CameraWidget::detach() {
     // since been re-attached.
     uninstall_delete_hook();
 
+    // The tile outlives this call until the caller's deferred clean, and a
+    // frame of a new size frees the buffers of the old one once every image
+    // this widget feeds has moved on: this one must not still show one.
+    if (camera_image_ && lv_is_initialized()) {
+        lv_image_set_src(camera_image_, nullptr);
+    }
     forget_tile_widgets();
 
     auto it = std::find(s_attached_widgets.begin(), s_attached_widgets.end(), this);
@@ -305,7 +303,7 @@ void CameraWidget::on_activate() {
         start_stream();
     } else {
         // Compact mode: just show the icon overlay, no stream
-        set_camera_subject(&s_camera_overlay_shown_subject, 1);
+        set_camera_subject(overlay_shown_subject_, 1);
     }
 }
 
@@ -319,15 +317,25 @@ void CameraWidget::on_deactivate() {
     }
 }
 
-void CameraWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int width_px,
-                                   int /*height_px*/) {
+bool CameraWidget::fits_at(int width_px, int height_px) const {
+    const int cell = sizing_.whole_cell_px();
+    return (width_px >= cell && height_px >= cell) || sizing_.fits(width_px, height_px);
+}
+
+void CameraWidget::on_size_changed(int colspan, int rowspan, int width_px, int height_px) {
+    sizing_.measure_and_publish(width_px, height_px);
+    // Spans are in tracks: under one whole cell on either axis is the icon
+    // form, a button that opens the fullscreen view and streams nothing.
+    icon_form_ = colspan < kTracksPerCell || rowspan < kTracksPerCell;
+    lv_subject_set_int(icon_form_subject_, icon_form_ ? 1 : 0);
+
     bool was_compact = compact_;
     // Width-only: the live view fills its cell edge-to-edge either way
     // (LV_IMAGE_ALIGN_COVER), so extra height alone never earns the widget
     // a stream it wouldn't otherwise get — only a second column does, same
     // as fan_stack's row layout.
-    compact_ = (width_px < widget_size::w_normal());
-    set_camera_subject(&s_camera_compact_subject, compact_ ? 1 : 0);
+    compact_ = icon_form_ || (width_px < widget_size::w_normal());
+    set_camera_subject(compact_subject_, compact_ ? 1 : 0);
 
     if (camera_image_) {
         lv_image_set_inner_align(camera_image_, LV_IMAGE_ALIGN_COVER);
@@ -340,7 +348,7 @@ void CameraWidget::on_size_changed(int /*colspan*/, int /*rowspan*/, int width_p
         if (camera_image_) {
             lv_image_set_src(camera_image_, nullptr);
         }
-        set_camera_subject(&s_camera_overlay_shown_subject, 1);
+        set_camera_subject(overlay_shown_subject_, 1);
     } else if (!compact_ && was_compact) {
         // Transitioning from compact to larger: the status text shows again
         // with camera_compact; start streaming
@@ -363,14 +371,20 @@ void CameraWidget::start_stream() {
             // Re-evaluate fps on the UI thread (overlay/edit state is UI-thread only)
             update_stream_fps();
 
+            // The tile under an open fullscreen view follows too: CameraView
+            // frees the buffers of an earlier frame size once every image has
+            // moved on, and it keeps the tile current for when the view closes.
+            if (fullscreen_image_ && camera_image_) {
+                lv_image_set_src(camera_image_, frame);
+            }
             lv_obj_t* target = fullscreen_image_ ? fullscreen_image_ : camera_image_;
             if (target) {
                 lv_image_set_src(target, frame);
                 set_status_text("");
                 // Drop the "Connecting" indicator of the view this frame went
                 // to: the fullscreen one while it is open, else the tile's.
-                set_camera_subject(fullscreen_image_ ? &s_camera_fullscreen_connecting_subject
-                                                     : &s_camera_overlay_shown_subject,
+                set_camera_subject(fullscreen_image_ ? s_camera_fullscreen_connecting_subject.get()
+                                                     : overlay_shown_subject_,
                                    0);
             }
         },
@@ -385,7 +399,7 @@ void CameraWidget::start_stream() {
 
     // Show the overlay again so the user sees "Connecting Camera..." instead
     // of a bare gray rectangle: the previous stream's first frame hid it.
-    set_camera_subject(&s_camera_overlay_shown_subject, 1);
+    set_camera_subject(overlay_shown_subject_, 1);
 }
 
 void CameraWidget::stop_stream() {
@@ -396,6 +410,11 @@ void CameraWidget::stop_stream() {
     }
     spdlog::debug("[CameraWidget] stop_stream: stopping active stream (active={})", active_);
     view_.stop({fullscreen_image_, camera_image_});
+    // The re-check only serves a paused stream.
+    if (fps_recheck_timer_) {
+        lv_timer_delete(fps_recheck_timer_);
+        fps_recheck_timer_ = nullptr;
+    }
 }
 
 void CameraWidget::set_config(const nlohmann::json& config) {
@@ -477,15 +496,15 @@ void CameraWidget::update_stream_fps() {
 }
 
 void CameraWidget::set_status_text(const char* text) {
-    s_camera_status_key = nullptr;
-    if (s_subjects.initialized()) {
-        lv_subject_set_string(&s_camera_status_subject, text);
+    status_key_ = nullptr;
+    if (status_subject_) {
+        lv_subject_set_string(status_subject_, text);
     }
 }
 
 void CameraWidget::set_status_key(const char* key) {
     set_status_text(lv_tr(key));
-    s_camera_status_key = key;
+    status_key_ = key;
 }
 
 void CameraWidget::open_fullscreen() {
@@ -515,7 +534,7 @@ void CameraWidget::show_fullscreen_overlay() {
     }
 
     // Hidden until push_overlay shows it, and connecting until its first frame
-    set_camera_subject(&s_camera_fullscreen_connecting_subject, 1);
+    set_camera_subject(s_camera_fullscreen_connecting_subject.get(), 1);
     auto* overlay = helix::ui::create_xml_hidden(screen, "camera_fullscreen");
     if (!overlay) {
         spdlog::warn("[CameraWidget] Failed to create camera_fullscreen component");
@@ -560,7 +579,7 @@ void CameraWidget::show_fullscreen_overlay() {
         // In compact mode, stop the stream — the widget only shows an icon
         if (compact_) {
             stop_stream();
-            set_camera_subject(&s_camera_overlay_shown_subject, 1);
+            set_camera_subject(overlay_shown_subject_, 1);
         }
 
         spdlog::debug("[CameraWidget] Fullscreen overlay closed");
@@ -602,11 +621,7 @@ void CameraWidget::close_fullscreen() {
 
 StandaloneCameraViewer* StandaloneCameraViewer::s_open_ = nullptr;
 
-StandaloneCameraViewer::StandaloneCameraViewer() {
-    // Another view taking this camera over. Stopping clears the image, so the
-    // viewer stays blank until it is closed; nothing restarts the stream here.
-    view_.on_preempted([this]() { view_.stop({image_}); });
-}
+StandaloneCameraViewer::StandaloneCameraViewer() = default;
 
 void StandaloneCameraViewer::close() {
     StandaloneCameraViewer* viewer = std::exchange(s_open_, nullptr);
@@ -669,7 +684,7 @@ bool StandaloneCameraViewer::open(lv_obj_t* parent_screen) {
     // Its spinner binds a widget subject, which no camera tile may have
     // registered yet.
     camera_widget_init_subjects();
-    set_camera_subject(&s_camera_fullscreen_connecting_subject, 1);
+    set_camera_subject(s_camera_fullscreen_connecting_subject.get(), 1);
     auto* overlay = helix::ui::create_xml_hidden(screen, "camera_fullscreen");
     if (!overlay) {
         spdlog::warn("[CameraWidget] Standalone: failed to create camera_fullscreen component");
@@ -692,7 +707,7 @@ bool StandaloneCameraViewer::open(lv_obj_t* parent_screen) {
             }
             lv_image_set_src(viewer->image_, frame);
             // First frame: hide the "Connecting..." spinner
-            set_camera_subject(&s_camera_fullscreen_connecting_subject, 0);
+            set_camera_subject(s_camera_fullscreen_connecting_subject.get(), 0);
         },
         [](const std::string& status) {
             spdlog::debug("[CameraWidget] Standalone stream status: {}", status);

@@ -189,6 +189,14 @@ bool release_free_heap(const char* reason = nullptr);
  */
 bool read_memory_stats(int64_t& rss_kb, int64_t& hwm_kb);
 
+/// Open file descriptors of this process (entries in /proc/self/fd). nullopt off Linux or
+/// when /proc is unreadable.
+std::optional<int> read_open_fd_count();
+
+/// Threads of this process (`Threads:` in /proc/self/status). nullopt off Linux or when
+/// /proc is unreadable.
+std::optional<int> read_thread_count();
+
 /**
  * @brief Read private dirty memory (Linux only)
  * @param private_dirty_kb Output: Private dirty pages in KB
@@ -220,9 +228,7 @@ struct SmapsRollup {
  */
 bool read_smaps_rollup(SmapsRollup& rollup);
 
-// ============================================================================
 // Per-process memory, for telemetry that has to name another process
-// ============================================================================
 
 /// The fields of a /proc/<pid>/stat line telemetry reads.
 struct ProcStat {
@@ -282,9 +288,7 @@ std::optional<std::string> parse_proc_wchan(const std::string& text);
 /// cannot be read or parsed, and always off Linux.
 std::optional<std::string> read_main_thread_wchan(const char* wchan_path = "/proc/self/wchan");
 
-// ============================================================================
 // System memory info (for resource management decisions)
-// ============================================================================
 
 /**
  * @brief System memory information
@@ -483,9 +487,7 @@ bool is_gcode_2d_streaming_safe_impl(size_t file_size_bytes, size_t available_kb
                                      int display_width, int display_height,
                                      bool cache_dir_is_ram_backed);
 
-// ============================================================================
 // OOM priority
-// ============================================================================
 
 /**
  * @brief Parse the HELIX_OOM_SCORE_ADJ contract exported by helix-launcher.sh.

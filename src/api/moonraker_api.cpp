@@ -8,6 +8,7 @@
 #include "core/update_queue.h"
 #include "json_utils.h"
 #include "moonraker_api_internal.h"
+#include "printer_state.h"
 #include "runtime_config.h"
 #include "spdlog/spdlog.h"
 
@@ -19,9 +20,11 @@ using namespace helix;
 
 using namespace moonraker_internal;
 
-// ============================================================================
 // MoonrakerAPI Implementation
-// ============================================================================
+
+const PrinterDiscovery& MoonrakerAPI::hardware() const {
+    return state_.get_discovery();
+}
 
 MoonrakerAPI::MoonrakerAPI(IMoonrakerClient& client, PrinterState& state)
     : client_(client), state_(state) {
@@ -129,9 +132,7 @@ void MoonrakerAPI::notify_build_volume_changed() {
     spdlog::debug("[MoonrakerAPI] Build volume changed, version={}", new_version);
 }
 
-// ============================================================================
 // Connection and Subscription Proxies
-// ============================================================================
 
 bool MoonrakerAPI::is_connected() const {
     return client_.get_connection_state() == ConnectionState::CONNECTED;
@@ -177,14 +178,13 @@ void MoonrakerAPI::get_gcode_store(
     client_.get_gcode_store(count, std::move(on_success), std::move(on_error));
 }
 
-// ============================================================================
 // Database Operations
-// ============================================================================
 
 void MoonrakerAPI::database_get_item(const std::string& namespace_name, const std::string& key,
                                      helix::SharedCallback<void(const json&)> on_success,
                                      ErrorCallback on_error) {
-    json params = {{"namespace", namespace_name}, {"key", key}};
+    const json params =
+        helix::json_util::ObjectBuilder().add("namespace", namespace_name).add("key", key).build();
     // Silent: missing keys are expected (first-time reads before any save).
     // Callers handle errors via their error callback — no need for a toast.
     client_.send_jsonrpc(
@@ -210,7 +210,11 @@ void MoonrakerAPI::database_get_item(const std::string& namespace_name, const st
 void MoonrakerAPI::database_post_item(const std::string& namespace_name, const std::string& key,
                                       const json& value, helix::SharedCallback<void()> on_success,
                                       ErrorCallback on_error) {
-    json params = {{"namespace", namespace_name}, {"key", key}, {"value", value}};
+    const json params = helix::json_util::ObjectBuilder()
+                            .add("namespace", namespace_name)
+                            .add("key", key)
+                            .add("value", value)
+                            .build();
     client_.send_jsonrpc(
         "server.database.post_item", params,
         [on_success](const json&) {
@@ -228,7 +232,7 @@ void MoonrakerAPI::database_get_namespace(const std::string& namespace_name,
                                           ErrorCallback on_error) {
     // Moonraker's server.database.get_item accepts just a namespace (no key)
     // and returns the full namespace contents as a JSON object.
-    json params = {{"namespace", namespace_name}};
+    const json params = helix::json_util::ObjectBuilder().add("namespace", namespace_name).build();
     client_.send_jsonrpc(
         "server.database.get_item", params,
         [on_success](const json& response) {
@@ -249,7 +253,8 @@ void MoonrakerAPI::database_get_namespace(const std::string& namespace_name,
 void MoonrakerAPI::database_delete_item(const std::string& namespace_name, const std::string& key,
                                         helix::SharedCallback<void()> on_success,
                                         ErrorCallback on_error) {
-    json params = {{"namespace", namespace_name}, {"key", key}};
+    const json params =
+        helix::json_util::ObjectBuilder().add("namespace", namespace_name).add("key", key).build();
     client_.send_jsonrpc(
         "server.database.delete_item", params,
         [on_success](const json&) {

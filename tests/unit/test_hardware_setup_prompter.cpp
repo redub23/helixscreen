@@ -33,6 +33,7 @@
 #include "hardware_setup_prompter.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
+#include "printer_state.h"
 #include "wizard_config_paths.h"
 
 #include <memory>
@@ -144,9 +145,7 @@ TEST_CASE("choose_prompt: a type mismatch never stacks on a deferred debt",
     CHECK(choose_prompt(g, [] { return false; }) == HardwarePrompt::None);
 }
 
-// ============================================================================
 // Type mismatch: toast + history entry, then the review modal
-// ============================================================================
 
 namespace {
 

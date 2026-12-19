@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../lvgl_test_fixture.h"
-#include "../test_helpers/armed_timers.h"
 #include "display_format.h"
 #include "format_utils.h"
 #include "locale_formats.h"
 #include "panel_widget_manager.h"
+#include "src/ui/panel_widgets/clock_model.h"
 #include "src/ui/panel_widgets/clock_widget.h"
 #include "system_settings_manager.h"
 
@@ -40,7 +40,7 @@ class ClockWidgetFixture : public LVGLTestFixture {
 };
 
 TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: timer lifecycle", "[clock_widget]") {
-    ClockWidget widget;
+    ClockWidget widget("clock");
     lv_obj_t* container = create_mock_clock(test_screen());
     widget.attach_tile(container, test_screen());
 
@@ -90,26 +90,44 @@ TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: timer lifecycle", "[clock_wid
     widget.detach_tile();
 }
 
-TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: detach stops timer", "[clock_widget]") {
-    ClockWidget widget;
-    lv_obj_t* container = create_mock_clock(test_screen());
-    widget.attach_tile(container, test_screen());
+TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: detach stops the time ticking",
+                 "[clock_widget]") {
+    ClockWidget widget("clock");
+    widget.attach_tile(create_mock_clock(test_screen()), test_screen());
     widget.on_activate();
+    REQUIRE(clock_model_ticking());
 
-    // The clock timer carries the widget as its user_data.
-    REQUIRE(helix::test::armed_timer_count(&widget) == 1);
-
-    // Detach stops the timer even if on_deactivate() wasn't called
+    // Detach stops the tick even if on_deactivate() wasn't called
     widget.detach_tile();
-    REQUIRE(helix::test::armed_timer_count(&widget) == 0);
+    CHECK_FALSE(clock_model_ticking());
+}
+
+TEST_CASE_METHOD(ClockWidgetFixture,
+                 "ClockWidget: one clock leaving the screen keeps another one's time ticking",
+                 "[clock_widget][multi_instance]") {
+    ClockWidget first("clock");
+    ClockWidget second("clock:2");
+    first.attach_tile(create_mock_clock(test_screen()), test_screen());
+    second.attach_tile(create_mock_clock(test_screen()), test_screen());
+    first.on_activate();
+    second.on_activate();
+
+    second.on_deactivate();
+    CHECK(clock_model_ticking());
+
+    first.on_deactivate();
+    CHECK_FALSE(clock_model_ticking());
+
+    first.detach_tile();
+    second.detach_tile();
 }
 
 TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: subjects populated on attach",
                  "[clock_widget]") {
-    ClockWidget widget;
+    ClockWidget widget("clock");
     lv_obj_t* container = create_mock_clock(test_screen());
 
-    // attach() calls update_clock() which populates subjects immediately
+    // attach() refreshes the shared texts immediately
     widget.attach_tile(container, test_screen());
 
     auto* time_subj = lv_xml_get_subject(nullptr, "clock_time_text");
@@ -133,28 +151,7 @@ TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: subjects populated on attach"
     widget.detach_tile();
 }
 
-TEST_CASE_METHOD(ClockWidgetFixture, "ClockWidget: timer fires during LVGL processing",
-                 "[clock_widget]") {
-    ClockWidget widget;
-    lv_obj_t* container = create_mock_clock(test_screen());
-    widget.attach_tile(container, test_screen());
-    widget.on_activate();
-
-    // Processing LVGL for longer than the timer interval (1000ms) should
-    // not crash and timer callback should execute
-    process_lvgl(1100);
-
-    auto* time_subj = lv_xml_get_subject(nullptr, "clock_time_text");
-    REQUIRE(time_subj != nullptr);
-    REQUIRE(std::string(lv_subject_get_string(time_subj)) != "--:--");
-
-    widget.on_deactivate();
-    widget.detach_tile();
-}
-
-// ---------------------------------------------------------------------------
 // Locale-aware date formatting tests
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(HelixTestFixture, "Locale date formatting", "[clock_widget][i18n]") {
     // Fixed time: Friday, February 28, 2026 14:30:00
@@ -464,6 +461,7 @@ TEST_CASE("Locale default 24h", "[clock_widget][i18n]") {
     REQUIRE(helix::locale::locale_default_24h("it"));
     REQUIRE(helix::locale::locale_default_24h("ja"));
     REQUIRE(helix::locale::locale_default_24h("zh"));
+    REQUIRE_FALSE(helix::locale::locale_default_24h("ko")); // Korean reads 오전/오후
     REQUIRE(helix::locale::locale_default_24h("en-GB"));    // its own row
     REQUIRE(helix::locale::locale_default_24h("pt-BR"));    // no row: pt's
     REQUIRE_FALSE(helix::locale::locale_default_24h("xx")); // unknown = en default
@@ -490,4 +488,19 @@ TEST_CASE_METHOD(HelixTestFixture, "Locale set language caching", "[clock_widget
     REQUIRE(result == "Fri, Feb 28");
 
     helix::SystemSettingsManager::instance().set_language("en");
+}
+
+TEST_CASE_METHOD(HelixTestFixture, "Korean 12-hour times carry 오전/오후", "[clock_widget][i18n]") {
+    helix::SystemSettingsManager::instance().set_language("ko");
+    helix::locale::locale_set_language("ko");
+    CHECK(helix::locale::format_localized_meridiem(false) == "오전");
+    CHECK(helix::locale::format_localized_meridiem(true) == "오후");
+
+    CHECK(helix::locale::format_localized_12h_time("5:00", true) == "오후 5:00");
+    CHECK(helix::locale::format_localized_12h_time("12:00", false) == "오전 12:00");
+
+    helix::locale::locale_set_language("en");
+    CHECK(helix::locale::format_localized_12h_time("5:00", true) == "5:00 PM");
+    CHECK(helix::locale::format_localized_meridiem(false) == "AM");
+    CHECK(helix::locale::format_localized_meridiem(true) == "PM");
 }

@@ -55,9 +55,7 @@ using namespace helix::gcode_viewer;
 #include <thread>
 #include <unordered_set>
 
-// ==============================================
 // Rendering Pause Control
-// ==============================================
 
 void helix::ui::gcode_viewer_set_paused(lv_obj_t* obj, bool paused) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -111,9 +109,7 @@ void helix::ui::gcode_viewer_force_redraw(lv_obj_t* obj) {
     spdlog::debug("[GCode Viewer] force_redraw issued");
 }
 
-// ==============================================
 // Render Mode Control
-// ==============================================
 
 void helix::ui::gcode_viewer_set_render_mode(lv_obj_t* obj, GcodeViewerRenderMode mode) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -161,9 +157,7 @@ void helix::ui::gcode_viewer_disable_streaming(lv_obj_t* obj) {
     }
 }
 
-// ==============================================
 // Camera Controls
-// ==============================================
 
 void helix::ui::gcode_viewer_reset_camera(lv_obj_t* obj) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -180,9 +174,7 @@ void helix::ui::gcode_viewer_reset_camera(lv_obj_t* obj) {
     lv_obj_invalidate(obj);
 }
 
-// ==============================================
 // Rendering Options
-// ==============================================
 
 void helix::ui::gcode_viewer_set_highlighted_objects(
     lv_obj_t* obj, const std::unordered_set<std::string>& object_names) {
@@ -263,9 +255,7 @@ void helix::ui::gcode_viewer_set_object_long_press_callback(
     spdlog::debug("[GCode Viewer] Long-press callback {}", callback ? "registered" : "cleared");
 }
 
-// ==============================================
 // Color & Rendering Control
-// ==============================================
 
 void helix::ui::gcode_viewer_set_tool_colors(lv_obj_t* obj, const std::vector<uint32_t>& colors) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -335,9 +325,7 @@ bool helix::ui::gcode_viewer_apply_ams_tool_colors(lv_obj_t* obj) {
     return true;
 }
 
-// ==============================================
 // Print Progress / Ghost Layer Visualization
-// ==============================================
 
 void helix::ui::gcode_viewer_set_print_progress(lv_obj_t* obj, int current_layer) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -504,9 +492,7 @@ int helix::ui::gcode_viewer_get_max_layer(lv_obj_t* obj) {
 #endif
 }
 
-// ==============================================
 // Parsed Data Access
-// ==============================================
 
 const helix::gcode::ParsedGCodeFile* helix::ui::gcode_viewer_get_parsed_file(lv_obj_t* obj) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -623,6 +609,15 @@ float helix::ui::gcode_viewer_get_load_progress(lv_obj_t* obj) {
     return st->streaming_controller_->get_index_progress();
 }
 
+/// The size a hidden viewer renders at: its own once laid out, else its
+/// parent's content box.
+static std::pair<int, int> hidden_build_size(lv_obj_t* obj) {
+    lv_obj_t* parent = lv_obj_get_parent(obj);
+    return helix::ui::preview_build_size(lv_obj_get_width(obj), lv_obj_get_height(obj),
+                                         parent ? lv_obj_get_content_width(parent) : 0,
+                                         parent ? lv_obj_get_content_height(parent) : 0);
+}
+
 bool helix::ui::gcode_viewer_pump_offscreen_2d(lv_obj_t* obj) {
     gcode_viewer_state_t* st = get_state(obj);
     if (!st) {
@@ -635,11 +630,7 @@ bool helix::ui::gcode_viewer_pump_offscreen_2d(lv_obj_t* obj) {
     if (!st->is_using_2d_mode()) {
         return false;
     }
-    lv_obj_t* parent = lv_obj_get_parent(obj);
-    const auto [w, h] =
-        helix::ui::preview_build_size(lv_obj_get_width(obj), lv_obj_get_height(obj),
-                                      parent ? lv_obj_get_content_width(parent) : 0,
-                                      parent ? lv_obj_get_content_height(parent) : 0);
+    const auto [w, h] = hidden_build_size(obj);
     if (w <= 0 || h <= 0) {
         // Nothing is laid out yet; the next tick will have real dimensions.
         return false;
@@ -655,9 +646,146 @@ bool helix::ui::gcode_viewer_pump_offscreen_2d(lv_obj_t* obj) {
     return st->layer_renderer_2d_->pump_offscreen_build(w, h);
 }
 
-// ==============================================
+#ifdef ENABLE_3D_RENDERER
+/// The hidden 3D half of gcode_viewer_pump_offscreen_progress().
+static bool pump_offscreen_progress_3d(gcode_viewer_state_t* st, lv_obj_t* obj) {
+    if (!st->renderer_ || !st->gcode_file) {
+        return false;
+    }
+    const auto [w, h] = hidden_build_size(obj);
+    if (w <= 0 || h <= 0) {
+        return st->renderer_->has_frame();
+    }
+    // A viewer never laid out has no viewport of its own yet: the FBO and the
+    // camera's aspect follow this size, as they would follow SIZE_CHANGED.
+    if (st->camera_->get_viewport_width() != w || st->camera_->get_viewport_height() != h) {
+        apply_3d_viewport(st, w, h);
+    }
+    // The layer the frame shows: print progress, or every layer when none is set.
+    const int layer = st->print_progress_layer_ >= 0 ? st->print_progress_layer_
+                                                     : st->renderer_->get_max_layer_index();
+    const uint32_t now = lv_tick_get();
+    if (helix::ui::should_post_hidden_3d(now, st->hidden_3d_post_ms_, layer,
+                                         st->hidden_3d_post_layer_, st->renderer_->has_frame())) {
+        st->hidden_3d_post_ms_ = now;
+        st->hidden_3d_post_layer_ = layer;
+        st->renderer_->set_print_progress_layer(st->print_progress_layer_);
+        gcode_viewer_refresh_content_offset(st, obj, w, h);
+        st->renderer_->request_frame(st->gcode_file, *st->camera_, w, h);
+    }
+    // GL that could not come up for this request: the viewer goes on in 2D.
+    // A failure the worker hits later is applied by
+    // gcode_viewer_apply_pending_fallback() on the next tick.
+    if (apply_gles_failure_fallback(st, obj, w, h)) {
+        return false;
+    }
+    return st->renderer_->has_frame();
+}
+#endif
+
+bool helix::ui::gcode_viewer_pump_offscreen_progress(lv_obj_t* obj) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st) {
+        return false;
+    }
+    if (!st->is_using_2d_mode()) {
+#ifdef ENABLE_3D_RENDERER
+        return pump_offscreen_progress_3d(st, obj);
+#else
+        return false;
+#endif
+    }
+    helix::ui::gcode_viewer_pump_offscreen_2d(obj);
+    if (!st->layer_renderer_2d_) {
+        return false;
+    }
+    auto& renderer = *st->layer_renderer_2d_;
+    // The layer the draw path would show: print progress, or every layer
+    // when no progress is set.
+    const int layer = st->print_progress_layer_ >= 0 ? st->print_progress_layer_
+                                                     : std::max(0, renderer.get_layer_count() - 1);
+    renderer.set_current_layer(layer);
+    gcode_viewer_refresh_content_offset(st, obj, lv_obj_get_width(obj), lv_obj_get_height(obj));
+    renderer.advance_cache();
+    return renderer.has_first_output();
+}
+
+bool helix::ui::gcode_viewer_draw_frame(lv_obj_t* obj, lv_layer_t* layer, const lv_area_t& dest) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st) {
+        return false;
+    }
+    if (st->is_using_2d_mode()) {
+        return st->layer_renderer_2d_ && st->layer_renderer_2d_->draw_frame_scaled(layer, dest);
+    }
+#ifdef ENABLE_3D_RENDERER
+    return st->renderer_ && st->gcode_file &&
+           st->renderer_->draw_frame_scaled(layer, dest, st->gcode_file->global_bounding_box);
+#else
+    return false;
+#endif
+}
+
+uint32_t helix::ui::gcode_viewer_frame_version(lv_obj_t* obj) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st) {
+        return 0;
+    }
+    if (st->is_using_2d_mode()) {
+        return st->layer_renderer_2d_ ? st->layer_renderer_2d_->frame_version() : 0;
+    }
+#ifdef ENABLE_3D_RENDERER
+    return st->renderer_ ? st->renderer_->frame_version() : 0;
+#else
+    return 0;
+#endif
+}
+
+bool helix::ui::gcode_viewer_has_first_frame(lv_obj_t* obj) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st) {
+        return false;
+    }
+    if (st->is_using_2d_mode()) {
+        return st->layer_renderer_2d_ && st->layer_renderer_2d_->has_first_output();
+    }
+#ifdef ENABLE_3D_RENDERER
+    return st->renderer_ && st->renderer_->has_frame();
+#else
+    return false;
+#endif
+}
+
+bool helix::ui::gcode_viewer_shares_frames(lv_obj_t* obj) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st) {
+        return false;
+    }
+    if (st->is_using_2d_mode()) {
+        return true;
+    }
+#ifdef ENABLE_3D_RENDERER
+    return helix::ui::frames_shareable(false, st->renderer_ && !st->renderer_->render_failed(),
+                                       st->constrained_device_);
+#else
+    return false;
+#endif
+}
+
+bool helix::ui::gcode_viewer_apply_pending_fallback(lv_obj_t* obj) {
+    gcode_viewer_state_t* st = get_state(obj);
+    if (!st || st->is_using_2d_mode()) {
+        return false;
+    }
+#ifdef ENABLE_3D_RENDERER
+    const auto [w, h] = hidden_build_size(obj);
+    return apply_gles_failure_fallback(st, obj, w, h);
+#else
+    return false;
+#endif
+}
+
 // Statistics
-// ==============================================
 
 const char* helix::ui::gcode_viewer_get_filename(lv_obj_t* obj) {
     gcode_viewer_state_t* st = get_state(obj);
@@ -745,6 +873,31 @@ uint64_t gcode_viewer_load_generation(lv_obj_t* viewer) {
 const helix::gcode::GCodeLayerRenderer* gcode_viewer_2d_renderer(lv_obj_t* viewer) {
     gcode_viewer_state_t* st = viewer ? get_state(viewer) : nullptr;
     return st ? st->layer_renderer_2d_.get() : nullptr;
+}
+
+void gcode_viewer_set_constrained_device(lv_obj_t* viewer, bool constrained) {
+    gcode_viewer_state_t* st = viewer ? get_state(viewer) : nullptr;
+    if (st) {
+        st->constrained_device_ = constrained;
+    }
+}
+
+std::pair<int, int> gcode_viewer_camera_viewport(lv_obj_t* viewer) {
+    gcode_viewer_state_t* st = viewer ? get_state(viewer) : nullptr;
+    if (!st || !st->camera_) {
+        return {0, 0};
+    }
+    return {st->camera_->get_viewport_width(), st->camera_->get_viewport_height()};
+}
+
+int gcode_viewer_hidden_3d_post_layer(lv_obj_t* viewer) {
+#ifdef ENABLE_3D_RENDERER
+    gcode_viewer_state_t* st = viewer ? get_state(viewer) : nullptr;
+    return st ? st->hidden_3d_post_layer_ : helix::ui::kNoHidden3dPost;
+#else
+    (void)viewer;
+    return helix::ui::kNoHidden3dPost;
+#endif
 }
 
 helix::gcode::GCodeGLESRenderer* gcode_viewer_3d_renderer(lv_obj_t* viewer) {

@@ -32,6 +32,7 @@
 #include "core/update_queue.h"
 #include "filament_sensor_manager.h"
 #include "printer_capabilities_state.h"
+#include "printer_discovery.h"
 #include "printer_manager_chips.h"
 #include "printer_state.h"
 #include "subject_debug_registry.h"
@@ -56,9 +57,7 @@ constexpr const char* kOwnedSubjectName = "pm_name_editing";
 
 } // namespace
 
-// =============================================================================
 // Destructor / Cleanup
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "PrinterManagerOverlay: destructor cleans up initialized subjects",
@@ -140,9 +139,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "PrinterManagerOverlay: destructor safe withou
     lv_obj_delete(sentinel);
 }
 
-// =============================================================================
 // Visibility / Lifecycle State
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "PrinterManagerOverlay: cleanup sets flag", "[printer_manager]") {
     PrinterManagerOverlay overlay;
@@ -194,9 +191,7 @@ TEST_CASE_METHOD(LVGLTestFixture,
     helix::ConfigTestAccess::active_printer_id(*cfg) = saved_active;
 }
 
-// =============================================================================
 // Name editing: a tap anywhere outside the input commits
-// =============================================================================
 
 TEST_CASE_METHOD(LVGLUITestFixture,
                  "PrinterManagerOverlay: a tap anywhere outside the name input ends the edit",
@@ -236,9 +231,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     destroy_printer_manager_overlay();
 }
 
-// =============================================================================
 // Capability chips
-// =============================================================================
 
 namespace {
 

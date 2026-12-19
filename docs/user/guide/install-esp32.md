@@ -2,7 +2,7 @@
 
 The BigTreeTech K-Touch is a small standalone touchscreen built around an ESP32-S3 chip. HelixScreen runs on it as firmware: the panel joins your WiFi and talks to your printer's Moonraker, like any other [remote screen](../INSTALL.md#remote-screen-setup-run-on-a-separate-device). Nothing is installed on the printer.
 
-> **Support status in 1.1: beta.** The K-Touch firmware is built with every 1.1 release, beta or stable, but it is the newest port: expect rough edges and missing features (see [What doesn't work yet](#what-doesnt-work-yet-on-the-k-touch)). Because it is a beta, a release whose firmware build fails ships without it; if a release has no K-Touch zip, use the one before or after it. The 1.0 releases have no K-Touch firmware. Flashing replaces BigTreeTech's stock firmware on the panel.
+> **Support status: beta.** The K-Touch firmware is built with every release since the 1.1 betas, but it is the newest port: expect rough edges and missing features (see [What doesn't work yet](#what-doesnt-work-yet-on-the-k-touch)). Because it is a beta, a release whose firmware build fails ships without it; if a release has no K-Touch zip, use the one before or after it. The 1.0 releases have no K-Touch firmware. Flashing replaces BigTreeTech's stock firmware on the panel.
 
 ## Getting started
 
@@ -17,6 +17,8 @@ To update later, flash again from the same page with **Erase device** left untic
 The rest of this page covers the same install from the easy installer or a terminal, first-boot setup, updating, recovery and other ESP32-S3 panels.
 
 ## With the easy installer
+
+> **Coming with HelixScreen 1.2:** the easy installer is not released yet. Until it is, use the [browser flasher](#getting-started) or a terminal.
 
 The [HelixScreen easy installer](https://helixscreen.org/installer/) is a desktop app (Windows, macOS, Linux) that can flash the K-Touch over USB, with no Python, esptool or browser needed. It installs the newest beta build. If your copy of the easy installer does not list the K-Touch, use the [browser flasher](#getting-started) instead.
 
@@ -63,10 +65,10 @@ If the write fails part way, run the same command again with `-b 115200`. Newer 
 
 ## First boot: WiFi and printer setup
 
-The K-Touch has no setup wizard. When it has no WiFi network saved, it creates its own WiFi hotspot and shows a **Set Up WiFi** message with the hotspot's name (`HelixScreen-` plus four characters, such as `HelixScreen-8CFC`) and a web address.
+The K-Touch has no setup wizard. When it has no WiFi network saved, it creates its own WiFi hotspot and shows a **Set Up WiFi** message with a QR code, the hotspot's name (`HelixScreen-` plus four characters, such as `HelixScreen-8CFC`) and a web address.
 
-1. On your phone or computer, join the `HelixScreen-XXXX` network. It has no password.
-2. Open the address shown on the panel (normally `http://192.168.4.1`). Many phones open the setup page on their own as soon as they join.
+1. Scan the QR code with your phone's camera to join the `HelixScreen-XXXX` network, or join it by hand from your phone or computer. It has no password.
+2. Most phones open the setup page on their own as soon as they join. If yours does not, scan the code again (it now opens the setup page) or open the address shown on the panel (normally `http://4.3.2.1`).
 3. Fill in the form:
    - **WiFi network:** pick your network from the list or type its name
    - **WiFi password**
@@ -90,9 +92,19 @@ This writes the new firmware and keeps your WiFi network and settings. Run it fr
 
 The factory-image command from [From a terminal](#from-a-terminal-esptool) also works for an update, but the panel forgets its WiFi network, so you go through the hotspot setup again. Your other settings are kept either way.
 
+### Moving from 1.1 to 1.2
+
+HelixScreen 1.2 lays out the K-Touch's memory differently: it adds a small recovery program that installs updates and puts the panel back together when an update goes wrong. The new layout can only be written over USB, so the first 1.2 install has to be one of the USB methods above. The `@flash_args` command keeps your WiFi network and settings; the factory image and the browser flasher with **Erase device** ticked forget the WiFi network, and the panel opens the WiFi setup screen on its next start.
+
 ## Recovery
 
-If the panel will not start, or keeps restarting, erase it completely and install fresh:
+From 1.2, when HelixScreen fails to start after an update, the panel starts its recovery program on its own. It shows **Recovery** at the top, downloads the last version that worked (or the newest release) over WiFi, installs it and restarts. Leave the panel on while it shows **Do not power off**; if the power goes off anyway, it starts over on the next power-on.
+
+When the recovery program has no WiFi network to download from, it shows a plain **WiFi setup** screen: join the `HelixScreen-XXXX` network from your phone; the setup page usually opens by itself, or open `http://4.3.2.1`. Pick your network, enter the password and tap **Join**. It also keeps trying your saved network every few minutes, so a router that was simply slow to start needs nothing from you.
+
+If an update cannot be downloaded after three tries, for example because the download server is unreachable, the panel goes back to the version it was running.
+
+If the panel will not start at all, or keeps restarting, erase it completely and install fresh:
 
 ```bash
 python3 -m esptool --chip esp32s3 -p PORT erase_flash
@@ -130,7 +142,7 @@ The K-Touch dims and sleeps on the same timers as other screens. Set them under 
 
 - The camera feed and QR code features
 - The 2D G-code view and the 3D bed mesh view
-- Chinese and Japanese (the panel has no room for their font)
+- Chinese, Japanese, Korean and Turkish (the panel has no room for them)
 - Sounds, screensavers, label printers, belt tuning, the timelapse viewer, and screen plugins (the ones listed under Settings > Plugins on other screens)
 - Updating over WiFi
 

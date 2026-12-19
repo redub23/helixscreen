@@ -80,7 +80,7 @@ class WizardWifiStep : public helix::wizard::Step {
         return "WiFi Screen";
     }
     bool should_skip(const helix::wizard::StepContext& ctx) const override {
-        return helix::is_android_platform() || ctx.is_subsequent_printer;
+        return helix::is_sandboxed_app_platform() || ctx.is_subsequent_printer;
     }
 
     WizardWifiStep();
@@ -259,9 +259,7 @@ class WizardWifiStep : public helix::wizard::Step {
     static const char* get_wifi_signal_icon(int signal_strength, bool is_secured);
 };
 
-// ============================================================================
 // Global Instance Access
-// ============================================================================
 
 /**
  * @brief Get the global WizardWifiStep instance

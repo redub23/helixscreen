@@ -33,8 +33,7 @@
       <bind_flag_if cond="filament_external_spool_mode eq 1 or ui_is_portrait eq 1" flag="hidden"/>
       <icon src="filament" size="sm" variant="primary"/>
       <text_small bind_text="filament_card_title"
-                  translation_tag="Multi-Filament" text_transform="uppercase" style_translate_y="2"
-                  style_text_color="#text"/>
+                  text_transform="uppercase" style_translate_y="2" style_text_color="#text"/>
     </lv_obj>
 
     <!-- Strip content row: holds the portrait graph button plus whichever of

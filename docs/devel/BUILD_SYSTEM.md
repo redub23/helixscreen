@@ -342,6 +342,11 @@ make deploy-pi-fg                 # Deploy and run in foreground (debug)
 make deploy-pi PI_HOST=192.168.1.50 PI_USER=pi
 ```
 
+A `PI_DEPLOY_DIR` other than the printer's install puts a second copy beside it. That copy
+leaves the printer's user config, the rolling settings backups, Moonraker's plugin link and the
+Moonraker service to the install
+the host's service starts: `docs/devel/HELIXCTL.md` § "Running a fully isolated second instance".
+
 **Using make targets for AD5M:**
 ```bash
 # Full cycle: remote build on thelio + deploy + run
@@ -927,7 +932,7 @@ Two makes in one tree take turns where they would collide, through exclusive flo
 | one per object directory (`build/obj`, `build/obj-asan`, `build/pi/obj`, ...) | the Phase 2 make that the Phase 1 re-exec of `all` (mk/rules.mk) or of `$(TEST_BIN)` (mk/tests.mk) starts; the re-execs of the goals that compile outside those (`moonraker-inspector`, `validate-xml-constants`, `validate-xml-attrs`, the `asan-app`/`tsan-app` builds); `clean` and `clean-tests`. A dual link (`pi-both`, `pi32-both`, `x86-both`) writes the fbdev build's binary, symbols and strip, so its Phase 2 also takes that build's object directory lock (`build/<platform>-fbdev/obj`), always after its own: two makes take the pair in one order |
 | one per binary (`build/bin/helix-tests`, `build/bin/helix-screen`, ...) | its link (`atomic-link`) |
 
-A run takes no lock. Every recipe that runs a test binary (the sweeps and their case selection, `t`, the tag targets, `suite-report`, `test-order-dependence`, the sanitizer runs, `cov-run`) runs a snapshot of it, a hard link beside it, `<bin dir>/.<name>.run-<pid namespace>_<shell pid>` (`scripts/bin-snapshot.sh`; a reflink copy where a hard link fails). It stays in the binary's directory because the binary finds its data root, `libhelix-bluetooth.so` and `moonraker-plugin/install.sh` from its own path (`/proc/self/exe`), so a snapshot anywhere else would see another layout. A link writes a new file and renames it into place, so the snapshot keeps the old binary whole: a relink in the middle of a sweep never hands its later shards a different binary, and no compile or link waits on a run. The run's shell drops its snapshot when it ends; the next snapshot, and `make clean-tests`, remove those of shells that no longer run, and any older than a day, judged by the owner's record `<bin dir>/.runs/<pid namespace>_<shell pid>/` since a hard link shares the binary's times. A test that starts the binary again (`/proc/self/exe`) starts the snapshot. The app runs (`test-ui-ci`, `test-ui-pytest`, `asan-app`, `tsan-app`, `make run`) use the binary directly, under its own name. `make run` builds through a sub-make (`make all`), which holds the lock for the build alone, and starts the app with the lock's descriptors (5-8) closed, so an app left open never holds up the next make, even when `make run` itself starts under a build that holds the lock.
+A run takes no lock. Every recipe that runs a test binary (the sweeps and their case selection, `t`, the tag targets, `suite-report`, `test-order-dependence`, the sanitizer runs, `cov-run`) runs a snapshot of it, a hard link beside it, `<bin dir>/.<name>.run-<pid namespace>_<shell pid>` (`scripts/bin-snapshot.sh`; a reflink copy where a hard link fails). It stays in the binary's directory because the binary finds its data root, `libhelix-bluetooth.so` and `moonraker-plugin/install.sh` from its own path (`/proc/self/exe`; for the data root, then the path it was started by, which still names a worktree whose `build/` is a symlink), so a snapshot anywhere else would see another layout. A link writes a new file and renames it into place, so the snapshot keeps the old binary whole: a relink in the middle of a sweep never hands its later shards a different binary, and no compile or link waits on a run. The run's shell drops its snapshot when it ends; the next snapshot, and `make clean-tests`, remove those of shells that no longer run, and any older than a day, judged by the owner's record `<bin dir>/.runs/<pid namespace>_<shell pid>/` since a hard link shares the binary's times. A test that starts the binary again (`/proc/self/exe`) starts the snapshot. The app runs (`test-ui-ci`, `test-ui-pytest`, `asan-app`, `tsan-app`, `make run`) use the binary directly, under its own name. `make run` builds through a sub-make (`make all`), which holds the lock for the build alone, and starts the app with the lock's descriptors (5-8) closed, so an app left open never holds up the next make, even when `make run` itself starts under a build that holds the lock.
 
 `make all t` builds `all` under the lock, and its Phase 2 builds `all` alone; `t` runs in the outer make after the lock is gone. `make land-gate`'s lanes overlap as before: the app lane and the C++ lane already build one after the other, and the runs take no lock.
 
@@ -1228,6 +1233,9 @@ YAML instead:
   commit with the fix: `make translations && git add ui_xml/translations && git commit`. A
   rebase or cherry-pick that kept one side's packs fails it at the next push the
   same way.
+- The compact translation packs (`ui_xml/translations/*.hxtr`) are not committed: `make`
+  writes them from the XML, and packages carry them in place of the XML
+  (`docs/devel/TRANSLATION_SYSTEM.md` § "Compact packs").
 - `qc_cjk_fonts` fails a CJK bake that lacks a glyph the strings use: `make
   regen-text-fonts`, then commit `assets/fonts/cjk/`. A merge commit passes it with a
   warning, since the bake takes minutes; the push to main, `make land-gate` and CI fail
@@ -2089,7 +2097,8 @@ Usually invoked after editing icons/images. See **[Font Generation](#font-genera
 | `make validate-fonts` | Verify every codepoint is present in the compiled fonts |
 | `make regen-images` | Regenerate pre-rendered splash images (all sizes) |
 | `make gen-printer-images` | Pre-render printer DB images |
-| `make translations` | Regenerate translation tables from YAML |
+| `make translations` | Regenerate translation tables from YAML, then the compact packs |
+| `make translation-packs` | Write `ui_xml/translations/*.hxtr` from the per-locale XML (a prerequisite of every goal that runs or ships the app) |
 | `make translation-coverage` | Show per-language translation coverage |
 
 ### Cross-compile, deploy & remote build
@@ -2219,14 +2228,14 @@ make compile_commands_full
 
 The project uses git submodules for external dependencies:
 
-- `lvgl` - LVGL 9.5 graphics library (with automatic patches)
+- `lvgl` - LVGL 9.6.1 graphics library (with automatic patches)
 - `libhv` - HTTP/WebSocket client library (auto-built)
 - `spdlog` - Logging library
 - `wpa_supplicant` - WiFi control (Linux only, auto-built)
 
 Additionally, `lib/helix-xml/` is the XML engine — a permanent MIT fork taken from LVGL at `a15dcbeb5` (`v9.4.0-358`), the last commit before v9.5 removed XML from core. It is a submodule, but **ours**: [prestonbrown/helix-xml](https://github.com/prestonbrown/helix-xml). That makes its workflow the opposite of every other submodule here — edit the files directly, commit and push inside `lib/helix-xml/`, then commit the bumped pointer in this repo. It gets no `patches/*.patch` entry, and it is excluded from clang-format. See `HELIX_XML_FORK.md`.
 
-Being its own repo, it also carries its own tests and its own CI. `lib/helix-xml/tests/` is a standalone CMake + Unity suite that builds the engine against a pinned upstream LVGL v9.5.0 rather than our patched `lib/lvgl`; run it with `make test-xml` (`make test` does not build it), and see **[TESTING.md](TESTING.md)** § "helix-xml Engine Tests". `.github/workflows/ci.yml` *inside* the submodule covers a gcc + clang matrix, ASAN/UBSAN, and a conf-guards job. That CI judges every helix-xml commit before this repo pins it, so this repo's quality sweep does not rerun the suite; run `make test-xml` by hand when you change the engine and want the answer before you push it.
+Being its own repo, it also carries its own tests and its own CI. `lib/helix-xml/tests/` is a standalone CMake + Unity suite that builds the engine against a pinned upstream LVGL v9.6.0 rather than our patched `lib/lvgl`; run it with `make test-xml` (`make test` does not build it), and see **[TESTING.md](TESTING.md)** § "helix-xml Engine Tests". `.github/workflows/ci.yml` *inside* the submodule covers a gcc + clang matrix, ASAN/UBSAN, and a conf-guards job. That CI judges every helix-xml commit before this repo pins it, so this repo's quality sweep does not rerun the suite; run `make test-xml` by hand when you change the engine and want the answer before you push it.
 
 **Automatic handling**: Submodule dependencies are built automatically when missing. Patches are applied automatically before builds. Never commit changes directly to submodules - always create patches instead.
 
@@ -2456,14 +2465,16 @@ target's tiers silently fails to register on that target, and the token falls ba
 down the ladder. If you add a font token for a large tier, check it against the
 tier list of the smallest device that will run it.
 
-`FONTS_XXLARGE` additionally carries six faces above the authored ladder —
-`noto_sans_48/64`, `noto_sans_bold_48/64`, `noto_sans_light_32/40` — which exist only
+`FONTS_XXLARGE` additionally carries eight faces above the authored ladder —
+`noto_sans_36/48/64`, `noto_sans_bold_36/48/64`, `noto_sans_light_32/40` — which exist only
 for the high-DPI UI scale factor to step into on phone-class panels. No printer target
-declares the `xxlarge` tier, so none of them links these (~11MB of `.rodata`). Android
-does not build through this Makefile at all: `android/app/jni/CMakeLists.txt` globs
-`assets/fonts/*.c` wholesale, so every face including these six is linked, and its
+declares the `xxlarge` tier, so none of them links these (~11MB of `.rodata`). The
+Android and iOS apps do not build through this Makefile at all: their shared
+`cmake/helix_app.cmake` globs `assets/fonts/*.c` wholesale, so every face including these six is linked, and its
 `target_compile_definitions` declares `HELIX_MAX_FONT_TIER=6` to match, and
 `HELIX_HAS_HIDPI_FONTS` keeps its default of 1 from `include/helix_features.h`.
+
+The iOS app's build, bundle layout and signing are in [IOS.md](IOS.md).
 
 ### Feature gates
 
@@ -2478,12 +2489,13 @@ does not build through this Makefile at all: `android/app/jni/CMakeLists.txt` gl
 | `HELIX_BACKLIGHT_FLOOR_PERCENT` | 0 | Lowest visible raw backlight level, percent of the raw range. 20 on `k2`, applied only by the sysfs and Sonic Pad CLI backends (the sysfs panel on community K2 firmware renders lower levels as off, #1709); the Allwinner `/dev/disp` backend ignores it. `/display/backlight_floor_percent` in settings.json overrides it on every backend |
 
 The `HELIX_HAS_*` compile-out gates (label printing, the vendor filament systems, the G-code
-viewer, the 3D bed mesh, plugins, timelapse viewing, Belt Tension, the Toolhead widget, the
+viewer, the 3D bed mesh, plugins, timelapse viewing, Belt Balance, the Toolhead widget, the
 image tagger, the hi-DPI font rungs, CJK) take their defaults from `include/helix_features.h`,
 one `#ifndef` block each. `lvgl_pch.h` brings that header into every C++ source in all three
 builds, so a gate a build does not pass keeps its default instead of reading as 0 in `#if`.
 The Makefile reads the defaults from it into make variables, `mk/cross.mk` turns gates off per
-platform, and the Android and firmware CMakeLists list only what they change.
+platform, and the app (`cmake/helix_app.cmake` plus each app's own CMakeLists) and firmware
+CMake files list only what they change.
 `scripts/check_feature_gates.py` (`qc_feature_gates`) keeps the header the one place a default
 lives. Presence flags the build sets by probing the host (`HELIX_HAS_SOUND`, `HELIX_HAS_ALSA`,
 `HELIX_HAS_SYSTEMD`, ...) are tested with `#ifdef` and are never passed as `=0`.

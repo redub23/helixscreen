@@ -11,6 +11,7 @@
 #include "../fake_moonraker_client.h"
 #include "../lvgl_test_fixture.h"
 #include "../test_helpers/filament_accounting_cases.h"
+#include "../test_helpers/gcode_error_router_test_access.h"
 #include "../test_helpers/happy_hare_test_fixtures.h"
 #include "../test_helpers/mock_printer.h"
 #include "../ui_test_utils.h"
@@ -22,7 +23,9 @@
 #include "config.h"
 #include "core/update_queue.h"
 #include "error_classify.h"
+#include "fault_surface_correlation.h"
 #include "filament_mapper.h"
+#include "gcode_error_router.h"
 #include "hh_defaults.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
@@ -32,6 +35,7 @@
 #include "preflight_validator.h"
 #include "printer_state.h"
 #include "recovery_modal_presenter.h"
+#include "rpc_error_correlation.h"
 #include "spoolman_types.h"
 #include "test_helpers/backend_user_edit.h"
 #include "test_helpers/config_test_access.h"
@@ -468,6 +472,43 @@ TEST_CASE("Happy Hare pause_locked marks the slot and path, and cancel clears th
     CHECK(hh.infer_error_segment() == PathSegment::NONE);
 }
 
+// A Happy Hare notice the router shows, and the error toasts among them: the
+// notice draws as a warning, while any other `!!` line stays a "Klipper Error".
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "Happy Hare's notices toast as warnings, other !! lines as errors",
+                 "[ams][happy_hare][gcode_error]") {
+    helix::test::RegisteredBackend<AmsBackendHappyHareTestHelper> hh_reg;
+    hh_reg->initialize_test_gates(4);
+    helix::ui::RecoveryModalPresenter presenter(nullptr);
+    helix::GcodeErrorRouter router(nullptr, nullptr, presenter);
+    std::vector<helix::ui::NotificationEvent> seen;
+    helix::ui::set_test_notification_event_hook(
+        [&seen](const helix::ui::NotificationEvent& e) { seen.push_back(e); });
+
+    const auto show = [&](const std::string& line) {
+        seen.clear();
+        helix::fault_surface_correlation::clear_for_test();
+        helix::rpc_error_correlation::clear_for_test();
+        GcodeErrorRouterTestAccess::process_line(router, line);
+        helix::ui::UpdateQueue::instance().drain();
+        process_lvgl(400);
+        helix::ui::UpdateQueue::instance().drain();
+    };
+
+    show("!! Alert: Automatically heating extruder to gatemap temp (230C)");
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].severity == ToastSeverity::WARNING);
+    CHECK(seen[0].message.find("Automatically heating extruder") != std::string::npos);
+
+    // A macro's own `!! Warning:` is no Happy Hare notice.
+    show("!! Warning: probe offset out of range");
+    REQUIRE(seen.size() == 1);
+    CHECK(seen[0].severity == ToastSeverity::ERROR);
+    CHECK(seen[0].title == "Klipper Error");
+
+    helix::ui::set_test_notification_event_hook(nullptr);
+}
+
 TEST_CASE("Happy Hare claims its own error notice prompt as a duplicate of the fault",
           "[ams][happy_hare][error-center][1323]") {
     helix::test::RegisteredBackend<AmsBackendHappyHareTestHelper> hh_reg;
@@ -635,6 +676,36 @@ TEST_CASE_METHOD(HhFourGatesWithClient,
     CHECK(HappyHareTestAccess::config_defaults(helper).gear_from_buffer_speed ==
           Catch::Approx(175.0f));
     CHECK(HappyHareTestAccess::config_defaults(helper).loaded);
+}
+
+TEST_CASE_METHOD(HhFourGatesWithClient,
+                 "Happy Hare connect asks for the save variables and reads the default tool map",
+                 "[ams][happy_hare][config][tool_map]") {
+    HappyHareTestAccess::on_started(helper);
+    REQUIRE(client.rpc_count(kObjectsQuery) == 1);
+
+    // The bowden lengths live in save_variables, which the printer only sends
+    // when asked for.
+    const auto& asked = client.rpc_calls.back().params["objects"];
+    REQUIRE(asked.contains("save_variables"));
+    CHECK(asked["save_variables"] == nlohmann::json::array({"variables"}));
+
+    REQUIRE(client.reply_to_last(
+        kObjectsQuery,
+        nlohmann::json{
+            {"result",
+             {{"status",
+               {{"configfile",
+                 {{"settings",
+                   {{"mmu", {{"tool_to_gate_map", "3,2,1,0"}, {"endless_spool_groups", "4,4,9,9"}}},
+                    {"mmu_machine", {{"selector_type", "VirtualSelector"}}}}}}}}}}}}));
+    helix::ui::UpdateQueue::instance().drain();
+
+    // Reset to defaults goes back to what Happy Hare's config says.
+    const auto defaults = helper.tool_map_defaults();
+    REQUIRE(defaults);
+    CHECK(defaults->tool_to_slot == std::vector<int>{3, 2, 1, 0});
+    CHECK(defaults->endless_spool == std::vector<int>{0, 0, 2, 2});
 }
 
 TEST_CASE_METHOD(HappyHareGoldenFixture, "Happy Hare golden status sequence",
@@ -1315,4 +1386,59 @@ TEST_CASE_METHOD(HhHelperWithClient,
     CHECK(info.version == "3.42");
     REQUIRE(info.units.size() == 1);
     CHECK(info.units[0].hub_sensor_triggered);
+}
+
+TEST_CASE_METHOD(HhFourGates,
+                 "Happy Hare's unit exit sensor reads filament from the moment it homes there",
+                 "[ams][happy_hare][hub_sensor]") {
+    const auto hub = [&](int filament_pos) {
+        helper.test_parse_mmu_state({{"gate", 1}, {"filament_pos", filament_pos}});
+        return helper.get_system_info().units[0].hub_sensor_triggered;
+    };
+    CHECK_FALSE(hub(0)); // still at the spool
+    CHECK(hub(1));       // homed at the gate's exit
+    CHECK(hub(2));
+    CHECK(hub(3));
+    CHECK(hub(10)); // loaded to the nozzle
+}
+
+TEST_CASE_METHOD(HhFourGates, "Happy Hare reports what its buffer's feedback says it is doing",
+                 "[ams][happy_hare][buffer_feedback]") {
+    const auto feedback = [&](const char* state) {
+        helper.test_parse_mmu_state({{"sync_feedback_state", state}});
+        return helper.get_system_info().buffer_feedback;
+    };
+    CHECK(feedback("compressed") == helix::BufferFeedback::Compressed);
+    CHECK(feedback("tension") == helix::BufferFeedback::Expanded);
+    CHECK(feedback("neutral") == helix::BufferFeedback::Neutral);
+    CHECK(feedback("disabled") == helix::BufferFeedback::Off);
+    CHECK(feedback("") == helix::BufferFeedback::None);
+}
+
+TEST_CASE_METHOD(HhFourGates,
+                 "Happy Hare frames that carry only a path sensor or only the totals reach the UI",
+                 "[ams][happy_hare][state_events]") {
+    helper.test_parse_mmu_state({{"gate", 0}, {"filament_pos", 3}});
+    auto state_events = std::make_shared<int>(0);
+    helper.set_event_callback([state_events](const std::string& name, const std::string&) {
+        *state_events += name == helix::AmsBackend::EVENT_STATE_CHANGED ? 1 : 0;
+    });
+
+    SECTION("a path sensor's own object") {
+        feed_params(helper, {{"filament_switch_sensor mmu_shared_exit",
+                              {{"filament_detected", true}, {"enabled", true}}}});
+        CHECK(*state_events == 1);
+    }
+    SECTION("the statistics in save_variables, once, and not again for the same totals") {
+        const nlohmann::json totals = {
+            {"save_variables", {{"variables", {{"mmu_statistics_swaps", {{"total_swaps", 12}}}}}}}};
+        feed_params(helper, totals);
+        CHECK(*state_events == 1);
+        feed_params(helper, totals);
+        CHECK(*state_events == 1);
+    }
+    SECTION("a frame of something else does not") {
+        feed_params(helper, {{"toolhead", {{"position", {1, 2, 3, 4}}}}});
+        CHECK(*state_events == 0);
+    }
 }

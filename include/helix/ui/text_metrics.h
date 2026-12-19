@@ -55,6 +55,13 @@ constexpr bool fits_beside(int32_t room, int32_t reserved, int32_t wide) {
 }
 
 /**
+ * @brief The gap a flex line keeps between two of its items: its column padding,
+ *        and never less than #space_xs, so two texts placed beside each other
+ *        cannot touch where the line sets no gap of its own.
+ */
+int32_t gap_beside(lv_obj_t* line);
+
+/**
  * @brief Widen a closed dropdown so its button text and arrow both fit.
  *
  * lv_dropdown reports no content width, so width="content" falls back to the
@@ -72,5 +79,15 @@ void fit_dropdown_to_text(lv_obj_t* dropdown);
  * @p reserved is the width of anything else on the line, which the text cannot use.
  */
 void show_label_that_fits(lv_obj_t* full, lv_obj_t* fallback, int32_t reserved = 0);
+
+/**
+ * @brief @p full when it fits @p label's box in the label's own font, else @p fallback.
+ *
+ * For a bounded label with one line ("Load Gate 0" or "Gate 0") where an
+ * ellipsis would cut the part that matters. A label not laid out yet has no
+ * room, so it gets @p fallback until its size is known; call it again when the
+ * label resizes or the text changes.
+ */
+[[nodiscard]] const char* text_that_fits(lv_obj_t* label, const char* full, const char* fallback);
 
 } // namespace helix::ui

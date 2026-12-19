@@ -37,6 +37,7 @@ enum class StepKind : uint8_t {
     ToolOffsets,           ///< offsets between tools
     VerticalArtifact,      ///< stepper resonance compensation for fine vertical lines
     PressureAdvanceTuning, ///< pressure advance tuned by eye on a test print
+    FirstLayerCoach,       ///< Z offset tuned by eye and touch on a test print
     VibrationCheck,        ///< the print speeds that shake the printer
     TipForming,            ///< the filament system's tip forming, tuned by eye
 };
@@ -110,7 +111,9 @@ struct CatalogInputs {
     bool supports_ripple_check = false;
     /// The filament system forms tips on unloads that the screen can tune.
     bool has_tip_forming_tuning = false;
-    /// The firmware applies each head's own Z offset at pickup.
+    /// The firmware applies each head's own Z offset at pickup. Hides the Z
+    /// offset step only with the firmware_managed strategy, whose result is an
+    /// absolute SET_GCODE_OFFSET (PrinterProfileState::z_offset_cal_refused()).
     bool z_offset_reapplied_per_head = false;
     /// The tool offset calibration also sets the reference tool's Z.
     bool hide_manual_z_calibration = false;
@@ -136,7 +139,7 @@ struct CatalogInputs {
 /// How many firmware routines calibration_routines.h knows.
 inline constexpr size_t kRoutineCount = 5;
 /// How many steps the catalog knows: the firmware routines, then its own.
-inline constexpr size_t kStepCount = kRoutineCount + 12;
+inline constexpr size_t kStepCount = kRoutineCount + 13;
 /// Every step id the catalog knows, in run order, whatever the printer has.
 [[nodiscard]] const std::array<const char*, kStepCount>& all_step_ids();
 /// The untranslated English name of the step @p id, or nullptr for an unknown id.
@@ -184,6 +187,12 @@ inline constexpr int kPaTowerJudgeMinutes = 2;
 /// The linear K tower: @p print_seconds of printing (pa::estimate_print_seconds()
 /// for its parameters) plus heating, homing and judging.
 [[nodiscard]] TimeEstimate linear_pa_tower_estimate(int print_seconds);
+
+/// Judging the First-Layer Coach's strips, one at a time, by touch.
+inline constexpr int kCoachJudgeMinutes = 3;
+/// The First-Layer Coach: heating and homing on its own, then @p print_seconds
+/// (coach::estimate_print_seconds()) the user watches, and the judging.
+[[nodiscard]] TimeEstimate first_layer_coach_estimate(int print_seconds);
 
 /// Material temperatures the Heaters step tunes at (PLA).
 inline constexpr int kRunNozzleTempC = 210;

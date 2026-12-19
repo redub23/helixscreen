@@ -35,9 +35,7 @@ static void cleanup_dir(const std::string& path) {
     std::filesystem::remove_all(path, ec);
 }
 
-// ============================================================================
 // get_helix_cache_dir() Tests
-// ============================================================================
 
 TEST_CASE("get_helix_cache_dir HELIX_CACHE_DIR override", "[cache]") {
     helix::ScopedEnv guard("HELIX_CACHE_DIR");
@@ -125,9 +123,7 @@ TEST_CASE("get_helix_cache_dir different subdirs get different paths", "[cache]"
     cleanup_dir(dir_b);
 }
 
-// ============================================================================
 // peek_helix_cache_dir() — resolution without materialization
-// ============================================================================
 //
 // The cascade must not answer "where does the cache go?" by calling ensure_dir()
 // and reading success as the verdict: asking the question would create the
@@ -230,9 +226,7 @@ TEST_CASE("a candidate under an unwritable parent is skipped, not created", "[ca
     cleanup_dir(got);
 }
 
-// ============================================================================
 // Stale-cache reclamation
-// ============================================================================
 
 #include "../test_helpers/helix_cache_dir_test_access.h"
 
@@ -343,15 +337,13 @@ TEST_CASE("the sweep reclaims NOTHING on a host build", "[cache]") {
     cleanup_dir(root);
 }
 
-// ---------------------------------------------------------------------------
 // select_stale_paths() — the gate's decision over candidate shapes a host build
 // never produces. The public sweep can only demonstrate the desktop case here.
-// ---------------------------------------------------------------------------
 
 #include "system/helix_cache_dir_internal.h"
 
-using helix::cache_internal::CacheCandidate;
-using helix::cache_internal::select_stale_paths;
+using helix::cache::detail::CacheCandidate;
+using helix::cache::detail::select_stale_paths;
 
 namespace {
 /// Every path is usable — the common case on a device.
@@ -428,13 +420,11 @@ TEST_CASE("select_stale_paths returns nothing when no rung is usable", "[cache]"
     CHECK(select_stale_paths(device_shape(), none_viable).empty());
 }
 
-// ---------------------------------------------------------------------------
 // migrate_state_root() — the state-root rename over a real temp tree. Which
 // roots a platform uses is a platform question; this is the filesystem half,
 // so any two paths drive it.
-// ---------------------------------------------------------------------------
 
-using helix::cache_internal::migrate_state_root;
+using helix::cache::detail::migrate_state_root;
 
 namespace {
 /// <root>/<sub>/marker, so a move has real content to carry.
@@ -514,11 +504,9 @@ TEST_CASE("migrate_state_root drops empty legacy scaffolding", "[cache]") {
     cleanup_dir(root);
 }
 
-// ---------------------------------------------------------------------------
 // migrate_state_identity() - the telemetry identity follows a state root move
-// ---------------------------------------------------------------------------
 
-using helix::cache_internal::migrate_state_identity;
+using helix::cache::detail::migrate_state_identity;
 
 namespace {
 void write_identity(const std::string& root, const std::string& uuid) {
@@ -576,16 +564,14 @@ TEST_CASE("migrate_state_identity does nothing without a legacy identity", "[cac
     cleanup_dir(root);
 }
 
-// ---------------------------------------------------------------------------
 // board_cache_candidates() - the platform rung is a per-board table
-// ---------------------------------------------------------------------------
 
 #include "board_identity.h"
 #include "platform_info.h"
 
 using helix::FlashForgeModTree;
 using helix::board::Board;
-using helix::cache_internal::board_cache_candidates;
+using helix::cache::detail::board_cache_candidates;
 
 namespace {
 /// The paths of @p rungs, in order, after checking each is a labelled platform rung.
@@ -657,7 +643,7 @@ TEST_CASE("the Forge-X state root is a known state root", "[cache]") {
 }
 
 TEST_CASE("only a Forge-X tree moves its identity off the Z-Mod state root", "[cache][2092]") {
-    using helix::cache_internal::state_identity_migration;
+    using helix::cache::detail::state_identity_migration;
     using P = std::optional<std::pair<std::string, std::string>>;
     const P forgex{{"/srv/helixscreen-state", "/opt/config/mod_data/helixscreen-state"}};
 
@@ -675,7 +661,7 @@ TEST_CASE("only a Forge-X tree moves its identity off the Z-Mod state root", "[c
 
 TEST_CASE("state_root_candidates puts the board's state roots before the host fallbacks",
           "[cache][2085]") {
-    using helix::cache_internal::state_root_candidates;
+    using helix::cache::detail::state_root_candidates;
     using V = std::vector<std::string>;
 
     // The telemetry identity resolves here; the board's root is the one beside

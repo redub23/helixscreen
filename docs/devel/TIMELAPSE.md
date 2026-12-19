@@ -52,9 +52,11 @@ The `timelapse_owner` subject (`TimelapseOwner`: 0 none, 1 plugin, 2 firmware) c
 | 1. Check webcam | `api->get_webcam_list()` -- abort if none found |
 | 2. Check plugin | `api->get_timelapse_settings()` -- skip to done if already responding |
 | 3. SSH instructions | Show git clone + make install commands; user taps "Check Again" |
-| 4. Configure Moonraker | Download `moonraker.conf`, check/append `[timelapse]` + `[update_manager timelapse]` sections, upload |
+| 4. Configure Moonraker | Download `moonraker.conf`, check/append `[timelapse]` + `[update_manager timelapse]` sections, upload. `[timelapse]` pins `snapshoturl` when the webcam's snapshot URL is relative and only a frontend port serves it (below) |
 | 5. Restart Moonraker | `api->restart_moonraker()` with 20 s disconnect suppression |
 | 6. Verify | Re-query `get_timelapse_settings()` after 8s delay, update capability state on success |
+
+**Snapshot URL.** The plugin fetches frames on the Moonraker host with wget and turns a relative `snapshot_url` into `http://localhost<path>`, port 80. A browser resolves the same path against the frontend's origin, so on a printer whose Fluidd or Mainsail sits on another port (4408, 4409) the camera shows in the browser while every frame fails. When Moonraker runs on this host, `helix::timelapse_snapshot_pin()` (`include/timelapse_local_installer.h`) probes the first webcam's relative URL on port 80 and then on `kTimelapseFrontendPorts`, and the wizard writes the first that serves an image as `snapshoturl`. The webcam entry stays relative, which keeps it right for browsers and for other hosts. The K2 installer pins the same URL into an existing `[timelapse]` section that has none (`_pin_timelapse_snapshot_url` in `scripts/lib/installer/camera.sh`), and uninstall takes it out.
 
 Key patterns:
 - **Alive guard**: `std::shared_ptr<bool>` captures prevent callbacks from touching destroyed overlay
@@ -245,7 +247,7 @@ also answers `player_backend_available()` and `probe_video()`:
 | Backend | Builds | Decodes with |
 |---|---|---|
 | `FfmpegFrameSource` (`src/print/timelapse_frame_source_ffmpeg.cpp`) | every Makefile build | an `ffmpeg` child, stdout on a pipe; available when ffmpeg is on PATH |
-| MediaCodec (`src/print/timelapse_frame_source_android.cpp`) | Android (`android/app/jni/CMakeLists.txt` filters the ffmpeg file out) | NDK `AMediaExtractor` + hardware `AMediaCodec` into an `AImageReader` (YUV_420_888), converted by `YuvConverter` (`include/timelapse_yuv.h`, lib/libyuv); available when the device has an H.264 decoder |
+| MediaCodec (`src/print/timelapse_frame_source_android.cpp`) | Android (`cmake/helix_app.cmake` filters the ffmpeg file out of every app build) | NDK `AMediaExtractor` + hardware `AMediaCodec` into an `AImageReader` (YUV_420_888), converted by `YuvConverter` (`include/timelapse_yuv.h`, lib/libyuv); available when the device has an H.264 decoder |
 
 The rest of this section describes the ffmpeg backend; the MediaCodec one is under
 "Android" below.
@@ -326,7 +328,15 @@ MediaCodec backend decodes the local copy (`AMediaExtractor_setDataSourceFd`):
   without output, counted only over time spent inside `next_frame()` (`StallWatch`), so a
   pause of any length resumes where it stopped.
 
-The phone URL comes from `phone_video_url()` (`src/print/timelapse_thumbnailer.cpp#phone_video_url`): `<http base>/server/files/timelapse/<file>`, percent-encoded. A loopback base (Moonraker reached as `localhost`) has its host swapped for the screen's LAN IPv4; with no LAN address the URL is empty and the tap falls to the toast.
+The phone URL points at this screen, not at Moonraker: a phone Moonraker does not trust gets a 401 from Moonraker's own file URL, and Moonraker has no credential a QR code could carry (its one-shot tokens last 5 s and are bound to the requester's IP). `TimelapseVideosOverlay::phone_share_url()` starts a `LanVideoShare` (`include/timelapse_stream_server.h`): the stream server bound to the screen's LAN IPv4, reading the file by range with the screen's own credentials.
+
+- **Who may fetch:** anyone on the LAN holding the URL; its path is a 128-bit random token, shown only on screen.
+- **What it serves:** that one file, GET or HEAD, by range. No CORS headers.
+- **DNS rebinding:** a Host other than the exact `<LAN IP>:<port>` gets a 403.
+- **Limits:** the stream server's request-head size and deadline, 4 connections at once.
+- **Lifetime:** it stops listening after 10 minutes with no connection open, when another video is offered, or when the overlay goes.
+
+With no LAN address, or a share that cannot bind, the URL falls back to Moonraker's own from `phone_video_url()` (`src/print/timelapse_thumbnailer.cpp#phone_video_url`): `<http base>/server/files/timelapse/<file>`, percent-encoded, a loopback base swapped for the screen's LAN IPv4. With neither, the tap falls to the toast.
 
 **Thread safety:**
 - All subject updates via `helix::ui::queue_update()`

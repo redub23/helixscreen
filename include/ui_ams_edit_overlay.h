@@ -19,6 +19,7 @@
 #include "lane_spool_history.h"
 #include "overlay_base.h"
 #include "spool_assign.h"
+#include "spool_source.h"
 #include "spoolman_slot_saver.h"
 #include "spoolman_types.h"
 #include "subject_managed_panel.h"
@@ -93,6 +94,22 @@ class AmsEditOverlay : public OverlayBase {
 
     using CompletionCallback = std::function<void(const EditResult& result)>;
 
+    /// The slot index of a spool no lane holds, such as a dryer place (show_for_target()).
+    static constexpr int kSpoolTargetSlot = -3;
+
+    /// A spool the editor edits that no lane holds: the name the editor gives it, what it
+    /// holds now, where a save goes, and what Undo puts back. The editor offers no Clear
+    /// for it, and choosing a spool another lane holds leaves that lane as it is. A target with
+    /// no commit holds nothing: a spool made in the editor goes to its source alone.
+    struct SpoolTarget {
+        std::string label;
+        std::function<SlotInfo()> read;
+        std::function<void(const SlotInfo&)> commit;
+        /// Puts the target back as it was before the last commit, which may have held
+        /// something a SlotInfo cannot say (a link to a lane).
+        std::function<void()> undo;
+    };
+
     // View states for the ams_edit_view subject
     static constexpr int kViewEditor = 0;
     // The page shown, the ams_edit_page subject.
@@ -138,7 +155,7 @@ class AmsEditOverlay : public OverlayBase {
     AmsEditOverlay(const AmsEditOverlay&) = delete;
     AmsEditOverlay& operator=(const AmsEditOverlay&) = delete;
 
-    // === OverlayBase interface ===
+    // OverlayBase interface
     void init_subjects() override;
     lv_obj_t* create(lv_obj_t* parent) override;
     const char* xml_component() const override {
@@ -177,7 +194,17 @@ class AmsEditOverlay : public OverlayBase {
                        IMoonrakerAPI* api, CompletionCallback on_complete,
                        bool open_on_picker = false);
 
-    // === Pure selection decisions (exposed for tests) ===
+    /// Open the editor on @p target (see SpoolTarget); a save commits through it.
+    /// @p open_on_add_form opens the Not Listed? Add New Spool form instead of the spool page.
+    bool show_for_target(lv_obj_t* parent, SpoolTarget target, IMoonrakerAPI* api,
+                         bool open_on_picker = false, bool open_on_add_form = false);
+
+    /// The open target's name, or empty when the editor edits a lane.
+    [[nodiscard]] const std::string& target_label() const {
+        return target_.label;
+    }
+
+    // Pure selection decisions (exposed for tests)
 
     /// Split a slot's material/brand/product into the selection. Unknown
     /// values pass through verbatim (they show as their own selected option).
@@ -225,8 +252,14 @@ class AmsEditOverlay : public OverlayBase {
     static std::string temps_line(int nozzle_min, int nozzle_max, int bed_temp);
 
   private:
-    // === State ===
+    // State
     int slot_index_ = -1;
+    /// The spool show_for_target() opened; empty while the editor edits a lane.
+    SpoolTarget target_;
+    /// Whether choosing a spool another lane holds moves it here, clearing that lane.
+    [[nodiscard]] bool takes_spools_from_lanes() const {
+        return slot_index_ != kSpoolTargetSlot;
+    }
     SlotInfo original_info_; ///< Original info for dirty comparison
     SlotInfo working_info_;  ///< Working copy being edited
 
@@ -268,7 +301,7 @@ class AmsEditOverlay : public OverlayBase {
         spool_assign::SpoolQuery query;
         std::string filter;
         size_t spool_count = 0;
-        std::set<int> in_use; ///< spools other lanes link: their rows offer no Use
+        std::set<int> in_use; ///< spool_assign::spool_key()s other lanes link: no Use on their rows
         bool operator==(const ListedQuery& o) const;
     };
     /// The spools other lanes link, which this lane cannot take.
@@ -330,7 +363,7 @@ class AmsEditOverlay : public OverlayBase {
     /// do_spoolman_save's success path.
     bool logistics_pending_ = false;
 
-    // === Color row and color page ===
+    // Color row and color page
     /// The color the editor shows: the pending pick, else the slot's.
     uint32_t pending_color() const;
     /// Push the color page (ColorPickerPage) editing the draft color live.
@@ -338,6 +371,12 @@ class AmsEditOverlay : public OverlayBase {
     /// Stage @p rgb as the draft color (a recent chip, a page pick).
     void apply_color(uint32_t rgb);
     void handle_recent_color(int index);
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    /// Stage the lane's measured color as the draft's.
+    void use_measured_color();
+    /// Show @p info's TD-1 scan on the Measured row, or hide the row.
+    void update_measured_row(const SlotInfo& info);
+#endif
     /// Publish the color line and row: name, current swatch, recents.
     void update_color_row();
     std::vector<uint32_t> color_row_;
@@ -354,7 +393,7 @@ class AmsEditOverlay : public OverlayBase {
     /// Recent chips the row has room for beside what the draft shows.
     size_t recent_room() const;
 
-    // === Multi-color draft ===
+    // Multi-color draft
     // The draft's colors: the pending pick alone, or two or more. A
     // multi-color edit lives in draft_multi_/draft_mode_ while multi_set_, and
     // reaches working_info_ only on Save, like a single pick.
@@ -406,7 +445,7 @@ class AmsEditOverlay : public OverlayBase {
     std::string draft_mode_;
     int selected_seg_ = 0;
 
-    // === Identity dropdowns ===
+    // Identity dropdowns
     /// One option's label and the value picking it stages.
     struct Option {
         std::string label;
@@ -428,7 +467,7 @@ class AmsEditOverlay : public OverlayBase {
     [[nodiscard]] static std::optional<std::vector<std::string>> firmware_materials();
     void handle_option_selected(int row, int index);
 
-    // === Lane settings: Assigned Tool and Endless Spool backup ===
+    // Lane settings: Assigned Tool and Endless Spool backup
     /// The lane's standing settings. Not part of the slot's identity: they are
     /// written to the backend through helix::ui::lane_settings, on Save.
     struct LaneSettings {
@@ -458,7 +497,7 @@ class AmsEditOverlay : public OverlayBase {
     /// lane holds, and the save line says so and that the spool was not saved.
     [[nodiscard]] bool commit_lane_settings_for_save();
 
-    // === Subjects for XML binding ===
+    // Subjects for XML binding
     SubjectManager subjects_;
     helix::Subject title_subject_{};     ///< "Assign Spool" / "Edit Spool"
     helix::Subject mode_subject_{};      ///< kMode* ("ams_edit_mode")
@@ -489,6 +528,14 @@ class AmsEditOverlay : public OverlayBase {
     helix::Subject tag_product_subject_{};
     helix::Subject tag_color_subject_{};
     helix::Subject tag_temps_subject_{};
+    /// The lane's TD-1 scan (SlotInfo::has_scan()): shown, its color, its TD.
+    helix::Subject measured_shown_subject_{};
+    helix::Subject measured_color_subject_{};
+    helix::Subject measured_text_subject_{};
+    char measured_text_buf_[32]{};
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    uint32_t measured_rgb_ = 0;
+#endif
     /// The temperatures the temp line shows, for the temps badge.
     int shown_nozzle_min_ = 0;
     int shown_nozzle_max_ = 0;
@@ -526,8 +573,11 @@ class AmsEditOverlay : public OverlayBase {
     char clear_hint_buf_[160] = {0};
     /// The session a Clear confirmation was opened for, while one is open.
     std::optional<uint32_t> clear_session_;
-    /// The lane holds a Spoolman spool and Spoolman is there to archive it in.
-    [[nodiscard]] bool can_archive_lane_spool() const;
+    /// Where the spool the lane holds can be archived: 1 in Spoolman (the lane holds a
+    /// Spoolman spool and Spoolman is there), 2 in the registry, 0 nowhere.
+    [[nodiscard]] int lane_spool_archive_home() const;
+    /// Archive registry spool @p spool_id; a refusal says so in a toast.
+    void archive_registry_spool(int spool_id);
     helix::Subject clear_title_subject_{}; ///< "Clear Lane 3?" ("ams_edit_clear_title")
     char product_line_buf_[128] = {0};
     char material_line_buf_[128] = {0};
@@ -634,12 +684,12 @@ class AmsEditOverlay : public OverlayBase {
     char spoolman_id_buf_[16] = {0};
     char tool_refusal_buf_[160] = {0};
 
-    // === The spools list (Assign Spool's right column) ===
-    /// The user's spools, recency first: Spoolman's, or without it the lane
-    /// history's (spools with no id).
+    // The spools list (Assign Spool's right column)
+    /// The user's spools, recency first: the printer's tracker's (Spoolman or the
+    /// local registry), or without one the lane history's (spools with no id).
     std::vector<SpoolInfo> cached_spools_;
-    /// What cached_spools_ were read from: false = the lane history.
-    bool spools_from_spoolman_ = false;
+    /// What cached_spools_ were read from: true = a spool tracker, false = the lane history.
+    bool spools_from_tracker_ = false;
     /// The rows the list shows, into cached_spools_; a row's user_data is
     /// its position here.
     std::vector<spool_assign::RankedSpool> listed_;
@@ -651,14 +701,20 @@ class AmsEditOverlay : public OverlayBase {
     /// The "Browse catalog..." sheet (created lazily, reused).
     std::unique_ptr<FilamentCatalogPickerModal> catalog_sheet_;
 
-    // === Internal Methods ===
+    // Internal Methods
     void deinit_subjects();
     void update_ui();
     void update_summary();
     /// Title, subtitle and the Edit panel's lines for the current mode.
     void update_header_and_panel();
-    /// The lane other than this one linked to @p spool_id, or -1.
-    [[nodiscard]] int lane_holding_spool(int spool_id) const;
+#if !defined(HELIX_PLATFORM_ESP32)
+    /// The registry's source while it is the printer's spool tracker, else nullptr.
+    [[nodiscard]] static std::shared_ptr<helix::ISpoolSource> registry_picker_source();
+    /// List @p source's spools in the picker.
+    void populate_picker_from(const std::shared_ptr<helix::ISpoolSource>& source);
+#endif
+    /// The lane other than this one linked to the spool @p link names, or -1.
+    [[nodiscard]] int lane_holding_spool(const helix::LinkedSpool& link) const;
     /// A running job draws from @p lane, so it keeps its spool.
     [[nodiscard]] bool lane_feeds_print(int lane) const;
     void update_sync_button_state();
@@ -667,7 +723,7 @@ class AmsEditOverlay : public OverlayBase {
     bool selection_dirty() const;
     lv_obj_t* find_widget(const char* name) const;
 
-    // === View switching ===
+    // View switching
     void set_view(int view);
     void set_mode(int mode);
     /// Edit Spool's header Different Spool: the same lane, on Assign Spool.
@@ -739,7 +795,7 @@ class AmsEditOverlay : public OverlayBase {
     /// Set each "from tag" badge from the tag's provenance over shown_slot().
     void update_tag_badges();
 
-    // === Completion / close orchestration ===
+    // Completion / close orchestration
     void fire_completion(bool saved); ///< Idempotent; does NOT pop the overlay
     void close_editor(bool saved);    ///< fire_completion + NavigationManager go_back
     void commit_and_close();
@@ -786,11 +842,19 @@ class AmsEditOverlay : public OverlayBase {
     /// capture; commit_and_close() runs it over the current state.
     void commit_capture(const SaveCapture& cap);
     void run_spoolman_save(const SaveCapture& cap, helix::SpoolmanSlotSaver::LinkIntent intent);
+#if !defined(HELIX_PLATFORM_ESP32)
+    /// Write the lane's filament identity to the registry spool it holds, then commit.
+    void run_registry_save(const SaveCapture& cap);
+    /// Add & Assign into the registry: check the form, then make the spool.
+    void handle_add_to_registry();
+    /// Make a registry spool from the lane @p cap commits, link the lane to it, commit.
+    void run_registry_create(const SaveCapture& cap);
+#endif
 
     friend class ::AmsEditOverlayTestAccess;
     friend class ::AmsEditOverlayViewTestAccess;
 
-    // === Event Handlers ===
+    // Event Handlers
     void handle_back(); ///< Header back: per-view routing
     void handle_save();
     void prompt_unsaved_changes();  ///< Back with unsaved edits: Save/Discard

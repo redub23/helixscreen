@@ -8,15 +8,20 @@
 #include "core/observer_guard.h"
 #include "core/subject.h"
 #include "core/timer_guard.h"
+#include "klippy_state.h"
 #include "lvgl/lvgl.h"
 #include "moonraker_job_api.h"
+#include "print_job_state.h"
 #include "printer_recovery_service.h"
-#include "printer_state.h"
 #include "subject_managed_panel.h"
 
 #include <atomic>
 #include <mutex>
 #include <string>
+
+namespace helix {
+class PrinterState;
+} // namespace helix
 
 namespace helix {
 class IMoonrakerAPI;
@@ -232,7 +237,10 @@ class AbortManager {
     /// belongs to the cancel that sent it.
     static constexpr uint32_t kInterruptEchoWindowMs = 5000;
     static constexpr uint32_t kCancelTimeoutMs = MoonrakerJobAPI::kCancelTimeoutMs; ///< 5 minutes
-    static constexpr uint32_t kCancelNudgeMs = 15000;                               ///< 15 seconds
+    /// A cancel Klipper holds until the print start macro ends.
+    static constexpr uint32_t kCancelInPrintStartTimeoutMs =
+        MoonrakerJobAPI::kCancelInPrintStartTimeoutMs; ///< 15 minutes
+    static constexpr uint32_t kCancelNudgeMs = 15000;  ///< 15 seconds
     /// Wait window for klippy_state to reach READY after the recovery service
     /// returns. The recovery service can take 30s+ on K2 (klipper_mcu bounce),
     /// but that's handled async — this timer only covers the gap between
@@ -325,6 +333,9 @@ class AbortManager {
      * @brief Send cancel via Moonraker printer.print.cancel RPC
      */
     void send_cancel_print();
+
+    /// The print start macro is still running, so Klipper holds a cancel until it ends.
+    bool in_print_start() const;
 
     /**
      * @brief Escalate to M112 emergency stop

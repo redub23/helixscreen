@@ -25,22 +25,16 @@ namespace helix::ui::fpath {
 
 // Frame
 
-lv_color_t pulsed_error_color(const FilamentPathData& data) {
-    const lv_color_t error = data.theme.color_error;
-    if (!data.anim.error_pulse_active || data.anim.error_pulse_opa >= LV_OPA_COVER)
-        return error;
-    const float blend = (float)(LV_OPA_COVER - data.anim.error_pulse_opa) /
-                        (float)(LV_OPA_COVER - kErrorPulseOpaMin);
-    return ph_blend(error, ph_darken(error, 80), blend);
-}
-
 int32_t tube_gauge_for_spacing(int32_t space_xs) {
     return LV_MAX(3, space_xs - 3) + 2;
 }
 
 TubePalette tube_palette(const FilamentPathData& data) {
     const ThemeCache& t = data.theme;
-    return {t.color_idle, t.color_accent, pulsed_error_color(data), t.color_bg, t.tube_gauge};
+    TubePalette pal{t.color_idle, t.color_accent, t.color_error, t.color_bg, t.tube_gauge};
+    pal.warning = t.color_warning;
+    pal.homing = t.color_accent;
+    return pal;
 }
 
 lv_area_t offpage_chip_rect(int side, const lv_area_t& hub, int32_t w, int32_t h, int32_t gap,
@@ -648,12 +642,16 @@ void place_head(HubFrameCtx& c) {
     // The toolhead sensor band stays in the clear room above the head, so the tube never
     // runs down over the head's face to reach it.
     f.toolhead_y = LV_MIN(f.toolhead_y, c.glyph_top - c.r);
-    // The hub moves down to the print head with a short shared stub below.
-    if (data.hub_on_toolhead)
-        f.hub_y = f.toolhead_y - hub_stub_height(g) - f.hub_h / 2;
     f.bypass_merge_y = g.y_off + (int32_t)(g.height * kBypassMergeYRatio);
     if (c.hub_unit)
         f.bypass_merge_y = LV_MIN(f.bypass_merge_y, c.glyph_top - 2 * c.r);
+    // The hub moves down to the print head with a short shared stub below. A direct feed
+    // enters the head past that hub, so the bypass merges midway down the stub.
+    if (data.hub_on_toolhead) {
+        const int32_t stub = hub_stub_height(g);
+        f.hub_y = f.toolhead_y - stub - f.hub_h / 2;
+        f.bypass_merge_y = f.toolhead_y - stub / 2;
+    }
 }
 
 /// The buffer hangs just under the outlet: on many units it is built onto the unit itself, so
@@ -726,7 +724,7 @@ void resolve_frame_state(const FilamentPathData& data, const BaseGeometry& g, Li
     f.active_color = lv_color_hex(data.filament_color);
     f.hub_bg = theme.color_hub_bg;
     f.hub_border = theme.color_hub_border;
-    f.error_color = pulsed_error_color(data);
+    f.error_color = theme.color_error;
 
     f.output_x = f.center_x;
     if (data.topology == static_cast<int>(PathTopology::LINEAR) && data.active_slot >= 0 &&
@@ -876,10 +874,18 @@ LinearHubFrame compute_linear_hub_frame(const FilamentPathData& data, const Base
         data, g, toolhead_top_y(linear_hub_nozzle_y(data, g), canvas_head_scale(data, g)));
 }
 
-LinearHubFrame compute_linear_hub_frame(const FilamentPathData& data, const BaseGeometry& g,
-                                        int32_t glyph_top) {
+namespace {
+
+/// The frame with the head no larger than @p scale_cap (0: no cap).
+LinearHubFrame build_linear_hub_frame(const FilamentPathData& data, const BaseGeometry& g,
+                                      int32_t glyph_top, int32_t scale_cap) {
     LinearHubFrame f;
     base_rows(data, g, f);
+    if (scale_cap > 0 && f.tool_scale > scale_cap) {
+        f.tool_scale = scale_cap;
+        f.nozzle_y = linear_hub_nozzle_y(data, g, f.tool_scale);
+        glyph_top = toolhead_top_y(f.nozzle_y, f.tool_scale);
+    }
     HubFrameCtx c{data, g, f, glyph_top};
     c.linear = data.topology == static_cast<int>(PathTopology::LINEAR);
     c.hub_unit = !c.linear && !data.hub_on_toolhead;
@@ -950,6 +956,21 @@ LinearHubFrame compute_linear_hub_frame(const FilamentPathData& data, const Base
     if (f.has_buffer && !c.buffer_placed)
         place_buffer_under_unit(c, f.output_y);
     place_offpage_chips(data, g, f);
+    return f;
+}
+
+} // namespace
+
+LinearHubFrame compute_linear_hub_frame(const FilamentPathData& data, const BaseGeometry& g,
+                                        int32_t glyph_top) {
+    LinearHubFrame f = build_linear_hub_frame(data, g, glyph_top, 0);
+    // A tall head leaves a hub on the bus no room under it: the hub would climb over the bus
+    // and cut its lanes' drops short, so the head gives way first. Under a view scale the head
+    // keeps the scale's size and the unit above gives up the room instead.
+    const int32_t min_scale = LV_MAX(3, canvas_head_scale(data, g) / 3);
+    while (data.view_hub_h <= 0 && f.hub_on_bus && !data.hub_on_toolhead &&
+           f.tool_scale > min_scale && !hub_bus_fits(data, f))
+        f = build_linear_hub_frame(data, g, glyph_top, f.tool_scale - 1);
     return f;
 }
 
@@ -1592,6 +1613,21 @@ BandState band_state(PathSegment sensor, PathSegment reached, bool on_active_rou
     return on_active_route ? BandState::Active : BandState::Loaded;
 }
 
+#if HELIX_HAS_PATH_SENSORS
+BandState marked_band_state(BandState base, PathSegment sensor, uint8_t disabled,
+                            PathSegment conflict, PathSegment homing) {
+    if (base == BandState::Error || sensor == PathSegment::NONE)
+        return base;
+    if (sensor == conflict)
+        return BandState::Conflict;
+    if (sensor == homing)
+        return BandState::Homing;
+    if (disabled & (1u << static_cast<unsigned>(sensor)))
+        return BandState::Disabled;
+    return base;
+}
+#endif
+
 void band_segment(const SensorBand& band, int32_t gauge, pg::PathPoint& p0, pg::PathPoint& p1) {
     const float h = (gauge + (band.tube_wide() ? 0 : kBandExtra)) / 2.0f - kBandThickness / 2.0f;
     const float nx = -band.tangent.y;
@@ -1603,6 +1639,8 @@ void band_segment(const SensorBand& band, int32_t gauge, pg::PathPoint& p0, pg::
 namespace {
 /// How much of the idle wall an empty sensor on a box keeps over the background.
 constexpr lv_opa_t kBoxSensorInsetMix = LV_OPA_30;
+/// How much of the idle wall a disabled sensor keeps over the background.
+constexpr lv_opa_t kDisabledBandMix = LV_OPA_40;
 } // namespace
 
 lv_color_t band_color(const SensorBand& b, const TubePalette& pal) {
@@ -1614,6 +1652,13 @@ lv_color_t band_color(const SensorBand& b, const TubePalette& pal) {
     case BandState::Loaded:
     case BandState::Sync:
         return b.fill;
+    case BandState::Conflict:
+        return pal.warning;
+    case BandState::Homing:
+        return pal.homing;
+    case BandState::Disabled:
+        // Switched off: fainter than an empty sensor, most of the way to the background.
+        return lv_color_mix(pal.idle_wall, pal.bg, kDisabledBandMix);
     case BandState::Empty:
         break;
     }
@@ -1815,7 +1860,8 @@ TipRun tip_run(const Route& r, const PathPlan& plan, float head_y) {
 }
 
 BandState merge_band(const Lane& lane) {
-    const BandState state = lane.band(PathSegment::OUTPUT);
+    // No sensor stands at the merge: the path sensors' marks are not its to show.
+    const BandState state = band_state(PathSegment::OUTPUT, lane.reached, lane.on, lane.error);
     if (state == BandState::Error || is_segment_active(PathSegment::TOOLHEAD, lane.reached))
         return state;
     return BandState::Empty;
@@ -1959,8 +2005,9 @@ namespace {
 
 // A lane's own state: how far its filament reached, mounted or not.
 Lane lane_of(const SlotRenderState& s, PathSegment error, lv_color_t bg) {
-    return {s.has_filament ? s.segment : PathSegment::NONE, s.is_mounted,
-            lane_error(s, s.is_mounted, error), s.color, bg};
+    return with_sensor_marks({s.has_filament ? s.segment : PathSegment::NONE, s.is_mounted,
+                              lane_error(s, s.is_mounted, error), s.color, bg},
+                             s);
 }
 
 // Spool entry down to the lane's sensor, with its band where the unit has
@@ -2250,9 +2297,8 @@ struct HubPlanCtx {
     bool linear;
     bool on_head;
     int active;
-    bool feeds; // a hub that feeds no toolhead ends there: no trunk, buffer or bypass
-    bool bypass;
-    bool bypass_on_trunk; // on the head the merge point sits above the head hub, off the trunk
+    bool feeds;  // a hub that feeds no toolhead ends there: no trunk, buffer or bypass
+    bool bypass; // the bypass merges on the trunk
     bool bare;
     bool bypass_owns;
     Lane bypass_lane; // the bypass filament's own route takes an AMS lane's error rules
@@ -2268,7 +2314,6 @@ HubPlanCtx hub_plan_ctx(const LinearHubFrame& f, const FilamentPathData& data,
     const int n = LV_MIN(data.slot_count, FilamentPathData::kMaxSlots);
     const bool bypass = data.show_bypass && data.feeds_toolhead;
     const bool on_head = data.hub_on_toolhead && !linear;
-    const bool bypass_on_trunk = bypass && !on_head;
     HubPlanCtx c{f,
                  data,
                  g,
@@ -2279,9 +2324,8 @@ HubPlanCtx hub_plan_ctx(const LinearHubFrame& f, const FilamentPathData& data,
                  (data.active_slot >= 0 && data.active_slot < n) ? data.active_slot : -1,
                  data.feeds_toolhead,
                  bypass,
-                 bypass_on_trunk,
                  hub_is_bare(data),
-                 bypass_on_trunk && data.bypass_active,
+                 bypass && data.bypass_active,
                  Lane{data.bypass_active ? PathSegment::NOZZLE : PathSegment::NONE,
                       data.bypass_active, data.bypass_active ? f.error_seg : PathSegment::NONE,
                       lv_color_hex(data.bypass_color), data.theme.color_bg},
@@ -2380,14 +2424,16 @@ void plan_hub_lane(const HubPlanCtx& c, int i) {
     const BaseGeometry& g = c.g;
     PathPlan& out = c.out;
     const bool linear = c.linear, on_head = c.on_head, feeds = c.feeds;
-    const bool bypass_on_trunk = c.bypass_on_trunk;
+    const bool bypass_on_trunk = c.bypass;
     const Lane* bypass_owner = c.bypass_owner;
     const int active = c.active;
     const lv_color_t bg = c.bg;
     const float hub_top = c.hub_top, hub_bot = c.hub_bot;
     const SlotRenderState& s = f.states[i];
-    const Lane lane{s.has_filament ? s.segment : PathSegment::NONE, i == active,
-                    lane_error(s, i == active, f.error_seg), s.color, bg};
+    const Lane lane =
+        with_sensor_marks({s.has_filament ? s.segment : PathSegment::NONE, i == active,
+                           lane_error(s, i == active, f.error_seg), s.color, bg},
+                          s);
     const float x = (float)g.slot_x[i];
     Route& r = new_route(out);
 
@@ -2494,7 +2540,7 @@ void plan_idle_trunk(const HubPlanCtx& c) {
     const FilamentPathData& data = c.data;
     PathPlan& out = c.out;
     const lv_color_t bg = c.bg;
-    const bool feeds = c.feeds, bypass_on_trunk = c.bypass_on_trunk;
+    const bool feeds = c.feeds, bypass_on_trunk = c.bypass;
     const Lane* bypass_owner = c.bypass_owner;
     // Nothing loaded owns the trunk. It still shows an error at its
     // sensors, and the hub sensor reading a strand no lane owns (stuck
@@ -2730,6 +2776,63 @@ void paint_tubes(lv_layer_t* layer, const PathPlan& plan, const TubePalette& pal
 
 void paint_box_bands(lv_layer_t* layer, const PathPlan& plan, const TubePalette& pal) {
     paint_bands(layer, plan, pal, /*on_box_edge=*/true);
+}
+
+void paint_sensor_marks(lv_layer_t* layer, const PathPlan& plan, FilamentPathData& data) {
+    // An error's band and a homing move's target pulse as DRAW_POST rings: this canvas is
+    // cached, and animation ticks never repaint it.
+    for (int i = 0; i < plan.band_count; i++) {
+        const BandState state = plan.bands[i].state;
+        if ((state != BandState::Error && state != BandState::Homing) ||
+            data.hits.pulse_mark_count >= HitRects::kMaxPulseMarks)
+            continue;
+        HitRects::PulseMark& mark = data.hits.pulse_marks[data.hits.pulse_mark_count++];
+        mark.at = {(int32_t)std::lround(plan.bands[i].at.x),
+                   (int32_t)std::lround(plan.bands[i].at.y)};
+        mark.error = state == BandState::Error;
+    }
+#if HELIX_HAS_PATH_SENSORS
+    const SensorBand* conflict = nullptr;
+    for (int i = 0; i < plan.band_count && !conflict; i++) {
+        if (plan.bands[i].state == BandState::Conflict)
+            conflict = &plan.bands[i];
+    }
+    if (!conflict)
+        return;
+    const ThemeCache& t = data.theme;
+    const lv_font_t* font = t.label_font ? t.label_font : lv_font_get_default();
+    const int32_t r = LV_MAX(t.sensor_radius, lv_font_get_line_height(font) / 2 + 2);
+    // Beside the band, on the side its normal points to, clear of the tube.
+    const float nx = -conflict->tangent.y;
+    const float ny = conflict->tangent.x;
+    const float off = t.tube_gauge / 2.0f + kBandExtra / 2.0f + r + 2;
+    const int32_t cx = (int32_t)std::lround(conflict->at.x + nx * off);
+    const int32_t cy = (int32_t)std::lround(conflict->at.y + ny * off);
+    const lv_area_t area{cx - r, cy - r, cx + r, cy + r};
+
+    lv_draw_rect_dsc_t dot;
+    lv_draw_rect_dsc_init(&dot);
+    dot.bg_color = t.color_warning;
+    dot.bg_opa = LV_OPA_COVER;
+    dot.radius = LV_RADIUS_CIRCLE;
+    dot.border_color = t.color_bg;
+    dot.border_width = 1;
+    dot.border_opa = LV_OPA_COVER;
+    lv_draw_rect(layer, &dot, &area);
+
+    lv_draw_label_dsc_t mark;
+    lv_draw_label_dsc_init(&mark);
+    mark.font = font;
+    mark.color = theme_manager_get_readable_on(t.color_warning);
+    mark.text = "!";
+    mark.align = LV_TEXT_ALIGN_CENTER;
+    const int32_t h = lv_font_get_line_height(font);
+    const lv_area_t text{area.x1, cy - h / 2, area.x2, cy - h / 2 + h};
+    lv_draw_label(layer, &mark, &text);
+
+    data.hits.sensor_mark = area;
+    data.hits.sensor_mark_valid = true;
+#endif
 }
 
 } // namespace helix::ui::fpath

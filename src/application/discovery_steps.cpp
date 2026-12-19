@@ -13,6 +13,7 @@
 #include "ui_wizard.h"
 
 #include "app_globals.h"
+#include "chamber_light_sleep_wiring.h"
 #include "config.h"
 #include "core/update_queue.h"
 #include "filament_temperature_source.h"
@@ -20,6 +21,9 @@
 #include "hardware_validator.h"
 #include "nozzle_size.h"
 #include "power_device_state.h"
+#include "printer_calibration_state.h"
+#include "printer_hardware_validation_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "remote_screen_service.h"
 #include "sensor_state.h"
@@ -142,7 +146,7 @@ void manual_probe_autoopen_step(DiscoveryContext& ctx) {
         int probe_active =
             lv_subject_get_int(ps.calibration_state().get_manual_probe_active_subject());
         spdlog::info("[Application] Checking manual_probe at startup: is_active={}", probe_active);
-        if (probe_active == 1 && ps.profile_state().z_offset_reapplied_per_head()) {
+        if (probe_active == 1 && ps.profile_state().z_offset_cal_refused()) {
             // Accepting there ends in an absolute offset on the mounted head.
             spdlog::info("[Application] Manual probe active at startup, not opening Z-Offset "
                          "Calibration: this printer applies each head's own Z offset at pickup");
@@ -172,6 +176,13 @@ void remote_screen_webcam_step(DiscoveryContext&) {
     RemoteScreenService::instance().apply_settings();
 }
 
+// Point the firmware's display sleep reports at this session's printer, now that its
+// firmware is known, and send a wake owed to it from before the reconnect (#2344).
+void chamber_light_sleep_step(DiscoveryContext& ctx) {
+    bind_chamber_light_sleep(ctx.api.printer_state(),
+                             Config::get_instance()->get_active_printer_id());
+}
+
 constexpr DiscoveryStep kTailSteps[] = {
     {"update_checker_connected", false, update_checker_connected_step, nullptr},
     {"about_print_hours", false, about_print_hours_step, nullptr},
@@ -188,6 +199,7 @@ constexpr DiscoveryStep kTailSteps[] = {
     {"filament_temperatures", false, filament_temperatures_step, nullptr},
     {"remote_screen_webcam", false, remote_screen_webcam_step, nullptr},
     {"manual_probe_autoopen", false, manual_probe_autoopen_step, nullptr},
+    {"chamber_light_sleep", false, chamber_light_sleep_step, nullptr},
 };
 
 } // namespace

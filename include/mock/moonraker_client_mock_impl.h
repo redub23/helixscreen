@@ -13,6 +13,7 @@
 #include "async_lifetime_guard.h"
 #include "axis.h"
 #include "helix_shared_callback.h"
+#include "mock/lanetag_mock_producer.h"
 #include "mock_persona.h"
 #include "moonraker_client.h"
 #include "moonraker_client_mock.h"
@@ -85,9 +86,7 @@ class MoonrakerClientMock::Impl {
                                 bool whole_objects = false) {
         hub_.dispatch_status_update(status, from_cached_snapshot, whole_objects);
     }
-    [[nodiscard]] helix::PrinterDiscovery hardware() const {
-        return hub_.hardware();
-    }
+    [[nodiscard]] helix::PrinterDiscovery hardware() const;
     void parse_objects(const json& objects) {
         hub_.parse_objects(objects);
     }
@@ -166,9 +165,11 @@ class MoonrakerClientMock::Impl {
         restart_outcome_.store(state);
     }
     void set_klippy_error_message(std::string message) {
+        std::lock_guard<std::mutex> lock(klippy_error_mutex_);
         klippy_error_message_ = std::move(message);
     }
-    const std::string& klippy_error_message() const {
+    std::string klippy_error_message() const {
+        std::lock_guard<std::mutex> lock(klippy_error_mutex_);
         return klippy_error_message_;
     }
 
@@ -223,6 +224,12 @@ class MoonrakerClientMock::Impl {
     }
     int connect_body(const char* url, helix::SharedCallback<void()> on_connected,
                      helix::SharedCallback<void()> on_disconnected);
+    void set_connection_callbacks(helix::SharedCallback<void()> on_connected,
+                                  helix::SharedCallback<void()> on_disconnected) {
+        std::lock_guard<std::mutex> lock(connect_callbacks_mutex_);
+        last_on_connected_ = std::move(on_connected);
+        last_on_disconnected_ = std::move(on_disconnected);
+    }
     void discover_printer_body(
         helix::SharedCallback<void()> on_complete,
         helix::SharedCallback<void(const std::string& reason)> on_error = nullptr);
@@ -534,7 +541,7 @@ class MoonrakerClientMock::Impl {
         return extra_config_settings_;
     }
 
-    // --- HELIX_MOCK_SKIP_WRAPPERS: helix_skips.cfg is loaded (moonraker_client_mock_skips.cpp)
+    // HELIX_MOCK_SKIP_WRAPPERS: helix_skips.cfg is loaded (moonraker_client_mock_skips.cpp)
 
     /// The env knob is set.
     [[nodiscard]] static bool skip_wrappers_loaded();
@@ -558,6 +565,11 @@ class MoonrakerClientMock::Impl {
     void layer_pause_on_layer(int previous_layer, int current_layer);
     /// CANCEL_PRINT clears both schedules, as client.cfg's does.
     void reset_layer_pause();
+
+    /// The Kalico K2 Plus persona carries led_idle_manager with its `enabled` and `timeout`.
+    [[nodiscard]] bool led_idle_manager_loaded() const;
+    /// `led_idle_manager`'s status; empty on every other persona.
+    [[nodiscard]] json led_idle_status() const;
 
     /// HELIX_MOCK_PLR with HELIX_MOCK_HELIX_PLUGIN: the plugin's `plr`
     /// feature entry for server.helix.status; null when the knob is off.
@@ -702,6 +714,11 @@ class MoonrakerClientMock::Impl {
     /// printer; HELIX_MOCK_OBJECTS="motors_sync" adds it to any persona). Its
     /// simulated print start then runs a motor sync after homing.
     [[nodiscard]] bool has_motors_sync() const;
+    /// [stepper_x1] / [stepper_y1] as configfile.settings reports them on an
+    /// all-wheel-drive printer, else an empty object. A persona with
+    /// motors-sync is AWD; populate_capabilities() decides, so a request
+    /// handler reads it without the discovery lock.
+    [[nodiscard]] json awd_stepper_sections() const;
     void set_config_bed_mesh_probe_count(int first, int second) {
         config_bed_mesh_probe_count_ = std::make_pair(first, second);
     }
@@ -873,6 +890,16 @@ class MoonrakerClientMock::Impl {
                                 helix::SharedCallback<void(const nlohmann::json&)> success_cb,
                                 helix::SharedCallback<void(const MoonrakerError&)> error_cb);
 
+    /// A Happy Hare move a script started: Klipper answers the script when it ends.
+    struct HappyHareMoveWait {
+        bool ended = false;
+        helix::SharedCallback<void()> on_end;
+    };
+    /// Forget the move the last script started; a script run calls this first.
+    void forget_happy_hare_move();
+    /// The move the script just run started, still playing, or nullptr.
+    [[nodiscard]] std::shared_ptr<HappyHareMoveWait> playing_happy_hare_move();
+
     /// A printer.gcode.script run line by line, as Klipper runs it.
     struct GcodeScriptRun {
         int result = 0;
@@ -920,9 +947,19 @@ class MoonrakerClientMock::Impl {
     /// (PRESTART ran, EXIT has not). machine_state_manager.main_state reports it.
     [[nodiscard]] bool nozzle_calibration_active() const;
 
-    /// The U1 persona's fitted nozzle on head @p head (0-3): its diameter in mm
-    /// and flow type, as the extruder object reports them.
-    [[nodiscard]] std::pair<double, std::string> nozzle_properties(int head) const;
+    /// What a mock head reports as its fitted nozzle: the extruder object's
+    /// nozzle_diameter (mm) and nozzle_volume_type.
+    struct FittedNozzle {
+        double diameter_mm = 0.4;
+        std::string volume_type = "standard";
+        bool operator==(const FittedNozzle& o) const {
+            return diameter_mm == o.diameter_mm && volume_type == o.volume_type;
+        }
+    };
+
+    /// The fitted nozzle on head @p head (0-3); an empty one (0 mm, no type)
+    /// for a head that does not exist.
+    [[nodiscard]] FittedNozzle fitted_nozzle(int head) const;
 
     /// The U1 firmware's control/nozzle_properties webhook: @p params carries
     /// extruder and diameter, and optionally volume_type. Refuses the way the
@@ -965,6 +1002,10 @@ class MoonrakerClientMock::Impl {
      */
     void trigger_restart(bool is_firmware);
 
+    /// Moonraker's notify_klippy_* frame: its method callbacks, then what the real
+    /// client does with it (state, the recovery event, rediscovery on ready).
+    void deliver_klippy_notification(const std::string& method);
+
     /**
      * @brief `[medusahc]` status in the schema of the selected variant.
      *
@@ -999,12 +1040,27 @@ class MoonrakerClientMock::Impl {
     bool is_mock_happy_hare() const;
     /// The Happy Hare `mmu` frame: a v4 ERCF unit whose state follows the MMU_* commands.
     [[nodiscard]] nlohmann::json happy_hare_mmu_status() const;
+    /// The `mmu` object as Moonraker delivers it: only the fields @p fields names,
+    /// by default those the client's printer.objects.subscribe named; the whole
+    /// object when the list is null or not a list.
+    [[nodiscard]] nlohmann::json happy_hare_mmu_frame(const nlohmann::json* fields = nullptr) const;
+    /// The `mmu` field list a printer.objects.subscribe asked for; null or a
+    /// non-list subscribes every field.
+    void set_happy_hare_subscribed_fields(const nlohmann::json& fields);
     /// `mmu` and `mmu_machine` while Happy Hare runs, else {}.
     [[nodiscard]] nlohmann::json happy_hare_status_json() const;
+    /// Happy Hare's save_variables entries (bowden lengths) while it runs, else {}.
+    [[nodiscard]] nlohmann::json happy_hare_save_variables() const;
     /// The configfile.settings sections Happy Hare declares, else {}.
     [[nodiscard]] nlohmann::json happy_hare_config_sections() const;
     /// A print's starting tool, loaded at once (no-op unless Happy Hare runs).
     void happy_hare_load_tool_now(int tool);
+    /// A print starts. With @p play_toolchanges (HELIX_MOCK_AUTO_PRINT) the sim expects
+    /// kHappyHarePrintChanges changes after the first tool and plays them through the
+    /// print (service below).
+    void happy_hare_begin_print(bool play_toolchanges);
+    /// Issue the print's next T<n> once progress reaches its share of the print.
+    void service_happy_hare_toolchanges();
     /// HELIX_MOCK_OPENAMS_UNITS=shared: an AMS HT and an AMS 2 Pro on one lane.
     [[nodiscard]] static bool openams_shared_lane_units();
     /// HELIX_MOCK_OPENAMS_UNITS=two_lanes: that pair on lane `fps`, two AMS 2 Pro on `fps2`.
@@ -1100,6 +1156,19 @@ class MoonrakerClientMock::Impl {
      */
     nlohmann::json purifier_status() const;
 
+    /// U1 `stepper_resonance_calibrate` status (phase stepping, firmware 2.2.0).
+    /// Empty object for every persona but the U1.
+    nlohmann::json phase_stepping_status() const;
+    /// U1 machine_state_manager.main_state.
+    int u1_main_state() const;
+    /// Reads HELIX_MOCK_PHASE_STEPPING into the starting state.
+    void init_phase_stepping();
+    struct MockPhaseStepping {
+        bool calibrated = false;
+        bool auto_enable = true;
+        std::string state = "idle";
+    };
+
     /// The U1 top module's purifier as firmware 2.x keeps it: presence, mode and
     /// the two fans' speeds, with the inner fan's work time accruing in the
     /// recirculating modes (2 and 3).
@@ -1137,10 +1206,9 @@ class MoonrakerClientMock::Impl {
                                                           {0.089, 0.037, 0.099},
                                                           {0.012, 0.019, 0.272},
                                                           {-0.089, -0.016, 0.060}}};
-    /// Each head's fitted nozzle (the stock U1: 0.4 mm standard on every head),
-    /// also under nozzle_cal_mutex_.
-    std::array<std::pair<double, std::string>, 4> nozzle_props_{
-        {{0.4, "standard"}, {0.4, "standard"}, {0.4, "standard"}, {0.4, "standard"}}};
+    /// One per head; every head starts as a stock 0.4 mm standard nozzle.
+    /// Guarded by nozzle_cal_mutex_.
+    std::array<FittedNozzle, 4> fitted_nozzles_{};
     mutable std::mutex nozzle_cal_mutex_;
     void service_pending_pa_lines();
 
@@ -1298,7 +1366,7 @@ class MoonrakerClientMock::Impl {
      */
     std::string get_print_state_string() const;
 
-    // ========== Simulation Helpers ==========
+    // Simulation Helpers
 
     /**
      * @brief Check if temperature has reached target within tolerance
@@ -1498,18 +1566,20 @@ class MoonrakerClientMock::Impl {
      */
     TemperatureStore build_historical_temperature_store() const;
     uint32_t last_send_timeout_ms() const {
+        std::lock_guard<std::mutex> lock(last_send_mutex_);
         return last_send_timeout_ms_;
     }
     bool last_send_silent() const {
+        std::lock_guard<std::mutex> lock(last_send_mutex_);
         return last_send_silent_;
     }
-    const helix::rpc_error_policy::CallerIntent& current_send_intent() const {
-        return current_send_intent_;
-    }
-    const std::string& last_send_method() const {
+    helix::rpc_error_policy::CallerIntent current_send_intent() const;
+    std::string last_send_method() const {
+        std::lock_guard<std::mutex> lock(last_send_mutex_);
         return last_send_method_;
     }
-    const std::string& last_send_script() const {
+    std::string last_send_script() const {
+        std::lock_guard<std::mutex> lock(last_send_mutex_);
         return last_send_script_;
     }
     void fail_next(const std::string& method,
@@ -1623,10 +1693,7 @@ class MoonrakerClientMock::Impl {
     std::optional<MoonrakerError> take_forced_gcode_error(const std::string& script,
                                                           bool* after_send = nullptr) {
         std::lock_guard<std::mutex> lock(forced_gcode_error_mutex_);
-        if (!forced_gcode_error_.has_value())
-            return std::nullopt;
-        if (!forced_gcode_error_->script_substr.empty() &&
-            script.find(forced_gcode_error_->script_substr) == std::string::npos)
+        if (!forced_gcode_error_matches_locked(script))
             return std::nullopt;
         MoonrakerError err;
         err.type = forced_gcode_error_->type;
@@ -1636,6 +1703,16 @@ class MoonrakerClientMock::Impl {
             *after_send = forced_gcode_error_->after_send;
         forced_gcode_error_.reset();
         return err;
+    }
+    /// A forced gcode error waits for @p script: it answers with that refusal at once.
+    [[nodiscard]] bool forced_gcode_error_pending(const std::string& script) {
+        std::lock_guard<std::mutex> lock(forced_gcode_error_mutex_);
+        return forced_gcode_error_matches_locked(script);
+    }
+    [[nodiscard]] bool forced_gcode_error_matches_locked(const std::string& script) const {
+        return forced_gcode_error_.has_value() &&
+               (forced_gcode_error_->script_substr.empty() ||
+                script.find(forced_gcode_error_->script_substr) != std::string::npos);
     }
     void force_next_gcode_dropped_response(const std::string& script_substr = "") {
         std::lock_guard<std::mutex> lock(forced_gcode_error_mutex_);
@@ -1727,6 +1804,8 @@ class MoonrakerClientMock::Impl {
     std::atomic<helix::RequestId> mock_request_id_counter_{0};
 
     // Test inspection: last send_jsonrpc(method,params,succ,err,timeout_ms,silent) args.
+    // Sends come from the caller's thread and from the restart thread's rediscovery.
+    mutable std::mutex last_send_mutex_; ///< guards last_send_* and current_send_intent_
     std::string last_send_method_;
     std::string last_send_script_; // `script` param when method == printer.gcode.script
     uint32_t last_send_timeout_ms_{0};
@@ -1737,8 +1816,9 @@ class MoonrakerClientMock::Impl {
     /// like the real client. Construction leaves it false so fixtures that
     /// never simulate a link keep getting answers (the mock's initial
     /// ConnectionState is DISCONNECTED and must not gate sends by itself).
-    bool sim_link_down_{false};
+    std::atomic<bool> sim_link_down_{false}; ///< also read by the restart thread
     std::atomic<bool> update_manager_busy_{false};
+    std::atomic<bool> awd_steppers_{false};   ///< see awd_stepper_sections()
     mutable std::mutex update_manager_mutex_; ///< guards the entries and the job
     std::map<std::string, MockUpdateEntry> update_manager_entries_;
     struct MockUpdateJob {
@@ -1754,13 +1834,14 @@ class MoonrakerClientMock::Impl {
         json{{"schema_version", 1}, {"spoolman_online", true}, {"bays", json::object()}};
     std::vector<json> openams_spoolman_edits_;
 
-    // Intent of the in-flight send_jsonrpc() dispatch, read by the method
-    // handlers via current_send_intent().
+    // Intent of the last send_jsonrpc() dispatch, for tests; a handler reads its
+    // own send's through current_send_intent(). Guarded by last_send_mutex_.
     helix::rpc_error_policy::CallerIntent current_send_intent_{};
 
     // Generic fault injection (fail_next / defer_next) and per-method send
     // counts. Guarded by fault_mutex_; callbacks never run under it.
     struct HeldRequest {
+        helix::rpc_error_policy::CallerIntent intent;
         json params;
         helix::SharedCallback<void(const json&)> success_cb;
         helix::SharedCallback<void(const MoonrakerError&)> error_cb;
@@ -1881,6 +1962,8 @@ class MoonrakerClientMock::Impl {
     std::atomic<int> layer_pause_next_armed_at_{0}; ///< layer the request arrived on
     std::atomic<bool> layer_pause_at_enable_{false};
     std::atomic<int> layer_pause_at_layer_{0};
+    std::atomic<bool> led_idle_enabled_{true};
+    std::atomic<double> led_idle_timeout_{300.0};
     std::atomic<int> speed_factor_{100}; // Percentage
     std::atomic<int> flow_factor_{100};  // Percentage
     std::atomic<int> fan_speed_{0};      // 0-255
@@ -1977,6 +2060,8 @@ class MoonrakerClientMock::Impl {
     // Klippy service state (for RESTART/FIRMWARE_RESTART simulation)
     std::atomic<KlippyState> klippy_state_{KlippyState::READY};
     std::atomic<KlippyState> restart_outcome_{KlippyState::READY};
+    // printer.info reads it on the restart thread's poll step too.
+    mutable std::mutex klippy_error_mutex_;
     std::string klippy_error_message_;
 
     // Fan speed tracking (multiple fans by name)
@@ -1985,7 +2070,17 @@ class MoonrakerClientMock::Impl {
 
     // G-code offset tracking
     std::atomic<double> gcode_offset_z_{0.0}; // Z offset from SET_GCODE_OFFSET
-    std::atomic<double> gcode_offset_x_{0.0}; // X offset (MHC_TOOL_OFFSET applies X/Y/Z)
+
+    /// A RESPOND line of the printing file, at its byte position as a fraction
+    /// of the file.
+    struct RespondMarker {
+        double fraction = 0.0;
+        std::string line;
+    };
+    std::mutex respond_markers_mutex_;           // Protects the two below
+    std::vector<RespondMarker> respond_markers_; // in file order
+    size_t respond_marker_next_ = 0;             // first marker not yet echoed
+    std::atomic<double> gcode_offset_x_{0.0};    // X offset (MHC_TOOL_OFFSET applies X/Y/Z)
     std::atomic<double> gcode_offset_y_{0.0};
     /// Per-tool offsets, indexed by tool number then axis, driven by
     /// SET_TOOL_PARAMETER. Seeded DISTINCT rather than all-zero, per tool and
@@ -2080,6 +2175,12 @@ class MoonrakerClientMock::Impl {
     std::thread restart_thread_;
     std::atomic<bool> restart_pending_{false};
     mutable std::mutex restart_mutex_; // Protects restart_thread_ lifecycle
+
+    // The callbacks of the last connect(), which a restart's notify_klippy_* frames
+    // reach as the real client's do.
+    helix::SharedCallback<void()> last_on_connected_;
+    helix::SharedCallback<void()> last_on_disconnected_;
+    mutable std::mutex connect_callbacks_mutex_;
 
     // Method handler registry (populated at construction)
     std::unordered_map<std::string, mock_internal::MethodHandler> method_handlers_;
@@ -2181,12 +2282,23 @@ class MoonrakerClientMock::Impl {
 
     bool mmu_enabled_{true};                            ///< MMU available (default true)
     std::unique_ptr<helix::mock::HappyHareSim> hh_sim_; ///< Happy Hare's state, behind hh_mutex_
+    /// The auto print's tool changes issued so far; -1 when this print plays none.
+    std::atomic<int> hh_print_changes_issued_{-1};
+    /// A change's T<n> is queued for the main thread and has not run yet.
+    std::atomic<bool> hh_print_change_queued_{false};
+    /// The print's T<n> runs on the main thread (its steps are LVGL timers); a mock
+    /// destroyed first drops it.
+    helix::AsyncLifetimeGuard hh_print_lifetime_;
     mutable std::mutex hh_mutex_;
+    /// The move the script being run started. Behind hh_mutex_.
+    std::shared_ptr<HappyHareMoveWait> hh_started_move_;
+    /// The `mmu` fields the client subscribed; null for all. Behind hh_mutex_.
+    nlohmann::json hh_subscribed_fields_;
     void init_happy_hare(int gates);       ///< @p gates is HELIX_AMS_GATES
     bool happy_hare_drives() const;        ///< The sim answers G-code: production Happy Hare runs
     std::atomic<int> toolchanger_tool_{0}; ///< toolchanger.tool_number (plain toolchanger mode)
 
-    // --- MedusaHC swap simulation -------------------------------------------
+    // MedusaHC swap simulation
     // Driven from gcode_script() (the swap, unmount and feeder commands) and
     // advanced by temperature_simulation_loop(), so an operation moves through
     // the phases the real controller reports instead of snapping to its end.
@@ -2248,7 +2360,7 @@ class MoonrakerClientMock::Impl {
     int medusa_swap_fail_tool_ = -1;       ///< HELIX_MOCK_MEDUSA_SWAP_FAIL, set in the ctor
     int medusa_redock_notifications_ = -1; ///< HELIX_MOCK_MEDUSA_REDOCK_S, set in the ctor
 
-    // --- Z-Mod (Creator 5 Pro) mock hardware ----------------------------------
+    // Z-Mod (Creator 5 Pro) mock hardware
     // Same shape as the MedusaHC block above: gcode_script() writes on the
     // caller's thread, the RPC object handlers read from any thread, so the
     // tool id is atomic and the slot registry sits behind its own mutex.
@@ -2290,7 +2402,7 @@ class MoonrakerClientMock::Impl {
     void complete_medusa_reply(MedusaReply reply, bool failed, bool print_active,
                                const std::string& message);
 
-    // --- AFC rigs: their state and commands live in AfcRig ---
+    // AFC rigs: their state and commands live in AfcRig
     /// Defined in src/mock/moonraker_client_mock_afc.h, which only src/mock includes.
     struct AfcRig;
     std::unique_ptr<AfcRig> afc_;
@@ -2299,7 +2411,7 @@ class MoonrakerClientMock::Impl {
     void init_afc_rig(int lanes);
     void append_afc_rig_objects(nlohmann::json& objects) const;
 
-    // --- Reforge AFC (moonraker_client_mock_reforge.cpp), behind reforge_afc_mutex_ ---
+    // Reforge AFC (moonraker_client_mock_reforge.cpp), behind reforge_afc_mutex_
     mutable std::mutex reforge_afc_mutex_;
     /// Per lane e<n>: the T number AFC maps to it.
     std::array<int, 4> reforge_lane_map_{0, 1, 2, 3};
@@ -2308,7 +2420,7 @@ class MoonrakerClientMock::Impl {
     /// Mount @p head as AFC_SELECT_TOOL does and publish what moved.
     void reforge_mount(int head);
 
-    // --- Bondtech INDX mock hardware: its state and commands live in IndxRig ---
+    // Bondtech INDX mock hardware: its state and commands live in IndxRig
     /// Defined in src/mock/moonraker_client_mock_indx.h, which only src/mock includes.
     struct IndxRig;
     std::unique_ptr<IndxRig> indx_rig_;
@@ -2321,7 +2433,7 @@ class MoonrakerClientMock::Impl {
     /// Advance the armed swap by one notification interval. No-op when idle.
     void advance_medusa_swap();
 
-    // --- Snapmaker U1 feeder simulation --------------------------------------
+    // Snapmaker U1 feeder simulation
     // AUTO_FEEDING (and AUTO_FEEDING_BATCH ACTION=DOING) lines name a channel
     // with EXTRUDER=n; gcode_script() answers each by publishing the
     // channel_state sequence the feeder firmware reports, one full
@@ -2394,7 +2506,7 @@ class MoonrakerClientMock::Impl {
     /// delta parse would otherwise carry forward.
     void publish_u1_channel_frame(int ext);
 
-    // --- Standalone IFS module mock -----------------------------------------
+    // Standalone IFS module mock
     // HELIX_MOCK_AMS=ifs-module: pushes the module's objects (ifs /
     // ifs_materials plus its stock-named lane/toolhead sensors) so real
     // discovery sets AmsType::AD5X_IFS and the PRODUCTION AmsBackendAd5xIfs
@@ -2441,8 +2553,11 @@ class MoonrakerClientMock::Impl {
     /// Apply one Z-Mod IFS gcode command token. @return true when the token
     /// was one of ours.
     bool apply_ifs_jacker_gcode(const std::string& cmd, const std::string& gcode);
+    /// The `save_variables` frame: Z-Mod's AUTOINSERT, SILENT,
+    /// USE_TRASH_ON_PRINT and REMOVE_FILAMENT settings, as SAVE_ZMOD_DATA keeps them.
+    [[nodiscard]] nlohmann::json zmod_settings_vars_json() const;
 
-    // --- multiACE mock hardware: its state and commands live in MultiAceRig ---
+    // multiACE mock hardware: its state and commands live in MultiAceRig
     /// Defined in src/mock/moonraker_client_mock_multiace.h, which only src/mock includes.
     struct MultiAceRig;
     std::unique_ptr<MultiAceRig> multiace_;
@@ -2451,7 +2566,7 @@ class MoonrakerClientMock::Impl {
     /// Read the HELIX_MOCK_MULTIACE_* knobs into the members (idempotent).
     void read_multiace_knobs();
 
-    // --- CFS mock (K1 stock dialect) ----------------------------------------
+    // CFS mock (K1 stock dialect)
     // HELIX_MOCK_AMS=cfs: pushes the `box` object so real discovery sets
     // AmsType::CFS and the PRODUCTION AmsBackendCfs runs; try_create_mock()
     // declines this value, same rule as the MedusaHC / IFS-module modes. Pair
@@ -2461,7 +2576,7 @@ class MoonrakerClientMock::Impl {
     bool is_mock_cfs() const;
     /// The K2 Plus's `motor_control` and `fan_feedback` frames.
     void append_k2_status(json& status) const;
-    // --- OpenAMS mock ---------------------------------------------------------
+    // OpenAMS mock
     // HELIX_MOCK_AMS=openams: pushes `oams_manager` so real discovery claims
     // OpenAMS and the PRODUCTION AmsBackendOpenAms runs (mock hardware, real
     // backend). Slot identity is seeded into the lane_data namespace.
@@ -2489,7 +2604,7 @@ class MoonrakerClientMock::Impl {
     void service_openams_dryers(double dt_s);
     [[nodiscard]] nlohmann::json openams_device_json(int unit) const;
 
-    // --- ACEPRO mock hardware: its state and commands live in AceProUnit ---
+    // ACEPRO mock hardware: its state and commands live in AceProUnit
     /// Defined in src/mock/moonraker_client_mock_ace.h, which only src/mock includes.
     struct AceProUnit;
     std::unique_ptr<AceProUnit> ace_;
@@ -2518,7 +2633,7 @@ class MoonrakerClientMock::Impl {
         return cfs_loaded_slot_.load() >= 0;
     }
 
-    // --- multiACE mock hardware (public: the frame builder is what the
+    // multiACE mock hardware (public: the frame builder is what the
     // parity test reads, beside the sibling mock-hardware builders above). ---
     bool is_mock_multiace() const;
     /// The `ace` object frame, the engine's get_status() shape.
@@ -2527,14 +2642,14 @@ class MoonrakerClientMock::Impl {
     /// routed bay's filament, and a side-feeder head its own spool's.
     [[nodiscard]] nlohmann::json multiace_print_task_config_json() const;
 
-    // --- Reforge AFC over ff_toolchange (creator5_afc persona; public for the mock tests) ---
+    // Reforge AFC over ff_toolchange (creator5_afc persona; public for the mock tests)
     bool is_mock_reforge_afc() const;
     /// Every AFC object Reforge's ff-afc.cfg makes AFC publish, keyed as Klipper names them.
     [[nodiscard]] nlohmann::json reforge_afc_status_json() const;
     /// The configfile sections ff-afc.cfg and ff-print-macros.cfg declare.
     [[nodiscard]] nlohmann::json reforge_afc_config_sections() const;
 
-    // --- A stock U1's SnapSwap (HELIX_MOCK_AMS=snapmaker; public for the mock tests) ---
+    // A stock U1's SnapSwap (HELIX_MOCK_AMS=snapmaker; public for the mock tests)
     bool is_mock_u1_snapswap() const;
     /// filament_detect, print_task_config, each head's pins and both feeder sides.
     [[nodiscard]] nlohmann::json u1_snapswap_status_json() const;
@@ -2545,7 +2660,7 @@ class MoonrakerClientMock::Impl {
     void merge_mock_ams_hardware_status(nlohmann::json& into,
                                         const nlohmann::json* only = nullptr) const;
 
-    // --- AFC rigs (HELIX_MOCK_AMS=afc and the multi-unit modes; public for the mock tests) ---
+    // AFC rigs (HELIX_MOCK_AMS=afc and the multi-unit modes; public for the mock tests)
     bool is_mock_afc_rig() const;
     /// Every AFC object the rig publishes, keyed as Klipper names them.
     [[nodiscard]] nlohmann::json afc_rig_status_json() const;
@@ -2558,7 +2673,7 @@ class MoonrakerClientMock::Impl {
     /// `[AFC_extruder <name>]` with its pins, distances and extruder_name; {} when no rig runs.
     [[nodiscard]] nlohmann::json afc_rig_config_sections() const;
 
-    // --- Bondtech INDX mock hardware (public for the mock tests) ---
+    // Bondtech INDX mock hardware (public for the mock tests)
     bool is_mock_indx() const;
     [[nodiscard]] double extruder_target() const {
         return extruder_target_.load();
@@ -2575,12 +2690,13 @@ class MoonrakerClientMock::Impl {
     static const char* print_start_display_message(uint8_t simulated_phase);
 
   private:
-    // --- gcode_script() handlers (moonraker_client_mock_gcode*.cpp) -----------
+    // gcode_script() handlers (moonraker_client_mock_gcode*.cpp)
     // One handler per command family. A handler returns a code to end the
     // script, or std::nullopt to let the checks after it see the same line.
     using GcodeResult = std::optional<int>;
     GcodeResult gcode_skip_wrappers(const std::string& gcode);
     GcodeResult gcode_layer_pause(const std::string& gcode);
+    GcodeResult gcode_led_idle(const std::string& gcode);
     /// Hand each line's command token to @p apply (an IFS mock's
     /// apply_*_gcode); 0 when any line was one of its commands.
     GcodeResult gcode_each_command(const std::string& gcode,
@@ -2622,6 +2738,71 @@ class MoonrakerClientMock::Impl {
     /// SET_PURIFIER_MODE, SET_PURIFIER and the mock-only HELIX_MOCK_TOP_COVER
     /// PRESENT=0|1, which lifts the top off or puts it back. U1 only.
     GcodeResult gcode_u1_purifier(const std::string& gcode);
+    /// STEPPER_RESONANCE_FACTORY_CALIBRATE and the PHASE_STEPPING_* switches. U1 only.
+    GcodeResult gcode_u1_phase_stepping(const std::string& gcode);
+    /// SET_MAIN_STATE MAIN_STATE=<name> and EXIT_TO_IDLE. U1 only.
+    GcodeResult gcode_u1_machine_state(const std::string& gcode);
+
+  public:
+    /// The Flashforge VDS as the ff-vds Klipper module reports it, selected by
+    /// HELIX_MOCK_FF_VDS: unset is Off (no `ff_vds` object anywhere), 1 is Normal,
+    /// "offline" has the VDS unanswering, "fault" faults chamber B's thermistor.
+    enum class FfVdsMode { Off, Normal, Offline, Fault };
+    /// One VDS chamber. state: 0 idle, 1 dehumidifying, 2 drying.
+    struct MockFfVdsChamber {
+        int state = 0;
+        double temperature = 24.0;
+        double humidity = 40.0;
+        double remaining_min = 0.0;
+        double target_c = 24.0;
+        double total_min = 0.0;
+        bool humidity_mode = false;
+    };
+    [[nodiscard]] bool ff_vds_enabled() const {
+        return ff_vds_mode_ != FfVdsMode::Off;
+    }
+    /// The `ff_vds` status object as printer.ff_vds holds it; empty when Off.
+    nlohmann::json ff_vds_status() const;
+    /// Advances both chambers by @p dt simulated seconds and publishes what changed.
+    void service_ff_vds(double dt);
+
+  private:
+    void init_ff_vds_from_env();
+    /// VDS_DRY, VDS_STOP and VDS_AUTO_DEHUMIDIFY with ff-vds's own argument errors.
+    GcodeResult gcode_ff_vds(const std::string& gcode);
+    /// Sends the top-level keys of ff_vds_status() that differ from the last push.
+    void publish_ff_vds();
+    mutable std::mutex ff_vds_mutex_;
+    FfVdsMode ff_vds_mode_ = FfVdsMode::Off;
+    std::array<MockFfVdsChamber, 2> ff_vds_chambers_;
+    nlohmann::json ff_vds_published_;
+
+  public:
+    /// lanetag-klipper's screen contract, selected by HELIX_MOCK_LANETAG: unset or 0 is
+    /// off (no `lanetag_klipper` object), 1 is on, "pa" also sets pressure advance itself,
+    /// "scan" starts with a tag waiting for a slot, "registry" serves a seeded local spool
+    /// registry and reports no Spoolman.
+    [[nodiscard]] bool lanetag_enabled() const {
+        return lanetag_on_;
+    }
+    /// The `lanetag_klipper` status object; empty when off.
+    nlohmann::json lanetag_status() const;
+    /// Moves the lanetag clock on by @p dt simulated seconds and publishes what changed.
+    void service_lanetag(double dt);
+    /// printer.lanetag_klipper.<endpoint>, publishing what it changed.
+    helix::mock::LanetagMockProducer::Reply call_lanetag(std::string_view endpoint,
+                                                         const nlohmann::json& params);
+
+  private:
+    void init_lanetag_from_env();
+    /// NFC_TEST_SCAN [UID=] [MATERIAL=] [COLOR=] [TITLE=] [SPOOL=]: a tag read.
+    GcodeResult gcode_lanetag(const std::string& gcode);
+    /// Sends the top-level keys of lanetag_status() that differ from the last push.
+    void publish_lanetag();
+    mutable std::mutex lanetag_mutex_;
+    bool lanetag_on_ = false;
+    helix::mock::LanetagMockProducer lanetag_;
+    nlohmann::json lanetag_published_;
 
   public:
     enum class MaterialZOffsetMock { None, StartPrintVars, HelixMacro };
@@ -2655,6 +2836,10 @@ class MoonrakerClientMock::Impl {
     void publish_purifier();
     mutable std::mutex purifier_mutex_;
     MockPurifier purifier_;
+    /// The main state SET_MAIN_STATE left; 0 defers to the offset calibration.
+    std::atomic<int> mock_main_state_{0};
+    mutable std::mutex phase_stepping_mutex_;
+    MockPhaseStepping phase_stepping_;
     GcodeResult gcode_heater_temperature(const std::string& gcode);
     GcodeResult gcode_temperature_fan_target(const std::string& gcode);
     GcodeResult gcode_panda_dry_start(const std::string& gcode);
@@ -2699,6 +2884,12 @@ class MoonrakerClientMock::Impl {
     void service_pa_tower();
     /// Stops the tower and disarms its sweep. Called when the print leaves PRINTING.
     void end_pa_tower();
+    /// Reads the RESPOND lines a print file carries and how far into the file
+    /// each sits, so the simulated print echoes them as its progress passes them
+    /// (the First-Layer Coach's strip markers).
+    void load_respond_markers(const std::string& path);
+    /// Echoes every RESPOND line the print's progress has passed. Sim thread.
+    void service_respond_markers();
     void complete_print_internal();
     GcodeResult gcode_probe_calibrate(const std::string& gcode);
     /// MOTOR_CALIBRATE as the Kalico K2 port's motor_control.py answers it.
@@ -2734,6 +2925,11 @@ class MoonrakerClientMock::Impl {
     std::atomic<int> ifs_jacker_chan_{0};
     std::atomic<bool> ifs_jacker_head_loaded_{false};
     std::atomic<uint32_t> ifs_jacker_presence_{0};
+    /// Stock Z-Mod's settings, at its defaults until a SAVE_ZMOD_DATA call.
+    std::atomic<int> zmod_autoinsert_{1};
+    std::atomic<int> zmod_silent_{0};
+    std::atomic<int> zmod_use_trash_on_print_{1};
+    std::atomic<int> zmod_remove_filament_{0};
     /// HELIX_MOCK_IFS_OFFLINE=1: zmod_ifs reports `available: false`, the IFS's
     /// serial link down, with its last port reading kept.
     bool ifs_jacker_offline_ = false;

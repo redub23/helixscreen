@@ -112,23 +112,20 @@ enum class AmsMiniMode { BAR, SPOOL };
  * per-slot subjects inside each cell's embedded ams_lane_spool widget, so
  * they carry no cache here.
  */
-struct SpoolCellData {
-    helix::ui::LaneState lane_state = helix::ui::LaneState::Empty;
-    std::string material;       // "" => label reads "--"
-    int remaining_pct = -1;     // actual % remaining; -1 = unknown (blank label)
-    bool active = false;        // actively-loaded lane (success-colored badge)
-    int slot = -1;              // global slot index; -1 = the cell's own position
-    int mapped_tool = -1;       // the tool this lane feeds; -1 = none
-    bool tool_override = false; // the user remapped that tool
-    float remaining_g = -1.0f;  // grams left; < 0 = unknown
+namespace helix::ui {
+namespace {
+struct SpoolCellData : LaneSummary {
+    int slot = -1; // global slot index; -1 = the cell's own position
 
     bool operator==(const SpoolCellData& o) const {
-        return lane_state == o.lane_state && material == o.material &&
-               remaining_pct == o.remaining_pct && active == o.active && slot == o.slot &&
-               mapped_tool == o.mapped_tool && tool_override == o.tool_override &&
-               remaining_g == o.remaining_g;
+        return state == o.state && material == o.material && remaining_pct == o.remaining_pct &&
+               active == o.active && slot == o.slot && mapped_tool == o.mapped_tool &&
+               tool_override == o.tool_override && remaining_g == o.remaining_g;
     }
 };
+} // namespace
+} // namespace helix::ui
+using helix::ui::SpoolCellData;
 
 /**
  * @brief Per-unit row info for multi-unit stacked display
@@ -210,6 +207,14 @@ struct AmsMiniStatusData {
 
     // The grid view's pooled unit groups, rebuilt when the units change.
     std::vector<UnitGroupObj> unit_groups;
+
+    // The int subject (XML attribute "min_height_subject") this widget
+    // publishes the least height its spool view draws one usable row in: 0
+    // where the bars draw whatever the height (too narrow for spools, or no
+    // height at this width will do). Looked up by name at every publish, so a
+    // host that withdraws it is never written after it is freed.
+    std::string min_height_subject;
+    int spool_min_h = 0;
 
     // Where the lane bars sit along the widget's width (XML attribute
     // "bars_align": "center", the default, or "start").
@@ -794,7 +799,7 @@ static void apply_spools_card_surface(AmsMiniStatusData* data) {
  * reserves room for cannot drift from what actually gets drawn.
  */
 static const char* spool_material_text(const SpoolCellData& cd) {
-    return helix::ui::lane_material_text(cd.lane_state, cd.material.c_str());
+    return helix::ui::lane_material_text(cd.state, cd.material.c_str());
 }
 
 /**
@@ -892,6 +897,35 @@ static lv_obj_t* create_spool_cell(lv_obj_t* parent, int slot_index, int spool_s
     snprintf(nm, sizeof(nm), "spool_badge_%d", slot_index);
     ams_draw::set_lane_badge_number(lv_obj_find_by_name(cell, nm), spool_badge_number(slot_index));
     return cell;
+}
+
+void helix::ui::ams_spool_cell_fill(lv_obj_t* cell, int slot, int text_w) {
+    if (!cell || slot < 0)
+        return;
+    const helix::ui::LaneSummary lane = helix::ui::lane_summary(slot);
+    const bool ghosted = lane.state == helix::ui::LaneState::Ghosted;
+    char nm[32];
+    // DECLARATIVE_OK: measured layout, the width the strip gives its own cells.
+    snprintf(nm, sizeof(nm), "spool_text_%d", slot);
+    if (lv_obj_t* col = lv_obj_find_by_name(cell, nm))
+        lv_obj_set_width(col, text_w);
+    snprintf(nm, sizeof(nm), "spool_material_%d", slot);
+    if (lv_obj_t* mat = lv_obj_find_by_name(cell, nm)) {
+        lv_obj_set_width(mat, text_w);
+        lv_label_set_long_mode(mat, LV_LABEL_LONG_MODE_DOTS);
+    }
+    snprintf(nm, sizeof(nm), "spool_badge_%d", slot);
+    ams_draw::set_lane_badge_number(lv_obj_find_by_name(cell, nm), spool_badge_number(slot));
+    ams_draw::set_lane_badge_active(lv_obj_find_by_name(cell, nm), lane.active);
+    snprintf(nm, sizeof(nm), "spool_material_%d", slot);
+    helix::ui::set_row_label_text(cell, nm,
+                                  helix::ui::lane_material_text(lane.state, lane.material.c_str()));
+    if (lv_obj_t* mat = lv_obj_find_by_name(cell, nm))
+        lv_obj_set_state(mat, LV_STATE_USER_1, ghosted);
+    snprintf(nm, sizeof(nm), "spool_pct_%d", slot);
+    helix::ui::set_row_label_text(cell, nm, helix::ui::lane_remaining_text(lane, true).c_str());
+    if (lv_obj_t* pct = lv_obj_find_by_name(cell, nm))
+        lv_obj_set_state(pct, LV_STATE_USER_1, ghosted);
 }
 
 /// Draw @p label in @p font when the grid chose a face other than the label's
@@ -1374,7 +1408,7 @@ static int widest_meta_line(const GridInputs& in, const lv_font_t* font) {
     int widest = 0;
     for (const SpoolCellData& cd : in.data->spool_cells) {
         int w = 0;
-        if (cd.remaining_pct >= 0 && cd.lane_state != helix::ui::LaneState::Empty) {
+        if (cd.remaining_pct >= 0 && cd.state != helix::ui::LaneState::Empty) {
             lv_point_t size;
             lv_text_get_size(&size, (std::to_string(cd.remaining_pct) + "%").c_str(), font, 0, 0,
                              LV_COORD_MAX, LV_TEXT_FLAG_NONE);
@@ -1540,6 +1574,97 @@ bool helix::ui::ams_mini_grid_prefers_flat(int grouped_spool, int flat_spool, in
     return grouped_spool < min_spool || grouped_spool * 3 < flat_spool * 2;
 }
 
+/**
+ * @brief The spool view's layout in the box @p in describes: every lane in the
+ * box when they fit at a usable spool (plan_fit()), else as many rows as the
+ * height holds, scrolling sideways (plan_scroll()). An auto tray on a rig of
+ * several units titles their groups while that costs the spools little.
+ *
+ * spool <= 0 when not even one usable row fits: the bars draw instead.
+ * @p grid_spans receives the spans the plan lays out.
+ */
+static GridChoice plan_spool_view(const GridInputs& in, const std::vector<UnitSpan>& spans,
+                                  bool may_title, std::vector<UnitSpan>* grid_spans) {
+    const UnitSpan all{-1, 0, static_cast<int>(in.data->spool_cells.size())};
+    const int usable = helix::ui_px(helix::ui::kAmsUsableSpoolPx);
+    *grid_spans = {all};
+    GridChoice grid = plan_fit(in, {all});
+    if (may_title) {
+        // The unit groups' titles and boxes cost room: a rig whose groups leave
+        // no usable spool, or cost it more than a third, draws one block.
+        GridChoice titled = plan_fit(in, spans);
+        if (titled.plan.spool > 0 &&
+            !helix::ui::ams_mini_grid_prefers_flat(titled.plan.spool, grid.plan.spool, usable)) {
+            grid = std::move(titled);
+            *grid_spans = spans;
+        }
+    }
+    if (grid.plan.spool <= 0) {
+        grid = plan_scroll(in, {all});
+        *grid_spans = {all};
+        if (may_title) {
+            // Titled groups, while they keep at least half the block's rows.
+            GridChoice titled = plan_scroll(in, spans);
+            if (titled.plan.spool > 0 &&
+                plan_row_count(titled.plan) * 2 >= plan_row_count(grid.plan)) {
+                grid = std::move(titled);
+                *grid_spans = spans;
+            }
+        }
+    }
+    return grid;
+}
+
+/**
+ * @brief The least height of the whole widget whose spool view, at the width
+ * @p in describes, lays out one usable row (plan_spool_view()); 0 when no
+ * height does, because the box is too narrow for the lanes' text.
+ *
+ * @p container and @p row add the widget's and the spool row's own padding and
+ * border to the spool view's box.
+ */
+static int spool_view_min_h(GridInputs in, const std::vector<UnitSpan>& spans, bool may_title,
+                            lv_obj_t* container, lv_obj_t* row) {
+    std::vector<UnitSpan> grid_spans;
+    auto fits = [&](int h) {
+        in.avail_h = h;
+        return plan_spool_view(in, spans, may_title, &grid_spans).plan.spool > 0;
+    };
+    // A height that fits, doubling from the box's own; past this no taller
+    // box helps.
+    constexpr int kTallestPx = 4096;
+    int hi = std::max(in.avail_h, 1);
+    while (!fits(hi)) {
+        if (hi >= kTallestPx)
+            return 0;
+        hi = std::min(hi * 2, kTallestPx);
+    }
+    int lo = 0; // fits(lo) is false or unasked
+    while (hi - lo > 1) {
+        const int mid = lo + (hi - lo) / 2;
+        if (fits(mid))
+            hi = mid;
+        else
+            lo = mid;
+    }
+    const int row_chrome = lv_obj_get_style_pad_top(row, LV_PART_MAIN) +
+                           lv_obj_get_style_pad_bottom(row, LV_PART_MAIN) +
+                           2 * lv_obj_get_style_border_width(row, LV_PART_MAIN);
+    const int own_chrome = lv_obj_get_style_pad_top(container, LV_PART_MAIN) +
+                           lv_obj_get_style_pad_bottom(container, LV_PART_MAIN) +
+                           2 * lv_obj_get_style_border_width(container, LV_PART_MAIN);
+    return hi + row_chrome + own_chrome;
+}
+
+/// Publish the spool view's least height to the host's subject, if it named one.
+static void publish_spool_min_h(const AmsMiniStatusData* data) {
+    if (data->min_height_subject.empty())
+        return;
+    lv_subject_t* subject = lv_xml_find_subject(nullptr, data->min_height_subject.c_str());
+    if (subject && lv_subject_get_int(subject) != data->spool_min_h)
+        lv_subject_set_int(subject, data->spool_min_h);
+}
+
 static void on_spools_size_changed(lv_event_t* e) {
     lv_obj_t* sc = lv_event_get_target_obj(e);
     auto* data = get_data(static_cast<lv_obj_t*>(lv_event_get_user_data(e)));
@@ -1627,12 +1752,11 @@ static bool rebuild_spools(AmsMiniStatusData* data) {
     const lv_font_t* pct_font = theme_manager_get_font("font_xs");
     const int pct_h = line_h(pct_font, 12);
 
-    // ---- Plan
+    // Plan
     // Every lane at a usable spool: all of them in the box when they fit (the
     // largest spool), else as many rows as the height holds, scrolling
     // sideways. Only an auto tray (the home tile) titles its unit groups.
     const std::vector<UnitSpan> spans = unit_spans(data);
-    const UnitSpan all{-1, 0, static_cast<int>(data->spool_cells.size())};
     // The tool chip shares the remaining line, so the line is as tall as the
     // taller of the two when any lane shows one.
     bool chips = false;
@@ -1651,33 +1775,12 @@ static bool rebuild_spools(AmsMiniStatusData* data) {
         helix::ui_px(data->fill || data->fill_auto ? kFillMaxSpoolImgPx : kMaxSpoolImgPx);
     in.scrollbar_h = scrollbar_room_px(sc, gap);
     const bool may_title = data->fill_auto && spans.size() >= 2;
-    const int usable = helix::ui_px(helix::ui::kAmsUsableSpoolPx);
 
-    std::vector<UnitSpan> grid_spans = {all};
-    GridChoice grid = plan_fit(in, {all});
-    if (may_title) {
-        // The unit groups' titles and boxes cost room: a rig whose groups leave
-        // no usable spool, or cost it more than a third, draws one block.
-        GridChoice titled = plan_fit(in, spans);
-        if (titled.plan.spool > 0 &&
-            !helix::ui::ams_mini_grid_prefers_flat(titled.plan.spool, grid.plan.spool, usable)) {
-            grid = std::move(titled);
-            grid_spans = spans;
-        }
-    }
-    if (grid.plan.spool <= 0) {
-        grid = plan_scroll(in, {all});
-        grid_spans = {all};
-        if (may_title) {
-            // Titled groups, while they keep at least half the block's rows.
-            GridChoice titled = plan_scroll(in, spans);
-            if (titled.plan.spool > 0 &&
-                plan_row_count(titled.plan) * 2 >= plan_row_count(grid.plan)) {
-                grid = std::move(titled);
-                grid_spans = spans;
-            }
-        }
-    }
+    std::vector<UnitSpan> grid_spans;
+    GridChoice grid = plan_spool_view(in, spans, may_title, &grid_spans);
+    if (!data->min_height_subject.empty())
+        data->spool_min_h =
+            spool_view_min_h(in, spans, may_title, data->container, data->spools_row);
     spdlog::debug("[AmsMiniStatus] spool view {}x{}: spool {} cell {}x{} rows {} groups {}{}",
                   avail_w, avail_h, grid.plan.spool, grid.plan.cell_w, grid.plan.row_h,
                   plan_row_count(grid.plan), grid_spans.size(),
@@ -1826,7 +1929,7 @@ static bool rebuild_spools(AmsMiniStatusData* data) {
         const bool show_text = text_w > 0;
         // Ghost the whole text group together: a full-strength percent beside a
         // dimmed material would read as two different lanes.
-        const bool ghosted = cd.lane_state == helix::ui::LaneState::Ghosted;
+        const bool ghosted = cd.state == helix::ui::LaneState::Ghosted;
         lv_obj_t* col = cell_part(cell, "spool_text_%d", slot);
         if (col) {
             lv_obj_set_width(col, text_w);
@@ -1875,19 +1978,15 @@ static bool rebuild_spools(AmsMiniStatusData* data) {
         if (pct) {
             // Grams left when the lane knows them and they fit beside the chip;
             // else the percent.
-            std::string remaining;
-            // An empty lane says so in its name; "0 g" under it adds nothing.
-            const bool empty = cd.lane_state == helix::ui::LaneState::Empty;
-            if (!empty && cd.remaining_pct >= 0)
-                remaining = std::to_string(cd.remaining_pct) + "%";
-            if (!empty && cd.remaining_g >= 0.0f && meta_font) {
+            bool grams_fit = false;
+            if (cd.remaining_g >= 0.0f && meta_font) {
                 const std::string grams = helix::format_spool_grams(cd.remaining_g);
                 lv_point_t size;
                 lv_text_get_size(&size, grams.c_str(), meta_font, 0, 0, LV_COORD_MAX,
                                  LV_TEXT_FLAG_NONE);
-                if (size.x + chip_w <= text_w)
-                    remaining = grams;
+                grams_fit = size.x + chip_w <= text_w;
             }
+            std::string remaining = helix::ui::lane_remaining_text(cd, grams_fit);
             // A percent that cannot sit beside the chip gives way to it: the
             // spool already draws how full it is.
             if (!remaining.empty() && chip_w > 0 && meta_font) {
@@ -1952,6 +2051,16 @@ static void rebuild(AmsMiniStatusData* data) {
 static void rebuild_once(AmsMiniStatusData* data) {
     data->mode =
         (data->width_px >= helix::widget_size::w_normal()) ? AmsMiniMode::SPOOL : AmsMiniMode::BAR;
+    // Read after the views below have settled, whichever one draws.
+    struct PublishMinH {
+        AmsMiniStatusData* d;
+        ~PublishMinH() {
+            publish_spool_min_h(d);
+        }
+    } publish_min_h{data};
+    // Too narrow for spools: the bars draw at any height.
+    if (data->mode == AmsMiniMode::BAR)
+        data->spool_min_h = 0;
     if (data->mode == AmsMiniMode::SPOOL) {
         if (data->bars_container)
             lv_obj_set_hidden(data->bars_container, true);
@@ -2164,7 +2273,7 @@ void ui_ams_mini_status_set_slot_label(lv_obj_t* obj, int slot_index, const char
     c.remaining_pct = remaining_pct;
     // No classification source on this path: a lane carrying a material reads
     // as present, an empty one as Empty (the label rule's two visible halves).
-    c.lane_state = c.material.empty() ? helix::ui::LaneState::Empty : helix::ui::LaneState::Present;
+    c.state = c.material.empty() ? helix::ui::LaneState::Empty : helix::ui::LaneState::Present;
 }
 
 /** Timer callback for deferred refresh */
@@ -2328,40 +2437,16 @@ static void sync_from_ams_state(AmsMiniStatusData* data) {
     // Spool-mode label/badge cache (uncapped, so the wide spool view sees
     // every lane on multi-unit systems). The spool graphic, fill, ghosting
     // and error dot are NOT collected: each cell's embedded ams_lane_spool
-    // renders them from the per-slot subjects. The lane classification and
-    // the active-loaded flag are read from those same subjects rather than
-    // re-derived here, so the strip's labels and its graphics cannot disagree
-    // about one lane (out-of-range lanes have no subject and read
-    // Empty/inactive, ams_slot's fallback).
+    // renders them from the per-slot subjects, which lane_summary() reads too.
     data->spool_cells.clear();
     data->spool_cells.reserve(static_cast<size_t>(slot_count));
     for (int i = 0; i < slot_count; ++i) {
         if (info.slot_absent(i)) {
             continue;
         }
-        helix::SlotInfo slot = backend->get_slot_info(i);
-        int rem = -1;
-        float p = slot.get_remaining_percent();
-        if (p >= 0.0f)
-            rem = static_cast<int>(p + 0.5f);
-
-        lv_subject_t* lane_state_subject =
-            helix::AmsState::instance().get_slot_lane_state_subject(i);
-        lv_subject_t* active_subject =
-            helix::AmsState::instance().get_slot_active_loaded_subject(i);
-
         SpoolCellData& c = data->spool_cells.emplace_back();
+        static_cast<helix::ui::LaneSummary&>(c) = helix::ui::lane_summary(i);
         c.slot = i;
-        c.lane_state =
-            lane_state_subject
-                ? static_cast<helix::ui::LaneState>(lv_subject_get_int(lane_state_subject))
-                : helix::ui::LaneState::Empty;
-        c.material = slot.material;
-        c.remaining_pct = rem;
-        c.active = active_subject && lv_subject_get_int(active_subject) != 0;
-        c.mapped_tool = slot.mapped_tool;
-        c.tool_override = slot.tool_mapping_override;
-        c.remaining_g = slot.remaining_weight_g;
     }
 
     // On the AMS panel's path (its rule), and in use or holding a spool.
@@ -2428,6 +2513,11 @@ static void ui_ams_mini_status_xml_apply(lv_xml_parser_state_t* state, const cha
         helix::ui::ams_mini_status_set_fill(obj, lv_streq(fill_str, "auto") ? AmsMiniFill::Auto
                                                  : lv_xml_to_bool(fill_str) ? AmsMiniFill::On
                                                                             : AmsMiniFill::Off);
+    }
+
+    if (const char* subject = lv_xml_get_value_of(attrs, "min_height_subject")) {
+        // Published from the next rebuild, which the first layout brings.
+        data->min_height_subject = subject;
     }
 
     const char* bars_align_str = lv_xml_get_value_of(attrs, "bars_align");

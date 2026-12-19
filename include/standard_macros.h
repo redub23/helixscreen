@@ -313,9 +313,7 @@ class StandardMacros {
      */
     void init(const helix::PrinterDiscovery& hardware, const std::string& printer_type = "");
 
-    // ========================================================================
     // Observability
-    // ========================================================================
 
     /**
      * @brief Initialize the subjects this registry publishes
@@ -371,9 +369,7 @@ class StandardMacros {
         return initialized_;
     }
 
-    // ========================================================================
     // Slot Access
-    // ========================================================================
 
     /**
      * @brief Get info for a specific slot
@@ -417,6 +413,15 @@ class StandardMacros {
                                             const helix::PrinterDiscovery& hardware) const;
 
     /**
+     * @brief Whether @p macro_name controls the print job itself
+     *
+     * CANCEL_PRINT, PAUSE and RESUME, and whatever the Cancel, Pause and Resume
+     * slots run on this printer (a firmware's renamed macro included).
+     * Case-insensitive.
+     */
+    [[nodiscard]] bool is_print_control_macro(const std::string& macro_name) const;
+
+    /**
      * @brief Get slot enum from slot name
      * @param name Slot name (e.g., "load_filament")
      * @return Slot enum, or nullopt if not found
@@ -430,9 +435,7 @@ class StandardMacros {
      */
     [[nodiscard]] static std::string slot_to_name(StandardMacroSlot slot);
 
-    // ========================================================================
     // Configuration
-    // ========================================================================
 
     /**
      * @brief Set user-configured macro for a slot
@@ -455,9 +458,7 @@ class StandardMacros {
      */
     void save_to_config();
 
-    // ========================================================================
     // Execution
-    // ========================================================================
 
     /**
      * @brief Execute the macro for a slot

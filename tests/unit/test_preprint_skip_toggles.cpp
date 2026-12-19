@@ -29,6 +29,10 @@
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "preprint_skip_wrappers.h"
+#include "printer_composite_visibility_state.h"
+#include "printer_discovery.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "queued_job_start.h"
 
@@ -283,9 +287,7 @@ TEST_CASE_METHOD(SkipToggleFixture, "an empty mesh as Klipper reports it offers 
     CHECK_FALSE(offered("bed_mesh"));
 }
 
-// ============================================================================
 // HELIX_MOCK_SKIP_WRAPPERS
-// ============================================================================
 
 TEST_CASE("the mock with HELIX_MOCK_SKIP_WRAPPERS has the wrappers loaded",
           "[skip_wrappers][mock]") {
@@ -325,9 +327,7 @@ TEST_CASE("the mock without the knob has no wrappers", "[skip_wrappers][mock]") 
     CHECK_FALSE(mock.impl().consume_skip(Op::Qgl));
 }
 
-// ============================================================================
 // A queued job started from the home tile
-// ============================================================================
 
 namespace {
 

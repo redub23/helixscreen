@@ -20,7 +20,7 @@ yml_code() {
 
 # Platforms the release workflow builds, from the plan job's matrix.
 ci_platforms() {
-    release_matrix_platforms "$YML" | sort -u
+    release_matrix_platforms "$YML" | LC_ALL=C sort -u
 }
 
 # Platforms mk/cross.mk can package: the shared release_targets() derivation
@@ -30,7 +30,7 @@ make_platforms() {
     release_targets "$CROSS_MK" \
         | sed -e 's/^release-//' \
         | grep -vxE "$CI_EXEMPT" \
-        | sort -u
+        | LC_ALL=C sort -u
 }
 
 # Make targets that are deliberately not release platforms, as an ERE
@@ -56,8 +56,8 @@ CI_EXEMPT=''
     [ -n "$mk" ] || fail "could not parse release-* targets out of $CROSS_MK"
 
     local only_ci only_mk
-    only_ci=$(comm -23 <(printf '%s\n' "$ci") <(printf '%s\n' "$mk"))
-    only_mk=$(comm -13 <(printf '%s\n' "$ci") <(printf '%s\n' "$mk"))
+    only_ci=$(LC_ALL=C comm -23 <(printf '%s\n' "$ci") <(printf '%s\n' "$mk"))
+    only_mk=$(LC_ALL=C comm -13 <(printf '%s\n' "$ci") <(printf '%s\n' "$mk"))
 
     [ -z "$only_ci" ] || fail "release.yml builds platforms mk/cross.mk cannot package: $(echo $only_ci)"
     [ -z "$only_mk" ] || fail "mk/cross.mk packages platforms release.yml never builds: $(echo $only_mk)
@@ -79,7 +79,7 @@ CI_EXEMPT=''
 }
 
 @test "release.yml uploads symbol maps to R2" {
-    # Assert the upload COMMAND, not the path. `symbols/v.*\.sym` used to match
+    # Assert the upload COMMAND, not the path. `symbols/v.*\.sym` would match
     # the prose comment at the top of the file that describes the R2 layout, so
     # the real aws-s3 step could have been deleted outright and this stayed green.
     yml_code \
