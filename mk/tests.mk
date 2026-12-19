@@ -90,6 +90,22 @@ ENV_LEAK_GATE ?= 1
 # this share of the box carry [serial] and run alone afterwards.
 SLOW_SHARDS ?= 16
 
+# A sweep in declaration order splits its cases by measured time
+# (scripts/shard_plan.py, one --input-file per shard) rather than by Catch2's
+# position, which packs a run of heavy files into one shard and sets the
+# sweep's wall time by it. SHARD_WEIGHTS holds the times; `make shard-weights`
+# rewrites it. SHARD_PLAN=0 splits by position. CI's unit legs run the plan
+# land-gate's full CI_SHARDS sweep runs, so that sweep puts the same cases in
+# one process as CI; a selected sweep plans only its subset.
+# Only a sweep of at most SHARD_PLAN_MAX shards (the cores this process may
+# use) is planned: with more shards than cores the shards queue for the CPU,
+# the slowest no longer sets the wall time, and the plan's listing (6 s at 96
+# shards) is pure cost, so those split by position. CI's layout (CI_SHARDS) is
+# always planned, on a host of any size, so land-gate matches CI's composition.
+SHARD_PLAN ?= 1
+SHARD_PLAN_MAX ?= $(shell n=$$(nproc 2>/dev/null || echo 4); echo $$(( n > $(CI_SHARDS) ? n : $(CI_SHARDS) )))
+SHARD_WEIGHTS ?= tests/shard_weights.tsv
+
 # Catch2 shards by position, so declaration order packs a file's slow cases into
 # one shard. A fixed-seed shuffle spreads them and stays reproducible; a failing
 # shard's diagnostics print the exact command, order flags included.
@@ -130,8 +146,22 @@ define run_tests_parallel
 	mkdir -p "$(SHARD_ARTIFACT_ROOT)"; \
 	shard_dir=$$(mktemp -d "$(SHARD_ARTIFACT_ROOT)/helix-shards-XXXXXX"); \
 	export shard_dir; \
+	shard_plan=""; shard_layout=$(or $(2),$(NPROCS)); \
+	if [ "$(SHARD_PLAN)" = 1 ] && [ -z "$(strip $(3))" ] && [ $(or $(2),$(NPROCS)) -le $(SHARD_PLAN_MAX) ]; then \
+		if [ ! -f scripts/shard_plan.py ] || [ ! -f "$(SHARD_WEIGHTS)" ]; then \
+			echo "$(YELLOW)⚠ shards split by position: scripts/shard_plan.py or $(SHARD_WEIGHTS) is not in this tree$(RESET)"; \
+		else \
+			python3 scripts/shard_plan.py plan --bin "$${helix_run_bin:-$(TEST_BIN)}" --weights "$(SHARD_WEIGHTS)" \
+				--shards $(or $(2),$(NPROCS)) --out "$$shard_dir/plan" -- $(1) || { \
+				echo "$(RED)$(BOLD)✗ the shard plan failed (SHARD_PLAN=0 splits by position)$(RESET)"; exit 1; }; \
+			shard_plan="$$shard_dir/plan"; shard_layout="plan:$$shard_plan"; \
+		fi; \
+	fi; \
+	export shard_plan; \
 	run_shard() { \
-		(echo "=== shard $$1/$(or $(2),$(NPROCS)) host=$$(hostname) nproc=$$(nproc 2>/dev/null || echo '?') git=$$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ts=$$(date -Iseconds) budget=$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}s order=$(or $(3),decl seed=0)"; HELIX_TEST_PROGRESS_FILE="$$shard_dir/$$1.progress" $(call timeout_run,$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}) "$${helix_run_bin:-$(TEST_BIN)}" $(1) $(3) --shard-count $(or $(2),$(NPROCS)) --shard-index $$1 2>&1; echo $$? > "$$shard_dir/$$1.exit") | \
+		if [ -n "$$shard_plan" ]; then set -- "$$1" -# --input-file "$$shard_plan/$$1.txt"; \
+		else set -- "$$1" $(1) $(3) --shard-count $(or $(2),$(NPROCS)) --shard-index "$$1"; fi; \
+		(echo "=== shard $$1/$(or $(2),$(NPROCS)) host=$$(hostname) nproc=$$(nproc 2>/dev/null || echo '?') git=$$(git rev-parse --short HEAD 2>/dev/null || echo unknown) ts=$$(date -Iseconds) budget=$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}s order=$(or $(3),decl seed=0) split=$${shard_plan:+measured}$${shard_plan:-position}"; HELIX_TEST_PROGRESS_FILE="$$shard_dir/$$1.progress" $(call timeout_run,$${SHARD_BUDGET:-$(SHARD_TIMEOUT)}) "$${helix_run_bin:-$(TEST_BIN)}" "$${@:2}" 2>&1; echo $$? > "$$shard_dir/$$1.exit") | \
 			tee "$$shard_dir/$$1.log" | sed "s/^/[shard $$1] /"; \
 	}; \
 	run_batch() { for s in "$$@"; do run_shard "$$s" & done; wait; }; \
@@ -199,8 +229,20 @@ define run_tests_parallel
 	fi; \
 	ran_cases=$$(cat "$$shard_dir"/*.log 2>/dev/null | grep -oE "in [0-9]+ test cases?\)|test cases: +[0-9]+" | \
 		grep -oE "[0-9]+" | awk '{ s += $$1 } END { print s + 0 }'); \
+	if [ -n "$$shard_plan" ]; then \
+		for i in $$(seq 0 $$(($(or $(2),$(NPROCS))-1))); do \
+			ran=$$(grep -oE "in [0-9]+ test cases?\)|test cases: +[0-9]+" "$$shard_dir/$$i.log" 2>/dev/null | \
+				grep -oE "[0-9]+" | awk '{ s += $$1 } END { print s + 0 }'); \
+			planned=$$(cat "$$shard_plan/$$i.count" 2>/dev/null); \
+			if [ "$$ran" != "$$planned" ]; then \
+				echo "$(RED)$(BOLD)✗ Shard $$i ran $$ran of the $${planned:-?} case(s) its plan holds (plan and logs: $$shard_dir)$(RESET)"; \
+				failed=1; \
+				case " $$suspect " in *" $$i "*) ;; *) suspect="$$suspect $$i" ;; esac; \
+			fi; \
+		done; \
+	fi; \
 	if [ -n "$$suspect" ]; then \
-		$(call diagnose_shards,$$shard_dir,$$suspect,$(1),$(or $(2),$(NPROCS)),$(3)); \
+		$(call diagnose_shards,$$shard_dir,$$suspect,$(1),$$shard_layout,$(3)); \
 	else \
 		rm -rf "$$shard_dir"; \
 	fi; \
@@ -422,9 +464,8 @@ TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/pwm_sound_backend.o)
 # the host. The gate decides what SHIPS, not what is testable - same
 # treatment as the sysfs PWM backend above.
 TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/jz_pwm_sound_backend.o)
-# The PCM pipe backend ships in the MIPS builds only, but
-# tests/unit/test_pcm_pipe_sound_backend.cpp drives it against a fake player
-# on the host - same treatment again.
+# The PCM pipe backend ships on MIPS only, but its unit test drives it on the
+# host against a fake player: the platform gate decides what ships, not what is testable.
 TEST_APP_OBJS := $(sort $(TEST_APP_OBJS) $(OBJ_DIR)/sound/pcm_pipe_sound_backend.o)
 # The timelapse player's YUV converter ships in the Android app only (it needs
 # libyuv); tests/unit/test_timelapse_yuv.cpp converts real images with it.
@@ -575,7 +616,7 @@ unit-sweep: test-build
 # land-gate writes the slow row.
 GATE_UNIT_DIR = $(BUILD_DIR)/gate-unit
 GATE_UNIT_SLOW_MARK := === land-gate slow tier ===
-GATE_CI_NPROCS ?= 8
+GATE_CI_NPROCS ?= $(CI_SHARDS)
 GATE_CI_SHARD_TIMEOUT ?= 600
 GATE_CI_SELECT ?=
 GATE_SLOW_SELECT ?=
@@ -669,6 +710,36 @@ test-run:
 .PHONY: dev-timing
 dev-timing:
 	$(Q)python3 scripts/helix-dev-timing.py
+
+# shard-weights: rewrite SHARD_WEIGHTS, the measured case times the sweep's
+# shard plan balances by. Runs the fast tier SHARD_WEIGHT_RUNS times, split by
+# position into SHARD_WEIGHT_SHARDS processes, and keeps each case's median.
+# Measure on a quiet zeus: scripts/test-host-run.sh exec --build -- make shard-weights,
+# then copy the file back from the tree's mirror. Each process holds a jobpool
+# token when a pool is live, and a run with a failing shard writes nothing: a
+# case that failed early is timed short.
+SHARD_WEIGHT_RUNS ?= 3
+SHARD_WEIGHT_SHARDS ?= 8
+.PHONY: shard-weights
+shard-weights: test-build
+	@$(call run_snapshot,$(TEST_BIN)) mkdir -p "$(BUILD_DIR)"; out=$$(mktemp -d "$(BUILD_DIR)/shard-weights-XXXXXX"); files=""; \
+	jp=""; if scripts/helix-claim pool >/dev/null; then jp="$${HELIX_JOBPOOL:-jobpool} with-token --"; fi; \
+	for r in $$(seq 1 $(SHARD_WEIGHT_RUNS)); do \
+		echo "$(CYAN)shard-weights: run $$r of $(SHARD_WEIGHT_RUNS), $(SHARD_WEIGHT_SHARDS) shards, load $$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)$(RESET)"; \
+		pids=""; \
+		for i in $$(seq 0 $$(($(SHARD_WEIGHT_SHARDS) - 1))); do \
+			files="$$files $$out/$$r-$$i.xml"; \
+			$$jp "$${helix_run_bin:-$(TEST_BIN)}" "~[.] ~[slow]" --durations yes -r xml::out="$$out/$$r-$$i.xml" -r compact::out=/dev/null \
+				--shard-count $(SHARD_WEIGHT_SHARDS) --shard-index $$i & \
+			pids="$$pids $$!"; \
+		done; \
+		bad=""; for p in $$pids; do wait $$p || bad=1; done; \
+		if [ -n "$$bad" ]; then \
+			echo "$(RED)$(BOLD)✗ shard-weights: a shard of run $$r failed; $(SHARD_WEIGHTS) is unchanged (results: $$out)$(RESET)"; \
+			exit 1; \
+		fi; \
+	done; \
+	python3 scripts/shard_plan.py weights --out "$(SHARD_WEIGHTS)" $$files && find "$$out" -name '*.xml' -delete && rmdir "$$out"
 
 # Run unit tests SEQUENTIALLY (for debugging or clean output)
 # Slower but useful when you need to see exact test ordering or debug failures
@@ -1096,7 +1167,7 @@ test-smoke: test-build
 # exec'ing with neither would leave Phase 2 at -j1, building hundreds of files
 # serially.
 ifndef _PARALLEL_GUARD
-$(TEST_BIN): FORCE | prune-orphan-test-objs
+$(TEST_BIN): FORCE | prune-orphan-test-objs translation-packs
 	@# Phase 1 has no object prerequisites, so this is the last point at which
 	@# a toolchain swap can still be caught before test objects compile.
 	$(check-toolchain-change)
@@ -1117,11 +1188,13 @@ else
 # so without them nothing here ever evaluates the archive's own rule and a tree
 # whose archive predates the current libhv patches links it silently. Both are
 # filtered out of the command line — the archive is already in LDFLAGS, and
-# repeating it changes link order.
+# repeating it changes link order. $(SDL2_LIB) is the same (empty with a system
+# SDL2): the app's link builds it, and a tree that only runs tests never links
+# the app.
 TEST_LINK_INPUTS = $(TEST_CORE_DEPS) $(TEST_LVGL_DEPS) $(TEST_APP_OBJS) $(TEST_TOOL_OBJS) \
                    $(DNS_RESOLV_OBJ) $(TEST_EVDEV_OBJ) $(MOCK_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) \
                    $(LIBYUV_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(OBJCPP_OBJS) \
-                   $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(TEST_PLATFORM_DEPS)
+                   $(SDL2_LIB) $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(TEST_PLATFORM_DEPS)
 
 # The source tree this build compiles, measured once as this make starts and
 # before anything compiles, so an edit saved mid-build is not recorded as

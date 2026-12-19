@@ -39,7 +39,10 @@
 #include "config.h"
 #include "core/update_queue.h"
 #include "post_op_cooldown_manager.h"
+#include "print_start_phase.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "safety_settings_manager.h"
 #include "tool_state.h"
 
@@ -142,6 +145,9 @@ class RecordingBackend : public helix::AmsBackendMock {
     [[nodiscard]] helix::BackendTraits traits() const override {
         helix::BackendTraits t = helix::AmsBackendMock::traits();
         t.filament_ops_self_home = self_homes_;
+        // A seated swap goes through change_tool() here, the planner's swap arm
+        // these cases drive; the mock's Happy Hare persona swaps inside its load.
+        t.load_swaps_seated_lane = false;
         return t;
     }
 

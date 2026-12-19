@@ -57,7 +57,7 @@ class SettingsPanel : public PanelBase {
     ~SettingsPanel() override;
 
     //
-    // === PanelBase Implementation ===
+    // PanelBase Implementation
     //
 
     /**
@@ -94,6 +94,10 @@ class SettingsPanel : public PanelBase {
      * one-liner into that row's settings_status_* subject.
      */
     void on_activate() override;
+    /// A list of rows: deactivating it sends and cancels nothing.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return true;
+    }
     void refresh_status_lines();
 
     const char* get_name() const override {
@@ -123,7 +127,7 @@ class SettingsPanel : public PanelBase {
 
   private:
     //
-    // === Widget References ===
+    // Widget References
     //
 
     // Restart prompt dialog
@@ -134,7 +138,7 @@ class SettingsPanel : public PanelBase {
     // its subjects under fixed XML names, so a second owner here would fight it.
 
     //
-    // === Reactive Subjects ===
+    // Reactive Subjects
     //
 
     /// RAII manager for automatic subject cleanup

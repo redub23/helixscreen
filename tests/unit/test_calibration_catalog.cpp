@@ -56,10 +56,45 @@ CatalogInputs k2_jacobean() {
 
 } // namespace
 
-TEST_CASE("a printer with no calibration hardware still offers its heaters and PA tuning",
+TEST_CASE("a printer with no calibration hardware still offers its heaters and print tuners",
           "[calibration_catalog]") {
     CHECK(ids(applicable_steps(CatalogInputs{})) ==
-          std::vector<std::string>{"heaters", "pa_tuning"});
+          std::vector<std::string>{"heaters", "pa_tuning", "first_layer_coach"});
+}
+
+TEST_CASE("the Z offset step is offered for a probe or an endstop strategy, not firmware-managed",
+          "[calibration_catalog]") {
+    struct Case {
+        bool has_probe;
+        ZOffsetCalibrationStrategy strategy;
+        bool offered;
+    };
+    const Case cases[] = {
+        {false, ZOffsetCalibrationStrategy::PROBE_CALIBRATE, false},
+        {false, ZOffsetCalibrationStrategy::ENDSTOP, true},
+        {false, ZOffsetCalibrationStrategy::FIRMWARE_MANAGED, false},
+        {true, ZOffsetCalibrationStrategy::ENDSTOP, true},
+        {true, ZOffsetCalibrationStrategy::FIRMWARE_MANAGED, true},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.has_probe, static_cast<int>(c.strategy));
+        CatalogInputs in;
+        in.has_probe = c.has_probe;
+        in.z_strategy = c.strategy;
+        CHECK((step_named(applicable_steps(in), "z_offset") != nullptr) == c.offered);
+    }
+    // Per-head offsets refuse only the strategy that ends in an absolute
+    // SET_GCODE_OFFSET; probe and endstop results are not re-applied per head.
+    CatalogInputs per_head;
+    per_head.has_probe = true;
+    per_head.z_offset_reapplied_per_head = true;
+    per_head.z_strategy = ZOffsetCalibrationStrategy::FIRMWARE_MANAGED;
+    CHECK(step_named(applicable_steps(per_head), "z_offset") == nullptr);
+    per_head.z_strategy = ZOffsetCalibrationStrategy::PROBE_CALIBRATE;
+    CHECK(step_named(applicable_steps(per_head), "z_offset") != nullptr);
+    per_head.has_probe = false;
+    per_head.z_strategy = ZOffsetCalibrationStrategy::ENDSTOP;
+    CHECK(step_named(applicable_steps(per_head), "z_offset") != nullptr);
 }
 
 TEST_CASE("each step appears only with the capability that runs it", "[calibration_catalog]") {
@@ -109,8 +144,10 @@ TEST_CASE("Z offset steps aside where another routine owns the Z offset", "[cali
     REQUIRE(step_named(applicable_steps(in), "z_offset") != nullptr);
 
     in.z_offset_reapplied_per_head = true;
+    in.z_strategy = ZOffsetCalibrationStrategy::FIRMWARE_MANAGED;
     CHECK(step_named(applicable_steps(in), "z_offset") == nullptr);
     in.z_offset_reapplied_per_head = false;
+    in.z_strategy = ZOffsetCalibrationStrategy{};
 
     in.probe_sets_nozzle_height = true;
     CHECK(step_named(applicable_steps(in), "z_offset") == nullptr);
@@ -198,12 +235,12 @@ TEST_CASE("every step runs in the fixed order", "[calibration_catalog]") {
     in.supports_ripple_check = true;
     in.has_tip_forming_tuning = true;
     const auto steps = applicable_steps(in);
-    CHECK(ids(steps) == std::vector<std::string>{"motor_calibration", "extruder_calibration",
-                                                 "belt_tension", "cutter", "probe_scan_calibration",
-                                                 "z_offset", "heaters", "bed_mesh", "input_shaper",
-                                                 "pressure_advance", "belt_compare", "bed_screws",
-                                                 "tool_offsets", "vertical_artifact", "pa_tuning",
-                                                 "vibration_check", "tip_forming"});
+    CHECK(ids(steps) ==
+          std::vector<std::string>{"motor_calibration", "extruder_calibration", "belt_tension",
+                                   "cutter", "probe_scan_calibration", "z_offset", "heaters",
+                                   "bed_mesh", "input_shaper", "pressure_advance", "belt_compare",
+                                   "bed_screws", "tool_offsets", "vertical_artifact", "pa_tuning",
+                                   "first_layer_coach", "vibration_check", "tip_forming"});
     for (size_t i = 1; i < steps.size(); ++i) {
         CHECK(steps[i - 1].order < steps[i].order);
     }
@@ -211,10 +248,10 @@ TEST_CASE("every step runs in the fixed order", "[calibration_catalog]") {
 
 TEST_CASE("the K2 Plus on Jacobean firmware gets its database tiers", "[calibration_catalog]") {
     const auto steps = applicable_steps(k2_jacobean());
-    CHECK(ids(steps) == std::vector<std::string>{"motor_calibration", "extruder_calibration",
-                                                 "belt_tension", "cutter", "probe_scan_calibration",
-                                                 "heaters", "bed_mesh", "input_shaper",
-                                                 "pressure_advance", "belt_compare", "pa_tuning"});
+    CHECK(ids(steps) == std::vector<std::string>{
+                            "motor_calibration", "extruder_calibration", "belt_tension", "cutter",
+                            "probe_scan_calibration", "heaters", "bed_mesh", "input_shaper",
+                            "pressure_advance", "belt_compare", "pa_tuning", "first_layer_coach"});
     const auto tier = [&](const char* id) {
         const StepInfo* s = step_named(steps, id);
         REQUIRE(s != nullptr);
@@ -381,6 +418,18 @@ TEST_CASE("a step the owner only judges counts its judging as hands-on, not the 
     CHECK(step_hands_minutes(walk) == 0);
     CHECK(hands_on_minutes({walk, judged, paper}) == 7);
     CHECK(total_minutes({walk, judged, paper}) == 42);
+}
+
+TEST_CASE("the first-layer coach in the catalog needs the owner for the whole print",
+          "[calibration_catalog][first_layer_coach]") {
+    const auto steps = applicable_steps(CatalogInputs{});
+    const StepInfo* coach = step_named(steps, "first_layer_coach");
+    REQUIRE(coach != nullptr);
+    CHECK(coach->tier == Tier::OnRequest);
+    CHECK(coach->needs_hands);
+    // Only the heating and homing is walk-away; the strips are watched.
+    CHECK(coach->minutes - step_hands_minutes(*coach) == kPaTowerHeatHomeMinutes);
+    CHECK(step_hands_minutes(*coach) > 10);
 }
 
 TEST_CASE("pressure advance tuning in the catalog is mostly walk-away",

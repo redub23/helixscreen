@@ -14,7 +14,7 @@ setup() {
     cd "$BATS_TEST_DIRNAME/../.." || return 1
 }
 
-# ------------------------------------------------------------- guard lint
+# guard lint
 
 @test "RELEASE_MODE is publish only for a tag push" {
     run python3 - "$YML" <<'PY'
@@ -48,9 +48,10 @@ PY
 
 # An allowlist: a step that is not gated on publish may not use a secret,
 # publish through an action, or make a mutating call, except the signing steps
-# (the Android build needs its keystore; the manifest signing step reads its key
-# only in a release) and R2 steps that write only under a dry-run-asserted
-# R2_PREFIX. Prints one line per offender.
+# (the Android build needs its keystore, the iOS build its certificate; the manifest signing step reads its key
+# only in a release), the App Store Connect validation (read-only: altool's
+# --validate-app uploads nothing) and R2 steps that write only under a
+# dry-run-asserted R2_PREFIX. Prints one line per offender.
 lint_publish_guards() {
     python3 - "$1" <<'PY'
 import re, sys, yaml
@@ -62,11 +63,15 @@ PUBLISH_ACTIONS = ("softprops/action-gh-release", "r0adkll/upload-google-play",
 MUTATING = [r"\bs3api\b", r"\bwrangler\b", r"\brclone\b", r"\bgh\s+release\b",
             r"\bgh\s+api\b.*\s(-X|--method)\b",
             r"\bcurl\b.*\s(-X|--request)\s*['\"]?(POST|PUT|DELETE|PATCH)\b",
-            r"\bdocker\s+(push|login)\b"]
+            r"\bdocker\s+(push|login)\b", r"\baltool\b(?!.*--validate-app\b)",
+            r"\baltool\b.*--upload"]
 SIGNING = {("build-android", "Materialize upload keystore"),
            ("build-android", "Build Android APKs (release)"),
            ("build-android", "Build Android AAB (release)"),
-           ("upload-r2", "Generate and sign channel manifests")}
+           ("ios-config", "Check the iOS signing secrets"),
+           ("build-ios", "Install the signing certificate and provisioning profile"),
+           ("upload-r2", "Generate and sign channel manifests"),
+           ("build-ios", "Validate the IPA with App Store Connect")}
 STEP_GATE = "env.RELEASE_MODE == 'publish'"
 JOB_GATE = "needs.plan.outputs.mode == 'publish'"
 PREFIX_ASSERT = '[[ "$R2_PREFIX" == dry-run/?*/ ]]'
@@ -148,7 +153,28 @@ PY
     [[ "$output" == *"validate-shell / Planted docker push: mutating call"* ]] || fail "$output"
 }
 
-# ------------------------------------------------------------- verifier
+@test "the guard lint flags every ungated altool call except a bare validation" {
+    local broken="$BATS_TEST_TMPDIR/release.yml"
+    awk '{ print }
+         /^      run: make test-shell( |$)/ {
+             print "    - name: Planted altool upload"
+             print "      run: xcrun altool --upload-app --type ios --file a.ipa"
+             print "    - name: Planted upload beside validate"
+             print "      run: xcrun altool --validate-app --upload-package a.pkg"
+             print "    - name: Planted altool notarize"
+             print "      run: xcrun altool --notarize-app --file a.zip"
+             print "    - name: Planted altool validate"
+             print "      run: xcrun altool --validate-app --type ios --file a.ipa"
+         }' "$YML" > "$broken"
+    run lint_publish_guards "$broken"
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"validate-shell / Planted altool upload: mutating call"* ]] || fail "$output"
+    [[ "$output" == *"validate-shell / Planted upload beside validate: mutating call"* ]] || fail "$output"
+    [[ "$output" == *"validate-shell / Planted altool notarize: mutating call"* ]] || fail "$output"
+    [[ "$output" != *"Planted altool validate:"* ]] || fail "$output"
+}
+
+# verifier
 
 VERSION=0.0.0-dryrun.42
 BASE=https://cdn.example.invalid/dry-run/42/
@@ -241,11 +267,11 @@ verify() {
     [[ "$output" == *"sha256 for ${BASE}releases/v$VERSION/helixscreen-pi.zip"* ]] || fail "$output"
 }
 
-@test "verifier checks an ESP32 board's app and storage images against R2" {
+@test "verifier checks an ESP32 board's main and storage images against R2" {
     command -v jq >/dev/null || skip "jq not installed"
     make_fixture
     echo "esp zip" > "$REL/helixscreen-esp32-ktouch-v$VERSION.zip"
-    echo "app" > "$REL/helixscreen-esp32-ktouch-app-v$VERSION.bin"
+    echo "main" > "$REL/helixscreen-esp32-ktouch-main-v$VERSION.bin"
     echo "storage" > "$REL/helixscreen-esp32-ktouch-storage-v$VERSION.bin"
     scripts/generate-manifest.sh --version "$VERSION" --tag "v$VERSION" --notes n \
         --dir "$REL" --base-url "${BASE}releases/v$VERSION" \
@@ -256,10 +282,10 @@ verify() {
     [[ "$output" == *"beta -> releases/v$VERSION/helixscreen-esp32-ktouch-storage-v$VERSION.bin"* ]] ||
         fail "$output"
 
-    echo corrupt >> "$REL/helixscreen-esp32-ktouch-app-v$VERSION.bin"
+    echo corrupt >> "$REL/helixscreen-esp32-ktouch-main-v$VERSION.bin"
     verify
     [ "$status" -eq 1 ]
-    [[ "$output" == *"sha256 for ${BASE}releases/v$VERSION/helixscreen-esp32-ktouch-app-v$VERSION.bin"* ]] ||
+    [[ "$output" == *"sha256 for ${BASE}releases/v$VERSION/helixscreen-esp32-ktouch-main-v$VERSION.bin"* ]] ||
         fail "$output"
 }
 
@@ -281,7 +307,7 @@ verify() {
     [[ "$output" == *"x86 zip in $REL missing"* ]] || fail "$output"
 }
 
-# ------------------------------------------------------- symbol flattening
+# symbol flattening
 
 # upload-symbols' "Flatten symbol files" step, run against a download laid out
 # the way actions/download-artifact leaves it.
@@ -350,6 +376,34 @@ print(f"missing {missing}, channel-gated by {gated}: {cond}")
 sys.exit(1 if missing or gated else 0)
 PY
     [ "$status" -eq 0 ] || fail "$output"
+}
+
+# Evaluates publish-ios's `if:` for one channel, with every other job succeeded
+# unless a second argument names one that failed.
+testflight_uploads_for_channel() {
+    python3 - "$YML" "$1" "${2:-}" <<'PY'
+import re, sys, yaml
+cond = yaml.safe_load(open(sys.argv[1]))["jobs"]["publish-ios"]["if"]
+expr = cond.strip()
+expr = re.sub(r"^\$\{\{|\}\}$", "", expr).strip()
+expr = expr.replace("!cancelled()", "True")
+expr = expr.replace("needs.release.outputs.channel", repr(sys.argv[2]))
+expr = expr.replace("needs.plan.outputs.mode", "'publish'")
+failed = sys.argv[3]
+expr = re.sub(r"needs\.([\w-]+)\.(result|outputs\.configured)",
+              lambda m: "'true'" if m.group(2) != "result"
+              else ("'failure'" if m.group(1) == failed else "'success'"), expr)
+expr = expr.replace("&&", " and ").replace("||", " or ")
+sys.exit(0 if eval(expr) else 1)
+PY
+}
+
+@test "a stable or beta release uploads to TestFlight, a dev alpha does not" {
+    testflight_uploads_for_channel stable || fail "stable does not upload"
+    testflight_uploads_for_channel beta || fail "beta does not upload"
+    ! testflight_uploads_for_channel dev || fail "dev uploads"
+    ! testflight_uploads_for_channel beta publish-release || fail "beta uploads after a failed GitHub release"
+    ! testflight_uploads_for_channel beta build-ios || fail "beta uploads after a failed IPA build"
 }
 
 @test "the release bucket's write token is read only inside a signing environment" {

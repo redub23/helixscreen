@@ -84,9 +84,7 @@ class PrinterNetworkState {
         last_unknown_klippy_state_.clear();
     }
 
-    // ========================================================================
     // Setters
-    // ========================================================================
 
     /**
      * @brief Set printer connection state (synchronous, must be on UI thread)
@@ -179,15 +177,17 @@ class PrinterNetworkState {
     /// Set the moonraker_locality subject (synchronous, must be on UI thread).
     void set_moonraker_locality_internal(MoonrakerLocality locality);
 
-    // ========================================================================
     // Subject accessors
-    // ========================================================================
 
     /// Printer connection state (0=disconnected, 1=connecting, 2=connected, 3=reconnecting,
     /// 4=failed)
     lv_subject_t* get_printer_connection_state_subject() {
         return &printer_connection_state_;
     }
+
+    /// Whether the Moonraker connection is up or on its way up; false only when it is
+    /// disconnected or has failed. Main thread only.
+    [[nodiscard]] bool connection_live();
 
     /// Status message string (128-byte buffer)
     lv_subject_t* get_printer_connection_message_subject() {
@@ -240,9 +240,7 @@ class PrinterNetworkState {
         return &klippy_state_message_seq_;
     }
 
-    // ========================================================================
     // Query methods
-    // ========================================================================
 
     /**
      * @brief Check if printer has ever connected this session

@@ -28,9 +28,14 @@
 #include "helix-xml/src/xml/lv_xml.h"
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
+#include "printer_capabilities_state.h"
 #include "printer_discovery.h"
+#include "printer_motion_state.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
+#include "spool_tag_controller.h"
 #include "tool_state.h"
 #include "z_offset_utils.h"
 
@@ -122,7 +127,7 @@ class PrintTuneZOffsetFixture : public LVGLUITestFixture {
         state().set_hardware(std::move(hw));
     }
 
-    const std::string& last_gcode() const {
+    std::string last_gcode() const {
         return mock_client.last_send_script();
     }
 
@@ -414,6 +419,33 @@ TEST_CASE_METHOD(PrintTuneZOffsetFixture,
     CHECK_FALSE(lv_obj_has_flag(k_label, LV_OBJ_FLAG_HIDDEN));
     CHECK(lv_obj_has_flag(la_label, LV_OBJ_FLAG_HIDDEN));
     all_steps_disabled(false);
+}
+
+TEST_CASE_METHOD(PrintTuneZOffsetFixture,
+                 "PrintTune: a tag reader's PA override locks the steps and names the reader",
+                 "[ui_integration][pa_tune][spool_tags]") {
+    auto& tags = helix::spool_tags::controller();
+    tags.attach([](const std::string&, const json&, std::function<void(const json&)> ok,
+                   std::function<void(const std::string&)>) { ok(json::object()); },
+                [](int, const helix::spool_tags::Scan&, auto) {});
+    tags.update_from_status({{"lanetag_klipper", {{"contract", "1.0"}, {"pa_override", true}}}});
+    helix::ui::UpdateQueue::instance().drain();
+    auto& overlay = show_overlay();
+    lv_obj_t* owner = lv_obj_find_by_name(overlay.get_panel(), "pa_owner");
+    lv_obj_t* step = lv_obj_find_by_name(overlay.get_panel(), "btn_pa_plus_1");
+    REQUIRE(owner != nullptr);
+    REQUIRE(step != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(owner));
+    CHECK(lv_obj_has_state(step, LV_STATE_DISABLED));
+
+    tags.update_from_status({{"lanetag_klipper", {{"pa_override", false}}}});
+    helix::ui::UpdateQueue::instance().drain();
+    const bool owner_hidden = lv_obj_is_hidden(owner);
+    const bool step_disabled = lv_obj_has_state(step, LV_STATE_DISABLED);
+    tags.detach();
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK(owner_hidden);
+    CHECK_FALSE(step_disabled);
 }
 
 TEST_CASE_METHOD(PrintTuneZOffsetFixture,

@@ -11,8 +11,9 @@
 [ -n "${_HELIX_RELEASE_SOURCED:-}" ] && return 0
 _HELIX_RELEASE_SOURCED=1
 
-# The manifest signature check (_check_manifest_signature). The bundled installer carries it
-# as its own module; sourced on its own, this file brings it along.
+# The manifest signature check (_check_manifest_signature), and helix_wget
+# (download_file_any_tool). The bundled installer carries both as modules of their own;
+# sourced on its own, this file brings them along.
 if [ -z "${_HELIX_BUNDLED_INSTALLER:-}" ]; then
     # shellcheck disable=SC3028  # BASH_SOURCE under bash (the tests); LIB_DIR under ash
     _helix_release_sh="${BASH_SOURCE:-${LIB_DIR:-scripts/lib/installer}/release.sh}"
@@ -23,6 +24,8 @@ if [ -z "${_HELIX_BUNDLED_INSTALLER:-}" ]; then
     esac
     # shellcheck source=scripts/lib/installer/signature.sh
     . "$_helix_release_sh/signature.sh"
+    # shellcheck source=scripts/lib/installer/helix_print_conf.sh
+    . "$_helix_release_sh/helix_print_conf.sh"
 fi
 
 # R2 CDN configuration (overridable via environment)
@@ -105,9 +108,10 @@ _has_real_curl() {
 # 403 to the default Python-urllib/x.y UA, so anything backed by urllib must
 # override it -- including a system `wget` that is secretly a python shim, which
 # is what some K2 firmware ships in place of the removed BusyBox applet.
-# The fetch helpers pass it to curl and wget as well; the download helpers do
-# not, because a shim that rejects -U would turn a working 60MB transfer into a
-# retry, and their callers already fall through to the next candidate URL.
+# The fetch helpers and download_file_any_tool pass it to curl and wget as well;
+# download_file and download_file_http do not, because a shim that rejects -U
+# would turn a working 60MB transfer into a retry, and their callers already
+# fall through to the next candidate URL.
 _INSTALLER_UA="helixscreen-installer/1.0"
 
 # Core python urllib GET (fallback when curl/wget unavailable). Writes the
@@ -206,8 +210,8 @@ PYEOF
 # rejected flag never looks like an unreachable host. Prints nothing on failure.
 _wget_fetch() {
     local url=$1 out=""
-    out=$(wget -qO- --timeout=10 -U "$_INSTALLER_UA" "$url" 2>/dev/null) || out=""
-    [ -n "$out" ] || out=$(wget -qO- --timeout=10 "$url" 2>/dev/null) || out=""
+    out=$(helix_wget -qO- --timeout=10 -U "$_INSTALLER_UA" "$url" 2>/dev/null) || out=""
+    [ -n "$out" ] || out=$(helix_wget -qO- --timeout=10 "$url" 2>/dev/null) || out=""
     printf '%s' "$out"
 }
 
@@ -260,10 +264,10 @@ download_file_http() {
     local url=$1 dest=$2 max_secs=${3:-300}
     if command -v wget >/dev/null 2>&1; then
         if [ -t 2 ]; then
-            wget --timeout="$max_secs" -O "$dest" "$url" && \
+            helix_wget --timeout="$max_secs" -O "$dest" "$url" && \
                 [ -f "$dest" ] && [ -s "$dest" ]
         else
-            wget -q --timeout="$max_secs" -O "$dest" "$url" && \
+            helix_wget -q --timeout="$max_secs" -O "$dest" "$url" && \
                 [ -f "$dest" ] && [ -s "$dest" ]
         fi
     elif _has_real_curl; then
@@ -317,10 +321,10 @@ download_file() {
     elif command -v wget >/dev/null 2>&1; then
         # wget has no built-in speed floor; rely on max_secs being short for CDN calls.
         if [ -t 2 ]; then
-            wget --timeout="$max_secs" -O "$dest" "$url" && \
+            helix_wget --timeout="$max_secs" -O "$dest" "$url" && \
                 [ -f "$dest" ] && [ -s "$dest" ]
         else
-            wget -q --timeout="$max_secs" -O "$dest" "$url" && \
+            helix_wget -q --timeout="$max_secs" -O "$dest" "$url" && \
                 [ -f "$dest" ] && [ -s "$dest" ]
         fi
     elif _has_python; then
@@ -333,6 +337,38 @@ download_file() {
     else
         return 1
     fi
+}
+
+# Download a small file (a signature, the verifier) to @2, trying curl, wget and python in
+# turn until one succeeds, as fetch_url does, so a device whose curl cannot reach HTTPS while
+# its wget or python can still gets the file. Only an HTTP success counts: curl -f, wget and
+# urllib all fail on an error status. Each tool gets one try with a short timeout
+# (_SMALL_DOWNLOAD_TIMEOUT: curl's connect, wget's and urllib's per operation; helix_wget
+# stops GNU wget's 20 retries), so a blackholed host costs about 40 s per URL, not
+# minutes. Args: url dest
+_SMALL_DOWNLOAD_TIMEOUT=10
+download_file_any_tool() {
+    local url=$1 dest=$2 t=$_SMALL_DOWNLOAD_TIMEOUT
+    rm -f "$dest"
+    if _has_real_curl &&
+        curl -fsSL --connect-timeout "$t" --max-time 60 -A "$_INSTALLER_UA" \
+            -o "$dest" "$url" 2>/dev/null && [ -s "$dest" ]; then
+        return 0
+    fi
+    rm -f "$dest"
+    if command -v wget >/dev/null 2>&1; then
+        # A wget that rejects -U (an old BusyBox, a shim) gets one bare retry.
+        if { helix_wget -q -T "$t" -U "$_INSTALLER_UA" -O "$dest" "$url" 2>/dev/null ||
+            helix_wget -q -T "$t" -O "$dest" "$url" 2>/dev/null; } && [ -s "$dest" ]; then
+            return 0
+        fi
+        rm -f "$dest"
+    fi
+    if _has_python && _py_download "$url" "$dest" "$t" && [ -s "$dest" ]; then
+        return 0
+    fi
+    rm -f "$dest"
+    return 1
 }
 
 # Extract the value of a JSON string field from stdin. Args: key
@@ -856,7 +892,7 @@ check_https_capability() {
             return 0
         fi
         # Try a test fetch - BusyBox wget fails immediately on https URLs
-        if wget -q --timeout=5 -O /dev/null "https://github.com" 2>/dev/null; then
+        if helix_wget -q --timeout=5 -O /dev/null "https://github.com" 2>/dev/null; then
             return 0
         fi
     fi
@@ -1122,7 +1158,7 @@ _url_probe() {
             *) echo unknown ;;
         esac
     elif command -v wget >/dev/null 2>&1 && wget --help 2>&1 | grep -q -- '--spider'; then
-        if err=$(wget --spider -O /dev/null -T 10 "$1" 2>&1); then
+        if err=$(helix_wget --spider -O /dev/null -T 10 "$1" 2>&1); then
             echo found
         else
             case "$err" in
@@ -1405,24 +1441,29 @@ use_local_tarball() {
 
     local dest
     dest=$(_archive_tmp_path)
-    if [ "$src" != "$dest" ]; then
-        # Resolve to absolute path so a symlink created in $TMP_DIR doesn't
-        # become dangling if the user passed a relative path. host_profile.sh
-        # owns the realpath/readlink-f fallback the BusyBox hosts need; the
-        # `|| abs_src="$src"` covers its empty-input refusal under `set -e`.
-        local abs_src
-        abs_src=$(host_canonical_path "$src") || abs_src="$src"
-
-        # Prefer a symlink to avoid copying large files on constrained devices,
-        # but *verify* the staged tarball is readable. Fall back to copying.
-        if ln -sf "$abs_src" "$dest" 2>/dev/null && [ -r "$dest" ]; then
-            : # symlink OK
-        elif cp "$abs_src" "$dest" 2>/dev/null && [ -r "$dest" ]; then
-            : # copy OK
-        else
+    # A symlink resolves relative to its own directory, so one made in TMP_DIR
+    # to a relative $src would dangle. Resolve first; an empty answer keeps
+    # $src as written.
+    local abs_src abs_dest
+    abs_src=$(host_canonical_path "$src" 2>/dev/null) || abs_src=""
+    [ -n "$abs_src" ] || abs_src="$src"
+    abs_dest=$(host_canonical_path "$dest" 2>/dev/null) || abs_dest=""
+    # The archive may already be the staging file under another spelling;
+    # clearing $dest then would delete the user's only copy.
+    if [ "$abs_src" != "$abs_dest" ]; then
+        # `|| true` on each attempt: under set -e a failed ln or cp must reach the
+        # readable check below, which is what decides.
+        rm -f "$dest"
+        ln -sf "$abs_src" "$dest" 2>/dev/null || true
+        if [ ! -r "$dest" ]; then
+            # No symlinks (FAT/exFAT), or the link dangles: copy instead.
+            rm -f "$dest"
+            cp "$abs_src" "$dest" 2>/dev/null || true
+        fi
+        if [ ! -r "$dest" ]; then
             log_error "Failed to stage archive at $dest"
-            log_error "Source: $abs_src"
-            log_error "Check that the source file exists and the temp directory is writable."
+            log_error "  Source: $abs_src"
+            log_error "  Check that the source file exists and the temp directory is writable."
             exit 1
         fi
     fi
@@ -1773,6 +1814,15 @@ _tree_size_mb() {
     fi
 }
 
+# Whether moving SRC into DST_PARENT is a rename, which needs no free space.
+# An unreadable identity answers no, so the caller asks for room to copy.
+_swap_is_rename() {
+    local src_fs dst_fs
+    src_fs=$(_fs_id "$1")
+    dst_fs=$(_fs_id "$2")
+    [ -n "$src_fs" ] && [ "$src_fs" = "$dst_fs" ]
+}
+
 # Decide whether the install swap can actually be performed.
 #
 # Args: SRC (the extracted tree) DST_PARENT (INSTALL_DIR's parent)
@@ -1791,15 +1841,9 @@ _tree_size_mb() {
 # written nothing rather than dying half-way through with ENOSPC.
 _check_swap_space() {
     local src="$1" dst_parent="$2"
-    local src_fs dst_fs need_mb free_mb
+    local need_mb free_mb
 
-    src_fs=$(_fs_id "$src")
-    dst_fs=$(_fs_id "$dst_parent")
-
-    # Same filesystem: the mv is a rename, so it consumes nothing.
-    if [ -n "$src_fs" ] && [ -n "$dst_fs" ] && [ "$src_fs" = "$dst_fs" ]; then
-        return 0
-    fi
+    _swap_is_rename "$src" "$dst_parent" && return 0
 
     need_mb=$(_tree_size_mb "$src")
     free_mb=$(_fs_free_mb "$dst_parent")
@@ -1859,14 +1903,9 @@ _restore_install_backup() {
        $SUDO mv "$INSTALL_BACKUP" "${INSTALL_DIR}"; then
         log_warn "Rollback complete. Previous installation restored."
         # Off-partition rollback: the cross-fs mv leaves an empty
-        # helixscreen-rollback/ dir behind. Remove it, but ONLY when its final
-        # component is exactly helixscreen-rollback (never a bare mount root —
-        # see the K2 /mnt/UDISK wipe incident).
+        # helixscreen-rollback/ dir behind.
         if [ -n "${HELIX_OFFSITE_ROLLBACK_DIR:-}" ]; then
-            case "$HELIX_OFFSITE_ROLLBACK_DIR" in
-                */helixscreen-rollback)
-                    rm -rf "$HELIX_OFFSITE_ROLLBACK_DIR" 2>/dev/null || $SUDO rm -rf "$HELIX_OFFSITE_ROLLBACK_DIR" 2>/dev/null || true ;;
-            esac
+            _remove_offsite_rollback_dir "$HELIX_OFFSITE_ROLLBACK_DIR"
         fi
         return 0
     fi
@@ -1888,7 +1927,7 @@ detect_rollback_dir() {
 
     # Filesystem device backing the install partition — candidates on the same
     # device free no space when we relocate there.
-    _install_dev=$(_fs_id "$install_parent")
+    _install_dev=$(_fs_device "$install_parent")
 
     for _cand in $_candidates; do
         [ -d "$_cand" ] || continue
@@ -1902,7 +1941,7 @@ detect_rollback_dir() {
             continue
         fi
 
-        _dev=$(_fs_id "$_cand")
+        _dev=$(_fs_device "$_cand")
         # Skip tmpfs — volatile RAM, a reboot mid-update loses the rollback.
         [ "$_dev" = "tmpfs" ] && continue
         # Skip same filesystem as the install — relocating there frees nothing.
@@ -1918,6 +1957,16 @@ detect_rollback_dir() {
     return 1
 }
 
+# A ${INSTALL_DIR}.old.<seconds> name nothing holds yet.
+_free_timestamped_install_backup_name() {
+    local _ftibn_n
+    _ftibn_n="$(date +%s)"
+    while [ -e "${INSTALL_DIR}.old.${_ftibn_n}" ]; do
+        _ftibn_n=$((_ftibn_n + 1))
+    done
+    echo "${INSTALL_DIR}.old.${_ftibn_n}"
+}
+
 # Roomy-partition half of the update swap: pick the backup name, clear a stale
 # one, and mv the old install aside so the new tree can take its place.
 # One caller — extract_release()'s same-filesystem swap branch. The mod-owned
@@ -1928,14 +1977,28 @@ detect_rollback_dir() {
 backup_install_dir_for_update() {
     host_refuse_mod_owned "update backup" "$INSTALL_DIR"
 
-    # Prefer INSTALL_DIR.old; if it exists and can't be removed (e.g. root-owned
-    # under NoNewPrivileges), fall back to a timestamped name so the swap succeeds.
+    # Prefer INSTALL_DIR.old. A stale one holding settings the live install
+    # lacks may be the only copy of them, so it moves to a timestamped name.
+    # One that can't be removed (e.g. root-owned under NoNewPrivileges) stays,
+    # and this run's backup takes a timestamped name so the swap succeeds.
     INSTALL_BACKUP="${INSTALL_DIR}.old"
+    if [ -d "$INSTALL_BACKUP" ] && install_tree_holds_settings_beyond "$INSTALL_BACKUP" "$INSTALL_DIR"; then
+        local _bidu_aside
+        _bidu_aside="$(_free_timestamped_install_backup_name)"
+        if mv "$INSTALL_BACKUP" "$_bidu_aside" 2>/dev/null || $SUDO mv "$INSTALL_BACKUP" "$_bidu_aside" 2>/dev/null; then
+            _warn_kept_settings_tree "Moved aside to" "$_bidu_aside"
+        fi
+    fi
     if [ -d "$INSTALL_BACKUP" ]; then
-        log_info "Removing stale backup from previous install..."
-        if ! rm -rf "$INSTALL_BACKUP" 2>/dev/null && ! $SUDO rm -rf "$INSTALL_BACKUP" 2>/dev/null; then
-            INSTALL_BACKUP="${INSTALL_DIR}.old.$(date +%s)"
-            log_warn "Could not remove stale .old dir (root-owned?); using $INSTALL_BACKUP instead"
+        if install_tree_holds_settings_beyond "$INSTALL_BACKUP" "$INSTALL_DIR"; then
+            INSTALL_BACKUP="$(_free_timestamped_install_backup_name)"
+            log_warn "Could not move aside ${INSTALL_DIR}.old, which holds its own settings; using $INSTALL_BACKUP instead"
+        else
+            log_info "Removing stale backup from previous install..."
+            if ! rm -rf "$INSTALL_BACKUP" 2>/dev/null && ! $SUDO rm -rf "$INSTALL_BACKUP" 2>/dev/null; then
+                INSTALL_BACKUP="$(_free_timestamped_install_backup_name)"
+                log_warn "Could not remove stale .old dir (root-owned?); using $INSTALL_BACKUP instead"
+            fi
         fi
     fi
 
@@ -2084,7 +2147,9 @@ extract_release() {
     local new_install="${extract_dir}/helixscreen"
 
     # Pre-flight: check TMP_DIR has enough space for extraction.
-    # Archive expands ~3x, so require 3x archive size + margin.
+    # Releases unpack to at most 1.92x their archive (block rounding included),
+    # so require twice the archive + margin. The app's download check asks for
+    # the same (kInstallerExtractFactor in update_checker.cpp).
     local archive_mb extract_required_mb tmp_available_mb
     if [ "${_ARCHIVE_FORMAT:-}" = tree ]; then
         # Already extracted: the copy needs the tree's own size.
@@ -2101,7 +2166,7 @@ extract_release() {
         # that was just downloaded onto ZFS.
         archive_mb=$(wc -c < "$archive" 2>/dev/null | awk '{print int(($1 + 1048575) / 1048576)}')
         [ -z "$archive_mb" ] && archive_mb=$(ls -l "$archive" | awk '{print int($5/1048576)}')
-        extract_required_mb=$(( (archive_mb * 3) + 20 ))
+        extract_required_mb=$(( (archive_mb * 2) + 20 ))
     fi
 
     local tmp_check_dir
@@ -2112,8 +2177,8 @@ extract_release() {
     tmp_available_mb=$(_fs_free_mb "$tmp_check_dir")
 
     if [ -n "$tmp_available_mb" ] && [ "$tmp_available_mb" -lt "$extract_required_mb" ]; then
-        log_error "Not enough space in temp directory for extraction."
-        log_error "Temp directory: $tmp_check_dir (${tmp_available_mb}MB free, need ${extract_required_mb}MB)"
+        # The app shows only the first error line, so it carries the numbers.
+        log_error "Not enough space to unpack the update: $tmp_check_dir has ${tmp_available_mb}MB free, needs ${extract_required_mb}MB."
         log_error "Try: TMP_DIR=/path/with/space sh install.sh ..."
         exit 1
     fi
@@ -2380,7 +2445,7 @@ extract_release() {
         # the freshly extracted tree exceeds free space and the move-new-in step
         # fails mid-write with ENOSPC. When tight, relocate the old install to a
         # roomy persistent partition first (option B) so the install fs has room.
-        local new_install_mb install_parent install_free_mb swap_margin_mb
+        local new_install_mb install_parent install_free_mb swap_need_mb
         new_install_mb=$(_tree_size_mb "$new_install")
         [ -z "$new_install_mb" ] && new_install_mb=0
 
@@ -2391,9 +2456,13 @@ extract_release() {
         install_free_mb=$(_fs_free_mb "$install_parent")
         [ -z "$install_free_mb" ] && install_free_mb=0
 
-        swap_margin_mb=10
+        # Staged on the install's own filesystem, the new tree is already in
+        # the used space and moves in by rename: only the margin is needed.
+        swap_need_mb=10
+        _swap_is_rename "$new_install" "$install_parent" ||
+            swap_need_mb=$(( new_install_mb + swap_need_mb ))
 
-        if [ "$install_free_mb" -lt $(( new_install_mb + swap_margin_mb )) ]; then
+        if [ "$install_free_mb" -lt "$swap_need_mb" ]; then
             _keep_previous_requested &&
                 _refuse_without_kept_copy "install partition too full to hold both versions" "$extract_dir"
             # Tight: the install partition can't hold old + new simultaneously.
@@ -2404,7 +2473,17 @@ extract_release() {
                 HELIX_OFFSITE_ROLLBACK_DIR="${roomy}/helixscreen-rollback"
                 INSTALL_BACKUP="${HELIX_OFFSITE_ROLLBACK_DIR}/helixscreen"
                 if [ -e "$INSTALL_BACKUP" ]; then
-                    rm -rf "$INSTALL_BACKUP" 2>/dev/null || $SUDO rm -rf "$INSTALL_BACKUP" 2>/dev/null || true
+                    # An earlier update that died after its move left this tree.
+                    # If it still holds its own settings they may be the only copy.
+                    if install_tree_holds_settings "$INSTALL_BACKUP"; then
+                        if ! _set_aside_rollback_tree "$INSTALL_BACKUP"; then
+                            log_error "Could not move ${INSTALL_BACKUP} aside; it holds its own settings, so it was left in place"
+                            rm -rf "$extract_dir"
+                            exit 1
+                        fi
+                    else
+                        rm -rf "$INSTALL_BACKUP" 2>/dev/null || $SUDO rm -rf "$INSTALL_BACKUP" 2>/dev/null || true
+                    fi
                 fi
                 if ! $(file_sudo "$roomy") mkdir -p "$HELIX_OFFSITE_ROLLBACK_DIR" 2>/dev/null; then
                     log_error "Failed to create off-partition rollback dir at ${HELIX_OFFSITE_ROLLBACK_DIR}"
@@ -2988,25 +3067,95 @@ cleanup_old_install() {
         esac
     fi
 
-    # Clean both the standard .old and any timestamped fallback backups
+    # Clean both the standard .old and any timestamped fallback backups.
+    # This run's own backup had its settings carried into the new install. One
+    # an earlier run left that still holds its own settings may be the only
+    # copy of them, so it stays.
+    # An empty or root INSTALL_DIR would name ".old" in the working directory.
+    case "${INSTALL_DIR:-}" in
+        "" | /) log_warn "No install dir; not removing previous installation backups"; return 0 ;;
+    esac
     for _backup in "${INSTALL_DIR}.old" "${INSTALL_DIR}.old."*; do
         [ "$_backup" = "$_kept_previous" ] && continue
+        if [ "$_backup" != "${INSTALL_BACKUP:-}" ] && install_tree_holds_settings "$_backup"; then
+            _warn_kept_settings_tree "Keeping" "$_backup"
+            continue
+        fi
         if [ -d "$_backup" ]; then
             rm -rf "$_backup" 2>/dev/null || $SUDO rm -rf "$_backup" 2>/dev/null || true
             log_info "Cleaned up previous installation backup: $_backup"
         fi
     done
 
-    # Clean the off-partition rollback backup (option B; tight-space upgrades).
-    # CRITICAL SAFETY GUARD: a past incident wiped a K2's /mnt/UDISK mount root
-    # via an unguarded rm -rf. Only ever remove a path whose final component is
-    # exactly "helixscreen-rollback" — never a bare mount root.
-    if [ -n "${HELIX_OFFSITE_ROLLBACK_DIR:-}" ] && [ -d "$HELIX_OFFSITE_ROLLBACK_DIR" ]; then
-        case "$HELIX_OFFSITE_ROLLBACK_DIR" in
-            */helixscreen-rollback)
-                rm -rf "$HELIX_OFFSITE_ROLLBACK_DIR" 2>/dev/null || $SUDO rm -rf "$HELIX_OFFSITE_ROLLBACK_DIR" 2>/dev/null || true
-                log_info "Cleaned up off-partition rollback backup: $HELIX_OFFSITE_ROLLBACK_DIR" ;;
-            *) log_warn "Refusing to remove unexpected rollback path: $HELIX_OFFSITE_ROLLBACK_DIR" ;;
-        esac
+    # The off-partition rollback backup (option B; tight-space upgrades): this
+    # run's, and any an earlier run that stopped after its swap left on a
+    # candidate mount, which this run may not have used. An earlier run's tree
+    # that still holds its own settings may be the only copy of them (its
+    # update died before the new tree moved in), so it stays.
+    if [ -n "${HELIX_OFFSITE_ROLLBACK_DIR:-}" ]; then
+        _remove_offsite_rollback_dir "$HELIX_OFFSITE_ROLLBACK_DIR"
     fi
+    local _coi_mount _coi_dir
+    for _coi_mount in ${HELIX_ROLLBACK_CANDIDATES:-$HELIX_ROLLBACK_CANDIDATES_DEFAULT}; do
+        _coi_dir="${_coi_mount%/}/helixscreen-rollback"
+        [ "$_coi_dir" = "${HELIX_OFFSITE_ROLLBACK_DIR:-}" ] && continue
+        if install_tree_holds_settings "${_coi_dir}/helixscreen"; then
+            _warn_kept_settings_tree "Keeping" "${_coi_dir}/helixscreen"
+            continue
+        fi
+        _remove_offsite_rollback_dir "$_coi_dir"
+    done
+}
+
+# Move off-partition rollback tree $1 (<mount>/helixscreen-rollback/helixscreen)
+# to the first free <mount>/helixscreen-rollback.kept.<n>, beside the rollback
+# dir rather than in it, so no sweep of helixscreen-rollback ever reaches it.
+# Says where it went. Returns non-zero if it could not be moved.
+_set_aside_rollback_tree() {
+    local _sart_base _sart_n=1
+    _sart_base="$(dirname "$1")"
+    while [ -e "${_sart_base}.kept.${_sart_n}" ]; do
+        _sart_n=$((_sart_n + 1))
+    done
+    mv "$1" "${_sart_base}.kept.${_sart_n}" 2>/dev/null ||
+        $SUDO mv "$1" "${_sart_base}.kept.${_sart_n}" 2>/dev/null || return 1
+    _warn_kept_settings_tree "Moved aside to" "${_sart_base}.kept.${_sart_n}"
+    return 0
+}
+
+# Say that install tree $2, which holds its own settings, was kept ($1 says
+# how), and how to get the settings back.
+_warn_kept_settings_tree() {
+    local _wkst_dest="printer_data/config/helixscreen"
+    if type klipper_config_dir >/dev/null 2>&1 && [ -n "$(klipper_config_dir)" ]; then
+        _wkst_dest="$(klipper_config_dir)/helixscreen"
+    fi
+    log_warn "$1 $2: an earlier install left its own settings there."
+    log_warn "  To restore them, copy $2/config/settings.json and helixscreen.env into ${_wkst_dest}/"
+}
+
+# True when $1 may be removed as an off-partition rollback dir.
+# CRITICAL SAFETY GUARD: an unguarded rm -rf once wiped a K2's /mnt/UDISK mount
+# root. Its final component must be exactly "helixscreen-rollback", so a bare
+# mount root never qualifies. Its parent must name something besides slashes,
+# so one directly under / is refused (/, //), and a path with a "." or ".."
+# component is refused outright, since /./ and /../ spell / too.
+_is_rollback_dir_path() {
+    case "$1" in
+        . | .. | ./* | ../* | */. | */.. | */./* | */../*) return 1 ;;
+        *[!/]*/helixscreen-rollback) return 0 ;;
+    esac
+    return 1
+}
+
+# Remove off-partition rollback dir $1 if it exists, through _is_rollback_dir_path.
+_remove_offsite_rollback_dir() {
+    [ -d "$1" ] || return 0
+    if _is_rollback_dir_path "$1"; then
+        rm -rf "$1" 2>/dev/null || $SUDO rm -rf "$1" 2>/dev/null || true
+        log_info "Cleaned up off-partition rollback backup: $1"
+    else
+        log_warn "Refusing to remove unexpected rollback path: $1"
+    fi
+    return 0
 }

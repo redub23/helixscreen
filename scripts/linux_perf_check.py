@@ -87,7 +87,7 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
-# --------------------------------------------------------------------------- counters
+# counters
 
 class PerfCounters:
     """User-space instruction counters on every current thread of one process."""
@@ -172,7 +172,7 @@ def callgrind_thread_totals(files: list[str]) -> dict[int, int]:
     return out
 
 
-# --------------------------------------------------------------------------- the app
+# the app
 
 def ctl(binary: str, sock: str, *args: str, timeout: float = 30) -> str:
     try:
@@ -241,8 +241,12 @@ def app_root(binary: str, root: str | None) -> Path:
     """The tree the app runs from: it loads ui_xml/ and assets/ relative to its cwd."""
     if root:
         return Path(root)
-    guess = Path(binary).resolve().parents[2]
-    return guess if (guess / "ui_xml").is_dir() else REPO
+    # The path as given first: resolving it walks out of a symlinked build/ dir.
+    for exe in (Path(binary).absolute(), Path(binary).resolve()):
+        guess = exe.parents[2]
+        if (guess / "ui_xml").is_dir():
+            return guess
+    return REPO
 
 
 def first_boot(binary: str, work: Path, cfg: Path, cwd: Path) -> Path:
@@ -262,6 +266,19 @@ def first_boot(binary: str, work: Path, cfg: Path, cwd: Path) -> Path:
     if not found:
         raise RuntimeError(f"first boot wrote no settings file in {cfg}")
     return found[0]
+
+
+def early_exit_report(scenario: str, code: int, log_path: Path, lines: int = 12) -> str:
+    """Why a scenario could not be measured, ending with the app's last log lines: on a CI
+    runner the log is gone with the run, so the message is all that explains it."""
+    try:
+        tail = log_path.read_text(errors="replace").splitlines()[-lines:]
+    except OSError:
+        tail = []
+    msg = f"{scenario}: the app exited {code} before the window"
+    if tail:
+        msg += f"; {log_path.name} ends:\n" + "\n".join(f"  {line}" for line in tail)
+    return msg
 
 
 def proc_cpu_ticks(pid: int) -> int:
@@ -301,7 +318,7 @@ def measure_once(binary: str, scenario: str, counter: str, settle: float, window
     try:
         time.sleep(settle)
         if proc.poll() is not None:
-            raise RuntimeError(f"{scenario}: the app exited {proc.returncode} before the window")
+            raise RuntimeError(early_exit_report(scenario, proc.returncode, work / "app.log"))
         current = ctl_json(binary, sock, "current")
         if not on_expected_screen(current, spec):
             raise RuntimeError(f"{scenario}: not on the expected screen: {current}")
@@ -418,7 +435,7 @@ def text_data_bytes(binary: str) -> int:
     return total
 
 
-# --------------------------------------------------------------------------- the verdict
+# the verdict
 
 def compare(results: dict, baseline: dict) -> list[dict]:
     """Each measured number against its baseline: status ok, over or unbaselined."""

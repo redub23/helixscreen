@@ -49,9 +49,7 @@ namespace {
 
 constexpr int kCell = GridLayout::TRACKS_PER_CELL;
 
-// =============================================================================
 // GridLayout: the search itself
-// =============================================================================
 
 /// A grid whose only free run is odd-aligned: tracks 7 and 8 of a 12-track row,
 /// with everything else taken. `whole` is what a whole-cell-only widget asks
@@ -127,9 +125,7 @@ TEST_CASE("GridLayout: the search step defaults to a whole cell",
     CHECK_FALSE(grid.find_available_bottom(kCell, kCell).has_value());
 }
 
-// =============================================================================
 // snap_step_for(): the one place the rule is derived from a definition
-// =============================================================================
 
 TEST_CASE("snap_step_for: whole-cell widgets step by a cell, half-cell ones by a track",
           "[grid_edit][half_cell][1126]") {
@@ -151,27 +147,21 @@ TEST_CASE("snap_step_for: whole-cell widgets step by a cell, half-cell ones by a
     CHECK(GridEditMode::snap_step_for("no_such_widget") == std::make_pair(kCell, kCell));
 }
 
-// =============================================================================
 // PanelWidgetManager: the path a user actually walks
-// =============================================================================
 
 namespace {
 
 /// Stand-in for any registry widget, so these tests exercise placement without
 /// dragging real widgets' subjects and hardware gates in behind them.
 struct StubWidget : PanelWidget {
-    explicit StubWidget(std::string widget_id) : id_(std::move(widget_id)) {}
+    explicit StubWidget(std::string widget_id) : PanelWidget(widget_id) {}
     void attach(lv_obj_t*, lv_obj_t*) override {}
     void detach() override {}
-    const char* id() const override {
-        return id_.c_str();
-    }
     std::string get_component_name() const override {
         return "test_half_cell_stub";
     }
 
   private:
-    std::string id_;
 };
 
 /// A registry factory building a StubWidget for the id it is asked for.

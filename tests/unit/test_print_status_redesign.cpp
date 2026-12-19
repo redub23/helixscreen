@@ -27,9 +27,14 @@
 #include "print_start_phase_label.h"
 #include "print_status_chips.h"
 #include "print_status_layout_fitter.h"
+#include "printer_capabilities_state.h"
 #include "printer_discovery.h"
+#include "printer_fan_state.h"
 #include "printer_image_manager.h"
+#include "printer_motion_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "status_dispatch.h"
 #include "target_tool.h"
 #include "theme_manager.h"
@@ -1969,6 +1974,7 @@ class ScopedLaneTrayGate {
     explicit ScopedLaneTrayGate(int value)
         : gate_(lv_xml_get_subject(nullptr, "has_filament_system_or_multi_tool")) {
         REQUIRE(gate_ != nullptr);
+        UpdateQueue::instance().drain();
         original_ = lv_subject_get_int(gate_);
         set(value);
     }
@@ -1977,8 +1983,12 @@ class ScopedLaneTrayGate {
         UpdateQueue::instance().drain();
     }
     void set(int value) {
+        // Settle TargetTool's queued initial publication before overriding its
+        // derived gate for this layout-only case.
+        UpdateQueue::instance().drain();
         lv_subject_set_int(gate_, value);
         UpdateQueue::instance().drain();
+        REQUIRE(lv_subject_get_int(gate_) == value);
     }
 
   private:

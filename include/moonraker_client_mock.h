@@ -279,6 +279,9 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
     int connect(const char* url, helix::SharedCallback<void()> on_connected,
                 helix::SharedCallback<void()> on_disconnected) override;
 
+    void set_connection_callbacks(helix::SharedCallback<void()> on_connected,
+                                  helix::SharedCallback<void()> on_disconnected) override;
+
     /**
      * @brief Run the real discovery sequence under discovery_mutex_
      *
@@ -448,7 +451,7 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
      */
     void set_chamber_target(double target);
 
-    // ========== Test Helpers ==========
+    // Test Helpers
 
     /**
      * @brief Dispatch a method callback to registered handlers
@@ -679,7 +682,7 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
     /// The Spoolman server behind server.spoolman.*, for tests to seed and inspect
     MockSpoolmanServer& spoolman_mock();
 
-    // ========== Internal API (for use by method handler modules) ==========
+    // Internal API (for use by method handler modules)
 
     /**
      * @brief Start a print job (internal implementation)
@@ -732,7 +735,7 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
      */
     void set_simulation_paused(bool paused);
 
-    // ========== Bed Mesh Accessors (Mock-specific) ==========
+    // Bed Mesh Accessors (Mock-specific)
     // MoonrakerClient keeps no bed mesh (MoonrakerAPI does); the mock keeps
     // its own, and these accessors expose it for test validation.
 
@@ -756,9 +759,7 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
      */
     void set_config_bed_mesh_probe_count(int first, int second);
 
-    // ========================================================================
     // Test Helpers - Public dispatch for test injection
-    // ========================================================================
 
     /**
      * @brief Dispatch a gcode response line to all registered callbacks
@@ -782,17 +783,18 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
     /// and never reach MoonrakerRequestTracker, so they read this to make the
     /// same helix::rpc_error_policy::decide() call the tracker makes on real
     /// hardware — otherwise mock and hardware drift on who reports an error.
-    /// It keeps the last dispatched value, so tests can also read it after the
-    /// call to assert what intent a caller declared.
-    const helix::rpc_error_policy::CallerIntent& current_send_intent() const;
+    /// Inside a handler it is that thread's own send, whatever another thread
+    /// sends meanwhile; elsewhere it is the last dispatched value, so tests can
+    /// read it after the call to assert what intent a caller declared.
+    helix::rpc_error_policy::CallerIntent current_send_intent() const;
 
     /// Test inspection: the most recent RPC method name passed to the 5-arg send_jsonrpc().
-    const std::string& last_send_method() const;
+    std::string last_send_method() const;
 
     /// Test inspection: the `script` param of the most recent printer.gcode.script RPC
     /// passed to the 5-arg send_jsonrpc(). Empty until the first such call. Used by
     /// tests that verify the exact G-code a caller routes through the send chokepoint.
-    const std::string& last_send_script() const;
+    std::string last_send_script() const;
 
     /// Test helper: the next send of @p method answers @p err through its error
     /// callback without reaching the handler, so nothing the handler would
@@ -829,6 +831,21 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
     /// Test helper: what server.helix.analysis answers for @p filename (its
     /// `result`); a null @p result forgets it, and such a file answers pending.
     void set_mock_file_analysis(const std::string& filename, const json& result);
+
+    /// The mock plugin's companion_status relay, as helix_companion.py keeps it:
+    /// the last status posted, in memory, with when it arrived and was last
+    /// broadcast. @p clock gives seconds on a clock that does not run backward;
+    /// a test replaces it.
+    struct CompanionRelay {
+        json status;
+        double received_s = 0;
+        double broadcast_s = 0;
+        bool broadcast_any = false;
+        std::function<double()> clock;
+    };
+    CompanionRelay& companion_relay() {
+        return companion_relay_;
+    }
 
     /// Test helper: the Moonraker database the server.database.* handlers serve.
     /// Keys are dotted the way Moonraker's are ("a.b" is member b of record a).
@@ -898,11 +915,10 @@ class MoonrakerClientMock : public helix::MoonrakerClient {
   private:
     friend class helix::MoonrakerClientMockTestAccess;
     std::unique_ptr<Impl> impl_;
+    CompanionRelay companion_relay_;
 };
 
-// ============================================================================
 // Test Utility Functions
-// ============================================================================
 
 /**
  * @brief Simulate USB symlink presence for testing

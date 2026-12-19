@@ -155,7 +155,9 @@ class IJobAPI {
 
     virtual void resume_print(SuccessCallback on_success, ErrorCallback on_error) = 0;
 
-    virtual void cancel_print(SuccessCallback on_success, ErrorCallback on_error) = 0;
+    /// @param timeout_ms How long to wait for the reply; 0 uses the API's default.
+    virtual void cancel_print(SuccessCallback on_success, ErrorCallback on_error,
+                              uint32_t timeout_ms = 0) = 0;
 
     /// How many cancels cancel_print() has sent since startup. No cancel made
     /// elsewhere passes here, so two readings tell whether the screen sent one
@@ -294,7 +296,7 @@ class IHistoryAPI {
  */
 class IAdvancedAPI {
   public:
-    // ========== Timeout constants for long-running G-code commands ==========
+    // Timeout constants for long-running G-code commands
     static constexpr uint32_t kCalibrationTimeoutMs =
         300000; // 5 min - BED_MESH_CALIBRATE, SCREWS_TILT_CALCULATE
     /// A printer-shipped calibration sequence does its own heating, homing and
@@ -492,11 +494,15 @@ class IAdvancedAPI {
     /// A window adds FREQ_START/FREQ_END (floored/ceiled to whole Hz) and scales
     /// progress against it. Completes on Klipper's "Resonances data written to" line; there is no
     /// overall deadline (the caller owns stall detection and cancels).
-    [[nodiscard]] virtual BeltRunCancel test_belt_resonance(
-        const std::string& axis_param, const std::string& output_name,
-        BeltSweepProgressCallback on_progress, BeltResponseCallback on_complete,
-        ErrorCallback on_error,
-        std::optional<helix::calibration::BeltSweepWindow> window = std::nullopt) = 0;
+    /// `on_script_answered` fires when the printer answers the TEST_RESONANCES request (finished,
+    /// refused, timed out or the connection dropped), even after the returned handle cancelled the
+    /// run: it is how a caller learns the head is no longer sweeping.
+    [[nodiscard]] virtual BeltRunCancel
+    test_belt_resonance(const std::string& axis_param, const std::string& output_name,
+                        BeltSweepProgressCallback on_progress, BeltResponseCallback on_complete,
+                        ErrorCallback on_error,
+                        std::optional<helix::calibration::BeltSweepWindow> window = std::nullopt,
+                        std::function<void()> on_script_answered = nullptr) = 0;
 };
 
 /**

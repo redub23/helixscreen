@@ -11,7 +11,10 @@
 #include "led/led_controller.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 
 #include <algorithm>
 
@@ -289,10 +292,8 @@ TEST_CASE_METHOD(LedAutoStateFixture, "setup_default_mappings includes all 6 sta
     state.deinit();
 }
 
-// ============================================================================
 // Lifecycle wiring guarantees: these lock in the behavior that the production
 // wiring (printer_discovery init / application teardown deinit) depends on.
-// ============================================================================
 
 // init() must load the persisted per-printer config (enabled flag + mappings).
 // This is the core value the production wiring relies on: when printer_discovery

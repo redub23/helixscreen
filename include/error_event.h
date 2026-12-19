@@ -27,6 +27,14 @@ enum class ErrorSource {
     OPENAMS
 };
 
+/// Whether @p source is a filament system's own (a multi-material unit or box):
+/// every source but the printer's firmware, a heater, a tool changer and an
+/// unknown origin.
+[[nodiscard]] constexpr bool is_filament_system_source(ErrorSource source) {
+    return source != ErrorSource::GENERIC && source != ErrorSource::KLIPPER &&
+           source != ErrorSource::HEATER && source != ErrorSource::TOOLCHANGER;
+}
+
 /// A one-tap fix offered alongside an error, rendered as a button by
 /// RecoveryModalPresenter. Two kinds of producer populate these: the generic
 /// error_classify::classify() for the codes whose error-table row offers a fix
@@ -110,6 +118,9 @@ inline constexpr const char* kCancelPrintFlowId = "cancel_print";
 inline constexpr const char* kLoadLaneFlowId = "load_lane";
 /// Unloads RecoveryAction::lane in place, as the Filament panel's Unload does.
 inline constexpr const char* kUnloadLaneFlowId = "unload_lane";
+/// Opens the filament system's clog detection settings (its "accessories"
+/// Device Operations section).
+inline constexpr const char* kClogSettingsFlowId = "clog_settings";
 
 /// A load the hub refused because another lane's filament is still in it.
 struct HubBlockedLoad {
@@ -141,6 +152,10 @@ struct ErrorEvent {
     std::string code; ///< Klipper error code if any ("key840"), else ""
     std::vector<RecoveryAction> recovery_actions;
     bool sticky = false;
+    /// The line is a notice the firmware sent through its error channel: it
+    /// reports something done for the user and stops nothing. Set only by a
+    /// classifier that knows the wording. Draws as a warning toast, not a fault.
+    bool notice = false;
     /// The firmware refused a command the user just sent, and this event says
     /// why. The router presents it even when the command's RPC caller recorded
     /// the same rejection, and that caller hands its own report to the router

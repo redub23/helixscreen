@@ -32,7 +32,7 @@ with_driver() {
   ' _ "$1" "$2"
 }
 
-# ---------------------------------------------------------------- the table
+# the table
 
 @test "every gate has a tier, per-file or whole-tree, and only one" {
   run with_driver false 'qc_check_tiers'
@@ -67,13 +67,13 @@ with_driver() {
   contains "qc_made_up" "$output"
 }
 
-# ------------------------------------------------------------ what a commit runs
+# what a commit runs
 
 @test "a commit starts no whole-tree gate, and names them as the full sweep's" {
   run with_driver true 'n=0; for g in $QC_WHOLE_TREE; do qc_wanted "$g" && echo "RAN $g" || n=$((n + 1)); done; echo "not run: $n of $(echo $QC_WHOLE_TREE | wc -w)"; echo "left:$QC_LEFT_WHOLE"'
   [ "$status" -eq 0 ] || fail "$output"
   lacks "RAN " "$output"
-  contains "not run: 41 of 41" "$output"
+  contains "not run: 40 of 40" "$output"
   contains " qc_orphan_callbacks" "$output"
   contains " qc_feature_gates" "$output"
   contains " qc_test_lint" "$output"
@@ -176,7 +176,7 @@ with_driver() {
   lacks "qc_from_the_environment" "$output"
 }
 
-# ------------------------------------------------- where a whole-tree gate runs
+# where a whole-tree gate runs
 
 # A whole-tree gate leaves the commit hook, so each one needs a full sweep
 # before main. A full sweep starts every gate whatever its tier (the case

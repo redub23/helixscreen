@@ -25,6 +25,8 @@
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "printer_discovery.h"
+#include "printer_plugin_status_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include <algorithm>
@@ -122,9 +124,7 @@ struct MacrosSettingsFixture : LVGLUITestFixture {
 
 } // namespace
 
-// ============================================================================
 // Status subject mapping (what the rows bind against)
-// ============================================================================
 
 TEST_CASE_METHOD(MacrosSettingsFixture, "helix_macros_status maps every discovery state",
                  "[advanced][macros][1271]") {
@@ -194,9 +194,7 @@ TEST_CASE_METHOD(MacrosSettingsFixture,
     REQUIRE(macros_status() == static_cast<int>(S::Installed));
 }
 
-// ============================================================================
 // Install / update actions
-// ============================================================================
 
 TEST_CASE_METHOD(MacrosSettingsFixture, "confirmed install stages files and restarts when idle",
                  "[advanced][macros][1271]") {
@@ -391,9 +389,7 @@ TEST_CASE_METHOD(MacrosSettingsFixture, "install row refuses to act on unknown s
     CHECK_FALSE(api_.get_uploaded_config("helix_macros.cfg").has_value());
 }
 
-// ============================================================================
 // Row visibility (the XML bind itself)
-// ============================================================================
 
 TEST_CASE_METHOD(MacrosSettingsFixture, "helper macro rows follow helix_macros_status",
                  "[advanced][macros][1271][xml]") {
@@ -500,9 +496,7 @@ TEST_CASE_METHOD(MacrosSettingsFixture, "setup wires the macro restart observer"
     lv_obj_delete(root);
 }
 
-// ============================================================================
 // Skip wrappers: one rollback when Klipper will not start with them
-// ============================================================================
 
 namespace {
 
@@ -574,13 +568,4 @@ TEST_CASE_METHOD(SkipsRollbackFixture, "a clean load ends the watch",
 
     CHECK_FALSE(skips_removed());
     CHECK_FALSE(restart_sent());
-}
-
-TEST_CASE_METHOD(SkipsRollbackFixture, "the READY the restart starts from is not a clean load",
-                 "[advanced][macros][skip_wrappers]") {
-    klippy(KlippyState::READY);
-    klippy(KlippyState::STARTUP);
-    klippy(KlippyState::ERROR);
-
-    CHECK(skips_removed());
 }

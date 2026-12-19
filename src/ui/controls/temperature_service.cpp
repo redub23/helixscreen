@@ -22,6 +22,8 @@
 #include "filament_database.h"
 #include "i_moonraker_api.h"
 #include "lvgl.h"
+#include "printer_capabilities_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "system/subject_registry.h"
 #include "temp_graph_controller.h"
@@ -513,9 +515,7 @@ void TemperatureService::select_extruder(const std::string& name) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Mini Combined Graph (for FilamentPanel)
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TemperatureService::setup_mini_combined_graph(lv_obj_t* container) {
     if (!container) {

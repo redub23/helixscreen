@@ -10,6 +10,7 @@
 #include "i_moonraker_client.h"
 #include "json_utils.h"
 #include "print_history_parse.h"
+#include "printer_network_state.h"
 
 #include <spdlog/spdlog.h>
 
@@ -19,9 +20,7 @@
 
 using namespace helix;
 
-// ============================================================================
 // Construction / Destruction
-// ============================================================================
 
 PrintHistoryManager::PrintHistoryManager(IMoonrakerAPI* api, IMoonrakerClient* client)
     : api_(api), client_(client) {
@@ -39,9 +38,7 @@ PrintHistoryManager::~PrintHistoryManager() {
     }
 }
 
-// ============================================================================
 // Fetch / Refresh
-// ============================================================================
 
 int PrintHistoryManager::limit_for(HistoryScope scope) {
     return scope == HistoryScope::COMPLETE ? kCompleteJobLimit : kRecentJobLimit;
@@ -395,9 +392,7 @@ void PrintHistoryManager::forget_job(const std::string& job_id) {
     notify_observers();
 }
 
-// ============================================================================
 // Observer Pattern
-// ============================================================================
 
 void PrintHistoryManager::add_observer(HistoryChangedCallback* cb) {
     if (cb && *cb) {
@@ -418,9 +413,7 @@ void PrintHistoryManager::remove_observer(HistoryChangedCallback* cb) {
     }
 }
 
-// ============================================================================
 // Private Implementation
-// ============================================================================
 
 void PrintHistoryManager::on_history_fetched(std::vector<PrintHistoryJob>&& jobs,
                                              HistoryScope scope, int requested) {

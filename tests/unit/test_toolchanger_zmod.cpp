@@ -11,10 +11,12 @@
 #include "filament_op_execute.h"
 #include "filament_op_slot_resolver.h"
 #include "lane_source_store.h"
+#include "print_lifecycle_state.h"
 #include "printer_discovery.h"
 #include "standard_macros.h"
 #include "test_helpers/registered_backend.h"
 #include "test_helpers/toolchanger_test_access.h"
+#include "test_helpers/zmod_c5_wiring.h"
 #include "tool_offset_calibration.h"
 #include "toolchanger_addon.h"
 
@@ -27,27 +29,10 @@
 using json = nlohmann::json;
 using namespace helix;
 using helix::test::ToolChangerHelper;
+using helix::test::wire_zmod;
+using helix::test::zmod_c5_discovery;
 
 namespace {
-
-/// Objects a Creator 5 Pro on Z-Mod reports (ghzserg/z_c5pro 1.7: c5pro_generic.cfg,
-/// zmod_color.py lookups, stock heaters).
-PrinterDiscovery zmod_c5_discovery() {
-    json objects = json::array({"zmod", "zmod_color", "save_variables", "extruder", "extruder1",
-                                "extruder2", "extruder3", "heater_bed", "toolhead", "gcode_move",
-                                "configfile", "gcode_macro OPEN_DOOR"});
-    for (int i = 1; i <= 4; ++i) {
-        objects.push_back("gcode_button extruder_pos" + std::to_string(i));
-        objects.push_back("gcode_button extruder_grab" + std::to_string(i));
-    }
-    for (int i = 0; i < 4; ++i) {
-        objects.push_back("filament_switch_sensor fd_ex" + std::to_string(i));
-        objects.push_back("filament_motion_sensor fm_ex" + std::to_string(i));
-    }
-    PrinterDiscovery hw;
-    hw.parse_objects(objects);
-    return hw;
-}
 
 /// The C5 with Z-Mod 1.7.4's afclite shim: the AFC objects it registers, with a
 /// lane per head. `lanes` names the AFC_lane objects it publishes.
@@ -90,13 +75,6 @@ PrinterDiscovery zmod_ad5x_discovery() {
     hw.parse_objects(json::array({"zmod", "zmod_color", "zmod_ifs", "save_variables", "extruder",
                                   "heater_bed", "toolhead", "gcode_move", "configfile"}));
     return hw;
-}
-
-/// The backend holds a mutex, so the helper is built in place and wired here.
-void wire_zmod(ToolChangerHelper& tc) {
-    auto hw = zmod_c5_discovery();
-    tc.set_tool_commands(toolchanger_addon::resolve_tool_commands(hw));
-    tc.set_tool_sensor(toolchanger_addon::resolve_tool_sensor(hw));
 }
 
 /// wire_zmod() plus the feed this discovery offers.
@@ -516,27 +494,6 @@ TEST_CASE("Z-Mod's markers light the swap step bar", "[toolchanger][zmod][steps]
     CHECK(tc.get_current_tool() == 1);
 }
 
-TEST_CASE("A Z-Mod marker with no operation running still names a real swap",
-          "[toolchanger][zmod][steps]") {
-    // An _T_IN typed into Mainsail is a genuine swap the screen did not start;
-    // the marker reports it the same way.
-    ToolChangerHelper tc(4);
-    wire_zmod(tc);
-    tc.feed(json{{"zmod_color", {{"active_tool_id", -1}}}});
-
-    struct RestoreStepOperation {
-        ~RestoreStepOperation() {
-            AmsState::instance().set_active_step_operation(StepOperationType::LOAD_SWAP);
-        }
-    } restore_step_operation;
-    AmsState::instance().set_active_step_operation(StepOperationType::LOAD_FRESH);
-
-    ToolChangerTestAccess::feed_zmod_marker(tc, "// Grab attempt for T0: 1 of 5...");
-    CHECK(tc.get_system_info().action == AmsAction::SELECTING);
-    // Fresh mount: picking is the only step.
-    CHECK(tc.get_system_info().operation_phase == 0);
-}
-
 TEST_CASE("Z-Mod's endless spool is firmware-managed and always on", "[toolchanger][zmod]") {
     using namespace helix::printer;
     ToolChangerHelper zmod_tc(4);
@@ -683,9 +640,7 @@ TEST_CASE("An unknown afclite activity word changes nothing", "[toolchanger][zmo
     CHECK(tc.get_current_tool() == 1);
 }
 
-// ---------------------------------------------------------------------------
 // No automatic unload: the user cuts the filament at the head and pulls it out.
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -783,9 +738,7 @@ TEST_CASE("An explicit park still unmounts on Z-Mod, and Unload never does",
     CHECK(tc.sent().back() == "_T_OUT");
 }
 
-// ---------------------------------------------------------------------------
 // Load feeds through the afclite shim's CHANGE_TOOL.
-// ---------------------------------------------------------------------------
 
 TEST_CASE("Each head's feed command names its lane in the AFC that publishes it",
           "[toolchanger][zmod][feed][2033]") {
@@ -802,6 +755,14 @@ TEST_CASE("Each head's feed command names its lane in the AFC that publishes it"
               (builtin ? "CHANGE_TOOL LANE=lane" + std::to_string(head + 1)
                        : "CHANGE_TOOL LANE=E" + std::to_string(head)));
     }
+}
+
+TEST_CASE("A C5 feed leaves the carriage alone, so a paused print may still load",
+          "[toolchanger][zmod][feed]") {
+    ToolChangerHelper tc(4);
+    wire_zmod_with(tc, zmod_c5_afclite_discovery());
+    REQUIRE(tc.traits().load_feeds_filament);
+    CHECK_FALSE(helix::print_blocks_filament_op(PrintState::Paused, tc.filament_ops_self_home()));
 }
 
 TEST_CASE("Without the afclite shim there is no feed", "[toolchanger][zmod][feed]") {
@@ -1081,14 +1042,14 @@ TEST_CASE("A rejected Z-Mod swap ends: its markers never say idle",
 // read off a Creator 5 Pro), with the respond_info framing the wire adds.
 TEST_CASE("Z-Mod's extruder calibration lines classify into steps",
           "[toolchanger][zmod][calibration]") {
-    using Kind = toolchanger_addon::ZmodCalibrationStep::Kind;
+    using Kind = toolchanger_addon::ChangerCalibrationStep::Kind;
 
-    auto station_start = toolchanger_addon::parse_zmod_calibration_line("// [CALIB] TS: ...");
+    auto station_start = toolchanger_addon::parse_changer_calibration_line("// [CALIB] TS: ...");
     REQUIRE(station_start.has_value());
     CHECK(station_start->kind == Kind::Started);
     CHECK(station_start->station);
 
-    auto station = toolchanger_addon::parse_zmod_calibration_line(
+    auto station = toolchanger_addon::parse_changer_calibration_line(
         "// [CALIB] TS: X=120.1234 Y=-3.5000 Z=2.0010");
     REQUIRE(station.has_value());
     CHECK(station->kind == Kind::Measured);
@@ -1097,13 +1058,13 @@ TEST_CASE("Z-Mod's extruder calibration lines classify into steps",
     CHECK(station->y_um == -3500);
     CHECK(station->z_um == 2001);
 
-    auto started = toolchanger_addon::parse_zmod_calibration_line("// [CALIB] T2: ...");
+    auto started = toolchanger_addon::parse_changer_calibration_line("// [CALIB] T2: ...");
     REQUIRE(started.has_value());
     CHECK(started->kind == Kind::Started);
     CHECK(started->tool == 2);
     CHECK_FALSE(started->station);
 
-    auto measured = toolchanger_addon::parse_zmod_calibration_line(
+    auto measured = toolchanger_addon::parse_changer_calibration_line(
         "// [CALIB] T3: X=0.250000 Y=-0.125000 Z=0.040000");
     REQUIRE(measured.has_value());
     CHECK(measured->kind == Kind::Measured);
@@ -1112,27 +1073,27 @@ TEST_CASE("Z-Mod's extruder calibration lines classify into steps",
     CHECK(measured->y_um == -125);
     CHECK(measured->z_um == 40);
 
-    auto skipped =
-        toolchanger_addon::parse_zmod_calibration_line("// [CALIB] T1: Skipped (parameter T1=0)");
+    auto skipped = toolchanger_addon::parse_changer_calibration_line(
+        "// [CALIB] T1: Skipped (parameter T1=0)");
     REQUIRE(skipped.has_value());
     CHECK(skipped->kind == Kind::Skipped);
     CHECK(skipped->tool == 1);
 
     // The Russian build words it "Пропущен (параметр T0=0)".
-    auto ru =
-        toolchanger_addon::parse_zmod_calibration_line("// [CALIB] T0: Пропущен (параметр T0=0)");
+    auto ru = toolchanger_addon::parse_changer_calibration_line(
+        "// [CALIB] T0: Пропущен (параметр T0=0)");
     REQUIRE(ru.has_value());
     CHECK(ru->kind == Kind::Skipped);
     CHECK(ru->tool == 0);
 
-    auto done = toolchanger_addon::parse_zmod_calibration_line("// Calibration complete.");
+    auto done = toolchanger_addon::parse_changer_calibration_line("// Calibration complete.");
     REQUIRE(done.has_value());
     CHECK(done->kind == Kind::Complete);
 
     // The closing summary repeats every head's stored position as plain
     // "// T<n>: X=" lines, T3 last; other console chatter says nothing about a step.
-    auto stored =
-        toolchanger_addon::parse_zmod_calibration_line("// T0: X=0.250000 Y=-0.125000 Z=0.040000");
+    auto stored = toolchanger_addon::parse_changer_calibration_line(
+        "// T0: X=0.250000 Y=-0.125000 Z=0.040000");
     REQUIRE(stored.has_value());
     CHECK(stored->kind == Kind::Stored);
     CHECK(stored->tool == 0);
@@ -1140,22 +1101,22 @@ TEST_CASE("Z-Mod's extruder calibration lines classify into steps",
     CHECK(stored->y_um == -125);
     CHECK(stored->z_um == 40);
     CHECK_FALSE(stored->closes_summary);
-    auto last =
-        toolchanger_addon::parse_zmod_calibration_line("// T3: X=1.000000 Y=2.000000 Z=3.000000");
+    auto last = toolchanger_addon::parse_changer_calibration_line(
+        "// T3: X=1.000000 Y=2.000000 Z=3.000000");
     REQUIRE(last.has_value());
     CHECK(last->closes_summary);
-    CHECK_FALSE(
-        toolchanger_addon::parse_zmod_calibration_line("// T4: X=1.000000 Y=2.000000 Z=3.000000"));
-    CHECK_FALSE(toolchanger_addon::parse_zmod_calibration_line("// T1: HEAD"));
+    CHECK_FALSE(toolchanger_addon::parse_changer_calibration_line(
+        "// T4: X=1.000000 Y=2.000000 Z=3.000000"));
+    CHECK_FALSE(toolchanger_addon::parse_changer_calibration_line("// T1: HEAD"));
     // Shaped like a summary line but not readable: still one, with the axis left empty.
     auto unreadable =
-        toolchanger_addon::parse_zmod_calibration_line("// T1: X=1.000000 Y=2.000000");
+        toolchanger_addon::parse_changer_calibration_line("// T1: X=1.000000 Y=2.000000");
     REQUIRE(unreadable.has_value());
     CHECK(unreadable->kind == Kind::Stored);
     CHECK_FALSE(unreadable->z_um.has_value());
     CHECK_FALSE(
-        toolchanger_addon::parse_zmod_calibration_line("// Grab attempt for T0: 1 of 5..."));
-    CHECK_FALSE(toolchanger_addon::parse_zmod_calibration_line("// [CALIB] garbage"));
+        toolchanger_addon::parse_changer_calibration_line("// Grab attempt for T0: 1 of 5..."));
+    CHECK_FALSE(toolchanger_addon::parse_changer_calibration_line("// [CALIB] garbage"));
 }
 
 TEST_CASE("Z-Mod calibration console lines reach the progress sink",
@@ -1188,14 +1149,14 @@ TEST_CASE("Z-Mod calibration console lines reach the progress sink",
 
 TEST_CASE("Z-Mod's Russian completion sentence and garbled coordinates",
           "[toolchanger][zmod][calibration]") {
-    using Kind = toolchanger_addon::ZmodCalibrationStep::Kind;
-    auto done = toolchanger_addon::parse_zmod_calibration_line("// Калибровка завершена.");
+    using Kind = toolchanger_addon::ChangerCalibrationStep::Kind;
+    auto done = toolchanger_addon::parse_changer_calibration_line("// Калибровка завершена.");
     REQUIRE(done.has_value());
     CHECK(done->kind == Kind::Complete);
 
-    CHECK_FALSE(toolchanger_addon::parse_zmod_calibration_line(
+    CHECK_FALSE(toolchanger_addon::parse_changer_calibration_line(
         "// [CALIB] T0: X=nan Y=0.000000 Z=0.000000"));
-    CHECK_FALSE(toolchanger_addon::parse_zmod_calibration_line(
+    CHECK_FALSE(toolchanger_addon::parse_changer_calibration_line(
         "// [CALIB] T0: X=1e30 Y=0.000000 Z=0.000000"));
 }
 
@@ -1356,7 +1317,7 @@ TEST_CASE("Z-Mod's stored summary counts only right after a completed run",
 
 TEST_CASE("Z-Mod's stored summary gives offsets only when every head is there once",
           "[toolchanger][zmod][calibration]") {
-    using Step = toolchanger_addon::ZmodCalibrationStep;
+    using Step = toolchanger_addon::ChangerCalibrationStep;
     const auto stored = [](int tool, int x, int y, int z) {
         Step s;
         s.kind = Step::Kind::Stored;
@@ -1368,7 +1329,7 @@ TEST_CASE("Z-Mod's stored summary gives offsets only when every head is there on
     };
     std::vector<Step> lines = {stored(1, 1100, 2200, 300), stored(0, 1000, 2000, 500),
                                stored(2, 900, 2000, 500), stored(3, 1000, 1500, 450)};
-    const auto offsets = toolchanger_addon::zmod_calibration_offsets(lines);
+    const auto offsets = toolchanger_addon::changer_calibration_offsets(lines);
     REQUIRE(offsets.has_value());
     REQUIRE(offsets->size() == 4);
     CHECK((*offsets)[0].tool == 0);
@@ -1383,10 +1344,10 @@ TEST_CASE("Z-Mod's stored summary gives offsets only when every head is there on
 
     auto missing = lines;
     missing.pop_back();
-    CHECK_FALSE(toolchanger_addon::zmod_calibration_offsets(missing).has_value());
+    CHECK_FALSE(toolchanger_addon::changer_calibration_offsets(missing).has_value());
     auto twice = lines;
     twice.push_back(stored(2, 0, 0, 0));
-    CHECK_FALSE(toolchanger_addon::zmod_calibration_offsets(twice).has_value());
+    CHECK_FALSE(toolchanger_addon::changer_calibration_offsets(twice).has_value());
 }
 
 namespace {

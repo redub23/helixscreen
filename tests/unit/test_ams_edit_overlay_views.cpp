@@ -50,11 +50,14 @@
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_spoolman.h"
+#include "printer_capabilities_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
+#include "spool_tag_controller.h"
 #include "spoolman_manager.h"
 #include "spoolman_slot_saver.h"
 #include "src/ui/panel_widgets/active_spool_widget.h"
+#include "system/usage_actions.h"
 #include "tool_state.h"
 #include "z_offset_utils.h"
 
@@ -504,6 +507,21 @@ TEST_CASE_METHOD(BoxWinsFixture, "a save on a disagreeing lane does not ask abou
     CHECK(captured.slot_info.color_rgb == 0xFF0000U);
     CHECK(captured.slot_info.spoolman_id == 149);
     CHECK(client.spoolman_mock().filament_updates.empty());
+}
+
+TEST_CASE_METHOD(BoxWinsFixture, "a saved slot edit counts once; closing without saving does not",
+                 "[ams_edit_overlay][box_wins][feature_actions]") {
+    using helix::usage::Action;
+    const uint32_t before = helix::usage::pending(Action::SlotEditSaved);
+    open(true, box_lane());
+    SlotInfo edited = access.working_info();
+    edited.remaining_weight_g = 400.0f;
+    access.set_working_info(edited);
+    access.call_handle_save();
+    settle();
+    REQUIRE(fired);
+    REQUIRE(captured.saved);
+    CHECK(helix::usage::pending(Action::SlotEditSaved) == before + 1);
 }
 
 TEST_CASE_METHOD(BoxWinsFixture, "re-applying the spool writes it through the save, unprompted",
@@ -1202,7 +1220,7 @@ TEST_CASE_METHOD(OverlayConsumerCommitFixture,
     lv_obj_t* comp =
         static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "panel_widget_active_spool", nullptr));
     REQUIRE(comp != nullptr);
-    ActiveSpoolWidget widget(&api);
+    ActiveSpoolWidget widget("active_spool", &api);
     helix::ui::obj_set_flags(comp, helix::kPanelWidgetTileFlag, true);
     widget.attach_tile(comp, test_screen());
 
@@ -2429,6 +2447,40 @@ TEST_CASE_METHOD(EditorFixture, "Reset to tag restores identity, not just the co
     CHECK_FALSE(access.is_dirty());
 
     close_editor_overlay();
+}
+
+TEST_CASE_METHOD(OverlayConsumerCommitFixture,
+                 "a lane whose backend reads no tag badges the scan assigned to it",
+                 "[ams_edit_overlay][tag][spool_tags]") {
+    auto& overlay = get_ams_edit_overlay();
+    AmsEditOverlayViewTestAccess access(overlay);
+    const SlotInfo lane = backend->get_slot_info(1);
+    REQUIRE(lane.status != SlotStatus::EMPTY);
+    REQUIRE_FALSE(backend->tag_reading(1));
+
+    auto& tags = helix::spool_tags::controller();
+    tags.attach([](const std::string&, const nlohmann::json&,
+                   std::function<void(const nlohmann::json&)> ok,
+                   std::function<void(const std::string&)>) { ok(nlohmann::json::object()); },
+                [](int, const helix::spool_tags::Scan&, auto done) { done(std::nullopt); });
+    nlohmann::json last = {{"uid", "04A1B2C3D4E5F6"}, {"material", lane.material}};
+    if (lane.spoolman_id > 0) {
+        last["spool_id"] = lane.spoolman_id;
+    }
+    tags.update_from_status(
+        {{"lanetag_klipper", {{"contract", "1.0"}, {"pending", true}, {"last", last}}}});
+    REQUIRE(tags.pick(1, "lane1"));
+
+    REQUIRE(overlay.show_for_slot(test_screen(), 1, lane, nullptr, nullptr));
+    UpdateQueue::instance().drain();
+    process_lvgl(10);
+    const bool tagged = access.has_tag();
+    const int material_badge =
+        lv_subject_get_int(lv_xml_get_subject(nullptr, "ams_edit_tag_material"));
+    close_editor_overlay();
+    tags.detach();
+    CHECK(tagged);
+    CHECK(material_badge == 1);
 }
 
 TEST_CASE_METHOD(EditorFixture, "a dropdown pick refreshes the temperature line",
@@ -5249,6 +5301,58 @@ TEST_CASE_METHOD(EditorFixture,
     REQUIRE(done.fired);
     CHECK(done.result.slot_info.material == "PLA");
     CHECK(done.result.slot_info.color_rgb == 0xFFFFFF);
+}
+
+TEST_CASE_METHOD(EditorFixture,
+                 "assigning a new spool to a lane linked to a registry spool unlinks it",
+                 "[ams_edit_overlay][spool-assign][local_spools]") {
+    set_spoolman_available(false);
+    auto& overlay = get_ams_edit_overlay();
+    AmsEditOverlayViewTestAccess access(overlay);
+    AssignCapture done;
+    SlotInfo linked;
+    linked.material = "ASA";
+    linked.color_rgb = 0x336699;
+    helix::set_spool_link(linked, helix::LinkedSpool::local(7));
+    REQUIRE(overlay.show_for_slot(test_screen(), 0, linked, nullptr, done.callback(),
+                                  /*open_on_picker=*/false));
+    UpdateQueue::instance().drain();
+    process_lvgl(10);
+    CAPTURE(access.mode());
+
+    access.call_assign_local();
+    UpdateQueue::instance().drain();
+    process_lvgl(10);
+
+    REQUIRE(done.fired);
+    CHECK(done.result.slot_info.material == "ASA");
+    CHECK(done.result.slot_info.local_spool_id == 0);
+    CHECK(done.result.slot_info.spoolman_id == 0);
+}
+
+TEST_CASE_METHOD(EditorFixture,
+                 "a lane linked to a registry spool keeps the material its spool states",
+                 "[ams_edit_overlay][spool-assign][local_spools]") {
+    set_spoolman_available(false);
+    auto& overlay = get_ams_edit_overlay();
+    AmsEditOverlayViewTestAccess access(overlay);
+    AssignCapture done;
+    SlotInfo linked;
+    linked.color_rgb = 0x336699;
+    helix::set_spool_link(linked, helix::LinkedSpool::local(7));
+    REQUIRE(linked.material.empty());
+    REQUIRE(overlay.show_for_slot(test_screen(), 0, linked, nullptr, done.callback(),
+                                  /*open_on_picker=*/false));
+    UpdateQueue::instance().drain();
+    process_lvgl(10);
+
+    access.call_assign_local();
+    UpdateQueue::instance().drain();
+    process_lvgl(10);
+
+    REQUIRE(done.fired);
+    // The form's default type (PLA) is not written over a linked lane's own material.
+    CHECK(done.result.slot_info.material.empty());
 }
 
 TEST_CASE_METHOD(OverlayConsumerCommitFixture,

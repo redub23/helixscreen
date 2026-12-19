@@ -10,12 +10,15 @@
 #include "display_awake_hold.h"
 #include "i_moonraker_api.h"
 #include "lvgl.h"
-#include "printer_state.h"
 #include "subject_managed_panel.h"
 
 #include <atomic>
 #include <chrono>
 #include <string>
+
+namespace helix {
+class PrinterState;
+} // namespace helix
 
 /**
  * @brief Reason the recovery dialog is being shown
@@ -380,9 +383,11 @@ class EmergencyStopOverlay {
     /// Advances the hold's fill; true when it completed and fired the stop.
     bool advance_lock_hold();
     void reset_lock_hold();
-    void confirm_emergency_stop(); ///< Close the confirmation, then stop
     void show_confirmation_dialog();
     void dismiss_confirmation_dialog();
+    /// Dismiss the confirmation dialog, then execute the stop. Shared by the
+    /// dialog's confirm button and a second press of the E-Stop button.
+    void confirm_emergency_stop();
     friend class EmergencyStopOverlayTestAccess;
 
     void show_recovery_dialog();

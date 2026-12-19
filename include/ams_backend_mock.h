@@ -155,6 +155,18 @@ class AmsBackendMock : public AmsBackend,
         bypass_is_virtual_ = value;
     }
 
+    /// Test hook: the firmware reports a bypass position, or stops reporting one.
+    void set_supports_bypass_for_testing(bool value) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        system_info_.supports_bypass = value;
+    }
+
+    /// Test hook: the toolhead reads filament, or reads none (bypass engaged with nothing fed).
+    void set_filament_loaded_for_testing(bool loaded) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        system_info_.filament_loaded = loaded;
+    }
+
     /**
      * @brief Test hook: enable identity extruder->slot mapping so routing tests
      *        can exercise the per-extruder dispatch path. When true,
@@ -321,9 +333,7 @@ class AmsBackendMock : public AmsBackend,
     AmsError execute_device_action(const std::string& action_id,
                                    const std::any& value = {}) override;
 
-    // ========================================================================
     // Mock-specific methods (for testing)
-    // ========================================================================
 
     void simulate_error(AmsResult error);
 
@@ -396,6 +406,10 @@ class AmsBackendMock : public AmsBackend,
      * @param remaining_m Remaining length in metres
      */
     void force_slot_remaining(int slot_index, float remaining_m);
+
+    /// Stage a lane scan (a TD-1 reading): color and transmission distance,
+    /// firmware-derived like remaining_length_m (for testing).
+    void force_slot_scan(int slot_index, uint32_t rgb, float td);
 
     /**
      * @brief Set per-slot error state (for testing error visualization)

@@ -21,6 +21,7 @@
 #include "../test_helpers/printer_state_test_access.h"
 #include "../ui_test_utils.h"
 #include "core/update_queue.h"
+#include "printer_discovery.h"
 
 #include <atomic>
 
@@ -28,9 +29,7 @@
 
 using namespace helix;
 
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
 class PIDCalibrateTestFixture : public LVGLTestFixture {
   public:
@@ -62,9 +61,7 @@ class PIDCalibrateTestFixture : public LVGLTestFixture {
     std::vector<float> progress_tolerances_;
 };
 
-// ============================================================================
 // Tests
-// ============================================================================
 
 TEST_CASE_METHOD(PIDCalibrateTestFixture, "PID calibrate collector parses results",
                  "[pid_calibrate]") {

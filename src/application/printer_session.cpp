@@ -48,6 +48,7 @@
 #include "led/led_auto_state.h"
 #include "led/led_controller.h"
 #include "light_button_config.h"
+#include "light_hold_service.h"
 #include "material_z_offset_state.h"
 #include "memory_monitor.h"
 #include "mock_performance_source.h"
@@ -70,8 +71,10 @@
 #include "session_wiring.h"
 #include "settings_manager.h"
 #include "sound_manager.h"
+#include "spool_tag_service.h"
 #include "spoolman_active_spool_sync.h"
 #include "spoolman_catalog_search.h"
+#include "standalone_dryer.h"
 #include "subject_initializer.h"
 #include "system/crash_handler.h"
 #include "system/crash_history.h"
@@ -271,6 +274,11 @@ bool PrinterSession::init_moonraker() {
         std::make_unique<BedOccupancyState>(get_printer_state(), m_history_manager.get());
     m_bed_occupancy_state->init_subjects();
     set_bed_occupancy_state(m_bed_occupancy_state.get());
+
+    // Holds the chamber light after a stopped print, and runs service mode
+    m_light_hold_service = std::make_unique<LightHoldService>(get_printer_state());
+    m_light_hold_service->init_subjects();
+    set_light_hold_service(m_light_hold_service.get());
 
     m_job_queue_state = std::make_unique<JobQueueState>(m_moonraker->api(), get_moonraker_client());
     m_job_queue_state->init_subjects();
@@ -483,8 +491,10 @@ bool PrinterSession::connect_moonraker() {
 
     std::string moonraker_url;
     std::string http_base_url;
+    moonraker_auth::Credential credential;
 
     if (has_cli_url) {
+        credential = helix::active_printer_credential();
         moonraker_url = m_host.args.moonraker_url;
         std::string host_port = moonraker_url.substr(5);
         auto ws_pos = host_port.find("/websocket");
@@ -497,8 +507,9 @@ bool PrinterSession::connect_moonraker() {
         // local Moonraker.
         const std::string default_host =
             get_runtime_config()->should_mock_moonraker() ? "" : "localhost";
-        moonraker_url = helix::active_printer_ws_url(default_host);
-        http_base_url = helix::active_printer_http_url(default_host);
+        credential = helix::active_printer_credential(default_host);
+        moonraker_url = helix::ws_url_for(credential);
+        http_base_url = helix::http_url_for(credential);
     }
 
     // Discovery callbacks are already registered (setup_discovery_callbacks in init_moonraker).
@@ -508,7 +519,7 @@ bool PrinterSession::connect_moonraker() {
 
     // The manager's connect sets the API's HTTP base URL; discovery starts on its own once
     // the socket is up.
-    if (!helix::connect_printer(*m_moonraker, moonraker_url, http_base_url)) {
+    if (!helix::connect_printer(*m_moonraker, credential, moonraker_url, http_base_url)) {
         return false;
     }
 
@@ -655,6 +666,9 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // Backends speak last while the client can still send: an operation left running
     // (a calibration holding the heaters) is ended on the printer, not abandoned there.
     AmsState::instance().before_disconnect();
+    if (m_light_hold_service) {
+        m_light_hold_service->before_disconnect();
+    }
     if (m_subjects) {
         m_subjects->before_disconnect();
     }
@@ -680,6 +694,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     set_moonraker_client(nullptr);
     set_job_queue_state(nullptr);     // the object itself dies after deinit_all(), below
     set_bed_occupancy_state(nullptr); // likewise
+    set_light_hold_service(nullptr);  // likewise
     set_print_history_manager(nullptr);
     set_temperature_history_manager(nullptr);
 
@@ -756,6 +771,9 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // A save or file search still waiting on the old printer must never reach
     // the next one, nor the api about to be destroyed.
     helix::material_zoffset::MaterialZOffsetState::instance().reset_printer_scope();
+    helix::standalone_dryer::StandaloneDryerRegistry::instance().reset_printer_scope();
+    // The tag source's lease goes back while the api it leaves through still exists.
+    helix::spool_tags::detach_printer();
     if (m_moonraker && m_moonraker->api()) {
         helix::PowerDeviceState::instance().unsubscribe(*m_moonraker->api());
         helix::SensorState::instance().unsubscribe(*m_moonraker->api());
@@ -846,6 +864,7 @@ void PrinterSession::teardown_printer_scope(TeardownScope scope, DisplayManager*
     // object; before m_moonraker.reset() so client unregistration works.
     m_job_queue_state.reset();
     m_bed_occupancy_state.reset();
+    m_light_hold_service.reset();
 
     if (exiting) {
         // Destroy runtime CJK fonts before LVGL shutdown

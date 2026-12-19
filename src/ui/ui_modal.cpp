@@ -7,6 +7,7 @@
 #include "ui_callback_helpers.h"
 #include "ui_effects.h"
 #include "ui_event_safety.h"
+#include "ui_key_nav.h"
 #include "ui_keyboard_manager.h"
 #if !defined(HELIX_PLATFORM_ESP32)
 #include "ui_markdown.h"
@@ -26,6 +27,7 @@
 #include "memory_utils.h"
 #include "settings_manager.h"
 #include "system/crash_handler.h"
+#include "system/telemetry_manager.h"
 #include "theme_manager.h"
 
 #include <spdlog/fmt/fmt.h>
@@ -39,9 +41,7 @@
 
 using namespace helix;
 
-// ============================================================================
 // MODAL STYLE CONSTANTS
-// ============================================================================
 // Default backdrop opacity if globals.xml constant not found
 static constexpr uint8_t kDefaultModalBackdropOpacity = 100;
 
@@ -77,9 +77,7 @@ static lv_obj_t* create_modal_backdrop(lv_obj_t* parent) {
     return backdrop;
 }
 
-// ============================================================================
 // ANIMATION CONSTANTS
-// ============================================================================
 // Duration values match globals.xml tokens for consistency
 static constexpr int32_t kModalEntranceDurationMs = 250; // anim_normal
 static constexpr int32_t kModalExitDurationMs = 150;     // anim_fast
@@ -153,9 +151,7 @@ static void disable_clicks_in_tree(lv_obj_t* root) {
     for_each_in_tree(root, [](lv_obj_t* obj) { lv_obj_set_clickable(obj, false); });
 }
 
-// ============================================================================
 // MODALSTACK IMPLEMENTATION
-// ============================================================================
 
 ModalStack& ModalStack::instance() {
     static ModalStack instance;
@@ -164,8 +160,11 @@ ModalStack& ModalStack::instance() {
 
 // A visible modal blocks the navbar: its backdrop covers the always-on-top
 // chrome (E-stop included) until the last visible modal starts to close.
-static void sync_chrome_cover(const ModalStack& stack) {
+/// The top of the stack changed: the chrome cover follows it, and so does key focus.
+static void stack_changed(const ModalStack& stack) {
     helix::ui::set_chrome_covered(stack.covers_chrome());
+    helix::ui::KeyNavigator::instance().scope_changed();
+    helix::telemetry_context::set_top_modal(stack.top_component_name());
 }
 
 // A handle whose widget died reads nullptr: it must not match a nullptr query.
@@ -269,7 +268,7 @@ void ModalStack::push(lv_obj_t* backdrop, lv_obj_t* dialog, const std::string& c
     lv_obj_t* focused = group ? lv_group_get_focused(group) : nullptr;
     if (focused && !in_tree(focused, backdrop))
         stack_.back().focus_before = helix::ui::WeakWidget(focused);
-    sync_chrome_cover(*this);
+    stack_changed(*this);
     // Fit now, then again once the owner's on_show() has filled the content.
     helix::ui::fit_dialog_to_screen(dialog);
     helix::ui::run_next_tick(
@@ -286,6 +285,9 @@ void ModalStack::push(lv_obj_t* backdrop, lv_obj_t* dialog, const std::string& c
                   stack_.size());
     crash_handler::breadcrumb::note("modal+", component_name.c_str(),
                                     static_cast<long>(stack_.size()));
+    const char* usage_id = owner ? owner->telemetry_id() : nullptr;
+    stack_.back().usage_id = usage_id ? std::string(usage_id) : component_name;
+    TelemetryManager::instance().notify_modal_opened(stack_.back().usage_id);
 }
 
 /// Delete a stack-owned instance, refusing if it managed to re-show itself.
@@ -312,9 +314,10 @@ void ModalStack::remove(lv_obj_t* backdrop, bool free_owned_now) {
                       stack_.size() - 1);
         crash_handler::breadcrumb::note("modal-", it->component_name.c_str(),
                                         static_cast<long>(stack_.size() - 1));
+        TelemetryManager::instance().notify_modal_closed(it->usage_id, it->closed_by_user);
         std::unique_ptr<Modal> owned = std::move(it->owned_instance);
         stack_.erase(it);
-        sync_chrome_cover(*this);
+        stack_changed(*this);
         if (owned) {
             // An owned instance must die BEFORE its widget tree: subclass
             // destructors may touch widgets they created in on_show()
@@ -354,7 +357,7 @@ void ModalStack::prune_dead() {
         }
     }
     if (pruned) {
-        sync_chrome_cover(*this);
+        stack_changed(*this);
     }
 }
 
@@ -403,7 +406,7 @@ void ModalStack::clear() {
         }
         lv_obj_delete(backdrop);
     }
-    sync_chrome_cover(*this);
+    stack_changed(*this);
 }
 
 lv_obj_t* ModalStack::top_dialog() const {
@@ -501,14 +504,14 @@ bool ModalStack::empty() const {
 
 void ModalStack::add_external_cover() {
     ++external_covers_;
-    sync_chrome_cover(*this);
+    stack_changed(*this);
 }
 
 void ModalStack::remove_external_cover() {
     if (external_covers_ > 0) {
         --external_covers_;
     }
-    sync_chrome_cover(*this);
+    stack_changed(*this);
 }
 
 bool ModalStack::covers_chrome() const {
@@ -527,7 +530,7 @@ void ModalStack::set_covers_chrome(lv_obj_t* backdrop, bool covers) {
     for (auto& entry : stack_) {
         if (handle_names(entry.backdrop, backdrop)) {
             entry.covers_chrome = covers;
-            sync_chrome_cover(*this);
+            stack_changed(*this);
             return;
         }
     }
@@ -592,7 +595,7 @@ void ModalStack::return_focus(lv_obj_t* backdrop) {
     group->obj_focus = nullptr;
 }
 
-bool ModalStack::mark_exiting(lv_obj_t* backdrop) {
+bool ModalStack::mark_exiting(lv_obj_t* backdrop, ModalCloseReason reason) {
     for (auto& entry : stack_) {
         if (handle_names(entry.backdrop, backdrop)) {
             if (entry.exiting) {
@@ -601,8 +604,10 @@ bool ModalStack::mark_exiting(lv_obj_t* backdrop) {
                 return false; // Already exiting
             }
             entry.exiting = true;
+            entry.closed_by_user =
+                reason == ModalCloseReason::BackdropTap || reason == ModalCloseReason::EscKey;
             spdlog::debug("[ModalStack] Marked modal '{}' as exiting", entry.component_name);
-            sync_chrome_cover(*this);
+            stack_changed(*this);
             return true;
         }
     }
@@ -937,9 +942,7 @@ void ModalStack::animate_exit(lv_obj_t* backdrop, lv_obj_t* dialog) {
     spdlog::debug("[ModalStack] Started exit animation");
 }
 
-// ============================================================================
 // MODAL CLASS - CONSTRUCTOR / DESTRUCTOR
-// ============================================================================
 
 Modal::Modal() = default;
 
@@ -1038,9 +1041,7 @@ void Modal::disarm_tree(lv_obj_t* backdrop, lv_obj_t* dialog, Modal* owner) {
     }
 }
 
-// ============================================================================
 // MODAL CLASS - STATIC FACTORY API
-// ============================================================================
 
 lv_obj_t* Modal::show(const char* component_name, const char** attrs) {
     if (!component_name) {
@@ -1214,7 +1215,7 @@ void Modal::hide(lv_obj_t* dialog, ModalCloseReason reason) {
     helix::ui::defocus_tree(backdrop);
 
     // Mark as exiting (stays in stack until animation completes)
-    stack.mark_exiting(backdrop);
+    stack.mark_exiting(backdrop, reason);
 
     // Animate exit (animation callback will remove from stack when done)
     stack.animate_exit(backdrop, dialog);
@@ -1305,9 +1306,7 @@ bool Modal::rebuild_top() {
     return false;
 }
 
-// ============================================================================
 // MODAL CLASS - INSTANCE API (for subclasses)
-// ============================================================================
 
 bool Modal::show(lv_obj_t* /*parent*/, const char** attrs) {
     if (backdrop_) {
@@ -1382,6 +1381,12 @@ void Modal::hide(ModalCloseReason reason) {
     // read the owner after this point.
     ModalStack::instance().reassign_owner(backdrop_, nullptr);
 
+    // A backdrop tap is the user dismissing the alert; a sweep, a rebuild or
+    // the app's own close leaves it shown only.
+    if (reason == ModalCloseReason::BackdropTap) {
+        resolve_alert(helix::alerts::Outcome::Dismissed);
+    }
+
     // Call hook before destruction
     on_hide();
     if (reason != ModalCloseReason::ButtonPress) {
@@ -1401,7 +1406,7 @@ void Modal::hide(ModalCloseReason reason) {
     helix::ui::defocus_tree(backdrop);
 
     // Mark as exiting (stays in stack until animation completes)
-    ModalStack::instance().mark_exiting(backdrop);
+    ModalStack::instance().mark_exiting(backdrop, reason);
 
     // Animate exit (animation callback will remove from stack when done)
     ModalStack::instance().animate_exit(backdrop, dialog);
@@ -1414,9 +1419,19 @@ void Modal::hide(ModalCloseReason reason) {
     spdlog::debug("[{}] Modal hidden", get_name());
 }
 
-// ============================================================================
+void Modal::set_alert(lv_obj_t* dialog, helix::alerts::Alert alert) {
+    if (Modal* owner = dialog ? ModalStack::instance().owner_for(dialog) : nullptr) {
+        owner->set_alert(alert);
+    }
+}
+
+void Modal::answer_alert(lv_obj_t* dialog, helix::alerts::Outcome outcome) {
+    if (Modal* owner = dialog ? ModalStack::instance().owner_for(dialog) : nullptr) {
+        owner->resolve_alert(outcome);
+    }
+}
+
 // MODAL CLASS - HELPERS
-// ============================================================================
 
 lv_obj_t* Modal::find_widget(const char* name) {
     if (!dialog_ || !name) {
@@ -1436,6 +1451,7 @@ void Modal::wire_button_with(const char* name, const char* role_name, lv_event_c
         // Per-callback user_data (4th param), NOT lv_obj_set_user_data() which
         // collides with ui_button's UiButtonData. Read via
         // lv_event_get_user_data(e). Passed through verbatim - null is a value.
+        // DECLARATIVE_OK: tracked debt (#1140), XML event_cb + Modal::from_event() replaces it
         lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, user_data);
         spdlog::trace("[{}] Wired {} button '{}'", get_name(), role_name, name);
     } else {
@@ -1462,9 +1478,7 @@ void Modal::wire_senary_button(const char* name) {
     wire_button(name, "Senary", senary_button_cb);
 }
 
-// ============================================================================
 // MODAL CLASS - INTERNAL
-// ============================================================================
 
 bool Modal::create_and_show(lv_obj_t* parent, const char* comp_name, const char** attrs) {
     backdrop_ = create_modal_backdrop(parent);
@@ -1520,21 +1534,20 @@ void Modal::destroy() {
     }
 }
 
-// ============================================================================
 // MODAL CLASS - STATIC EVENT HANDLERS
-// ============================================================================
 
 // Helper macro to reduce boilerplate in button callbacks.
 // All button callbacks follow the same pattern: extract Modal* from the
 // per-callback user_data and call the appropriate virtual method.
 // Uses lv_event_get_user_data (per-callback) not lv_obj_get_user_data
 // (per-object) to avoid colliding with ui_button's internal UiButtonData.
-#define MODAL_BUTTON_CB_IMPL(cb_name, method_name, button_label)                                   \
+#define MODAL_BUTTON_CB_IMPL(cb_name, method_name, button_label, button)                           \
     void Modal::cb_name(lv_event_t* e) {                                                           \
         LVGL_SAFE_EVENT_CB_BEGIN("[Modal] " #cb_name);                                             \
         auto* self = static_cast<Modal*>(lv_event_get_user_data(e));                               \
         if (self) {                                                                                \
             spdlog::debug("[{}] " button_label " button clicked", self->get_name());               \
+            self->resolve_alert(self->alert_outcome(button));                                      \
             self->method_name();                                                                   \
         }                                                                                          \
         LVGL_SAFE_EVENT_CB_END();                                                                  \
@@ -1582,7 +1595,13 @@ void Modal::esc_key_cb(lv_event_t* e) {
     auto* self = static_cast<Modal*>(lv_event_get_user_data(e));
     if (self) {
         spdlog::debug("[{}] ESC key pressed - closing", self->get_name());
+        lv_obj_t* backdrop = self->backdrop();
         self->on_escape();
+        // ESC dismisses only a dialog it closes, whichever close on_escape() chose.
+        auto& stack = ModalStack::instance();
+        if (backdrop && (!stack.backdrop_for_backdrop(backdrop) || stack.is_exiting(backdrop))) {
+            self->resolve_alert(helix::alerts::Outcome::Dismissed);
+        }
     } else {
         // Static modal - hide topmost
         lv_obj_t* top = ModalStack::instance().top_dialog();
@@ -1598,18 +1617,16 @@ void Modal::esc_key_cb(lv_event_t* e) {
 // Generate all button callbacks using the macro
 // Note: lv_event_get_user_data returns NULL for XML-registered callbacks,
 // so we use lv_obj_get_user_data on the target button instead (set by wire_*_button)
-MODAL_BUTTON_CB_IMPL(ok_button_cb, on_ok, "Ok")
-MODAL_BUTTON_CB_IMPL(cancel_button_cb, on_cancel, "Cancel")
-MODAL_BUTTON_CB_IMPL(tertiary_button_cb, on_tertiary, "Tertiary")
-MODAL_BUTTON_CB_IMPL(quaternary_button_cb, on_quaternary, "Quaternary")
-MODAL_BUTTON_CB_IMPL(quinary_button_cb, on_quinary, "Quinary")
-MODAL_BUTTON_CB_IMPL(senary_button_cb, on_senary, "Senary")
+MODAL_BUTTON_CB_IMPL(ok_button_cb, on_ok, "Ok", Button::Ok)
+MODAL_BUTTON_CB_IMPL(cancel_button_cb, on_cancel, "Cancel", Button::Cancel)
+MODAL_BUTTON_CB_IMPL(tertiary_button_cb, on_tertiary, "Tertiary", Button::Tertiary)
+MODAL_BUTTON_CB_IMPL(quaternary_button_cb, on_quaternary, "Quaternary", Button::Quaternary)
+MODAL_BUTTON_CB_IMPL(quinary_button_cb, on_quinary, "Quinary", Button::Quinary)
+MODAL_BUTTON_CB_IMPL(senary_button_cb, on_senary, "Senary", Button::Senary)
 
 #undef MODAL_BUTTON_CB_IMPL
 
-// ============================================================================
 // MODAL DIALOG SUBJECTS
-// ============================================================================
 
 // Static callback for modals using the static Modal::show() API
 // Closes the topmost modal when clicked
@@ -1617,6 +1634,7 @@ static void static_modal_close_cb(lv_event_t* e) {
     (void)e;
     lv_obj_t* top = Modal::get_top();
     if (top) {
+        Modal::answer_alert(top, helix::alerts::Outcome::Acted);
         Modal::hide(top);
     }
 }
@@ -1669,9 +1687,7 @@ const char** helix::ui::ModalDialogAttrs::get() {
     return attrs_.data();
 }
 
-// ============================================================================
 // KEYBOARD REGISTRATION
-// ============================================================================
 
 void helix::ui::modal_register_keyboard(lv_obj_t* modal, lv_obj_t* textarea) {
     if (!modal || !textarea) {
@@ -1685,9 +1701,7 @@ void helix::ui::modal_register_keyboard(lv_obj_t* modal, lv_obj_t* textarea) {
     KeyboardManager::instance().set_position(LV_ALIGN_BOTTOM_MID, 0, 0);
 }
 
-// ============================================================================
 // CONFIRMATION DIALOG HELPERS
-// ============================================================================
 
 namespace {
 
@@ -1817,6 +1831,7 @@ class ConfirmationModal : public Modal {
     static void primary_clicked(lv_event_t* e) {
         LVGL_SAFE_EVENT_CB_BEGIN("[Confirmation] primary_clicked");
         if (auto* self = static_cast<ConfirmationModal*>(lv_event_get_user_data(e))) {
+            self->resolve_alert(helix::alerts::Outcome::Acted);
             // Only an press that actually reaches a caller callback resolves
             // anything. With no callback on this side the caller learns nothing
             // from the press, so leave answered_ false and let on_hide() report
@@ -1838,6 +1853,7 @@ class ConfirmationModal : public Modal {
     static void secondary_clicked(lv_event_t* e) {
         LVGL_SAFE_EVENT_CB_BEGIN("[Confirmation] secondary_clicked");
         if (auto* self = static_cast<ConfirmationModal*>(lv_event_get_user_data(e))) {
+            self->resolve_alert(helix::alerts::Outcome::Declined);
             // Only an press that actually reaches a caller callback resolves
             // anything. With no callback on this side the caller learns nothing
             // from the press, so leave answered_ false and let on_hide() report
@@ -1870,6 +1886,7 @@ lv_obj_t* build_confirmation(const char* title, const char* message, ModalSeveri
                              const char* primary_text, const char* cancel_text, bool has_cancel,
                              helix::SharedCallback<void()> on_dismiss,
                              std::optional<helix::LifetimeToken> owner_token,
+                             std::optional<helix::alerts::Alert> alert,
                              const std::function<void(ConfirmationModal&)>& setup) {
     if (!title || !message) {
         spdlog::error("[Modal] title and message are required");
@@ -1885,6 +1902,9 @@ lv_obj_t* build_confirmation(const char* title, const char* message, ModalSeveri
     if (!owner->show_dialog()) {
         spdlog::error("[Modal] Failed to create dialog: '{}'", title);
         return nullptr; // the unique_ptr frees the never-shown instance
+    }
+    if (alert) {
+        owner->set_alert(*alert);
     }
     // The stack owns the instance from here: freed when its entry goes, by
     // whichever path that is (#1382). Grab the widgets before the move: the
@@ -1904,7 +1924,7 @@ lv_obj_t* helix::ui::modal_confirm(const char* title, const char* message, Modal
                                    const ConfirmOptions& options) {
     return build_confirmation(title, message, severity, confirm_text, options.cancel_text,
                               /*has_cancel=*/true, options.on_dismiss, options.owner_token,
-                              [&](ConfirmationModal& m) {
+                              options.alert, [&](ConfirmationModal& m) {
                                   m.set_callbacks(std::move(on_confirm), options.on_cancel,
                                                   /*has_cancel=*/true);
                                   m.set_destructive(options.destructive);
@@ -1934,11 +1954,21 @@ lv_obj_t* helix::ui::confirm_config_rewrite(const char* title, std::string_view 
                          std::move(on_confirm), options);
 }
 
+lv_obj_t* helix::ui::confirm_macro_during_print(const std::string& display_name,
+                                                helix::SharedCallback<void()> on_confirm,
+                                                const ConfirmOptions& options) {
+    const std::string message = fmt::format(
+        lv_tr("A print is on the bed. {} may move the toolhead into it. Run it?"), display_name);
+    return modal_confirm(lv_tr("Run Macro During Print?"), message.c_str(), ModalSeverity::Warning,
+                         lv_tr("Run"), std::move(on_confirm), options);
+}
+
 lv_obj_t* helix::ui::modal_alert(const char* title, const char* message, ModalSeverity severity,
                                  const char* ok_text, helix::SharedCallback<void()> on_ok,
                                  const AlertOptions& options) {
     return build_confirmation(title, message, severity, ok_text, nullptr, /*has_cancel=*/false,
-                              options.on_dismiss, options.owner_token, [&](ConfirmationModal& m) {
+                              options.on_dismiss, options.owner_token, options.alert,
+                              [&](ConfirmationModal& m) {
                                   m.set_callbacks(std::move(on_ok), nullptr,
                                                   /*has_cancel=*/false);
                               });

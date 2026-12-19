@@ -12,6 +12,7 @@
 #include "mock_persona.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_internal.h"
+#include "printer_discovery.h"
 #include "simulated_clock.h"
 
 #include <spdlog/spdlog.h>
@@ -339,6 +340,8 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
             service_ace_dryer(effective_dt);
         }
         service_purifier(effective_dt);
+        service_ff_vds(effective_dt);
+        service_lanetag(effective_dt);
         service_update_job(effective_dt);
 
         double ext_temp = extruder_temp_.load();
@@ -475,7 +478,7 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
             host_temp_.store(host);
         }
 
-        // ========== Phase-Based Print Simulation ==========
+        // Phase-Based Print Simulation
         MockPrintPhase phase = print_phase_.load();
 
         switch (phase) {
@@ -559,7 +562,7 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
             break;
         }
 
-        // ========== Position and Motion State ==========
+        // Position and Motion State
         double x, y, z;
         read_position_snapshot(x, y, z);
 
@@ -587,7 +590,7 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
         // (printing, preheating, or cooling down from a recent print).
         double hotend_fan_speed = (ext_temp > 50.0) ? 1.0 : 0.0;
 
-        // ========== Build and Dispatch Status Notification ==========
+        // Build and Dispatch Status Notification
         // Only dispatch notifications every kNotificationIntervalTicks to reduce log spam
         // Physics still runs every tick for smooth temperature changes
         if (tick % kNotificationIntervalTicks != 0) {
@@ -777,6 +780,7 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
         if (is_mock_zmod_ifs()) {
             status_obj["zmod_ifs"] = ifs_jacker_zmod_ifs_json();
             status_obj["zmod_color"] = ifs_jacker_zmod_color_json();
+            status_obj["save_variables"] = zmod_settings_vars_json();
             status_obj["filament_motion_sensor ifs_motion_sensor"] = {
                 {"filament_detected", ifs_jacker_head_loaded_.load()}};
             status_obj["filament_switch_sensor head_switch_sensor"] = {
@@ -801,14 +805,13 @@ void MoonrakerClientMock::Impl::temperature_simulation_loop() {
             status_obj["oams_manager"] = openams_status_json();
         }
 
-        // Add klippy state if not ready (only send when abnormal)
+        // Add klippy state if not ready (only send when abnormal). A restarting
+        // Klippy has no subscription to report through: the client learns it went
+        // away from notify_klippy_disconnected.
         KlippyState klippy = klippy_state_.load();
-        if (klippy != KlippyState::READY) {
+        if (klippy != KlippyState::READY && klippy != KlippyState::STARTUP) {
             std::string state_str;
             switch (klippy) {
-            case KlippyState::STARTUP:
-                state_str = "startup";
-                break;
             case KlippyState::SHUTDOWN:
                 state_str = "shutdown";
                 break;

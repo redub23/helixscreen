@@ -18,17 +18,13 @@
 
 using namespace helix;
 
-// ============================================================================
 // Global Instance
-// ============================================================================
 
 WizardTelemetryStep* get_wizard_telemetry_step() {
     return &helix::lazy_global<WizardTelemetryStep>("WizardTelemetryStep");
 }
 
-// ============================================================================
 // Subject Initialization
-// ============================================================================
 
 void WizardTelemetryStep::init_subjects() {
     spdlog::debug("[{}] Initializing subjects", get_name());
@@ -67,13 +63,11 @@ void WizardTelemetryStep::init_info_text_subject() {
         "printers crash most, which features nobody uses, and where to spend our "
         "limited time. **You can view the exact data in Settings > System > View "
         "Telemetry Data anytime.**";
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(telemetry_info_text_, telemetry_info_text_buffer_,
-                                        telemetry_info_md, "telemetry_info_text");
+    UI_MANAGED_SUBJECT_STRING(telemetry_info_text_, telemetry_info_text_buffer_, telemetry_info_md,
+                              "telemetry_info_text", subjects_);
 }
 
-// ============================================================================
 // Callback Registration
-// ============================================================================
 
 void WizardTelemetryStep::register_callbacks() {
     spdlog::debug("[{}] Registering callbacks", get_name());
@@ -83,9 +77,7 @@ void WizardTelemetryStep::register_callbacks() {
     helix::settings::get_system_settings_overlay().register_callbacks();
 }
 
-// ============================================================================
 // Screen Creation
-// ============================================================================
 
 lv_obj_t* WizardTelemetryStep::create(lv_obj_t* parent) {
     spdlog::debug("[{}] Creating telemetry screen", get_name());
@@ -111,18 +103,14 @@ lv_obj_t* WizardTelemetryStep::create(lv_obj_t* parent) {
     return root_;
 }
 
-// ============================================================================
 // Cleanup
-// ============================================================================
 
 void WizardTelemetryStep::cleanup() {
     spdlog::debug("[{}] Cleaning up resources", get_name());
     root_ = nullptr;
 }
 
-// ============================================================================
 // Skip Logic
-// ============================================================================
 
 bool WizardTelemetryStep::should_skip() const {
     // Skip logic handled by the wizard orchestrator, not the step itself

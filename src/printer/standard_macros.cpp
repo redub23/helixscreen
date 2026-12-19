@@ -26,9 +26,7 @@ const char* StandardMacroInfo::translated_name() const {
     return lv_tr(display_name.c_str());
 }
 
-// ============================================================================
 // Slot Definition Data
-// ============================================================================
 
 namespace {
 
@@ -132,9 +130,7 @@ const std::map<StandardMacroSlot, SlotMeta> kSlotMetadata = {
 
 } // namespace
 
-// ============================================================================
 // StandardMacros Implementation
-// ============================================================================
 
 StandardMacros& StandardMacros::instance() {
     static StandardMacros instance;
@@ -308,6 +304,23 @@ bool StandardMacros::has_configured_macro(StandardMacroSlot slot,
                                           const helix::PrinterDiscovery& hardware) const {
     const auto& info = get(slot);
     return !info.configured_macro.empty() && hardware.has_macro(info.configured_macro);
+}
+
+bool StandardMacros::is_print_control_macro(const std::string& macro_name) const {
+    const std::string name = helix::text_io::to_upper(macro_name);
+    if (name.empty()) {
+        return false;
+    }
+    if (name == "CANCEL_PRINT" || name == "PAUSE" || name == "RESUME") {
+        return true;
+    }
+    for (const StandardMacroSlot slot :
+         {StandardMacroSlot::Cancel, StandardMacroSlot::Pause, StandardMacroSlot::Resume}) {
+        if (helix::text_io::to_upper(get(slot).get_macro()) == name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::optional<StandardMacroSlot> StandardMacros::slot_from_name(const std::string& name) {

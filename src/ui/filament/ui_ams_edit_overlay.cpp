@@ -33,6 +33,7 @@
 #include "core/text_io.h"
 #include "core/update_queue.h"
 #include "display_numbering.h"
+#include "external_spool_slot.h"
 #include "filament_color_mode.h"
 #include "filament_database.h"
 #include "filament_display_name.h"
@@ -44,9 +45,15 @@
 #include "label_printer_settings.h"
 #include "lane_spool_history.h"
 #include "lane_translation.h"
+#include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "spool_assign.h"
+#include "spool_registry.h"
 #include "spool_remaining_format.h"
+#include "spool_source_registry.h"
+#include "spool_tag_controller.h"
 #include "spoolman_manager.h"
+#include "system/usage_actions.h"
 #include "ui/ui_widget_helpers.h"
 #if HELIX_HAS_LABEL_PRINTER
 #include "ipp_print_modal.h"
@@ -119,10 +126,29 @@ std::string editor_lane_label(int slot_index) {
     if (slot_index == -2) {
         return lv_tr("External Filament");
     }
+    if (slot_index == AmsEditOverlay::kSpoolTargetSlot) {
+        return get_ams_edit_overlay().target_label();
+    }
     const AmsBackend* backend = AmsState::instance().get_backend();
     return helix::ui::active_tool_lane_label(backend ? helix::lane_noun_for(*backend, slot_index)
                                                      : helix::ui::active_lane_noun(),
                                              slot_index);
+}
+
+/// What @p slot holds now, read where its saves go: the external spool's store, the
+/// target's own read, or the backend's lane. @p fallback when there is nothing to read.
+SlotInfo read_back_slot(int slot, const AmsEditOverlay::SpoolTarget& target,
+                        const SlotInfo& fallback) {
+    if (slot == kExternalSpoolSlot) {
+        return AmsState::instance().get_external_spool_info().value_or(fallback);
+    }
+    if (slot == AmsEditOverlay::kSpoolTargetSlot) {
+        return target.read ? target.read() : fallback;
+    }
+    if (const AmsBackend* backend = AmsState::instance().get_backend()) {
+        return backend->get_slot_info(slot);
+    }
+    return fallback;
 }
 
 /// The Clear Lane confirmation. Its buttons are XML callbacks
@@ -207,9 +233,7 @@ std::vector<std::string> hoist_recents(const std::vector<std::string>& base,
 
 } // namespace
 
-// ============================================================================
 // Construction / Destruction
-// ============================================================================
 
 AmsEditOverlay::AmsEditOverlay()
     : picker_search_debounce_(
@@ -224,9 +248,7 @@ lv_obj_t* AmsEditOverlay::find_widget(const char* name) const {
     return overlay_root_ ? lv_obj_find_by_name(overlay_root_, name) : nullptr;
 }
 
-// ============================================================================
 // Pure selection decisions
-// ============================================================================
 
 AmsEditOverlay::SpoolEditSelection AmsEditOverlay::selection_from_slot(const SlotInfo& info) {
     SpoolEditSelection sel;
@@ -271,9 +293,28 @@ std::string AmsEditOverlay::selected_type(const SpoolEditSelection& sel,
     return filament::compose_family_type(sel.family, sel.variant);
 }
 
-// ============================================================================
 // Public API
-// ============================================================================
+
+bool AmsEditOverlay::show_for_target(lv_obj_t* parent, SpoolTarget target, IMoonrakerAPI* api,
+                                     bool open_on_picker, bool open_on_add_form) {
+    SlotInfo initial = target.read ? target.read() : SlotInfo{};
+    initial.slot_index = kSpoolTargetSlot;
+    initial.global_index = kSpoolTargetSlot;
+    auto commit = target.commit;
+    target_ = std::move(target);
+    const bool shown = show_for_slot(
+        parent, kSpoolTargetSlot, initial, api,
+        [commit](const EditResult& result) {
+            if (result.saved && commit) {
+                commit(result.slot_info);
+            }
+        },
+        open_on_picker);
+    if (shown && open_on_add_form) {
+        handle_add_new_spool();
+    }
+    return shown;
+}
 
 bool AmsEditOverlay::show_for_slot(lv_obj_t* parent, int slot_index, const SlotInfo& initial_info,
                                    IMoonrakerAPI* api, CompletionCallback on_complete,
@@ -296,6 +337,9 @@ bool AmsEditOverlay::show_for_slot(lv_obj_t* parent, int slot_index, const SlotI
     release_new_spool_label();
 #endif
     slot_index_ = slot_index;
+    if (slot_index != kSpoolTargetSlot) {
+        target_ = {};
+    }
     api_ = api;
     completion_callback_ = std::move(on_complete);
     completion_fired_ = false;
@@ -313,7 +357,7 @@ bool AmsEditOverlay::show_for_slot(lv_obj_t* parent, int slot_index, const SlotI
     listed_query_.reset();
     picker_pending_ = false;
     edited_spoolman_record_ = false;
-    spools_from_spoolman_ = false;
+    spools_from_tracker_ = false;
     picker_search_debounce_.cancel();
     created_spool_id_ = 0;
 
@@ -323,8 +367,11 @@ bool AmsEditOverlay::show_for_slot(lv_obj_t* parent, int slot_index, const SlotI
         spdlog::error("[AmsEditOverlay] Failed to push overlay for slot {}", slot_index);
         return false;
     }
-    // After show(): the first one initialises the subjects this writes.
+    // After show(): the first one initializes the subjects these write.
     load_lane_settings();
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    update_measured_row(initial_info);
+#endif
 
     open_lane_page(initial_info, open_on_picker);
     observe_lane();
@@ -428,7 +475,14 @@ void AmsEditOverlay::follow_lane() {
         return;
     }
     const std::optional<spool_assign::LaneScreen> now = lane_screen_now();
-    if (!now || now == lane_screen_seen_) {
+    if (!now) {
+        return;
+    }
+    if (now == lane_screen_seen_) {
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+        // Same spool in the lane: a scan can still land on it while it is open.
+        update_measured_row(AmsState::instance().get_backend()->get_slot_info(slot_index_));
+#endif
         return;
     }
     const int page = lv_subject_get_int(&page_subject_);
@@ -449,6 +503,9 @@ void AmsEditOverlay::follow_lane() {
                  follow == spool_assign::LaneFollow::ToSummary ? "summary" : "empty");
     start_lane_session(fresh);
     load_lane_settings();
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    update_measured_row(fresh);
+#endif
     open_lane_page(fresh, false);
     update_ui();
     update_sync_button_state();
@@ -617,9 +674,7 @@ void AmsEditOverlay::load_swapped_spool() {
     fetch_linked_spool();
 }
 
-// ============================================================================
 // OverlayBase Hooks
-// ============================================================================
 
 lv_obj_t* AmsEditOverlay::create(lv_obj_t* parent) {
     if (!OverlayBase::create(parent)) {
@@ -698,9 +753,7 @@ void AmsEditOverlay::on_deactivating(DeactivateReason reason) {
     spdlog::debug("[AmsEditOverlay] on_deactivating()");
 }
 
-// ============================================================================
 // Subject Management
-// ============================================================================
 
 void AmsEditOverlay::init_subjects() {
     init_subjects_guarded([this]() {
@@ -800,6 +853,10 @@ void AmsEditOverlay::init_subjects() {
         UI_MANAGED_SUBJECT_INT(tag_product_subject_, 0, "ams_edit_tag_product", subjects_);
         UI_MANAGED_SUBJECT_INT(tag_color_subject_, 0, "ams_edit_tag_color", subjects_);
         UI_MANAGED_SUBJECT_INT(tag_temps_subject_, 0, "ams_edit_tag_temps", subjects_);
+        UI_MANAGED_SUBJECT_INT(measured_shown_subject_, 0, "ams_edit_measured_shown", subjects_);
+        UI_MANAGED_SUBJECT_INT(measured_color_subject_, 0, "ams_edit_measured_color", subjects_);
+        UI_MANAGED_SUBJECT_STRING(measured_text_subject_, measured_text_buf_, "",
+                                  "ams_edit_measured_text", subjects_);
         UI_MANAGED_SUBJECT_STRING(temp_text_subject_, temp_buf_, "", "ams_edit_temp_text",
                                   subjects_);
         UI_MANAGED_SUBJECT_STRING(weight_text_subject_, weight_buf_, "", "ams_edit_weight_text",
@@ -849,9 +906,7 @@ void AmsEditOverlay::deinit_subjects() {
     deinit_subjects_base(subjects_);
 }
 
-// ============================================================================
 // Identity dropdowns
-// ============================================================================
 
 void AmsEditOverlay::fill_dropdown(const char* name, const std::vector<Option>& options_list,
                                    const std::string& selected_payload) {
@@ -1123,9 +1178,7 @@ void AmsEditOverlay::handle_option_selected(int row, int index) {
     update_sync_button_state();
 }
 
-// ============================================================================
 // View Switching
-// ============================================================================
 
 void AmsEditOverlay::set_view(int view) {
     lv_subject_set_int(&view_mode_subject_, view);
@@ -1403,6 +1456,10 @@ bool AmsEditOverlay::spoolman_set_up() const {
 void AmsEditOverlay::save_new_spool(bool add_to_spoolman) {
     if (add_to_spoolman) {
         handle_add_to_spoolman();
+#if !defined(HELIX_PLATFORM_ESP32) // the K-Touch image has no spool registry
+    } else if (!spoolman_set_up() && registry_picker_source() != nullptr) {
+        handle_add_to_registry();
+#endif
     } else {
         handle_assign_local();
     }
@@ -1418,8 +1475,9 @@ void AmsEditOverlay::show_clear_confirm() {
     lv_subject_set_string(&clear_title_subject_, clear_title_buf_);
     // Pre-checked when the spool ran out (the lane reads empty while still
     // linked) or Spoolman says it is all but gone.
-    const bool can_archive = can_archive_lane_spool();
-    lv_subject_set_int(&clear_can_archive_subject_, can_archive ? 1 : 0);
+    const int archive_home = lane_spool_archive_home();
+    const bool can_archive = archive_home != 0;
+    lv_subject_set_int(&clear_can_archive_subject_, archive_home);
     const bool nearly_empty =
         can_archive && (original_info_.status == SlotStatus::EMPTY ||
                         (original_info_.remaining_weight_g >= 0 &&
@@ -1447,12 +1505,18 @@ void AmsEditOverlay::handle_clear_confirm() {
     }
     clear_session_.reset();
     // Archived only from the box the user saw, and only once the lane let go.
-    const int archive_id =
-        lv_subject_get_int(&clear_archive_subject_) == 1 && can_archive_lane_spool()
-            ? original_info_.spoolman_id
-            : 0;
-    if (handle_clear_spool() && archive_id > 0) {
-        archive_spool(archive_id);
+    const int archive_home =
+        lv_subject_get_int(&clear_archive_subject_) == 1 ? lane_spool_archive_home() : 0;
+    const helix::LinkedSpool held = spool_link_of(original_info_);
+    if (!handle_clear_spool()) {
+        return;
+    }
+    if (archive_home == 1) {
+        archive_spool(held.spoolman_id);
+    } else if (archive_home == 2) {
+#if !defined(HELIX_PLATFORM_ESP32)
+        archive_registry_spool(held.local_spool_id);
+#endif
     }
 }
 
@@ -1545,8 +1609,16 @@ void AmsEditOverlay::populate_picker() {
 
     auto* spoolman_subj = lv_xml_get_subject(nullptr, "printer_has_spoolman");
     const bool has_spoolman = spoolman_subj && lv_subject_get_int(spoolman_subj) == 1;
+#if !defined(HELIX_PLATFORM_ESP32) // the K-Touch image has no spool registry
+    if (!has_spoolman) {
+        if (const std::shared_ptr<helix::ISpoolSource> source = registry_picker_source()) {
+            populate_picker_from(source);
+            return;
+        }
+    }
+#endif
     if (!api_) {
-        spools_from_spoolman_ = false;
+        spools_from_tracker_ = false;
         picker_pending_ = false;
         render_spool_list("");
         return;
@@ -1554,13 +1626,13 @@ void AmsEditOverlay::populate_picker() {
     picker_pending_ = true;
     if (!has_spoolman) {
         // Without Spoolman the list is what this printer's lanes have held.
-        spools_from_spoolman_ = false;
+        spools_from_tracker_ = false;
         lv_subject_set_int(&picker_state_subject_, 0);
         auto token = lifetime_.token();
         lane_spool_history::load(
             *api_, [this, token](std::vector<lane_spool_history::Entry> entries) {
                 token.defer("AmsEditOverlay::lane_history", [this, entries]() {
-                    if (!overlay_root_ || !subjects_initialized_ || spools_from_spoolman_) {
+                    if (!overlay_root_ || !subjects_initialized_ || spools_from_tracker_) {
                         return;
                     }
                     picker_pending_ = false;
@@ -1575,7 +1647,7 @@ void AmsEditOverlay::populate_picker() {
         return;
     }
 
-    spools_from_spoolman_ = true;
+    spools_from_tracker_ = true;
     lv_subject_set_int(&picker_state_subject_, 0);
     auto token = lifetime_.token();
     api_->spoolman().get_spoolman_spools(
@@ -1610,6 +1682,52 @@ void AmsEditOverlay::populate_picker() {
         });
 }
 
+#if !defined(HELIX_PLATFORM_ESP32)
+std::shared_ptr<helix::ISpoolSource> AmsEditOverlay::registry_picker_source() {
+    return helix::spool_tags::spool_source_kind() == helix::SpoolSourceKind::Registry
+               ? helix::current_spool_source()
+               : nullptr;
+}
+
+void AmsEditOverlay::populate_picker_from(const std::shared_ptr<helix::ISpoolSource>& source) {
+    spools_from_tracker_ = true;
+    picker_pending_ = true;
+    lv_subject_set_int(&picker_state_subject_, 0);
+    auto token = lifetime_.token();
+    // A source may answer from any thread.
+    source->list(
+        [this, token](helix::SpoolListing listing) {
+            token.defer("AmsEditOverlay::source_spools",
+                        [this, spools = std::move(listing.spools)]() mutable {
+                            if (!overlay_root_ || !subjects_initialized_) {
+                                return;
+                            }
+                            picker_pending_ = false;
+                            // Most recently used first, as Spoolman's list comes.
+                            sort_spools_by_recency(spools);
+                            cached_spools_ = std::move(spools);
+                            history_entries_.clear();
+                            cached_searchables_.clear();
+                            cached_searchables_.reserve(cached_spools_.size());
+                            for (const auto& spool : cached_spools_) {
+                                cached_searchables_.push_back(build_searchable_text(spool));
+                            }
+                            render_spool_list("");
+                        });
+        },
+        [this, token](const std::string& message) {
+            spdlog::warn("[AmsEditOverlay] Reading the spool list failed: {}", message);
+            token.defer("AmsEditOverlay::source_spools_failed", [this]() {
+                if (!overlay_root_ || !subjects_initialized_) {
+                    return;
+                }
+                picker_pending_ = false;
+                lv_subject_set_int(&picker_state_subject_, 1);
+            });
+        });
+}
+#endif
+
 bool AmsEditOverlay::ListedQuery::operator==(const ListedQuery& o) const {
     return query == o.query && filter == o.filter && spool_count == o.spool_count &&
            in_use == o.in_use;
@@ -1623,8 +1741,9 @@ std::set<int> AmsEditOverlay::spools_in_other_lanes() const {
         const AmsSystemInfo info = backend->get_system_info();
         for (int i = 0; i < info.total_slots; ++i) {
             const SlotInfo* lane = info.get_slot_global(i);
-            if (lane && i != slot_index_ && lane->spoolman_id > 0) {
-                in_use.insert(lane->spoolman_id);
+            if (const int key = lane ? spool_assign::spool_key(spool_link_of(*lane)) : 0;
+                key != 0 && i != slot_index_) {
+                in_use.insert(key);
             }
         }
     }
@@ -1641,17 +1760,19 @@ bool AmsEditOverlay::lane_feeds_print(int lane) const {
                backend->slot_is_actively_loaded(lane));
 }
 
-int AmsEditOverlay::lane_holding_spool(int spool_id) const {
-    if (const AmsBackend* backend = AmsState::instance().get_backend()) {
-        const AmsSystemInfo info = backend->get_system_info();
-        for (int i = 0; i < info.total_slots; ++i) {
-            const SlotInfo* lane = info.get_slot_global(i);
-            if (lane && i != slot_index_ && lane->spoolman_id == spool_id) {
-                return i;
-            }
+int AmsEditOverlay::lane_holding_spool(const helix::LinkedSpool& link) const {
+    const AmsBackend* backend = AmsState::instance().get_backend();
+    if (backend == nullptr) {
+        return -1;
+    }
+    const AmsSystemInfo info = backend->get_system_info();
+    std::vector<int> keys(static_cast<std::size_t>(std::max(info.total_slots, 0)), 0);
+    for (int i = 0; i < info.total_slots; ++i) {
+        if (const SlotInfo* lane = info.get_slot_global(i)) {
+            keys[static_cast<std::size_t>(i)] = spool_assign::spool_key(spool_link_of(*lane));
         }
     }
-    return -1;
+    return spool_assign::lane_holding(keys, spool_assign::spool_key(link), slot_index_);
 }
 
 void AmsEditOverlay::refresh_spool_list() {
@@ -1685,7 +1806,7 @@ void AmsEditOverlay::render_spool_list(const std::string& filter) {
     // A search keeps a copy of what it matched; no search reads the cache.
     std::vector<SpoolInfo> found;
     const std::vector<SpoolInfo>* searched = &cached_spools_;
-    if (spools_from_spoolman_ && !filter.empty()) {
+    if (spools_from_tracker_ && !filter.empty()) {
         found = filter_spools(cached_spools_, filter, cached_searchables_);
         searched = &found;
     }
@@ -1698,7 +1819,7 @@ void AmsEditOverlay::render_spool_list(const std::string& filter) {
     // Rows index cached_spools_. A search keeps Spoolman spools, found again
     // by id; an unsearched list and the lane history index it already.
     for (const auto& r : ranked) {
-        if (!spools_from_spoolman_ || searched == &cached_spools_) {
+        if (!spools_from_tracker_ || searched == &cached_spools_) {
             listed_.push_back(r);
             continue;
         }
@@ -1714,11 +1835,12 @@ void AmsEditOverlay::render_spool_list(const std::string& filter) {
     // The spool this lane holds leads the list, marked Current in place of
     // Use, so Different Spool shows which one is linked (#2095). The search
     // and the form still apply to it.
-    const int current_id = spools_from_spoolman_ ? original_info_.spoolman_id : 0;
-    if (current_id > 0) {
+    const int current_key =
+        spools_from_tracker_ ? spool_assign::spool_key(spool_link_of(original_info_)) : 0;
+    if (current_key != 0) {
         const auto current =
             std::find_if(listed_.begin(), listed_.end(), [&](const spool_assign::RankedSpool& r) {
-                return cached_spools_[r.index].id == current_id;
+                return spool_assign::spool_key(cached_spools_[r.index].link()) == current_key;
             });
         if (current != listed_.end()) {
             std::rotate(listed_.begin(), current, current + 1);
@@ -1736,11 +1858,13 @@ void AmsEditOverlay::render_spool_list(const std::string& filter) {
     for (size_t row = 0; row < listed_.size(); ++row) {
         const SpoolInfo& spool = cached_spools_[listed_[row].index];
         const bool close = listed_[row].match.kind == spool_assign::MatchKind::Close;
+        const int spool_key = spool.id > 0 ? spool_assign::spool_key(spool.link()) : 0;
         const int held_by =
-            spool.id > 0 && in_use.count(spool.id) > 0 ? lane_holding_spool(spool.id) : -1;
-        const bool is_current = current_id > 0 && spool.id == current_id;
-        // A spool the print is drawing from stays where it is.
-        const bool pinned = held_by >= 0 && lane_feeds_print(held_by);
+            spool_key != 0 && in_use.count(spool_key) > 0 ? lane_holding_spool(spool.link()) : -1;
+        const bool is_current = current_key != 0 && spool_key == current_key;
+        // A spool the print is drawing from stays where it is. A target that takes no
+        // spool from its lane leaves it there anyway.
+        const bool pinned = held_by >= 0 && takes_spools_from_lanes() && lane_feeds_print(held_by);
         const char* attrs[] = {"hide_close",   close ? "false" : "true",
                                "use_disabled", pinned ? "true" : "false",
                                "is_current",   is_current ? "true" : "false",
@@ -1832,7 +1956,9 @@ void AmsEditOverlay::handle_row_use(size_t row) {
     const SpoolInfo spool = cached_spools_[index];
     // A spool another lane holds moves: that lane is cleared first, and only
     // a clear that took lets the spool link here, so it never sits in two.
-    if (const int from = spool.id > 0 ? lane_holding_spool(spool.id) : -1; from >= 0) {
+    if (const int from =
+            spool.id > 0 && takes_spools_from_lanes() ? lane_holding_spool(spool.link()) : -1;
+        from >= 0) {
         spdlog::info("[AmsEditOverlay] Moving spool {} from slot {} to slot {}", spool.id, from,
                      slot_index_);
         if (!clear_slot_spool(from)) {
@@ -2008,9 +2134,9 @@ void AmsEditOverlay::handle_assign_local() {
         return;
     }
     stage_assign_form();
-    // The lane leaves whatever Spoolman spool it held: it now holds a spool
-    // Spoolman does not know.
-    if (working_info_.spoolman_id > 0) {
+    // The lane leaves whatever tracked spool it held: it now holds one no
+    // tracker knows.
+    if (has_tracked_spool(working_info_)) {
         working_info_.clear_spoolman_link();
     }
     commit_and_close();
@@ -2041,13 +2167,14 @@ void AmsEditOverlay::show_assigned_toast(const SlotInfo& before, const SlotInfo&
 
     // Everything the toast says is captured here: a new spool's toast waits for
     // its label print, and by then this editor may show another slot.
-    auto present = [slot, before, after, undoable, message, base_detail, offer_label,
-                    label](const std::string& label_note) {
+    auto present = [slot, before, after, undoable, message, base_detail, offer_label, label,
+                    target = target_](const std::string& label_note) {
         struct Payload {
             int slot_index = -1;
             SlotInfo before;
             SlotInfo after;
-            SpoolInfo label; ///< the spool Print Label prints
+            SpoolInfo label;    ///< the spool Print Label prints
+            SpoolTarget target; ///< where a target's Undo goes
             /// AmsState::backend_generation() when the save closed: a backend
             /// change since means the slot index may name another printer's lane.
             uint64_t backend_generation = 0;
@@ -2058,7 +2185,8 @@ void AmsEditOverlay::show_assigned_toast(const SlotInfo& before, const SlotInfo&
         // toast stack can show.
         static std::deque<std::unique_ptr<Payload>> s_payloads;
         constexpr size_t kKeptPayloads = 8;
-        s_payloads.push_back(std::make_unique<Payload>(Payload{slot, before, after, label}));
+        s_payloads.push_back(
+            std::make_unique<Payload>(Payload{slot, before, after, label, target}));
         while (s_payloads.size() > kKeptPayloads) {
             s_payloads.pop_front();
         }
@@ -2105,7 +2233,8 @@ void AmsEditOverlay::show_assigned_toast(const SlotInfo& before, const SlotInfo&
                 if (undo->slot_index == -1) {
                     return;
                 }
-                if (undo->slot_index != -2 &&
+                const bool target = undo->slot_index == kSpoolTargetSlot;
+                if (undo->slot_index != -2 && !target &&
                     (!backend ||
                      AmsState::instance().backend_generation() != undo->backend_generation)) {
                     ToastManager::instance().show(
@@ -2115,10 +2244,7 @@ void AmsEditOverlay::show_assigned_toast(const SlotInfo& before, const SlotInfo&
                 }
                 // Undo puts back what was there only while the lane still holds
                 // what this save put in: anything that changed it since wins.
-                const SlotInfo now =
-                    undo->slot_index == -2
-                        ? AmsState::instance().get_external_spool_info().value_or(SlotInfo{})
-                        : backend->get_slot_info(undo->slot_index);
+                const SlotInfo now = read_back_slot(undo->slot_index, undo->target, SlotInfo{});
                 if (!spool_assign::undo_still_applies(now, undo->after)) {
                     ToastManager::instance().show(
                         ToastSeverity::WARNING,
@@ -2129,6 +2255,12 @@ void AmsEditOverlay::show_assigned_toast(const SlotInfo& before, const SlotInfo&
                 if (undo->slot_index == -2) {
                     // The external spool has a commit of its own.
                     AmsState::instance().commit_external_spool_edit(undo->before);
+                    return;
+                }
+                if (target) {
+                    if (undo->target.undo) {
+                        undo->target.undo();
+                    }
                     return;
                 }
                 const AmsError err = AmsState::instance().commit_slot_edit(
@@ -2210,6 +2342,11 @@ void AmsEditOverlay::refresh_tag_state() {
     auto* backend = AmsState::instance().get_backend();
     if (backend && slot_index_ >= 0) {
         tag_ = backend->tag_reading(slot_index_);
+        if (!tag_) {
+            tag_ = spool_tags::assigned_tag_reading(
+                backend->get_slot_info(slot_index_),
+                spool_tags::controller().assigned_scan(slot_index_));
+        }
     }
     update_tag_reset();
     update_tag_badges();
@@ -2420,9 +2557,7 @@ void AmsEditOverlay::repopulate() {
     spdlog::debug("[AmsEditOverlay] Repopulated view {}", view);
 }
 
-// ============================================================================
 // Summary / temps / weight
-// ============================================================================
 
 void AmsEditOverlay::update_summary() {
     update_spool_disagreement();
@@ -2549,9 +2684,7 @@ void AmsEditOverlay::update_temp_display() {
     update_tag_badges();
 }
 
-// ============================================================================
 // Internal Methods
-// ============================================================================
 
 void AmsEditOverlay::update_ui() {
     if (!overlay_root_) {
@@ -2574,8 +2707,9 @@ void AmsEditOverlay::update_ui() {
     // A slot whose link another program owns has no Clear here; the slot menu
     // greys its own with the reason.
     const AmsBackend* clear_backend = AmsState::instance().get_backend();
-    const bool clear_refused = slot_index_ >= 0 && clear_backend &&
-                               !clear_backend->clear_spool_refusal(slot_index_).empty();
+    const bool clear_refused = slot_index_ == kSpoolTargetSlot ||
+                               (slot_index_ >= 0 && clear_backend &&
+                                !clear_backend->clear_spool_refusal(slot_index_).empty());
     lv_subject_set_int(
         &clear_visible_subject_,
         AmsContextMenu::should_show_clear_spool(original_info_) && !clear_refused ? 1 : 0);
@@ -2653,9 +2787,7 @@ bool AmsEditOverlay::save_is_disabled(int view, bool save_in_flight, bool dirty)
     return (view == kViewEditor) ? !dirty : false;
 }
 
-// ============================================================================
 // Lane settings: Assigned Tool and Endless Spool backup
-// ============================================================================
 
 void AmsEditOverlay::load_lane_settings() {
     lane_original_ = {};
@@ -2798,9 +2930,7 @@ bool AmsEditOverlay::commit_lane_settings() {
     return all_written;
 }
 
-// ============================================================================
 // Colour staging (shared by the grid, the HSV view and Reset to tag)
-// ============================================================================
 
 uint32_t AmsEditOverlay::pending_color() const {
     return details_color_set_ ? details_color_ : working_info_.color_rgb;
@@ -3022,6 +3152,28 @@ void AmsEditOverlay::handle_color_mode(int mode_index) {
     set_draft_colors(colors);
 }
 
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+void AmsEditOverlay::update_measured_row(const SlotInfo& info) {
+    if (!subjects_initialized_) {
+        return;
+    }
+    lv_subject_set_int(&measured_shown_subject_, info.has_scan() ? 1 : 0);
+    measured_rgb_ = info.scanned_color_rgb.value_or(0);
+    lv_subject_set_int(&measured_color_subject_, static_cast<int>(measured_rgb_));
+    const std::string td = info.scanned_td >= 0.0f
+                               ? fmt::format(fmt::runtime(lv_tr("TD {:.1f}")), info.scanned_td)
+                               : std::string{};
+    lv_subject_set_string(&measured_text_subject_, td.c_str());
+}
+
+void AmsEditOverlay::use_measured_color() {
+    if (lv_subject_get_int(&measured_shown_subject_) == 0) {
+        return;
+    }
+    set_draft_colors({measured_rgb_});
+}
+#endif // HELIX_HAS_AMS_DEVICE_EXTRAS
+
 void AmsEditOverlay::handle_recent_color(int index) {
     if (index < 0 || static_cast<size_t>(index) >= color_row_.size()) {
         return;
@@ -3145,9 +3297,7 @@ void AmsEditOverlay::handle_reset_to_tag() {
     update_sync_button_state();
 }
 
-// ============================================================================
 // More section / weight / logistics
-// ============================================================================
 
 AmsEditOverlay::ShownWeight AmsEditOverlay::shown_spool_weight() const {
     // A spool going in reads the size it is being given. An unknown size is a
@@ -3246,9 +3396,7 @@ void AmsEditOverlay::read_detail_fields() {
     detail_working_.comment = text_of("detail_field_comment");
 }
 
-// ============================================================================
 // Scan QR / label printing
-// ============================================================================
 
 void AmsEditOverlay::handle_scan_qr() {
 #if !defined(HELIX_PLATFORM_ESP32)
@@ -3366,9 +3514,7 @@ void AmsEditOverlay::release_new_spool_label() {
 }
 #endif
 
-// ============================================================================
 // Save Orchestration
-// ============================================================================
 
 void AmsEditOverlay::apply_material_defaults(const std::string& material) {
     // No product: temperatures follow the material's database range.
@@ -3386,7 +3532,7 @@ void AmsEditOverlay::stage_shown_selection() {
     // An unlinked lane with no material shows the form's default type, so a
     // lane saved with only a color picked is a spool of the material the
     // dropdown shows. A linked lane's material is its spool's.
-    if (working_info_.material.empty() && working_info_.spoolman_id <= 0) {
+    if (working_info_.material.empty() && !has_tracked_spool(working_info_)) {
         selection_moved_ = true;
     }
     stage_selection_into_working();
@@ -3445,12 +3591,11 @@ void AmsEditOverlay::close_editor(bool saved) {
     helix::nav::go_back();
 }
 
-// ============================================================================
 // Event Handlers
-// ============================================================================
 
 bool AmsEditOverlay::handle_clear_spool() {
-    if (save_in_flight_) {
+    // A target is no lane: its owner clears it, never the backend.
+    if (save_in_flight_ || slot_index_ == kSpoolTargetSlot) {
         return false;
     }
     // The lane menus' Clear, so a slot clears the same way from either place. It
@@ -3485,10 +3630,37 @@ bool AmsEditOverlay::handle_clear_spool() {
     return true;
 }
 
-bool AmsEditOverlay::can_archive_lane_spool() const {
-    // The spool the lane holds now, and a Spoolman to archive it in.
-    return original_info_.spoolman_id > 0 && spoolman_set_up();
+int AmsEditOverlay::lane_spool_archive_home() const {
+    // The spool the lane holds now, and the tracker to archive it in.
+    if (original_info_.spoolman_id > 0 && spoolman_set_up()) {
+        return 1;
+    }
+#if !defined(HELIX_PLATFORM_ESP32) // the K-Touch image has no spool registry
+    if (spool_link_of(original_info_).local_spool_id > 0 && registry_picker_source() != nullptr) {
+        return 2;
+    }
+#endif
+    return 0;
 }
+
+#if !defined(HELIX_PLATFORM_ESP32)
+void AmsEditOverlay::archive_registry_spool(int spool_id) {
+    const std::shared_ptr<helix::ISpoolSource> source = registry_picker_source();
+    if (source == nullptr) {
+        return;
+    }
+    spdlog::info("[AmsEditOverlay] Archiving registry spool {}", spool_id);
+    source->archive(
+        spool_id, [] {},
+        [](const std::string& message) {
+            spdlog::error("[AmsEditOverlay] Archiving the registry spool failed: {}", message);
+            helix::ui::queue_update("AmsEditOverlay::archive_failed", [] {
+                ToastManager::instance().show(ToastSeverity::WARNING,
+                                              lv_tr("Couldn't archive the spool"), 3000);
+            });
+        });
+}
+#endif
 
 void AmsEditOverlay::handle_reapply_linked_spool() {
     if (save_in_flight_ || !lane_contradicts_linked_spool()) {
@@ -3770,10 +3942,10 @@ void AmsEditOverlay::update_firmware_material_note() {
 }
 
 bool AmsEditOverlay::needs_identity_confirmation(const SlotInfo& original, const SlotInfo& edited) {
-    if (edited.spoolman_id <= 0) {
+    if (!has_tracked_spool(edited)) {
         return false; // nothing linked to clobber
     }
-    if (edited.spoolman_id != original.spoolman_id) {
+    if (spool_link_of(edited) != spool_link_of(original)) {
         return false; // a relink is not an edit of the linked spool
     }
     auto changes = helix::SpoolmanSlotSaver::detect_changes(original, edited);
@@ -3829,6 +4001,74 @@ void AmsEditOverlay::handle_add_to_spoolman() {
     }
     do_spoolman_save(helix::SpoolmanSlotSaver::LinkIntent::CreateAndRebind);
 }
+
+#if !defined(HELIX_PLATFORM_ESP32)
+void AmsEditOverlay::handle_add_to_registry() {
+    // Add & Assign without Spoolman: make a spool in the printer's registry from what the form
+    // describes and link the lane to it. The form's selection is staged first so the spool
+    // carries the dropdowns' identity, not the pre-edit one.
+    if (save_in_flight_) {
+        return;
+    }
+    stage_assign_form();
+    if (working_info_.material.empty()) {
+        report_save_problem(true, lv_tr("A spool needs a material."));
+        return;
+    }
+    if (!helix::ams::is_declarable_color(working_info_.color_rgb)) {
+        report_save_problem(true, lv_tr("A spool needs a color."));
+        return;
+    }
+    if (!commit_lane_settings_for_assign()) {
+        return;
+    }
+    run_registry_create(capture_save());
+}
+
+void AmsEditOverlay::run_registry_create(const SaveCapture& cap) {
+    const std::shared_ptr<helix::ISpoolSource> source = registry_picker_source();
+    if (source == nullptr || !source->caps().create) {
+        report_save_problem(save_is_live(cap), lv_tr("Couldn't add the spool."));
+        return;
+    }
+    const SpoolInfo draft = spool_assign::spool_drafted_from_lane(cap.saving);
+    auto token = object_lifetime_.token();
+    if (cap.session == session_) {
+        save_in_flight_ = true;
+        set_save_state(kSaveWaiting);
+        update_sync_button_state();
+    }
+    begin_slot_save(cap.slot_index);
+    source->create(
+        draft,
+        [this, token, cap](const SpoolInfo& made) {
+            token.defer("AmsEditOverlay::registry_created", [this, cap, made]() {
+                if (cap.session == session_) {
+                    save_in_flight_ = false;
+                    set_save_state(kSaveIdle);
+                }
+                // The spool as the registry holds it is linked whole, as a pick does.
+                SlotInfo committed = cap.saving;
+                apply_spool_to_slot(committed, made);
+                deliver_commit(cap, committed);
+                end_slot_save(cap.slot_index);
+            });
+        },
+        [this, token, cap](const std::string& message) {
+            spdlog::warn("[AmsEditOverlay] The registry did not add the spool: {}", message);
+            token.defer("AmsEditOverlay::registry_create_failed", [this, cap]() {
+                const bool live = save_is_live(cap);
+                if (cap.session == session_) {
+                    save_in_flight_ = false;
+                    set_save_state(kSaveIdle);
+                }
+                report_save_problem(live, lv_tr("Couldn't add the spool. Nothing changed on this "
+                                                "printer."));
+                end_slot_save(cap.slot_index);
+            });
+        });
+}
+#endif
 
 void AmsEditOverlay::handle_link_to_spoolman() {
     // The spool the lane holds, as it stands: the same find-or-create the
@@ -4040,6 +4280,9 @@ void AmsEditOverlay::remember_saved_colors(const SaveCapture& cap) {
 }
 
 void AmsEditOverlay::deliver_commit(const SaveCapture& cap, const SlotInfo& committed) {
+    // Every save that reaches the slot passes here once, whether the editor
+    // stays open, closes after it, or closed before it finished.
+    helix::usage::count(helix::usage::Action::SlotEditSaved);
     if (cap.stay_open && save_is_live(cap)) {
 #if HELIX_HAS_LABEL_PRINTER
         // The editor stays open: no closing toast will carry the label.
@@ -4216,10 +4459,7 @@ void AmsEditOverlay::finish_awaited_save(const SaveCapture& cap, helix::ams::Pen
     if (outcome == helix::ams::PendingOutcome::Echoed && cap.keep_editor) {
         remember_saved_colors(cap);
         set_save_state(kSaveIdle);
-        SlotInfo settled = working_info_;
-        if (AmsBackend* backend = AmsState::instance().get_backend()) {
-            settled = backend->get_slot_info(cap.slot_index);
-        }
+        const SlotInfo settled = read_back_slot(cap.slot_index, target_, working_info_);
         original_info_ = settled;
         working_info_ = settled;
         sel_ = selection_from_slot(working_info_);
@@ -4249,18 +4489,17 @@ void AmsEditOverlay::finish_awaited_save(const SaveCapture& cap, helix::ams::Pen
         }
         // What the lane settled on, which a backend may have normalized from
         // the form: Undo checks the lane against this.
-        SlotInfo settled = working_info_;
-        if (cap.slot_index == -2) {
-            settled = AmsState::instance().get_external_spool_info().value_or(working_info_);
-        } else if (AmsBackend* backend = AmsState::instance().get_backend()) {
-            settled = backend->get_slot_info(cap.slot_index);
-        }
+        const SlotInfo settled = read_back_slot(cap.slot_index, target_, working_info_);
         // Undo reverts the lane: a save that changed nothing on it (notes,
         // price, location, lot) or rewrote a Spoolman record has nothing it
         // can put back.
         const bool undoable =
             !edited_spoolman_record_ && spool_assign::save_changed_lane(original_info_, settled);
-        show_assigned_toast(original_info_, settled, created_spool_id_ > 0, undoable);
+        // A target that holds nothing (the panel's Add) has no place to name; the spool shows
+        // in its list.
+        if (slot_index_ != kSpoolTargetSlot || target_.commit) {
+            show_assigned_toast(original_info_, settled, created_spool_id_ > 0, undoable);
+        }
         return;
     }
     spdlog::warn("[AmsEditOverlay] Save for slot {} did not stick: {}", cap.slot_index,
@@ -4270,9 +4509,7 @@ void AmsEditOverlay::finish_awaited_save(const SaveCapture& cap, helix::ams::Pen
 #endif
     // The lane shows what Moonraker holds again; the form keeps the user's
     // values, so Save is live for a retry and Back asks before discarding.
-    if (AmsBackend* backend = AmsState::instance().get_backend()) {
-        original_info_ = backend->get_slot_info(cap.slot_index);
-    }
+    original_info_ = read_back_slot(cap.slot_index, target_, original_info_);
     restore_form_after_note_action();
     set_save_state(kSaveFailed, not_saved_message(outcome, reason));
     update_sync_button_state();
@@ -4304,6 +4541,21 @@ void AmsEditOverlay::commit_capture(const SaveCapture& cap) {
     if (saving.spoolman_id > 0 && saving.spoolman_id != original.spoolman_id) {
         spdlog::info("[AmsEditOverlay] Relink slot {} to spool {} (was {})", cap.slot_index,
                      saving.spoolman_id, original.spoolman_id);
+        deliver_commit(cap, saving);
+        return;
+    }
+
+    // A lane on a registry spool follows the same rule with no server: another filament asks
+    // whether to update the record or unlink, and weights ride the lane edit.
+    if (spool_link_of(saving).local_spool_id > 0) {
+#if !defined(HELIX_PLATFORM_ESP32) // the K-Touch image has no spool registry
+        if (needs_identity_confirmation(original, spoolman_target)) {
+            if (live) {
+                prompt_identity_change_then_save();
+            }
+            return;
+        }
+#endif
         deliver_commit(cap, saving);
         return;
     }
@@ -4358,6 +4610,60 @@ void AmsEditOverlay::report_save_problem(bool live, const char* message) {
     }
     ToastManager::instance().show(ToastSeverity::WARNING, message, 4000);
 }
+
+#if !defined(HELIX_PLATFORM_ESP32)
+void AmsEditOverlay::run_registry_save(const SaveCapture& cap) {
+    const int id = spool_link_of(cap.saving).local_spool_id;
+    const std::shared_ptr<helix::ISpoolSource> source = helix::registry_spool_source();
+    const std::optional<SpoolInfo> held = helix::held_registry_spool(id);
+    if (!held) {
+        report_save_problem(save_is_live(cap), lv_tr("That spool is no longer in the registry."));
+        return;
+    }
+    const SpoolInfo edited = spool_assign::spool_edited_by_lane(*held, cap.saving);
+    // Owed to the registry and the slot, not to the screen: the commit comes from the
+    // capture, so it lands even when the editor closes before the registry answers.
+    auto token = object_lifetime_.token();
+    if (cap.session == session_) {
+        save_in_flight_ = true;
+        set_save_state(kSaveWaiting);
+        update_sync_button_state();
+    }
+    begin_slot_save(cap.slot_index);
+    source->edit(
+        *held, edited,
+        [this, token, cap]() {
+            token.defer("AmsEditOverlay::registry_saved", [this, cap]() {
+                if (cap.session == session_) {
+                    save_in_flight_ = false;
+                    set_save_state(kSaveIdle);
+                }
+                // The record now states the new identity, and the lane shows it from the
+                // record once that is read back. Re-describing the lane here would unlink it
+                // from a spool the edit just made match.
+                SlotInfo committed = cap.saving;
+                committed.material = cap.original.material;
+                committed.brand = cap.original.brand;
+                committed.spool_name = cap.original.spool_name;
+                deliver_commit(cap, committed);
+                end_slot_save(cap.slot_index);
+            });
+        },
+        [this, token, cap](const std::string& message) {
+            spdlog::warn("[AmsEditOverlay] The registry did not save spool: {}", message);
+            token.defer("AmsEditOverlay::registry_save_failed", [this, cap]() {
+                const bool live = save_is_live(cap);
+                if (cap.session == session_) {
+                    save_in_flight_ = false;
+                    set_save_state(kSaveIdle);
+                }
+                report_save_problem(live, lv_tr("Couldn't save the spool. Nothing changed on this "
+                                                "printer."));
+                end_slot_save(cap.slot_index);
+            });
+        });
+}
+#endif
 
 void AmsEditOverlay::do_spoolman_save(helix::SpoolmanSlotSaver::LinkIntent intent) {
     run_spoolman_save(capture_save(), intent);
@@ -4582,14 +4888,23 @@ void AmsEditOverlay::prompt_identity_change_then_save() {
     };
     opts.on_dismiss = true_abort;
     opts.owner_token = lifetime_.token();
+    const bool local = spool_link_of(original_info_).local_spool_id > 0;
     lv_obj_t* dlg = modal_confirm(
         lv_tr("Different filament?"),
-        lv_tr("This doesn't match the linked Spoolman spool. Update it in Spoolman, or unlink and "
-              "keep it on this slot?"),
-        ModalSeverity::Warning, lv_tr("Update in Spoolman"),
+        local ? lv_tr("This doesn't match the linked spool. Update it, or unlink and keep it on "
+                      "this slot?")
+              : lv_tr("This doesn't match the linked Spoolman spool. Update it in Spoolman, or "
+                      "unlink and keep it on this slot?"),
+        ModalSeverity::Warning, local ? lv_tr("Update spool") : lv_tr("Update in Spoolman"),
         [] {
-            get_ams_edit_overlay().do_spoolman_save(
-                helix::SpoolmanSlotSaver::LinkIntent::UpdateLinked);
+            auto& editor = get_ams_edit_overlay();
+#if !defined(HELIX_PLATFORM_ESP32)
+            if (spool_link_of(editor.original_info_).local_spool_id > 0) {
+                editor.run_registry_save(editor.capture_save());
+                return;
+            }
+#endif
+            editor.do_spoolman_save(helix::SpoolmanSlotSaver::LinkIntent::UpdateLinked);
         },
         opts);
     if (!dlg) {
@@ -4634,9 +4949,7 @@ void AmsEditOverlay::offer_similar_filament(
     }
 }
 
-// ============================================================================
 // Callback Registration
-// ============================================================================
 
 void AmsEditOverlay::register_callbacks() {
     register_xml_callbacks({
@@ -4675,6 +4988,13 @@ void AmsEditOverlay::register_callbacks() {
              }
          }},
         {"ams_edit_color_page_cb", [](lv_event_t*) { get_ams_edit_overlay().open_color_page(); }},
+        // Without device extras the Measured row never shows, so its button has nothing to do.
+        {"ams_edit_use_measured_cb",
+         [](lv_event_t*) {
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+             get_ams_edit_overlay().use_measured_color();
+#endif
+         }},
         {"ams_edit_seg_cb",
          [](lv_event_t* e) {
              if (const auto i = helix::ui::event_user_int(e)) {

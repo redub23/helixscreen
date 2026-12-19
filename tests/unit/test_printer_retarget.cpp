@@ -25,14 +25,21 @@
 #include "core/data_root_resolver.h"
 #include "core/update_queue.h"
 #include "m300_sound_backend.h"
+#include "moonraker_api.h"
 #include "moonraker_manager.h"
 #include "print_history_manager.h"
 #include "print_start_collector.h"
 #include "print_stop_reason.h"
+#include "printer_capabilities_state.h"
 #include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_retarget.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "sound_manager.h"
+#include "spool_source_registry.h"
+#include "spool_tag_service.h"
 
 #include <filesystem>
 #include <fstream>
@@ -126,6 +133,18 @@ TEST_CASE_METHOD(RetargetFixture, "Retarget: connects to the active printer as a
     CHECK(client_->get_last_url() == "ws://10.0.0.2:7126/websocket");
     CHECK_FALSE(helix::AmsState::instance().get_backend() != nullptr);
     CHECK(shown_name() == "Beta");
+}
+
+TEST_CASE_METHOD(RetargetFixture, "Retarget: the old printer's spool source goes with it",
+                 "[multi-printer][retarget][spool_tags]") {
+    MoonrakerAPI api{*client_, get_printer_state()};
+    helix::spool_tags::attach_printer(api);
+    const auto old = helix::registry_spool_source();
+    REQUIRE(old != nullptr);
+
+    REQUIRE(helix::retarget_printer_connection());
+    CHECK(helix::registry_spool_source() == nullptr);
+    helix::spool_tags::detach_printer();
 }
 
 TEST_CASE_METHOD(RetargetFixture, "Retarget: a transport that cannot start reports failure",
@@ -283,6 +302,23 @@ TEST_CASE_METHOD(RetargetFixture, "Retarget: the previous printer's chamber air 
 
     CHECK(lv_subject_get_int(ps.chamber_air().available_subject()) == 0);
     CHECK(lv_subject_get_int(ps.chamber_air().mode_subject()) == -1);
+}
+
+TEST_CASE_METHOD(RetargetFixture,
+                 "Retarget: the previous printer's routine and motor compensation are forgotten",
+                 "[multi-printer][retarget][firmware_activity]") {
+    auto& ps = get_printer_state();
+    ps.print_state().set_firmware_activity("Calibrating motor vibration compensation", true);
+    ps.capabilities_state().set_motor_compensation(true, true);
+    REQUIRE(lv_subject_get_int(ps.print_state().get_firmware_activity_shown_subject()) == 1);
+
+    helix::retarget_printer_connection();
+    helix::ui::UpdateQueue::instance().drain_until_empty();
+
+    CHECK(lv_subject_get_int(ps.print_state().get_firmware_activity_shown_subject()) == 0);
+    CHECK(lv_subject_get_int(ps.print_state().get_machine_motion_blocked_subject()) == 0);
+    CHECK_FALSE(ps.capabilities_state().motor_compensation_on());
+    CHECK_FALSE(ps.capabilities_state().motor_compensation_calibrated());
 }
 
 TEST_CASE_METHOD(RetargetFixture, "Retarget: the previous printer's M300 beeper is dropped",

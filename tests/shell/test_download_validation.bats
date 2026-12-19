@@ -69,9 +69,7 @@ make_pybin() {
     echo "$pybin"
 }
 
-# =========================================================================
 # fetch_url
-# =========================================================================
 
 @test "fetch_url: uses curl when available" {
     mock_command "curl" "hello from curl"
@@ -143,9 +141,7 @@ MOCK
     [ "$status" -ne 0 ]
 }
 
-# =========================================================================
 # download_file
-# =========================================================================
 
 @test "download_file: succeeds with HTTP 200 and non-empty file" {
     mock_command_script "curl" '
@@ -369,9 +365,7 @@ MOCK
     [ "$status" -eq 0 ]
 }
 
-# =========================================================================
 # validate_tarball
-# =========================================================================
 
 @test "validate_tarball: accepts valid gzip above 1MB" {
     create_valid_gzip "$TMP_DIR/good.tar.gz" 2048
@@ -419,7 +413,6 @@ MOCK
     [[ "$output" == *"not a valid gzip archive"* ]]
 }
 
-# =========================================================================
 # validate_archive: .zip path (prestonbrown/helixscreen#993)
 #
 # Release archives ship as .zip, and `unzip -t` support depends on the
@@ -434,7 +427,6 @@ MOCK
 # perfectly good download. The python zipfile check needs zlib as well as
 # zipfile -- the AD5M's python3.7 has none -- so it must degrade to the
 # structural check rather than declaring a good archive corrupt.
-# =========================================================================
 
 # Build a zip larger than validate_archive's 1MB floor. Args: dest
 create_valid_zip() {
@@ -543,7 +535,7 @@ PY
     [ "$status" -ne 0 ]
 }
 
-# --- BusyBox flavour regressions -----------------------------------------
+# BusyBox flavour regressions
 
 @test "validate_archive: accepts valid zip when unzip rejects -t (BusyBox 1.31 / K1, 1.29 / AD5M)" {
     # The #993 regression: every K1 and AD5M in-app update and Moonraker
@@ -693,9 +685,7 @@ MOCK
     [[ "$output" == *"neither unzip nor python3"* ]]
 }
 
-# =========================================================================
 # check_https_capability
-# =========================================================================
 
 @test "check_https_capability: returns non-zero with no curl or wget" {
     local bin="$BATS_TEST_TMPDIR/empty_bin"
@@ -744,9 +734,7 @@ MOCK
     [ "$status" -ne 0 ]
 }
 
-# =========================================================================
 # python urllib fallback (no curl/wget in PATH)
-# =========================================================================
 
 @test "fetch_url: falls back to python when curl and wget absent" {
     local pybin
@@ -806,9 +794,7 @@ MOCK
     [ "$status" -eq 0 ]
 }
 
-# =========================================================================
 # use_local_tarball
-# =========================================================================
 
 @test "use_local_tarball: creates symlink for valid tarball" {
     create_valid_gzip "$BATS_TEST_TMPDIR/local_release.tar.gz" 2048
@@ -873,9 +859,7 @@ MOCK
     [ -f "$TMP_DIR/helixscreen.tar.gz" ]
 }
 
-# =========================================================================
 # parse_manifest_version
-# =========================================================================
 
 @test "parse_manifest_version: extracts version from valid JSON" {
     result=$(echo '{"version": "0.9.5", "assets": []}' | parse_manifest_version)
@@ -897,9 +881,7 @@ MOCK
     [ -z "$result" ]
 }
 
-# =========================================================================
 # parse_manifest_platform_url
-# =========================================================================
 
 MANIFEST_WITH_ASSETS='{
     "version": "0.9.5",
@@ -939,14 +921,12 @@ MANIFEST_WITH_ASSETS='{
     [ "$result" = "https://releases.helixscreen.org/stable/helixscreen-k1-v0.9.5.tar.gz" ]
 }
 
-# =========================================================================
 # Release integrity: SHA256 verification and the plain-HTTP fail-closed rule
 #
 # The archive is extracted over the live install as root, so a gzip/zip CRC
 # ("the bytes arrived intact") is not the same question as "these are the bytes
 # we published". HTTP_BASE_URL exists because BusyBox wget on K1/AD5M has no
 # TLS at all, so the answer cannot be "force HTTPS" — it has to be a hash.
-# =========================================================================
 
 MANIFEST_WITH_HASHES='{
     "version": "0.99.103",
@@ -975,7 +955,7 @@ MANIFEST_WITH_HASHES='{
     }
 }'
 
-# --- parse_manifest_platform_sha256 --------------------------------------
+# parse_manifest_platform_sha256
 
 @test "parse_manifest_platform_sha256: extracts the tar.gz hash" {
     result=$(echo "$MANIFEST_WITH_HASHES" | parse_manifest_platform_sha256 "pi")
@@ -1018,7 +998,7 @@ MANIFEST_WITH_HASHES='{
     [ -z "$result" ]
 }
 
-# --- _manifest_covers_version --------------------------------------------
+# _manifest_covers_version
 
 @test "_manifest_covers_version: true when the channel manifest is the target version" {
     _R2_MANIFEST="$MANIFEST_WITH_HASHES"
@@ -1040,7 +1020,7 @@ MANIFEST_WITH_HASHES='{
     [ "$status" -ne 0 ]
 }
 
-# --- _sha256_file --------------------------------------------------------
+# _sha256_file
 
 @test "_sha256_file: matches the known digest of a known file" {
     printf 'helixscreen' > "$TMP_DIR/hashme"
@@ -1086,7 +1066,7 @@ MANIFEST_WITH_HASHES='{
     [ -z "$output" ]
 }
 
-# --- _verify_archive_hash ------------------------------------------------
+# _verify_archive_hash
 
 @test "_verify_archive_hash: accepts a file whose digest matches" {
     printf 'payload' > "$TMP_DIR/a.zip"
@@ -1211,7 +1191,7 @@ _channel_manifests() {
     [[ "$output" == *"UNVERIFIED"* ]]
 }
 
-# --- _try_download_candidate integration ---------------------------------
+# _try_download_candidate integration
 
 # Mock wget that writes $FAKE_BODY to -O's destination. download_file_http
 # prefers wget, so this drives the plain-HTTP transport end to end.
@@ -1337,9 +1317,7 @@ $unwired"
     [[ "$output" == *"SHA256 verified"* ]]
 }
 
-# ---------------------------------------------------------------------------
 # parse_tarball_version
-# ---------------------------------------------------------------------------
 
 @test "parse_tarball_version reads a plain version off a single-word platform" {
     run parse_tarball_version "helixscreen-pi-v0.99.118.tar.gz"
@@ -1445,7 +1423,7 @@ CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m-v1.1.0-rc.3.tar
     contains "from CDN" "$output"
 }
 
-# --- Zip-only releases ----------------------------------------------------
+# Zip-only releases
 
 @test "_try_download_candidate: accepts an intact zip when unzip rejects -t (BusyBox 1.31 / K1)" {
     # Releases ship only zips, so a download check that trips over BusyBox's
@@ -1536,4 +1514,50 @@ CANDIDATE ${HTTP_BASE_URL}/releases/v1.1.0-rc.3/helixscreen-ad5m-v1.1.0-rc.3.tar
     _release_candidates "v9.9.9" "pi"
     [ "$tar_sha" = "tttt" ]
     [ "$tar_r2" = "https://cdn.example/releases/v9.9.9/helixscreen-pi-v9.9.9.tar.gz" ]
+}
+
+# GNU wget retries 20 times by default, so an unreachable host stalls every
+# wget fetch for minutes. BusyBox wget has no --tries and must not be given it.
+_wget_args_for() {
+    local flavor=$1 fn=$2 bin="$BATS_TEST_TMPDIR/wget_$1"
+    mkdir -p "$bin"
+    cat > "$bin/wget" << MOCK
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+    [ "$flavor" = gnu ] && echo "GNU Wget 1.21.4 built on linux-gnu."
+    [ "$flavor" = gnu ] && exit 0
+    echo "wget: unrecognized option '--version'" >&2
+    exit 1
+fi
+echo "\$*" >> "$bin/args"
+echo body
+MOCK
+    chmod +x "$bin/wget"
+    run env PATH="$bin:$PATH" /bin/bash -c "
+        unset _HELIX_RELEASE_SOURCED _HELIX_COMMON_SOURCED _HELIX_HOST_PROFILE_SOURCED _PY_BIN _PY_PROBED
+        source scripts/lib/installer/common.sh
+        source scripts/lib/installer/host_profile.sh
+        source scripts/lib/installer/release.sh
+        $fn
+    "
+    [ "$status" -eq 0 ]
+    cat "$bin/args"
+}
+
+@test "wget fetches ask GNU wget for one try" {
+    for fn in '_wget_fetch http://h/x' 'download_file_http http://h/x '"$BATS_TEST_TMPDIR"'/d' \
+        'download_file_any_tool http://h/x '"$BATS_TEST_TMPDIR"'/e 5'; do
+        run _wget_args_for gnu "$fn"
+        contains "--tries=1" "$output"
+        rm -rf "$BATS_TEST_TMPDIR/wget_gnu"
+    done
+}
+
+@test "wget fetches give BusyBox wget no --tries" {
+    for fn in '_wget_fetch http://h/x' 'download_file_http http://h/x '"$BATS_TEST_TMPDIR"'/d'; do
+        run _wget_args_for busybox "$fn"
+        contains "http://h/x" "$output"
+        lacks "--tries" "$output"
+        rm -rf "$BATS_TEST_TMPDIR/wget_busybox"
+    done
 }

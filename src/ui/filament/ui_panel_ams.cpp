@@ -5,7 +5,11 @@
 
 #include "ui_ams_detail.h"
 #include "ui_ams_device_operations_overlay.h"
+#include "ui_ams_dryer_entry.h"
 #include "ui_ams_environment_overlay.h"
+#if HELIX_HAS_PATH_SENSORS
+#include "ui_ams_path_sensors_overlay.h"
+#endif
 #include "ui_ams_sidebar.h"
 #include "ui_ams_slot.h"
 #include "ui_ams_slot_layout.h"
@@ -46,6 +50,7 @@
 #include "lvgl.h"
 #include "overlay_base.h"
 #include "printer_detector.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "settings_manager.h"
 #include "spoolman_manager.h"
@@ -123,6 +128,7 @@ void ensure_ams_widgets_registered() {
     // Register AMS overlay callbacks BEFORE XML parsing
     helix::ui::get_ams_device_operations_overlay().register_callbacks();
     helix::ui::get_ams_environment_overlay().register_callbacks();
+    helix::ui::ams_dryer_entry_register_callbacks();
 
     // Context menu callbacks registered by helix::ui::AmsContextMenu class
     // Slot editor and color picker callbacks registered by helix::ui::AmsEditOverlay class
@@ -345,6 +351,16 @@ void AmsPanel::init_subjects() {
     path_lane_motion_observer_ =
         observe<int>(AmsState::instance().get_path_lane_motion_subject(), this, path_handler,
                      AmsState::instance().get_subjects_lifetime());
+    // A bowden move advances its tip within one path segment.
+    path_bowden_progress_observer_ =
+        observe<int>(AmsState::instance().get_path_bowden_progress_subject(), this, path_handler,
+                     AmsState::instance().get_subjects_lifetime());
+#if HELIX_HAS_PATH_SENSORS
+    // The path's sensors clamp the drawn tip and mark their bands.
+    path_sensors_observer_ =
+        observe<int>(AmsState::instance().get_path_sensors_version_subject(), this, path_handler,
+                     AmsState::instance().get_subjects_lifetime());
+#endif
 
     // The path canvas's buffer control follows the buffer reading while the panel is open.
     auto& ams_state = AmsState::instance();
@@ -390,14 +406,14 @@ void AmsPanel::init_subjects() {
     // after the panel is built.
     supports_bypass_observer_ = observe<int>(
         AmsState::instance().get_supports_bypass_subject(), this,
-        [](AmsPanel* self, int /*supported*/) { self->update_bypass_spool_from_state(); },
+        [](AmsPanel* self, int /*supported*/) { self->sync_bypass_path(); },
         AmsState::instance().get_subjects_lifetime());
 
     // The ring marks the node the printer is actually feeding from. Engaging
     // bypass touches no slot, so nothing else on this panel refreshes for it.
     bypass_active_observer_ = observe<int>(
         AmsState::instance().get_bypass_active_subject(), this,
-        [](AmsPanel* self, int /*active*/) { self->update_bypass_spool_from_state(); },
+        [](AmsPanel* self, int /*active*/) { self->sync_bypass_path(); },
         AmsState::instance().get_subjects_lifetime());
 
     // Under bypass the slot stays -2 while the toolhead sensor fills or empties.
@@ -415,12 +431,7 @@ void AmsPanel::init_subjects() {
     // Device Operations toggle changes nothing the backend publishes.
     always_show_bypass_observer_ = observe<int>(
         SettingsManager::instance().subject_ams_always_show_bypass_spool(), this,
-        [](AmsPanel* self, int /*shown*/) {
-            if (!self->path_canvas_)
-                return;
-            self->update_path_canvas_from_backend();
-            self->update_bypass_spool_from_state();
-        },
+        [](AmsPanel* self, int /*shown*/) { self->sync_bypass_path(); },
         SettingsManager::instance().get_subjects_lifetime());
 
     // ams_panel.xml hides the line for kinds Hidden and On (hide_when_healthy); the path stands
@@ -607,6 +618,11 @@ void AmsPanel::sync_spoolman_active_spool() {
     }
 }
 
+bool AmsPanel::rebuild_safe() const {
+    return !helix::nav::is_open(panel_) && !(context_menu_ && context_menu_->is_visible()) &&
+           !(selector_menu_ && selector_menu_->is_visible());
+}
+
 void AmsPanel::on_deactivating(DeactivateReason) {
     if (holds_poll_ref_) {
         SpoolmanManager::instance().stop_spoolman_polling();
@@ -646,7 +662,7 @@ void AmsPanel::hand_off_if_multi_unit(const helix::AmsSystemInfo& info) {
 void AmsPanel::on_closed() {
     // A close callback can run after a reopen has already pushed the panel again.
     // Its own callback was consumed by that run, so arm the next close again.
-    if (panel_ && (helix::nav::is_in_stack(panel_) || helix::nav::is_push_pending(panel_))) {
+    if (helix::nav::is_open(panel_)) {
         helix::nav::on_close(panel_, &AmsPanel::run_close);
         return;
     }
@@ -736,6 +752,10 @@ void AmsPanel::clear_panel_reference() {
     path_segment_observer_.reset();
     path_topology_observer_.reset();
     path_lane_motion_observer_.reset();
+    path_bowden_progress_observer_.reset();
+#if HELIX_HAS_PATH_SENSORS
+    path_sensors_observer_.reset();
+#endif
     buffer_present_observer_.reset();
     buffer_slider_observer_.reset();
     buffer_bias_observer_.reset();
@@ -877,6 +897,11 @@ void AmsPanel::setup_path_canvas() {
     // Set bypass spool click callback (opens edit modal for external spool)
     ui_filament_path_canvas_set_bypass_callback(path_canvas_, on_bypass_spool_clicked, this);
     ui_filament_path_canvas_set_buffer_callback(path_canvas_, on_buffer_clicked, this);
+#if HELIX_HAS_PATH_SENSORS
+    // The "!" beside a sensor that contradicts the path opens the readout.
+    helix::ui::filament_path_canvas_set_sensor_mark_callback(path_canvas_, on_sensor_mark_clicked,
+                                                             this);
+#endif
 
     // Configure from backend using shared helper
     relayout_if_capped(ams_detail_setup_path_canvas(path_canvas_, slot_grid_, kAllUnits));
@@ -945,6 +970,15 @@ void AmsPanel::setup_bypass_spool() {
     lv_obj_add_event_cb(path_canvas_, on_path_canvas_size_changed, LV_EVENT_SIZE_CHANGED, this);
 
     update_bypass_spool_position();
+}
+
+void AmsPanel::sync_bypass_path() {
+    if (!path_canvas_)
+        return;
+    // The path lays the bypass out (or stops keeping its room) first, so the spool is placed
+    // on the merge line the path now draws.
+    update_path_canvas_from_backend();
+    update_bypass_spool_from_state();
 }
 
 void AmsPanel::update_bypass_spool_position() {
@@ -1131,6 +1165,15 @@ void AmsPanel::on_buffer_clicked(void* user_data) {
         self->handle_buffer_click();
     }
 }
+
+#if HELIX_HAS_PATH_SENSORS
+void AmsPanel::on_sensor_mark_clicked(void* user_data) {
+    auto* self = static_cast<AmsPanel*>(user_data);
+    if (self && self->parent_screen_) {
+        helix::ui::get_ams_path_sensors_overlay().show(self->parent_screen_);
+    }
+}
+#endif
 
 void AmsPanel::handle_buffer_click() {
     if (!AmsState::instance().get_backend())

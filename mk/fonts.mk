@@ -57,7 +57,7 @@ FONTS_XLARGE := assets/fonts/noto_sans_24.c assets/fonts/noto_sans_32.c \
                 assets/fonts/mdi_icons_48.c assets/fonts/mdi_icons_64.c \
                 assets/fonts/mdi_icons_80.c
 
-# The 48/64 regular+bold and 32/40 light faces serve the high-DPI UI scale
+# The 36/48/64 regular+bold and 32/40 light faces serve the high-DPI UI scale
 # factor (DisplayMetrics), which multiplies the authored sizes of the tier the
 # scaled layout lands on: 1920x1200 at 150% takes the XLarge faces up a rung or
 # two (font_heading 32 needs 48, icons 48 need 80). Without them the layout would
@@ -65,12 +65,13 @@ FONTS_XLARGE := assets/fonts/noto_sans_24.c assets/fonts/noto_sans_32.c \
 #
 # These are confined to XXLARGE on purpose: no printer platform in mk/cross.mk
 # declares the xxlarge tier (the roomiest is k2 at "large xlarge"), so the
-# constrained targets link none of them and pay nothing. Android builds via
-# android/app/jni/CMakeLists.txt, which globs assets/fonts/*.c, so it picks them
+# constrained targets link none of them and pay nothing. The Android and iOS apps
+# build via cmake/helix_app.cmake, which globs assets/fonts/*.c, so they pick them
 # up without a tier declaration.
 FONTS_XXLARGE := assets/fonts/noto_sans_32.c assets/fonts/noto_sans_40.c \
-                 assets/fonts/noto_sans_48.c assets/fonts/noto_sans_64.c \
-                 assets/fonts/noto_sans_bold_40.c \
+                 assets/fonts/noto_sans_36.c assets/fonts/noto_sans_48.c \
+                 assets/fonts/noto_sans_64.c \
+                 assets/fonts/noto_sans_bold_36.c assets/fonts/noto_sans_bold_40.c \
                  assets/fonts/noto_sans_bold_48.c assets/fonts/noto_sans_bold_64.c \
                  assets/fonts/noto_sans_light_20.c assets/fonts/noto_sans_light_26.c \
                  assets/fonts/noto_sans_light_32.c assets/fonts/noto_sans_light_40.c \
@@ -250,11 +251,11 @@ regen-text-fonts:
 # Only triggers if CJK source fonts are present (they're gitignored)
 CJK_FONT_SC := assets/fonts/NotoSansCJKsc-Regular.otf
 CJK_FONT_JP := assets/fonts/NotoSansCJKjp-Regular.otf
-CJK_TRANS_YAML := translations/zh.yml translations/ja.yml
+CJK_TRANS_YAML := translations/ko.yml translations/zh.yml translations/ja.yml
 TEXT_FONT_STAMP := .text-fonts.stamp
 
 # Check if any CJK translation YAML is newer than the text font stamp
-$(TEXT_FONT_STAMP): $(CJK_TRANS_YAML) scripts/regen_text_fonts.sh
+$(TEXT_FONT_STAMP): $(CJK_TRANS_YAML) scripts/regen_text_fonts.sh scripts/translations/cjk_charset.py
 	$(Q)if command -v lv_font_conv >/dev/null 2>&1; then \
 		echo "$(YELLOW)→ CJK translations changed - regenerating text fonts (will auto-download CJK fonts if needed)...$(RESET)"; \
 		./scripts/regen_text_fonts.sh && touch $@ && echo "$(GREEN)✓ Text fonts regenerated with CJK$(RESET)"; \

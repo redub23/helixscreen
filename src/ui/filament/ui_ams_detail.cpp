@@ -37,6 +37,7 @@
 #include "filament_tube_stroker.h"
 #include "notice.h"
 #include "printer_detector.h"
+#include "printer_print_state.h"
 #include "printer_state.h" // PrinterState, complete for get_print_lifecycle()
 #include "src/ui/filament/ui_filament_path_plan.h"
 #include "theme_manager.h"
@@ -189,7 +190,7 @@ void place_env_pill_beside_spools(lv_obj_t* pill, lv_obj_t* container,
         s_tray.env_pill.y = top;
         s_tray.env_pill.height = bottom - top + 1;
     }
-    update_env_pill();
+    record_env_pill_plan(s_tray.env_pill, pill);
 }
 
 /// The unit a view shows: the whole-backend view of a one-unit system counts as that unit.
@@ -563,6 +564,12 @@ void ams_detail_destroy_slots(AmsDetailWidgets& w, helix::ui::WidgetRef slot_wid
 
     helix::ui::defocus_tree(condemned);
     helix::ui::safe_delete_deferred(condemned);
+}
+
+int helix::ui::ams_detail_bowden_fill(helix::AmsAction action, int progress) {
+    const bool moving =
+        action == helix::AmsAction::LOADING || action == helix::AmsAction::UNLOADING;
+    return moving && progress >= 0 ? std::min(progress, 100) : -1;
 }
 
 bool helix::ui::ams_detail_error_in_view(const helix::AmsSystemInfo& info, int unit_index,
@@ -1203,7 +1210,7 @@ void place_env_pill(lv_obj_t* pill, lv_point_t origin, const UnitViewArt* art, b
         plan.height = std::max<int32_t>(1, pill_bottom - pill_top + 1);
         plan.in_row = true;
     }
-    update_env_pill();
+    record_env_pill_plan(plan, pill);
 }
 
 /// ams_detail_update_tray(), once. Labels that would rise past the container's top push the
@@ -1528,19 +1535,30 @@ bool ams_detail_setup_path_canvas(lv_obj_t* canvas, lv_obj_t* slot_grid, int uni
     // Before the segment: the slide it starts flows the operation's way.
     ui_filament_path_canvas_set_action(canvas, static_cast<int>(action));
 
+#if HELIX_HAS_PATH_SENSORS
+    // The path's sensors on the active lane: never draw the tip past one that reads empty, and
+    // mark the bands they speak for.
+    {
+        const helix::AmsState& ams = helix::AmsState::instance();
+        const int judged = ams.path_truth_slot();
+        const int local = unit_index >= 0 ? judged - slot_offset : judged;
+        if (judged >= 0 && local == active_slot && local >= 0 && local < slot_count) {
+            segment = ams.path_truth().drawn;
+            const helix::PathSensorMarks marks =
+                helix::path_sensor_marks(ams.path_truth_route(), ams.path_truth());
+            helix::ui::filament_path_canvas_set_sensor_marks(canvas, local, marks);
+        } else {
+            helix::ui::filament_path_canvas_set_sensor_marks(canvas, -1, {});
+        }
+    }
+#endif
     ui_filament_path_canvas_set_filament_segment(canvas, static_cast<int>(segment));
 
-    // Bowden progress fills the output tube from the hub: as far as a load has
-    // pushed, or what an unload has yet to pull back.
     {
         const helix::IGateSelector* const gates = backend->as<helix::IGateSelector>();
-        const int progress = gates ? gates->get_bowden_progress() : -1;
-        int fill = -1;
-        if (progress >= 0 && action == helix::AmsAction::LOADING)
-            fill = progress;
-        else if (progress >= 0 && action == helix::AmsAction::UNLOADING)
-            fill = 100 - progress;
-        ui_filament_path_canvas_set_bowden_fill(canvas, fill);
+        ui_filament_path_canvas_set_bowden_fill(
+            canvas,
+            helix::ui::ams_detail_bowden_fill(action, gates ? gates->get_bowden_progress() : -1));
         ui_filament_path_canvas_set_bowden_move_ms(canvas, info.bowden_move_ms);
     }
 
@@ -1983,13 +2001,13 @@ namespace {
 struct InsertOfferSnapshot {
     std::string material;
     uint32_t color_rgb = kAmsDefaultSlotColor;
-    int spoolman_id = 0;
+    LinkedSpool link;
 
     static InsertOfferSnapshot of(const SlotInfo& info) {
-        return {info.material, info.color_rgb, info.spoolman_id};
+        return {info.material, info.color_rgb, spool_link_of(info)};
     }
     bool operator==(const InsertOfferSnapshot& o) const {
-        return material == o.material && color_rgb == o.color_rgb && spoolman_id == o.spoolman_id;
+        return material == o.material && color_rgb == o.color_rgb && link == o.link;
     }
 };
 
@@ -2067,7 +2085,7 @@ void offer_clear_after_unverified_insert(int slot) {
     }
     // A lane with no details has nothing the new spool could contradict.
     const SlotInfo info = backend->get_slot_info(slot);
-    if (!info.has_filament_info() && info.spoolman_id <= 0) {
+    if (!info.has_filament_info() && !has_tracked_spool(info)) {
         return;
     }
     const auto snapshot = InsertOfferSnapshot::of(info);

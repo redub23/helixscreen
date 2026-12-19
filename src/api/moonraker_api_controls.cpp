@@ -14,6 +14,11 @@
 #include "moonraker_api_internal.h"
 #include "moonraker_gcode_guards.h"
 #include "moonraker_liveness.h"
+#include "printer_calibration_state.h"
+#include "printer_capabilities_state.h"
+#include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "sensor_state.h"
 #include "spdlog/spdlog.h"
@@ -25,9 +30,7 @@
 
 using namespace moonraker_internal;
 
-// ============================================================================
 // Temperature Control Operations
-// ============================================================================
 
 void MoonrakerAPI::set_temperature(const std::string& heater, double temperature,
                                    SuccessCallback on_success, ErrorCallback on_error,
@@ -110,24 +113,21 @@ void MoonrakerAPI::set_fan_speed(const std::string& fan, double speed, SuccessCa
     execute_gcode(gcode, on_success, on_error);
 }
 
-// ============================================================================
 // Sensor Operations
-// ============================================================================
 
 void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_error) {
     client_.send_jsonrpc(
-        "server.sensors.list", json::object(),
+        "server.sensors.list", helix::json_util::ObjectBuilder().build(),
         [on_success](const json& response) {
             std::vector<helix::SensorInfo> sensors;
             nlohmann::json initial_values;
 
             const json* sensors_json = helix::json_util::find_path(response, "result", "sensors");
             if (sensors_json && sensors_json->is_object()) {
-                for (auto it = sensors_json->begin(); it != sensors_json->end(); ++it) {
-                    const std::string& sensor_id = it.key();
-                    const auto& sensor_data = it.value();
+                helix::json_util::for_each_member(*sensors_json, [&](const std::string& sensor_id,
+                                                                     const json& sensor_data) {
                     if (!sensor_data.is_object())
-                        continue;
+                        return;
 
                     helix::SensorInfo info;
                     info.id = sensor_id;
@@ -138,13 +138,13 @@ void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_erro
                     // Extract value keys and initial values from the "values" object
                     if (const json* values = helix::json_util::find_object(sensor_data, "values")) {
                         nlohmann::json sensor_values;
-                        for (auto vit = values->begin(); vit != values->end(); ++vit) {
-                            info.value_keys.push_back(vit.key());
-                            if (auto value =
-                                    helix::json_util::read_field<double>(vit.value(), "value")) {
-                                sensor_values[vit.key()] = *value;
+                        helix::json_util::for_each_member(*values, [&](const std::string& key,
+                                                                       const json& entry) {
+                            info.value_keys.push_back(key);
+                            if (auto value = helix::json_util::read_field<double>(entry, "value")) {
+                                sensor_values[key] = *value;
                             }
-                        }
+                        });
                         if (!sensor_values.empty()) {
                             initial_values[sensor_id] = std::move(sensor_values);
                         }
@@ -153,7 +153,7 @@ void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_erro
                     if (!info.id.empty()) {
                         sensors.push_back(std::move(info));
                     }
-                }
+                });
             }
 
             spdlog::info("[Moonraker API] Found {} sensors", sensors.size());
@@ -171,9 +171,7 @@ void MoonrakerAPI::get_sensors(SensorsCallback on_success, ErrorCallback on_erro
         true); // silent — sensors are optional
 }
 
-// ============================================================================
 // System Control Operations
-// ============================================================================
 
 void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_success,
                                  ErrorCallback on_error, uint32_t timeout_ms, bool silent,
@@ -265,8 +263,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
                              gcode.substr(0, 60));
             }
             if (on_error) {
-                on_error(MoonrakerError::refusal(
-                    "printer.gcode.script", TR_NOOP("Printer is busy — try again in a moment")));
+                on_error(helix::api::busy_refusal(state_, "printer.gcode.script"));
             }
             return;
         }
@@ -341,7 +338,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
         if (!silent) {
             state_.app_command_episode().note_untracked_send();
         }
-        json queued_params = {{"script", gcode}};
+        const json queued_params = helix::json_util::ObjectBuilder().add("script", gcode).build();
         // "Sending", not "queuing": the command goes to Klipper NOW and Klipper runs
         // it when its gcode lock frees. HelixScreen holds no queue of its own, and
         // there is nothing here to drain later. The old wording read as though one
@@ -366,7 +363,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
         return;
     }
 
-    json params = {{"script", gcode}};
+    const json params = helix::json_util::ObjectBuilder().add("script", gcode).build();
 
     spdlog::trace("[Moonraker API] Executing G-code: {}", gcode);
 
@@ -443,9 +440,7 @@ void MoonrakerAPI::execute_gcode(const std::string& gcode, SuccessCallback on_su
 // split out before this file itself became HTTP-free (the two device_power REST
 // calls now live in moonraker_api_power.cpp), so both TUs compile for ESP32.
 
-// ============================================================================
 // Object Exclusion Operations
-// ============================================================================
 
 void MoonrakerAPI::exclude_object(const std::string& object_name, SuccessCallback on_success,
                                   ErrorCallback on_error) {
@@ -482,7 +477,7 @@ void MoonrakerAPI::emergency_stop(SuccessCallback on_success, ErrorCallback on_e
     spdlog::warn("[Moonraker API] Emergency stop requested!");
 
     client_.send_jsonrpc(
-        "printer.emergency_stop", json::object(),
+        "printer.emergency_stop", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Emergency stop executed");
             on_success();
@@ -500,7 +495,7 @@ void MoonrakerAPI::restart_firmware(SuccessCallback on_success, ErrorCallback on
     spdlog::info("[Moonraker API] Restarting firmware");
 
     client_.send_jsonrpc(
-        "printer.firmware_restart", json::object(),
+        "printer.firmware_restart", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Firmware restart initiated");
             on_success();
@@ -517,7 +512,7 @@ void MoonrakerAPI::restart_klipper(SuccessCallback on_success, ErrorCallback on_
     spdlog::info("[Moonraker API] Restarting Klipper");
 
     client_.send_jsonrpc(
-        "printer.restart", json::object(),
+        "printer.restart", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Klipper restart initiated");
             on_success();
@@ -536,7 +531,8 @@ void MoonrakerAPI::restart_service(const std::string& service_name, SuccessCallb
                  service_name);
 
     client_.send_jsonrpc(
-        "machine.services.restart", json{{"service", service_name}},
+        "machine.services.restart",
+        helix::json_util::ObjectBuilder().add("service", service_name).build(),
         [on_success, service_name](json) {
             spdlog::info("[Moonraker API] Service '{}' restart initiated", service_name);
             on_success();
@@ -549,7 +545,7 @@ void MoonrakerAPI::restart_moonraker(SuccessCallback on_success, ErrorCallback o
     helix::moonraker_liveness::note_restart_requested("server.restart");
 
     client_.send_jsonrpc(
-        "server.restart", json::object(),
+        "server.restart", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Moonraker restart initiated");
             if (on_success)
@@ -562,7 +558,7 @@ void MoonrakerAPI::machine_shutdown(SuccessCallback on_success, ErrorCallback on
     spdlog::info("[Moonraker API] Shutting down host machine");
 
     client_.send_jsonrpc(
-        "machine.shutdown", json::object(),
+        "machine.shutdown", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Host shutdown initiated");
             if (on_success)
@@ -575,7 +571,7 @@ void MoonrakerAPI::machine_reboot(SuccessCallback on_success, ErrorCallback on_e
     spdlog::info("[Moonraker API] Rebooting host machine");
 
     client_.send_jsonrpc(
-        "machine.reboot", json::object(),
+        "machine.reboot", helix::json_util::ObjectBuilder().build(),
         [on_success](json) {
             spdlog::info("[Moonraker API] Host reboot initiated");
             if (on_success)
@@ -584,9 +580,7 @@ void MoonrakerAPI::machine_reboot(SuccessCallback on_success, ErrorCallback on_e
         on_error);
 }
 
-// ============================================================================
 // Safety Limits Configuration
-// ============================================================================
 
 void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
                                                      ErrorCallback on_error) {
@@ -601,8 +595,7 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
     }
 
     // Query printer configuration for safety limits
-    json params = {
-        {"objects", json::object({{"configfile", helix::json_util::string_array({"settings"})}})}};
+    json params = helix::json_util::configfile_params({"settings"});
 
     client_.send_jsonrpc(
         "printer.objects.query", params,
@@ -702,62 +695,63 @@ void MoonrakerAPI::update_safety_limits_from_printer(SuccessCallback on_success,
             state_.set_z_position_endstop_known(endstop.has_value());
 
             // Extract temperature limits from heater configurations
-            for (const auto& [key, value] : settings.items()) {
-                // temperature_fan targets are settable too (the thermistor tile).
-                if ((key.find("extruder") != std::string::npos ||
-                     key.find("heater_") != std::string::npos ||
-                     key.rfind("temperature_fan ", 0) == 0) &&
-                    value.is_object()) {
-                    if (auto max_temp_field =
-                            helix::json_util::read_field<double>(value, "max_temp")) {
-                        double max_temp = *max_temp_field;
-                        // Keyed on the section header, because that IS the
-                        // name a send arrives with:
-                        // TemperatureController::resolved_name() hands
-                        // set_temperature() "extruder", "heater_bed", or the
-                        // whole "heater_generic chamber_heater". Adopted as-is
-                        // rather than widened - a 290C hotend has to be able to
-                        // LOWER its bound, which is exactly what the global
-                        // below cannot do (#1355). set_max_temp_for() folds the
-                        // case so the key matches the lookup whatever Klipper
-                        // reported; a raw insert here does not.
-                        safety_limits_.set_max_temp_for(key, max_temp);
-                        updated = true;
-
-                        // The global stays a permissive sanity net for callers
-                        // that have no heater name to hand, so it only widens.
-                        if (max_temp > safety_limits_.max_temperature_celsius) {
-                            safety_limits_.max_temperature_celsius = max_temp;
-                        }
-                    }
-                    if (auto min_temp_field =
-                            helix::json_util::read_field<double>(value, "min_temp")) {
-                        double min_temp = *min_temp_field;
-                        // Use the lowest heater min_temp as temperature limit
-                        if (min_temp < safety_limits_.min_temperature_celsius) {
-                            safety_limits_.min_temperature_celsius = min_temp;
+            helix::json_util::for_each_member(
+                settings, [&](const std::string& key, const json& value) {
+                    // temperature_fan targets are settable too (the thermistor tile).
+                    if ((key.find("extruder") != std::string::npos ||
+                         key.find("heater_") != std::string::npos ||
+                         key.rfind("temperature_fan ", 0) == 0) &&
+                        value.is_object()) {
+                        if (auto max_temp_field =
+                                helix::json_util::read_field<double>(value, "max_temp")) {
+                            double max_temp = *max_temp_field;
+                            // Keyed on the section header, because that IS the
+                            // name a send arrives with:
+                            // TemperatureController::resolved_name() hands
+                            // set_temperature() "extruder", "heater_bed", or the
+                            // whole "heater_generic chamber_heater". Adopted as-is
+                            // rather than widened - a 290C hotend has to be able to
+                            // LOWER its bound, which is exactly what the global
+                            // below cannot do (#1355). set_max_temp_for() folds the
+                            // case so the key matches the lookup whatever Klipper
+                            // reported; a raw insert here does not.
+                            safety_limits_.set_max_temp_for(key, max_temp);
                             updated = true;
+
+                            // The global stays a permissive sanity net for callers
+                            // that have no heater name to hand, so it only widens.
+                            if (max_temp > safety_limits_.max_temperature_celsius) {
+                                safety_limits_.max_temperature_celsius = max_temp;
+                            }
+                        }
+                        if (auto min_temp_field =
+                                helix::json_util::read_field<double>(value, "min_temp")) {
+                            double min_temp = *min_temp_field;
+                            // Use the lowest heater min_temp as temperature limit
+                            if (min_temp < safety_limits_.min_temperature_celsius) {
+                                safety_limits_.min_temperature_celsius = min_temp;
+                                updated = true;
+                            }
+                        }
+                        // Every extruder section carries its own min_extrude_temp;
+                        // the primary one's is also the global floor for callers
+                        // with no extruder name to hand.
+                        const auto min_extrude_field =
+                            helix::is_extruder_name(key)
+                                ? helix::json_util::read_field<double>(value, "min_extrude_temp")
+                                : std::nullopt;
+                        if (min_extrude_field) {
+                            double min_extrude = *min_extrude_field;
+                            safety_limits_.set_min_extrude_temp_for(key, min_extrude);
+                            if (key == "extruder") {
+                                safety_limits_.min_extrude_temp_celsius = min_extrude;
+                            }
+                            updated = true;
+                            spdlog::debug("[Moonraker API] {} min_extrude_temp from config: {}°C",
+                                          key, min_extrude);
                         }
                     }
-                    // Every extruder section carries its own min_extrude_temp;
-                    // the primary one's is also the global floor for callers
-                    // with no extruder name to hand.
-                    const auto min_extrude_field =
-                        helix::is_extruder_name(key)
-                            ? helix::json_util::read_field<double>(value, "min_extrude_temp")
-                            : std::nullopt;
-                    if (min_extrude_field) {
-                        double min_extrude = *min_extrude_field;
-                        safety_limits_.set_min_extrude_temp_for(key, min_extrude);
-                        if (key == "extruder") {
-                            safety_limits_.min_extrude_temp_celsius = min_extrude;
-                        }
-                        updated = true;
-                        spdlog::debug("[Moonraker API] {} min_extrude_temp from config: {}°C", key,
-                                      min_extrude);
-                    }
-                }
-            }
+                });
 
             // Klipper's min_temp/min_extrude_temp are sensor sanity floors and may
             // legitimately be negative (an open thermistor on an unmounted tool).

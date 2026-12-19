@@ -112,9 +112,7 @@ class FilamentSensorManager : public sensors::SensorManager {
      */
     void set_master_enabled(bool enabled);
 
-    // ========================================================================
     // Bypass runout arming
-    // ========================================================================
 
     /**
      * @brief Arm RUNOUT-role sensors at the Klipper firmware level for a bypass print.
@@ -176,9 +174,7 @@ class FilamentSensorManager : public sensors::SensorManager {
      */
     [[nodiscard]] bool is_master_enabled() const;
 
-    // ========================================================================
     // State Queries
-    // ========================================================================
 
     /**
      * @brief Check if filament is detected for a given role
@@ -355,9 +351,7 @@ class FilamentSensorManager : public sensors::SensorManager {
     [[nodiscard]] std::optional<ClogMotionSensor>
     clog_motion_sensor(int active_lane, bool filament_hardware_absent) const;
 
-    // ========================================================================
     // State Updates
-    // ========================================================================
 
     /**
      * @brief Update sensor states from a Moonraker status frame
@@ -376,9 +370,7 @@ class FilamentSensorManager : public sensors::SensorManager {
      */
     void set_state_change_callback(StateChangeCallback callback);
 
-    // ========================================================================
     // LVGL Subjects
-    // ========================================================================
 
     /**
      * @brief Get subject for runout sensor detected state
@@ -468,6 +460,9 @@ class FilamentSensorManager : public sensors::SensorManager {
     /// "e<N>_filament" (motion or switch form) encodes slot N. Caller holds
     /// the mutex.
     [[nodiscard]] int lane_index_for_sensor(const sensors::SensorEntry& sensor) const;
+    /// A missing holder's lane: its saved "lane", else what its name says; -1 for none.
+    [[nodiscard]] int missing_holder_lane(const sensors::SensorEntry& holder,
+                                          const std::string& saved) const;
 
     /// The reading for @p klipper_name, or nullptr when none is kept. Caller
     /// holds the mutex.

@@ -40,6 +40,9 @@ inline LaneKeyStyle lane_key_style_for(AmsType t) {
     return is_tool_changer(t) ? LaneKeyStyle::Tool : LaneKeyStyle::Lane;
 }
 
+/// The `lane_name` a record HelixScreen writes for @p slot_index carries.
+[[nodiscard]] std::string record_lane_name(int slot_index, LaneKeyStyle style);
+
 /// The Lane Status Surface version and writer name HelixScreen's records carry
 /// (Lane Status Surface §5).
 inline constexpr const char* kLaneDataLssVersion = "0.1";
@@ -86,10 +89,10 @@ struct ExtrasFields {
 };
 
 /// The record an extras namespace stores: only what the firmware cannot hold
-/// (colour name, catalog pick, and whichever of @p fields the firmware does
-/// not hold) and HelixScreen's bookkeeping. A spool id, material
-/// or colour in it is ignored on read and never written: the firmware's value
-/// is the lane's.
+/// (colour name, catalog pick, the link to a spool of the printer's registry,
+/// and whichever of @p fields the firmware does not hold) and HelixScreen's
+/// bookkeeping. A Spoolman id, material or colour in it is ignored on read and
+/// never written: the firmware's value is the lane's.
 [[nodiscard]] FilamentSlotOverride extras_only(const FilamentSlotOverride& o,
                                                ExtrasFields fields = {});
 
@@ -257,9 +260,7 @@ class FilamentSlotOverrideStore {
     [[nodiscard]] std::string write_gate(int slot_index) const;
 };
 
-// =============================================================================
 // Shared persist tail
-// =============================================================================
 
 /// Schedule @p store's save of @p record for @p slot_index. A failure is
 /// logged (naming @p noun) and withdraws @p lane's pending edit, so the lane
@@ -276,9 +277,7 @@ void persist_staged_override(FilamentSlotOverrideStore* store, std::mutex& mutex
                              int slot_index, const std::string& tag, const char* noun,
                              LaneId lane = kInvalidLaneId);
 
-// =============================================================================
 // Shared firmware -> lane_data mirror helper
-// =============================================================================
 //
 // AFC and Happy Hare publish lane_data themselves (their Klipper plugins write
 // directly to the Moonraker DB), so OrcaSlicer's MoonrakerPrinterAgent can
@@ -341,7 +340,7 @@ void persist_override_weight(FilamentSlotOverrideStore* store,
                              int slot_index, float remaining_weight_g, float total_weight_g,
                              const std::string& log_tag);
 
-/// Amend a linked slot's stored record with what Spoolman now states for the
+/// Amend a linked slot's stored record with what its tracker now states for the
 /// spool it links. Caller MUST hold the backend's mutex protecting
 /// `overrides`. Returns true when a field moved, which is also when the record
 /// is saved.
@@ -350,9 +349,7 @@ bool persist_override_external_identity(FilamentSlotOverrideStore* store,
                                         int slot_index, const Observation& spoolman,
                                         const std::string& log_tag);
 
-// =============================================================================
 // The bypass spool's record
-// =============================================================================
 //
 // The bypass (external) spool is a lane record like any other, told apart by
 // its lane_name rather than by its index: the index is the lane one past the
@@ -387,9 +384,7 @@ find_bypass_record(const std::unordered_map<int, LaneDataRecord>& records);
 /// the read found none. Main thread.
 void file_bypass_record(const FilamentSlotOverride* record);
 
-// =============================================================================
 // Shared per-slot firmware-observation baseline tracker
-// =============================================================================
 
 /// Classification of one firmware observation against the per-slot baseline.
 enum class FingerprintEvent {

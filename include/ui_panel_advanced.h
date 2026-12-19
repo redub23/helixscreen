@@ -13,6 +13,7 @@
 #include "core/subject.h"
 #include "helix_plugin_installer.h"
 #include "macro_manager.h"
+#include "preprint_skip_wrappers.h"
 
 #include <functional>
 #include <memory>
@@ -66,7 +67,7 @@ class AdvancedPanel : public PanelBase {
     ~AdvancedPanel() override;
 
     //
-    // === PanelBase Implementation ===
+    // PanelBase Implementation
     //
 
     /**
@@ -94,7 +95,7 @@ class AdvancedPanel : public PanelBase {
     }
 
     //
-    // === Lifecycle Hooks ===
+    // Lifecycle Hooks
     //
 
     /**
@@ -103,6 +104,10 @@ class AdvancedPanel : public PanelBase {
      * The row shows only while no notifications widget is placed on the home screen.
      */
     void on_activate() override;
+    /// A list of rows: deactivating it sends and cancels nothing.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return true;
+    }
 
     /// Release this panel's XML subjects; safe to call more than once.
     void deinit_subjects();
@@ -116,7 +121,7 @@ class AdvancedPanel : public PanelBase {
     friend struct helix::ui::AdvancedPanelTestAccess;
 
     //
-    // === Navigation Handlers ===
+    // Navigation Handlers
     //
 
     void handle_spoolman_clicked();
@@ -126,6 +131,8 @@ class AdvancedPanel : public PanelBase {
     void handle_history_clicked();
     void handle_pid_tuning_clicked();
     void handle_pa_tuning_clicked();
+    /// The calibration hub's First-layer coach tile: opens the coach.
+    void handle_first_layer_coach_clicked();
     void handle_timelapse_setup_clicked();
     void handle_helix_plugin_uninstall_clicked();
 
@@ -170,7 +177,7 @@ class AdvancedPanel : public PanelBase {
     void handle_power_clicked(helix::PowerIntent intent);
 
     //
-    // === Static Event Callbacks (registered via lv_xml_register_event_cb) ===
+    // Static Event Callbacks (registered via lv_xml_register_event_cb)
     //
 
     static void on_spoolman_clicked(lv_event_t* e);
@@ -189,7 +196,7 @@ class AdvancedPanel : public PanelBase {
     static void on_advanced_reboot_clicked(lv_event_t* e);
 
     //
-    // === HelixPrint Plugin Support ===
+    // HelixPrint Plugin Support
     //
 
     helix::HelixPluginInstaller plugin_installer_;
@@ -207,7 +214,7 @@ class AdvancedPanel : public PanelBase {
     MoonrakerRestarter moonraker_restarter_;
 
     //
-    // === Helix Helper Macros (helix_macros.cfg) ===
+    // Helix Helper Macros (helix_macros.cfg)
     //
     // Install/update over the Moonraker file API — works for local AND remote
     // printers, unlike the plugin installer's shell path. The restart queue is
@@ -235,7 +242,7 @@ class AdvancedPanel : public PanelBase {
     bool skips_load_watching_ = false;
 
     //
-    // === Shared Power Dialog ===
+    // Shared Power Dialog
     //
     // Reuses the same modal the home-panel power widget shows. The "Both" flow
     // defers the screen-side SystemPower call until the printer-side ack lands
@@ -245,7 +252,7 @@ class AdvancedPanel : public PanelBase {
     ShutdownModal shutdown_modal_;
 
     //
-    // === Notification History Row ===
+    // Notification History Row
     //
 
     /// 1 while no notifications widget holds a cell on the home screen, which
@@ -255,7 +262,7 @@ class AdvancedPanel : public PanelBase {
     void refresh_notification_history_row();
 
     //
-    // === Cached Overlay Panels ===
+    // Cached Overlay Panels
     //
 };
 

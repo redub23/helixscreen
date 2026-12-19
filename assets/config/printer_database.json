@@ -807,13 +807,6 @@
           "pattern": "zmod_ifs",
           "confidence": 0,
           "reason": "Exclude AD5X Z-Mod IFS (object form of the SET_EXTRUDER_SLOT macro exclude)"
-        },
-        {
-          "type": "object_exclude",
-          "field": "printer_objects",
-          "pattern": "heater_generic chamber_heater",
-          "confidence": 0,
-          "reason": "The chamber heater is the Pro's hardware; a machine carrying one is a Creator 5 Pro, not a Creator 5"
         }
       ]
     },
@@ -895,7 +888,23 @@
           "field": "printer_objects",
           "pattern": "heater_generic chamber_heater",
           "confidence": 0,
-          "reason": "The chamber heater is the only hardware that separates a Creator 5 Pro from a Creator 5; a machine reporting none is a Creator 5, and the name itself is shared with other enclosed printers so it never scores on its own"
+          "reason": "Every Creator 5 Pro config declares the chamber heater, so a machine reporting none is a Creator 5"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "heater_generic chamber_heater",
+          "confidence": 5,
+          "corroborating": true,
+          "separator": true,
+          "reason": "Without a model codename the chamber heater leans to the Pro: OpenCreator declares it only in its Pro config. Rooted non-Pros publish it too (#1881), so it only separates, never identifies"
+        },
+        {
+          "type": "os_codename_exclude",
+          "field": "os_codename",
+          "pattern": "^Creator5 ",
+          "confidence": 0,
+          "reason": "Z-Mod's distribution codename carries the stock firmware's MACHINE= model; 'Creator5 <version>' is the non-Pro, which can publish the chamber heater too (#1881)"
         }
       ]
     },
@@ -3487,6 +3496,13 @@
         {
           "type": "hostname_match",
           "field": "hostname",
+          "pattern": "ender-3-v3-ke",
+          "confidence": 95,
+          "reason": "Hostname contains 'ender-3-v3-ke'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
           "pattern": "ender3-v3-ke",
           "confidence": 95,
           "reason": "Hostname contains 'ender3-v3-ke'"
@@ -3497,13 +3513,6 @@
           "pattern": "ender_3_v3_ke",
           "confidence": 95,
           "reason": "Hostname contains 'ender_3_v3_ke'"
-        },
-        {
-          "type": "hostname_match",
-          "field": "hostname",
-          "pattern": "ender-3-v3-ke",
-          "confidence": 95,
-          "reason": "Hostname contains 'ender-3-v3-ke'"
         },
         {
           "type": "hostname_match",
@@ -3918,6 +3927,19 @@
           "reason": "256×270 build volume"
         },
         {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "^gcode_macro M6211$",
+          "reason": "COSMOS centauri-carbon-2 macros.cfg guard macro: a Centauri Carbon 2"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^AFC_canvas ",
+          "confidence": 85,
+          "reason": "Elegoo CANVAS unit (COSMOS AFC), fitted to the Centauri Carbon range"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_cell_probe",
@@ -3990,19 +4012,80 @@
         }
       },
       "image": "elegoo-centauri-carbon-2.png",
-      "_heuristics_comment": "No Klipper capture of a CC2 exists yet, so only a hostname that spells the model out identifies one. The COSMOS macros are what a Klipper Centauri Carbon reports, so a machine carrying them stays on the elegoo_centauri_carbon entry whatever its hostname says.",
+      "_heuristics_comment": "No Klipper capture of a CC2 exists yet; these heuristics are read from COSMOS's own config (OpenCentauri/cosmos meta-opencentauri/recipes-apps/klipper/files/centauri-carbon-2/machine.cfg and macros.cfg, against centauri-carbon-1/). The COSMOS macros (_COSMOS_SETTINGS, ELEGOO_PURGE) ship on both models, so they only say Centauri Carbon. What separates them: the CC2's macros.cfg defines M6211 and G180, and its machine.cfg [canvas_filament_sensor] (removed again when CANVAS is enabled); the CC1's machine.cfg defines [led hotend], which the CC2 has none of. COSMOS sets no model in the hostname: the real CC1 capture reports the image default, cosmos, so the hostname rows below only catch a user-named machine. The open-frame Centauri 2 runs the same image with enclosed=False, reports the same objects and identifies as this entry: only the enclosed model's enclosed.cfg objects (servo case_servo, fan_generic aux_fan / case_fan, led case, temperature_sensor chamber) tell them apart, by their absence, which no exclude can express.",
       "heuristics": [
         {
-          "type": "object_exclude",
-          "field": "printer_objects",
-          "pattern": "gcode_macro _COSMOS_SETTINGS",
-          "reason": "COSMOS macro: an original Centauri Carbon"
+          "type": "kinematics_exclude",
+          "field": "kinematics",
+          "pattern": "cartesian",
+          "reason": "Centauri Carbon 2 is CoreXY; the Elegoo cartesians are not it"
         },
         {
           "type": "object_exclude",
           "field": "printer_objects",
-          "pattern": "gcode_macro ELEGOO_PURGE",
-          "reason": "COSMOS kamp.cfg macro: an original Centauri Carbon"
+          "pattern": "^led hotend$",
+          "reason": "COSMOS centauri-carbon-1 machine.cfg's hotend LED: an original Centauri Carbon"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^gcode_macro M6211$",
+          "confidence": 95,
+          "reason": "COSMOS centauri-carbon-2 macros.cfg guard macro M6211"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^gcode_macro G180$",
+          "confidence": 90,
+          "reason": "COSMOS centauri-carbon-2 macros.cfg guard macro G180"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^canvas_filament_sensor$",
+          "confidence": 90,
+          "reason": "COSMOS centauri-carbon-2 machine.cfg filament sensor (absent with CANVAS enabled)"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^AFC_canvas ",
+          "confidence": 85,
+          "reason": "Elegoo CANVAS unit (COSMOS AFC), fitted to the Centauri Carbon range"
+        },
+        {
+          "type": "macro_match",
+          "field": "macros",
+          "pattern": "_COSMOS_SETTINGS",
+          "confidence": 85,
+          "reason": "COSMOS firmware settings macro (OpenCentauri)"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "load_cell_probe",
+          "confidence": 70,
+          "corroborating": true,
+          "reason": "Strain-gauge load cell probe"
+        },
+        {
+          "type": "kinematics_match",
+          "field": "kinematics",
+          "pattern": "corexy",
+          "confidence": 40,
+          "corroborating": true,
+          "reason": "CoreXY kinematics"
+        },
+        {
+          "type": "build_volume_range",
+          "field": "bed_mesh",
+          "min_x": 250,
+          "max_x": 260,
+          "min_y": 260,
+          "max_y": 275,
+          "confidence": 50,
+          "reason": "256.5×270 build volume"
         },
         {
           "type": "hostname_match",
@@ -4422,6 +4505,7 @@
     },
     {
       "id": "qidi_x_max_3",
+      "toolhead_style": "qidi_x3",
       "enclosed": true,
       "name": "Qidi X-Max 3",
       "manufacturer": "Qidi",
@@ -4589,6 +4673,13 @@
           "reason": "Hostname contains 'plus-4'"
         },
         {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "probe_air",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation (Q2, Max 4, Plus 5): their probe_air probe; the Plus 4 probes with qdprobe and smart_effector"
+        },
+        {
           "type": "mcu_match",
           "field": "mcu",
           "pattern": "STM32F402",
@@ -4637,6 +4728,7 @@
     },
     {
       "id": "qidi_x_plus_3",
+      "toolhead_style": "qidi_x3",
       "enclosed": true,
       "name": "Qidi X-Plus 3",
       "manufacturer": "Qidi",
@@ -4830,6 +4922,7 @@
     },
     {
       "id": "qidi_x_smart_3",
+      "toolhead_style": "qidi_x3",
       "enclosed": true,
       "name": "Qidi X-Smart 3",
       "manufacturer": "Qidi",
@@ -5086,6 +5179,13 @@
           "reason": "Hostname contains 'q2'"
         },
         {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "smart_effector",
+          "confidence": 0,
+          "reason": "Exclude the older QIDI generation (Plus 4, Q1 Pro): their smart_effector probe; the Q2 probes with probe_air"
+        },
+        {
           "type": "macro_match",
           "field": "macros",
           "pattern": "M141",
@@ -5127,15 +5227,15 @@
     },
     {
       "id": "qidi_plus_5",
-      "toolhead_style": "qidi",
       "name": "Qidi Plus 5",
       "manufacturer": "Qidi",
       "image": "qidi-plus-5.png",
       "enclosed": true,
       "preset": "qidi_plus5",
+      "toolhead_style": "qidi",
       "print_start_profile": "qidi",
       "ams_type": "qidi_box",
-      "notes": "New-generation QIDI board (RK3308 host, STM32F407 main MCU) with a 480x800 Linux framebuffer display, so HelixScreen runs on-device. Same generation as the Q2 and Max 4. Compatible with the QIDI Box filament changer (4-slot hub-style, chainable to 16). The panel is a portrait 480x800 mounted sideways; HelixScreen's rotation is set by the preset.",
+      "notes": "RK3308 host with an STM32F407 main MCU. The 480x800 Linux framebuffer display lets HelixScreen run on the printer itself. Same hardware generation as the Q2 and Max 4. Compatible with the QIDI Box filament changer (4-slot, chainable to 16). The panel is portrait, mounted sideways; the preset sets the rotation.",
       "plr": {
         "tier": 0,
         "backend": "vendor",
@@ -5147,7 +5247,7 @@
           "type": "kinematics_exclude",
           "field": "kinematics",
           "pattern": "cartesian",
-          "reason": "Qidi Plus 5 is corexy; a cartesian printer is never a Qidi (telemetry: 100% of Qidi report corexy)"
+          "reason": "A cartesian printer is never a Qidi (telemetry: 100% of Qidi report corexy)"
         },
         {
           "type": "kinematics_match",
@@ -5160,7 +5260,7 @@
           "type": "sensor_required",
           "field": "sensors",
           "pattern": "Chamber_Thermal_Protection",
-          "reason": "Exclude any machine lacking the QIDI chamber thermal protection sensor - the QIDI family marker - so bed size alone never identifies a Plus 5"
+          "reason": "Only QIDI firmware ships this sensor; without it a corexy machine of this bed size is not a Plus 5"
         },
         {
           "type": "hostname_match",
@@ -5191,72 +5291,72 @@
           "min_y": 336,
           "max_y": 354,
           "confidence": 92,
-          "identifying": true,
-          "reason": "Stepper travel ~333x345mm: the unique Qidi Plus 5 bed (Q2 ~275, Max 4 ~390). Identified by size but gated: the entry requires the QIDI-only Chamber_Thermal_Protection sensor (sensor_required), so a nameless corexy of this size without it is excluded rather than saved as a Plus 5."
+          "reason": "Bed mesh spans about 333x345 mm, the Plus 5 size; stock firmware reports the same machine name for every QIDI, so size is what names the model",
+          "identifying": true
         },
         {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "heater_generic chamber",
           "confidence": 80,
-          "corroborating": true,
-          "reason": "Active chamber heater (QIDI enclosed range; class evidence)"
-        },
-        {
-          "type": "sensor_match",
-          "field": "sensors",
-          "pattern": "Chamber_Thermal_Protection",
-          "confidence": 50,
-          "corroborating": true,
-          "reason": "Chamber thermal protection sensor (QIDI stock config)"
-        },
-        {
-          "type": "fan_match",
-          "field": "fans",
-          "pattern": "auxiliary_cooling_fan",
-          "confidence": 80,
-          "corroborating": true,
-          "reason": "Auxiliary cooling fan (QIDI new-gen layout)"
+          "reason": "Active chamber heater (QIDI enclosed printer)",
+          "corroborating": true
         },
         {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "multi_color_controller",
           "confidence": 45,
-          "corroborating": true,
-          "reason": "QIDI multi-color controller object (QIDI Box host; shared by the Q2/Plus 4/Max 4)"
+          "reason": "QIDI Box host object, shared across the range",
+          "corroborating": true
         },
         {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "probe_air",
           "confidence": 40,
-          "corroborating": true,
-          "reason": "probe_air object (QIDI stock firmware, shared across the range)"
+          "reason": "probe_air object, shared across QIDI stock firmware",
+          "corroborating": true
+        },
+        {
+          "type": "sensor_match",
+          "field": "sensors",
+          "pattern": "Chamber_Thermal_Protection",
+          "confidence": 50,
+          "reason": "Chamber thermal protection sensor (QIDI stock config)",
+          "corroborating": true
+        },
+        {
+          "type": "fan_match",
+          "field": "fans",
+          "pattern": "auxiliary_cooling_fan",
+          "confidence": 80,
+          "reason": "Single auxiliary cooling fan (the Max 4 has two)",
+          "corroborating": true
         },
         {
           "type": "macro_match",
           "field": "macros",
           "pattern": "M4029",
           "confidence": 65,
-          "corroborating": true,
-          "reason": "M4029 calibration macro (QIDI stock firmware, shared across the range)"
+          "reason": "M4029 calibration macro (QIDI stock firmware)",
+          "corroborating": true
         },
         {
           "type": "macro_match",
           "field": "macros",
           "pattern": "CLEAR_NOZZLE",
           "confidence": 60,
-          "corroborating": true,
-          "reason": "CLEAR_NOZZLE macro (common on QIDI printers)"
+          "reason": "CLEAR_NOZZLE macro (common on QIDI printers)",
+          "corroborating": true
         },
         {
           "type": "mcu_match",
           "field": "mcu",
           "pattern": "STM32F407",
           "confidence": 35,
-          "corroborating": true,
-          "reason": "STM32F407 main MCU (QIDI new-generation board)"
+          "reason": "STM32F407 main MCU (QIDI new-generation board)",
+          "corroborating": true
         }
       ]
     },
@@ -6159,7 +6259,7 @@
     },
     {
       "id": "sovol_sv08_max",
-      "toolhead_style": "sovol_sv08",
+      "toolhead_style": "sovol_zero",
       "name": "Sovol SV08 Max",
       "manufacturer": "Sovol",
       "heater_power": {
@@ -6246,6 +6346,7 @@
     },
     {
       "id": "sovol_zero",
+      "toolhead_style": "sovol_zero",
       "name": "Sovol Zero",
       "manufacturer": "Sovol",
       "image": "sovol-zero.png",
@@ -6360,6 +6461,13 @@
       },
       "note": "Distinct SKU from the plain Sovol SV06 but shares the i3 Cartesian platform and 220x220x250 build volume. The load-cell fingerprint is smart_effector + hx711 + lis2dw: mainline 'smart_effector' is the reliable signal, while 'hx711' is a Sovol fork extra whose object-list enumeration is unconfirmed. ACE vs Plus-ACE is distinguished only by build volume (<=240 vs >=280). Hosts without an 'ace' token may still resolve to 'Sovol SV06' if the load-cell objects are absent.",
       "heuristics": [
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "qdprobe",
+          "confidence": 0,
+          "reason": "Exclude QIDI (Plus 4, Q1 Pro): their qdprobe; the SV06 ACE probes with smart_effector on an hx711 load cell, with no qdprobe"
+        },
         {
           "type": "kinematics_match",
           "field": "kinematics",
@@ -6491,6 +6599,13 @@
       },
       "note": "Distinct SKU from the plain Sovol SV06 Plus but shares its 300x300x350 Cartesian platform. The load-cell fingerprint is smart_effector + hx711 + lis2dw: mainline 'smart_effector' is the reliable signal, while 'hx711' is a Sovol fork extra whose object-list enumeration is unconfirmed. ACE vs Plus-ACE is distinguished only by build volume (<=240 vs >=280). Hosts without an 'ace' token may still resolve to 'Sovol SV06 Plus' if the load-cell objects are absent.",
       "heuristics": [
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "qdprobe",
+          "confidence": 0,
+          "reason": "Exclude QIDI (Plus 4, Q1 Pro): their qdprobe; the SV06 ACE probes with smart_effector on an hx711 load cell, with no qdprobe"
+        },
         {
           "type": "kinematics_match",
           "field": "kinematics",
@@ -7248,6 +7363,7 @@
     },
     {
       "id": "anycubic_kobra_s1",
+      "toolhead_style": "anycubic_kobra_s1",
       "enclosed": true,
       "name": "Anycubic Kobra S1",
       "manufacturer": "Anycubic",
@@ -8163,6 +8279,7 @@
     },
     {
       "id": "zerog_mercury_one",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1",
       "manufacturer": "Zero G",
       "image": "zerog-hydra-255.png",
@@ -8188,6 +8305,7 @@
     },
     {
       "id": "zerog_mercury_one_plus",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1 Plus",
       "manufacturer": "Zero G",
       "image": "zerog-hydra-370.png",
@@ -8213,6 +8331,7 @@
     },
     {
       "id": "zerog_mercury_one_hydra",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1 Hydra",
       "aliases": [
         "ZeroG Mercury Hydra 255"
@@ -8255,6 +8374,7 @@
     },
     {
       "id": "zerog_mercury_one_plus_hydra",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1 Plus Hydra",
       "manufacturer": "Zero G",
       "image": "zerog-hydra-370.png",
@@ -8294,6 +8414,7 @@
     },
     {
       "id": "zerog_nebula_255",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1 Nebula",
       "aliases": [
         "Zero G Nebula 255"
@@ -8344,6 +8465,7 @@
     },
     {
       "id": "zerog_nebula_370",
+      "toolhead_style": "eva",
       "name": "Zero G Mercury One.1 Plus Nebula",
       "aliases": [
         "Zero G Nebula 370"
@@ -8552,6 +8674,7 @@
     },
     {
       "id": "duender",
+      "toolhead_style": "dragonburner",
       "name": "Duender",
       "manufacturer": "Irbis3D",
       "image": "duender.png",
@@ -8563,6 +8686,102 @@
           "pattern": "duender",
           "confidence": 80,
           "reason": "Hostname contains 'duender'"
+        }
+      ]
+    },
+    {
+      "id": "wondermaker_zr_ultra_s",
+      "name": "WonderMaker ZR Ultra-S",
+      "aliases": [
+        "WonderMaker ZR Ultra S"
+      ],
+      "manufacturer": "WonderMaker",
+      "image": "wondermaker-zr-ultra-s.png",
+      "preset": "wondermaker_zr_ultra_s",
+      "enclosed": true,
+      "toolhead_style": "default",
+      "print_start_profile": "wondermaker_zr",
+      "z_offset_calibration_strategy": "probe_calibrate",
+      "tool_change_resets_z_offset": true,
+      "calibration": {
+        "bed_mesh_gcode": "G28\nG29",
+        "bed_mesh_self_prepares": true
+      },
+      "plr": {
+        "tier": 0,
+        "note": "Four-head tool changer. The stock touchscreen program has its own power-loss recovery; HelixScreen's resume is not evaluated for a tool-changer resume yet."
+      },
+      "heuristics": [
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^custom_hall$",
+          "confidence": 99,
+          "reason": "[custom_hall] carriage hall sensor, an extra only the WonderMaker/Makerbase Klipper ships"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "TM-T1",
+          "confidence": 90,
+          "reason": "Stock hostname TM-T1"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "heater_generic chamber",
+          "confidence": 0,
+          "reason": "The S has the heated chamber (zru-s.cfg), whose heater_generic chamber is also its chamber temperature reading; a ZR Ultra without it is not an S"
+        }
+      ]
+    },
+    {
+      "id": "wondermaker_zr_ultra",
+      "name": "WonderMaker ZR Ultra",
+      "manufacturer": "WonderMaker",
+      "image": "wondermaker-zr-ultra.png",
+      "preset": "wondermaker_zr_ultra",
+      "enclosed": false,
+      "toolhead_style": "default",
+      "print_start_profile": "wondermaker_zr",
+      "z_offset_calibration_strategy": "probe_calibrate",
+      "tool_change_resets_z_offset": true,
+      "calibration": {
+        "bed_mesh_gcode": "G28\nG29",
+        "bed_mesh_self_prepares": true
+      },
+      "plr": {
+        "tier": 0,
+        "note": "Four-head tool changer. The stock touchscreen program has its own power-loss recovery; HelixScreen's resume is not evaluated for a tool-changer resume yet."
+      },
+      "heuristics": [
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^custom_hall$",
+          "confidence": 99,
+          "reason": "[custom_hall] carriage hall sensor, an extra only the WonderMaker/Makerbase Klipper ships"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "TM-T1",
+          "confidence": 90,
+          "reason": "Stock hostname TM-T1"
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "heater_generic chamber",
+          "confidence": 0,
+          "reason": "The heated chamber is the ZR Ultra-S's (zru-s.cfg); the open-frame ZR Ultra has none"
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "fan_generic air_fan",
+          "confidence": 0,
+          "reason": "The air filter fan comes with the S's chamber (zru-s.cfg; the stock macros test for it); the open-frame ZR Ultra has none"
         }
       ]
     }

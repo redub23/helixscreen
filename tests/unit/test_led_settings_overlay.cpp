@@ -12,11 +12,14 @@
 #include "ui_swatch.h"
 
 #include "../lvgl_ui_test_fixture.h"
+#include "app_globals.h"
 #include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "led/led_auto_state.h"
 #include "led/led_controller.h"
+#include "printer_light_idle_state.h"
+#include "printer_state.h"
 #include "theme_manager.h"
 #include "web_setup_leds.h"
 
@@ -222,9 +225,7 @@ TEST_CASE_METHOD(LedSettingsSwatchFixture,
     ctrl.set_startup_brightness(80);
 }
 
-// ---------------------------------------------------------------------------
 // Macro devices: the card list and its edit form, driven through widget names
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -411,9 +412,7 @@ TEST_CASE_METHOD(LedSettingsSwatchFixture,
     CHECK_FALSE(shown("macro_on_text"));
 }
 
-// ---------------------------------------------------------------------------
 // Auto-state rows
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -709,4 +708,36 @@ TEST_CASE_METHOD(LedSettingsSwatchFixture,
     CHECK(r.status == 409);
     CHECK(r.body.find("editing_on_device") != std::string::npos);
     CHECK(ctrl.configured_macros().size() == 2);
+}
+
+TEST_CASE_METHOD(LedSettingsSwatchFixture,
+                 "LED settings: Turn off when idle follows the firmware's timer",
+                 "[led][settings][idle_timer]") {
+    auto& idle = get_printer_state().light_idle_state();
+    idle.clear_data();
+
+    auto& overlay = helix::settings::get_led_settings_overlay();
+    REQUIRE(overlay.show(lv_screen_active()));
+    settle();
+    CHECK_FALSE(shown("row_idle_light_timeout"));
+
+    idle.set_status_object("led_idle_manager");
+    idle.update_from_status({{"led_idle_manager", {{"enabled", true}, {"timeout", 900.0}}}});
+    settle();
+    REQUIRE(shown("row_idle_light_timeout"));
+    lv_obj_t* dropdown = lv_obj_find_by_name(named("row_idle_light_timeout"), "dropdown");
+    REQUIRE(dropdown != nullptr);
+    CHECK(lv_dropdown_get_selected(dropdown) == 4);
+    CHECK(lv_dropdown_get_option_count(dropdown) == 6);
+    char selected[32];
+    lv_dropdown_get_selected_str(dropdown, selected, sizeof(selected));
+    CHECK(std::string(selected) == "15 min");
+
+    idle.update_from_status({{"led_idle_manager", {{"enabled", false}}}});
+    settle();
+    CHECK(lv_dropdown_get_selected(dropdown) == 0);
+
+    idle.clear_data();
+    settle();
+    CHECK_FALSE(shown("row_idle_light_timeout"));
 }

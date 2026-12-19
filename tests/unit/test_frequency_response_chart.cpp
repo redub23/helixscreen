@@ -30,6 +30,7 @@
 #include "../../include/theme_manager.h"
 #include "../../include/ui_frequency_response_chart.h"
 #include "../lvgl_test_fixture.h"
+#include "../lvgl_ui_test_fixture.h"
 #include "../test_fixtures.h"
 #include "../ui_test_utils.h"
 #include "core/update_queue.h"
@@ -50,9 +51,7 @@
 
 using namespace helix;
 
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
 /**
  * @brief Test fixture for frequency response chart tests
@@ -73,9 +72,7 @@ class FrequencyResponseChartTestFixture : public LVGLTestFixture {
     lv_obj_t* screen;
 };
 
-// ============================================================================
 // Creation/Destruction Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Create and destroy frequency response chart",
                  "[frequency_response_chart][lifecycle]") {
@@ -112,9 +109,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Create and destroy frequenc
     }
 }
 
-// ============================================================================
 // Series Management Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Add series returns unique IDs",
                  "[frequency_response_chart][series]") {
@@ -284,9 +279,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Show/hide series toggles vi
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Data Management Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Set data with various point counts",
                  "[frequency_response_chart][data]") {
@@ -452,9 +445,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Clear data removes all poin
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Peak Marking Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Mark peak creates cursor at frequency",
                  "[frequency_response_chart][peak]") {
@@ -552,9 +543,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Clear peak removes cursor",
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Configuration Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Set frequency range updates axis",
                  "[frequency_response_chart][config]") {
@@ -620,9 +609,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Set amplitude range updates
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Platform Adaptation Tests (Key Feature)
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture,
                  "Configure for STANDARD tier enables chart mode",
@@ -731,9 +718,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Configure on NULL chart is 
         ui_frequency_response_chart_configure_for_platform(nullptr, PlatformTier::STANDARD));
 }
 
-// ============================================================================
 // Downsampling Behavior Tests (Tier-Specific)
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "BASIC tier downsampling",
                  "[frequency_response_chart][downsampling][platform]") {
@@ -793,9 +778,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "EMBEDDED tier downsamples l
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Multiple Series Independence Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Multiple series work independently",
                  "[frequency_response_chart][series][integration]") {
@@ -875,9 +858,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Multiple series work indepe
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Integration/Workflow Tests
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Complete calibration workflow",
                  "[frequency_response_chart][integration]") {
@@ -1029,9 +1010,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Frequency response chart st
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Edge Cases
-// ============================================================================
 
 TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Edge cases",
                  "[frequency_response_chart][edge]") {
@@ -1109,9 +1088,7 @@ TEST_CASE_METHOD(FrequencyResponseChartTestFixture, "Edge cases",
     ui_frequency_response_chart_destroy(chart);
 }
 
-// ============================================================================
 // Axis label boxes follow the label font
-// ============================================================================
 
 namespace {
 
@@ -1278,9 +1255,7 @@ TEST_CASE("a peak's label stays inside the plot, clear of the top gridline",
     CHECK(a.x2 <= 380);
 }
 
-// ============================================================================
 // NaN gaps (prestonbrown/helixscreen#1812)
-// ============================================================================
 
 namespace {
 
@@ -1565,7 +1540,14 @@ TEST_CASE("the chart fill follows the curve without per-triangle wedges",
     }
 }
 
-TEST_CASE_METHOD(FrequencyResponseChartTestFixture,
+namespace {
+/// A palette change reaches widgets only once the theme is up, as it is in the app.
+struct ThemedChartFixture : public LVGLUITestFixture {
+    lv_obj_t* screen = test_screen();
+};
+} // namespace
+
+TEST_CASE_METHOD(ThemedChartFixture,
                  "the plot takes the palette's card surface and follows a theme change",
                  "[frequency_response_chart][theme]") {
     auto& tm = ThemeManager::instance();

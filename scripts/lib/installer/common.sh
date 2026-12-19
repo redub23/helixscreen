@@ -42,6 +42,35 @@ HELIX_STATE_DIRS="/mnt/UDISK/helixscreen-state /mnt/UDISK/helixscreen /data/.hel
 # shellcheck disable=SC2034  # consumed by release.sh and uninstall.sh
 HELIX_ROLLBACK_CANDIDATES_DEFAULT="/mnt/UDISK /usr/data /mnt/data /data /user-resource /oem /userdata /var/tmp"
 
+# True when install tree $1 holds the user's settings itself: its
+# config/settings.json or config/helixscreen.env is a real file. Once
+# setup_config_symlink has run both are links into printer_data, and the tree
+# holds nothing a user would miss. It moves each file on its own, so one can be
+# a link while the other is still the only copy.
+install_tree_holds_settings() {
+    local _iths_file
+    for _iths_file in settings.json helixscreen.env; do
+        if [ -e "$1/config/$_iths_file" ] && [ ! -L "$1/config/$_iths_file" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when install tree $1 holds a settings file of its own (as
+# install_tree_holds_settings) that live install tree $2 lacks or holds with
+# different contents. On a host whose settings are never linked into
+# printer_data every tree holds real files; a tree whose files match the live
+# ones holds nothing the live install does not.
+install_tree_holds_settings_beyond() {
+    local _ithsb_file
+    for _ithsb_file in settings.json helixscreen.env; do
+        [ -e "$1/config/$_ithsb_file" ] && [ ! -L "$1/config/$_ithsb_file" ] || continue
+        cmp -s "$1/config/$_ithsb_file" "$2/config/$_ithsb_file" 2>/dev/null || return 0
+    done
+    return 1
+}
+
 # Remove a state root that is now empty.
 #
 # The sweep above takes cache/ and logs/ but leaves the directory that held
@@ -333,7 +362,7 @@ helix_pd_helix_dir() {
 # rather than probed with an empty prefix.
 # Args: $1 = ledger file name, $2 = "wide" to include the backup forms
 _ledger_candidates() {
-    local _name="$1" _pd_config="" _newest_old _rollback_mount
+    local _name="$1" _pd_config="" _timestamped_old _rollback_mount _kept_tree _backup_form _backup_ledger=""
     if type klipper_config_dir >/dev/null 2>&1; then
         _pd_config="$(klipper_config_dir)"
     fi
@@ -343,13 +372,47 @@ _ledger_candidates() {
         [ "$_name" = ".disabled_services" ] && echo "${_pd_config}/${_name}.clean-keep"
     fi
     [ "${2:-}" = "wide" ] || return 0
-    echo "${INSTALL_DIR}.old/config/${_name}"
-    _newest_old="$(_newest_timestamped_install_backup)"
-    [ -n "$_newest_old" ] && echo "${_newest_old}/config/${_name}"
-    for _rollback_mount in ${HELIX_ROLLBACK_CANDIDATES:-$HELIX_ROLLBACK_CANDIDATES_DEFAULT}; do
-        echo "${_rollback_mount}/helixscreen-rollback/helixscreen/config/${_name}"
+    # This run's backup (release.sh's INSTALL_BACKUP, set only during an
+    # install) is the newest of the backup forms, so it is read first and not
+    # again in its place below.
+    if [ -n "${INSTALL_BACKUP:-}" ]; then
+        _backup_ledger="${INSTALL_BACKUP}/config/${_name}"
+        echo "$_backup_ledger"
+    fi
+    {
+        echo "${INSTALL_DIR}.old/config/${_name}"
+        # backup_install_dir_for_update names a backup .old.<seconds> when .old is
+        # taken, and both it and cleanup_old_install keep one holding settings.
+        _numbered_dirs_newest_first "${INSTALL_DIR}.old." | while IFS= read -r _timestamped_old; do
+            echo "${_timestamped_old}/config/${_name}"
+        done
+        for _rollback_mount in ${HELIX_ROLLBACK_CANDIDATES:-$HELIX_ROLLBACK_CANDIDATES_DEFAULT}; do
+            echo "${_rollback_mount}/helixscreen-rollback/helixscreen/config/${_name}"
+            # The trees cleanup_old_install moved aside because they held their
+            # own settings: <mount>/helixscreen-rollback.kept.<n> is the tree itself.
+            _numbered_dirs_newest_first "${_rollback_mount%/}/helixscreen-rollback.kept." |
+                while IFS= read -r _kept_tree; do
+                    echo "${_kept_tree}/config/${_name}"
+                done
+        done
+    } | while IFS= read -r _backup_form; do
+        [ "$_backup_form" = "$_backup_ledger" ] || echo "$_backup_form"
     done
     return 0
+}
+
+# Every directory named $1<n>, <n> all digits, highest <n> first. Both
+# numbered forms count up with age: a seconds timestamp (a board with no RTC
+# installs with a 1970 clock, so its count has fewer digits) and a kept.<n>
+# serial. A name whose suffix is not a number is no tree this installer made.
+_numbered_dirs_newest_first() {
+    local _ndnf_dir _ndnf_n
+    for _ndnf_dir in "$1"*; do
+        [ -d "$_ndnf_dir" ] || continue
+        _ndnf_n="${_ndnf_dir#"$1"}"
+        case "$_ndnf_n" in "" | *[!0-9]*) continue ;; esac
+        printf '%s %s\n' "$_ndnf_n" "$_ndnf_dir"
+    done | sort -rn | cut -d' ' -f2-
 }
 
 # The existing copy of ledger $1, else where a new one belongs (the install
@@ -876,7 +939,6 @@ error_handler() {
     exit $exit_code
 }
 
-# ---------------------------------------------------------------------------
 # Filesystem measurement helpers
 #
 # Every free-space and same-filesystem question the installer asks goes
@@ -890,9 +952,16 @@ error_handler() {
 # `-P` alone reports 512-byte blocks, so pair it with `-k` to get the 1K units
 # the arithmetic below assumes. Verified on BusyBox 1.29.3 and 1.33.2.
 
-# Echo the filesystem identity for a path (df's device column). Two paths with
-# the same value are on one filesystem, so a mv between them is a rename.
+# Echo the filesystem identity for a path: df's device and mount point columns.
+# Two paths with the same value are on one mount, so a mv between them is a
+# rename. The device alone is not enough: every tmpfs mount reports "tmpfs".
 _fs_id() {
+    df -kP "$1" 2>/dev/null | tail -1 | awk '{print $1 " " $NF}'
+}
+
+# Echo the device holding a path ("tmpfs" for any tmpfs). Two mounts of one
+# device share its free space, which is what this answers and _fs_id does not.
+_fs_device() {
     df -kP "$1" 2>/dev/null | tail -1 | awk '{print $1}'
 }
 
@@ -901,7 +970,6 @@ _fs_free_mb() {
     df -kP "$1" 2>/dev/null | tail -1 | awk '{print int($4/1024)}'
 }
 
-# ---------------------------------------------------------------------------
 # User-supplied path guards
 #
 # TMP_DIR and INSTALL_DIR are both documented, user-settable overrides — the
@@ -921,7 +989,6 @@ _fs_free_mb() {
 # release.sh: a `case` on the FINAL path component with an explicit refusal
 # branch. If the last component isn't recognisably ours, we refuse loudly and
 # the caller exits rather than silently falling back to a default.
-# ---------------------------------------------------------------------------
 
 # _user_dir_name_ok DIR PATTERN [PATTERN...]
 # Returns 0 when DIR is absolute, traversal-free, and its final component
@@ -1236,6 +1303,17 @@ retire_legacy_config_backups() {
             log_info "Removed superseded config backup: ${tier}/helixconfig.json.backup"
         fi
     done
+}
+
+# The copies of printer files this run took before editing them, one path a
+# line. Nothing reads them back: cleanup_install_copies deletes them once the
+# install is verified.
+INSTALL_COPIES=""
+
+# Record copy $1 for cleanup_install_copies.
+note_install_copy() {
+    INSTALL_COPIES="${INSTALL_COPIES}${1}
+"
 }
 
 # The directories Config::init searches for a rolling settings backup, one per

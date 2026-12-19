@@ -12,6 +12,8 @@
 #include "moonraker_client_mock.h"
 #include "nozzle_size.h"
 #include "print_lifecycle_state.h"
+#include "print_start_phase.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "snapmaker_nozzle_properties.h"
 
@@ -340,7 +342,7 @@ TEST_CASE("nozzle size: discovery finds the command on the K2 persona only", "[n
         CHECK(size_command_state() == CommandProbe::Present);
         helix::ui::UpdateQueue::instance().drain();
         k2.gcode_script("SET_NOZZLE_DIAMETER VALUE=0.6");
-        CHECK(k2.impl().nozzle_properties(0).first == Catch::Approx(0.6));
+        CHECK(k2.impl().fitted_nozzle(0).diameter_mm == Catch::Approx(0.6));
     }
     set_size_command_state(CommandProbe::Unknown);
 }

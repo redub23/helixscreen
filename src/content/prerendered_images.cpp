@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -96,23 +97,47 @@ void announce_tier_once(int size) {
 
 } // namespace
 
+namespace {
+
+std::string prerendered_tier_path(const std::string& art_name, int px) {
+    return "assets/images/printers/prerendered/" + art_name + "-" + std::to_string(px) + ".bin";
+}
+
+/// The prerendered .bin to draw `art_name` with: the tier the display asked for,
+/// else the sharpest other installed tier, so an install that carries only one
+/// tier still draws. Empty when no tier is installed.
+std::string find_prerendered_tier(const std::string& art_name, int size) {
+    std::string exact = prerendered_tier_path(art_name, size);
+    if (prerendered_exists(exact)) {
+        return exact;
+    }
+    static const int kTierSizes[] = {300, 150}; // largest first
+    for (int px : kTierSizes) {
+        if (px == size) {
+            continue;
+        }
+        std::string alt = prerendered_tier_path(art_name, px);
+        if (prerendered_exists(alt)) {
+            spdlog::debug("[Prerendered] {}: no {}px render, using {}px", art_name, size, px);
+            return alt;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
 std::string get_prerendered_printer_path(const std::string& printer_name, int screen_width) {
     int size = get_printer_image_size(screen_width);
     announce_tier_once(size);
 
-    // Path relative to install directory
-    std::string path = "assets/images/printers/prerendered/";
-    path += printer_name;
-    path += "-";
-    path += std::to_string(size);
-    path += ".bin";
-
-    if (prerendered_exists(path)) {
-        spdlog::debug("[Prerendered] {} -> {}", printer_name, path);
-        return asset_component_uri(path);
+    // Relative to the install directory: tier render, then the full-resolution PNG.
+    std::string bin = find_prerendered_tier(printer_name, size);
+    if (!bin.empty()) {
+        spdlog::debug("[Prerendered] {} -> {}", printer_name, bin);
+        return asset_component_uri(bin);
     }
 
-    // Fall back to original PNG, but verify it exists
     std::string png_path = "assets/images/printers/" + printer_name + ".png";
     if (prerendered_exists(png_path)) {
         // A render dir that exists but lacks THIS printer is partial coverage, and
@@ -120,22 +145,21 @@ std::string get_prerendered_printer_path(const std::string& printer_name, int sc
         // spoke once in announce_tier_once(); repeating it per printer buries it.
         if (prerendered_exists("assets/images/printers/prerendered") &&
             first_mention(printer_name + "-" + std::to_string(size))) {
-            spdlog::warn("[Prerendered] No {}px render for '{}' - decoding {} at full "
-                         "resolution on every repaint. Expected {}",
-                         size, printer_name, png_path, path);
+            spdlog::warn("[Prerendered] No render for '{}' - decoding {} at full resolution on "
+                         "every repaint. Expected {}",
+                         printer_name, png_path, prerendered_tier_path(printer_name, size));
         }
         spdlog::debug("[Prerendered] {} -> {} (full-resolution PNG)", printer_name, png_path);
         return asset_component_uri(png_path);
     }
 
-    // Neither prerendered nor PNG exists — fall back to generic
+    // Neither prerendered nor PNG exists: the generic frame, by the same rule.
     if (first_mention("generic:" + printer_name)) {
         spdlog::warn("[Prerendered] No artwork for '{}' - showing the generic CoreXY frame",
                      printer_name);
     }
-    std::string generic_bin =
-        "assets/images/printers/prerendered/generic-corexy-" + std::to_string(size) + ".bin";
-    if (prerendered_exists(generic_bin)) {
+    std::string generic_bin = find_prerendered_tier("generic-corexy", size);
+    if (!generic_bin.empty()) {
         return asset_component_uri(generic_bin);
     }
     return asset_component_uri("assets/images/printers/generic-corexy.png");
@@ -236,7 +260,7 @@ bool consume_digits(const std::string& s, size_t& pos) {
 } // namespace
 
 std::string get_cached_printer_image_path(const std::string& source_image_path, int width,
-                                          int height) {
+                                          int height, const PrinterImageFilamentPalette& palette) {
     // The name carries the source's mtime and size, so an image rewritten in place
     // under an existing filename resolves to a different entry and the one holding
     // the old pixels is never consulted again.
@@ -247,8 +271,14 @@ std::string get_cached_printer_image_path(const std::string& source_image_path, 
     // unmoved.
     std::string cache_dir = get_printer_image_cache_dir();
     std::string basename = extract_source_basename(source_image_path);
+    std::string suffix;
+    const std::string mask = printer_image_filament_mask(source_image_path);
+    const std::string colors = printer_image_filament_key(palette);
+    if (!mask.empty() && !colors.empty() && helix::fs::exists(mask)) {
+        suffix = "-filament-" + colors + "-" + printer_image_source_fingerprint(mask);
+    }
     return cache_dir + "/" + basename + "-" + std::to_string(width) + "x" + std::to_string(height) +
-           "-" + printer_image_source_fingerprint(source_image_path) + ".bin";
+           "-" + printer_image_source_fingerprint(source_image_path) + suffix + ".bin";
 }
 
 std::string printer_image_source_fingerprint(const std::string& source_image_path) {
@@ -290,7 +320,8 @@ bool printer_image_source_exists(const std::string& source_image_path) {
 }
 
 bool generate_cached_printer_image(const std::string& source_image_path, int width, int height,
-                                   const std::string& output_path) {
+                                   const std::string& output_path,
+                                   const PrinterImageFilamentPalette& palette) {
     std::string fs_path = strip_lvgl_prefix(source_image_path);
 
     // Upscaling from the prerendered tier would bake blur into the cache, which is
@@ -449,6 +480,25 @@ bool generate_cached_printer_image(const std::string& source_image_path, int wid
         stbi_image_free(pixels);
     }
 
+    const std::string mask_path = printer_image_filament_mask(source_image_path);
+    if (!mask_path.empty() && !printer_image_filament_key(palette).empty() &&
+        helix::fs::exists(mask_path)) {
+        int mask_w = 0, mask_h = 0, channels = 0;
+        std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+            stbi_load(mask_path.c_str(), &mask_w, &mask_h, &channels, 4), &stbi_image_free);
+        if (!pixels) {
+            spdlog::warn("[PrinterCache] Cannot decode filament mask '{}'; caching plain image",
+                         mask_path);
+        } else if (!recolor_printer_image_filament(rgba_pixels, src_w, src_h, pixels.get(),
+                                                   static_cast<size_t>(mask_w) * mask_h * 4, mask_w,
+                                                   mask_h, palette)) {
+            // The recolorer validates the whole mask before changing any pixel.
+            // Artwork drift must not disable the exact-size cache for the image.
+            spdlog::warn("[PrinterCache] Invalid filament mask '{}'; caching plain image",
+                         mask_path);
+        }
+    }
+
     // Resize preserving aspect ratio ("contain" fit), centered on transparent canvas
     float scale_x = static_cast<float>(width) / src_w;
     float scale_y = static_cast<float>(height) / src_h;
@@ -493,7 +543,7 @@ bool generate_cached_printer_image(const std::string& source_image_path, int wid
     return result;
 }
 
-void prune_printer_image_cache(int max_files, int max_keep) {
+void prune_printer_image_cache(int max_files, int max_keep, const std::vector<std::string>& keep) {
     std::string cache_dir = get_printer_image_cache_dir();
 
     struct CacheEntry {
@@ -525,15 +575,28 @@ void prune_printer_image_cache(int max_files, int max_keep) {
     std::sort(entries.begin(), entries.end(),
               [](const CacheEntry& a, const CacheEntry& b) { return a.mtime_ns < b.mtime_ns; });
 
-    int to_remove = static_cast<int>(entries.size()) - max_keep;
-    for (int i = 0; i < to_remove; ++i) {
-        if (helix::fs::remove(entries[i].path) || errno == ENOENT) {
-            spdlog::debug("[PrinterCache] Pruned old cache entry: {}",
-                          helix::fs::filename(entries[i].path));
+    std::set<std::string> kept_names;
+    for (const auto& path : keep) {
+        kept_names.insert(std::string(helix::fs::filename(path)));
+    }
+    int remaining = static_cast<int>(entries.size());
+    int removed = 0;
+    for (const auto& entry : entries) {
+        if (remaining <= max_keep) {
+            break;
         }
+        if (kept_names.count(std::string(helix::fs::filename(entry.path))) != 0) {
+            continue;
+        }
+        if (helix::fs::remove(entry.path) || errno == ENOENT) {
+            spdlog::debug("[PrinterCache] Pruned old cache entry: {}",
+                          helix::fs::filename(entry.path));
+        }
+        --remaining;
+        ++removed;
     }
 
-    spdlog::info("[PrinterCache] Pruned {} old cache entries", to_remove);
+    spdlog::info("[PrinterCache] Pruned {} old cache entries", removed);
 }
 
 } // namespace helix

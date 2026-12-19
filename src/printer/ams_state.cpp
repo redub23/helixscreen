@@ -17,6 +17,8 @@
 #include "ams_bypass_policy.h"
 #include "ams_dryer.h"
 #include "ams_feeder_control.h"
+#include "ams_gate_selector.h"
+#include "ams_lane_empty_settle.h"
 #include "ams_lane_faults.h"
 #include "ams_lane_nouns.h"
 #include "ams_lane_state.h"
@@ -25,8 +27,10 @@
 #include "ams_runout_grace.h"
 #include "ams_standing_fault.h"
 #include "ams_state_internal.h"
+#include "ams_status_line.h"
 #include "ams_step_model.h"
 #include "ams_tool_topology.h"
+#include "ams_unit_link.h"
 #include "app_globals.h"
 #include "color_utils.h"
 #include "connection_state.h"
@@ -44,6 +48,7 @@
 #include "helix_lvgl_anomaly.h"
 #include "helix_psram_attr.h"
 #include "i_moonraker_api.h"
+#include "klippy_state.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
 #include "lvgl.h"
@@ -51,12 +56,14 @@
 #include "print_stop_reason.h"
 #include "printer_discovery.h"
 #include "printer_event_journal.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "runtime_config.h"
 #include "settings_manager.h"
 #include "spoolman_manager.h"
 #include "spoolman_tag_uid.h"
 #include "spoolman_types.h"
+#include "system/usage_actions.h"
 #include "temperature_rules.h"
 #include "tool_state.h"
 
@@ -68,6 +75,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -446,6 +454,7 @@ void AmsState::clear_backends() {
     // backend's first sample must re-seed rather than read as a transition.
     prev_backend_runout_ = false;
     lane_presence_seen_.clear();
+    drop_lanes_emptying();
     runout_edge_armed_ = false;
     runout_prev_paused_ = false;
     runout_level_seeded_ = false;
@@ -481,6 +490,9 @@ void AmsState::reset_backend_subjects() {
     // printer's filament system on the next one.
     lv_subject_set_int(&backend_count_, 0);
     fault_cause_.clear();
+    last_unit_refused_ = false;
+    last_selector_homed_.reset();
+    last_bowden_travel_.reset();
 
     // System, action and current-tool state: the sync path with an empty system.
     sync_system_subjects(AmsSystemInfo{});
@@ -510,10 +522,14 @@ void AmsState::reset_backend_subjects() {
     lv_subject_set_int(&ams_current_toolchange_, -1);
     lv_subject_set_int(&ams_number_of_toolchanges_, 0);
     lv_subject_set_string(&toolchange_text_, "");
+    lv_subject_set_string(&toolchange_next_text_, "");
+    lv_subject_set_int(&toolchange_next_color_, static_cast<int>(kNoFilamentPaint));
+    lv_subject_set_int(&toolchange_next_shown_, 0);
 
     lv_subject_set_int(&path_topology_, static_cast<int>(PathTopology::HUB));
     lv_subject_set_int(&path_filament_segment_, static_cast<int>(PathSegment::NONE));
     lv_subject_set_int(&path_lane_motion_, -1);
+    lv_subject_set_int(&path_bowden_progress_, -1);
 
     lv_subject_set_int(&all_units_disconnected_, 0);
     lv_subject_set_int(&viewed_unit_disconnected_, 0);
@@ -630,6 +646,9 @@ void AmsState::sync_from_backend() {
     sync_bypass(backend, info);
     sync_unclaimed_toolhead(backend, info);
     sync_feeder(backend);
+#if HELIX_HAS_PATH_SENSORS
+    sync_path_sensors(backend, info);
+#endif
     const bool presented = info.presents_filament_system();
     lv_subject_set_int(&ams_slot_count_, presented ? info.total_slots : 0);
     warn_if_slots_exceed_subjects(info.total_slots);
@@ -650,6 +669,9 @@ void AmsState::sync_from_backend() {
     // Cache the backend-supplied operation_detail so the print-state observer
     // can recompute the displayed string later without re-querying the backend.
     last_operation_detail_ = info.operation_detail;
+    last_unit_refused_ = !unit_link_refusal(*backend).success();
+    last_selector_homed_ = info.selector_homed;
+    last_bowden_travel_ = info.bowden_travel;
     recompute_action_detail();
 
     int new_topology = static_cast<int>(backend->get_topology());
@@ -657,6 +679,8 @@ void AmsState::sync_from_backend() {
     int new_filament_seg = static_cast<int>(backend->get_filament_segment());
     lv_subject_set_int(&path_filament_segment_, new_filament_seg);
     lv_subject_set_int(&path_lane_motion_, path_lane_motion_value(info));
+    const IGateSelector* const gates = backend->as<IGateSelector>();
+    set_int_if_changed(&path_bowden_progress_, gates ? gates->get_bowden_progress() : -1);
 
     // Update per-slot subjects, only firing when values actually change
     bool any_slot_changed = false;
@@ -677,6 +701,7 @@ void AmsState::sync_from_backend() {
     sync_tool_routing(backend, info);
 
     sync_lanes_emptied(backend, info);
+    report_dropped_local_links(*backend);
 
     hand_bypass_record_to_holder();
     run_legacy_spool_import();
@@ -712,6 +737,53 @@ void AmsState::sync_from_backend() {
                   path_segment_to_string(backend->get_filament_segment()));
 }
 
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+std::string AmsState::next_load_text(int spool_id, std::string_view material, int64_t expires_at,
+                                     int64_t now) {
+    if (spool_id <= 0) {
+        return {};
+    }
+    // The material rides in the id's place, so a locale's own "#" stays put.
+    const std::string spool =
+        material.empty() ? std::to_string(spool_id) : fmt::format("{} {}", spool_id, material);
+    if (expires_at <= 0) {
+        return fmt::format(fmt::runtime(lv_tr("Next load: #{}")), spool);
+    }
+    const int64_t left = std::max<int64_t>(0, expires_at - now);
+    return fmt::format(fmt::runtime(lv_tr("Next load: #{} ({}:{:02})")), spool, left / 60,
+                       left % 60);
+}
+
+void AmsState::sync_next_load(const AmsSystemInfo& info) {
+    const int spool = info.pending_spool_id > 0 ? info.pending_spool_id : 0;
+    next_load_expires_at_ = spool > 0 ? info.pending_spool_expires_at : 0;
+    lv_subject_set_int(&ams_next_load_spool_, spool);
+    refresh_next_load_text();
+    if (next_load_expires_at_ > 0 && !next_load_tick_ && lv_is_initialized()) {
+        next_load_tick_.reset(lv_timer_create(
+            [](lv_timer_t*) { AmsState::instance().refresh_next_load_text(); }, 1000, nullptr));
+    } else if (next_load_expires_at_ <= 0) {
+        next_load_tick_.reset();
+    }
+}
+
+void AmsState::refresh_next_load_text() {
+    // Only what Spoolman already told us: naming the spool never costs a fetch.
+    const int spool_id = lv_subject_get_int(&ams_next_load_spool_);
+    const std::optional<helix::SpoolIdentity> identity = SpoolmanManager::find_identity(spool_id);
+    const auto now = static_cast<int64_t>(std::time(nullptr));
+    const std::string text = next_load_text(
+        spool_id, identity ? std::string_view(identity->material) : "", next_load_expires_at_, now);
+    if (text != lv_subject_get_string(&ams_next_load_text_)) {
+        lv_subject_set_string(&ams_next_load_text_, text.c_str());
+    }
+    const std::string short_text = next_load_text(spool_id, "", next_load_expires_at_, now);
+    if (short_text != lv_subject_get_string(&ams_next_load_text_short_)) {
+        lv_subject_set_string(&ams_next_load_text_short_, short_text.c_str());
+    }
+}
+#endif // HELIX_HAS_AMS_DEVICE_EXTRAS
+
 void AmsState::sync_system_subjects(const AmsSystemInfo& info) {
     // A backend presenting no filament system publishes the type of none, so
     // every surface keyed on the type reads the printer as single-spool. Its
@@ -720,12 +792,15 @@ void AmsState::sync_system_subjects(const AmsSystemInfo& info) {
     const AmsType presented = info.presents_filament_system() ? info.type : AmsType::NONE;
     int new_type = static_cast<int>(presented);
     lv_subject_set_int(&ams_type_, new_type);
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    sync_next_load(info);
+#endif
     // Published from the predicate, not the enum value, so a new tool-changer
     // type is picked up by XML without touching a binding.
     int new_tool_changer = is_tool_changer(presented) ? 1 : 0;
     // Lanes count in the system's own numbering until the user picks one.
     SettingsManager::instance().set_lane_numbering_default(
-        ams_type_traits(presented).lanes_count_from_zero);
+        info.lanes_count_from_zero.value_or(ams_type_traits(presented).lanes_count_from_zero));
     lv_subject_set_int(&ams_is_tool_changer_, new_tool_changer);
     int new_filament_system = is_filament_system(presented) ? 1 : 0;
     lv_subject_set_int(&ams_is_filament_system_, new_filament_system);
@@ -813,8 +888,24 @@ void AmsState::sync_system_subjects(const AmsSystemInfo& info) {
                       lv_subject_get_int(&current_slot_), info.current_slot);
         lv_subject_set_int(&current_slot_, info.current_slot);
     }
-    lv_subject_set_int(&pending_target_slot_, info.pending_target_slot);
     lv_subject_set_int(&ams_current_tool_, info.current_tool);
+    publish_pending_target(info, info.pending_target_slot, info.pending_target_tool);
+}
+
+void AmsState::publish_pending_target(const AmsSystemInfo& info, int slot, int tool) {
+    lv_subject_set_int(&pending_target_slot_, slot);
+    const SlotInfo* next = slot >= 0 ? info.get_slot_global(slot) : nullptr;
+    if (tool < 0 && next) {
+        tool = next->mapped_tool;
+    }
+    // A lane no tool maps to (ACE, OpenAMS) has nothing to name: the line hides.
+    const std::string label = next && tool >= 0 ? helix::ui::tool_label(tool) : std::string();
+    if (label != lv_subject_get_string(&toolchange_next_text_)) {
+        lv_subject_set_string(&toolchange_next_text_, label.c_str());
+    }
+    set_int_if_changed(&toolchange_next_color_,
+                       static_cast<int>(next ? next->color_rgb : kNoFilamentPaint));
+    set_int_if_changed(&toolchange_next_shown_, label.empty() ? 0 : 1);
 }
 
 std::string AmsState::nozzle_heat_blocked_reason() const {
@@ -1046,13 +1137,51 @@ void AmsState::sync_tool_routing(AmsBackend* backend, const AmsSystemInfo& info)
     }
 }
 
+namespace {
+
+bool klippy_reads_ready(int klippy_state) {
+    // -1: no state seen yet, as before the first connect.
+    return klippy_state == -1 || klippy_state == static_cast<int>(KlippyState::READY);
+}
+
+} // namespace
+
+void AmsState::set_lane_edit_listener(LaneEditListener listener) {
+    assert_main_thread();
+    lane_edit_listener_ = std::move(listener);
+}
+
+void AmsState::report_dropped_local_links(AmsBackend& backend) {
+    for (const auto& [slot_index, spool_id] : backend.take_dropped_local_links()) {
+        if (!lane_edit_listener_) {
+            continue;
+        }
+        const SlotInfo after = backend.get_slot_info(slot_index);
+        SlotInfo before = after;
+        set_spool_link(before, LinkedSpool::local(spool_id));
+        if (spool_link_of(before) != spool_link_of(after)) {
+            lane_edit_listener_(slot_index, before, after, SlotEditOrigin::Automatic);
+        }
+    }
+}
+
 void AmsState::sync_lanes_emptied(AmsBackend* backend, const AmsSystemInfo& info) {
     if (!backend->lane_record_is_only_identity()) {
         lane_presence_seen_.clear();
+        drop_lanes_emptying();
         return;
     }
     lane_presence_seen_.resize(static_cast<size_t>(std::max(info.total_slots, 0)));
+    ILaneEmptySettle* settle = active_lane_empty_settle(backend);
+    const uint32_t settle_ms = settle ? settle->lane_empty_settle_ms() : 0;
+    if (!settle) {
+        rearm_lanes_emptying();
+    } else if (!klippy_reads_ready(last_klippy_state_)) {
+        rearm_lanes_emptying();
+        return;
+    }
     const bool keep = helix::SettingsManager::instance().get_ams_keep_spool_info_on_eject();
+    bool armed = false;
     for (int i = 0; i < info.total_slots; ++i) {
         const SlotInfo* slot = info.get_slot_global(i);
         // An absent box's bays read empty without a spool leaving them.
@@ -1064,13 +1193,104 @@ void AmsState::sync_lanes_emptied(AmsBackend* backend, const AmsSystemInfo& info
             continue;
         }
         auto& seen = lane_presence_seen_[static_cast<size_t>(i)];
-        if (seen == std::optional<bool>(true) && !*present) {
-            spdlog::info("[AMS State] lane {} emptied; {} its record's spool", i,
-                         keep ? "keeping" : "clearing");
-            backend->lane_emptied(i, keep);
-        }
+        const bool edge = seen == std::optional<bool>(true) && !*present;
         seen = *present;
+        if (!settle) {
+            if (edge) {
+                spdlog::info("[AMS State] lane {} emptied; {} its record's spool", i,
+                             keep ? "keeping" : "clearing");
+                backend->lane_emptied(i, keep);
+            }
+            continue;
+        }
+        const auto pending = std::find(lanes_emptying_.begin(), lanes_emptying_.end(), i);
+        if (*present && pending != lanes_emptying_.end()) {
+            lanes_emptying_.erase(pending);
+            if (settle->lane_holds_another_spool(i)) {
+                spdlog::info("[AMS State] lane {} holds another spool inside the settle; {} its "
+                             "record's spool",
+                             i, keep ? "keeping" : "clearing");
+                backend->lane_emptied(i, keep);
+            } else {
+                // The same spool again: the empty reading was a blink.
+                spdlog::info("[AMS State] lane {} reads filament again; its record stays", i);
+            }
+        } else if (edge && pending == lanes_emptying_.end()) {
+            spdlog::info("[AMS State] lane {} reads empty; its record waits {} ms", i, settle_ms);
+            lanes_emptying_.push_back(i);
+            settle->lane_reads_empty(i);
+            settle->remember_lane_spool(i);
+            armed = true;
+        }
     }
+    if (lanes_emptying_.empty()) {
+        lanes_emptied_timer_.reset();
+        return;
+    }
+    if (!armed) {
+        return;
+    }
+    // One deadline for every lane waiting: a lane that empties later restarts
+    // it for all of them.
+    lanes_emptied_timer_.reset();
+    if (!lv_is_initialized()) {
+        return;
+    }
+    lv_timer_t* timer = lv_timer_create(
+        [](lv_timer_t*) {
+            AmsState& self = AmsState::instance();
+            self.lanes_emptied_timer_.reset();
+            self.finish_lanes_emptied();
+        },
+        settle_ms, nullptr);
+    lv_timer_set_repeat_count(timer, 1);
+    lanes_emptied_timer_.reset(timer);
+}
+
+void AmsState::finish_lanes_emptied() {
+    assert_main_thread();
+    if (!klippy_reads_ready(last_klippy_state_)) {
+        rearm_lanes_emptying();
+        return;
+    }
+    std::vector<int> lanes;
+    lanes.swap(lanes_emptying_);
+    lanes_emptied_timer_.reset();
+    AmsBackend* backend = get_backend();
+    if (lanes.empty() || !backend || !backend->lane_record_is_only_identity()) {
+        return;
+    }
+    const bool keep = helix::SettingsManager::instance().get_ams_keep_spool_info_on_eject();
+    const AmsSystemInfo info = backend->get_system_info();
+    for (int i : lanes) {
+        const SlotInfo* slot = info.get_slot_global(i);
+        if (!slot || info.slot_absent(i) ||
+            slot_status_reports_filament(slot->status) != std::optional<bool>(false)) {
+            // No empty reading to act on: the lane counts as holding filament
+            // again, so its next empty reading starts a full settle.
+            if (static_cast<size_t>(i) < lane_presence_seen_.size()) {
+                lane_presence_seen_[static_cast<size_t>(i)] = true;
+            }
+            continue;
+        }
+        spdlog::info("[AMS State] lane {} emptied; {} its record's spool", i,
+                     keep ? "keeping" : "clearing");
+        backend->lane_emptied(i, keep);
+    }
+}
+
+void AmsState::drop_lanes_emptying() {
+    lanes_emptying_.clear();
+    lanes_emptied_timer_.reset();
+}
+
+void AmsState::rearm_lanes_emptying() {
+    for (int i : lanes_emptying_) {
+        if (i >= 0 && static_cast<size_t>(i) < lane_presence_seen_.size()) {
+            lane_presence_seen_[static_cast<size_t>(i)] = true;
+        }
+    }
+    drop_lanes_emptying();
 }
 
 std::optional<AmsState::ToolLane> AmsState::lane_feeding_tool(int tool) const {
@@ -1627,6 +1847,19 @@ void AmsState::on_backend_event(const std::string& event, const std::string& dat
         // so an optimistic action held over the backend's silence ends with it.
         queue_sync(true, -1, /*ends_operation=*/true);
         spdlog::warn("[AMS State] Backend error - {}", data);
+    } else if (event == AmsBackend::kEventOperationIgnored) {
+        spdlog::warn("[AMS State] Firmware answered without starting: {}", data);
+        helix::ui::queue_update("AmsState::operation_ignored", []() {
+            if (ams_state_detail::shutting_down()) {
+                return;
+            }
+            auto& ams = AmsState::instance();
+            ams.release_optimistic_action();
+            ams.sync_from_backend();
+            ams.bump_data_revision();
+            lv_subject_set_int(&ams.ams_operation_ignored_,
+                               lv_subject_get_int(&ams.ams_operation_ignored_) + 1);
+        });
     } else if (event == AmsBackend::kEventAttentionRequired) {
         queue_sync(true, -1);
         spdlog::warn("[AMS State] Attention required - {}", data);
@@ -1768,6 +2001,7 @@ void AmsState::set_action_detail(const std::string& detail) {
     (void)lv_tr("Selecting"); (void)lv_tr("Resetting"); (void)lv_tr("Forming Tip");
     (void)lv_tr("Heating"); (void)lv_tr("Checking"); (void)lv_tr("Paused");
     (void)lv_tr("Error"); (void)lv_tr("Cutting"); (void)lv_tr("Purging");
+    (void)lv_tr("Preloading");
     // SlotStatus values
     (void)lv_tr("Empty"); (void)lv_tr("Available"); (void)lv_tr("Loaded");
     (void)lv_tr("From Buffer"); (void)lv_tr("Blocked"); (void)lv_tr("Unknown");
@@ -1864,12 +2098,16 @@ void AmsState::recompute_action_detail() {
     //   4. Action != IDLE → translated action string
     //   5. PrintJobState::PRINTING → "Printing"
     //   6. PrintJobState::PAUSED  → "Paused"
-    //   7. Otherwise              → "Idle"
+    //   7. idle_system_note()     → a unit switched off, a selector not homed
+    //   8. Otherwise              → "Idle"
+    // A bowden move then appends its travel to whatever names an action other
+    // than IDLE or ERROR.
     //
     // Translation note (L067): the literals "Idle"/"Printing"/"Paused" and
     // the AmsAction strings are user-visible — translate at this UI binding
     // site, not in ams_action_to_string() which is also used for logs.
     const char* new_detail = "";
+    std::string composed;
     if (!last_narration_label_.empty()) {
         // Live toolchange narration phase ("Brush nozzle") — finer-grained than
         // the AmsAction enum; wins until the operation ends (IDLE clears it).
@@ -1900,9 +2138,15 @@ void AmsState::recompute_action_detail() {
             new_detail = lv_tr("Paused");
             break;
         default:
-            new_detail = lv_tr("Idle");
+            composed = helix::idle_system_note(last_unit_refused_, last_selector_homed_);
+            new_detail = composed.empty() ? lv_tr("Idle") : composed.c_str();
             break;
         }
+    }
+    // A bowden move adds how far the filament has come to whatever names the move.
+    if (last_bowden_travel_ && action != AmsAction::IDLE && action != AmsAction::ERROR) {
+        composed = helix::with_bowden_travel(std::string(new_detail), last_bowden_travel_);
+        new_detail = composed.c_str();
     }
 
     // sizeof(action_detail_buf_) - 1 leaves room for the NUL lv_subject_set_string
@@ -2103,8 +2347,10 @@ bool AmsState::publish_narration_phase(int index, const std::string& label) {
 }
 
 void AmsState::set_pending_target_slot(int slot) {
-    async_lifetime_.defer("AmsState::set_pending_target_slot",
-                          [this, slot]() { lv_subject_set_int(&pending_target_slot_, slot); });
+    async_lifetime_.defer("AmsState::set_pending_target_slot", [this, slot]() {
+        const AmsBackend* backend = get_backend();
+        publish_pending_target(backend ? backend->get_system_info() : AmsSystemInfo{}, slot, -1);
+    });
 }
 
 void AmsState::set_active_tool_port_present(bool present) {
@@ -2447,9 +2693,7 @@ void AmsState::sync_current_loaded_from_backend(const AmsSystemInfo& primary_inf
                   lv_subject_get_int(&current_has_weight_));
 }
 
-// ============================================================================
 // Slot edit commit (single authority for spool assignment changes)
-// ============================================================================
 
 void AmsState::clear_active_spool_if(int spool_id) {
     if (api_ == nullptr || spool_id <= 0) {
@@ -2493,6 +2737,11 @@ bool AmsState::external_spool_feeds() const {
 AmsError AmsState::commit_slot_edit(int slot_index, const SlotInfo& original, const SlotInfo& info,
                                     SlotEditOrigin origin) {
     AmsError err = commit_slot_edit_unrecorded(slot_index, original, info);
+    // Before the result is kept: the listener may take the spool off another lane, which
+    // commits an edit of its own.
+    if (lane_edit_listener_ && (err.success() || err.partially_applied)) {
+        lane_edit_listener_(slot_index, original, info, origin);
+    }
     last_slot_edit_ = std::make_pair(slot_index, err);
     // A spool the user links while a tag is seated says which spool carries it.
     if (origin == SlotEditOrigin::User && tag_pairings_ && info.spoolman_id > 0 &&
@@ -2586,9 +2835,7 @@ AmsState::SpoolLink AmsState::link_spool_to_slot(int slot_index, const SpoolInfo
     return link;
 }
 
-// ============================================================================
 // Tag-declared Spoolman links
-// ============================================================================
 
 void AmsState::sync_tag_spool_link(AmsBackend& backend, int slot_index, const SlotInfo& slot) {
     // A lane whose occupancy is unknown says nothing about an insert.
@@ -2607,6 +2854,7 @@ void AmsState::sync_tag_spool_link(AmsBackend& backend, int slot_index, const Sl
         sighting.tag_spool_id = paired;
     }
     sighting.lane_spoolman_id = slot.spoolman_id;
+    sighting.lane_holds_local = spool_link_of(slot).local_spool_id > 0;
     const std::optional<int> want = tag_link_tracker_.observe(slot_index, sighting);
     if (!want) {
         return;
@@ -2692,6 +2940,7 @@ std::optional<int> AmsState::sync_tag_pairing(AmsBackend& backend, int slot_inde
 }
 
 void AmsState::store_tag_pairing(int slot_index, const std::string& uid, int spool_id) {
+    helix::usage::count(helix::usage::Action::SpoolTagPaired);
     tag_pairing_tracker_.paired(uid, spool_id);
     spdlog::info("[AMS State] Slot {} tag {} paired with Spoolman spool {}", slot_index, uid,
                  spool_id);

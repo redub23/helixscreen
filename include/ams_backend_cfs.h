@@ -40,6 +40,7 @@ namespace helix::printer {
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -183,10 +184,8 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         return AmsType::CFS;
     }
 
-    // State queries
     [[nodiscard]] AmsSystemInfo get_system_info() const override;
 
-    // Path visualization
     [[nodiscard]] PathTopology get_topology() const override {
         return PathTopology::HUB;
     }
@@ -220,6 +219,11 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         // does so while a job runs.
         t.raises_runout_fault = true;
         t.raises_runout_fault_during_job = true;
+        // The box answers a runout only after Klipper's PAUSE has parked the head
+        // and the runout gcode has purged: 11.2 s of measured motion plus the
+        // untimed park and wipe (FILAMENT_BACKEND_CFS.md, "A runout with no box
+        // fault").
+        t.runout_fault_grace_s = 30;
         // The style for a CFS printer the printer database does not cover.
         t.toolhead_style_hint = helix::ToolheadStyle::CREALITY_K2;
         // The CFS cuts the filament at the end of a print and retracts it into
@@ -314,8 +318,9 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     AmsError enable_bypass() override;
     AmsError disable_bypass() override;
     [[nodiscard]] bool is_bypass_active() const override;
-
-    // Capabilities
+    /// The Flat payload's `external: true` entry: its presence and whatever
+    /// spool data the box holds for it. nullopt on the stock schema.
+    [[nodiscard]] std::optional<SlotInfo> external_spool_reading() const override;
 
     /**
      * @brief CFS auto-refill: available, firmware-managed, read-only.
@@ -397,14 +402,28 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
 
     /// Refuses a remap whose target slot is not one a manual load could
     /// feed (firmware_slot_locked()) or sits in a box that is not answering.
+    /// A tool on kExternalSpoolSlot is refused when the firmware reports no
+    /// external slot while it has BOX_PRINT_MAP.
     /// Only entries print_map_gcode() would send are checked: a tool left at
     /// its own slot, or one the file does not use, cannot refuse the print.
     /// @note Takes `mutex_`; callers must NOT hold it.
     [[nodiscard]] AmsError check_preprint_remap(const std::set<int>& tools_used,
                                                 const std::map<int, int>& remap) const override;
 
+  private:
+    /// check_preprint_remap() against @p external_slot, the external slot index
+    /// the caller read under the same hold of `mutex_`. Caller holds `mutex_`.
+    [[nodiscard]] AmsError check_preprint_remap_locked(const std::set<int>& tools_used,
+                                                       const std::map<int, int>& remap,
+                                                       int external_slot) const;
+
+  public:
     /// The Fork map for the next print, in BOX_PRINT_START's MAP= format: file
-    /// tool, then global slot (our bay index).
+    /// tool, then global slot (our bay index). A tool remapped to
+    /// kExternalSpoolSlot goes out as @p external_slot, the `index` the
+    /// firmware reports for its `external: true` slot; with none reported
+    /// (@p external_slot < 0) that entry is dropped, as any other negative
+    /// slot is.
     ///
     /// With @p tools_used known the map names exactly those tools, a tool
     /// @p remap leaves out at its own slot (box.py's default T<n> = slot n),
@@ -417,7 +436,12 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     /// With @p tools_used empty (the file's tools are unknown) the map is the
     /// remap's entries alone, and "" when none moves a tool off its own slot.
     [[nodiscard]] static std::string print_map_gcode(const std::set<int>& tools_used,
-                                                     const std::map<int, int>& remap);
+                                                     const std::map<int, int>& remap,
+                                                     int external_slot = -1);
+
+    /// True on Fork firmware with BOX_PRINT_MAP that reports an `external: true`
+    /// slot: the print map can then put a tool on the external spool.
+    [[nodiscard]] bool print_map_reaches_external_spool() const override;
 
     /// Whether the print map carries @p tool: every tool when the file's
     /// tools are unknown, else only the ones it uses.
@@ -458,7 +482,7 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     [[nodiscard]] std::vector<helix::printer::DeviceAction> get_device_actions() const override;
     AmsError do_execute_device_action(const std::string& action_id, const std::any& value) override;
 
-    // --- Cutter / purge-chute calibration and K2 belt tensioning ---
+    // Cutter / purge-chute calibration and K2 belt tensioning
     //
     // K1 choreography verified against a K1 Max klippy.log, fw 2.3.5.33
     // (prestonbrown/helixscreen#1282); the chute flow is K1-only. A K2 has
@@ -503,15 +527,14 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
                             ChuteStepFailed on_failed = nullptr,
                             std::shared_ptr<std::atomic<bool>> cancel_requested = nullptr) override;
 
+    /// Jog X by @p delta_mm with the same script form as jog_chute_y.
+    AmsError jog_chute_x(float delta_mm) override;
+
     /// Jog Y by @p delta_mm using the stock screen's exact script form
     /// (SAVE_GCODE_STATE/G91/G0/M400/RESTORE_GCODE_STATE). The caller clamps
     /// the delta (ChuteJogGuard); the stepper's own position_min/max is the
     /// hard limit either way. Refused while a print owns the machine.
     AmsError jog_chute_y(float delta_mm) override;
-
-    /// Jog X the same way. The stock screen never moves X in this flow, so the
-    /// caller's ChuteJogGuard keeps it near the park and out of the rear zone.
-    AmsError jog_chute_x(float delta_mm) override;
 
     /// Chute save: COORDINATES_ADJUST_SAVE_POS (the firmware reads the LIVE
     /// toolhead position and rewrites extrude_pos_x/y in box.cfg; HelixScreen
@@ -906,14 +929,12 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     [[nodiscard]] bool
     record_material_stands_locked(const std::optional<helix::ams::Observation>& record) const;
 
-    /// Tell Creality's local daemon (cfs_daemon_sync.h) that a bay changed, so
-    /// Creality Print and the Creality Cloud app show the edit. Called on the
-    /// main thread once Klipper has acknowledged the BOX_MODIFY_TN_DATA write;
-    /// queues the send on an HttpExecutor worker and returns. Virtual so a test
-    /// can capture the record instead of sending it.
+    /// Tells Creality's local daemon what an acknowledged slot-identity write set
+    /// (cfs_daemon_sync.h). Best effort and non-blocking: it queues the notice and
+    /// returns. Virtual so a test can capture the record instead of sending it.
     virtual void notify_slot_daemon(const helix::cfs::DaemonMaterial& material);
 
-    /// Where notify_slot_daemon sends. A test points it at its own port.
+    /// Where notify_slot_daemon() sends; a test points it at its own port.
     helix::cfs::DaemonEndpoint daemon_endpoint_;
 
   private:
@@ -1018,6 +1039,9 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     /// since the optimistic path writes system_info_ via assign_tool_slot()
     /// and never touches this (#1270).
     uint64_t firmware_map_generation_ = 0;
+
+    /// The last Flat payload's external-holder entry (external_spool_reading()).
+    std::optional<SlotInfo> external_spool_reading_;
 
     /// Box schema last seen on the wire, latched by handle_status.
     ///
@@ -1563,6 +1587,17 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     // key8xx `!!` line. Cleared by the job-end BOX_ERROR_CLEAR. Atomic and
     // mutable: the const classify_error() sets it (see the note there).
     mutable std::atomic<bool> box_fault_reported_{false};
+    // Bays box.py has said run out while printing on from the tube, already
+    // warned about (-1: a line that named no bay). One warning per runout: a
+    // bay re-arms when box.py loads it again or ends the runout with the bay
+    // still feeding, every bay when the job ends.
+    // Main thread only, like classify_error() and the lifecycle observer.
+    mutable std::set<int> tube_runout_warned_;
+    // box.py's status showed a runout open on the last flat frame. Main thread.
+    bool flat_runout_open_ = false;
+    /// Ends the tube-runout warning when box.py closes a runout while the bay
+    /// still feeds the print, and says the print carries on normally.
+    void watch_flat_runout_episode(const nlohmann::json& state);
     PrintState last_lifecycle_ = PrintState::Idle;
     ::ObserverGuard print_lifecycle_observer_;
     void watch_print_lifecycle();

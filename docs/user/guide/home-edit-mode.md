@@ -21,10 +21,11 @@ A long press on a control you drag does not start Edit Mode: the arc on a Fan Sp
 
 ![Edit Mode with the Fan Speeds widget's menu open, showing Configure and Remove](../../images/user/home-edit-mode.png)
 
-![The navigation bar in Edit Mode, with Add widget and Done in place of the usual buttons](../../images/user/home-edit-nav-buttons.png)
+![The navigation bar in Edit Mode, with Add widget, Layout and Done in place of the usual buttons](../../images/user/home-edit-nav-buttons.png)
 
 1. Add widget, which opens the widget catalog.
-2. Done, which leaves Edit Mode.
+2. Layout, which replaces this page with a ready-made layout (see [Choosing a Page Layout](#choosing-a-page-layout)).
+3. Done, which leaves Edit Mode.
 
 ## Selecting a Widget
 
@@ -92,7 +93,7 @@ A **Search widgets...** box at the top matches widget names and descriptions. Ty
 
 Widgets this printer cannot use (missing hardware or an unsupported platform) are in their own **Unavailable on this printer** section at the bottom of the category list, each with the reason in parentheses after its name. In search results they appear inline, dimmed, with the same reason. A category whose widgets are all unavailable is hidden.
 
-Inside a category, each entry shows the widget's name and description and a size badge in cells (for example "2x1" is two cells wide and one tall). Widgets already on your dashboard are dimmed and labeled **Placed**.
+Inside a category, each entry shows the widget's name and description and a size badge in cells (for example "2x1" is two cells wide and one tall). A widget already on your dashboard shows how many copies are placed, such as **(2 Placed)**, and tapping it adds another. A plugin widget goes on once, so once it is placed it is dimmed and labeled **Placed**.
 
 Tap an available widget to add it. HelixScreen places it near where you long-pressed, or in the best free spot if that area is taken. If there is no room at the widget's usual size, it tries smaller sizes down to the widget's minimum before telling you there is not enough room.
 
@@ -108,7 +109,7 @@ The **Reset** button in the catalog header resets the whole dashboard (see [Rese
 2. Tap **Remove** in the menu.
 3. The widget is removed, and a **Widget removed** message appears for a few seconds with an **Undo** button. Tap **Undo** to put the widget back where it was, with its settings. If something has taken its spot, it goes to a free space on its page, and if there is no room it stays removed and says so. Opening the Widget Catalog, deleting a page or tapping **Done** ends the chance to undo.
 
-Removing a widget you can add only once keeps its settings, so adding it back from the catalog brings them back. A widget you can add more than once, such as Fan, Macro Button or LED Light, is added as a new copy each time, and removing a copy you added deletes that copy with its settings.
+Removing the Camera widget keeps its settings, so adding it back from the catalog brings them back. Every other widget is added as a new copy each time, and removing a copy you added deletes that copy with its settings.
 
 ![The Temperature Graph widget's menu, with Configure and Remove](../../images/user/home-widget-trash.png)
 
@@ -153,6 +154,20 @@ To configure a widget:
 3. For Temperatures and Fan Speeds the widget switches mode at once, and choosing Configure again switches it back. Every other widget opens its picker or window, and your choice applies as soon as you make it.
 
 ![The macro picker, listing the printer's Klipper macros](../../images/user/home-macro-picker.png)
+
+## Choosing a Page Layout
+
+Each page can start from one of three ready-made layouts:
+
+- **Glance**: a large Print Status card, the printer picture, temperatures, alerts and filament. Easy to read from across the room.
+- **Balanced**: the standard home screen.
+- **Pro**: everything at hand, with the temperature graph, bed mesh, fans, macros, console and Z offset. Only on screens 800x480 and larger.
+
+To change the page you are editing, tap the **Layout** button in the navigation bar. Each card shows where that layout puts its widgets on your screen. Tap one to use it.
+
+- If you arranged the page yourself, a **Replace this page?** dialog asks first. Widget settings, like the fan a Fan widget watches, stay.
+- A page you have not changed keeps up with the layout. When an update improves the layout, or your printer gains hardware such as a filament system, the page updates itself. Once you move, resize, add or remove a widget on it, the page is yours and stays as you left it.
+- The BigTreeTech K-Touch has only the Balanced layout, and no Layout button.
 
 ## Resetting to Defaults
 
