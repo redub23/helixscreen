@@ -19,8 +19,10 @@
 #include "plugin_status_refresh.h"
 #include "printer_discovery.h"
 #include "printer_plugin_status_state.h"
+#include "printer_state.h"
 #include "signal_macro_names.h"
 #include "sliced_signal_names.h"
+#include "test_helpers/mock_client_subclass.h"
 
 #include <algorithm>
 #include <memory>
@@ -195,9 +197,7 @@ TEST_CASE("alias_block of no names is empty", "[signal_macros]") {
     CHECK(sm::alias_block({"HELIX_START_PRINT"}).empty());
 }
 
-// ============================================================================
 // scan(): which visible names the printer's own config calls
-// ============================================================================
 
 TEST_CASE("scan finds a PRINT_START that calls a visible name", "[signal_macros]") {
     json s = hidden_pack();
@@ -326,9 +326,7 @@ TEST_CASE("scan of malformed settings is empty", "[signal_macros]") {
     CHECK(scan_of(s).callers.empty());
 }
 
-// ============================================================================
 // drift(): what is loaded against what an update would stage
-// ============================================================================
 
 TEST_CASE("drift reads each loaded state", "[signal_macros]") {
     SECTION("the old visible pack") {
@@ -378,9 +376,7 @@ TEST_CASE("names_to_alias forwards all eleven once any visible name is in play",
     }
 }
 
-// ============================================================================
 // What MacroManager stages and reports from the scan
-// ============================================================================
 
 namespace {
 
@@ -451,9 +447,9 @@ TEST_CASE("evaluate_status offers an update when a called name has no definition
 namespace {
 
 /// Runs the real discovery sequence over the mock's handlers.
-class ScanDiscoveryClient : public MoonrakerClientMock {
+class ScanDiscoveryClient : public helix::testing::MockClientSubclass {
   public:
-    using MoonrakerClientMock::MoonrakerClientMock;
+    using MockClientSubclass::MockClientSubclass;
 
     void discover_printer_real() {
         MoonrakerClient::discover_printer([]() {}, [](const std::string&) {});
@@ -464,7 +460,7 @@ class ScanDiscoveryClient : public MoonrakerClientMock {
 
 TEST_CASE("discovery records which signal names the config calls", "[signal_macros][discovery]") {
     LVGLTestFixture fixture;
-    ScanDiscoveryClient client;
+    helix::testing::ShutdownFirst<ScanDiscoveryClient> client;
     client.set_klippy_state(MoonrakerClientMock::KlippyState::READY);
     client.set_config_settings_section("gcode_macro my_start", macro("G28\nHELIX_READY"));
 
@@ -504,9 +500,7 @@ TEST_CASE("the mock plugin reports the signal macro migration and its report", "
     CHECK(lines[0].label != lines[0].name);
 }
 
-// ============================================================================
 // Names a sliced file calls
-// ============================================================================
 
 TEST_CASE("unknown_signal_command reads the signal name Klipper did not know", "[signal_macros]") {
     CHECK(sm::unknown_signal_command("// Unknown command:\"HELIX_READY\"") == "HELIX_READY");
@@ -629,9 +623,7 @@ TEST_CASE("the sliced-file notice points at the update only when it is offered",
     CHECK(plain.find("Update Helper Macros") == std::string::npos);
 }
 
-// ============================================================================
 // What the helper-macros row says about the names
-// ============================================================================
 
 namespace {
 
@@ -740,9 +732,7 @@ TEST_CASE("the macros row's signal line follows the scan and the plugin", "[sign
     status.deinit_subjects();
 }
 
-// ============================================================================
 // Narrowing the forwarders to the names something calls (#2006)
-// ============================================================================
 
 TEST_CASE("announced_alias reads a forwarder line and nothing else", "[signal_macros]") {
     CHECK(sm::announced_alias("// HELIX:ALIAS:HELIX_READY") == "HELIX_READY");
@@ -936,9 +926,7 @@ TEST_CASE("the macro status sees a retired name through the settings", "[signal_
           std::string::npos);
 }
 
-// ---------------------------------------------------------------------------
 // PluginStatusRefresh: the plugin's signal migration report reaching the row
-// ---------------------------------------------------------------------------
 
 namespace {
 

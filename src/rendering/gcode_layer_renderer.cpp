@@ -6,11 +6,14 @@
 #include "gcode_layer_renderer.h"
 
 #include "config.h"
+#include "frame_contain_fit.h"
 #include "gcode_ghost_sampling.h"
 #include "gcode_parser.h"
 #include "gcode_selection_style.h"
 #include "helix_thread.h"
 #include "lv_draw_buf_guard.h"
+#include "lvgl/src/misc/cache/instance/lv_image_cache.h" // not in the lvgl.h umbrella
+#include "lvgl/src/misc/lv_area_private.h"               // lv_area_intersect
 #include "memory_monitor.h"
 #include "memory_utils.h"
 #include "render_theme.h"
@@ -22,6 +25,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -49,6 +53,8 @@ constexpr int kGhostWallBrightPercent = 100;  // solid surfaces = visible washed
 /// Ghost wash factor: % blend of the base/tool color toward white. Kept low so the ghost
 /// keeps its hue (teal stays teal) rather than graying out — just a touch of lift.
 constexpr int kGhostWashPercent = 15;
+// The ghost is drawn translucent over the background, under the solid build.
+constexpr lv_opa_t kGhostOpa = LV_OPA_30;
 
 /// Lerp a single 8-bit channel toward white (255) by pct%.
 inline uint8_t wash_to_white(uint8_t c, int pct) {
@@ -80,9 +86,17 @@ inline bool is_ghost_solid_surface(FeatureType t) {
 /// Default extrusion width when metadata is unavailable (mm)
 constexpr float kDefaultExtrusionWidthMm = 0.4f;
 
-/// Extrusion pixel width clamp range
-constexpr int kMinExtrusionPixelWidth = 1;
-constexpr int kMaxExtrusionPixelWidth = 8;
+/// Floor on the extrusion pixel width. A stroke draws at its exact fractional
+/// width at every scale; the floor keeps a sparse part, a lone wall or a vase,
+/// from fading out on a very small preview. There is no ceiling: a zoomed-in
+/// line is as wide as the plastic, and the rasterizer walks only on-canvas
+/// pixels, so width does not buy cost the screen cannot show.
+constexpr float kMinExtrusionPixelWidth = 0.25f;
+
+/// Widest ghost stroke. The ghost draws aliased, one offset line per pixel of
+/// width on its background thread with no canvas clip, so its cost grows with
+/// width; past this a zoomed-in ghost reads no better.
+constexpr int kMaxGhostLineWidthPx = 8;
 
 } // namespace
 
@@ -550,8 +564,10 @@ void GCodeLayerRenderer::destroy_cache() {
         helix::safe_draw_buf_destroy(cache_buf_, "cache_buf");
         // Offsets into a buffer that no longer exists.
         ssao_undo_.clear();
+        note_pixels_changed();
     }
     cached_up_to_layer_ = -1;
+    partial_layer_ = {};
     cached_width_ = 0;
     cached_height_ = 0;
 }
@@ -559,11 +575,13 @@ void GCodeLayerRenderer::destroy_cache() {
 void GCodeLayerRenderer::invalidate_solid_cache() {
     if (cache_buf_) {
         lv_draw_buf_clear(cache_buf_, nullptr);
+        note_pixels_changed();
     }
     // The pixels the undo log describes are gone, so there is nothing to put
     // back. Replaying here would paint the old shading onto a cleared canvas.
     ssao_undo_.clear();
     cached_up_to_layer_ = -1;
+    partial_layer_ = {};
     ssao_cache_valid_ = false;
     selection_rim_stamped_ = false;
     exclusion_hatch_stamped_ = false;
@@ -753,6 +771,7 @@ void GCodeLayerRenderer::restore_ssao_shading() {
         for (const auto& e : ssao_undo_) {
             px[e.offset_px] = e.original;
         }
+        note_pixels_changed();
     }
     ssao_undo_.clear();
     ssao_cache_valid_ = false;
@@ -790,6 +809,10 @@ void GCodeLayerRenderer::apply_ssao() {
     // pixel it has already rewritten still answers every later neighbour test
     // identically, so no second buffer is needed.
     constexpr float kOutlineDarken = 0.3f; // Outline brightness (0=black, 1=original)
+    // A neighbor under half covered counts as outside. An antialiased stroke's
+    // edge is a fringe of partly covered pixels, and darkening only the
+    // outermost of those leaves an outline too faint to see.
+    constexpr uint32_t kOutsideBelowAlpha = 128;
 
     size_t filled_px = 0; // pixels with any coverage at all
 
@@ -814,10 +837,11 @@ void GCodeLayerRenderer::apply_ssao() {
             if (alpha > 0) {
                 ++filled_px;
                 // Filled pixel: check if it's on the silhouette edge
-                // (has at least one empty neighbor in 4-connected)
-                const bool on_edge = ((px[offset - stride_px] >> 24) == 0) ||
-                                     ((px[offset + stride_px] >> 24) == 0) ||
-                                     ((px[offset - 1] >> 24) == 0) || ((px[offset + 1] >> 24) == 0);
+                // (has at least one outside neighbor in 4-connected)
+                const bool on_edge = ((px[offset - stride_px] >> 24) < kOutsideBelowAlpha) ||
+                                     ((px[offset + stride_px] >> 24) < kOutsideBelowAlpha) ||
+                                     ((px[offset - 1] >> 24) < kOutsideBelowAlpha) ||
+                                     ((px[offset + 1] >> 24) < kOutsideBelowAlpha);
 
                 if (on_edge) {
                     ssao_undo_.push_back(SsaoUndoEntry{offset, pixel});
@@ -838,6 +862,9 @@ void GCodeLayerRenderer::apply_ssao() {
                   elapsed, w, h, ssao_undo_.size(), filled_px,
                   (ssao_undo_.size() * sizeof(SsaoUndoEntry) + 1023) / 1024);
 
+    if (!ssao_undo_.empty()) {
+        note_pixels_changed();
+    }
     ssao_cache_valid_ = true;
 }
 
@@ -862,6 +889,7 @@ void GCodeLayerRenderer::ensure_cache(int width, int height) {
         cached_width_ = width;
         cached_height_ = height;
         cached_up_to_layer_ = -1;
+        note_pixels_changed();
 
         spdlog::debug("[GCodeLayerRenderer] Created cache buffer: {}x{}", width, height);
         helix::MemoryMonitor::log_now("gcode_cache_buffer_created");
@@ -873,7 +901,13 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     if (!cache_buf_)
         return from_layer - 1;
 
-    if (from_layer == 0) {
+    // Only the layer after the cached ones can be part-drawn; resuming any
+    // other would skip segments that were never drawn.
+    if (partial_layer_.layer != from_layer) {
+        partial_layer_ = {};
+    }
+
+    if (from_layer == 0 && partial_layer_.layer != 0) {
         cache_build_start_ms_ = lv_tick_get();
         cache_build_reported_ = false;
     }
@@ -895,6 +929,7 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     int layer_count = get_layer_count();
     size_t segments_rendered = 0;
     int last_rendered = from_layer - 1;
+    bool stopped_mid_layer = false;
     const auto batch_deadline = batch_clock_() + std::chrono::milliseconds(kSolidBatchBudgetMs);
 
     // Breadcrumb the streaming render range. A SIGBUS has been seen here when
@@ -907,7 +942,7 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     // flooding the ring.
     crash_handler::breadcrumb::note("gcode", "render_cache", static_cast<long>(to_layer));
 
-    int line_width = get_extrusion_pixel_width();
+    const float line_width = get_extrusion_pixel_width();
 
     const bool crease_on = crease_shading_.load(std::memory_order_relaxed) &&
                            depth_shading_.load(std::memory_order_relaxed) &&
@@ -916,9 +951,9 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
     const float crease_spacing = crease::sample_spacing_mm(scale_);
 
     for (int layer_idx = from_layer; layer_idx <= to_layer; ++layer_idx) {
-        // The first layer always renders (the deadline is ahead of it), so a
-        // batch makes progress however expensive a single layer is; after
+        // The first layer always starts (the deadline is ahead of it); after
         // that, yield the remainder to the next frame once the budget is spent.
+        // The segment loop below applies the same box inside a layer.
         if (layer_idx > from_layer && batch_clock_() >= batch_deadline) {
             spdlog::debug("[GCodeLayerRenderer] Batch budget hit after layer {}", last_rendered);
             break;
@@ -927,6 +962,7 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
         if (layer_idx < 0 || layer_idx >= layer_count) {
             // Out-of-range slot — treat as rendered so the caller advances.
             // (Bounds-clamped target_layer normally prevents this.)
+            partial_layer_ = {};
             last_rendered = layer_idx;
             continue;
         }
@@ -981,8 +1017,17 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
                     layer_idx, unreadable_retries_, kMaxUnreadableRetries);
                 break;
             }
-            spdlog::warn("[GCodeLayerRenderer] Layer {} unreadable after {} retries, skipping it",
-                         layer_idx, kMaxUnreadableRetries);
+            if (partial_layer_.layer == layer_idx) {
+                // The segments already drawn stay; the rest of the layer is lost.
+                spdlog::warn("[GCodeLayerRenderer] Layer {} unreadable after {} retries, "
+                             "skipping it with {} segments already drawn",
+                             layer_idx, kMaxUnreadableRetries, partial_layer_.next_segment);
+            } else {
+                spdlog::warn("[GCodeLayerRenderer] Layer {} unreadable after {} retries, "
+                             "skipping it",
+                             layer_idx, kMaxUnreadableRetries);
+            }
+            partial_layer_ = {};
             last_rendered = layer_idx;
             continue;
         }
@@ -998,7 +1043,30 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
             }
         }
 
-        for (const auto& seg : *segments) {
+        const bool resuming = partial_layer_.layer == layer_idx;
+        const size_t first_segment = resuming ? partial_layer_.next_segment : 0;
+        if (resuming) {
+            // Fresh neighbour pointers from prepare_crease_layer(), the walk
+            // state from where the last batch stopped.
+            crease_cursor.spacer = partial_layer_.crease_spacer;
+            crease_cursor.factor = partial_layer_.crease_factor;
+        }
+
+        for (size_t seg_idx = first_segment; seg_idx < segments->size(); ++seg_idx) {
+            // A dense layer can cost more than the whole budget, so the box
+            // also applies inside a layer. At least kSegmentsPerClockCheck
+            // segments draw before the first check, so every batch advances.
+            if (seg_idx > first_segment &&
+                (seg_idx - first_segment) % kSegmentsPerClockCheck == 0 &&
+                batch_clock_() >= batch_deadline) {
+                partial_layer_.layer = layer_idx;
+                partial_layer_.next_segment = seg_idx;
+                partial_layer_.crease_spacer = crease_cursor.spacer;
+                partial_layer_.crease_factor = crease_cursor.factor;
+                stopped_mid_layer = true;
+                break;
+            }
+            const ToolpathSegment& seg = (*segments)[seg_idx];
             if (!should_render_segment(seg))
                 continue;
 
@@ -1006,10 +1074,33 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
             if (!seg.is_extrusion)
                 continue;
 
-            glm::ivec2 p1 = world_to_screen_raw(transform, seg.start.x, seg.start.y, seg.start.z);
-            glm::ivec2 p2 = world_to_screen_raw(transform, seg.end.x, seg.end.y, seg.end.z);
+            const glm::vec2 f1 =
+                helix::gcode::project_continuous(transform, seg.start.x, seg.start.y, seg.start.z);
+            const glm::vec2 f2 =
+                helix::gcode::project_continuous(transform, seg.end.x, seg.end.y, seg.end.z);
+            if (f1 == f2)
+                continue;
+            // Whole-pixel positions, as the shading below has always measured them.
+            const glm::ivec2 p1(static_cast<int>(f1.x), static_cast<int>(f1.y));
+            const glm::ivec2 p2(static_cast<int>(f2.x), static_cast<int>(f2.y));
 
-            if (p1.x == p2.x && p1.y == p2.y)
+            // Selection and exclusion, classified on the interned index — no
+            // per-segment string allocation on this hot path. A selected object
+            // draws in its own color at its own width, exactly like an
+            // unselected one, and carries kSelectedAlpha in the alpha byte. The
+            // rim scan after the cache completes turns that tag into the white
+            // silhouette; nothing here paints white.
+            const SelectionFlags sel = selection_.classify(seg.object_name_index);
+            const auto style = selection::resolve(sel.excluded, sel.highlighted, seg.is_extrusion);
+
+            // A tagged segment must not be antialiased: blend_coverage writes
+            // coverage into alpha, which would strip the tag from precisely the
+            // edge pixels the rim and the hatch are derived from.
+            const bool aa = antialias_enabled_.load(std::memory_order_relaxed) && !style.tagged;
+            // An aliased stroke truncates its endpoints, so a sub-pixel segment
+            // would land as a whole-pixel dot; an antialiased one covers only
+            // the area it spans.
+            if (!aa && p1 == p2)
                 continue;
 
             // Per-segment tool color (or fallback to single extrusion color)
@@ -1064,34 +1155,25 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
                     is_outer_wall(seg.feature_type)
                         ? outer_wall_rim(seg.end.x - seg.start.x, seg.end.y - seg.start.y)
                         : 0.0f;
-                r = apply_shading(r, brightness, rim);
-                g = apply_shading(g, brightness, rim);
-                b = apply_shading(b, brightness, rim);
+                apply_shading(r, g, b, brightness, rim);
             }
 
-            // Selection and exclusion, classified on the interned index — no
-            // per-segment string allocation on this hot path. A selected object
-            // draws in its own color at its own width, exactly like an
-            // unselected one, and carries kSelectedAlpha in the alpha byte. The
-            // rim scan after the cache completes turns that tag into the white
-            // silhouette; nothing here paints white.
-            const SelectionFlags sel = selection_.classify(seg.object_name_index);
-            const auto style = selection::resolve(sel.excluded, sel.highlighted, seg.is_extrusion);
             uint32_t rgb = (r << 16) | (g << 8) | b;
             if (style.grey) {
                 rgb = selection::excluded_grey(rgb);
             }
             const uint32_t color = (static_cast<uint32_t>(style.opa) << 24) | rgb;
-
-            // A tagged segment must not be antialiased: blend_coverage writes
-            // coverage into alpha, which would strip the tag from precisely the
-            // edge pixels the rim and the hatch are derived from.
-            const bool aa = antialias_enabled_.load(std::memory_order_relaxed) && !style.tagged;
-            helix::gcode::thick_line(cache_target(), p1.x, p1.y, p2.x, p2.y, color, line_width,
+            helix::gcode::thick_line(cache_target(), f1.x, f1.y, f2.x, f2.y, color, line_width,
                                      aa ? helix::gcode::Aa::On : helix::gcode::Aa::Off);
             ++segments_rendered;
         }
 
+        if (stopped_mid_layer) {
+            spdlog::debug("[GCodeLayerRenderer] Batch budget hit in layer {} at segment {}/{}",
+                          layer_idx, partial_layer_.next_segment, segments->size());
+            break;
+        }
+        partial_layer_ = {};
         last_rendered = layer_idx;
     }
 
@@ -1100,6 +1182,9 @@ int GCodeLayerRenderer::render_layers_to_cache(int from_layer, int to_layer) {
                   from_layer, to_layer, segments_rendered, cached_width_, cached_height_,
                   cache_buf_ ? cache_buf_->header.stride : 0);
 
+    if (last_rendered >= from_layer || segments_rendered > 0) {
+        note_pixels_changed();
+    }
     // Cache content changed, so the shading is stale. apply_ssao() restores
     // before it re-scans, so simply marking it invalid is enough here.
     ssao_cache_valid_ = false;
@@ -1126,6 +1211,9 @@ void GCodeLayerRenderer::blit_cache(lv_layer_t* target) {
 // Ghost Cache (faded preview of all layers)
 
 void GCodeLayerRenderer::destroy_ghost_cache() {
+    if (ghost_buf_) {
+        note_pixels_changed();
+    }
     // ghost_buf_ feeds dsc.src in blit_ghost_cache() — same parallel-render
     // UAF pattern as cache_buf_ (#929). Its pixels are ghost_raw_buffer_, which
     // the next build draws into, so no draw unit may still be reading them.
@@ -1148,7 +1236,7 @@ void GCodeLayerRenderer::blit_ghost_cache(lv_layer_t* target) {
     lv_draw_image_dsc_t dsc;
     lv_draw_image_dsc_init(&dsc);
     dsc.src = ghost_buf_;
-    dsc.opa = LV_OPA_30; // translucent ghost overlay (see-through)
+    dsc.opa = kGhostOpa;
 
     lv_area_t coords = {widget_offset_x_, widget_offset_y_,
                         widget_offset_x_ + ghost_cached_width_ - 1,
@@ -1157,36 +1245,42 @@ void GCodeLayerRenderer::blit_ghost_cache(lv_layer_t* target) {
     lv_draw_image(target, &dsc, &coords);
 }
 
-void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area) {
+bool GCodeLayerRenderer::advance_cache() {
+    const uint32_t start_time = lv_tick_get();
+    bool built = false;
+    const bool changed = advance_cache_step(built);
+    // Called on its own, the advance is the whole frame's cost.
+    if (built) {
+        last_frame_render_ms_ = lv_tick_get() - start_time;
+        adapt_layers_per_frame();
+    }
+    return changed;
+}
+
+bool GCodeLayerRenderer::advance_cache_step(bool& built) {
+    built = false;
     int layer_count = get_layer_count();
     if (layer_count == 0) {
-        spdlog::debug("[GCodeLayerRenderer] render(): no gcode data");
-        return;
+        spdlog::debug("[GCodeLayerRenderer] advance_cache(): no gcode data");
+        return false;
     }
 
     if (current_layer_ < 0 || current_layer_ >= layer_count) {
-        spdlog::debug("[GCodeLayerRenderer] render(): layer out of range ({} / {})", current_layer_,
-                      layer_count);
-        return;
+        spdlog::debug("[GCodeLayerRenderer] advance_cache(): layer out of range ({} / {})",
+                      current_layer_, layer_count);
+        return false;
     }
 
-    uint32_t start_time = lv_tick_get();
+    const uint32_t version_before = frame_version_;
 
     // Selection classification runs off an index map snapshotted from the data
     // source's name table; refresh it before anything classifies, and before the
     // background ghost worker is handed its copy below.
     refresh_selection_index_map();
 
-    if (widget_area) {
-        widget_offset_x_ = widget_area->x1;
-        widget_offset_y_ = widget_area->y1;
-    }
-
     if (!bounds_valid_) {
         auto_fit();
     }
-
-    size_t segments_rendered = 0;
 
     int target_layer = std::min(current_layer_, layer_count - 1);
 
@@ -1212,13 +1306,8 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
     // WARM-UP FRAMES: Skip heavy rendering to let panel layout complete
     if (warmup_frames_remaining_ > 0) {
         warmup_frames_remaining_--;
-        // Just blit ghost cache (if available) and return - no heavy caching yet
-        if (ghost_enabled && ghost_buf_) {
-            blit_ghost_cache(layer);
-        }
-        // Request another frame to continue after warmup
         last_frame_render_ms_ = 1; // Minimal time so adaptation doesn't spike
-        return;
+        return frame_version_ != version_before;
     }
 
     // SOLID CACHE: Progressive rendering up to current print layer
@@ -1244,13 +1333,15 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
             cached_up_to_layer_ = render_layers_to_cache(from_layer, to_layer);
 
             // If we haven't caught up yet, caller should check needs_more_frames()
-            // and invalidate the widget to trigger another frame
+            // and advance again
             if (cached_up_to_layer_ < target_layer) {
                 spdlog::trace(
                     "[GCodeLayerRenderer] Progressive: rendered to layer {}/{}, more needed",
                     cached_up_to_layer_, target_layer);
             }
-        } else if (target_layer < cached_up_to_layer_) {
+        } else if (target_layer < cached_up_to_layer_ ||
+                   (target_layer == cached_up_to_layer_ && partial_layer_.layer >= 0)) {
+            // A part-drawn layer above the target counts as cache past it.
             // Going backwards - need to re-render from scratch (progressively).
             // Same reset as the forward branch above, and it has to be the
             // same one: the rim and the SSAO shading are baked into these
@@ -1262,13 +1353,8 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
             cached_up_to_layer_ = render_layers_to_cache(0, to_layer);
             // Caller checks needs_more_frames() for continuation
         }
-        // else: same layer, just blit cached image
+        // else: same layer, nothing to add
 
-        // SELECTION RIM: derive the white silhouette from the alpha tag.
-        //
-        // Only on a complete cache — a rim over a half-built stack would
-        // trace the top of whatever has been drawn so far. Runs once per
-        // build, and only while something is selected.
         if (!cache_build_reported_ && cached_up_to_layer_ >= target_layer &&
             cache_build_start_ms_ != 0) {
             cache_build_reported_ = true;
@@ -1290,8 +1376,14 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
                                                  helix::gcode::RowOrder::TopDown);
             exclusion_hatch_stamped_ = true;
             ssao_cache_valid_ = false;
+            note_pixels_changed();
         }
 
+        // SELECTION RIM: derive the white silhouette from the alpha tag.
+        //
+        // Only on a complete cache — a rim over a half-built stack would
+        // trace the top of whatever has been drawn so far. Runs once per
+        // build, and only while something is selected.
         if (selection_.any_highlighted() && !selection_rim_stamped_ &&
             cached_up_to_layer_ >= target_layer) {
             const int rim = selection::outline_width_px(cached_width_);
@@ -1299,11 +1391,7 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
                                                helix::gcode::ChannelOrder::Bgra);
             selection_rim_stamped_ = true;
             ssao_cache_valid_ = false;
-        }
-
-        // BLIT: Ghost first (underneath), then solid on top
-        if (ghost_enabled && ghost_buf_) {
-            blit_ghost_cache(layer);
+            note_pixels_changed();
         }
 
         // Apply SSAO post-processing when enabled and cache is fully built.
@@ -1320,26 +1408,141 @@ void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area)
                                           [](const CreaseSlot& c) { return c.layer >= 0; })) {
             reset_crease_grids();
         }
-        blit_cache(layer);
-        segments_rendered = last_segment_count_;
     }
+
+    built = true;
+
+    const bool changed = frame_version_ != version_before;
+    if (changed) {
+        // An image source with changed pixels must not be served from a decoded copy.
+        if (cache_buf_) {
+            lv_image_cache_drop(cache_buf_);
+        }
+        if (ghost_buf_) {
+            lv_image_cache_drop(ghost_buf_);
+        }
+    }
+    return changed;
+}
+
+void GCodeLayerRenderer::render(lv_layer_t* layer, const lv_area_t* widget_area) {
+    if (widget_area) {
+        widget_offset_x_ = widget_area->x1;
+        widget_offset_y_ = widget_area->y1;
+    }
+
+    const uint32_t start_time = lv_tick_get();
+    const bool warming_up = warmup_frames_remaining_ > 0;
+    bool built = false;
+    advance_cache_step(built);
+
+    const int layer_count = get_layer_count();
+    if (layer_count == 0 || current_layer_ < 0 || current_layer_ >= layer_count) {
+        return;
+    }
+
+    // BLIT: Ghost first (underneath), then solid on top. A warm-up frame shows
+    // only the ghost: the solid cache has not started.
+    const bool ghost_enabled = ghost_mode_enabled_.load(std::memory_order_relaxed);
+    if (ghost_enabled && ghost_buf_) {
+        blit_ghost_cache(layer);
+    }
+    if (warming_up) {
+        return;
+    }
+    blit_cache(layer);
 
     render_selection_brackets(layer);
 
     last_render_time_ms_ = lv_tick_get() - start_time;
-    last_frame_render_ms_ = last_render_time_ms_;
-    last_segment_count_ = segments_rendered;
-
-    // Adapt layers_per_frame for next frame (if in adaptive mode)
-    if (config_layers_per_frame_ == 0) {
+    // The batch size adapts to the whole frame, blits included: on a board
+    // with software blits they are most of it.
+    if (built) {
+        last_frame_render_ms_ = last_render_time_ms_;
         adapt_layers_per_frame();
     }
-
     if (current_layer_ != last_rendered_layer_ || last_render_time_ms_ > 50) {
         spdlog::trace("[GCodeLayerRenderer] Layer {}: {}ms (cached_up_to={}, lpf={})",
                       current_layer_, last_render_time_ms_, cached_up_to_layer_, layers_per_frame_);
         last_rendered_layer_ = current_layer_;
     }
+}
+
+lv_area_t GCodeLayerRenderer::model_frame_area() const {
+    const int32_t src_w = cache_buf_ ? cached_width_ : ghost_cached_width_;
+    const int32_t src_h = cache_buf_ ? cached_height_ : ghost_cached_height_;
+    const lv_area_t whole = {0, 0, std::max<int32_t>(0, src_w - 1),
+                             std::max<int32_t>(0, src_h - 1)};
+    if (!bounds_valid_ || src_w <= 0 || src_h <= 0) {
+        return whole;
+    }
+    if (model_area_valid_ && model_area_version_ == frame_version_) {
+        return model_area_;
+    }
+    // The corners of the box auto_fit() framed, through the projection the
+    // cache was drawn with.
+    const AABB box{glm::vec3(bounds_min_x_, bounds_min_y_, bounds_min_z_),
+                   glm::vec3(bounds_max_x_, bounds_max_y_, bounds_max_z_)};
+    const TransformParams transform = capture_transform_params();
+    lv_area_t area = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+    for (const glm::vec3& corner : box.corners()) {
+        const glm::ivec2 p = world_to_screen_raw(transform, corner.x, corner.y, corner.z);
+        area.x1 = std::min(area.x1, p.x);
+        area.y1 = std::min(area.y1, p.y);
+        area.x2 = std::max(area.x2, p.x);
+        area.y2 = std::max(area.y2, p.y);
+    }
+    if (!lv_area_intersect(&area, &area, &whole)) {
+        area = whole;
+    }
+    model_area_ = area;
+    model_area_version_ = frame_version_;
+    model_area_valid_ = true;
+    return area;
+}
+
+bool GCodeLayerRenderer::draw_frame_scaled(lv_layer_t* layer, const lv_area_t& dest) const {
+    const bool solid_ready = cache_buf_ && cached_up_to_layer_ >= 0;
+    const bool ghost_ready = ghost_buf_ && ghost_mode_enabled_.load(std::memory_order_relaxed) &&
+                             (!cache_buf_ || (ghost_cached_width_ == cached_width_ &&
+                                              ghost_cached_height_ == cached_height_));
+    if (!layer || (!solid_ready && !ghost_ready)) {
+        return false;
+    }
+    const int32_t src_w = solid_ready ? cached_width_ : ghost_cached_width_;
+    const int32_t src_h = solid_ready ? cached_height_ : ghost_cached_height_;
+    const ContainPlacement place = contain_fit_crop(model_frame_area(), src_w, src_h, dest);
+    if (!place.valid) {
+        return false;
+    }
+    const int32_t scale = place.scale;
+    const lv_area_t& coords = place.coords;
+
+    lv_area_t clip;
+    if (!lv_area_intersect(&clip, &layer->_clip_area, &dest)) {
+        return true;
+    }
+    const lv_area_t saved_clip = layer->_clip_area;
+    layer->_clip_area = clip;
+    auto blit = [&](const lv_draw_buf_t* buf, lv_opa_t opa) {
+        lv_draw_image_dsc_t dsc;
+        lv_draw_image_dsc_init(&dsc);
+        dsc.src = buf;
+        dsc.opa = opa;
+        dsc.scale_x = scale;
+        dsc.scale_y = scale;
+        dsc.pivot.x = 0;
+        dsc.pivot.y = 0;
+        lv_draw_image(layer, &dsc, &coords);
+    };
+    if (ghost_ready) {
+        blit(ghost_buf_, kGhostOpa);
+    }
+    if (solid_ready) {
+        blit(cache_buf_, LV_OPA_COVER);
+    }
+    layer->_clip_area = saved_clip;
+    return true;
 }
 
 bool GCodeLayerRenderer::needs_more_frames() const {
@@ -1350,7 +1553,8 @@ bool GCodeLayerRenderer::needs_more_frames() const {
 
     int target_layer = std::min(current_layer_, layer_count - 1);
 
-    if (cached_up_to_layer_ < target_layer) {
+    // A part-drawn layer above the target has to be cleared away.
+    if (cached_up_to_layer_ < target_layer || partial_layer_.layer > target_layer) {
         return true;
     }
 
@@ -1711,7 +1915,8 @@ GCodeLayerRenderer::GhostSnapshot GCodeLayerRenderer::capture_ghost_snapshot() c
     snap.show_extrusions = show_extrusions_.load(std::memory_order_relaxed);
     snap.show_supports = show_supports_.load(std::memory_order_relaxed);
 
-    snap.line_width = get_extrusion_pixel_width();
+    snap.line_width = std::min(helix::gcode::whole_pixel_width(get_extrusion_pixel_width()),
+                               kMaxGhostLineWidthPx);
     snap.layer_count = get_layer_count();
     if (streaming_controller_) {
         snap.samples_per_z_row =
@@ -2173,6 +2378,7 @@ void GCodeLayerRenderer::publish_ghost_build() {
     ghost_cached_width_ = ghost_raw_width_;
     ghost_cached_height_ = ghost_raw_height_;
     ghost_cache_valid_ = true;
+    note_pixels_changed();
 
     spdlog::debug("[GCodeLayerRenderer] Published ghost ({}x{})", ghost_cached_width_,
                   ghost_cached_height_);
@@ -2191,7 +2397,7 @@ helix::gcode::RasterTarget GCodeLayerRenderer::ghost_target() const {
     return {ghost_raw_buffer_.get(), ghost_raw_stride_, ghost_raw_width_, ghost_raw_height_};
 }
 
-int GCodeLayerRenderer::get_extrusion_pixel_width() const {
+float GCodeLayerRenderer::get_extrusion_pixel_width() const {
     float width_mm = kDefaultExtrusionWidthMm;
 
     if (gcode_) {
@@ -2204,8 +2410,8 @@ int GCodeLayerRenderer::get_extrusion_pixel_width() const {
     }
     // Streaming mode: no metadata available, use default 0.4mm
 
-    int pixel_width = static_cast<int>(std::round(width_mm * scale_));
-    const int clamped = std::clamp(pixel_width, kMinExtrusionPixelWidth, kMaxExtrusionPixelWidth);
+    const float pixel_width = width_mm * scale_;
+    const float clamped = std::max(pixel_width, kMinExtrusionPixelWidth);
     spdlog::trace("[GCodeLayerRenderer] extrusion width: {}mm * scale {} = {}px (clamped {})",
                   width_mm, scale_, pixel_width, clamped);
     return clamped;

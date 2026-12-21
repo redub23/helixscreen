@@ -194,7 +194,6 @@ TEST_CASE("KeypadInput digit limit transitions", "[keypad]") {
     }
 }
 
-// ============================================================================
 // Configurable digit caps
 //
 // The 3-digit default is temperature-shaped (nozzle tops out at 350C). Machine
@@ -202,7 +201,6 @@ TEST_CASE("KeypadInput digit limit transitions", "[keypad]") {
 // (retract length 6.0mm), so the cap is derived from the configured maximum
 // rather than hard-coded. The defaults above must keep behaving exactly as
 // they did -- every existing case in this file exercises them.
-// ============================================================================
 
 TEST_CASE("keypad_int_digits_for derives the cap from the range maximum", "[keypad]") {
     using helix::ui::keypad_int_digits_for;
@@ -491,4 +489,29 @@ TEST_CASE("KeypadInput types a whole value key by key", "[keypad]") {
     kp.allow_sign = true;
     CHECK(kp.type("-3"));
     CHECK(kp.value() == -3.0f);
+}
+
+TEST_CASE("KeypadInput showing the current value until a key is typed", "[keypad]") {
+    KeypadInput input;
+    input.max_int_digits = 5;
+    input.show_current("750");
+    REQUIRE(std::string(input.text()) == "750");
+    CHECK(input.value() == 750.0f);
+
+    SECTION("a digit replaces it") {
+        input.append_digit(5);
+        CHECK(std::string(input.text()) == "5");
+        input.append_digit(0);
+        CHECK(std::string(input.text()) == "50");
+    }
+    SECTION("a point replaces it") {
+        input.append_dot();
+        CHECK(std::string(input.text()) == ".");
+    }
+    SECTION("backspace edits it") {
+        input.backspace();
+        CHECK(std::string(input.text()) == "75");
+        input.append_digit(1);
+        CHECK(std::string(input.text()) == "751");
+    }
 }

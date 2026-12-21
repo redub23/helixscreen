@@ -26,6 +26,9 @@
          dim to ams_draw::kGhostOpa (76), the strength a lane's spool ghosts to. -->
     <style name="ghosted" text_opa="76"/>
     <style name="ghosted_graphic" opa="76"/>
+    <!-- A filament swatch for a bay with no spool and nothing remembered: no fill,
+         only a faint outline, so "nothing here" reads apart from a ghosted spool. -->
+    <style name="swatch_empty" bg_opa="0" border_width="2" border_color="#text_muted" border_opa="60"/>
     <!-- A filament unit that is offline or absent. -->
     <style name="unit_offline" opa="128"/>
     <!-- A filament slot picker row, at rest and as the current answer. The
@@ -89,7 +92,7 @@
     <style name="text_tone_warning" text_color="#warning"/>
     <style name="text_tone_info" text_color="#info"/>
 
-    <!-- A printer connection dot: connected, connecting or reconnecting, down. -->
+    <!-- A printer status dot: connected or working, connecting or held up, down or failed. -->
     <style name="connection_dot_up" bg_color="#success"/>
     <style name="connection_dot_trying" bg_color="#warning"/>
     <style name="connection_dot_down" bg_color="#danger"/>

@@ -27,7 +27,9 @@
 #include "moonraker_api.h"
 #include "moonraker_client_mock.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "recovery_modal_presenter.h"
 #include "safety_settings_manager.h"
 #include "theme_manager.h"
@@ -217,13 +219,11 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     }
 }
 
-// ============================================================================
 // Cold-nozzle gate on filament-moving recovery actions
 //
 // A recovery tapped into a cold nozzle fails the same way the operation that
 // raised the error did: three things can zero the heater between the fault and
 // the tap (post-op cooldown, TURN_OFF_HEATERS on print ERROR, idle_timeout).
-// ============================================================================
 
 TEST_CASE_METHOD(RecoveryPreheatFixture,
                  "A needs_hot_nozzle recovery preheats instead of firing into a cold nozzle",
@@ -356,9 +356,7 @@ TEST_CASE_METHOD(RecoveryPreheatFixture, "A second tap replaces the pending reco
     CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
 }
 
-// ============================================================================
 // Recovery actions that ask before sending
-// ============================================================================
 
 namespace {
 
@@ -445,6 +443,13 @@ lv_color_t style_bg(StyleRole role) {
     return v.color;
 }
 
+/// Whether @p btn is filled with the theme colour @p token. A dialog's confirm
+/// is filled with its accent under every button_style.
+bool filled_with(lv_obj_t* btn, const char* token) {
+    return lv_color_eq(lv_obj_get_style_bg_color(btn, LV_PART_MAIN),
+                       theme_manager_get_color(token));
+}
+
 } // namespace
 
 TEST_CASE_METHOD(RecoveryPreheatFixture,
@@ -461,8 +466,7 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     REQUIRE(dialog != nullptr);
     lv_obj_t* btn = lv_obj_find_by_name(dialog, "btn_primary");
     REQUIRE(btn != nullptr);
-    CHECK(lv_color_eq(lv_obj_get_style_bg_color(btn, LV_PART_MAIN),
-                      style_bg(StyleRole::ButtonDanger)));
+    CHECK(filled_with(btn, "danger"));
     helix::test::answer_top_modal("btn_secondary");
     process_lvgl(20);
 
@@ -472,15 +476,12 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     REQUIRE(dialog != nullptr);
     btn = lv_obj_find_by_name(dialog, "btn_primary");
     REQUIRE(btn != nullptr);
-    CHECK(lv_color_eq(lv_obj_get_style_bg_color(btn, LV_PART_MAIN),
-                      style_bg(StyleRole::ButtonPrimary)));
+    CHECK(filled_with(btn, "primary"));
     helix::test::answer_top_modal("btn_secondary");
     process_lvgl(20);
 }
 
-// ============================================================================
 // The fault renders as the standard dialog with a modal_button_row
-// ============================================================================
 
 namespace {
 
@@ -540,7 +541,7 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     CHECK(shown(recover));
     CHECK_FALSE(shown(fault_button("btn_quaternary")));
 
-    CHECK(painted(resume, StyleRole::ButtonPrimary));
+    CHECK(filled_with(resume, "primary"));
     CHECK(painted(unload, StyleRole::ButtonSecondary));
     CHECK(painted(recover, StyleRole::ButtonDanger));
 

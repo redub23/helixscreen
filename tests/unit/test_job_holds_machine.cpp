@@ -20,6 +20,8 @@
 #include "../test_helpers/sample_checks.h"
 #include "core/update_queue.h"
 #include "print_lifecycle_state.h"
+#include "print_start_phase.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include "../catch_amalgamated.hpp"
@@ -28,9 +30,7 @@
 using json = nlohmann::json;
 using namespace helix;
 
-// ============================================================================
 // The pure predicate
-// ============================================================================
 
 TEST_CASE("job_holds_machine: true for every state in which a job owns the toolhead",
           "[core][print_state][job_holds_machine]") {
@@ -47,9 +47,7 @@ TEST_CASE("job_holds_machine: false when no job owns the toolhead",
     REQUIRE_FALSE(job_holds_machine(PrintState::Error));
 }
 
-// ============================================================================
 // The published subject
-// ============================================================================
 
 namespace {
 
@@ -181,7 +179,6 @@ TEST_CASE_METHOD(JobHoldsMachineFixture, "job_holds_machine subject: 0 for every
     }
 }
 
-// ============================================================================
 // The XML seam
 //
 // Two ways the binding fails silently:
@@ -190,7 +187,6 @@ TEST_CASE_METHOD(JobHoldsMachineFixture, "job_holds_machine subject: 0 for every
 //      control stays enabled and nothing crashes.
 //   2. A sweep "finishes the job" by putting the bindings on print_active,
 //      reopening the hole that job_holds_machine closes.
-// ============================================================================
 #include "../test_fixtures.h"
 
 #include <fstream>
@@ -232,14 +228,12 @@ TEST_CASE_METHOD(XMLTestFixture, "the bypass tile is disabled during a host-side
     REQUIRE_FALSE(lv_obj_has_state(tile, LV_STATE_DISABLED));
 }
 
-// ============================================================================
 // The guard arrives by construction
 //
 // The moves_machine attribute is what makes "did anyone forget one" answerable:
 // the engine installs the machine_motion_blocked -> disabled binding for the
 // element itself, so a machine-moving control is guarded the moment its XML
 // says it moves the machine. This test pins that construction, not a spelling.
-// ============================================================================
 
 TEST_CASE_METHOD(XMLTestFixture, "moves_machine installs the toolhead guard by construction",
                  "[ui][xml][job_holds_machine]") {
@@ -270,9 +264,17 @@ TEST_CASE_METHOD(XMLTestFixture, "moves_machine installs the toolhead guard by c
     REQUIRE(lv_obj_has_state(control, LV_STATE_DISABLED));
     state().print_state().set_spool_latch(false);
     REQUIRE_FALSE(lv_obj_has_state(control, LV_STATE_DISABLED));
+
+    // So does a firmware routine that moves the machine by itself; one a
+    // screen steps through holds nothing.
+    state().print_state().set_firmware_activity("Calibrating input shaper", true);
+    REQUIRE(lv_obj_has_state(control, LV_STATE_DISABLED));
+    state().print_state().set_firmware_activity("Adjusting bed screws", false);
+    REQUIRE_FALSE(lv_obj_has_state(control, LV_STATE_DISABLED));
+    state().print_state().set_firmware_activity(nullptr, false);
+    REQUIRE_FALSE(lv_obj_has_state(control, LV_STATE_DISABLED));
 }
 
-// ============================================================================
 // The census
 //
 // The gate walks every .xml under ui_xml/ and asks one question per file: does
@@ -285,7 +287,6 @@ TEST_CASE_METHOD(XMLTestFixture, "moves_machine installs the toolhead guard by c
 // classification a human wrote. It cannot read a callback and work out that the
 // button homes the toolhead, so a control that needs a guard and sits in a file
 // already classified as guarded still passes (prestonbrown/helixscreen#1518).
-// ============================================================================
 
 #include <algorithm>
 #include <filesystem>
@@ -362,6 +363,7 @@ constexpr GuardedFile kGuardedFiles[] = {
     {"ui_xml/cfs_chute_calibration_overlay.xml", 2},
     {"ui_xml/snapmaker_nozzle_offset_overlay.xml", 3},
     {"ui_xml/stepper_resonance_cal_modal.xml", 1},
+    {"ui_xml/motor_compensation_modal.xml", 2},
     {"ui_xml/components/ams_sidebar.xml", 3},
     {"ui_xml/components/chamber_dryer_row.xml", 1},
     {"ui_xml/components/filament_operations_group.xml", 2},
@@ -383,6 +385,8 @@ constexpr GuardedFile kGuardedFiles[] = {
     {"ui_xml/guided_load_modal.xml", 2},
     {"ui_xml/header_bar.xml", 1},
     {"ui_xml/pa_nonlinear_overlay.xml", 1},
+    // Start only: the back-off controls act during the coach's own print.
+    {"ui_xml/first_layer_coach_overlay.xml", 1},
     {"ui_xml/pa_tuning_overlay.xml", 1},
     {"ui_xml/plr_wizard_overlay.xml", 3},
     {"ui_xml/motion_panel.xml", 8},
@@ -423,17 +427,34 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/about_settings_overlay.xml",
     "ui_xml/advanced_panel.xml",
     "ui_xml/ams_clear_lane_modal.xml",
+    // A service counter's Reset zeroes a count the firmware keeps; nothing moves.
+    "ui_xml/ams_counter_row.xml",
+    // Describing the spool in a lane: the Filament panel picks a brand and product, the strip
+    // moves the editor to another lane. Nothing they save heats or moves the printer.
+    "ui_xml/ams_edit_filament_panel.xml",
+    "ui_xml/components/ams_edit_lane_chip.xml",
     "ui_xml/components/ams_edit_multi_color.xml",
+    "ui_xml/components/ams_edit_pick_row.xml",
     "ui_xml/ams_context_menu.xml",
     "ui_xml/ams_current_tool.xml",
     "ui_xml/ams_edit_overlay.xml",
     "ui_xml/ams_environment_overlay.xml",
+    // The (i) that shows the readout's help; each sensor's switch is a sensor_row toggle.
+    "ui_xml/ams_path_sensors_overlay.xml",
+    // What a dryer's spool places hold: a label the user keeps, nothing sent to the printer.
+    "ui_xml/components/dryer_spool_row.xml",
+    // A strip row picks which printed strip the First-Layer Coach judges; nothing is sent.
+    "ui_xml/components/first_layer_strip_map.xml",
+    "ui_xml/dryer_spool_place_menu.xml",
     "ui_xml/ams_loading_error_modal.xml",
     "ui_xml/ams_overview_panel.xml",
     "ui_xml/ams_panel.xml",
     "ui_xml/ams_recover_state_modal.xml",
     "ui_xml/ams_selector_menu.xml",
     "ui_xml/ams_slot_view.xml",
+    // The tool map routes later tool changes; it moves nothing itself.
+    "ui_xml/ams_tool_map_overlay.xml",
+    "ui_xml/components/ams_tool_map_cell.xml",
     "ui_xml/ams_unit_card.xml",
     "ui_xml/ams_unit_tile.xml",
     "ui_xml/barcode_scanner_settings.xml",
@@ -448,6 +469,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/bed_mesh_rename_modal.xml",
     "ui_xml/bed_mesh_save_config_modal.xml",
     "ui_xml/belt_names_modal.xml",
+    "ui_xml/belt_settle_modal.xml",
     "ui_xml/belt_retest_menu.xml",
     "ui_xml/components/cal_intro_chip.xml",
     "ui_xml/components/calibration_intro.xml",
@@ -501,6 +523,8 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/context_menu_backdrop.xml",
     "ui_xml/components/context_menu_card.xml",
     "ui_xml/components/custom_color_swatch.xml",
+    "ui_xml/components/dashboard_row.xml",
+    "ui_xml/components/dashboard_tile.xml",
     "ui_xml/components/dialog_frame.xml",
     "ui_xml/components/exclude_object_map.xml",
     "ui_xml/components/exclude_object_rect.xml",
@@ -529,6 +553,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/heater_row.xml",
     "ui_xml/components/heater_rows.xml",
     "ui_xml/components/home_action_tile.xml",
+    "ui_xml/components/home_layout_card.xml",
     "ui_xml/components/home_next_page_slot.xml",
     "ui_xml/components/home_page_container.xml",
     "ui_xml/components/icon_picker_cell.xml",
@@ -562,6 +587,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/panel_widget_filament.xml",
     "ui_xml/components/panel_widget_filament_buffer.xml",
     "ui_xml/components/panel_widget_filament_ops.xml",
+    "ui_xml/components/panel_widget_files.xml",
     "ui_xml/components/panel_widget_firmware_restart.xml",
     "ui_xml/components/panel_widget_gcode_console.xml",
     "ui_xml/components/panel_widget_host_health.xml",
@@ -578,6 +604,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/panel_widget_print_stats.xml",
     "ui_xml/components/panel_widget_print_status.xml",
     "ui_xml/components/panel_widget_printer_image.xml",
+    "ui_xml/components/panel_widget_printer_state.xml",
     "ui_xml/components/panel_widget_shutdown.xml",
     "ui_xml/components/panel_widget_speed_flow.xml",
     "ui_xml/components/panel_widget_temp_graph.xml",
@@ -595,8 +622,6 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/preview_stack.xml",
     "ui_xml/components/print_gate_choice_modal.xml",
     "ui_xml/components/print_status_actions.xml",
-    "ui_xml/components/print_status_detailed_active.xml",
-    "ui_xml/components/print_status_detailed_idle.xml",
     "ui_xml/components/print_status_job_stats.xml",
     "ui_xml/components/print_status_preview_card.xml",
     "ui_xml/components/print_status_printer_tile.xml",
@@ -605,10 +630,11 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/components/print_status_up_next.xml",
     "ui_xml/components/printer_switch_row.xml",
     "ui_xml/components/printer_type_row.xml",
-    "ui_xml/components/progress_bar.xml",
     "ui_xml/components/progress_bar_estimate.xml",
     "ui_xml/components/spaghetti_detection_modal.xml",
     "ui_xml/components/speed_flow_part.xml",
+    "ui_xml/components/spool_tag_lane_choice.xml",
+    "ui_xml/components/spool_tag_source_choice.xml",
     "ui_xml/components/storage_consumer_row.xml",
     "ui_xml/components/temp_carousel_page.xml",
     "ui_xml/components/temp_graph_config_modal.xml",
@@ -665,6 +691,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/history_detail_overlay.xml",
     "ui_xml/history_list_panel.xml",
     "ui_xml/history_list_row.xml",
+    "ui_xml/home_layout_picker_modal.xml",
     "ui_xml/home_panel.xml",
     // A shell on the host: nothing here commands the printer through Klipper.
     "ui_xml/host_terminal_panel.xml",
@@ -721,10 +748,10 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/print_file_detail.xml",
     "ui_xml/print_file_list_row.xml",
     "ui_xml/print_select_panel.xml",
-    "ui_xml/print_status_configure_picker.xml",
     "ui_xml/print_status_more_menu.xml",
     "ui_xml/print_status_panel.xml",
     "ui_xml/print_tune_panel.xml",
+    "ui_xml/printer_dashboard_overlay.xml",
     "ui_xml/printer_image_list_item.xml",
     "ui_xml/printer_image_overlay.xml",
     "ui_xml/printer_image_tagger_overlay.xml",
@@ -777,6 +804,7 @@ constexpr const char* kNoMachineControlFiles[] = {
     "ui_xml/settings_updates_overlay.xml",
     "ui_xml/shutdown_modal.xml",
     "ui_xml/spool_assign_row.xml",
+    "ui_xml/spool_tag_pick_modal.xml",
     "ui_xml/spool_wizard.xml",
     "ui_xml/spoolman_context_menu.xml",
     "ui_xml/spoolman_edit_modal.xml",

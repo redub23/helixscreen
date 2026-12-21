@@ -1123,12 +1123,6 @@ killall display-sleep.sh 2>/dev/null || true
 # already silenced before the inner redirect is attempted.
 { setterm --cursor off || printf '\033[?25l' > /dev/tty1; } 2>/dev/null || true
 
-# Unbind the kernel console from the framebuffer so it doesn't paint text
-# over the UI. This affects vtcon1 (the fbcon driver); vtcon0 is the dummy.
-for vtcon in /sys/class/vtconsole/vtcon*/bind; do
-    { [ -f "$vtcon" ] && echo 0 > "$vtcon"; } 2>/dev/null || true
-done
-
 # Parse launcher-specific arguments (POSIX-compatible, no arrays)
 # Passthrough args stored as space-separated string
 # CLI flags take priority over env vars; env vars are applied after env file sourcing below
@@ -1268,6 +1262,22 @@ app_display_backend() {
     esac
 }
 
+# Unbind the kernel console (fbcon) for a framebuffer UI, which it would paint
+# kernel text over. vtcon1 is fbcon; vtcon0 is the dummy. A DRM backend (drm,
+# egl) keeps fbcon bound: it sets KD_GRAPHICS on its VT, which stops the text,
+# and Ctrl+Alt+Fn needs fbcon to draw the console it switches to (#955).
+# Writing the bind file needs root; as the service user this does nothing, and
+# the unit's own ExecStartPre has already decided. HELIX_VTCONSOLE_DIR stands
+# in for /sys/class/vtconsole in tests.
+release_fbcon_for_backend() {
+    case "${1:-}" in
+        drm | egl) return 0 ;;
+    esac
+    for vtcon in "${HELIX_VTCONSOLE_DIR:-/sys/class/vtconsole}"/vtcon*/bind; do
+        { [ -f "$vtcon" ] && echo 0 > "$vtcon"; } 2>/dev/null || true
+    done
+}
+
 SPLASH_BIN="${BIN_DIR}/helix-splash"
 WATCHDOG_BIN="${BIN_DIR}/helix-watchdog"
 
@@ -1366,10 +1376,12 @@ unset _arch _kernel _enable_heap_diag
 # thumbnail workers), not allocation-bound, so the extra arenas buy no
 # measurable contention relief and cost real memory.
 #
-# Measured A/B on a CC1 (114 MB RAM), two fresh processes at the same age:
-#   default          18,360 kB RSS / 7,352 kB anon / 4 secondary arenas
+# Measured on a CC1 (114 MB RAM), fresh processes at the same age:
+#   default             18,360 kB RSS / 7,352 kB anon / 4 secondary arenas
 #   MALLOC_ARENA_MAX=2  17,060 kB RSS / 6,180 kB anon / 1 secondary arena
-# 1.3 MB RSS back, 1.17 MB of it anonymous, plus 24 MB of 32-bit address space.
+#   MALLOC_ARENA_MAX=1  anon+swap 6,016 kB against 6,385 kB at 2 (two runs
+#                       each, idle and after a panel walk); the one secondary
+#                       arena left at 2 measured 0.1-1.5 MB
 #
 # Anonymous is the expensive kind on these boards: file pages can be dropped,
 # anonymous pages can only be swapped. helix-screen's working set already keeps
@@ -1377,16 +1389,20 @@ unset _arch _kernel _enable_heap_diag
 # Klipper and Moonraker (measured on a CC1: 3675 and 5526 major faults against
 # helix-screen's 68). A Klipper stalled on flash IO is a "Timer too close".
 #
-# Gated on total RAM rather than a platform list, because a list is the thing
-# that has to be remembered for every new board and silently isn't. Measured
-# fleet: AD5M 110 MB, CC1 112 MB, K1C 209 MB, K2 Plus 488 MB, Snapmaker U1
-# 962 MB, CB1 987 MB — the 512 MB line sits inside a 2x gap, not on an edge.
+# Two tiers, gated on total RAM rather than a platform list, because a list is
+# the thing that has to be remembered for every new board and silently isn't:
+# under 256 MB (AD5M 110 MB, CC1 112 MB, K1C 209 MB) one arena, under 512 MB
+# (K2 Plus 488 MB) two, and above that glibc's default. Measured fleet: AD5M
+# 110 MB, CC1 112 MB, K1C 209 MB, K2 Plus 488 MB, Snapmaker U1 962 MB, CB1
+# 987 MB; both lines sit inside a 2x gap, not on an edge.
 # A value already set (helixscreen.env or the environment) always wins.
 : "${HELIX_MEMINFO_FILE:=/proc/meminfo}"
 HELIX_CONSTRAINED_MEM_KB=${HELIX_CONSTRAINED_MEM_KB:-524288}
 if [ -z "${MALLOC_ARENA_MAX:-}" ]; then
     _mem_total_kb=$(helix_mem_total_kb)
-    if [ -n "$_mem_total_kb" ] && [ "$_mem_total_kb" -lt "$HELIX_CONSTRAINED_MEM_KB" ]; then
+    if [ -n "$_mem_total_kb" ] && [ "$_mem_total_kb" -lt 262144 ]; then
+        export MALLOC_ARENA_MAX=1
+    elif [ -n "$_mem_total_kb" ] && [ "$_mem_total_kb" -lt "$HELIX_CONSTRAINED_MEM_KB" ]; then
         export MALLOC_ARENA_MAX=2
     fi
     unset _mem_total_kb
@@ -1402,6 +1418,7 @@ else
     unset HELIX_DISPLAY_BACKEND
 fi
 unset _app_backend
+release_fbcon_for_backend "${HELIX_DISPLAY_BACKEND:-}"
 
 # Verify main binary exists
 if [ ! -x "${MAIN_BIN}" ]; then
@@ -1725,8 +1742,11 @@ helix_rollback_marker_present() {
     [ -n "${HELIX_ROLLBACK_DIR:-}" ] && [ -f "$(helix_rollback_file armed)" ]
 }
 
+# The armed marker goes last: its absence tells the app the guard is over and
+# a new install may arm, so no trial file may outlive it, and nothing may
+# remove a marker that a new install writes once it is gone.
 helix_rollback_disarm() {
-    for _hrd_f in armed starts stops healthy request stopping busy phase handoff guard; do
+    for _hrd_f in starts stops healthy request stopping busy phase handoff guard armed; do
         rm -f "$(helix_rollback_file "$_hrd_f")" 2>/dev/null || true
     done
 }
@@ -2083,6 +2103,7 @@ while :; do
     if _is_crash_exit ${EXIT_CODE} && [ -n "${RETRY_BACKEND}" ]; then
         log "helix-screen (${HELIX_DISPLAY_BACKEND}) exited with code ${EXIT_CODE}, retrying with ${RETRY_BACKEND}..."
         export HELIX_DISPLAY_BACKEND="${RETRY_BACKEND}"
+        release_fbcon_for_backend "${RETRY_BACKEND}"
         if [ "${USE_WATCHDOG}" = "1" ]; then
             # shellcheck disable=SC2086
             "${WATCHDOG_BIN}" ${SPLASH_ARGS} -- \

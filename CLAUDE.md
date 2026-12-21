@@ -2,7 +2,7 @@
 
 ## Quick Start
 
-**HelixScreen**: LVGL 9.5 touchscreen UI for Klipper 3D printers. XML engine in `lib/helix-xml/`, our own MIT fork of the engine LVGL removed in 9.5 and its own repo ([prestonbrown/helix-xml](https://github.com/prestonbrown/helix-xml)), so a fresh clone needs `git submodule update --init --recursive`. Pattern: XML → Subjects → C++.
+**HelixScreen**: LVGL 9.6.1 touchscreen UI for Klipper 3D printers. XML engine in `lib/helix-xml/`, our own MIT fork of the engine LVGL removed in 9.5 and its own repo ([prestonbrown/helix-xml](https://github.com/prestonbrown/helix-xml)), so a fresh clone needs `git submodule update --init --recursive`. Pattern: XML → Subjects → C++.
 
 **macOS is a development platform only, never a deployment target.** The app ships to embedded Linux (MIPS, ARM, aarch64) and Raspberry Pi. Fix a Mac portability break only when it blocks your own build or test run; never add CI jobs or abstractions to defend macOS as a runtime.
 
@@ -55,13 +55,13 @@ scripts/setup-worktree.sh feature/my-branch  # MAJOR work: .worktrees/, never En
 |---|---|---|
 | **While building** - each task, each agent, each review fix | One change: `make t F='[tags the change touches]'` once after it. An independent job in its own worktree tests there as usual. Several worktrees for one feature or batch: each syntax-checks (`scripts/syntax_check.py`) and commits, with no builds or tag runs; merge them, then run the tags once on the merged tree. A new or changed test: break the line it pins once, see it go red, restore, on the merged tree when building is deferred | `mutate-diff`, `unit-sweep`, `full-test-run`, `land-gate`, screenshots, ASAN, re-reviews |
 | **Finish** - once per batch (every branch landing together) | 1. One review of the batch; a second round only for a crash, lifetime, data-loss or wrong-hardware-command finding. 2. One screenshot per changed screen. 3. ONE `make land-gate` on the combined result, on the fastest free machine (thelio, then zeus; never a Mac) | a gate per branch; a second full gate for a docs-only or test-only fix; waiting on mutation |
-| **Series finished** - when the work has stopped changing, not at each landing | `make mutate-diff MUTATE_ARGS="--base <origin/main before the series>"` once over the whole series, in the background, capped at 45 minutes. A survivor is a follow-up fix (a test that pins it) | after each landing while more of the same work is coming; blocking a merge on it |
+| **Series finished** - when the work has stopped changing, not at each landing | `make mutate-diff MUTATE_ARGS="--base <origin/main before the series>"` once over the whole series, in the background, sized to the change and its measured build (hard ceiling 2 hours). A survivor is a follow-up fix (a test that pins it) | after each landing while more of the same work is coming; blocking a merge on it |
 | **Gate red** | Flaky or environment stage: `make land-gate STAGES=<stage>` on the same clean HEAD. A real finding: fix it, rerun only that stage's command (`build/land-gate/<stage>.log` names it), then one more `land-gate` only if the fix touched `src/` or `include/` | rerunning the whole gate to "be sure" |
 | **Release** | Whole-branch mutation, ASAN on the test host, device checks | |
 
 **Several changes or agents at once: one test plan, owned by one session** (helix-ops skill § "Several agents or sessions on one batch").
 
-**Main lands on a train:** cleared branches wait for the next batch (every 2-3 hours, one review and one gate for the batch), except a fix for a crash, a red main or a release blocker. **Whoever lands closes what the landing completes**, with a "Landed on main in <sha>." comment. An issue in a 1.1.x milestone closes only once both main and `release/1.1` have it; until then it gets "Landed on main in <sha>; the 1.1 port is pending." A review follow-up is fixed in the same branch or dropped, never filed as a new issue. An issue whose code landed but whose device check is still owed closes too, with a note to reopen if the hardware disagrees. **Network-facing work** (anything a browser, app or LAN host can call) gets a threat check before it is built: who may call it and how that is authenticated, origin and DNS-rebinding, size and depth limits, validation before anything is stored, and an exact revert. **A test case stays under 100 ms (the timing ledger's median on a quiet zeus) or is tagged `[slow]`**, and a flaky red is a bug with an owner (`tests/CLAUDE.md` § "Test isolation").
+**Main lands on a train:** cleared branches wait for the next batch (every 2-3 hours, one review and one gate for the batch), except a fix for a crash, a red main or a release blocker. **Whoever lands closes what the landing completes**, with a "Landed on main in <sha>." comment. An issue in a 1.1.x milestone closes only once both main and `release/1.1` have it; until then it gets "Landed on main in <sha>; the 1.1 port is pending." A review follow-up is fixed in the same branch or dropped, never filed as a new issue. An issue whose code landed but whose device check is still owed closes too, with a note to reopen if the hardware disagrees. **Network-facing work** (anything a browser, app or LAN host can call) gets a threat check before it is built: who may call it and how that is authenticated, origin and DNS-rebinding, size and depth limits, validation before anything is stored, and an exact revert. **A test case stays under 100 ms (the median of several runs on a quiet zeus) or is tagged `[slow]`**, and a flaky red is a bug with an owner (`tests/CLAUDE.md` § "Test isolation").
 
 ---
 
@@ -179,11 +179,3 @@ On top of the `brainstorming` skill:
 - **Reuse a widget before inventing one.** Before writing a component, search `ui_xml/components/` and `src/ui/components/` for one that already shows the concept (by structure and purpose, not name). Use it; if it is too limited, propose extending it (a prop, a variant, a binding) and discuss that, never fork a near-twin. A new widget only for a concept that is novel or fundamentally different, after that check. `.claude/rules/declarative-ui.md` § "Reuse before you build".
 
 Execution follows § Verification Cadence: no per-task review, one review at the finish, "verify" means the tags, and a new test goes red first.
-
----
-
-## Autonomous Sessions
-
-Given autonomous control ("work independently", "minimal interruption"), load the
-`autonomous-session` skill: scratchpad workspace, autonomy guidelines, and what still
-requires asking first.

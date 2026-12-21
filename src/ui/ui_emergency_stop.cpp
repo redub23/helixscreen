@@ -25,7 +25,11 @@
 #include "notice.h"
 #include "power_device_state.h"
 #include "print_lifecycle_state.h"
+#include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_recovery_service.h"
+#include "printer_state.h"
 
 #include <spdlog/spdlog.h>
 
@@ -468,10 +472,9 @@ void EmergencyStopOverlay::handle_click() {
     if (!require_confirmation_) {
         execute_emergency_stop();
     } else if (confirmation_dialog_) {
-        // Its own confirmation is the one modal that leaves the navbar E-Stop
-        // in front of its backdrop (show_confirmation_dialog), so the button
-        // can be pressed again while the dialog is up. Pressing it twice means it.
-        spdlog::info("[EmergencyStop] Second press while confirming - stopping");
+        // The navbar button stays above modal backdrops, so it can be pressed
+        // again while its own confirmation is up: that second press confirms.
+        spdlog::info("[EmergencyStop] Second press while confirming - executing E-Stop");
         confirm_emergency_stop();
     } else {
         show_confirmation_dialog();
@@ -566,10 +569,9 @@ void EmergencyStopOverlay::show_confirmation_dialog() {
 
     spdlog::debug("[EmergencyStop] Showing confirmation dialog");
 
-    // Create dialog via Modal system (handles backdrop, z-order, animations).
-    // A ComponentModal never reports a backdrop tap or ESC back here, so the
-    // handle clears itself when the dialog is freed; a handle left set would
-    // read as "already visible" and swallow every later press.
+    // confirmation_dialog_ is a WidgetRef: it clears itself when the dialog object is
+    // freed, so a backdrop tap or ESC that closes the modal never leaves a stale
+    // handle that makes every later press read as "already visible".
     confirmation_dialog_ = helix::ui::ComponentModal::show_owned("estop_confirmation_dialog");
 
     if (!confirmation_dialog_) {
@@ -604,8 +606,8 @@ void EmergencyStopOverlay::show_recovery_dialog() {
     spdlog::info("[KlipperRecovery] Creating recovery dialog (reason: {})",
                  recovery_reason_str(recovery_reason_));
 
-    // Use Modal system — backdrop is created programmatically. Cleared when freed,
-    // like confirmation_dialog_, so a manual dismiss never blocks the next one.
+    // A WidgetRef, like the confirmation dialog: dismissing the modal by hand
+    // must not block the next recovery dialog.
     recovery_dialog_ = helix::ui::ComponentModal::show_owned("klipper_recovery_dialog");
     spdlog::debug("[KlipperRecovery] Dialog created, recovery_dialog_={}",
                   static_cast<void*>(recovery_dialog_.get()));
@@ -613,6 +615,10 @@ void EmergencyStopOverlay::show_recovery_dialog() {
     if (!recovery_dialog_) {
         spdlog::error("[KlipperRecovery] Failed to create recovery dialog");
         return;
+    }
+
+    if (recovery_reason_ == RecoveryReason::SHUTDOWN) {
+        Modal::set_alert(recovery_dialog_, helix::alerts::Alert::KlippyShutdown);
     }
 
     // XML <view name="..."> is not applied by lv_xml_create — set explicitly for lookups
@@ -1206,10 +1212,9 @@ void EmergencyStopOverlay::emergency_stop_clicked(lv_event_t* e) {
     EmergencyStopOverlay::instance().handle_click();
 }
 
-// The lock screen sits on lv_layer_top, above any modal, so a confirmation
-// dialog would open hidden behind it. Holding the button for kLockEstopHoldMs
-// is the confirmation; LVGL sends PRESSING on every input read while the
-// finger stays down, so the fill advances without a timer of its own.
+// The lock screen's E-Stop sits on lv_layer_top, above every modal, so a
+// confirmation dialog would open hidden behind it. Holding the button is the
+// confirmation there.
 void EmergencyStopOverlay::lock_screen_estop_pressed(lv_event_t* e) {
     LV_UNUSED(e);
     EmergencyStopOverlay::instance().begin_lock_hold();
@@ -1246,6 +1251,7 @@ void EmergencyStopOverlay::recovery_restart_klipper_clicked(lv_event_t* e) {
     if (instance.refuse_restart_in_flight()) {
         return;
     }
+    Modal::answer_alert(instance.recovery_dialog_, helix::alerts::Outcome::Acted);
     instance.dismiss_recovery_dialog();
     instance.restart_klipper();
 }
@@ -1258,6 +1264,7 @@ void EmergencyStopOverlay::recovery_firmware_restart_clicked(lv_event_t* e) {
     if (instance.refuse_restart_in_flight()) {
         return;
     }
+    Modal::answer_alert(instance.recovery_dialog_, helix::alerts::Outcome::Acted);
     instance.dismiss_recovery_dialog();
     instance.firmware_restart();
 }
@@ -1265,7 +1272,9 @@ void EmergencyStopOverlay::recovery_firmware_restart_clicked(lv_event_t* e) {
 void EmergencyStopOverlay::recovery_dismiss_clicked(lv_event_t* e) {
     LV_UNUSED(e);
     spdlog::debug("[KlipperRecovery] Dismiss clicked");
-    EmergencyStopOverlay::instance().dismiss_recovery_dialog();
+    auto& instance = EmergencyStopOverlay::instance();
+    Modal::answer_alert(instance.recovery_dialog_, helix::alerts::Outcome::Declined);
+    instance.dismiss_recovery_dialog();
 }
 
 // Advanced panel button callbacks

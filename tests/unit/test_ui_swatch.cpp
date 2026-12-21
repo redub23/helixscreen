@@ -509,6 +509,152 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     color_subject.reset();
 }
 
+TEST_CASE("swatch_color_from_hex: any spelling of a color, else the unknown grey", "[swatch]") {
+    auto rgb = [](const char* hex) { return helix::ui::swatch_color_from_hex(hex); };
+    CHECK(lv_color_eq(rgb("#FF8000"), lv_color_hex(0xFF8000)));
+    CHECK(lv_color_eq(rgb("ff8000"), lv_color_hex(0xFF8000)));
+    CHECK(lv_color_eq(rgb("0xFF8000"), lv_color_hex(0xFF8000)));
+    CHECK(lv_color_eq(rgb("#FF800080"), lv_color_hex(0xFF8000)));
+    const lv_color_t grey = lv_color_hex(helix::ui::kSwatchUnknownRgb);
+    for (const char* bad :
+         {"", "#", "red", "#12345", "#GG0000", "#FF8000 trailing", "#FF80001234"}) {
+        INFO("hex: '" << bad << "'");
+        CHECK(lv_color_eq(rgb(bad), grey));
+    }
+    CHECK(lv_color_eq(rgb(nullptr), grey));
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture, "swatch_paint: bind_color_hex follows a string subject",
+                 "[swatch]") {
+    static helix::Subject hex_subject;
+    static char hex_buf[64];
+    hex_subject.init_string(hex_buf, nullptr, sizeof(hex_buf), "#12AB34");
+    lv_xml_register_subject(nullptr, "test_swatch_hex", &hex_subject);
+
+    const char* attrs[] = {"bind_color_hex", "test_swatch_hex", "width", "40", "height", "40",
+                           nullptr};
+    auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+    REQUIRE(sw != nullptr);
+    auto painted = [sw]() { return lv_color_to_u32(helix::ui::swatch_color_of(sw)) & 0xFFFFFF; };
+    CHECK(painted() == 0x12AB34);
+    lv_subject_set_string(&hex_subject, "#FF0000");
+    CHECK(painted() == 0xFF0000);
+    // Junk paints the grey and the next valid value paints again.
+    lv_subject_set_string(&hex_subject, "not a color");
+    CHECK(painted() == helix::ui::kSwatchUnknownRgb);
+    lv_subject_set_string(&hex_subject, "#0000FF");
+    CHECK(painted() == 0x0000FF);
+
+    lv_obj_delete(sw);
+    lv_xml_unregister_subject(nullptr, "test_swatch_hex");
+    hex_subject.reset();
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "swatch_paint: bind_color paints an int subject's 0xRRGGBB (#2332)", "[swatch]") {
+    static helix::Subject rgb_subject;
+    rgb_subject.init_int(0x12AB34);
+    lv_xml_register_subject(nullptr, "test_swatch_rgb", &rgb_subject);
+
+    const char* attrs[] = {"bind_color", "test_swatch_rgb", "width", "40", "height", "40", nullptr};
+    auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+    REQUIRE(sw != nullptr);
+    auto painted = [sw]() { return lv_color_to_u32(helix::ui::swatch_color_of(sw)) & 0xFFFFFF; };
+    CHECK(painted() == 0x12AB34);
+    lv_subject_set_int(&rgb_subject, 0xFF0000);
+    CHECK(painted() == 0xFF0000);
+
+    lv_obj_delete(sw);
+    lv_xml_unregister_subject(nullptr, "test_swatch_rgb");
+    rgb_subject.reset();
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "swatch_paint: a binding to a subject it cannot read leaves the paint alone",
+                 "[swatch]") {
+    static helix::Subject text_subject;
+    static char text_buf[16];
+    static helix::Subject count_subject;
+    text_subject.init_string(text_buf, nullptr, sizeof(text_buf), "PLA");
+    count_subject.init_int(1);
+    lv_xml_register_subject(nullptr, "test_swatch_text", &text_subject);
+    lv_xml_register_subject(nullptr, "test_swatch_count", &count_subject);
+
+    SECTION("bind_color on a string") {
+        const char* attrs[] = {"color",  "#0000FF", "bind_color", "test_swatch_text", "width", "40",
+                               "height", "40",      nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_string(&text_subject, "PETG");
+        CHECK((lv_color_to_u32(helix::ui::swatch_color_of(sw)) & 0xFFFFFF) == 0x0000FF);
+        lv_obj_delete(sw);
+    }
+    SECTION("bind_colors on an int") {
+        const char* attrs[] = {"colors",      "#FF0000,#00FF00",
+                               "bind_colors", "test_swatch_count",
+                               "width",       "40",
+                               "height",      "40",
+                               nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_int(&count_subject, 2);
+        CHECK(helix::ui::swatch_paint_colors(sw).size() == 2);
+        lv_obj_delete(sw);
+    }
+    SECTION("bind_colors on a pointer") {
+        static char csv[] = "#FF0000";
+        static helix::Subject pointer_subject;
+        pointer_subject.init_pointer(csv);
+        lv_xml_register_subject(nullptr, "test_swatch_pointer", &pointer_subject);
+        const char* attrs[] = {"colors",      "#FF0000,#00FF00",
+                               "bind_colors", "test_swatch_pointer",
+                               "width",       "40",
+                               "height",      "40",
+                               nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_pointer(&pointer_subject, csv);
+        CHECK(helix::ui::swatch_paint_colors(sw).size() == 2);
+        lv_obj_delete(sw);
+        lv_xml_unregister_subject(nullptr, "test_swatch_pointer");
+        pointer_subject.reset();
+    }
+    SECTION("bind_finish on an int") {
+        const char* attrs[] = {"finish", "silk", "bind_finish", "test_swatch_count", "width", "40",
+                               "height", "40",   nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_int(&count_subject, 2);
+        CHECK(helix::ui::swatch_paint_finish(sw) == helix::ui::SwatchFinish::Silk);
+        lv_obj_delete(sw);
+    }
+    SECTION("bind_color_hex on an int") {
+        const char* attrs[] = {"color", "#0000FF", "bind_color_hex", "test_swatch_count",
+                               "width", "40",      "height",         "40",
+                               nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_int(&count_subject, 2);
+        CHECK((lv_color_to_u32(helix::ui::swatch_color_of(sw)) & 0xFFFFFF) == 0x0000FF);
+        lv_obj_delete(sw);
+    }
+    SECTION("bind_translucent on a string") {
+        const char* attrs[] = {"translucent",      "on",    "bind_translucent",
+                               "test_swatch_text", "width", "40",
+                               "height",           "40",    nullptr};
+        auto* sw = static_cast<lv_obj_t*>(lv_xml_create(test_screen(), "swatch_paint", attrs));
+        REQUIRE(sw != nullptr);
+        lv_subject_set_string(&text_subject, "ABS");
+        CHECK(helix::ui::swatch_paint_translucent(sw));
+        lv_obj_delete(sw);
+    }
+
+    lv_xml_unregister_subject(nullptr, "test_swatch_text");
+    lv_xml_unregister_subject(nullptr, "test_swatch_count");
+    text_subject.reset();
+    count_subject.reset();
+}
+
 // Object paint
 
 TEST_CASE_METHOD(LVGLTestFixture, "apply_swatch_color: one colour, or the multi-colour list",

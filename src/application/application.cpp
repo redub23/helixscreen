@@ -36,6 +36,7 @@
 #include "hardware_role_registry.h"
 #include "hardware_validator.h"
 #include "helix_version.h"
+#include "i_moonraker_client.h"
 #include "input_settings_manager.h"
 #include "job_queue_state.h"
 #include "keyboard_shortcuts.h"
@@ -53,7 +54,10 @@
 #include "power_device_state.h"
 #include "print_history_manager.h"
 #include "printer_cache_registry.h"
+#include "printer_peek.h"
+#include "printer_print_state.h"
 #include "printer_recovery_service.h"
+#include "printer_retarget.h"
 #include "printer_session.h"
 #include "process_guards.h"
 #include "u1_stock_screen.h"
@@ -134,6 +138,7 @@
 #include "ui_plate_glow.h"
 #include "ui_preflight_check_modal.h"
 #include "ui_print_tune_overlay.h"
+#include "ui_printer_dashboard_overlay.h"
 #include "ui_printer_status_icon.h"
 #include "ui_probe_overlay.h"
 #include "ui_runout_guidance_modal.h"
@@ -183,6 +188,7 @@
 #include "glass_gate.h"
 #include "helix_sparkline.h"
 #include "setting_group.h"
+#include "system/ios_storage.h"
 #include "temperature_service.h"
 #if HELIX_ENABLE_SCREENSAVER
 #include "screensaver.h"
@@ -223,6 +229,7 @@
 #include "filament_sensor_manager.h"
 #include "gcode_file_modifier.h"
 #include "gcode_preview_cache.h"
+#include "gcode_preview_sweep.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "helix-xml/src/xml/lv_xml_translation.h"
 #include "hv/hlog.h" // libhv logging - sync level with spdlog
@@ -247,7 +254,6 @@
 #endif
 #include "cleanup_hold.h"
 #include "platform_table.h"
-#include "printer_discovery.h"
 #include "printer_state.h"
 #include "sigterm_decision.h"
 #include "splash_screen.h"
@@ -293,6 +299,8 @@ namespace {
 
 // Android lifecycle: background/foreground state set from SDL event handler
 std::atomic<bool> s_app_backgrounded{false};
+// Advanced on every return to the foreground (Application::foreground_seq).
+std::atomic<int> s_app_foreground_seq{0};
 
 // SIGUSR1: remote screenshot trigger. Handler is signal-safe; main loop polls.
 std::atomic<bool> s_screenshot_requested{false};
@@ -395,8 +403,13 @@ extern "C" void helix_notify_app_backgrounded() {
 }
 
 extern "C" void helix_notify_app_foregrounded() {
+    s_app_foreground_seq.fetch_add(1);
     s_app_backgrounded.store(false);
     spdlog::info("[Application] App returning to foreground");
+}
+
+int Application::foreground_seq() {
+    return s_app_foreground_seq.load();
 }
 
 bool Application::app_backgrounded() {
@@ -472,6 +485,8 @@ int Application::run(int argc, char** argv) {
     // Extract APK assets to internal storage before data root resolution
     helix::android_extract_assets_if_needed();
     helix::android_configure_backup_dirs();
+#elif defined(HELIX_PLATFORM_IOS)
+    helix::ios_configure_storage();
 #endif
 
     ensure_project_root_cwd();
@@ -609,12 +624,14 @@ int Application::run(int argc, char** argv) {
         spdlog::warn("[Application] Booting in SAFE MODE — Moonraker connection deferred");
     }
 
-    // Cleanup stale temp files from G-code modifications and interrupted preview downloads
-    size_t cleaned = helix::gcode::GCodeFileModifier::cleanup_temp_files();
-    cleaned += helix::gcode::preview_cache_sweep_partials(get_helix_cache_dir("gcode_temp"));
+    // Cleanup stale temp files from G-code modifications
+    const size_t cleaned = helix::gcode::GCodeFileModifier::cleanup_temp_files();
     if (cleaned > 0) {
         spdlog::info("[Application] Cleaned up {} stale G-code temp file(s)", cleaned);
     }
+    // Every preview copy is stale before the first view opens one. Set them
+    // aside now, before any preview can, and delete them in the background.
+    m_preview_sweeper.start(get_helix_cache_dir("gcode_temp"));
 
     // Reclaim cache directories an older layout left on the wrong filesystem.
     //
@@ -676,8 +693,8 @@ int Application::run(int argc, char** argv) {
         return 1;
     }
 
-    // init_display() forces the backlight to 100% so the panel is visible before
-    // any setting is loaded; the saved brightness exists only from here on.
+    // The panel has been at full backlight since init_display(), so it shows
+    // before settings load. Settings exist now, so the user's level applies.
     m_display->ensure_display_on();
 
     get_printer_state().set_active_printer_name(m_config->get_active_printer_name());
@@ -728,6 +745,16 @@ int Application::run(int argc, char** argv) {
     // --test fails loudly where the XML and the C++ disagree (a required
     // widget missing from its component), as the unit tests do.
     helix::ui::set_strict_ui_checks(get_runtime_config()->is_test_mode());
+
+    // The Printers dashboard watches each configured printer over its own connection.
+    helix::ui::set_printer_peek_factory(
+        [](const std::string& printer_id, int index, std::function<void()> on_changed) {
+            const moonraker_auth::Credential credential = printer_credential(printer_id);
+            return std::make_unique<PrinterPeek>(
+                PeerTarget{printer_id, ws_url_for(credential), http_url_for(credential)},
+                MoonrakerManager::create_watch_client(credential.api_key, index),
+                std::move(on_changed));
+        });
 
     // Phase 10: Create UI and wire panels
     if (!m_session.init_ui()) {
@@ -794,6 +821,11 @@ int Application::run(int argc, char** argv) {
                 m_session.clear_wizard_previous_printer_id();
             }
             m_wizard_active = false;
+            // The connection step tested the printer with its own connect callbacks
+            // and no auto-reconnect; the session takes the connection back (#2320).
+            if (auto& manager = m_session.moonraker()) {
+                manager->reclaim_connection();
+            }
             // The home panel's carousel + default layout were deferred so the
             // build could see ams_slot_count from Moonraker discovery. Finalize
             // now that the wizard (and thus the initial connect) is done.
@@ -846,6 +878,11 @@ int Application::run(int argc, char** argv) {
 
         // Phase 13: Apply startup CLI actions (if not in wizard)
         if (!m_wizard_active) {
+            // First, so a screen the command line asks for opens on top of it.
+            if (SettingsManager::instance().get_start_on_dashboard() && m_config &&
+                m_config->get_printer_ids().size() > 1) {
+                helix::ui::open_printer_dashboard();
+            }
             apply_startup_cli_actions();
             // No wizard will run — finalize the home panel immediately so its
             // default layout reflects currently-connected hardware.
@@ -1082,6 +1119,8 @@ int Application::main_loop() {
             helix::MainLoopHeartbeat::beat();
 
             handle_keyboard_shortcuts();
+
+            m_display->service_vt_switch();
 
             // Android lifecycle: pause/resume when backgrounded
             bool backgrounded = s_app_backgrounded.load();

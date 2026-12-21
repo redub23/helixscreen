@@ -23,8 +23,15 @@
 #include "platform_table.h"
 #include "power_loss_sensor.h"
 #include "print_lifecycle_state.h"
+#include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_plugin_status_state.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
+#include "printer_versions_state.h"
 #include "system/crash_history.h"
+#include "system/crash_record.h"
 #include "system/diag_upload_gate.h"
 #include "system/diagnostics.h"
 #include "system/helix_paths.h"
@@ -34,6 +41,7 @@
 #include "system/moonraker_local_probe.h"
 #include "system/telemetry_manager.h"
 #include "system/update_checker.h"
+#include "timezone_env.h"
 #include "touch_calibration_wrapper.h"
 #include "utils/network_validation.h"
 #include "wifi_link_monitor.h"
@@ -62,6 +70,10 @@
 
 using json = nlohmann::json;
 namespace helix {
+
+namespace {
+double read_uptime_s();
+} // namespace
 
 // Main collect
 
@@ -199,12 +211,26 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         // The raw crash record, while it still exists: the reporter rotates
         // crash.txt after reporting it on the next boot, so a bundle uploaded
         // before that still carries it.
-        auto crash_txt = collect_crash_txt(config_dir);
-        if (!crash_txt.empty()) {
+        const std::string raw_crash_txt = find_crash_txt(config_dir);
+        if (!raw_crash_txt.empty()) {
+            std::string crash_txt = sanitize_text_block(raw_crash_txt);
+            if (auto report = take_kill_oom_report(crash_txt); !report.empty()) {
+                bundle["kill_oom_report"] = report;
+            }
             bundle["crash_txt"] = crash_txt;
             // The dead run's own log: this process's ring starts after it, and on a
             // syslog or journal target the lines before the death survive only there.
-            auto previous = helix::logs::tail_previous_runs(kPreviousRunLogMaxLines);
+            // Its boot comes from the record's boot_id, read before sanitizing.
+            const auto now = static_cast<long long>(std::time(nullptr));
+            const double uptime = read_uptime_s();
+            const std::string record_boot = helix::crash_record::record_boot_id(raw_crash_txt);
+            const auto where = helix::logs::dead_run_boot(
+                record_boot,
+                helix::crash_record::record_boot_id(helix::crash_record::boot_id_line()),
+                crash_record_epoch(raw_crash_txt), now, uptime);
+            const long long boot_epoch = uptime >= 0 ? now - static_cast<long long>(uptime) : -1;
+            auto previous = helix::logs::tail_previous_runs(kPreviousRunLogMaxLines, where,
+                                                            record_boot, boot_epoch);
             if (!previous.empty()) {
                 bundle["previous_run_log"] = sanitize_text_block(previous);
             }
@@ -333,9 +359,9 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
     if (!klipper_log.empty()) {
         try {
             std::string from;
-            const std::time_t connected =
-                last_klippy_connection(moonraker_log, LocalEventJournal::instance().snapshot(),
-                                       options.log_locator || moonraker_on_this_host(), &from);
+            const std::time_t connected = klippy_connected_for_bundle(
+                moonraker_log, LocalEventJournal::instance().snapshot(),
+                options.log_locator || moonraker_on_this_host(), std::time(nullptr), &from);
             json meta = assess_klipper_log(klipper_origin, last_klippy_log_stamp(klipper_log),
                                            connected, from);
             const std::string banner = stale_klipper_log_banner(meta);
@@ -2716,18 +2742,14 @@ std::string asctime_to_iso(const std::string& s) {
     return {};
 }
 
-/// The parsed local-time stamp as Unix seconds through this host's zone; 0 if
-/// unparseable.
-std::time_t local_stamp_to_time(const std::string& stamp) {
-    std::tm tm{};
-    if (std::sscanf(stamp.c_str(), "%d-%d-%d %d:%d:%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
-                    &tm.tm_hour, &tm.tm_min, &tm.tm_sec) != 6)
+/// The parsed wall-clock stamp as Unix seconds in the zone @p posix_tz
+/// describes; 0 if either is unreadable.
+std::time_t zone_stamp_to_time(const std::string& stamp, const char* posix_tz) {
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (std::sscanf(stamp.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6)
         return 0;
-    tm.tm_year -= 1900;
-    tm.tm_mon -= 1;
-    tm.tm_isdst = -1;
-    const std::time_t t = std::mktime(&tm);
-    return t < 0 ? 0 : t;
+    const auto t = helix::timezone_env::posix_local_to_utc(posix_tz, y, mo, d, h, mi, s);
+    return t && *t > 0 ? static_cast<std::time_t>(*t) : 0;
 }
 
 /// Lines of @p text, newest first.
@@ -2771,18 +2793,23 @@ std::string DebugBundleCollector::last_klippy_log_stamp(const std::string& log) 
 
 std::time_t DebugBundleCollector::last_klippy_connection(const std::string& moonraker_log,
                                                          const std::vector<JournalEntry>& journal,
-                                                         bool moonraker_clock_is_local,
-                                                         std::string* from) {
+                                                         const char* moonraker_posix_tz,
+                                                         std::string* from, std::time_t not_after) {
     std::time_t best = 0;
     std::string best_from;
 
-    // Moonraker stamps its log in the printer's local time, which this host's
-    // zone converts only when this host IS the printer.
-    if (moonraker_clock_is_local) {
+    // Moonraker stamps its log in its host's zone, which is not the zone the
+    // screen shows once the user picks one.
+    if (moonraker_posix_tz != nullptr) {
         for_each_line_backward(moonraker_log, [&](std::string_view line) {
             if (line.find("Klippy Connection Established") == std::string_view::npos)
                 return false;
-            const std::time_t t = local_stamp_to_time(leading_iso_stamp(line));
+            std::time_t t = zone_stamp_to_time(leading_iso_stamp(line), moonraker_posix_tz);
+            if (not_after > 0 && t > not_after) {
+                spdlog::warn("[DebugBundle] moonraker.log's last Klippy connection reads after "
+                             "this bundle; its zone is not the host's, so it is not used");
+                t = 0;
+            }
             if (t > 0) {
                 best = t;
                 best_from = "moonraker.log";
@@ -2804,6 +2831,17 @@ std::time_t DebugBundleCollector::last_klippy_connection(const std::string& moon
     if (from != nullptr)
         *from = best_from;
     return best;
+}
+
+std::time_t
+DebugBundleCollector::klippy_connected_for_bundle(const std::string& moonraker_log,
+                                                  const std::vector<JournalEntry>& journal,
+                                                  bool moonraker_same_host, std::time_t bundle_time,
+                                                  std::string* from, const char* localtime_path) {
+    const std::optional<std::string> zone =
+        moonraker_same_host ? helix::timezone_env::host_log_posix_tz(localtime_path) : std::nullopt;
+    return last_klippy_connection(moonraker_log, journal, zone ? zone->c_str() : nullptr, from,
+                                  bundle_time > 0 ? bundle_time + kLogStaleSlackS : 0);
 }
 
 json DebugBundleCollector::assess_klipper_log(const LogOrigin& origin,
@@ -2918,10 +2956,8 @@ std::string DebugBundleCollector::collect_crash_report_txt(const std::string& co
     }
 }
 
-std::string DebugBundleCollector::collect_crash_txt(const std::string& config_dir) {
-    // The raw crash record: the key-and-value text crash_handler writes, not
-    // JSON. The config dir this install uses comes first, so an active
-    // crash.txt there wins over an older rotated one elsewhere.
+std::string DebugBundleCollector::find_crash_txt(const std::string& config_dir) {
+    // The raw crash record: the key-and-value text crash_handler writes, not JSON.
     std::vector<std::string> config_dirs = {config_dir, "config"};
 
     const char* home = std::getenv("HOME");
@@ -2937,36 +2973,80 @@ std::string DebugBundleCollector::collect_crash_txt(const std::string& config_di
         config_dirs.push_back(std::string(root) + "/config");
     }
 
-    // crash.txt first in every directory, then the rotated copies: the crash
-    // reporter rotates crash.txt to crash_1.txt after consuming it, so the raw
-    // file is usually only available as a rotated copy.
+    // The crash reporter rotates crash.txt to crash_1.txt after consuming it, so the
+    // raw file is usually only available as a rotated copy. The first config root
+    // holding any record decides, this install's own first; within it rotation order
+    // does, newest first. Never the timestamps: a board without an RTC stamps a crash
+    // before NTP with whatever time it booted with.
     static constexpr const char* suffixes[] = {"crash.txt", "crash_1.txt", "crash_2.txt",
                                                "crash_3.txt"};
-
+    std::string best;
     try {
-        for (const auto& suffix : suffixes) {
-            for (const auto& dir : config_dirs) {
+        for (const auto& dir : config_dirs) {
+            for (const auto& suffix : suffixes) {
                 std::string path = dir + "/" + suffix;
                 std::ifstream file(path);
                 if (!file.good()) {
                     continue;
                 }
-
                 std::ostringstream content;
                 content << file.rdbuf();
                 std::string result = content.str();
-
-                if (!result.empty()) {
-                    spdlog::debug("[DebugBundle] Read {} from {}", suffix, path);
-                    return sanitize_text_block(result);
+                if (result.empty()) {
+                    continue;
                 }
+                spdlog::debug("[DebugBundle] Read {} from {}", suffix, path);
+                best = std::move(result);
+                break;
+            }
+            if (!best.empty()) {
+                break;
             }
         }
-        return {};
     } catch (const std::exception& e) {
         spdlog::debug("[DebugBundle] Failed to read crash.txt: {}", e.what());
-        return {};
     }
+    return best;
+}
+
+std::string DebugBundleCollector::collect_crash_txt(const std::string& config_dir) {
+    const std::string raw = find_crash_txt(config_dir);
+    return raw.empty() ? std::string{} : sanitize_text_block(raw);
+}
+
+std::vector<std::string> DebugBundleCollector::take_kill_oom_report(std::string& crash_txt) {
+    constexpr std::string_view kKey = "kill_oom_report:";
+    std::vector<std::string> report;
+    std::string rest;
+    rest.reserve(crash_txt.size());
+    std::istringstream in(crash_txt);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.compare(0, kKey.size(), kKey) == 0) {
+            report.push_back(line.substr(kKey.size()));
+        } else {
+            rest += line;
+            rest += '\n';
+        }
+    }
+    if (!report.empty()) {
+        crash_txt = std::move(rest);
+    }
+    return report;
+}
+
+long long DebugBundleCollector::crash_record_epoch(const std::string& crash_txt) {
+    constexpr std::string_view kKey = "timestamp:";
+    std::istringstream in(crash_txt);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.compare(0, kKey.size(), kKey) == 0) {
+            const auto epoch = helix::text_io::parse_leading<long long>(
+                std::string_view(line).substr(kKey.size()));
+            return epoch && *epoch >= 0 ? *epoch : -1;
+        }
+    }
+    return -1;
 }
 
 // Device ID (double-hashed for R2 cross-referencing)

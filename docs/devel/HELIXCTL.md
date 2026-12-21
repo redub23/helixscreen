@@ -305,6 +305,23 @@ settings after `rmtree()`. Every value you thought you set is then the backup's.
 `settings.json` and edit it, or read the value back from the log rather than trusting the file
 you wrote.
 
+**A copy deployed beside the printer's install leaves the printer's shared state to that
+install.** A dev build in another directory on the printer (`make deploy-pi
+PI_DEPLOY_DIR=~/helixscreen-dev`, then started by hand, without `--test`) is not the install the
+host's service starts. The service definitions say which one is
+(`helix::install_provenance::is_printers_install`: the systemd unit's `WorkingDirectory=`, an
+init script's `DAEMON_DIR=`), and a copy they do not name, while they name another live install,
+neither runs `config/restore-user-config.sh` at startup (no links from its `config/` into
+`printer_data/config/helixscreen/`, no `.pre-restore` files) nor runs the plugin self-heal (no
+`install.sh --relink`, no Moonraker restart), and it never writes or removes the rolling settings
+backups in the state dir and `$HOME/.helixscreen`, though it still restores a missing config from
+them as described above. `install.sh --relink` itself never re-points a Moonraker plugin link
+that resolves into another live HelixScreen install. The app's self-heal runs `--relink-owner`,
+which takes such a link back (the tree a migration to a new install root left behind), and runs it
+only when no service definition names another install. A copy started this
+way still reads and writes its own `config/`, and it still talks to the real Moonraker, so a
+print command from it is a real one.
+
 `HELIX_CONFIG_DIR` is documented in `ENVIRONMENT_VARIABLES.md`.
 
 ## Commands
@@ -426,6 +443,7 @@ input pipeline**, so gestures behave exactly as they do under a finger.
 | `release [x y]` | Lift it, at x,y if given, otherwise where it currently is |
 | `long_press <x> <y> [hold_ms]` | Press at x,y, hold past the long-press threshold, then release - the whole gesture inside one request |
 | `tap <x> <y>` | Press and release at x,y. `click <x> <y>` is the same command |
+| `key <name>...` | Press and release D-pad keys in order through the key navigator, as a TV remote does: `up`, `down`, `left`, `right`, `ok`, `back`, `backspace`, `tab`, `shift-tab`. Prints the focused widget's path and whether it is in edit mode |
 
 Each command returns only after LVGL has sampled the device twice, so sequences do
 not race the indev timer.
@@ -860,7 +878,9 @@ state, constructed with representative sample data and the real lifecycle:
 `runout-switching` (the runout dialog while the printer switches to another toolhead, every
 action disabled; pause the mock print first for the paused button row),
 `runout-other-head` (the chooser for finishing a runout-paused print on another toolhead;
-U1 mock with `HELIX_MOCK_U1_EMPTY_PORTS=0`, so the runout head cannot refeed), `lock-screen`,
+U1 mock with `HELIX_MOCK_U1_EMPTY_PORTS=0`, so the runout head cannot refeed),
+`wifi-setup` and `wifi-setup-joined` (the K-Touch's first-run WiFi hint and its code, before and
+after a phone joins the setup network), `lock-screen`,
 `print-status`, `print-live` (starts the mock's sample print at 10x; `wait_for print_progress N`,
 then `freeze`, holds it at a fixed point for a stable capture; the next `demo` command restores
 the mock's previous speed), `print-tune`, `ams`, `camera`,
@@ -872,10 +892,13 @@ the volume steps and the volume HUD shows, then fades and saves the level 1.5 s 
 dialog, with AFC's position diagram or all four of Happy Hare's recovery buttons),
 `recovery-fault-u1-load` (a U1 head's failed load during a print, worded from its fault code;
 `HELIX_MOCK_PRINTER=snapmaker_u1`),
+`recovery-fault-hh-flowguard` (a FlowGuard clog with its trip reason and Clog Settings;
+`HELIX_MOCK_AMS=hh`),
 `recovery-fault-hub-blocked` (a tool change whose load the hub refuses, with the jog for the lane
 in the hub; `HELIX_MOCK_AMS=afc HELIX_MOCK_AMS_STATE=hubjam`),
 `spaghetti-detection`, `bed-check` (the modal a printer bed check raises when it stops a
-print), `guided-load` and `guided-load-confirm` (the steps a stock load wizard leaves to
+print), `external-print-nozzle` (the nozzle-size question for a print another client started,
+with a file sliced for 0.6 mm), `guided-load` and `guided-load-confirm` (the steps a stock load wizard leaves to
 the screen, opened on the hand-push step or on the extrusion question), `manual-load` (the
 manual load on the active nozzle, heating on the mock's heater, then the hand push).
 `spaghetti-detection` fetches its camera still from the mock's unreachable webcam, so set

@@ -20,8 +20,12 @@
 #include "home_layout_sync.h"
 #include "print_lifecycle_state.h"
 #include "printer_cache_registry.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_retarget.h"
 #include "printer_state.h"
+#include "spool_save_queue.h"
+#include "system/usage_actions.h"
 
 #include <spdlog/spdlog.h>
 
@@ -79,9 +83,7 @@ void forget_previous_connection() {
 } // namespace
 
 bool printer_connection_live() {
-    const auto state = static_cast<ConnectionState>(lv_subject_get_int(
-        get_printer_state().network_state().get_printer_connection_state_subject()));
-    return state != ConnectionState::DISCONNECTED && state != ConnectionState::FAILED;
+    return get_printer_state().network_state().connection_live();
 }
 
 PrinterSwitchFlow::PrinterSwitchFlow(Config*& config, AsyncLifetimeGuard& async, Restart restart)
@@ -243,7 +245,15 @@ void PrinterSwitchFlow::tear_down() {
         assert(false && "PrinterSwitchFlow teardown inside an UpdateQueue drain");
 #endif
     }
+    // A spool change still on its way belongs to the printer being left.
+    ui::SpoolSaveQueue::instance().abandon_all();
     m_restart.teardown();
+}
+
+bool PrinterSwitchFlow::rebuild() {
+    const bool connecting = m_restart.rebuild();
+    ui::SpoolSaveQueue::instance().show_abandoned(); // a screen is up to say it on
+    return connecting;
 }
 
 bool PrinterSwitchFlow::request_switch(const std::string& printer_id) {
@@ -320,6 +330,10 @@ bool PrinterSwitchFlow::switch_printer(const std::string& printer_id) {
     }
     // A wizard left by a switch has nothing for a late cancel to restore.
     clear_wizard_previous_printer_id();
+    // Reconnecting the printer already chosen is not a switch.
+    if (printer_id != previous_id) {
+        helix::usage::count(helix::usage::Action::PrinterSwitched);
+    }
 
     // Per-printer state lives at /printers/<active>/… and is reached via Config::df().
     // The active printer just changed, so df() now points at the new printer — fire every
@@ -332,7 +346,7 @@ bool PrinterSwitchFlow::switch_printer(const std::string& printer_id) {
         fmt::format(fmt::runtime(lv_tr("Switching to {}")), m_config->get_active_printer_name());
     paint_loading_card(title);
     tear_down();
-    const bool connecting = m_restart.rebuild();
+    const bool connecting = rebuild();
 
     m_restart.land_home();
     m_connected_printer_id = printer_id;
@@ -391,7 +405,7 @@ void PrinterSwitchFlow::add_printer_via_wizard() {
     // wizard).
     set_wizard_cancel_callback([this]() { cancel_add_printer_wizard(); });
 
-    const bool connecting = m_restart.rebuild();
+    const bool connecting = rebuild();
     m_connected_printer_id = new_id;
     await_connection(title, connecting);
 }
@@ -452,7 +466,7 @@ void PrinterSwitchFlow::restart_onto_restored_printer() {
         fmt::format(fmt::runtime(lv_tr("Switching to {}")), m_config->get_active_printer_name());
     paint_loading_card(title);
     tear_down();
-    const bool connecting = m_restart.rebuild();
+    const bool connecting = rebuild();
     m_restart.land_home();
     m_connected_printer_id = m_config->get_active_printer_id();
     await_connection(title, connecting);

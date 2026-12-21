@@ -22,6 +22,7 @@
 #include "active_material_provider.h"
 #include "ams_backend.h"
 #include "ams_gate_selector.h"
+#include "ams_lane_nouns.h"
 #include "ams_narration_matcher.h"
 #include "ams_state.h"
 #include "ams_step_model.h"
@@ -34,20 +35,25 @@
 #include "core/observer_factory.h"
 #include "core/static_subject_registry.h"
 #include "core/subject.h"
+#include "display_numbering.h"
+#include "fault_surface_correlation.h"
 #include "filament_database.h"
 #include "filament_op_dispatch.h"
 #include "filament_op_execute.h"
 #include "filament_op_heater.h"
 #include "filament_op_router.h"
 #include "filament_op_slot_resolver.h"
+#include "helix/ui/text_metrics.h"
 #include "helix_psram_attr.h"
 #include "lvgl.h"
 #include "moonraker_api.h"
 #include "panel_widget_size.h"
 #include "post_op_cooldown_manager.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "standard_macros.h"
 #include "subject_managed_panel.h"
+#include "system/usage_actions.h"
 #include "temperature_controller.h"
 #include "tool_change_request.h"
 #include "tool_state.h"
@@ -109,10 +115,137 @@ void release_operation() {
     AmsState::instance().sync_from_backend();
 }
 
+constexpr uint32_t kBackendBusyWaitMs = AmsOperationSidebar::kBackendBusyWaitMs;
+
+void dispatch_backend_load(int slot_index, FilamentOpTicket ticket, bool waited);
+
+/// One load waiting for the filament system to finish its own operation. Never
+/// more than one: a newer wait replaces it. Freed only from the update queue,
+/// never from inside its own observer or timer.
+struct BusyLoadWait {
+    int slot_index = -1;
+    FilamentOpTicket ticket = 0;
+    uint64_t generation = 0;
+    /// fault_surface_correlation::surfaced_count() when the wait began.
+    uint64_t faults_at_start = 0;
+    /// AmsState::backend_generation() when the wait began: a printer switch
+    /// meanwhile means the load belongs to a backend that is gone.
+    uint64_t backend_generation = 0;
+    ObserverGuard action_watch;
+    LvglTimerGuard cap_timer;
+};
+BusyLoadWait* g_busy_load_wait = nullptr;
+uint64_t g_busy_load_generation = 0;
+
+/// End the wait @p generation names, if it is still the live one, and dispatch
+/// its load once; @p capped (the firmware never came back) sends nothing.
+void finish_busy_load_wait(uint64_t generation, bool capped) {
+    BusyLoadWait* wait = g_busy_load_wait;
+    if (!wait || wait->generation != generation) {
+        return;
+    }
+    const int slot_index = wait->slot_index;
+    const FilamentOpTicket ticket = wait->ticket;
+    const bool faulted = fault_surface_correlation::surfaced_count() != wait->faults_at_start;
+    const bool switched = AmsState::instance().backend_generation() != wait->backend_generation;
+    g_busy_load_wait = nullptr;
+    delete wait;
+    if (switched) {
+        spdlog::info("[AmsSidebar] The printer's filament system changed during the wait; slot "
+                     "{} not loaded",
+                     slot_index);
+        backend_refused(ticket);
+        release_operation();
+        return;
+    }
+    if (capped) {
+        NOTIFY_WARNING(lv_tr("The filament system is still busy, so the load was not sent"));
+        backend_refused(ticket);
+        release_operation();
+        return;
+    }
+    if (faulted) {
+        // Happy Hare's failed load goes Loading -> Idle with only a console
+        // fault; loading into it would run under that fault's dialog. The count
+        // does not say which system raised the fault, so the user is told why the
+        // load did not go. Inert on ESP32, where nothing records faults.
+        spdlog::info("[AmsSidebar] A fault surfaced during the wait; slot {} not loaded",
+                     slot_index);
+        NOTIFY_WARNING(lv_tr("Load not sent: the printer reported an error while it waited"));
+        backend_refused(ticket);
+        release_operation();
+        return;
+    }
+    dispatch_backend_load(slot_index, ticket, /*waited=*/true);
+}
+
+} // namespace
+
+void drop_busy_load_wait() {
+    delete g_busy_load_wait;
+    g_busy_load_wait = nullptr;
+}
+
+namespace {
+
+/// The filament system is running an operation of its own: dispatch once its
+/// action reaches IDLE or ERROR, or once kBackendBusyWaitMs passes.
+void wait_for_backend_then_load(int slot_index, FilamentOpTicket ticket) {
+    if (BusyLoadWait* old = g_busy_load_wait) {
+        g_busy_load_wait = nullptr;
+        backend_refused(old->ticket);
+        delete old;
+    }
+    spdlog::info("[AmsSidebar] Filament system busy with its own operation; slot {} loads once "
+                 "it finishes",
+                 slot_index);
+    auto* wait = new BusyLoadWait{};
+    wait->slot_index = slot_index;
+    wait->ticket = ticket;
+    wait->generation = ++g_busy_load_generation;
+    wait->faults_at_start = fault_surface_correlation::surfaced_count();
+    wait->backend_generation = AmsState::instance().backend_generation();
+    g_busy_load_wait = wait;
+    const uint64_t generation = wait->generation;
+
+    wait->action_watch = observe<int>(
+        AmsState::instance().get_ams_action_subject(), wait,
+        [generation](BusyLoadWait*, int action) {
+            if (ams_action_holds_system(static_cast<AmsAction>(action))) {
+                return;
+            }
+            // One more tick first: a `!!` line that lands just after the Idle
+            // status is still processed before the fault count is read.
+            helix::ui::queue_update("AmsSidebar::busy_load_wait", [generation]() {
+                helix::ui::queue_update("AmsSidebar::busy_load_wait_settled", [generation]() {
+                    finish_busy_load_wait(generation, false);
+                });
+            });
+        },
+        AmsState::instance().get_subjects_lifetime());
+
+    lv_timer_t* t = lv_timer_create(
+        [](lv_timer_t* timer) {
+            const auto gen =
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(lv_timer_get_user_data(timer)));
+            if (g_busy_load_wait && g_busy_load_wait->generation == gen) {
+                g_busy_load_wait->cap_timer.release(); // repeat_count 1: LVGL frees it
+            }
+            spdlog::warn("[AmsSidebar] Filament system still busy after {} ms; load not sent",
+                         kBackendBusyWaitMs);
+            helix::ui::queue_update("AmsSidebar::busy_load_cap",
+                                    [gen]() { finish_busy_load_wait(gen, true); });
+        },
+        kBackendBusyWaitMs, reinterpret_cast<void*>(static_cast<uintptr_t>(generation)));
+    lv_timer_set_repeat_count(t, 1);
+    wait->cap_timer.reset(t);
+}
+
 /// A tier-1 load, re-planned against the backend as it is now: it runs after a
 /// preheat the firmware may have picked up or dropped a tool during, which
 /// flips load-vs-swap. Needs no sidebar, so it runs after the AMS panel closes.
-void dispatch_backend_load(int slot_index, FilamentOpTicket ticket) {
+/// @p waited: this load already waited out an operation the firmware ran itself.
+void dispatch_backend_load(int slot_index, FilamentOpTicket ticket, bool waited) {
     AmsBackend* backend = AmsState::instance().get_backend();
     if (!backend) {
         spdlog::warn("[AmsSidebar] Backend vanished before load dispatch (slot {})", slot_index);
@@ -122,6 +255,26 @@ void dispatch_backend_load(int slot_index, FilamentOpTicket ticket) {
     }
     AmsSystemInfo info;
     const BackendCaps caps = helix::ui::read_backend_caps(backend, info, slot_index);
+    if (!waited && ams_action_holds_system(info.action)) {
+        wait_for_backend_then_load(slot_index, ticket);
+        return;
+    }
+    if (waited && info.action == AmsAction::ERROR) {
+        // The firmware's own operation failed; its fault owns the screen.
+        spdlog::info("[AmsSidebar] Filament system faulted; slot {} not loaded", slot_index);
+        backend_refused(ticket);
+        release_operation();
+        return;
+    }
+    if (waited && info.filament_loaded && info.current_slot == slot_index) {
+        spdlog::info("[AmsSidebar] Filament system loaded slot {} itself; nothing to send",
+                     slot_index);
+        if (auto* heater = get_filament_op_heater()) {
+            heater->op_succeeded(ticket);
+        }
+        release_operation();
+        return;
+    }
     const FilamentOpPlan plan = plan_live_load(info, caps, slot_index);
     if (plan.tier != FilamentTier::AmsBackend) {
         // Only the tier-1 path reaches here, so anything else means the backend
@@ -223,6 +376,15 @@ HELIX_PSRAM_BSS helix::Subject s_check_gates_disabled{};
 HELIX_PSRAM_BSS helix::Subject s_load_hidden{};
 HELIX_PSRAM_BSS helix::Subject s_unload_hidden{};
 HELIX_PSRAM_BSS helix::Subject s_unload_picks{};
+// 1 while Load loads a slot with no picker (direct_load_slot()).
+HELIX_PSRAM_BSS helix::Subject s_load_direct{};
+/// The direct Load's label: "Load", or "Load Gate 2" ("Gate 2" where that does not fit)
+/// when it loads a selected gate.
+HELIX_PSRAM_BSS helix::Subject s_load_direct_text{};
+HELIX_PSRAM_BSS char s_load_direct_text_buf[64];
+/// Check Slots' label, "Slots" where the whole one does not fit.
+HELIX_PSRAM_BSS helix::Subject s_check_gates_text{};
+HELIX_PSRAM_BSS char s_check_gates_text_buf[64];
 HELIX_PSRAM_BSS helix::Subject s_mount_hidden{};
 HELIX_PSRAM_BSS helix::Subject s_mount_disabled{};
 HELIX_PSRAM_BSS helix::Subject s_park_hidden{};
@@ -231,6 +393,10 @@ HELIX_PSRAM_BSS helix::Subject s_action_reason{};
 HELIX_PSRAM_BSS helix::Subject s_action_reason_shown{};
 HELIX_PSRAM_BSS char s_action_reason_buf[192];
 HELIX_PSRAM_BSS helix::Subject s_supports_reset{};
+/// 1 while the unit refuses commands because it was switched off: Enable shows.
+HELIX_PSRAM_BSS helix::Subject s_enable_shown{};
+/// 1 while a job holds the machine: Enable's reinit would select and home under it.
+HELIX_PSRAM_BSS helix::Subject s_enable_disabled{};
 HELIX_PSRAM_BSS helix::Subject s_cancel_shown{};
 /// 1 where the backend can check its gates: Check Slots shows.
 HELIX_PSRAM_BSS helix::Subject s_check_gates_shown{};
@@ -259,6 +425,7 @@ void reset_button_gating_subjects() {
     lv_subject_set_int(&s_load_hidden, 0);
     lv_subject_set_int(&s_unload_hidden, 0);
     lv_subject_set_int(&s_unload_picks, 0);
+    lv_subject_set_int(&s_load_direct, 0);
     // Mount and Park appear only where a backend says its heads dock.
     lv_subject_set_int(&s_mount_hidden, 1);
     lv_subject_set_int(&s_mount_disabled, 1);
@@ -269,11 +436,15 @@ void reset_button_gating_subjects() {
     // Shown by default, as on most backends; refresh_button_gating() hides it
     // where Reset has nothing to clear.
     lv_subject_set_int(&s_supports_reset, 1);
+    lv_subject_set_int(&s_enable_shown, 0);
+    lv_subject_set_int(&s_enable_disabled, 0);
     lv_subject_set_int(&s_cancel_shown, 0);
     lv_subject_set_int(&s_check_gates_shown, 0);
     lv_subject_set_int(&s_stepper_shown, 0);
     lv_subject_set_int(&s_mounted_shown, 0);
     lv_subject_set_string(&s_mounted_text, "");
+    lv_subject_set_string(&s_load_direct_text, lv_tr("Load"));
+    lv_subject_set_string(&s_check_gates_text, lv_tr("Check Slots"));
 }
 
 void init_button_gating_subjects() {
@@ -282,19 +453,24 @@ void init_button_gating_subjects() {
     }
     // The statics are built before lv_init(), so `&` is null until init: take the Subjects.
     for (helix::Subject* subject :
-         {std::addressof(s_unload_disabled), std::addressof(s_load_disabled),
-          std::addressof(s_reset_disabled), std::addressof(s_check_gates_disabled),
-          std::addressof(s_load_hidden), std::addressof(s_unload_hidden),
-          std::addressof(s_unload_picks), std::addressof(s_mount_hidden),
-          std::addressof(s_mount_disabled), std::addressof(s_park_hidden),
-          std::addressof(s_park_disabled), std::addressof(s_action_reason_shown),
-          std::addressof(s_supports_reset), std::addressof(s_cancel_shown),
-          std::addressof(s_check_gates_shown), std::addressof(s_stepper_shown),
-          std::addressof(s_mounted_shown)}) {
+         {std::addressof(s_unload_disabled),     std::addressof(s_load_disabled),
+          std::addressof(s_reset_disabled),      std::addressof(s_check_gates_disabled),
+          std::addressof(s_load_hidden),         std::addressof(s_unload_hidden),
+          std::addressof(s_unload_picks),        std::addressof(s_load_direct),
+          std::addressof(s_mount_hidden),        std::addressof(s_mount_disabled),
+          std::addressof(s_park_hidden),         std::addressof(s_park_disabled),
+          std::addressof(s_action_reason_shown), std::addressof(s_supports_reset),
+          std::addressof(s_enable_shown),        std::addressof(s_enable_disabled),
+          std::addressof(s_cancel_shown),        std::addressof(s_check_gates_shown),
+          std::addressof(s_stepper_shown),       std::addressof(s_mounted_shown)}) {
         subject->init_int(0);
     }
     s_action_reason.init_string(s_action_reason_buf, nullptr, sizeof(s_action_reason_buf), "");
     s_mounted_text.init_string(s_mounted_text_buf, nullptr, sizeof(s_mounted_text_buf), "");
+    s_load_direct_text.init_string(s_load_direct_text_buf, nullptr, sizeof(s_load_direct_text_buf),
+                                   "");
+    s_check_gates_text.init_string(s_check_gates_text_buf, nullptr, sizeof(s_check_gates_text_buf),
+                                   "");
     reset_button_gating_subjects();
     s_subjects.publish("ams_sidebar_unload_disabled", &s_unload_disabled);
     s_subjects.publish("ams_sidebar_load_disabled", &s_load_disabled);
@@ -303,6 +479,9 @@ void init_button_gating_subjects() {
     s_subjects.publish("ams_sidebar_load_hidden", &s_load_hidden);
     s_subjects.publish("ams_sidebar_unload_hidden", &s_unload_hidden);
     s_subjects.publish("ams_sidebar_unload_picks", &s_unload_picks);
+    s_subjects.publish("ams_sidebar_load_direct", &s_load_direct);
+    s_subjects.publish("ams_sidebar_load_direct_text", &s_load_direct_text);
+    s_subjects.publish("ams_sidebar_check_gates_text", &s_check_gates_text);
     s_subjects.publish("ams_sidebar_mount_hidden", &s_mount_hidden);
     s_subjects.publish("ams_sidebar_mount_disabled", &s_mount_disabled);
     s_subjects.publish("ams_sidebar_park_hidden", &s_park_hidden);
@@ -310,6 +489,8 @@ void init_button_gating_subjects() {
     s_subjects.publish("ams_sidebar_action_reason", &s_action_reason);
     s_subjects.publish("ams_sidebar_action_reason_shown", &s_action_reason_shown);
     s_subjects.publish("ams_sidebar_supports_reset", &s_supports_reset);
+    s_subjects.publish("ams_sidebar_enable_shown", &s_enable_shown);
+    s_subjects.publish("ams_sidebar_enable_disabled", &s_enable_disabled);
     s_subjects.publish("ams_sidebar_cancel_shown", &s_cancel_shown);
     s_subjects.publish("ams_sidebar_check_gates_shown", &s_check_gates_shown);
     s_subjects.publish("ams_sidebar_stepper_shown", &s_stepper_shown);
@@ -396,13 +577,32 @@ void AmsOperationSidebar::register_callbacks_static() {
                  self->handle_check_gates();
              }
          }},
+        {"ams_sidebar_enable_clicked",
+         [](lv_event_t* e) {
+             if (auto* self = from_event(e)) {
+                 self->handle_enable_unit();
+             }
+         }},
         {"ams_sidebar_settings_clicked", on_settings_clicked_cb},
         {"ams_sidebar_cancel_clicked", [](lv_event_t*) { helix::ui::abort_ams_operation(); }},
+        // Without device extras the next-load row never shows, so its cancel has nothing to do.
+        {"ams_sidebar_next_load_cancel_clicked",
+         [](lv_event_t*) {
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+             helix::ui::assign_next_load(0);
+#endif
+         }},
         {"ams_sidebar_buffer_clicked", [](lv_event_t*) { BufferStatusModal::show_for(-1); }},
         {"ams_sidebar_loaded_card_clicked",
          [](lv_event_t* e) {
              if (auto* self = from_event(e)) {
                  self->handle_loaded_card_tap();
+             }
+         }},
+        {"ams_sidebar_action_resized",
+         [](lv_event_t* e) {
+             if (auto* self = from_event(e)) {
+                 self->fit_action_labels();
              }
          }},
         {"ams_sidebar_load_clicked",
@@ -610,6 +810,11 @@ void AmsOperationSidebar::init_observers() {
         },
         AmsState::instance().get_subjects_lifetime());
 
+    steps_revision_observer_ = observe<int>(
+        AmsState::instance().get_ams_operation_steps_revision_subject(), this,
+        [](AmsOperationSidebar* self, int /*revision*/) { self->rebuild_steps_if_list_changed(); },
+        AmsState::instance().get_subjects_lifetime());
+
     // Current slot observer: updates loaded card display and reset button label
     current_slot_observer_ = observe<int>(
         AmsState::instance().get_current_slot_subject(), this,
@@ -780,6 +985,7 @@ void AmsOperationSidebar::cleanup() {
     // across panel switches is unsafe — the sidebar may be destroyed while the
     // observer still holds a raw pointer to it.
     action_observer_.reset();
+    steps_revision_observer_.reset();
     current_slot_observer_.reset();
     bypass_spool_observer_.reset();
     color_observer_.reset();
@@ -860,7 +1066,35 @@ void AmsOperationSidebar::update_check_gates_visibility() {
         return;
     }
     AmsBackend* backend = AmsState::instance().get_backend();
-    lv_subject_set_int(&s_check_gates_shown, backend && backend->supports_gate_check() ? 1 : 0);
+    // A unit the user switched off refuses every probe: Enable takes Check Slots' cell.
+    const helix::IUnitLink* link = backend ? backend->as<helix::IUnitLink>() : nullptr;
+    const bool enable_offered = link && link->unit_enable_offered();
+    lv_subject_set_int(&s_enable_shown, enable_offered ? 1 : 0);
+    lv_subject_set_int(&s_check_gates_shown,
+                       backend && backend->supports_gate_check() && !enable_offered ? 1 : 0);
+}
+
+// Action Labels
+
+void AmsOperationSidebar::fit_action_labels() {
+    if (!s_gating_subjects_initialized || !sidebar_root_ || s_gating_owner != this) {
+        return;
+    }
+    // DECLARATIVE_OK: measured layout; which form shows depends on drawn text width.
+    auto label_of = [this](const char* name) {
+        lv_obj_t* btn = lv_obj_find_by_name(sidebar_root_, name);
+        return btn ? ui_button_get_label(btn) : nullptr;
+    };
+    const char* load = helix::ui::text_that_fits(
+        label_of("btn_load_bypass"), load_direct_full_.c_str(), load_direct_short_.c_str());
+    if (strcmp(lv_subject_get_string(&s_load_direct_text), load) != 0) {
+        lv_subject_set_string(&s_load_direct_text, load);
+    }
+    const char* check = helix::ui::text_that_fits(label_of("btn_check_gates"), lv_tr("Check Slots"),
+                                                  lv_tr("Slots"));
+    if (strcmp(lv_subject_get_string(&s_check_gates_text), check) != 0) {
+        lv_subject_set_string(&s_check_gates_text, check);
+    }
 }
 
 // Reset Button Label
@@ -1416,7 +1650,10 @@ void AmsOperationSidebar::update_step_progress(AmsAction action) {
             known_op = narrated->firmware_step_operation();
     }
     if (known_op) {
-        if (!step_progress_ || current_operation_type_ != *known_op) {
+        // A run that follows an idle starts on a fresh bar, even when its list
+        // equals the last run's: that bar still shows the last run finished.
+        if (!step_progress_ || current_operation_type_ != *known_op ||
+            prev_ams_action_ == AmsAction::IDLE) {
             recreate_step_progress_for_operation(*known_op);
         }
     } else if (auto detection = detect_step_operation(
@@ -1506,6 +1743,38 @@ bool AmsOperationSidebar::is_extruder_below_target() const {
     return current_deci < (target_deci - helix::ui::kPreheatMarginC * 10);
 }
 
+void AmsOperationSidebar::rebuild_steps_if_list_changed() {
+    if (!active_ || !step_progress_container_ || !step_progress_) {
+        return;
+    }
+    AmsBackend* backend = AmsState::instance().get_backend();
+    if (!backend) {
+        return;
+    }
+    const OperationStepModel model = operation_step_model(*backend, current_operation_type_);
+    // An operation that ended leaves no list; the bar goes away with the action.
+    if (model.steps.empty() || model.suppressed) {
+        return;
+    }
+    const auto& shown = current_step_model_.steps;
+    const bool same = shown.size() == model.steps.size() &&
+                      std::equal(shown.begin(), shown.end(), model.steps.begin(),
+                                 [](const OperationStep& a, const OperationStep& b) {
+                                     return a.label == b.label && a.live_temp == b.live_temp;
+                                 });
+    if (same) {
+        return;
+    }
+    spdlog::debug("[AmsSidebar] Step list changed ({} -> {} steps): rebuilding the bar",
+                  shown.size(), model.steps.size());
+    recreate_step_progress_for_operation(current_operation_type_);
+    // The new bar starts with every step pending, and the index observer only
+    // reports a change: put the highlight where the step subject already is.
+    if (step_index_subject_) {
+        apply_backend_step_index(lv_subject_get_int(step_index_subject_));
+    }
+}
+
 void AmsOperationSidebar::refresh_heat_step_display() {
     if (!active_ || !step_progress_) {
         return;
@@ -1529,11 +1798,45 @@ AmsOperationSidebar::OpInputs AmsOperationSidebar::read_op_inputs() const {
                 !backend->load_unloads_toolhead_now()};
 }
 
+namespace {
+/// The slot Load loads with no picker (resolve_direct_load_slot()). handle_load(), Load's
+/// gating and its label all ask this.
+std::optional<int> direct_load_slot() {
+    const AmsBackend* backend = AmsState::instance().get_backend();
+    if (!backend) {
+        return std::nullopt;
+    }
+    const auto info = AmsState::instance().system_info();
+    return helix::ui::resolve_direct_load_slot(
+        info ? *info : AmsSystemInfo{}, backend->is_bypass_active(),
+        backend->supports_gate_select(), ToolState::instance().has_multiple_toolheads());
+}
+} // namespace
+
 helix::ui::FilamentActionSet AmsOperationSidebar::read_filament_actions() const {
     // AmsState's shared reading: every observer a sync wakes reads the same one.
     const auto info = AmsState::instance().system_info();
-    return helix::ui::decide_filament_actions(helix::ui::read_filament_head_view(
-        AmsState::instance().get_backend(), printer_state_, info.get()));
+    AmsBackend* backend = AmsState::instance().get_backend();
+    helix::ui::FilamentActionSet actions = helix::ui::decide_filament_actions(
+        helix::ui::read_filament_head_view(backend, printer_state_, info.get()));
+    // A Load with no picker answers to the gating of the slot it loads, as that slot's menu
+    // does, not the assigned lane's: the bypass spool's own, or the selected gate's.
+    const std::optional<int> direct = actions.load.visible ? direct_load_slot() : std::nullopt;
+    if (direct && *direct == kExternalSpoolSlot) {
+        actions.load.enabled = !helix::ui::read_external_spool_gating(
+                                    backend, printer_state_.print_state().get_print_lifecycle())
+                                    .load_disabled;
+        actions.load.reason.clear();
+    } else if (direct) {
+        helix::ui::OpButtonState lane = helix::ui::op_blocked_state(
+            info && info->is_busy(), printer_state_.print_state().get_print_lifecycle(),
+            backend->filament_ops_self_home());
+        lane.slot_has_filament = true;
+        lane.print_blocks_load = helix::ui::print_blocks_load_now(backend, printer_state_);
+        actions.load.enabled = !helix::ui::compute_op_button_gating(lane).load_disabled;
+        actions.load.reason.clear();
+    }
+    return actions;
 }
 
 helix::ui::MachineOpGating AmsOperationSidebar::read_machine_op_gating() const {
@@ -1564,6 +1867,18 @@ void AmsOperationSidebar::refresh_button_gating() {
     lv_subject_set_int(&s_unload_hidden, actions.unload.visible ? 0 : 1);
     lv_subject_set_int(&s_unload_disabled, actions.unload.enabled ? 0 : 1);
     lv_subject_set_int(&s_unload_picks, actions.unload_opens_picker ? 1 : 0);
+    const std::optional<int> direct = direct_load_slot();
+    lv_subject_set_int(&s_load_direct, direct ? 1 : 0);
+    const AmsBackend* direct_backend = AmsState::instance().get_backend();
+    if (direct && *direct >= 0 && direct_backend) {
+        load_direct_short_ = helix::ui::active_tool_lane_label(
+            helix::lane_noun_for(*direct_backend, *direct), *direct);
+        load_direct_full_ = fmt::format(fmt::runtime(lv_tr("Load {}")), load_direct_short_);
+    } else {
+        load_direct_full_ = lv_tr("Load");
+        load_direct_short_ = load_direct_full_;
+    }
+    fit_action_labels();
     lv_subject_set_int(&s_mount_hidden, actions.mount.visible ? 0 : 1);
     lv_subject_set_int(&s_mount_disabled, actions.mount.enabled ? 0 : 1);
     lv_subject_set_int(&s_park_hidden, actions.park.visible ? 0 : 1);
@@ -1581,9 +1896,11 @@ void AmsOperationSidebar::refresh_button_gating() {
     const auto machine = read_machine_op_gating();
     lv_subject_set_int(&s_reset_disabled, machine.reset_disabled ? 1 : 0);
     lv_subject_set_int(&s_check_gates_disabled, machine.check_gates_disabled ? 1 : 0);
+    lv_subject_set_int(&s_enable_disabled, enable_blocked_by_job() ? 1 : 0);
 
     AmsBackend* backend = AmsState::instance().get_backend();
     lv_subject_set_int(&s_supports_reset, backend && backend->supports_reset() ? 1 : 0);
+    update_check_gates_visibility();
 
     // Cancel stands in for the action buttons while an operation runs that the
     // backend can stop: the sidebar is where the operation is watched.
@@ -1646,12 +1963,17 @@ bool AmsOperationSidebar::refuse_if_busy_or_printing(bool load) const {
 }
 
 void AmsOperationSidebar::handle_load() {
-    // The picker opens on every printer: it names the slot the load will feed
-    // (each head's Assigned Tool slot), which on a one-head printer is the
-    // whole question. A load of any other slot is a slot tap.
     if (refuse_if_busy_or_printing(/*load=*/true)) {
         return;
     }
+    // With bypass engaged Load loads the bypass spool, as its own Load does; with a gate
+    // selected and nothing loaded it loads that gate. Any other lane is still a slot tap away.
+    if (const std::optional<int> direct = direct_load_slot()) {
+        handle_load_with_preheat(*direct);
+        return;
+    }
+    // Otherwise the picker opens on every printer: it names the slot the load will feed
+    // (each head's Assigned Tool slot), which on a one-head printer is the whole question.
     open_head_picker(HeadPickOp::Load);
 }
 
@@ -1808,6 +2130,7 @@ void AmsOperationSidebar::handle_unload(int slot_index, bool lane_in_toolhead) {
         heater && heater->refuse_while_heating(FilamentHeatOp::Unload, this, "[AmsSidebar]")) {
         return;
     }
+    helix::usage::count(helix::usage::Action::FilamentUnloadUi);
 
     // Build the UNLOAD stepper first (HEATING + correct step list).
     if (target_slot >= 0) {
@@ -1904,6 +2227,28 @@ void AmsOperationSidebar::handle_check_gates() {
                            : AmsErrorHelper::not_supported("Gate check not supported");
     if (error.result != AmsResult::SUCCESS) {
         helix::ui::notify_ams_error(error, lv_tr("Check slots failed"));
+    }
+}
+
+bool AmsOperationSidebar::enable_blocked_by_job() const {
+    // The backend refuses on the same rule (refuse_if_printing with paused_blocks).
+    return job_holds_machine(printer_state_.print_state().get_print_lifecycle());
+}
+
+void AmsOperationSidebar::handle_enable_unit() {
+    AmsBackend* backend = AmsState::instance().get_backend();
+    helix::IUnitLink* link = backend ? backend->as<helix::IUnitLink>() : nullptr;
+    if (!link || !link->unit_enable_offered()) {
+        return;
+    }
+    if (enable_blocked_by_job()) {
+        spdlog::info("[AmsSidebar] Enable refused: a job holds the machine");
+        NOTIFY_WARNING(lv_tr("Finish or cancel the print first"));
+        return;
+    }
+    spdlog::info("[AmsSidebar] Enable requested");
+    if (const AmsError error = link->enable_unit(); !error.success()) {
+        helix::ui::notify_ams_error(error, lv_tr("Enable failed"));
     }
 }
 
@@ -2004,8 +2349,10 @@ void AmsOperationSidebar::handle_load_with_preheat(int slot_index) {
         heater && heater->refuse_while_heating(FilamentHeatOp::Load, this, "[AmsSidebar]")) {
         return;
     }
-    start_operation(plan.ams_call == helix::ui::AmsCall::Load ? StepOperationType::LOAD_FRESH
-                                                              : StepOperationType::LOAD_SWAP,
+    helix::usage::count(helix::usage::Action::FilamentLoadUi);
+    start_operation(helix::ui::load_is_swap(plan, info, caps, slot_index)
+                        ? StepOperationType::LOAD_SWAP
+                        : StepOperationType::LOAD_FRESH,
                     slot_index);
 
     // The backend's load homes inside its own ensure_homed_then() once the
@@ -2013,7 +2360,9 @@ void AmsOperationSidebar::handle_load_with_preheat(int slot_index) {
     run_backend_op_after_preheat(
         FilamentHeatOp::Load,
         helix::ui::preheat_skip_reason(plan, StandardMacroSlot::LoadFilament, backend), slot_index,
-        [slot_index](FilamentOpTicket ticket) { dispatch_backend_load(slot_index, ticket); });
+        [slot_index](FilamentOpTicket ticket) {
+            dispatch_backend_load(slot_index, ticket, /*waited=*/false);
+        });
 }
 
 void AmsOperationSidebar::run_backend_op_after_preheat(

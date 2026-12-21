@@ -112,54 +112,58 @@ std::string format_file_size(size_t bytes) {
     return std::string(buf);
 }
 
-// with_seconds selects the :SS-bearing variant of the same pattern. The
-// 12H/24H decision itself lives here only, so format_time() and
-// format_time_with_seconds() can't drift apart on which setting wins.
-static const char* get_time_format_string(bool with_seconds = false) {
+// The 12H/24H decision lives here only, so every time shape follows the same
+// setting.
+enum class TimeShape { Minutes, Seconds, MinutesNoPeriod };
+
+static const char* get_time_format_string(TimeShape shape) {
     TimeFormat format = DisplaySettingsManager::instance().get_time_format();
     // %I = hour (01-12, zero-padded) — POSIX standard, works on musl and glibc.
-    // Callers strip the leading zero for cleaner display.
+    // format_time_as() strips the leading zero for cleaner display.
     // NOTE: %l (space-padded hour) is a GNU extension NOT supported by musl libc,
     // which produces empty strings on K1C (MIPS/musl) and other musl-based targets.
     if (format == TimeFormat::HOUR_12) {
-        return with_seconds ? "%I:%M:%S %p" : "%I:%M %p";
+        return shape == TimeShape::Seconds ? "%I:%M:%S" : "%I:%M";
     }
-    return with_seconds ? "%H:%M:%S" : "%H:%M";
+    return shape == TimeShape::Seconds ? "%H:%M:%S" : "%H:%M";
+}
+
+static std::string format_time_as(const struct tm* tm_info, TimeShape shape) {
+    if (!tm_info) {
+        return helix::format::UNAVAILABLE;
+    }
+
+    const bool format_is_12h =
+        DisplaySettingsManager::instance().get_time_format() == TimeFormat::HOUR_12;
+    char buf[16];
+    strftime(buf, sizeof(buf), get_time_format_string(shape), tm_info);
+
+    std::string result(buf);
+    if (!format_is_12h) {
+        return result;
+    }
+    // %I produces "01"-"12"; the leading zero goes. 24H "08:30" keeps it.
+    if (!result.empty() && result[0] == '0') {
+        result.erase(0, 1);
+    }
+    if (shape == TimeShape::MinutesNoPeriod) {
+        return result;
+    }
+    // The marker comes from the active language, not libc's %p, which is English or empty
+    // where the C library has no locale for it.
+    return helix::locale::format_localized_12h_time(result, tm_info->tm_hour >= 12);
 }
 
 std::string format_time(const struct tm* tm_info) {
-    if (!tm_info) {
-        return helix::format::UNAVAILABLE;
-    }
-
-    char buf[16];
-    strftime(buf, sizeof(buf), get_time_format_string(), tm_info);
-
-    std::string result(buf);
-    // Strip leading zero only for 12H format (%I produces "01"-"12")
-    // 24H "08:30" should keep the zero
-    if (DisplaySettingsManager::instance().get_time_format() == TimeFormat::HOUR_12 &&
-        !result.empty() && result[0] == '0') {
-        result.erase(0, 1);
-    }
-    return result;
+    return format_time_as(tm_info, TimeShape::Minutes);
 }
 
 std::string format_time_with_seconds(const struct tm* tm_info) {
-    if (!tm_info) {
-        return helix::format::UNAVAILABLE;
-    }
+    return format_time_as(tm_info, TimeShape::Seconds);
+}
 
-    char buf[16];
-    strftime(buf, sizeof(buf), get_time_format_string(/*with_seconds=*/true), tm_info);
-
-    std::string result(buf);
-    // Same leading-zero strip as format_time() — only 12H's %I needs it.
-    if (DisplaySettingsManager::instance().get_time_format() == TimeFormat::HOUR_12 &&
-        !result.empty() && result[0] == '0') {
-        result.erase(0, 1);
-    }
-    return result;
+std::string format_time_short(const struct tm* tm_info) {
+    return format_time_as(tm_info, TimeShape::MinutesNoPeriod);
 }
 
 // Applies a struct-tm formatter to a timestamp in local time; "Unknown" when

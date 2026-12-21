@@ -13,6 +13,7 @@
 #include "json_utils.h"
 #include "lane_source_store.h"
 #include "lane_translation.h"
+#include "local_spool_ref.h"
 #include "moonraker_error.h"
 #include "spoolman_types.h"
 
@@ -34,6 +35,8 @@ namespace {
 /// helix_filament_id_source's value on a record whose `filament_id` is the
 /// linked spool's own Orca id rather than the catalog pick's.
 constexpr const char* kFilamentIdSourceSpoolman = "spoolman";
+/// ...the linked spool being one of the printer's own registry.
+constexpr const char* kFilamentIdSourceLocal = "local";
 /// ...and on one whose `filament_id` is the material family's Generic preset,
 /// standing in for a product no catalog entry or tracker names.
 constexpr const char* kFilamentIdSourceGeneric = "generic";
@@ -45,8 +48,7 @@ constexpr const char* kSpoolLinkAdopted = "adopted";
 //   Tool -> "T<i>"       (0-based, Orca/Mainsail tool convention)
 // Both carry the SAME 0-based inner "lane" field (to_lane_data_record).
 std::string format_lane_key(int slot_index, LaneKeyStyle style) {
-    return style == LaneKeyStyle::Tool ? "T" + std::to_string(slot_index)
-                                       : "lane" + std::to_string(slot_index + 1);
+    return record_lane_name(slot_index, style);
 }
 
 std::string format_iso8601(std::chrono::system_clock::time_point tp) {
@@ -87,28 +89,9 @@ nlohmann::json weight_or_null(float grams) {
 
 } // namespace
 
-/// The #RRGGBB entries of a comma-separated multi-color list, blanks dropped.
-std::vector<std::string> split_colors(const std::string& csv) {
-    std::vector<std::string> out;
-    size_t start = 0;
-    while (start <= csv.size()) {
-        const size_t comma = csv.find(',', start);
-        const std::string item(text_io::trim(
-            csv.substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
-        if (!item.empty()) {
-            uint32_t rgb = 0;
-            if (helix::parse_hex_color(item.c_str(), rgb)) {
-                char buf[16];
-                std::snprintf(buf, sizeof(buf), "#%06X", rgb & 0x00FFFFFFu);
-                out.emplace_back(buf);
-            }
-        }
-        if (comma == std::string::npos) {
-            break;
-        }
-        start = comma + 1;
-    }
-    return out;
+std::string record_lane_name(int slot_index, LaneKeyStyle style) {
+    return style == LaneKeyStyle::Tool ? "T" + std::to_string(slot_index)
+                                       : "lane" + std::to_string(slot_index + 1);
 }
 
 bool is_bypass_record(const nlohmann::json& record) {
@@ -121,8 +104,10 @@ bool is_bypass_record(const nlohmann::json& record) {
 }
 
 OrcaFilamentId orca_filament_id_for(const FilamentSlotOverride& o) {
-    if (o.spoolman_id > 0 && !o.spoolman_orca_filament_id.empty())
-        return {o.spoolman_orca_filament_id, kFilamentIdSourceSpoolman};
+    if (const LinkedSpool link = spool_link_of(o);
+        link.any() && !o.spoolman_orca_filament_id.empty())
+        return {o.spoolman_orca_filament_id,
+                link.spoolman_id > 0 ? kFilamentIdSourceSpoolman : kFilamentIdSourceLocal};
     if (std::string orca = helix::printer::FilamentCatalog::orca_id_for(o.catalog_id);
         !orca.empty())
         return {std::move(orca), nullptr};
@@ -139,79 +124,101 @@ OrcaFilamentId orca_filament_id_for(const FilamentSlotOverride& o) {
 
 nlohmann::json to_lane_data_record(int slot_index, const FilamentSlotOverride& o,
                                    LaneKeyStyle style) {
-    nlohmann::json j;
-    j["lss_version"] = kLaneDataLssVersion;
-    j["writer"] = kLaneDataWriter;
+    helix::json_util::ObjectBuilder j;
+    j.add("lss_version", kLaneDataLssVersion);
+    j.add("writer", kLaneDataWriter);
     // A string: OrcaSlicer drops a numeric lane. 0-based whatever the key style.
-    j["lane"] = std::to_string(slot_index);
-    j["lane_name"] =
-        o.external_mirror ? std::string(kBypassLaneName) : format_lane_key(slot_index, style);
-    j["loaded"] = o.loaded.has_value() ? nlohmann::json(*o.loaded) : nlohmann::json(nullptr);
+    j.add("lane", std::to_string(slot_index));
+    j.add("lane_name",
+          o.external_mirror ? std::string(kBypassLaneName) : format_lane_key(slot_index, style));
+    if (o.loaded.has_value()) {
+        j.add("loaded", *o.loaded);
+    } else {
+        j.add("loaded", nullptr);
+    }
     // Pure black is a colour; color_set, not the value, says whether there is one.
     if (o.color_set) {
         char buf[16];
         std::snprintf(buf, sizeof(buf), "#%06X", o.color_rgb & 0x00FFFFFFu);
-        j["color"] = buf;
+        j.add("color", buf);
     } else {
-        j["color"] = nullptr;
+        j.add("color", nullptr);
     }
     // Lane spec `colors` and `color_mode`: the list only for two or more
     // colors, and the mode beside it. "solid" only where a write knew the
     // count: a firmware mirror names a color, never how many the spool has.
     const std::vector<std::string> colors = split_colors(o.multi_color_hexes);
     if (o.color_set && colors.size() >= 2) {
-        j["colors"] = colors;
-        j["color_mode"] = std::string(color_mode::to_spec(o.color_mode));
+        j.add_strings("colors", colors);
+        j.add("color_mode", std::string(color_mode::to_spec(o.color_mode)));
     } else {
-        j["colors"] = nullptr;
-        j["color_mode"] = o.color_set && o.colors_stated
-                              ? nlohmann::json(std::string(color_mode::kSolid))
-                              : nlohmann::json(nullptr);
+        j.add("colors", nullptr);
+        if (o.color_set && o.colors_stated) {
+            j.add("color_mode", std::string(color_mode::kSolid));
+        } else {
+            j.add("color_mode", nullptr);
+        }
     }
     // `color` stays #RRGGBB, the form every reader of the record takes, so
     // translucency rides a key of its own.
     if (o.color_set && o.translucent.has_value())
-        j["helix_translucent"] = *o.translucent;
+        j.add("helix_translucent", *o.translucent);
     // Two strings. OrcaSlicer matches `material` by exact equality against its
     // library and falls back to a PLA preset on a miss, so `material` carries
     // a matchable string and `filament_type` the precise one ("ASA-GF").
     const std::string match =
         o.material.empty() ? std::string{} : filament::orca_match_type(o.material);
-    j["material"] = text_or_null(match);
-    j["filament_type"] = text_or_null(o.material);
-    j["vendor_name"] = text_or_null(o.brand);
-    j["name"] = text_or_null(o.spool_name);
-    j["spool_id"] = positive_or_null(o.spoolman_id);
-    j["spoolman_filament_id"] = positive_or_null(o.spoolman_filament_id);
+    j.add("material", text_or_null(match));
+    j.add("filament_type", text_or_null(o.material));
+    j.add("vendor_name", text_or_null(o.brand));
+    j.add("name", text_or_null(o.spool_name));
+    // `spool_id` is Spoolman's alone; a registry spool is named by `spool`.
+    const LinkedSpool link = spool_link_of(o);
+    j.add("spool_id", positive_or_null(link.spoolman_id));
+    if (link.local_spool_id > 0)
+        j.add("spool", spool_registry::local_ref_json(link.local_spool_id));
+    j.add("spoolman_filament_id", positive_or_null(o.spoolman_filament_id));
     // Orca reads filament_id and never vendor_name, and on a null id it picks
     // the first visible preset of the type, of any brand and any bed
     // temperature (orca_filament_id_for() says which id).
     OrcaFilamentId orca = orca_filament_id_for(o);
-    j["filament_id"] = orca.id.empty() ? nlohmann::json(nullptr) : nlohmann::json(orca.id);
+    if (orca.id.empty()) {
+        j.add("filament_id", nullptr);
+    } else {
+        j.add("filament_id", orca.id);
+    }
     if (orca.source != nullptr)
-        j["helix_filament_id_source"] = orca.source;
+        j.add("helix_filament_id_source", orca.source);
     // Resolved at emit time, so a material change picks up fresh defaults.
     const ResolvedTemps temps = resolved_temps(o);
-    j["bed_temp"] = positive_or_null(temps.bed_temp);
-    j["nozzle_temp"] = positive_or_null(temps.nozzle_temp);
-    j["remaining_weight_g"] = weight_or_null(o.remaining_weight_g);
-    j["total_weight_g"] = weight_or_null(o.total_weight_g);
-    j["scan_time"] = nullptr;
+    j.add("bed_temp", positive_or_null(temps.bed_temp));
+    j.add("nozzle_temp", positive_or_null(temps.nozzle_temp));
+    j.add("remaining_weight_g", weight_or_null(o.remaining_weight_g));
+    j.add("total_weight_g", weight_or_null(o.total_weight_g));
+    j.add("scan_time", nullptr);
     // HelixScreen's own keys. Omitted when empty, so a lane without them
     // squats no names in the shared namespace.
     if (!o.color_name.empty())
-        j["helix_color_name"] = o.color_name;
+        j.add("helix_color_name", o.color_name);
     if (!o.catalog_id.empty())
-        j["helix_catalog_id"] = o.catalog_id;
+        j.add("helix_catalog_id", o.catalog_id);
     if (!o.product_name.empty())
-        j["helix_product_name"] = o.product_name;
+        j.add("helix_product_name", o.product_name);
     if (o.spoolman_vendor_id > 0)
-        j["helix_spoolman_vendor_id"] = o.spoolman_vendor_id;
+        j.add("helix_spoolman_vendor_id", o.spoolman_vendor_id);
     if (!o.fingerprint.empty())
-        j["helix_fingerprint"] = o.fingerprint;
+        j.add("helix_fingerprint", o.fingerprint);
     if (o.spool_link_adopted && o.spoolman_id > 0)
-        j["helix_spool_link"] = kSpoolLinkAdopted;
-    return j;
+        j.add("helix_spool_link", kSpoolLinkAdopted);
+    if (o.cleared_over) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "#%06X", o.cleared_over->rgb & 0x00FFFFFFu);
+        j.add("helix_cleared_over", helix::json_util::ObjectBuilder()
+                                        .add("filament_type", o.cleared_over->material)
+                                        .add("color", buf)
+                                        .build());
+    }
+    return j.build();
 }
 
 std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const nlohmann::json& j) {
@@ -259,19 +266,19 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
         colors && colors->is_array()) {
         std::string joined;
         size_t count = 0;
-        for (const auto& c : *colors) {
+        helix::json_util::for_each_element(*colors, [&](const nlohmann::json& c) {
             if (!c.is_string()) {
-                continue;
+                return;
             }
-            const ColorReading color = read_lane_color(c.get<std::string>());
+            const ColorReading color = read_lane_color(helix::json_util::as_string(c));
             if (color.kind != ColorReadingKind::Observed) {
-                continue;
+                return;
             }
             char buf[16];
             std::snprintf(buf, sizeof(buf), "#%06X", color.rgb & 0x00FFFFFFu);
             joined += (joined.empty() ? "" : ",") + std::string(buf);
             ++count;
-        }
+        });
         if (count >= 2) {
             o.multi_color_hexes = std::move(joined);
             o.color_mode = color_mode::normalize(helix::json_util::safe_string(j, "color_mode"));
@@ -284,7 +291,10 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
         o.material = helix::json_util::safe_string(j, "material");
     o.brand = string_with_alias(j, "vendor_name", "vendor");
     o.spool_name = string_with_alias(j, "name", "spool_name");
-    o.spoolman_id = helix::json_util::safe_int(j, "spool_id", 0);
+    LinkedSpool link = LinkedSpool::spoolman(helix::json_util::safe_int(j, "spool_id", 0));
+    if (!link.any()) {
+        link = LinkedSpool::local(spool_registry::parse_local_ref(j).value_or(0));
+    }
     o.bed_temp = helix::json_util::safe_int(j, "bed_temp", 0);
     o.nozzle_temp = helix::json_util::safe_int(j, "nozzle_temp", 0);
     o.spoolman_vendor_id = int_with_alias(j, "helix_spoolman_vendor_id", "spoolman_vendor_id");
@@ -295,9 +305,11 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
     if (o.spoolman_filament_id <= 0)
         o.spoolman_filament_id =
             helix::json_util::read_integer_field(j, "filament_id").value_or(o.spoolman_filament_id);
-    // Only an id our own record says came from Spoolman: a catalog-derived one
-    // is recomputed on emit, and another tool's `filament_id` is not ours.
-    if (helix::json_util::safe_string(j, "helix_filament_id_source") == kFilamentIdSourceSpoolman) {
+    set_spool_link(o, link);
+    // Only an id our own record says came from the linked spool: a catalog-derived
+    // one is recomputed on emit, and another tool's `filament_id` is not ours.
+    if (const std::string source = helix::json_util::safe_string(j, "helix_filament_id_source");
+        source == kFilamentIdSourceSpoolman || source == kFilamentIdSourceLocal) {
         std::string orca = helix::json_util::safe_string(j, "filament_id");
         if (helix::is_usable_orca_filament_id(orca))
             o.spoolman_orca_filament_id = std::move(orca);
@@ -317,6 +329,13 @@ std::optional<std::pair<int, FilamentSlotOverride>> from_lane_data_record(const 
                                                     j, "helix_spool_link") == kSpoolLinkAdopted;
     if (const auto loaded = helix::json_util::read_field<bool>(j, "loaded"))
         o.loaded = *loaded;
+    if (const auto* cleared = helix::json_util::find_object(j, "helix_cleared_over")) {
+        const std::string material = helix::json_util::safe_string(*cleared, "filament_type");
+        const ColorReading color =
+            read_lane_color(helix::json_util::safe_string(*cleared, "color"));
+        if (!material.empty() && color.kind == ColorReadingKind::Observed)
+            o.cleared_over = FilamentSlotOverride::FirmwarePair{material, color.rgb};
+    }
     return std::make_pair(slot_index, o);
 }
 
@@ -341,6 +360,7 @@ FilamentSlotOverride extras_only(const FilamentSlotOverride& o, ExtrasFields fie
         kept.total_weight_g = o.total_weight_g;
     }
     kept.fingerprint = o.fingerprint;
+    kept.local_spool_id = spool_link_of(o).local_spool_id;
     return kept;
 }
 
@@ -361,29 +381,29 @@ parse_namespace_document(const nlohmann::json& namespace_doc, LaneKeyStyle key_s
     // is not, otherwise the incumbent stays, so the outcome does not depend on
     // iteration order.
     std::unordered_map<int, bool> canonical_seen;
-    for (auto it = namespace_doc.begin(); it != namespace_doc.end(); ++it) {
-        const std::string& key = it.key();
-        if (!it.value().is_object())
-            continue;
-        const auto parsed = from_lane_data_record(it.value());
-        if (!parsed) {
-            spdlog::debug("[FilamentSlotOverrideStore:{}] unreadable record under {}", log_tag,
-                          key);
-            continue;
-        }
-        const int idx = parsed->first;
-        const bool canonical = (key == format_lane_key(idx, key_style));
-        auto seen = canonical_seen.find(idx);
-        if (seen == canonical_seen.end() || (canonical && !seen->second)) {
-            if (seen != canonical_seen.end()) {
-                spdlog::warn("[FilamentSlotOverrideStore:{}] two records name slot {}; taking "
-                             "the one under {}",
-                             log_tag, idx, key);
+    helix::json_util::for_each_member(
+        namespace_doc, [&](const std::string& key, const nlohmann::json& value) {
+            if (!value.is_object())
+                return;
+            const auto parsed = from_lane_data_record(value);
+            if (!parsed) {
+                spdlog::debug("[FilamentSlotOverrideStore:{}] unreadable record under {}", log_tag,
+                              key);
+                return;
             }
-            records[idx] = LaneDataRecord{parsed->second, it.value()};
-            canonical_seen[idx] = canonical;
-        }
-    }
+            const int idx = parsed->first;
+            const bool canonical = (key == format_lane_key(idx, key_style));
+            auto seen = canonical_seen.find(idx);
+            if (seen == canonical_seen.end() || (canonical && !seen->second)) {
+                if (seen != canonical_seen.end()) {
+                    spdlog::warn("[FilamentSlotOverrideStore:{}] two records name slot {}; taking "
+                                 "the one under {}",
+                                 log_tag, idx, key);
+                }
+                records[idx] = LaneDataRecord{parsed->second, value};
+                canonical_seen[idx] = canonical;
+            }
+        });
     return records;
 }
 
@@ -411,16 +431,16 @@ FilamentSlotOverride user_override_from_slot_info(const SlotInfo& edited,
     FilamentSlotOverride ovr;
     ovr.brand = edited.brand;
     ovr.spool_name = edited.spool_name;
-    ovr.spoolman_id = edited.spoolman_id;
     ovr.spoolman_filament_id = edited.spoolman_filament_id;
     ovr.spoolman_vendor_id = edited.spoolman_vendor_id;
+    set_spool_link(ovr, spool_link_of(edited));
     ovr.spoolman_orca_filament_id = edited.spoolman_orca_filament_id;
     ovr.remaining_weight_g = edited.remaining_weight_g;
     ovr.total_weight_g = edited.total_weight_g;
     ovr.color_name = edited.color_name;
     // A linked spool owns its material, so a linked record keeps the spool's
     // spelling; a backend's normalized spelling is for firmware.
-    ovr.material = edited.spoolman_id > 0 ? edited.material : material;
+    ovr.material = has_tracked_spool(edited) ? edited.material : material;
     ovr.catalog_id = edited.catalog_id;
     ovr.product_name = edited.product_name;
     if (is_declarable_color(edited.color_rgb)) {
@@ -429,10 +449,9 @@ FilamentSlotOverride user_override_from_slot_info(const SlotInfo& edited,
         // Written beside the color as `color_mode`, so the edit states its count.
         ovr.colors_stated = true;
         ovr.translucent = edited.translucent;
-        if (split_colors(edited.multi_color_hexes).size() >= 2) {
-            ovr.multi_color_hexes = edited.multi_color_hexes;
-            ovr.color_mode = color_mode::normalize(edited.color_mode);
-        }
+        StoredColors colors = stored_colors(edited);
+        ovr.multi_color_hexes = std::move(colors.multi_color_hexes);
+        ovr.color_mode = std::move(colors.color_mode);
     }
     ovr.loaded = slot_status_reports_filament(edited.status);
     populate_temps_from_slot_info(ovr, edited);
@@ -440,8 +459,8 @@ FilamentSlotOverride user_override_from_slot_info(const SlotInfo& edited,
     ovr.fingerprint = prior != nullptr ? prior->fingerprint : std::string{};
     // An edit that keeps an adopted spool keeps it adopted; picking a spool
     // makes it the user's.
-    ovr.spool_link_adopted =
-        prior != nullptr && prior->spool_link_adopted && prior->spoolman_id == edited.spoolman_id;
+    ovr.spool_link_adopted = prior != nullptr && prior->spool_link_adopted &&
+                             spool_link_of(*prior) == spool_link_of(edited);
     return ovr;
 }
 
@@ -680,9 +699,7 @@ void FilamentSlotOverrideStore::clear_async(int slot_index, SaveCallback cb) {
         });
 }
 
-// =============================================================================
 // Seated-lane persistence
-// =============================================================================
 
 void FilamentSlotOverrideStore::save_key_async(const std::string& key, nlohmann::json value,
                                                SaveCallback cb) {
@@ -843,16 +860,14 @@ std::optional<int> FilamentSlotOverrideStore::load_seated_slot_blocking() {
     return idx;
 }
 
-// =============================================================================
 // Shared firmware -> lane_data mirror helper
-// =============================================================================
 
 bool mirror_firmware_to_lane_data(FilamentSlotOverrideStore* store,
                                   std::unordered_map<int, FilamentSlotOverride>& overrides,
                                   int slot_index, uint32_t firmware_color,
                                   const std::string& firmware_material, bool slot_has_filament,
                                   MirrorPolicy policy, const std::string& log_tag,
-                                  std::optional<bool> firmware_translucent) {
+                                  std::optional<bool> firmware_translucent, bool keeps_color_list) {
     // No filament = no signal. Don't establish a phantom lane_data entry for
     // an empty slot; clear_override paths handle ejection.
     //
@@ -886,7 +901,7 @@ bool mirror_firmware_to_lane_data(FilamentSlotOverrideStore* store,
             // Another color is another filament: a list the record held is
             // stale, so it states one color in its place. A record that named
             // no list stays silent, leaving a tag's or Spoolman's list standing.
-            if (!ovr.multi_color_hexes.empty()) {
+            if (!keeps_color_list && !ovr.multi_color_hexes.empty()) {
                 ovr.multi_color_hexes.clear();
                 ovr.color_mode.clear();
                 ovr.colors_stated = true;
@@ -947,9 +962,7 @@ bool mirror_firmware_to_lane_data(FilamentSlotOverrideStore* store,
     return true;
 }
 
-// =============================================================================
 // SlotFingerprintTracker
-// =============================================================================
 
 FingerprintEvent SlotFingerprintTracker::observe(int slot_index, const std::string& observed,
                                                  std::string* previous) {
@@ -1054,22 +1067,22 @@ bool persist_override_external_identity(FilamentSlotOverrideStore* store,
         return false;
     }
     FilamentSlotOverride& ovr = it->second;
-    const int stated = spoolman.spoolman_id.value_or(0);
-    if (stated <= 0) {
+    const LinkedSpool stated = described_spool(spoolman);
+    if (!stated.any()) {
         return false;
     }
     // A record naming no spool (a firmware mirror), or one whose spool an
     // earlier outside link set, takes the link the lane reports now, so the
     // lane_data it emits carries that spool and its Orca id. A spool the user
     // picked describes that spool, and an outside link does not replace it.
-    const bool relink = ovr.spoolman_id != stated;
-    if (relink && ovr.spoolman_id > 0 && !ovr.spool_link_adopted) {
+    const bool relink = spool_link_of(ovr) != stated;
+    if (relink && has_tracked_spool(ovr) && !ovr.spool_link_adopted) {
         return false;
     }
 
     bool changed = false;
     if (relink) {
-        ovr.spoolman_id = stated;
+        set_spool_link(ovr, stated);
         ovr.spool_link_adopted = true;
         // The previous spool's pick and weights describe that spool.
         ovr.catalog_id.clear();
@@ -1131,9 +1144,9 @@ FilamentSlotOverride external_lane_record(const SlotInfo& spool) {
     ovr.material = spool.material;
     ovr.brand = spool.brand;
     ovr.spool_name = spool.spool_name;
-    ovr.spoolman_id = spool.spoolman_id;
     ovr.spoolman_filament_id = spool.spoolman_filament_id;
     ovr.spoolman_vendor_id = spool.spoolman_vendor_id;
+    set_spool_link(ovr, spool_link_of(spool));
     ovr.spoolman_orca_filament_id = spool.spoolman_orca_filament_id;
     ovr.remaining_weight_g = spool.remaining_weight_g;
     ovr.total_weight_g = spool.total_weight_g;
@@ -1145,6 +1158,10 @@ FilamentSlotOverride external_lane_record(const SlotInfo& spool) {
     ovr.color_set = is_declarable_color(spool.color_rgb);
     if (ovr.color_set) {
         ovr.translucent = spool.translucent;
+        StoredColors colors = stored_colors(spool);
+        ovr.colors_stated = !colors.multi_color_hexes.empty();
+        ovr.multi_color_hexes = std::move(colors.multi_color_hexes);
+        ovr.color_mode = std::move(colors.color_mode);
     }
     populate_temps_from_slot_info(ovr, spool);
     return ovr;
@@ -1158,9 +1175,9 @@ SlotInfo external_spool_from_record(const FilamentSlotOverride& record) {
     info.material = record.material;
     info.brand = record.brand;
     info.spool_name = record.spool_name;
-    info.spoolman_id = record.spoolman_id;
     info.spoolman_filament_id = record.spoolman_filament_id;
     info.spoolman_vendor_id = record.spoolman_vendor_id;
+    set_spool_link(info, spool_link_of(record));
     info.spoolman_orca_filament_id = record.spoolman_orca_filament_id;
     info.remaining_weight_g = record.remaining_weight_g;
     info.total_weight_g = record.total_weight_g;
@@ -1170,6 +1187,8 @@ SlotInfo external_spool_from_record(const FilamentSlotOverride& record) {
     if (record.color_set) {
         info.color_rgb = record.color_rgb;
         info.translucent = record.translucent.value_or(false);
+        info.multi_color_hexes = record.multi_color_hexes;
+        info.color_mode = record.color_mode;
     }
     info.nozzle_temp_min = record.nozzle_temp;
     info.nozzle_temp_max = record.nozzle_temp;
@@ -1178,7 +1197,7 @@ SlotInfo external_spool_from_record(const FilamentSlotOverride& record) {
 }
 
 bool same_bypass_spool(const FilamentSlotOverride& a, const FilamentSlotOverride& b) {
-    return a.spoolman_id == b.spoolman_id && a.material == b.material &&
+    return spool_link_of(a) == spool_link_of(b) && a.material == b.material &&
            a.color_set == b.color_set && (!a.color_set || a.color_rgb == b.color_rgb) &&
            a.brand == b.brand && a.spool_name == b.spool_name;
 }
@@ -1215,6 +1234,24 @@ void save_override_async(FilamentSlotOverrideStore* store, int slot_index,
                 withdraw_pending(lane, err);
             }
         });
+}
+
+void clear_override_async(FilamentSlotOverrideStore* store, int slot_index, const std::string& tag,
+                          const char* noun, LaneId lane) {
+    store->clear_async(slot_index, [tag, slot_index, noun, lane, filed = pending_filings(lane)](
+                                       bool success, const std::string& err) {
+        if (!success) {
+            spdlog::warn("{} {} delete failed for slot {}: {}", tag, noun, slot_index, err);
+        }
+        if (pending_filings(lane) != filed) {
+            return;
+        }
+        if (success) {
+            acknowledge_pending(lane);
+        } else {
+            withdraw_pending(lane, err);
+        }
+    });
 }
 
 void persist_staged_override(FilamentSlotOverrideStore* store, std::mutex& mutex,

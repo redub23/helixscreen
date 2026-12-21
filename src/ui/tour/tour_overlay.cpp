@@ -55,6 +55,7 @@ TourOverlay::TourOverlay(std::vector<TourStep> steps, AdvanceCb on_next, SkipCb 
     subjects_.publish("tour_next_text", &next_text_subject_);
     lv_xml_register_event_cb(nullptr, "on_tour_skip", on_skip_cb);
     lv_xml_register_event_cb(nullptr, "on_tour_next", on_next_cb);
+    lv_xml_register_event_cb(nullptr, "on_tour_key", on_key_cb);
     build_tree();
 }
 
@@ -103,6 +104,12 @@ void TourOverlay::on_skip_cb(lv_event_t* e) {
     self->on_skip_cb_();
 }
 
+void TourOverlay::on_key_cb(lv_event_t* e) {
+    if (lv_event_get_key(e) == LV_KEY_ESC) {
+        on_skip_cb(e);
+    }
+}
+
 void TourOverlay::on_next_cb(lv_event_t* e) {
     TourOverlay* self = overlay_of(e);
     if (!self || !self->on_next_cb_)
@@ -135,6 +142,7 @@ void TourOverlay::place_highlight(const lv_area_t& target_rect) {
     lv_obj_set_pos(highlight_, target_rect.x1 - pad, target_rect.y1 - pad);
     lv_obj_set_size(highlight_, (target_rect.x2 - target_rect.x1) + 2 * pad,
                     (target_rect.y2 - target_rect.y1) + 2 * pad);
+    // DECLARATIVE_OK: C++-built overlay, placed from measured rects
     lv_obj_set_hidden(highlight_, false);
 }
 
@@ -288,7 +296,7 @@ void TourOverlay::show_step(size_t index) {
     if (has_target) {
         place_highlight(target_rect);
     } else {
-        lv_obj_set_hidden(highlight_, true);
+        lv_obj_set_hidden(highlight_, true); // DECLARATIVE_OK: C++-built overlay
     }
 
     lv_obj_set_hidden(tooltip_, false); // DECLARATIVE_OK: C++-built overlay

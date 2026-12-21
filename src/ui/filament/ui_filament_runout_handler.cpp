@@ -20,8 +20,10 @@
 #include "non_filament_pause.h"
 #include "print_control_buttons.h"
 #include "print_lifecycle_state.h" // For PrintState enum
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "runout_other_head.h"
+#include "runout_surface_ownership.h"
 #include "runtime_config.h"
 #include "translation_loader.h"
 
@@ -46,9 +48,7 @@ std::optional<helix::runout_other_head::RunoutFacts> printer_facts(int runout_he
 
 } // namespace
 
-// ============================================================================
 // FilamentRunoutHandler Implementation
-// ============================================================================
 
 FilamentRunoutHandler::FilamentRunoutHandler(IMoonrakerAPI* api) : api_(api) {
     // A pause's other cause can arrive after the pause did, by which time the
@@ -73,9 +73,7 @@ FilamentRunoutHandler::~FilamentRunoutHandler() {
     spdlog::trace("[FilamentRunoutHandler] Destroyed");
 }
 
-// ============================================================================
 // State Transition Handler
-// ============================================================================
 
 void FilamentRunoutHandler::on_print_state_changed(::PrintState old_state, ::PrintState new_state) {
     (void)old_state;
@@ -134,13 +132,12 @@ void FilamentRunoutHandler::watch_for_runout_while_paused() {
 
 void FilamentRunoutHandler::stop_watching_for_runout() {
     watching_paused_ = false;
+    backend_fault_timer_.reset();
     runout_signature_observer_.reset();
     pause_cause_observer_.reset();
 }
 
-// ============================================================================
 // Runout Detection and Modal Display
-// ============================================================================
 
 void FilamentRunoutHandler::check_and_show_runout_guidance() {
     // Only show once per pause event
@@ -149,7 +146,8 @@ void FilamentRunoutHandler::check_and_show_runout_guidance() {
     }
 
     // Skip if AMS/MMU present and not forced (runout during swaps is normal)
-    if (!get_runtime_config()->should_show_runout_modal()) {
+    const auto gate = get_runtime_config()->runout_modal_gate();
+    if (gate == RuntimeConfig::RunoutModalGate::Suppress) {
         return;
     }
 
@@ -168,6 +166,10 @@ void FilamentRunoutHandler::check_and_show_runout_guidance() {
     // paused for an unrelated reason. A loaded lane that lost filament still
     // counts.
     if (const auto lane = sensor_mgr.real_runout_lane()) {
+        if (gate == RuntimeConfig::RunoutModalGate::AwaitBackendFault &&
+            !backend_runout_fault_overdue()) {
+            return;
+        }
         // The lane the runout came from names the head Load and Unload act on,
         // even after the user's new spool clears the sensor.
         runout_lane_ = *lane;
@@ -183,6 +185,45 @@ void FilamentRunoutHandler::check_and_show_runout_guidance() {
         show_runout_guidance_modal();
         runout_modal_shown_for_pause_ = true;
     }
+}
+
+bool FilamentRunoutHandler::backend_runout_fault_overdue() {
+    namespace ro = helix::runout_ownership;
+    const auto facts = ro::current_facts(get_printer_state().print_state().pause_sample_tick());
+    switch (ro::decide(facts)) {
+    case ro::Surface::Backend:
+        spdlog::debug("[FilamentRunoutHandler] The filament system's runout fault is on "
+                      "screen - no guidance");
+        return false;
+    case ro::Surface::AwaitBackend: {
+        const uint32_t wait_ms = ro::recheck_in_ms(facts);
+        spdlog::debug("[FilamentRunoutHandler] Waiting {} ms for the filament system's own "
+                      "runout fault",
+                      wait_ms);
+        lv_timer_t* timer = lv_timer_create(
+            [](lv_timer_t* t) {
+                auto* self = static_cast<FilamentRunoutHandler*>(lv_timer_get_user_data(t));
+                // A one-shot timer deletes itself after this callback.
+                self->backend_fault_timer_.release();
+                if (self->watching_paused_) {
+                    self->check_and_show_runout_guidance();
+                    if (self->runout_modal_shown_for_pause_) {
+                        self->stop_watching_for_runout();
+                    }
+                }
+            },
+            wait_ms, this);
+        lv_timer_set_repeat_count(timer, 1);
+        backend_fault_timer_.reset(timer);
+        return false;
+    }
+    case ro::Surface::Ours:
+        spdlog::info("[FilamentRunoutHandler] No runout fault from the filament system within "
+                     "{} ms of the pause - showing guidance",
+                     facts.grace_ms);
+        return true;
+    }
+    return false;
 }
 
 void FilamentRunoutHandler::show_runout_guidance_modal() {
@@ -398,6 +439,7 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
         spdlog::error("[FilamentRunoutHandler] Failed to create runout guidance modal");
         return;
     }
+    runout_modal_.set_alert(helix::alerts::Alert::FilamentRunout);
     // This dialog is the account of the runout: a toast saying the same would
     // cover it.
     helix::FilamentSensorManager::instance().set_runout_explained(runout_lane_);
@@ -442,9 +484,7 @@ void FilamentRunoutHandler::show_runout_guidance_modal() {
         helix::FilamentSensorManager::instance().subjects_lifetime());
 }
 
-// ============================================================================
 // Load Dispatch
-// ============================================================================
 
 void FilamentRunoutHandler::dispatch_load() {
     spdlog::info("[FilamentRunoutHandler] User chose to load filament after runout");
@@ -459,9 +499,7 @@ void FilamentRunoutHandler::dispatch_load() {
     helix::ui::execute_filament_load(backend, slot, "[FilamentRunoutHandler]");
 }
 
-// ============================================================================
 // Unload Dispatch
-// ============================================================================
 
 void FilamentRunoutHandler::dispatch_unload() {
     spdlog::info("[FilamentRunoutHandler] User chose to unload filament after runout");
@@ -500,9 +538,7 @@ void FilamentRunoutHandler::dispatch_unload() {
     helix::ui::execute_filament_unload(backend, slot, loaded, "[FilamentRunoutHandler]");
 }
 
-// ============================================================================
 // Purge Dispatch
-// ============================================================================
 
 void FilamentRunoutHandler::dispatch_purge() {
     spdlog::info("[FilamentRunoutHandler] User chose to purge after runout");

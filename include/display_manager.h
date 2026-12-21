@@ -229,9 +229,7 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_first_boot_orientation;
     }
 
-    // ========================================================================
     // Display Sleep Management
-    // ========================================================================
 
     /**
      * @brief Check inactivity and trigger display sleep if timeout exceeded
@@ -255,11 +253,19 @@ class DisplayManager : public helix::ICalibrationSink {
     void wake_display();
 
     /**
+     * @brief Act on Ctrl+Alt+Fn VT switch signals (#955). Main loop, every pass.
+     *
+     * A switch away wakes the panel for the console and keeps it awake until the
+     * screen comes back. A no-op on backends without VT switching.
+     */
+    void service_vt_switch();
+
+    /**
      * @brief Force display ON at startup, at the saved brightness
      *
      * Clears any sleep or dim state a previous instance left behind and applies
-     * DisplaySettingsManager's brightness, so it must run after that manager's
-     * subjects exist (after PrinterSession::init_core_subjects()).
+     * the saved brightness. Must run after DisplaySettingsManager's subjects
+     * exist; before that only the 100% init_display() forces is known.
      */
     void ensure_display_on();
 
@@ -434,9 +440,7 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_color_transform;
     }
 
-    // ========================================================================
     // Touch Calibration
-    // ========================================================================
 
     /**
      * @brief Apply touch calibration at runtime
@@ -556,9 +560,7 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     void run_rotation_probe();
 
-    // ========================================================================
     // Static Timing Functions (portable across platforms)
-    // ========================================================================
 
     /**
      * @brief Get current tick count in milliseconds
@@ -586,9 +588,7 @@ class DisplayManager : public helix::ICalibrationSink {
      */
     void wait_for_work(uint32_t ms);
 
-    // ========================================================================
     // Window Resize Handler (Desktop/SDL)
-    // ========================================================================
 
     /**
      * @brief Callback type for resize notifications

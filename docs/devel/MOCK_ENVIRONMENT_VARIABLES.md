@@ -333,6 +333,34 @@ Serve a JSON file as the result of `server.helix.3mf_conversions`, the printer-s
 | **Default** | unset (no converter) |
 | **File** | `src/mock/moonraker_client_mock_files.cpp` |
 
+### `HELIX_MOCK_CONFIG_DIR`
+
+Serve the mock printer's Klipper config root from a local directory, and write every config save back into it, so a `--test` run's Save edits files you can read afterwards.
+
+A Klipper restart re-reads `[extruder]` from the file last written, so `nozzle_diameter` follows the config. Config backups and restores copy files inside the directory; the backups stay there as `.helix_backups/`.
+
+| Property | Value |
+|----------|-------|
+| **Values** | path to a directory (each file under it is served as `config/<relative path>`) |
+| **Default** | unset (the config root is empty unless a mock printer injects files) |
+| **File** | `src/mock/moonraker_api_mock.cpp` (`MoonrakerAPIMock`, `MoonrakerFileTransferAPIMock::upload_file`) |
+
+Put a `printer.cfg` (with its includes) in the directory, and the config editor reads, backs up and rewrites it as it would on a printer.
+
+```bash
+HELIX_MOCK_CONFIG_DIR=/tmp/mock-config ./build/bin/helix-screen --test -vv
+```
+
+### `HELIX_MOCK_RESTART_KEEPS_OLD_VALUES`
+
+A mock Klipper restart ignores the config files written since the last one and reports the values it had, so a restart-checked save (nozzle size, probe) fails its check and the edit is undone.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` on |
+| **Default** | unset |
+| **File** | `src/mock/moonraker_client_mock_discovery.cpp` (`apply_written_config`) |
+
 ### `HELIX_MOCK_PLUGINS_DIR`
 
 Serve the `config/helixscreen/plugins/` folder of the mock printer from a local directory, so a `--test` run lists and downloads plugins exactly like a printer would.
@@ -397,6 +425,20 @@ The simulated print start runs a motors-sync motor sync after homing only when t
 ```bash
 # AWD printer: the print start shows the Motor sync step
 HELIX_MOCK_OBJECTS="motors_sync" HELIX_MOCK_AUTO_PRINT=1 ./build/bin/helix-screen --test --sim-speed 6 -vv
+```
+
+### `HELIX_MOCK_DASHBOARD_REAL`
+
+Keep the mock printer but let the Printers dashboard watch the configured printers over real connections. The watch connections subscribe and read only, so a real printer's state and settings are untouched; the mock stands in for the active printer, which would publish its own state if it were real.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1`, `true`, `yes` or `on` enables; anything else leaves it off |
+| **Default** | unset (each dashboard printer is a mock: printing, paused, idle or unreachable by its position) |
+| **File** | `src/application/moonraker_manager.cpp` (`create_watch_client`) |
+
+```bash
+HELIX_MOCK_DASHBOARD_REAL=1 ./build/bin/helix-screen --test -vv
 ```
 
 ### `HELIX_MOCK_REPLAY`
@@ -589,6 +631,8 @@ as discovery treats a WebRTC or HLS camera on a real printer. Each entry gets
 its own `/webcamN/` path so the `[CameraWidget] Stream started (camera='...')`
 log line shows which one a view is streaming. The mock serves no frames, so the
 widget stays on "Connecting Camera..." either way; the log line is the evidence.
+`Name=URL` streams that entry from an absolute MJPEG URL instead, such as a
+local test server, for a live view without a printer.
 
 ```bash
 # Two MJPEG cameras plus a WebRTC one: open the camera widget's gear icon in
@@ -672,6 +716,7 @@ Printer Events button shows the plugin's journal. `HELIX_MOCK_PLR` adds the `plr
 | `photos` | on unless `plugin_features.photos` is `false`. `HELIX_MOCK_PHOTOS=unavailable` reports it `available: false`, `reason: "snapshot_unreachable: ..."`, so the screen takes the photos |
 | `file_analysis`, `server_edits`, `config_edit`, `storage` | always on, `Ready` |
 | `signal_macro_migration` | on, `Ready`; `server.helix.signal_migration` answers `state: "nothing"` |
+| `companion_status` | on, `Ready`; `server.helix.companion_status` answers `{"status": <the posted status>}` |
 
 The mock reports no `vendor_ad5x` or `vendor_ace` entry, so its AD5X and ACE backends poll as
 they do without the plugin. The mock has no `server.helix.config`, so a config edit falls back
@@ -920,13 +965,13 @@ Select the mock AMS topology/type.
 
 | Property | Value |
 |----------|-------|
-| **Values** | `none`, `happy_hare` / `hh`, `ace`, `afc`, `afc_ace`, `afc_ace2`, `afc_cfs`, `afc_bmcu`, `toolchanger` / `tc`, `mixed`, `multi`, `torture`, `stealth`, `afc_direct`, `vivid`, `ifs`, `htlf`, `snapmaker`, `medusahc` / `medusahc-ktc` / `medusahc-tn`, `ifs-module`, `cfs`, `openams`, `multiace`, `indx`, `lane_status` |
+| **Values** | `none`, `happy_hare` / `hh`, `ace`, `afc`, `afc_ace`, `afc_ace2`, `afc_cfs`, `afc_bmcu`, `toolchanger` / `tc`, `mixed`, `multi`, `torture`, `stealth`, `afc_direct`, `canvas`, `vivid`, `ifs`, `htlf`, `snapmaker`, `medusahc` / `medusahc-ktc` / `medusahc-tn`, `ifs-module`, `cfs`, `openams`, `multiace`, `indx`, `lane_status` |
 | **Default** | The persona's own (`helix::mock::effective_mock_ams`): `toolchanger` on `creator5`, `ifs` on `ad5x`, `cfs` on `k2`, `snapmaker` on `snapmaker_u1`; Happy Hare mock hardware (production backend) on every other persona that publishes `mmu` |
 | **File** | `src/printer/ams_backend.cpp` |
 
 | Value | Units | What it simulates |
 |-------|-------|-------------------|
-| *(unset)* | 1 | The persona's default AMS (see **Default**). Where that is Happy Hare it is **mock HARDWARE, real backend**: Happy Hare 4 on one ERCF (`HELIX_AMS_GATES` gates, spools 1-8 of the mock Spoolman in turn, gate 1 loaded, gate 4 empty), publishing `mmu`, `mmu_machine` and the v4 configfile sections and answering `MMU_LOAD` / `MMU_UNLOAD` / `MMU_EJECT` / `MMU_SELECT` / `MMU_SELECT_BYPASS` / `MMU_HOME` / `T<n>` with frame-by-frame `action` and `filament_pos`, plus `MMU_GATE_MAP`, `MMU_TTG_MAP`, `MMU_ENDLESS_SPOOL`, `MMU_PRELOAD`, `MMU_RECOVER`, `MMU_SYNC_FEEDBACK` and `MMU_FAN` (`src/mock/moonraker_client_mock_happy_hare.cpp`), so real discovery builds the production `AmsBackendHappyHare`. Setting any knob only `AmsBackendMock` serves (`helix::mock::kMockBackendKnobs`: `HELIX_MOCK_AMS_STATE` other than `idle`, the `HELIX_MOCK_DRYER*` / `HELIX_MOCK_DRYING` family, `HELIX_MOCK_AMS_ENV`, `HELIX_MOCK_NO_HUMIDITY`, `HELIX_MOCK_REMAP*`, `HELIX_MOCK_BUFFER_STATE`, `HELIX_MOCK_AMS_UNITS`) keeps the default on `AmsBackendMock`'s Happy Hare simulation |
+| *(unset)* | 1 | The persona's default AMS (see **Default**). Where that is Happy Hare it is **mock HARDWARE, real backend**: Happy Hare 4 on one ERCF (`HELIX_AMS_GATES` gates, spools 1-8 of the mock Spoolman in turn, gate 1 loaded, gate 4 empty), publishing `mmu`, `mmu_machine` and the v4 configfile sections and answering `MMU_LOAD` / `MMU_UNLOAD` / `MMU_EJECT` / `MMU_SELECT` / `MMU_SELECT_BYPASS` / `MMU_HOME` / `T<n>` with frame-by-frame `action` and `filament_pos` (and `next_tool` through a `T<n>` change; under `HELIX_MOCK_AUTO_PRINT` a print expects 5 tool changes, the first tool's load among them, and plays a `T<n>` to the next filled gate at each fifth of the print, counting `num_toolchanges`), plus `MMU_GATE_MAP`, `MMU_TTG_MAP`, `MMU_ENDLESS_SPOOL`, `MMU_PRELOAD`, `MMU_RECOVER`, `MMU_SYNC_FEEDBACK` and `MMU_FAN` (`src/mock/moonraker_client_mock_happy_hare.cpp`), so real discovery builds the production `AmsBackendHappyHare`. Setting any knob only `AmsBackendMock` serves (`helix::mock::kMockBackendKnobs`: `HELIX_MOCK_AMS_STATE` other than `idle`, the `HELIX_MOCK_DRYER*` / `HELIX_MOCK_DRYING` family, `HELIX_MOCK_AMS_ENV`, `HELIX_MOCK_NO_HUMIDITY`, `HELIX_MOCK_REMAP*`, `HELIX_MOCK_BUFFER_STATE`, `HELIX_MOCK_AMS_UNITS`) keeps the default on `AmsBackendMock`'s Happy Hare simulation |
 | `happy_hare` / `hh` | 1 | The Happy Hare mock hardware above, whatever scenario knobs are set |
 | `none` | - | No mock AMS at all |
 | `ace` | 1 | **One ACE Pro on the ACEPRO driver - mock HARDWARE, real backend.** Publishes the manager `ace` (and its `ace_state` twin) and `ace_instance_0` in the shape of a live Kobra S1 capture (fw `V1.3.856`, #1069) with no `mmu`, so real discovery builds the production `AmsBackendAce` on its object path. Four slots whatever `HELIX_AMS_GATES` says: a green PLA (seated, feed assist on), a white PETG, a red PETG and an empty bay; dryer off at the unit's 34 °C. `ACE_CHANGE_TOOL TOOL=` walks `target_index`, `toolhead_sensor`, `rdm_sensor` and `current_index` through the captured notify deltas, one every 600 ms (`TOOL=-1` unloads); `ACE_START_DRYING INSTANCE=0 TEMP= DURATION=` counts `dryer_status.remain_time` down with the unit warming toward the target, `ACE_STOP_DRYING` ends it; `ACE_ENABLE_FEED_ASSIST` / `ACE_DISABLE_FEED_ASSIST` and `ACE_SET_SLOT` rewrite the unit (`src/mock/moonraker_client_mock_ace.cpp`). The `HELIX_MOCK_DRYER*` and other `AmsBackendMock` knobs do not apply |
@@ -955,8 +1000,9 @@ Select the mock AMS topology/type.
 | `torture` | **5** | AFC. **Its unit-card row overflows.** See below |
 | `stealth` | 5 | AFC StealthChanger-style toolchanger: an ACE 2 (`AFC_ACE2 Ace2_1`) straight to T0-T3 (its unit object carries AFC_ACE.py's state, dryer at rest and climate), four hub units on T4-T6 (two four-lane Bambu AMS, run as AFC runs them, through OpenAMS, share T6), 7 toolheads close together, the mock printer listing all 7 extruders. Exercises the overview's mini-hub row and the head chooser on a hub-fed rig |
 | `afc_direct` | 6 | AFC toolchanger with five hub units on 3 extruders plus a one-lane "Tools" unit wired straight to a fourth, the mock printer listing all 4 extruders, so the overview shows whether a direct unit gets a hub box |
+| `canvas` | 1 | **An Elegoo CANVAS under COSMOS's AFC fork - mock HARDWARE, real backend.** As COSMOS's centauri-carbon-2 `canvas.cfg` configures it: `AFC_canvas CANVAS_1`, its four lanes `CANVAS_1`..`CANVAS_4` (T0-T3, `dist_hub` 1200) each published three times, as `AFC_canvas_lane`, `AFC_lane` and `AFC_stepper` (one Python object), into `AFC_hub toolhead_4way_hub` at the toolhead (`afc_bowden_length` 8, a hub switch), and `AFC_extruder extruder` with only a pre-gear sensor (`tool_stn` 43.5, `tool_stn_unload` 32). `[AFC] tool_cut` is on and no `AFC/AFC.cfg` is served, since COSMOS keeps AFC's config read-only. Lane 1 tooled. The `cc2` persona's default. Alias: `afc_canvas` |
 | `vivid` | 3 | AFC: 2x Box Turtle + ViViD, each through its own hub to one extruder, 12 lanes |
-| `ifs` | 1 | **Native Z-Mod AD5X IFS - mock HARDWARE, real backend.** `zmod_ifs` / `zmod_color` for the stock four ports (black PLA, white PETG, purple PLA, brown ABS; port 1 in the head) with the commands `ifs-jacker` answers, so the production `AmsBackendAd5xIfs` runs. `HELIX_MOCK_IFS_OFFLINE=1` publishes `zmod_ifs.available: false` with the port reading kept, as Z-Mod does when the IFS stops answering on its serial link (also in `ifs-jacker`); `HELIX_MOCK_IFS_OFFLINE_AFTER_MS=<ms>` answers for that long first, so the lane seated meanwhile stays seated through the outage. Aliases: `ad5x`, `ad5x_ifs`; the `ad5x` persona's default |
+| `ifs` | 1 | **Native Z-Mod AD5X IFS - mock HARDWARE, real backend.** `zmod_ifs` / `zmod_color` for the stock four ports (black PLA, white PETG, purple PLA, brown ABS; port 1 in the head) with the commands `ifs-jacker` answers, so the production `AmsBackendAd5xIfs` runs. `gcode_macro SAVE_ZMOD_DATA` keeps Z-Mod's `autoinsert` / `silent` / `use_trash_on_print` in `save_variables`, so the Bypass switch runs stock Z-Mod's direct feed. `HELIX_MOCK_IFS_OFFLINE=1` publishes `zmod_ifs.available: false` with the port reading kept, as Z-Mod does when the IFS stops answering on its serial link (also in `ifs-jacker`); `HELIX_MOCK_IFS_OFFLINE_AFTER_MS=<ms>` answers for that long first, so the lane seated meanwhile stays seated through the outage. Aliases: `ad5x`, `ad5x_ifs`; the `ad5x` persona's default |
 | `htlf_toolchanger` | 2 | AFC HTLF + Toolchanger, after `tests/fixtures/afc_toolchanger_multiunit.json`: 4 HTLF lanes (2 direct, 2 hub→shared extruder) + a Tools unit of 3 heads. Tests MIXED topology. Aliases: `htlf_tc`, `htlf` |
 | `snapmaker` | 1 | **A stock Snapmaker U1's SnapSwap - mock HARDWARE, real backend.** Publishes `filament_detect` (RFID tags), `print_task_config`, both `filament_feed` sides and each head's park/active pins over four extruders, with no `mmu`; `T<n>` moves the carriage, `AUTO_FEEDING` walks a feeder (an unload empties the head's record) and `SET_PRINT_FILAMENT_CONFIG` rewrites one, so real discovery builds the production `AmsBackendSnapmaker`. Aliases: `snapswap`, `u1`; the `snapmaker_u1` persona's default |
 | `medusahc` | 1 | **MedusaHC hotend changer - mock HARDWARE, real backend.** The stock Irbis3D install: controller + dock sensors, no klipper-toolchanger. Aliases: `medusa`, `mhc`. See below |
@@ -1007,8 +1053,8 @@ The Happy Hare unit modes (`ercf`, `tradrack`, `kms`, `hh_*`) run the production
 | Variable | Default | Effect |
 |----------|---------|--------|
 | `HELIX_MOCK_INDX_TOOLS` | `6` | Tools, 2-64. The last one is listed in `no_heat_tools` (a pen) |
-| `HELIX_MOCK_INDX_FAULT` | unset | `seat_suspect` (T1 may be half seated), `docks_uncalibrated`, `unrecognized` (no `CHANGE_TOOL`, the "macros not recognized" state), `refuse_unhomed` (a custom `CHANGE_TOOL` that refuses every change while XYZ is unhomed, with the macro's own error, instead of homing), or `kalico` (`[indx]` in configfile only, not in the object list) |
-| `HELIX_MOCK_INDX_API` | off | The INDX Suite: lists `indx_api` and no `gcode_macro CHANGE_TOOL` (the Suite registers that command in Python), publishes `indx_api` (`api` 1.2) with `screen` and its actions, answers the Suite's commands (`INDX_UNLOAD`, `INDX_CAL_HEATER`, `INDX_SET_SPOOL`, `MODE_RACE` and the rest; `INDX_SET_TEMP` refuses with `!!` on an empty head or a no-hotend tool, else sets the extruder target), with `TOOL_POSITIONS.docks_calibrated` (the Suite's trust-the-config option) False. With `HELIX_MOCK_INDX_FAULT=docks_uncalibrated` the screen value is False too |
+| `HELIX_MOCK_INDX_FAULT` | unset | `seat_suspect` (T1 may be half seated), `docks_uncalibrated`, `unrecognized` (no `CHANGE_TOOL`, the "macros not recognized" state), `refuse_unhomed` (a custom `CHANGE_TOOL` that refuses every change while XYZ is unhomed, with the macro's own error, instead of homing), `kalico` (`[indx]` in configfile only, not in the object list), and with `HELIX_MOCK_INDX_API`: `change_cut` (a restart cut a change off: the mounted tool is `attention` and INDX's hints refuse motion) or `stop` (a pickup of T1 fails its seat check, records `indx_api.stop` and refuses in the same words) |
+| `HELIX_MOCK_INDX_API` | off | The INDX Suite: lists `indx_api` and no `gcode_macro CHANGE_TOOL` (the Suite registers that command in Python), publishes `indx_api` (`api` 1.2) with `screen` and its actions, publishes `indx_api.tools` (a material and color for the first four tools) and `stop`, answers the Suite's commands (`INDX_LOAD`, which asks before loading a tool with a material recorded, as `LOAD_FILAMENT` refuses it; `INDX_UNLOAD`, `INDX_CAL_HEATER`, `INDX_SET_SPOOL`, `INDX_SET_MATERIAL`, `MODE_RACE` and the rest; `INDX_SET_TEMP` refuses with `!!` on an empty head or a no-hotend tool, else sets the extruder target), with `TOOL_POSITIONS.docks_calibrated` (the Suite's trust-the-config option) False. With `HELIX_MOCK_INDX_FAULT=docks_uncalibrated` the screen value is False too |
 | `HELIX_MOCK_INDX_SPOOL_MACROS` | off | The #1333 reporter's shape: each `T<n>` declares `spool_id` and its template calls `SET_ACTIVE_SPOOL` |
 
 ```bash
@@ -1251,6 +1297,47 @@ the backend runs external-spool-only and the UI shows no filament system
 HELIX_MOCK_PRINTER=k2 HELIX_MOCK_CFS_BOXES=none ./build/bin/helix-screen --test -vv
 ```
 
+`HELIX_MOCK_CFS_FORK=1` publishes the community box.py's flat frame instead of the stock
+one: `api_version` 1, `api_revision` 4 (so tool remap is the `BOX_PRINT_MAP` pre-print send),
+one `slots[]` entry per bay of each box `HELIX_MOCK_CFS_BOXES` lists (box 1's four bays hold
+PLA, PLA, PETG and ABS; the others are empty), and the `external: true` holder numbered
+past the last bay, so Filament Mapping offers the external spool. The holder reads
+`present: false` with no material, as an empty one does. The box gcode is not simulated in
+this mode, and `HELIX_MOCK_CFS_BOXES=none` is not: box 1 is always on the bus here.
+
+`HELIX_MOCK_CFS_OPERATION=<step>` (with `HELIX_MOCK_CFS_FORK=1`) publishes `box.operation` as a
+swap in progress: `heat, cut, unload, load, heat, purge` with the first step of that name
+running (`heat`, `cut`, `unload`, `load` or `purge`) and the earlier ones done. `homing` is
+that swap started with no step begun (the printer homes before `heat`), `pull` an External
+unload waiting at its `pull` step for the user, and `waiting` a print's External -> bay change
+stopped at `pull` with the module's instruction in `message`. The frame is static, so it shows
+the step bar a panel opened mid-run draws. Unset, `operation` is `null`: the key is there and
+no command runs.
+
+```bash
+HELIX_MOCK_PRINTER=k2 HELIX_MOCK_CFS_FORK=1 ./build/bin/helix-screen --test -s 800x480 -vv
+```
+
+`HELIX_MOCK_CFS_FORK=k2plus` is the same frame for a K2 Plus with named third-party spools in
+box 1 (Elegoo Rapid PLA+ white, Creality PLA red, Polymaker PolyLite ASA black, Elegoo ASA black),
+lane 2 loaded and the fork's swap plan empty for it (the loaded lane has no twin).
+`HELIX_MOCK_CFS_RUNOUT=<bays>` fills that plan: the bays a runout of lane 2 may switch to,
+0-based and comma-separated, the first being where it goes. `HELIX_MOCK_CFS_RUNOUT=0` makes
+lane 1 lane 2's backup, and the AMS panel's Endless Spool chip reads `2»1`.
+
+```bash
+HELIX_MOCK_PRINTER=k2 HELIX_MOCK_CFS_FORK=k2plus HELIX_MOCK_CFS_RUNOUT=0 ./build/bin/helix-screen --test -vv
+```
+
+`HELIX_MOCK_CFS_CLOG` adds the fork's `load_path.clog_detection` to that frame, so the clog
+meter has the box detector to read: `off` is enabled but not counting (state `inactive`, as an
+external spool or a runout's tube tail leaves it), `counting` has the extruder 20 mm into the
+80 mm threshold, `tripped` is past it with `triggered` set. Unset, the frame carries none.
+
+```bash
+HELIX_MOCK_PRINTER=k2 HELIX_MOCK_CFS_FORK=1 HELIX_MOCK_CFS_CLOG=counting ./build/bin/helix-screen --test -vv
+```
+
 **Multi-extruder and tool testing:** Setting `HELIX_MOCK_AMS=toolchanger` also creates multiple tool definitions and extruders in the mock environment. Multiple extruders (extruder, extruder1, etc.) and tools are auto-discovered from Klipper objects at runtime, so no separate env var is needed to control extruder count. The toolchanger mock provides a complete multi-tool, multi-extruder test environment.
 
 **Per-tool offsets:** each `tool T{n}` serves live `gcode_x_offset` / `gcode_y_offset` / `gcode_z_offset`, seeded distinct per tool *and* per axis (T{n}: x = 0.100·n, y = −0.050·n, z = −0.025·n; T0 is zero everywhere) so a display that shows every tool the same number, or X where Z belongs, cannot look right. `SET_TOOL_PARAMETER T=<n> PARAMETER=gcode_{x,y,z}_offset VALUE=<mm>` moves one axis live and republishes only that field; `SAVE_TOOL_PARAMETER` stages it under `configfile.save_config_pending_items["tool T<n>"]`; `SAVE_CONFIG` commits and restarts; a restart (`RESTART` or `printer.restart`) reverts anything not committed. `tests/unit/test_mock_save_config.cpp` pins all of it.
@@ -1285,9 +1372,35 @@ would leave it, so the connect-time "End it now?" prompt shows.
 `1` makes the Happy Hare mock hardware (the default persona's `mmu`) also publish what
 only Happy Hare's development branch has: `printer.mmu.drying` (one `null` per unit) and
 `[mmu_parameters] endless_spool_auto_groups: 1`, which makes the endless spool groups
-read-only. Unset, the mock is Happy Hare 4.2.0 as released, with `gate_remaining_weight` and
+read-only, and Happy Hare 4.3's `printer.mmu.homing` (the sensor a load's homing move seeks:
+the extruder entry from the bowden, the toolhead sensor past it, else `null`). Unset, the mock is Happy Hare 4.2.0 as released, with `gate_remaining_weight` and
 `gate_initial_weight`. `tests/unit/test_mock_real_ams_backends.cpp` pins both. With the
 variable set, a running cycle fills its `drying` entry.
+A pause (`HELIX_MOCK_AMS_FILL=prepfault`) also carries 4.3's `hotend_off_time` (10 minutes
+after the pause, while locked) and `idle_timeout_time` (20 hours), on the mock's reactor
+clock, so the paused print card and the recovery dialog count down.
+
+Either way, the Happy Hare mock publishes `save_variables` with Happy Hare's statistics: swap
+totals and phase times, a health entry per gate (gate 2 slipping, gate 3 unmeasured) and three
+counters, the cutter blade one past its limit. `MMU_STATS COUNTER=<name> RESET=1` zeroes one.
+The AFC rigs (`HELIX_MOCK_AMS=afc` and the multi-unit modes) seed the `afc_stats` database
+namespace: the blade 200 cuts short of AFC's default threshold, toolchange and error counts,
+summed times and each lane's load count. `AFC_CHANGE_BLADE` zeroes the blade.
+
+### `HELIX_MOCK_HH_SENSOR_CONFLICT`, `HELIX_MOCK_HH_SENSOR_DISABLED`, `HELIX_MOCK_HH_HOMING`
+
+The Happy Hare mock's `printer.mmu.sensors` follows its position: `mmu_entry` for the selected
+gate, `mmu_shared_exit` (and v3's `mmu_gate`) from `filament_pos` 1, `extruder` from 5,
+`toolhead` from 8, plus each gate's `mmu_entry_N`.
+
+- `HELIX_MOCK_HH_SENSOR_CONFLICT=<name>` makes that sensor read the opposite of the position
+  (`toolhead` on the loaded default: the tip stops short of the toolhead and its band shows the
+  amber "!" after 2 s).
+- `HELIX_MOCK_HH_SENSOR_DISABLED=<name>` publishes it as `null` (disabled).
+- `HELIX_MOCK_HH_HOMING=<name>` holds a homing move on it in `printer.mmu.homing`, for a
+  screenshot of the pulsing ring around that sensor's band; it needs `HELIX_MOCK_HH_DEVELOPMENT=1`, as `homing` is 4.3's.
+
+`tests/unit/test_mock_real_ams_backends.cpp` pins all three.
 
 ### `HELIX_MOCK_HH_DRYING`
 
@@ -1299,13 +1412,28 @@ persona's unit has a filament heater (`mmu_heater`) whenever it has its dryer se
 `MMU_HEATER` takes `DRY=1 TEMP= TIMER= HUMIDITY=`, `STOP=1` and the bare status form, printing
 Happy Hare 4's wording to the console. `tests/unit/test_mock_real_ams_backends.cpp` pins it.
 
+### `HELIX_MOCK_HH_DISABLED` / `HELIX_MOCK_HH_UNHOMED`
+
+`1` starts the Happy Hare mock switched off (`enabled` false, as after `MMU ENABLE=0`), or with
+its selector not homed (`is_homed` false). The mock answers `MMU ENABLE=0/1`, refuses every
+other `MMU_*` and `T<n>` while off with Happy Hare's own message, loses the selector's homing
+on `MMU ENABLE=0` and `MMU_MOTORS_OFF`, and gets it back on `MMU_HOME`.
+
+`HELIX_MOCK_HH_FILAMENT_POS=<0-10>` starts with gate 0's filament standing at that Happy Hare
+`filament_pos` (3 in the bowden, 5 at the extruder entry, 8 at the toolhead sensor), as an
+interrupted load leaves it, for looking at the path canvas at one position.
+
+The mock's `mmu` frames carry only the fields the client subscribed (Moonraker's behavior):
+a field the backend reads but does not subscribe is missing in `--test` as it is on a printer.
+Its loads and unloads publish `bowden_progress` while the filament crosses the bowden.
+
 ### `HELIX_MOCK_AMS_STATE`
 
 Select the mock AMS visual scenario.
 
 | Property | Value |
 |----------|-------|
-| **Values** | `idle`, `loading`, `error`, `bypass`, `unaccounted`, `hubstrand`, `hubjam`, `headstrand`, `grade`, `blocked`, `disconnected`, `feeder`, `finishes`, `translucent` |
+| **Values** | `idle`, `loading`, `error`, `bypass`, `unaccounted`, `hubstrand`, `hubjam`, `headstrand`, `grade`, `blocked`, `disconnected`, `feeder`, `finishes`, `translucent`, `multicolor` |
 | **Default** | `idle` (slot 0 loaded, slot 3 empty, others available) |
 | **File** | `src/printer/ams_backend.cpp` |
 
@@ -1323,6 +1451,7 @@ Select the mock AMS visual scenario.
 | `feeder` | Lane 3's filament waits at its feeder: its entry sensor reads it, its toolhead has not taken it (`PREP`). Shows the PARALLEL entry band with `HELIX_MOCK_AMS=snapmaker` |
 | `disconnected` | The last unit reports itself offline: its overview card ghosts with a "Disconnected" chip, and the detail header carries the chip. With one unit, the AMS panel header does |
 | `finishes` | One lane per swatch finish (silk, marble, sparkle, matte) plus a three-colour silk and a two-colour lane, repeating across the lanes, named for their colours and unlinked from Spoolman: every surface that paints a spool shows each (`docs/devel/COLOR_SWATCHES.md`) |
+| `multicolor` | Every lane holds a multi-color spool, cycling three-color coaxial, three-color gradient and two-color coaxial: the colors inside each lane's tube on the filament path (`docs/devel/FILAMENT_PATH_CANVAS.md` § "Multi-color filament") |
 | `translucent` | Lane 1 (loaded) holds a translucent red PETG and lane 2 a clear PETG, both `SlotInfo::translucent` and unlinked from Spoolman: the checkerboard on every surface that paints a spool, beside opaque lanes (`docs/devel/COLOR_SWATCHES.md` § "Translucent filament") |
 | `absent` | The last unit's bays are reserved but its box is not on the bus: its slots take the disabled state, and a unit drawn from its baked art dims each spool |
 | `grade` | Every lane holds `PLA-CF` instead of its usual filament — same compat group, so the mapper routes a PLA tool exactly as before and the print-start **grade** dialog is what fires. All four lanes, not one, because a tool lands on a lane by colour and then by positional fallback over the file's whole palette |
@@ -1384,6 +1513,63 @@ interlock clear) are reachable in tests and `--test` runs.
 # Head 1 fails its load while heads 0 and 2 succeed
 HELIX_MOCK_BATCH_FAIL_SLOT=1 ./build/bin/helix-screen --test
 ```
+
+### `HELIX_MOCK_FF_VDS`
+
+A Flashforge VDS dryer on the ff-vds Klipper module: the `ff_vds` status object, two chambers
+and the `VDS_DRY`, `VDS_STOP` and `VDS_AUTO_DEHUMIDIFY` commands (`CHAMBER=A|B|BOTH`, with
+ff-vds's own argument errors: `TEMP` 45..85, `MINUTES` 60..2880, `ENABLE` 0 or 1).
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` normal; `offline` (`connected: false`, `error: "no answer on /dev/ttyUSB0"`, no chamber readings); `fault` (chamber B reports `faults: ["thermistor"]`, `fault_codes: ["E007"]`) |
+| **Default** | Unset: no `ff_vds` object, every persona unchanged |
+| **File** | `src/mock/moonraker_client_mock_ff_vds.cpp` |
+
+Chambers start idle at 24 C and 40 % RH. While drying, the temperature climbs toward the target
+by 1 C per simulated 10 s, humidity falls 1 % RH per simulated minute and `remaining_minutes`
+counts down; the chamber goes idle at 0. Everything runs at the `--sim-speed` rate.
+`VDS_AUTO_DEHUMIDIFY ENABLE=1` runs a chamber as `dehumidifying` while its humidity is above
+the VDS limit (config A 50 %, B 30 %); `ENABLE=0` also stops a running chamber.
+
+```bash
+# The AD5X with its filament system plus a VDS
+HELIX_MOCK_FF_VDS=1 ./build/bin/helix-screen --test
+# No filament system, only the VDS
+HELIX_MOCK_AMS=none HELIX_MOCK_FF_VDS=1 ./build/bin/helix-screen --test
+```
+
+### `HELIX_MOCK_LANETAG`
+
+lanetag-klipper's screen contract (contract 1.0, and 1.1 under `registry`): the
+`lanetag_klipper` status object, the `printer.lanetag_klipper.*` endpoints a screen calls
+(`screen`, `assign`, `consumed`, `cancel`, `rescan`, `prompt`, `create_spool`, `write`,
+`write_cancel`) and the per-client screen lease, on the simulation clock. It offers a pending
+scan to four slots, `lane1` to `lane4`. The registry endpoints (`spools`, `spool`, `spool_set`,
+`spool_lane`, `spool_archive`, `spool_delete`, `export_spoolman`) answer only under `registry`.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `1` on; `pa` also publishes `pa_override: true`; `scan` starts with a tag waiting for a slot; `registry` serves the local spool registry (`registry: active`) with six spools and the mock Spoolman off; `registry-spoolman` serves them read-only (`registry: spoolman`) beside the mock Spoolman |
+| **Default** | Unset: no `lanetag_klipper` object, and the endpoints answer "Method not found" |
+| **File** | `src/mock/moonraker_client_mock_lanetag.cpp`, the producer in `src/mock/lanetag_mock_producer.cpp` |
+
+`NFC_TEST_SCAN [UID=] [MATERIAL=] [COLOR=] [TITLE=] [SPOOL=]` is a mock-only command that reads
+a tag (a generic PETG by default) and offers it. The contract vectors in
+`tests/fixtures/lanetag/1.x/` replay against the same producer.
+
+```bash
+HELIX_MOCK_LANETAG=scan ./build/bin/helix-screen --test
+```
+
+`HELIX_MOCK_LANETAG=registry` seeds six spools: Polymaker PolyTerra PLA in `lane1` and Prusament PETG in
+`lane2`, an eSun PLA+ with a tag, a Sunlu multi-color silk, an Overture TPU with 22 g left and an
+archived Bambu Lab PLA. `HELIX_MOCK_LANETAG=registry-spoolman` seeds the same six spools with
+`registry: spoolman` and the mock Spoolman on, so the Spoolman settings screen offers "Copy local
+spools to Spoolman"; `export_spoolman` then copies one spool a second, each copied spool is
+archived with an `exported` ref, and lanes holding it follow. Under `registry` the mock reports no Spoolman (`server.info`, `server.spoolman.*`), because a
+printer has one tracker. `NFC_TEST_SCAN` then offers a tag that has no spool, and `create_spool`
+makes one. Edits are held in memory only.
 
 ### `HELIX_MOCK_DRYER`
 
@@ -1681,7 +1867,7 @@ Select which printer the mock Moonraker client impersonates. Drives the mock's r
 
 | Property | Value |
 |----------|-------|
-| **Values** | see `include/mock_persona.h#find_persona`: currently `voron_24`, `voron_trident`, `k1`, `k1max`, `ad5m`, `creator5`, `creator5_zmod`, `creator5_afc`, `generic_corexy`, `generic_bedslinger`, `multi_extruder`, `delta`, `snapmaker_u1`, `cc1`, `ad5x`, `k2`. Matched exactly (case-sensitive); an unrecognised value falls back to `voron_24` with a warning listing the valid ids |
+| **Values** | see `include/mock_persona.h#find_persona`: currently `voron_24`, `voron_trident`, `k1`, `k1max`, `ad5m`, `creator5`, `creator5_zmod`, `creator5_afc`, `generic_corexy`, `generic_bedslinger`, `multi_extruder`, `delta`, `snapmaker_u1`, `cc1`, `cc2`, `ad5x`, `k2`. Matched exactly (case-sensitive); an unrecognised value falls back to `voron_24` with a warning listing the valid ids |
 | **Default** | `voron_24` (Voron 2.4); unset and empty both select it silently |
 | **File** | `include/mock_persona.h` |
 
@@ -1710,6 +1896,9 @@ HELIX_MOCK_PRINTER=creator5_afc ./build/bin/helix-screen --test -vv
 # Elegoo Centauri Carbon on COSMOS, at the CC1's own 480x272 screen size
 HELIX_MOCK_PRINTER=cc1 ./build/bin/helix-screen --test -s micro -vv
 
+# Elegoo Centauri Carbon 2 Combo on COSMOS, its CANVAS run through AFC
+HELIX_MOCK_PRINTER=cc2 ./build/bin/helix-screen --test -vv
+
 # FlashForge Adventurer 5X with native Z-Mod's IFS (4 slots)
 HELIX_MOCK_PRINTER=ad5x ./build/bin/helix-screen --test -vv
 
@@ -1722,6 +1911,15 @@ bench CC1 capture (`tests/fixtures/printers/elegoo_centauri_carbon.json`): hostn
 `cosmos`, a 256x265x258 CoreXY volume, the mainline `load_cell_probe` (probe type
 `load_cell_probe`), the chassis switch `filament_switch_sensor filament_sensor`,
 LEDs `led case` / `led hotend`, and the COSMOS macros that name the machine.
+
+`cc2`: the Centauri Carbon 2 **Combo**, built from COSMOS's `centauri-carbon-2`
+configs (no capture exists): hostname `cosmos` (COSMOS's image default, as on the real CC1), a
+256.5x270x258 CoreXY volume, `load_cell_probe`, the enclosed model's `led case`, chamber
+sensor and aux/case fans, the shared COSMOS macros plus the CC2's own `M6211` / `G180`,
+and `gcode_button toolhead_front_cover_detection`. Its default `HELIX_MOCK_AMS` is
+`canvas`. With any other AMS mode it publishes the CC2's own runout sensors
+(`canvas_filament_sensor`, `filament_switch_sensor filament_sensor`,
+`filament_motion_sensor filament_motion`), which COSMOS's canvas.cfg removes.
 
 `ad5x`: hostname `ad5x-mock`, a 220x220x220 CoreXY volume, the fans and heaters
 `assets/config/presets/ad5x.json` maps, the Flashforge `loadcell`
@@ -1981,7 +2179,7 @@ Unrecognized values are not rejected — they land in the generic `probe` bucket
 
 ### `HELIX_MOCK_KINEMATICS`
 
-Override the kinematics string the mock reports in `configfile.config.printer.kinematics`. Bed-moves detection (which drives bed-slinger vs. CoreXY UI decisions) and the Belt Tension Start gate (which requires CoreXY) read this.
+Override the kinematics string the mock reports in `configfile.config.printer.kinematics`. Bed-moves detection (which drives bed-slinger vs. CoreXY UI decisions) and the Belt Balance Start gate (which requires CoreXY) read this.
 
 | Property | Value |
 |----------|-------|
@@ -2015,6 +2213,28 @@ The mock accepts the calibration commands without simulating a sweep; the closin
 
 ```bash
 HELIX_MOCK_STEPPER_RESONANCE=1 ./build/bin/helix-screen --test -vv
+```
+
+### `HELIX_MOCK_PHASE_STEPPING`
+
+The Snapmaker U1 persona's motor phase stepping (firmware 2.2.0): its
+`stepper_resonance_calibrate` status and the `STEPPER_RESONANCE_FACTORY_CALIBRATE` and
+`PHASE_STEPPING_*` commands, so Vertical Artifact Compensation and the check's
+compensation compare run against it.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `calibrated` (tables installed, saved switch on), anything else or unset (uncalibrated, as after the firmware update) |
+| **Default** | unset |
+| **File** | `src/mock/moonraker_client_mock_u1_machine_state.cpp` |
+
+The calibration completes at once in the mock; on the printer it takes about 8 minutes.
+The same file answers `SET_MAIN_STATE MAIN_STATE=<name>` and `EXIT_TO_IDLE` from the
+Console, which is how to see the firmware busy banner a calibration started from another
+client raises.
+
+```bash
+HELIX_MOCK_PRINTER=snapmaker_u1 HELIX_MOCK_PHASE_STEPPING=calibrated ./build/bin/helix-screen --test -vv
 ```
 
 ### `HELIX_MOCK_ACCEL_RATE`
@@ -2531,7 +2751,7 @@ HELIX_MOCK_BELT_TUNE_SCRIPT="B:flat,104" ./build/bin/helix-screen --test --sim-s
 ### Live sweep preview under `--test`
 
 No variable switches this on: under `--test` the live sweep charts (Input Shaper panel and
-wizard step, Belt Tension) are fed by the mock printer's own accelerometer stream, so the
+wizard step, Belt Balance) are fed by the mock printer's own accelerometer stream, so the
 whole path from the loop thread to the chart runs without hardware.
 
 - **The stream.** `MockAccelBatchSource` (`include/accel_batch_source_mock.h`) plays a synthetic

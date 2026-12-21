@@ -8,6 +8,7 @@
 #include "filament_database.h"
 #include "filament_variants.h"
 #include "klipper_extruder_naming.h"
+#include "linked_spool.h"
 #include "spool_remaining_format.h"
 #include "translation_loader.h"
 
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -375,7 +377,8 @@ enum class AmsAction {
     PAUSED = 8,      ///< Operation paused (requires attention)
     ERROR = 9,       ///< Error state
     CUTTING = 10,    ///< Cutting filament before retraction (modern AMS)
-    PURGING = 11     ///< Purging old filament color after load
+    PURGING = 11,    ///< Purging old filament color after load
+    PRELOADING = 12  ///< Feeding a spool just inserted into its gate, short of the path
 };
 
 /**
@@ -408,6 +411,7 @@ inline bool ams_action_is_busy(AmsAction action) {
     case AmsAction::FORMING_TIP:
     case AmsAction::PURGING:
     case AmsAction::SELECTING:
+    case AmsAction::PRELOADING:
         return true;
     default:
         return false;
@@ -496,6 +500,8 @@ inline const char* ams_action_to_string(AmsAction action) {
         return "Error";
     case AmsAction::PURGING:
         return "Purging";
+    case AmsAction::PRELOADING:
+        return "Preloading";
     default:
         return "Unknown";
     }
@@ -507,10 +513,10 @@ inline const char* ams_action_to_string(AmsAction action) {
  * Lowercases and drops every non-alphanumeric character, so "Tool swap",
  * "ToolSwap", "TOOL_SWAP" and "tool-swap" all collapse to "toolswap".
  *
- * Firmware state vocabularies get reworded without notice — AFC renamed its
- * TOOL_SWAP value from "Tool swap" to "ToolSwap" in v1.2.0. Comparing
- * normalized tokens makes that entire class of rename a non-event instead of a
- * silent fall-through to IDLE.
+ * Firmware state vocabularies get reworded without notice (AFC spells its
+ * TOOL_SWAP state "Tool swap" before v1.2.0 and "ToolSwap" since). Comparing
+ * normalized tokens makes a rename a non-event instead of a silent
+ * fall-through to IDLE.
  */
 inline std::string ams_normalize_state_token(std::string_view s) {
     std::string out;
@@ -568,8 +574,8 @@ inline AmsAction ams_action_from_string(std::string_view action_str,
         {"exitingext", AmsAction::UNLOADING},
         {"ejecting", AmsAction::UNLOADING},
         {"selecting", AmsAction::SELECTING},
-        // AFC toolchanger states (v1.2.0 #768). "Tool swap" was the pre-1.2.0
-        // spelling; both normalize to "toolswap".
+        // AFC toolchanger states (#768). AFC before v1.2.0 spells it
+        // "Tool swap"; both normalize to "toolswap".
         {"toolswap", AmsAction::SELECTING},
         {"tooldock", AmsAction::SELECTING},
         {"toolpickup", AmsAction::SELECTING},
@@ -584,6 +590,7 @@ inline AmsAction ams_action_from_string(std::string_view action_str,
         {"heating", AmsAction::HEATING},
         {"checking", AmsAction::CHECKING},
         {"purging", AmsAction::PURGING},
+        {"preload", AmsAction::PRELOADING},
         {"paused", AmsAction::PAUSED},
         {"error", AmsAction::ERROR},
     };
@@ -634,9 +641,7 @@ inline AmsAction ams_action_from_string(std::string_view action_str,
     return AmsAction::IDLE;
 }
 
-// ============================================================================
 // Tip Handling Method
-// ============================================================================
 
 /**
  * @brief How the AMS handles filament tip during unload
@@ -669,9 +674,7 @@ inline const char* tip_method_to_string(TipMethod method) {
     return "Unknown";
 }
 
-// ============================================================================
 // Filament Path Visualization Types
-// ============================================================================
 
 /**
  * @brief Path topology - affects visual rendering of the filament path
@@ -816,43 +819,31 @@ inline const char* path_segment_to_string(PathSegment segment) {
 /**
  * @brief Convert Happy Hare filament_pos to unified PathSegment
  *
- * Happy Hare filament_pos values:
- *   0 = unloaded (at spool)
- *   1 = homed at gate
- *   2 = in gate
- *   3 = in bowden
- *   4 = end of bowden
- *   5 = homed at extruder
- *   6 = extruder entry
- *   7 = in extruder
- *   8 = fully loaded
+ * Happy Hare's filament_pos (mmu_constants.py, the same scale in v3 and v4), and
+ * the furthest sensor of the path each one has read:
+ *   -1 unknown                                    NONE
+ *    0 unloaded, parked in its gate               SPOOL
+ *    1 homed at the gate or MMU exit sensor       OUTPUT (the unit's exit sensor)
+ *    2 start of bowden, 3 in bowden, 4 end        OUTPUT
+ *    5 homed at the extruder entry sensor         TOOLHEAD
+ *    6 at the extruder gears, 7 past them         TOOLHEAD
+ *    8 homed at the toolhead sensor               TOOLHEAD
+ *    9 in the extruder past the toolhead sensor   TOOLHEAD
+ *   10 loaded, homed to the nozzle                NOZZLE
  *
- * @param filament_pos Happy Hare filament_pos value
- * @return Corresponding PathSegment
+ * A path fills each span once the sensor at its far end reads filament, so the
+ * bowden fills only at TOOLHEAD; bowden_progress moves the tip inside it.
  */
 inline PathSegment path_segment_from_happy_hare_pos(int filament_pos) {
-    switch (filament_pos) {
-    case 0:
+    if (filament_pos == 0)
         return PathSegment::SPOOL;
-    case 1:
-    case 2:
-        return PathSegment::PREP; // Gate area
-    case 3:
-        return PathSegment::LANE; // Moving through
-    case 4:
-        return PathSegment::HUB; // At selector
-    case 5:
-        return PathSegment::OUTPUT; // In bowden
-    case 6:
-        return PathSegment::TOOLHEAD; // At extruder
-    case 7:
-    case 8:
-    case 9: // v4: in-nozzle positions
-    case 10:
-        return PathSegment::NOZZLE; // Loaded
-    default:
-        return PathSegment::NONE;
-    }
+    if (filament_pos >= 1 && filament_pos <= 4)
+        return PathSegment::OUTPUT;
+    if (filament_pos >= 5 && filament_pos <= 9)
+        return PathSegment::TOOLHEAD;
+    if (filament_pos == 10)
+        return PathSegment::NOZZLE;
+    return PathSegment::NONE;
 }
 
 /**
@@ -937,6 +928,16 @@ enum class BufferMotion : int {
     Unknown = 0,    ///< Not reported, or a state with no direction (idle, neutral)
     Compressed = 1, ///< Filament arrives faster than the toolhead uses it
     Expanded = 2,   ///< The toolhead pulls filament faster than it arrives
+};
+
+/// A system buffer's feedback control (Happy Hare's sync feedback).
+enum class BufferFeedback : int {
+    None = 0,   ///< No feedback buffer reported
+    Neutral,    ///< Steering, buffer centered
+    Compressed, ///< Steering, buffer compressed
+    Expanded,   ///< Steering, buffer expanded
+    Inactive,   ///< Enabled, but not steering now (not synced to the extruder)
+    Off,        ///< Turned off
 };
 
 /// What a spool motor (Happy Hare's eSpooler) is doing, translated by the
@@ -1205,9 +1206,13 @@ struct SlotInfo {
     int spoolman_id = 0;          ///< Spoolman spool ID (0=not tracked)
     int spoolman_filament_id = 0; ///< Spoolman filament definition ID (0=unknown)
     int spoolman_vendor_id = 0;   ///< Spoolman vendor ID (0=unknown)
-    /// OrcaSlicer preset id the linked spool's filament names (empty=none)
+    /// OrcaSlicer preset id the linked spool's filament names (empty=none), whichever
+    /// tracker holds the spool
     std::string spoolman_orca_filament_id;
-    std::string spool_name;        ///< Spool name from Spoolman
+    /// The spool of the printer's own registry this slot holds (0=none), in place of a
+    /// Spoolman one: set_spool_link() keeps at most one of the two set.
+    int local_spool_id = 0;
+    std::string spool_name;        ///< Spool name from the linked spool's record
     float remaining_weight_g = -1; ///< Remaining filament weight in grams (-1=unknown)
     float total_weight_g = -1;     ///< Total spool weight in grams (-1=unknown)
 
@@ -1289,10 +1294,6 @@ struct SlotInfo {
         return filament::temp_for_window(nozzle_temp_min, nozzle_temp_max, nozzle_temp_recommended);
     }
 
-    /**
-     * @brief Check if this is a multi-color filament
-     * @return true if multi_color_hexes contains color data
-     */
     [[nodiscard]] bool is_multi_color() const {
         return !multi_color_hexes.empty();
     }
@@ -1342,13 +1343,13 @@ struct SlotInfo {
 
     /**
      * @brief The identity fields: colour, material, brand, catalog pick,
-     * Spoolman link and weights, as a tuple of references into @p s
+     * spool link and weights, as a tuple of references into @p s
      */
     template <class S> static auto identity_fields(S& s) {
         return std::tie(s.color_rgb, s.color_name, s.material, s.brand, s.catalog_id,
-                        s.product_name, s.spool_name, s.spoolman_id, s.spoolman_filament_id,
-                        s.spoolman_vendor_id, s.spoolman_orca_filament_id, s.remaining_weight_g,
-                        s.total_weight_g);
+                        s.product_name, s.spool_name, s.spoolman_id, s.local_spool_id,
+                        s.spoolman_filament_id, s.spoolman_vendor_id, s.spoolman_orca_filament_id,
+                        s.remaining_weight_g, s.total_weight_g);
     }
 
     /**
@@ -1372,7 +1373,8 @@ struct SlotInfo {
     }
 
     /**
-     * @brief Drop every Spoolman handle from this slot
+     * @brief Unlink this slot: drop every handle of the spool it holds, Spoolman's or the
+     * printer registry's
      *
      * Zeroing only spoolman_id would leave spoolman_filament_id and
      * spoolman_vendor_id behind, and those stale handles would feed
@@ -1380,7 +1382,7 @@ struct SlotInfo {
      * spool this lane is no longer linked to.
      *
      * Locally-editable identity (brand / material / colour / weights) is
-     * deliberately KEPT: unlinking means "stop tracking this in Spoolman", not
+     * deliberately KEPT: unlinking means "stop tracking this spool here", not
      * "forget what is in the lane". catalog_id / product_name fall on the KEPT
      * side for the same reason and one stronger: the catalog pick comes from
      * assets/filaments.json, which has no Spoolman record behind it at all —
@@ -1395,7 +1397,7 @@ struct SlotInfo {
     }
 
     void clear_spoolman_link() {
-        spoolman_id = 0;
+        set_spool_link(*this, LinkedSpool{});
         spoolman_filament_id = 0;
         spoolman_vendor_id = 0;
         spoolman_orca_filament_id.clear();
@@ -1424,17 +1426,17 @@ struct SlotInfo {
     /**
      * @brief Fill-bar level for the slot UI, or nullopt to leave the bar as-is.
      *
-     * EMPTY lanes render empty (0.0) — even when a Spoolman link and material
-     * were deliberately RETAINED across an eject (#1071), so a ghost lane
-     * never shows a phantom fill (#1071 BUG-1). UNKNOWN carries no presence
-     * signal (a backend that publishes none, or the startup skeleton before
-     * the first status parse lands), so it falls through to the same logic as
-     * a present lane: the real remaining/total ratio when both weights are
-     * known, else full when any filament metadata is present (some backends,
-     * e.g. Snapmaker RFID, report a total but never a remaining, and a lane
-     * outside Spoolman has no weights at all). Full is what every other
-     * printer UI shows for an unweighed spool, and matching them beats a
-     * half-bar nobody reads as "unknown". Else nullopt (leave unchanged).
+     * EMPTY lanes render empty (0.0) even when a Spoolman link and material
+     * are deliberately retained across an eject (#1071), so a ghost lane
+     * never shows a phantom fill. UNKNOWN carries no presence signal (a backend
+     * that publishes none, or the startup skeleton before the first status
+     * parse lands), so it falls through to the same logic as a present lane:
+     * the real remaining/total ratio when both weights are known, else full
+     * when any filament metadata is present (some backends, e.g. Snapmaker
+     * RFID, report a total but never a remaining, and a lane outside Spoolman
+     * has no weights at all). Full is what every other printer UI shows for an
+     * unweighed spool, and matching them beats a half-bar nobody reads as
+     * "unknown". Else nullopt (leave unchanged).
      */
     [[nodiscard]] std::optional<float> display_fill_level() const {
         // A real weight wins over presence. The spool graphic answers "how much
@@ -1592,10 +1594,6 @@ struct AmsUnit {
     /// Empty vector means routing info unavailable (treat as uniform topology).
     std::vector<bool> lane_is_hub_routed;
 
-    /**
-     * @brief Check if any slot in this unit has an error
-     * @return true if at least one slot has error.has_value()
-     */
     [[nodiscard]] bool has_any_error() const {
         return std::any_of(slots.begin(), slots.end(),
                            [](const SlotInfo& s) { return s.has_fault(); });
@@ -1633,9 +1631,7 @@ inline std::string ams_unit_identity(const AmsUnit& unit) {
     return unit.name.empty() ? "#" + std::to_string(unit.first_slot_global_index) : unit.name;
 }
 
-// ============================================================================
 // Spoolman Integration Mode (Happy Hare v4)
-// ============================================================================
 
 /**
  * @brief Spoolman integration mode for Happy Hare v4
@@ -1648,9 +1644,6 @@ inline std::string ams_unit_identity(const AmsUnit& unit) {
  */
 enum class SpoolmanMode { OFF = 0, READONLY = 1, PUSH = 2, PULL = 3 };
 
-/**
- * @brief Convert SpoolmanMode to display string
- */
 inline const char* spoolman_mode_to_string(SpoolmanMode mode) {
     switch (mode) {
     case SpoolmanMode::OFF:
@@ -1692,6 +1685,10 @@ struct EncoderClogInfo {
     float detection_length = 0; // total detection distance (mm)
     float headroom = 0;         // current headroom (mm)
     float min_headroom = 0;     // minimum headroom reached (mm)
+    /// False while an enabled detector is not counting: it would not catch a clog.
+    bool tracking = true;
+    /// The detector itself reports that it has tripped.
+    bool triggered = false;
 
     /// Get clog percentage: 0=full headroom, 100=clogged
     [[nodiscard]] int get_clog_pct() const {
@@ -1704,7 +1701,7 @@ struct EncoderClogInfo {
 
     /// Warning: min_headroom has dipped below desired_headroom
     [[nodiscard]] bool is_warning() const {
-        return desired_headroom > 0 && min_headroom < desired_headroom;
+        return triggered || (desired_headroom > 0 && min_headroom < desired_headroom);
     }
 };
 
@@ -1757,6 +1754,10 @@ struct AmsSystemInfo {
     int current_tool = -1; ///< Active tool (-1=none, -2=bypass for HH)
     int current_slot = -1; ///< Active slot (-1=none, -2=bypass for HH)
 
+    /// How the hardware itself numbers its lanes, where it differs from its system's
+    /// (AmsTypeTraits::lanes_count_from_zero); nullopt to follow the system.
+    std::optional<bool> lanes_count_from_zero;
+
     /// The head a load/unload operation is working on right now: the batch
     /// cursor while a batch runs, else the head whose channel is mid-op, else
     /// -1. current_slot stays the carriage answer ("tool on the carriage"),
@@ -1768,6 +1769,20 @@ struct AmsSystemInfo {
     /// unknown). Paces the path's simulated filament tip.
     int bowden_move_ms = -1;
 
+    /// How much of the bowden holds filament while a load or unload crosses it: counts
+    /// up on a load, down on an unload. nullopt outside that move, or where the backend
+    /// measures neither the move nor the bowden's length.
+    struct BowdenTravel {
+        int filled_mm = 0;
+        int length_mm = 0;
+    };
+    std::optional<BowdenTravel> bowden_travel;
+
+    /// Whether the selector knows where it stands (Happy Hare `is_homed`). nullopt where
+    /// the backend reports no such thing. An unhomed selector homes before its next gate
+    /// change.
+    std::optional<bool> selector_homed;
+
     /// Whether a toolhead is on the carriage. UNKNOWN on machines without one,
     /// which is every backend except the toolchanger-capable ones — they are
     /// unaffected by this field. See MountState (#1229).
@@ -1776,6 +1791,9 @@ struct AmsSystemInfo {
     int mounted_tool = -1;
 
     int pending_target_slot = -1; ///< Target slot during tool change (-1=none)
+    /// The tool that change is loading, where the firmware names it (-1 = not named:
+    /// the target slot's mapped tool stands in).
+    int pending_target_tool = -1;
     /// Current tool change number: 0-based index, -1 = none yet. Backends
     /// normalize their firmware's own counter into this form (AFC publishes a
     /// 1-based "changes started" count; Happy Hare a completed-change count);
@@ -1823,6 +1841,18 @@ struct AmsSystemInfo {
     ///     1 = Cut (unload) / Feed (load), 2 = Retract (unload) / Purge (load).
     /// Default -1.
     int operation_phase = -1;
+
+    /// Counts the changes to the step list a backend's get_operation_step_model()
+    /// answers, for a backend whose firmware reorders the list while an operation
+    /// runs (the CFS box module inserts and drops steps). AmsState mirrors it onto
+    /// ams_operation_steps_revision so a step bar built from an earlier list is
+    /// rebuilt. Other backends leave it 0.
+    int operation_steps_revision = 0;
+
+    /// The last operation the backend reported ended stopped on the user or
+    /// failed, not finished, so the idle that follows is not a success. Cleared
+    /// when the next operation starts.
+    bool operation_stopped = false;
 
     /// True when an operation is active but no phase-progress signal (temp-value
     /// change, head transition, motion, or phase change) has arrived within the
@@ -1887,7 +1917,12 @@ struct AmsSystemInfo {
 
     // Happy Hare v4 extended status fields
     SpoolmanMode spoolman_mode = SpoolmanMode::OFF; ///< Spoolman integration mode
-    int pending_spool_id = -1;                      ///< Pending spool assignment (v4)
+    /// The Spoolman spool the next gate loaded takes (INextSpoolAssign), -1 when
+    /// none is pending or the backend does not report it.
+    int pending_spool_id = -1;
+    /// When the pending assignment lapses (Unix seconds), 0 when it never does or
+    /// the backend does not say.
+    int64_t pending_spool_expires_at = 0;
 
     /// Spoolman base URL the firmware itself is configured against, when it
     /// publishes one (AFC `AFC.spoolman`). Empty = not reported / not configured.
@@ -1905,6 +1940,9 @@ struct AmsSystemInfo {
     /// A buffer serving the whole system (Happy Hare's sync feedback),
     /// translated by the backend; nullopt when there is none or it is disabled.
     std::optional<BufferMotion> system_buffer_motion;
+    /// That buffer's feedback control, translated by the backend: where the buffer
+    /// sits while feedback steers the gear, or why it does not.
+    BufferFeedback buffer_feedback = BufferFeedback::None;
     bool sync_drive = false;      ///< Gear synced to extruder motor
     int clog_detection = 0;       ///< Clog detection: 0=off, 1=manual, 2=auto
     int encoder_flow_rate = -1;   ///< Encoder flow rate (-1=unavailable)
@@ -2048,10 +2086,6 @@ struct AmsSystemInfo {
         return current_slot;
     }
 
-    /**
-     * @brief Check if system is available and connected
-     * @return true if AMS type is detected and has at least one unit
-     */
     [[nodiscard]] bool is_available() const {
         return type != AmsType::NONE && !units.empty();
     }
@@ -2061,28 +2095,16 @@ struct AmsSystemInfo {
         return type != AmsType::NONE && !external_spool_only;
     }
 
-    /**
-     * @brief Check if an operation is in progress
-     * @return true if actively loading, unloading, etc.
-     */
     [[nodiscard]] bool is_busy() const {
         return ams_action_holds_system(action);
     }
 
-    // === Multi-unit helpers ===
+    // Multi-unit helpers
 
-    /**
-     * @brief Check if this is a multi-unit setup (2+ physical units)
-     * @return true if more than one AmsUnit exists
-     */
     [[nodiscard]] bool is_multi_unit() const {
         return units.size() > 1;
     }
 
-    /**
-     * @brief Get number of physical units
-     * @return Number of AmsUnit entries
-     */
     [[nodiscard]] int unit_count() const {
         return static_cast<int>(units.size());
     }
@@ -2242,27 +2264,18 @@ struct FilamentRequirement {
     std::string material;                      ///< Material hint from slicer (if available)
     int mapped_slot = -1;                      ///< Which slot is mapped to this tool
 
-    /**
-     * @brief Check if this requirement is satisfied by a slot
-     * @return true if a slot is mapped to this tool
-     */
     [[nodiscard]] bool is_satisfied() const {
         return mapped_slot >= 0;
     }
 };
 
-/**
- * @brief Print color requirements summary
- */
 struct PrintColorInfo {
     std::vector<FilamentRequirement> requirements;
     int initial_tool = 0;       ///< First tool used in print
     bool all_satisfied = false; ///< All requirements have mapped slots
 };
 
-// ============================================================================
 // Endless Spool Types
-// ============================================================================
 
 namespace printer {
 
@@ -2350,10 +2363,6 @@ enum class EndlessSpoolEditability : int {
  */
 enum class EndlessSpoolRestriction : int {
     None = 0,
-    /// The write command cannot target a unit (Happy Hare's
-    /// `MMU_ENDLESS_SPOOL` has no `UNIT=` and acts on the selected unit), so it
-    /// is unsafe on a multi-unit rig.
-    MultiUnit,
     /// The firmware chooses the backup itself and exposes nothing to configure
     /// (Creality CFS auto-refill; stock zMod's `ANALOG_PRUTOK`; the AD5X
     /// plugin's type+colour match when backup is on).
@@ -2396,6 +2405,14 @@ struct EndlessSpoolCapabilities {
     /// Independent of editability: a box whose firmware picks the backup itself
     /// can still take an on/off command.
     bool switchable = false;
+
+    /// The firmware drops a backup edit while the feature is off, so edits are
+    /// refused then rather than lost (Happy Hare 3's GROUPS=).
+    bool edits_need_enabled = false;
+
+    /// The firmware names a backup for the loaded spool only. An empty answer
+    /// then says that spool has none, not that no lanes match one another.
+    bool backup_loaded_only = false;
 
     /// Proper noun of the package implementing the feature ("lessWaste",
     /// "bambufy"); empty when the backend or firmware implements it natively.
@@ -2443,8 +2460,8 @@ struct EndlessSpoolGroup {
  * here rather than four arbitrary arrows. Projection down to
  * one-successor-per-slot, for consumers that can show only one backup per
  * slot, lives in exactly one place - endless_spool_backup_edges() /
- * endless_spool_backup_for(). The slot-row drawing takes the groups themselves
- * (helix::ui::endless_spool_marks()).
+ * endless_spool_backup_for(). The AMS panel's chip names the groups themselves
+ * (endless_spool_chip()).
  *
  * Overlapping groups are legal when `ordered`: AFC permits 0->2 and 1->2, which
  * is two ordered pairs sharing slot 2. An unordered relation is a partition.
@@ -2525,9 +2542,8 @@ enum class EndlessSpoolStatusKind : int {
     NeedsPlugin = 4, ///< The mechanism exists; its package is not installed.
     /// Switched on but nothing would switch: no two lanes currently group, so
     /// a runout will stop the print anyway (CFS same_material, #1391). MUST
-    /// NOT be On: the AMS panel hides kind On when healthy
-    /// (hide_when_healthy), and this state is exactly the sentence that panel
-    /// exists to surface.
+    /// NOT be On: the AMS panel's chip hides On with nothing paired, and this
+    /// state is the warning it exists to show.
     OnWithoutBackup = 5
 };
 
@@ -2565,9 +2581,39 @@ struct EndlessSpoolStatus {
  */
 [[nodiscard]] EndlessSpoolStatus endless_spool_status(const EndlessSpoolCapabilities& caps);
 
+/// The AMS panel's Endless Spool chip, in the activity chip's tone values.
+enum class EndlessSpoolChipTone : int {
+    Normal = 0, ///< Lanes back each other up
+    Warn = 2,   ///< On, but a runout would stop the print anyway
+    Dim = 3,    ///< Off, unknown or unavailable: nothing to fix from the chip
+};
+
+/// The longest chip text in bytes. A longer list of pairings ends at the last whole lane
+/// that fits, followed by "...".
+inline constexpr size_t kEndlessChipTextMax = 95;
+
+struct EndlessSpoolChip {
+    bool shown = false;
+    std::string text;
+    EndlessSpoolChipTone tone = EndlessSpoolChipTone::Normal;
+};
+
 /**
- * @brief Action type for dynamic device controls
+ * @brief What the AMS panel's Endless Spool chip says.
+ *
+ * - On: the pairings, "1·3" for lanes that back each other up and "2»4" for a
+ *   lane that hands off to another; hidden when no two lanes pair. At most
+ *   kEndlessChipTextMax bytes, cut between lanes.
+ * - OnWithoutBackup: "No backup", warning.
+ * - Off, Unknown, NeedsPlugin: one word, dimmed. Tapping shows the full sentence.
+ * - Hidden: nothing.
+ *
+ * @param lane_name The lane's badge text for a global slot index.
  */
+[[nodiscard]] EndlessSpoolChip endless_spool_chip(EndlessSpoolStatusKind kind,
+                                                  const EndlessSpoolConfig& config, int slot_count,
+                                                  const std::function<std::string(int)>& lane_name);
+
 enum class ActionType {
     BUTTON,   ///< Simple action button
     TOGGLE,   ///< On/off toggle switch
@@ -2576,9 +2622,6 @@ enum class ActionType {
     INFO      ///< Read-only information display
 };
 
-/**
- * @brief Convert ActionType to string for display/debug
- */
 inline const char* action_type_to_string(ActionType type) {
     switch (type) {
     case ActionType::BUTTON:
@@ -2646,15 +2689,6 @@ struct DeviceAction {
     /// Id of a registered guided flow (ui_guided_device_flow.h) the UI starts instead of
     /// executing the action directly. Empty for an ordinary action.
     std::string guided_flow;
-
-    /// A dropdown option the UI asks about before sending it.
-    struct OptionConfirm {
-        std::string option;        ///< The option, as `options` lists it
-        std::string message;       ///< What picking it does, in English (TR_NOOP it)
-        std::string confirm_label; ///< The confirm button, in English (TR_NOOP it)
-    };
-    /// Dropdown only: options whose pick needs the user's yes first.
-    std::vector<OptionConfirm> option_confirms;
 
     // Factories for the five control types. Argument order is fixed: id, label, section, the
     // type-specific fields, then optional icon and description. scripts/translations/
@@ -2728,27 +2762,6 @@ struct DeviceAction {
     [[nodiscard]] DeviceAction with_step(float resolution) && {
         step = resolution;
         return std::move(*this);
-    }
-
-    /// This dropdown, asking the user to confirm @p message (with a button
-    /// reading @p confirm_label) before a pick of @p option is sent. A pick of
-    /// the value it already shows sends without asking.
-    [[nodiscard]] DeviceAction with_option_confirm(std::string option, std::string message,
-                                                   std::string confirm_label) && {
-        option_confirms.push_back(
-            {std::move(option), std::move(message), std::move(confirm_label)});
-        return std::move(*this);
-    }
-
-    /// The confirmation a pick of @p option asks for, or nullptr when it sends
-    /// without asking.
-    [[nodiscard]] const OptionConfirm* option_confirm_for(const std::string& option) const {
-        for (const auto& c : option_confirms) {
-            if (c.option == option) {
-                return &c;
-            }
-        }
-        return nullptr;
     }
 };
 

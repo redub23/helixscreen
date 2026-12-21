@@ -40,6 +40,7 @@
 #include "lvgl/lvgl.h"
 #include "panel_lifecycle.h"
 #include "platform_capabilities.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
 #include "system/telemetry_manager.h"
 
@@ -377,9 +378,7 @@ TEST_CASE_METHOD(OverlayActivationFixture, "Switch trace splits each switch path
     }
 }
 
-// ============================================================================
 // Navbar close path — the other way an overlay goes away
-// ============================================================================
 
 TEST_CASE_METHOD(OverlayActivationFixture,
                  "Navbar tap onto the already-active panel re-activates it",
@@ -485,9 +484,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     REQUIRE(controls_panel_.activates == 1);
 }
 
-// ============================================================================
 // A queued push that is dismissed before it drains never shows
-// ============================================================================
 
 TEST_CASE_METHOD(OverlayActivationFixture, "go_back while a push is pending drops the push",
                  "[navigation][overlay][pending_push]") {
@@ -649,9 +646,7 @@ TEST_CASE_METHOD(OverlayActivationFixture,
     CHECK(shown_top_layer_children() == shown_before);
 }
 
-// ============================================================================
 // mark_disconnect_expected() — one-shot, immune to callback ordering
-// ============================================================================
 
 namespace {
 

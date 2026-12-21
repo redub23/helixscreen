@@ -12,6 +12,7 @@
  */
 
 #include "ams_unit_shell.h"
+#include "dryer_spool_positions.h"
 #include "lvgl/lvgl.h"
 #include "spool_spin.h"
 #include "unit_colors.h"
@@ -96,10 +97,29 @@ enum class UnitArtScope { Unit, Device };
 bool unit_art_available(const AmsSystemInfo& info, int unit_index, bool has_dryer = false,
                         UnitArtScope scope = UnitArtScope::Unit);
 
+/// Whether the drawing named @p drawing_id (a tray::UnitShell id) has art at its own lane count.
+bool unit_art_drawing_available(const std::string& drawing_id);
+
+/// How many spools the drawing named @p drawing_id holds, or 0 when it has no art.
+int unit_art_drawing_bays(const std::string& drawing_id);
+
 void register_unit_art_widget();
 lv_obj_t* unit_art_create(lv_obj_t* parent, UnitArtTier tier);
 void unit_art_set_unit(lv_obj_t* art, const AmsSystemInfo& info, int unit_index,
                        bool has_dryer = false, UnitArtScope scope = UnitArtScope::Unit);
+
+/// Show the drawing named @p drawing_id for a device with no filament system behind it, such as
+/// a standalone dryer, with @p lanes in its bays (a bay past them is a bare reel). Empty
+/// @p lanes: nothing says what the bays hold, so each shows a stand-in spool. Hides the
+/// widget when the drawing has no art.
+void unit_art_set_drawing(lv_obj_t* art, const std::string& drawing_id,
+                          const std::vector<UnitArtLane>& lanes = {});
+
+/// The bays of a standalone dryer's drawing, from what the user said each of its @p bays
+/// places holds: each assigned place its spool, each other place a bare reel. Empty when
+/// nothing is assigned, which leaves unit_art_set_drawing() its stand-ins.
+std::vector<UnitArtLane> dryer_drawn_lanes(const standalone_dryer::SpoolPositions& positions,
+                                           int bays, const standalone_dryer::LaneReader& read_lane);
 
 /// Whether the widget currently shows its single flattened image.
 bool unit_art_is_flattened(lv_obj_t* art);
@@ -133,6 +153,12 @@ bool unit_art_draws_prep(lv_obj_t* art);
 
 /// What the drawing covers at @p art's current size, relative to the widget.
 bool unit_art_drawn_area(lv_obj_t* art, lv_area_t& out);
+
+/// Whether each show sizes a center-aligned @p art so the drawing itself, not the frame it is
+/// baked in, is as large as its parent's content box allows and centered in it; XML
+/// `fit="drawing"`. The widget's transparent margin may then reach past the parent. Takes effect
+/// at the next show, which a parent that changes size must call once its layout has settled.
+void unit_art_set_fit_drawing(lv_obj_t* art, bool fit);
 
 /// The rightmost x the unit covers in each row of @p art, relative to the widget, read from
 /// its flattened image (its soft shadow does not count): -1 where a row is empty. False while the

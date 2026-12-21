@@ -140,6 +140,16 @@ class AfcTestAccess {
     template <class B> static auto& configfile_answered(B& b) {
         return b.configfile_answered_;
     }
+    /// Fetch AFC.cfg, the macro vars and the unit files from the backend's API.
+    template <class B> static void load_afc_configs(B& b) {
+        b.load_afc_configs();
+    }
+    template <class B> static auto& hub_bowden_lengths(B& b) {
+        return b.hub_bowden_lengths_;
+    }
+    template <class B> static auto& unit_configs(B& b) {
+        return b.unit_configs_;
+    }
     template <class B> static auto& configs_loaded(B& b) {
         return b.configs_loaded_;
     }
@@ -202,9 +212,6 @@ class AfcTestAccess {
     template <class B> static auto& message_drain_deadline(B& b) {
         return b.message_drain_deadline_;
     }
-    template <class B> static auto& macro_vars_config(B& b) {
-        return b.macro_vars_config_;
-    }
     template <class B> static auto& lane_hub_routing(B& b) {
         return b.lane_hub_routing_;
     }
@@ -216,9 +223,6 @@ class AfcTestAccess {
     }
     template <class B> static auto& buffer_names(B& b) {
         return b.buffer_names_;
-    }
-    template <class B> static auto& bowden_length(B& b) {
-        return b.bowden_length_;
     }
     template <class B> static auto& unit_infos(B& b) {
         return b.unit_infos_;

@@ -39,9 +39,12 @@
 #include "moonraker_client_mock.h"
 #include "post_op_cooldown_manager.h"
 #include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "safety_settings_manager.h"
 #include "standard_macros.h"
+#include "system/usage_actions.h"
 #include "temperature_controller.h"
 #include "tool_state.h"
 
@@ -295,7 +298,7 @@ class HeaterFixture : public LVGLTestFixture {
     std::unique_ptr<MoonrakerAPI> api;
     std::unique_ptr<helix_test::ScopedSharedResource<helix::TemperatureController>> controller;
     std::unique_ptr<helix_test::ScopedSharedResource<FilamentOpHeater>> heater;
-    FilamentSensorWidget tile;
+    FilamentSensorWidget tile{"filament"};
 
   private:
     helix::IMoonrakerAPI* previous_api_ = nullptr;
@@ -419,7 +422,7 @@ TEST_CASE_METHOD(HeaterFixture, "The load runs after the surface that asked for 
                  "[filament][preheat][heater][tile]") {
     feed_nozzle(25, 0);
     {
-        FilamentSensorWidget closing_tile;
+        FilamentSensorWidget closing_tile("filament");
         press_load(closing_tile);
         helix::ui::UpdateQueue::instance().drain();
         REQUIRE(heater->get().pending());
@@ -743,6 +746,30 @@ TEST_CASE_METHOD(HeaterFixture, "A backend op's end on the action feed schedules
         lv_subject_set_int(action, static_cast<int>(helix::AmsAction::IDLE));
         drain_all();
         CHECK_FALSE(cd.has_pending_timer());
+    }
+    SECTION("an op the firmware answered without starting ends its watch") {
+        heater->get().watch_backend_completion(ticket);
+        drain_all();
+        lv_subject_t* ignored = helix::AmsState::instance().get_ams_operation_ignored_subject();
+        lv_subject_set_int(ignored, lv_subject_get_int(ignored) + 1);
+        drain_all();
+        // A later, unrelated op's end is not this one's.
+        lv_subject_set_int(action, static_cast<int>(helix::AmsAction::LOADING));
+        drain_all();
+        lv_subject_set_int(action, static_cast<int>(helix::AmsAction::IDLE));
+        drain_all();
+        CHECK_FALSE(cd.has_pending_timer());
+    }
+    SECTION("an ignored report does not end a watch whose op is running") {
+        heater->get().watch_backend_completion(ticket);
+        lv_subject_set_int(action, static_cast<int>(helix::AmsAction::LOADING));
+        drain_all();
+        lv_subject_t* ignored = helix::AmsState::instance().get_ams_operation_ignored_subject();
+        lv_subject_set_int(ignored, lv_subject_get_int(ignored) + 1);
+        drain_all();
+        lv_subject_set_int(action, static_cast<int>(helix::AmsAction::IDLE));
+        drain_all();
+        CHECK(cd.has_pending_timer());
     }
     SECTION("a ticket the heater did not heat for is not watched") {
         heater->get().watch_backend_completion(0);
@@ -1585,4 +1612,30 @@ TEST_CASE_METHOD(HeaterFixture, "A request made while printing is not dropped by
     feed_nozzle(220, 220);
     CHECK(ran);
     this->state.print_state().set_print_start_state(helix::PrintStartPhase::IDLE, "", 0);
+}
+
+TEST_CASE_METHOD(HeaterFixture,
+                 "A load or unload asked for on screen counts once; a refused one does not",
+                 "[filament][preheat][heater][feature_actions]") {
+    using helix::usage::Action;
+    using helix::usage::pending;
+    feed_nozzle(25, 0);
+    auto owned = std::make_unique<LoadRecordingBackend>();
+    LoadRecordingBackend* backend = owned.get();
+    helix::AmsState::instance().set_backend(std::move(owned));
+
+    const uint32_t loads = pending(Action::FilamentLoadUi);
+    const uint32_t unloads = pending(Action::FilamentUnloadUi);
+    helix::ui::execute_filament_load(backend, 1, "[Test]");
+    drain_all();
+    CHECK(pending(Action::FilamentLoadUi) == loads + 1);
+
+    // Nothing loaded: the unload is refused before anything runs.
+    helix::ui::execute_filament_unload(backend, 1, /*target_is_loaded=*/false, "[Test]");
+    drain_all();
+    CHECK(pending(Action::FilamentUnloadUi) == unloads);
+    helix::ui::execute_filament_unload(backend, 1, /*target_is_loaded=*/true, "[Test]");
+    drain_all();
+    CHECK(pending(Action::FilamentUnloadUi) == unloads + 1);
+    helix::AmsState::instance().clear_backends();
 }

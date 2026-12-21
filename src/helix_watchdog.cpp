@@ -63,18 +63,22 @@
 #include <string>
 #include <sys/reboot.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
-// =============================================================================
 // Constants
-// =============================================================================
 
 static constexpr int kDefaultWidth = 800;
 static constexpr int kDefaultHeight = 480;
 static constexpr int kFrameDelayUs = 16000; // ~60 FPS
 static constexpr int kDefaultAutoRestartSec = 30;
+// How often the child's GPU memory is read while it runs. Its last reading stands for
+// the moment of a SIGKILL, so this bounds how stale that is.
+static constexpr int kGpuSampleIntervalMs = 5000;
+// Samples with no /dev/dri node open after which sampling stops (one minute).
+static constexpr int kGpuIdleSamplesBeforeStop = 12;
 
 // Restart-loop detection: if the child exits non-zero (deliberate failure exit,
 // not a crash signal) too often within a short window, the watchdog gives up
@@ -124,8 +128,8 @@ static void note_rollback_stop() {
 // Crash-loop detection (separate window from non-zero-exit loops above).
 // When the same crash signal repeats N times within M seconds, blind retry
 // is provably futile — every "Restart App" produces the same crash from the
-// same state (e.g. a JSON-null subscription field the printer keeps sending,
-// f75b961d8 family). Don't give up; instead, expand the recovery dialog to
+// same state (e.g. a JSON-null subscription field the printer keeps sending).
+// Don't give up; instead, expand the recovery dialog to
 // offer a Safe Mode boot that defers Moonraker connection so the user can
 // reach Settings and fix the underlying state without crashing again.
 static constexpr int kCrashLoopMaxCrashes = 3;
@@ -141,9 +145,7 @@ static constexpr uint32_t kTextPrimary = 0xFFFFFF;
 static constexpr uint32_t kTextSecondary = 0xAAAAAA;
 static constexpr uint32_t kTextMuted = 0x888888;
 
-// =============================================================================
 // Global State
-// =============================================================================
 
 // Signal handling
 static volatile sig_atomic_t g_quit = 0;
@@ -168,9 +170,7 @@ struct CrashInfo {
     helix::crash_record::KillEvidence kill_evidence;   ///< filled for a SIGKILL death only
 };
 
-// =============================================================================
 // Signal Handling
-// =============================================================================
 
 static void signal_handler(int sig) {
     (void)sig;
@@ -199,9 +199,7 @@ static void setup_signal_handlers() {
     signal(SIGCHLD, SIG_DFL);
 }
 
-// =============================================================================
 // Configuration Reading
-// =============================================================================
 
 /**
  * @brief Read auto_restart_sec from settings.json
@@ -225,15 +223,13 @@ static int read_config_brightness(int default_value = 100) {
     return brightness ? std::clamp(*brightness, 10, 100) : default_value;
 }
 
-// =============================================================================
 // Command Line Parsing
-// =============================================================================
 
 struct WatchdogArgs {
     int width = 0; // 0 = auto-detect from display hardware
     int height = 0;
-    int rotation = 0;          // Display rotation for the current launch (0, 90, 180, 270)
-    int cli_rotation = 0;      // -r value; 0 = read the saved setting before each launch
+    int rotation = 0;          // Rotation for the current launch in degrees (0, 90, 180, 270)
+    int cli_rotation = 0;      // -r value; 0 when not given
     std::string splash_binary; // Optional: --splash-bin=<path>
     pid_t splash_pid = 0;      // Optional: --splash-pid=N (externally started splash)
     std::string child_binary;
@@ -291,9 +287,7 @@ static bool parse_args(int argc, char** argv, WatchdogArgs& args) {
     return true;
 }
 
-// =============================================================================
 // Splash Process Management
-// =============================================================================
 
 // Global splash PID for cleanup
 static volatile pid_t g_splash_pid = 0;
@@ -440,9 +434,7 @@ static void cleanup_splash(pid_t splash_pid) {
     clear_global();
 }
 
-// =============================================================================
 // Process Management
-// =============================================================================
 
 /**
  * @brief What classify_death() needs to know about @p crash
@@ -480,6 +472,7 @@ static void read_oom_invocation(pid_t victim_pid, helix::crash_record::KillEvide
     }
     ev.oom_victim_logged = scanner.victim_killed() ? 1 : 0;
     ev.oom = scanner.result();
+    ev.oom_report = scanner.report_lines();
     if (ev.oom) {
         spdlog::warn("[Watchdog] Kernel OOM report: {} invoked the OOM killer (function {}, "
                      "order {}) and it killed PID {}",
@@ -560,6 +553,19 @@ static void settle_before_relaunch(const WatchdogArgs& args, const CrashInfo& cr
     }
     wait_out_oom_episode(crash.kill_evidence, crash.died_mono);
     cleanup_splash(splash);
+}
+
+/**
+ * @brief A pidfd for @p pid, polled to wait for it with a timeout; -1 where the kernel
+ * (before 5.3) or the libc headers have none, and the wait blocks instead.
+ */
+static int open_pidfd(pid_t pid) {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+    return static_cast<int>(syscall(SYS_pidfd_open, pid, 0));
+#else
+    (void)pid;
+    return -1;
+#endif
 }
 
 /**
@@ -672,59 +678,51 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
         _exit(exit_code);
     }
 
-    // Parent: wait for child with proper EINTR handling
-    // Use waitpid(-1) to reap any child, including splash process
-    // wait4, not waitpid: the reaped child's rusage carries its peak RSS for free.
-    int status;
-    struct rusage usage {};
-    while (true) {
-        pid_t result = wait4(-1, &status, 0, &usage);
+    // Wait for the child, reaping the splash on the way, and read its GPU memory every
+    // kGpuSampleIntervalMs while it runs: its fdinfo is gone by the time a SIGKILL is
+    // seen. wait4's rusage carries the child's peak RSS for free.
+    int gpu_idle_samples = 0;
+    helix::crash_record::ChildWaitHooks hooks;
+    hooks.open_pidfd = open_pidfd;
+    hooks.sample = [&]() {
+        const auto sample = helix::crash_record::read_gpu_memory(child_pid);
+        helix::crash_record::note_gpu_sample(crash.kill_evidence, sample);
+        // A child that has opened no GPU node by now renders without one.
+        gpu_idle_samples = sample.drivers.empty() ? gpu_idle_samples + 1 : 0;
+        return gpu_idle_samples < kGpuIdleSamplesBeforeStop;
+    };
+    hooks.stop_requested = [] { return g_quit != 0; };
+    hooks.sample_interval_ms = kGpuSampleIntervalMs;
+    const auto waited = helix::crash_record::wait_for_child(child_pid, splash_pid, hooks);
+    int status = waited.status;
+    const struct rusage& usage = waited.usage;
 
-        if (result == child_pid) {
-            // helix-screen exited
-            break;
+    if (waited.outcome == helix::crash_record::ChildWaitOutcome::StopRequested) {
+        spdlog::info("[Watchdog] Shutting down, terminating child");
+        kill(child_pid, SIGTERM);
+        // Reap across further signals. Handlers are installed without SA_RESTART, so a
+        // second SIGTERM/SIGINT during shutdown (e.g. start-stop-daemon -K's
+        // TERM-then-KILL retry) would otherwise return EINTR and leave helix-screen
+        // unreaped, holding RAM through calibration.
+        while (waitpid(child_pid, &status, 0) < 0 && errno == EINTR) {
         }
-
-        if (result == splash_pid) {
-            // Splash exited (reaped) - this is expected, continue waiting for helix-screen
-            spdlog::debug("[Watchdog] Splash process reaped (PID {})", splash_pid);
-            continue;
-        }
-
-        if (result < 0) {
-            if (errno == EINTR) {
-                // Signal interrupted waitpid, check if we should quit
-                if (g_quit) {
-                    // Watchdog is shutting down, kill child
-                    spdlog::info("[Watchdog] Shutting down, terminating child");
-                    kill(child_pid, SIGTERM);
-                    // Reap across further signals. Handlers are installed
-                    // without SA_RESTART, so a second SIGTERM/SIGINT during
-                    // shutdown (e.g. start-stop-daemon -K's TERM-then-KILL
-                    // retry) would otherwise return EINTR and leave helix-screen
-                    // unreaped, holding RAM through calibration.
-                    while (waitpid(child_pid, &status, 0) < 0 && errno == EINTR) {
-                    }
-                    crash.exit_code = 0;
-                    crash.was_signaled = false;
-                    return crash;
-                }
-                continue;
-            }
-            if (errno == ECHILD) {
-                // No more children - shouldn't happen but handle gracefully
-                spdlog::warn("[Watchdog] No children to wait for");
-                crash.exit_code = 0;
-                crash.was_signaled = false;
-                return crash;
-            }
-            // Actual error
-            spdlog::error("[Watchdog] waitpid error: {}", strerror(errno));
-            crash.exit_code = 127;
+        crash.exit_code = 0;
+        crash.was_signaled = false;
+        return crash;
+    }
+    if (waited.outcome == helix::crash_record::ChildWaitOutcome::Error) {
+        if (waited.error == ECHILD) {
+            // No more children - shouldn't happen but handle gracefully
+            spdlog::warn("[Watchdog] No children to wait for");
+            crash.exit_code = 0;
             crash.was_signaled = false;
-            crash.crash_time = time(nullptr);
             return crash;
         }
+        spdlog::error("[Watchdog] waitpid error: {}", strerror(waited.error));
+        crash.exit_code = 127;
+        crash.was_signaled = false;
+        crash.crash_time = time(nullptr);
+        return crash;
     }
 
     crash.crash_time = time(nullptr);
@@ -751,6 +749,7 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
             ev.meminfo = helix::text_io::read_file("/proc/meminfo", 8192).value_or("");
             ev.pressure = helix::text_io::read_file("/proc/pressure/memory", 512).value_or("");
             ev.at_death = helix::crash_record::read_oom_counters();
+            ev.cgroup_mem_peak_kb = helix::crash_record::read_cgroup_memory_peak_kb();
             if (helix::crash_record::killed_by_oom(ev)) {
                 read_oom_invocation(child_pid, ev);
             }
@@ -772,9 +771,7 @@ static CrashInfo run_child_process(const WatchdogArgs& args, pid_t splash_pid) {
     return crash;
 }
 
-// =============================================================================
 // System Restart
-// =============================================================================
 
 /**
  * @brief Try a reboot method via fork+exec, return true if exec succeeded
@@ -871,9 +868,7 @@ static bool try_reboot_exec(const char* desc, const char* path,
     _exit(1);
 }
 
-// =============================================================================
 // Crash Dialog UI
-// =============================================================================
 
 // Portable timing (same as ui_fatal_error.cpp)
 static uint32_t get_ticks_ms() {
@@ -1262,9 +1257,7 @@ static DialogChoice show_crash_dialog(int width, int height, int rotation, const
     return DialogChoice::RESTART_APP;
 }
 
-// =============================================================================
 // Main Watchdog Loop
-// =============================================================================
 
 /**
  * @brief Sleep for @p seconds, yielding promptly if a shutdown was requested.
@@ -1277,6 +1270,23 @@ static void backoff_sleep(int seconds) {
     for (int i = 0; i < seconds && !g_quit; ++i) {
         sleep(1);
     }
+}
+
+/// Resolve the rotation for the next launch (explicit -r, else the saved setting) and
+/// log it when it changed. The saved path is relative, so the working directory must
+/// already be the install root.
+static void refresh_launch_rotation(WatchdogArgs& args) {
+    const int rotation = helix::watchdog::rotation_for_launch(
+        args.cli_rotation, [] { return read_config_rotation(0); });
+    if (rotation == args.rotation) {
+        return;
+    }
+    if (args.rotation == 0) {
+        spdlog::info("[Watchdog] Display rotation: {}°", rotation);
+    } else {
+        spdlog::info("[Watchdog] Display rotation: {}° (was {}°)", rotation, args.rotation);
+    }
+    args.rotation = rotation;
 }
 
 static int run_watchdog(WatchdogArgs args) {
@@ -1308,14 +1318,7 @@ static int run_watchdog(WatchdogArgs args) {
         // An in-app update moves and deletes the tree the watchdog started in; re-resolve from
         // the launcher's binary path (not /proc/self/exe) before the config read and the spawn.
         helix::board::chdir_to_install_root(args.child_binary);
-        const int launch_rotation = helix::watchdog::rotation_for_launch(
-            args.cli_rotation, [] { return read_config_rotation(0); });
-        if (launch_rotation != args.rotation) {
-            spdlog::info("[Watchdog] Display rotation: {}° (was {}°)", launch_rotation,
-                         args.rotation);
-            args.rotation = launch_rotation;
-        }
-
+        refresh_launch_rotation(args);
         // Start or adopt splash screen before launching helix-screen.
         // On first launch, prefer an externally-started splash (args.splash_pid)
         // over starting a new one. On restarts, always start fresh (the original
@@ -1608,9 +1611,7 @@ static int run_watchdog(WatchdogArgs args) {
     return 0;
 }
 
-// =============================================================================
 // Main Entry Point
-// =============================================================================
 
 int main(int argc, char** argv) {
     // Set up signal handlers
@@ -1654,11 +1655,8 @@ int main(int argc, char** argv) {
         spdlog::info("[Watchdog] Working directory: {}", install_root);
     }
 
-    args.rotation = helix::watchdog::rotation_for_launch(args.cli_rotation,
-                                                         [] { return read_config_rotation(0); });
-    if (args.rotation != 0) {
-        spdlog::info("[Watchdog] Display rotation: {}°", args.rotation);
-    }
+    // An explicit -r wins; otherwise /display/rotate. run_watchdog() re-reads it on every launch.
+    refresh_launch_rotation(args);
 
     // Advertise our PID to an external UI supervisor that stops us by pidfile.
     // On CC1/COSMOS the platform hook sets HELIX_GUI_PIDFILE=/var/run/gui.pid so

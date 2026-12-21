@@ -18,7 +18,10 @@
 #include "core/subject.h"
 #include "core/temp_unit_subject.h"
 #include "printer_cache_registry.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "settings_manager.h"
 #include "state/subject_macros.h"
 
@@ -88,6 +91,7 @@ void AmsState::init_subjects(bool register_xml) {
     // Backend registry subjects
     INIT_SUBJECT_INT(backend_count, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_data_revision, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_operation_ignored, 0, subjects_, register_xml);
 
     // System-level subjects
     INIT_SUBJECT_INT(ams_type, static_cast<int>(AmsType::NONE), subjects_, register_xml);
@@ -101,6 +105,7 @@ void AmsState::init_subjects(bool register_xml) {
     action_mirror_.store(AmsAction::IDLE, std::memory_order_relaxed);
     // Granular load/unload sub-phase (Snapmaker U1). -1 = no active step.
     INIT_SUBJECT_INT(ams_operation_phase, -1, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_operation_steps_revision, 0, subjects_, false);
     INIT_SUBJECT_INT(ams_operation_indeterminate, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(toolchange_step, -1, subjects_, register_xml);
     INIT_SUBJECT_INT(current_slot, -1, subjects_, register_xml);
@@ -153,6 +158,11 @@ void AmsState::init_subjects(bool register_xml) {
     INIT_SUBJECT_INT(ams_cards_compact, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_cards_env_line, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_feeder_open, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_path_sensor_count, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_path_sensor_conflict, 0, subjects_, register_xml);
+#if HELIX_HAS_PATH_SENSORS
+    INIT_SUBJECT_INT(ams_path_sensors_version, 0, subjects_, register_xml);
+#endif
     INIT_SUBJECT_INT(slots_version, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(tool_map_version, 0, subjects_, register_xml);
     // Default 1 (present) so non-auto-feed / unknown backends never gate Resume (#991).
@@ -190,6 +200,17 @@ void AmsState::init_subjects(bool register_xml) {
     subjects_.register_subject(&ams_endless_text_, register_xml ? "ams_endless_text" : nullptr);
     if (register_xml)
         helix::xml::register_subject_in_current_scope("ams_endless_text", &ams_endless_text_);
+    INIT_SUBJECT_INT(ams_endless_chip_shown, 0, subjects_, register_xml);
+    ams_endless_chip_text_.init_string(ams_endless_chip_text_buf_, nullptr,
+                                       sizeof(ams_endless_chip_text_buf_), "");
+    subjects_.register_subject(&ams_endless_chip_text_,
+                               register_xml ? "ams_endless_chip_text" : nullptr);
+    if (register_xml)
+        helix::xml::register_subject_in_current_scope("ams_endless_chip_text",
+                                                      &ams_endless_chip_text_);
+    INIT_SUBJECT_INT(ams_endless_chip_tone, 0, subjects_, register_xml);
+    // activity_chip needs a compact subject; the header chip is never compact.
+    INIT_SUBJECT_INT(ams_endless_chip_compact, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_endless_spool_switchable, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_endless_spool_on, 0, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_has_device_ops, 0, subjects_, register_xml);
@@ -199,12 +220,20 @@ void AmsState::init_subjects(bool register_xml) {
     INIT_SUBJECT_INT(ams_current_toolchange, -1, subjects_, register_xml);
     INIT_SUBJECT_INT(ams_number_of_toolchanges, 0, subjects_, register_xml);
     INIT_SUBJECT_STRING(toolchange_text, "", subjects_, register_xml);
+    INIT_SUBJECT_STRING(toolchange_next_text, "", subjects_, register_xml);
+    INIT_SUBJECT_INT(toolchange_next_color, static_cast<int>(kNoFilamentPaint), subjects_,
+                     register_xml);
+    INIT_SUBJECT_INT(toolchange_next_shown, 0, subjects_, register_xml);
+    INIT_SUBJECT_INT(ams_next_load_spool, 0, subjects_, register_xml);
+    INIT_SUBJECT_STRING(ams_next_load_text, "", subjects_, register_xml);
+    INIT_SUBJECT_STRING(ams_next_load_text_short, "", subjects_, register_xml);
 
     // Filament path visualization subjects
     INIT_SUBJECT_INT(path_topology, static_cast<int>(PathTopology::HUB), subjects_, register_xml);
     INIT_SUBJECT_INT(path_filament_segment, static_cast<int>(PathSegment::NONE), subjects_,
                      register_xml);
     INIT_SUBJECT_INT(path_lane_motion, -1, subjects_, register_xml);
+    INIT_SUBJECT_INT(path_bowden_progress, -1, subjects_, false);
 
     // Dryer subjects (for AMS systems with integrated drying)
     INIT_SUBJECT_INT(dryer_supported, 0, subjects_, register_xml);
@@ -284,11 +313,16 @@ void AmsState::init_subjects(bool register_xml) {
     INIT_SUBJECT_INT(
         clog_meter_peak_pct, 0, subjects_,
         register_xml); // SUBJECT_OK: ClogMeterModel observes it via clog_meter_subjects()
+    INIT_SUBJECT_INT(
+        clog_meter_peak_lo_pct, 0, subjects_,
+        register_xml); // SUBJECT_OK: ClogMeterModel observes it via clog_meter_subjects()
     INIT_SUBJECT_STRING(clog_meter_center_text, "", subjects_, register_xml);
     INIT_SUBJECT_STRING(clog_meter_label_left, "", subjects_, register_xml);
     INIT_SUBJECT_STRING(clog_meter_label_right, "", subjects_, register_xml);
     INIT_SUBJECT_INT(clog_meter_note_kind, 0, subjects_, register_xml);
     INIT_SUBJECT_STRING(clog_meter_note_text, "", subjects_, register_xml);
+    // Observed by configured clog meters (AmsState::publish_clog_meter), never bound in XML.
+    INIT_SUBJECT_INT(clog_meter_revision, 0, subjects_, false);
 
     // Filament buffer reading, system level
     INIT_SUBJECT_INT(buffer_present, 0, subjects_, register_xml);
@@ -684,8 +718,10 @@ void AmsState::install_klippy_state_observer() {
             self->last_klippy_state_ = state;
             constexpr int kReady = static_cast<int>(KlippyState::READY);
             if (state != kReady) {
-                // A Klipper that is not ready runs no load or unload.
+                // A Klipper that is not ready runs no load or unload, and its
+                // lane readings are no lane truth.
                 self->clear_heat_hold();
+                self->rearm_lanes_emptying();
                 return;
             }
             const bool restarted = self->klippy_ready_seen_ && prev != -1 && prev != kReady;
@@ -754,6 +790,9 @@ void AmsState::install_print_state_observer() {
     // safely skip lv_observer_delete() if PrinterState already deinit'd its
     // subjects (e.g. between tests).
     print_state_observer_.reset();
+#if HELIX_HAS_PATH_SENSORS
+    path_truth_recheck_timer_.reset();
+#endif
     auto lifetime = get_printer_state().print_state().get_static_subjects_lifetime();
     // RAW_PRINT_STATE_OK: subscribes to the WIRE deliberately - recompute_action_detail()
     // labels what the printer reports, and reads the same subject.
@@ -782,6 +821,7 @@ void AmsState::register_xml_subject_names() {
     // Backend registry subjects
     helix::xml::register_subject_in_current_scope("backend_count", &backend_count_);
     helix::xml::register_subject_in_current_scope("ams_data_revision", &ams_data_revision_);
+    helix::xml::register_subject_in_current_scope("ams_operation_ignored", &ams_operation_ignored_);
 
     // System-level subjects
     helix::xml::register_subject_in_current_scope("ams_type", &ams_type_);
@@ -815,6 +855,13 @@ void AmsState::register_xml_subject_names() {
     helix::xml::register_subject_in_current_scope("ams_cards_compact", &ams_cards_compact_);
     helix::xml::register_subject_in_current_scope("ams_cards_env_line", &ams_cards_env_line_);
     helix::xml::register_subject_in_current_scope("ams_feeder_open", &ams_feeder_open_);
+    helix::xml::register_subject_in_current_scope("ams_path_sensor_count", &ams_path_sensor_count_);
+    helix::xml::register_subject_in_current_scope("ams_path_sensor_conflict",
+                                                  &ams_path_sensor_conflict_);
+#if HELIX_HAS_PATH_SENSORS
+    helix::xml::register_subject_in_current_scope("ams_path_sensors_version",
+                                                  &ams_path_sensors_version_);
+#endif
     helix::xml::register_subject_in_current_scope("slots_version", &slots_version_);
     helix::xml::register_subject_in_current_scope("tool_map_version", &tool_map_version_);
     helix::xml::register_subject_in_current_scope("active_tool_port_present",
@@ -828,6 +875,12 @@ void AmsState::register_xml_subject_names() {
     helix::xml::register_subject_in_current_scope("ams_system_logo_color", &ams_system_logo_color_);
     helix::xml::register_subject_in_current_scope("ams_endless_state", &ams_endless_state_);
     helix::xml::register_subject_in_current_scope("ams_endless_text", &ams_endless_text_);
+    helix::xml::register_subject_in_current_scope("ams_endless_chip_shown",
+                                                  &ams_endless_chip_shown_);
+    helix::xml::register_subject_in_current_scope("ams_endless_chip_text", &ams_endless_chip_text_);
+    helix::xml::register_subject_in_current_scope("ams_endless_chip_tone", &ams_endless_chip_tone_);
+    helix::xml::register_subject_in_current_scope("ams_endless_chip_compact",
+                                                  &ams_endless_chip_compact_);
     helix::xml::register_subject_in_current_scope("ams_endless_spool_switchable",
                                                   &ams_endless_spool_switchable_);
     helix::xml::register_subject_in_current_scope("ams_endless_spool_on", &ams_endless_spool_on_);
@@ -840,6 +893,13 @@ void AmsState::register_xml_subject_names() {
     helix::xml::register_subject_in_current_scope("ams_number_of_toolchanges",
                                                   &ams_number_of_toolchanges_);
     helix::xml::register_subject_in_current_scope("toolchange_text", &toolchange_text_);
+    helix::xml::register_subject_in_current_scope("toolchange_next_text", &toolchange_next_text_);
+    helix::xml::register_subject_in_current_scope("toolchange_next_color", &toolchange_next_color_);
+    helix::xml::register_subject_in_current_scope("toolchange_next_shown", &toolchange_next_shown_);
+    helix::xml::register_subject_in_current_scope("ams_next_load_spool", &ams_next_load_spool_);
+    helix::xml::register_subject_in_current_scope("ams_next_load_text", &ams_next_load_text_);
+    helix::xml::register_subject_in_current_scope("ams_next_load_text_short",
+                                                  &ams_next_load_text_short_);
 
     // Filament path visualization subjects
     helix::xml::register_subject_in_current_scope("path_topology", &path_topology_);
@@ -894,6 +954,10 @@ void AmsState::register_xml_subject_names() {
     helix::xml::register_subject_in_current_scope(
         "clog_meter_peak_pct",
         &clog_meter_peak_pct_); // SUBJECT_OK: ClogMeterModel observes it via clog_meter_subjects()
+    helix::xml::register_subject_in_current_scope(
+        "clog_meter_peak_lo_pct",
+        &clog_meter_peak_lo_pct_); // SUBJECT_OK: ClogMeterModel observes it via
+                                   // clog_meter_subjects()
     helix::xml::register_subject_in_current_scope("clog_meter_center_text",
                                                   &clog_meter_center_text_);
     helix::xml::register_subject_in_current_scope("clog_meter_label_left", &clog_meter_label_left_);
@@ -1066,6 +1130,10 @@ void AmsState::deinit_subjects() {
     // clear_backends() writes subjects (reset_backend_subjects()), so it runs
     // while they are still alive.
     clear_backends();
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    // Its tick writes ams_next_load_text, which deinit_all() frees.
+    next_load_tick_.reset();
+#endif
 
     subjects_.deinit_all();
 

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ams_unit_shell.h"
+#include "filament_ink.h"
 
 #include <optional>
 
@@ -523,6 +524,8 @@ struct Route {
     int dropped = 0; // segments that did not fit in kMaxSegs
     TubeCut cuts[2];
     int cut_count = 0;
+    /// The lane's multi-color ink, painted over its filled spans' bore; null for one color.
+    const FilamentInk* ink = nullptr;
 };
 
 /// Cuts @p r's start (@p at_start), or its end so far, along the edge through @p at at
@@ -535,7 +538,9 @@ void cut_tube_end(Route& r, bool at_start, pg::PathPoint at, float slope, bool k
 bool route_append(Route& r, const pg::FilamentPath& piece, SpanStyle s);
 
 /// Sync: a rail's sync sensor at its outlet, banded in the buffer's colour (fill).
-enum class BandState : uint8_t { Empty, Loaded, Active, Error, Sync };
+/// Disabled: the sensor is switched off and reads nothing. Conflict: it contradicts the
+/// tracked position. Homing: a homing move is seeking it.
+enum class BandState : uint8_t { Empty, Loaded, Active, Error, Sync, Disabled, Conflict, Homing };
 enum class BandKind : uint8_t { Lane, Trunk };
 
 struct SensorBand {
@@ -575,6 +580,10 @@ struct PathPlan {
     lv_color_t buffer_fill;
 };
 
+/// Give each lane's route its slot's multi-color ink (route i is lane i). Called by every
+/// topology's planner once its routes stand.
+void attach_lane_inks(PathPlan& plan, const FilamentPathData& data);
+
 struct Stroke {
     int first = 0;
     int end = 0;
@@ -600,6 +609,12 @@ inline SpanStyle span_style(PathSegment span, PathSegment reached, bool on_activ
 }
 BandState band_state(PathSegment sensor, PathSegment reached, bool on_active_route,
                      PathSegment error_seg);
+#if HELIX_HAS_PATH_SENSORS
+/// @p base with the path sensors' own word on the band at @p sensor: an error stays, then a
+/// conflict, a homing target, a disabled sensor.
+BandState marked_band_state(BandState base, PathSegment sensor, uint8_t disabled,
+                            PathSegment conflict, PathSegment homing);
+#endif
 /// The error a lane shows: the system's on the active route, else the lane's
 /// own at the point its filament reached (its spool when none did), else none.
 /// span_style()/band_state() mark the span and band at the error they are given.
@@ -620,10 +635,30 @@ struct Lane {
     SpanStyle style(PathSegment tag, PathSegment until) const {
         return span_style(tag, until, reached, on, error, color, bg);
     }
+#if HELIX_HAS_PATH_SENSORS
+    uint8_t sensors_disabled = 0; // bit (1 << segment): that sensor is switched off
+    PathSegment sensor_conflict = PathSegment::NONE;
+    PathSegment sensor_homing = PathSegment::NONE;
+    BandState band(PathSegment tag) const {
+        return marked_band_state(band_state(tag, reached, on, error), tag, sensors_disabled,
+                                 sensor_conflict, sensor_homing);
+    }
+#else
     BandState band(PathSegment tag) const {
         return band_state(tag, reached, on, error);
     }
+#endif
 };
+
+/// @p lane with @p s's path sensor marks; @p lane as it is without path sensors.
+inline Lane with_sensor_marks(Lane lane, [[maybe_unused]] const SlotRenderState& s) {
+#if HELIX_HAS_PATH_SENSORS
+    lane.sensors_disabled = s.sensors_disabled;
+    lane.sensor_conflict = s.sensor_conflict;
+    lane.sensor_homing = s.sensor_homing;
+#endif
+    return lane;
+}
 
 // Plan building blocks shared by every planner, the detail views' and the
 // system overview's.
@@ -740,10 +775,10 @@ void plan_mixed(const MixedFrame& f, const FilamentPathData& data, const BaseGeo
 struct TubePalette {
     lv_color_t idle_wall, accent, error, bg;
     int32_t gauge;
+    lv_color_t warning = lv_color_make(0, 0, 0); ///< a conflicting sensor's band
+    lv_color_t homing = lv_color_make(0, 0, 0);  ///< the accent; the pulse is a DRAW_POST ring
 };
-/// The error token, blended toward its darker shade with the pulse phase.
-lv_color_t pulsed_error_color(const FilamentPathData& data);
-/// Theme walls, accent, pulsed error, background and gauge.
+/// Theme walls, accent, error, background and gauge.
 TubePalette tube_palette(const FilamentPathData& data);
 /// Halo, walls, bores, then every band not on a box edge.
 void paint_tubes(lv_layer_t* layer, const PathPlan& plan, const TubePalette& pal,
@@ -752,6 +787,9 @@ void paint_tubes(lv_layer_t* layer, const PathPlan& plan, const TubePalette& pal
 lv_color_t band_color(const SensorBand& band, const TubePalette& pal);
 /// The bands on a hub/selector edge; called after the boxes are drawn.
 void paint_box_bands(lv_layer_t* layer, const PathPlan& plan, const TubePalette& pal);
+/// The "!" beside the band of a sensor that contradicts the path, recorded as a tap target in
+/// data.hits.sensor_mark; drawn last, over the boxes.
+void paint_sensor_marks(lv_layer_t* layer, const PathPlan& plan, FilamentPathData& data);
 
 /// Lays out @p f's off-page chips ("+1 unit") beside the hub as drawn (its box and outside gear,
 /// or a bare hub's meter or spot), in @p f.stubs.

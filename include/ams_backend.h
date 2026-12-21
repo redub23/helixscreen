@@ -28,6 +28,9 @@
 #include "lane_source_store.h"
 #include "lane_tags.h"
 #include "print_start_params.h"
+#if HELIX_HAS_TOOL_MAP_EDITOR
+#include "tool_map_draft.h"
+#endif // HELIX_HAS_TOOL_MAP_EDITOR
 #include "tool_mapping_origin.h"
 #include "toolchanger_addon.h"
 #include "toolhead_style.h"
@@ -85,6 +88,7 @@ struct BackendTraits {
     bool supports_recover_with_state = false;
     bool supports_lane_preload = false;
     bool supports_force_eject = false;
+    bool ejects_loaded_lane = false;
     bool cold_lane_ops_refused_during_print = false;
     bool can_clear_unaccounted_toolhead = false;
     bool supports_gate_select = false;
@@ -105,9 +109,14 @@ struct BackendTraits {
     bool unloads_stand_alone = false;
     bool raises_runout_fault = false;
     bool raises_runout_fault_during_job = false;
+    /// How long, in seconds, a runout pause waits for this backend's own fault
+    /// before HelixScreen shows its runout guidance (helix::runout_ownership).
+    /// Read only when raises_runout_fault_during_job is set.
+    uint8_t runout_fault_grace_s = 30;
     bool parks_filament_off_toolhead_when_idle = false;
     bool sets_active_spool_on_link = false;
     bool print_routing_resets_to_identity = false;
+    bool remap_swaps_lanes = false;
     bool heads_share_heater = false;
     bool carriage_can_be_empty = false;
     bool firmware_owns_lane_identity = false;
@@ -197,6 +206,9 @@ class AmsBackend : public AmsCapabilityHost {
         "UNLOAD_COMPLETE";                                           ///< Unload operation finished
     static constexpr const char* kEventToolChanged = "TOOL_CHANGED"; ///< Tool change completed
     static constexpr const char* kEventError = "ERROR";              ///< Error occurred
+    /// The firmware answered a load, unload or tool change without ever
+    /// starting it: the action never left IDLE before the reply.
+    static constexpr const char* kEventOperationIgnored = "OPERATION_IGNORED";
     /// Klipper rejected an Endless Spool switch after it was sent: the switch the
     /// user flipped goes back to what the backend still reports.
     static constexpr const char* kEventEndlessSpoolRefused = "ENDLESS_SPOOL_REFUSED";
@@ -1058,8 +1070,7 @@ class AmsBackend : public AmsCapabilityHost {
      * What is NOT safe is a firmware macro that buries its own home. On
      * loadcell-Z printers a G28 probes the nozzle DOWN into the bed; issued while
      * a job owns the toolhead that is a collision, and on AD5X/ZMOD it trips
-     * ZCONTROL_AUTO into a Klipper shutdown needing a firmware restart to recover
-     * (bundle XWPBR2DX, commit 329e731e9).
+     * ZCONTROL_AUTO into a Klipper shutdown needing a firmware restart to recover.
      *
      * HelixScreen's OWN homing is already handled without this flag, in two
      * layers that both remain in force:
@@ -1267,6 +1278,18 @@ class AmsBackend : public AmsCapabilityHost {
      * @return AmsError indicating if operation was started successfully
      */
     virtual AmsError load_filament(int slot_index) = 0;
+
+    /// Load @p slot_index as load_filament() does, measuring the heat the filament
+    /// takes from the nozzle on the way. Offered where supports_measured_load().
+    virtual AmsError load_filament_measured(int slot_index) {
+        (void)slot_index;
+        return AmsErrorHelper::not_supported("Measured load");
+    }
+
+    /// @return true if load_filament_measured() is implemented on this printer
+    [[nodiscard]] virtual bool supports_measured_load() const {
+        return false;
+    }
 
     /**
      * @brief Unload filament from a specific slot (async)
@@ -1624,6 +1647,16 @@ class AmsBackend : public AmsCapabilityHost {
      */
     [[nodiscard]] bool supports_force_eject() const {
         return traits().supports_force_eject;
+    }
+
+    /**
+     * @brief Whether eject_lane() on the loaded lane unloads it first, then ejects
+     *
+     * The loaded lane's menu then offers Eject beside Unload, so pulling the
+     * spool out does not need the printer's own console.
+     */
+    [[nodiscard]] bool ejects_loaded_lane() const {
+        return traits().ejects_loaded_lane;
     }
 
     /**
@@ -2157,8 +2190,9 @@ class AmsBackend : public AmsCapabilityHost {
     }
 
     /// Write @p record as the bypass spool's lane record, or delete it when
-    /// @p record is null. A failed write withdraws the bypass lane's pending
-    /// edit; the read that follows a write files the echo.
+    /// @p record is null. A failed write or deletion withdraws the bypass lane's
+    /// pending edit; the read that follows a write files the echo, and a deletion
+    /// that lands acknowledges it.
     virtual void publish_external_spool_lane(const helix::ams::FilamentSlotOverride* record) {
         (void)record;
     }
@@ -2191,6 +2225,17 @@ class AmsBackend : public AmsCapabilityHost {
      * @return true if bypass is active (current_slot == -2)
      */
     [[nodiscard]] virtual bool is_bypass_active() const = 0;
+
+    /**
+     * @brief What the firmware itself reports about its external spool holder.
+     *
+     * Presence (SlotInfo::status) and any spool data the firmware keeps for the
+     * holder. nullopt when the firmware reports nothing about it, which is
+     * not the same as an empty holder: then nothing is known. Default: nullopt.
+     */
+    [[nodiscard]] virtual std::optional<SlotInfo> external_spool_reading() const {
+        return std::nullopt;
+    }
 
     // Environment zones
 
@@ -2471,6 +2516,58 @@ class AmsBackend : public AmsCapabilityHost {
      */
     [[nodiscard]] bool firmware_reported_tool_mapping() const;
 
+#if HELIX_HAS_TOOL_MAP_EDITOR
+    // Whole-map editing (the Tool Map editor).
+
+    /// How aiming one tool at a lane moves the others: Swap where the remap
+    /// verb trades the two lanes' tools (BackendTraits::remap_swaps_lanes, AFC
+    /// SET_MAP), else Assign. The editor previews with it, so it shows what
+    /// the firmware will end up with.
+    [[nodiscard]] helix::printer::ToolRemapShape tool_remap_shape() const {
+        return traits().remap_swaps_lanes ? helix::printer::ToolRemapShape::Swap
+                                          : helix::printer::ToolRemapShape::Assign;
+    }
+
+    /// The configured defaults Reset stages, in tool_map_state()'s shape, or
+    /// nullopt when the backend cannot state them (Reset is then not offered).
+    [[nodiscard]] virtual std::optional<helix::printer::ToolMapState> tool_map_defaults() const {
+        return std::nullopt;
+    }
+
+    /// Whether the editor may change the tool half: a backend that owns a
+    /// tool table and would accept aiming T0 at its current lane.
+    [[nodiscard]] bool tool_map_tools_editable() const;
+
+    /// The live routing in the editor's shape: get_tool_mapping() plus the
+    /// endless-spool relation as endless_spool_draft_vector() writes it.
+    [[nodiscard]] helix::printer::ToolMapState tool_map_state() const;
+
+    /**
+     * @brief Send a whole edited map as one batch.
+     *
+     * Deliberately NOT virtual, like set_tool_mapping(). Sends only the halves
+     * that differ from tool_map_state(). Every changed tool passes
+     * can_set_tool_mapping() and the endless-spool half passes the
+     * capability and range checks before anything is sent, so a refusal sends
+     * nothing. Each changed tool is recorded as aimed on purpose, as
+     * set_tool_mapping() records it.
+     *
+     * @note Holds no lock; the hooks take `mutex_` themselves.
+     */
+    AmsError apply_tool_map(const helix::printer::ToolMapState& target);
+
+  protected:
+    /// Transport for the tool half of apply_tool_map(), reached after every
+    /// check passed. Default: set_tool_mapping_impl() per changed tool.
+    virtual AmsError apply_tool_mapping_batch(const std::vector<int>& target);
+
+    /// Transport for the endless-spool half, in endless_spool_draft_vector()'s
+    /// shape. Default: apply_endless_spool_backup() per changed slot for a
+    /// PerSlot backend; a Group backend overrides.
+    virtual AmsError apply_endless_spool_batch(const std::vector<int>& target);
+#endif // HELIX_HAS_TOOL_MAP_EDITOR
+
+  public:
     // Device-Specific Actions
 
     /**
@@ -2626,6 +2723,19 @@ class AmsBackend : public AmsCapabilityHost {
      * whose table is identity but real.
      */
     [[nodiscard]] virtual bool owns_tool_mapping_table() const {
+        return false;
+    }
+
+    /**
+     * @brief Does each lane answer to at most one G-code tool number?
+     *
+     * True where the routing table gives a lane a single number, so two of a
+     * file's tools routed to one lane cannot both print from it: one of them
+     * would run on whatever lane the table moves it to. A print start refuses
+     * such a map (gate_shared_lane_remap()). Default false: a lane-multiplexing
+     * system feeds one lane to any number of tools.
+     */
+    [[nodiscard]] virtual bool lane_answers_to_one_tool() const {
         return false;
     }
 
@@ -2811,6 +2921,13 @@ class AmsBackend : public AmsCapabilityHost {
     [[nodiscard]] virtual std::string lane_name(int global_slot) const {
         (void)global_slot;
         return {};
+    }
+
+    /// The name a tag reader reports @p slot_index's lane by (SPEC.md §2.4:
+    /// lanes named as the producer names them); empty when the lane has none.
+    /// Called without the backend's lock. Defaults to lane_name().
+    [[nodiscard]] virtual std::string tag_lane_name(int slot_index) const {
+        return lane_name(slot_index);
     }
 
     /**
@@ -3004,7 +3121,22 @@ class AmsBackend : public AmsCapabilityHost {
         (void)keep_identity;
     }
 
+    /// The registry spools this backend took off its lanes by itself since the last call,
+    /// lane index to the registry's id: the filament was ejected, ran out or was replaced,
+    /// so no edit says the spool left.
+    [[nodiscard]] std::map<int, int> take_dropped_local_links() {
+        std::lock_guard<std::mutex> lock(dropped_local_links_mutex_);
+        return std::exchange(dropped_local_links_, {});
+    }
+
   protected:
+    /// Keep for take_dropped_local_links() that @p slot_index held registry spool
+    /// @p spool_id. Safe under the backend's own lock.
+    void note_dropped_local_link(int slot_index, int spool_id) {
+        std::lock_guard<std::mutex> lock(dropped_local_links_mutex_);
+        dropped_local_links_[slot_index] = spool_id;
+    }
+
     /**
      * @brief Send this backend's tool-mapping verb.
      *
@@ -3277,6 +3409,10 @@ class AmsBackend : public AmsCapabilityHost {
     /// tool_mapping_origin() reads an entry as the user's answer only while the
     /// live routing still agrees with it, so a table that moves on stops being
     /// vouched for by a choice it no longer reflects.
+    /// Innermost: nothing else is locked under it.
+    std::mutex dropped_local_links_mutex_;
+    std::map<int, int> dropped_local_links_;
+
     mutable std::mutex authored_mappings_mutex_;
     std::map<int, int> authored_mappings_;
 };

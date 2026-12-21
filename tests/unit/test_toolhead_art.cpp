@@ -213,8 +213,8 @@ TEST_CASE_METHOD(LVGLTestFixture,
     }
 }
 
-TEST_CASE("toolhead art: a style without art keeps its renderer", "[toolhead-art]") {
-    CHECK(toolhead_art_for(ToolheadStyle::DEFAULT) == nullptr);
+TEST_CASE("toolhead art: the default style draws art, auto has none of its own", "[toolhead-art]") {
+    CHECK(toolhead_art_for(ToolheadStyle::DEFAULT) != nullptr);
     CHECK(toolhead_art_for(ToolheadStyle::AUTO) == nullptr);
 }
 
@@ -286,22 +286,19 @@ namespace {
 // entry that gains a toolhead_style fails the walk until it is removed here.
 const std::set<std::string> kNoArtYet = {
     "creality_cr10", "elegoo_neptune_4", "elegoo_neptune_4_pro", "elegoo_neptune_4_plus",
-    "elegoo_neptune_4_max", "kingroon_klp1", "prusa_mk4", "prusawire", "qidi_x_max_3",
-    "qidi_x_plus_3", "qidi_x_smart_3", "flsun_v400", "flsun_sr", "flsun_delta",
+    "elegoo_neptune_4_max", "kingroon_klp1", "prusa_mk4", "prusawire", "flsun_v400", "flsun_sr", "flsun_delta",
     "flsun_s1", "flsun_t1_pro", "doron_velta", "venture_delta", "ratrig_vcore3", "ratrig_vminion",
-    "ratrig_vcore4", "ratrig_vcore_idex", "ratrig_vcore_pro", "rh3d_e3ng", "sovol_zero",
+    "ratrig_vcore4", "ratrig_vcore_idex", "ratrig_vcore_pro", "rh3d_e3ng",
     "sovol_sv06", "sovol_sv06_ace", "sovol_sv06_plus", "sovol_sv06_plus_ace", "sovol_sv07",
     "anycubic_chiron", "anycubic_kobra_2", "anycubic_kobra_2_max", "anycubic_kobra_2_pro",
     "anycubic_kobra_3", "anycubic_kobra_3_v2", "anycubic_kobra_3_max", "anycubic_kobra_x",
-    "anycubic_i3_mega", "anycubic_kobra", "anycubic_vyper", "anycubic_kobra_s1",
+    "anycubic_i3_mega", "anycubic_kobra", "anycubic_vyper",
     "anycubic_kobra_s1_max", "anet_et5_pro", "artillery_sidewinder_x2", "artillery_genius_pro",
-    "geralkom_x400_ht", "geralkom_x500_ht", "infimech_tx", "lemontron", "zerog_mercury_one",
-    "zerog_mercury_one_plus", "zerog_mercury_one_hydra", "zerog_mercury_one_plus_hydra",
-    "zerog_nebula_255", "zerog_nebula_370", "vzbot", "ducr10", "duender"};
+    "geralkom_x400_ht", "geralkom_x500_ht", "infimech_tx", "lemontron", "vzbot", "ducr10"};
 
 // Aftermarket heads no stock printer ships with: drawn for the manual pick only.
 const std::set<std::string> kAftermarketHeads = {
-    "dragonburner", "a4t", "jabberwocky", "bambu", "xol"};
+    "a4t", "jabberwocky", "bambu", "xol"};
 // clang-format on
 
 } // namespace

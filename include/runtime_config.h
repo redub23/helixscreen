@@ -325,6 +325,18 @@ struct RuntimeConfig {
 #endif
 
     /**
+     * @brief Check if a test-mode run is talking to a real printer
+     *
+     * --test keeps its own config (settings-test.json) and local files, which
+     * mock runs fill with mock spools. A run with --real-moonraker must carry
+     * none of that onto the printer, where it would read as the printer's own.
+     * @return true under --test with --real-moonraker
+     */
+    bool test_state_meets_real_printer() const {
+        return test_mode && use_real_moonraker;
+    }
+
+    /**
      * @brief Check if we're in any form of test mode
      * @return true if test mode is enabled
      */
@@ -362,6 +374,22 @@ struct RuntimeConfig {
      * @return true if the generic runout modal should be displayed
      */
     bool should_show_runout_modal() const;
+
+    enum class RunoutModalGate {
+        Show,
+        Suppress,
+        /// The backend raises its own runout fault during a job; the guidance on a
+        /// paused print waits for it (helix::runout_ownership).
+        AwaitBackendFault,
+    };
+
+    /**
+     * @brief should_show_runout_modal()'s answer, with the reason it holds the modal.
+     *
+     * AwaitBackendFault for a backend declaring raises_runout_fault_during_job;
+     * Suppress for every other reason should_show_runout_modal() says false.
+     */
+    RunoutModalGate runout_modal_gate() const;
 };
 
 /**

@@ -18,6 +18,7 @@
 #include "core/text_io.h"
 #include "core/timer_guard.h"
 #include "core/update_queue.h"
+#include "discovery_wiring.h"
 #include "filament_sensor_manager.h"
 #include "hardware_inventory.h"
 #include "i18n_plural.h"
@@ -29,6 +30,7 @@
 #include "platform_info.h"
 #include "printer_discovery.h"
 #include "printer_discovery_list.h"
+#include "printer_network_state.h"
 #include "printer_retarget.h"
 #include "printer_state.h"
 #include "runtime_config.h"
@@ -46,24 +48,18 @@
 
 using namespace helix;
 
-// ============================================================================
 // External Subject (defined in ui_wizard.cpp)
-// ============================================================================
 
 // Controls wizard Next button globally - shared across wizard steps
 extern helix::Subject connection_test_passed;
 
-// ============================================================================
 // Global Instance
-// ============================================================================
 
 WizardConnectionStep* get_wizard_connection_step() {
     return &helix::lazy_global<WizardConnectionStep>("WizardConnectionStep");
 }
 
-// ============================================================================
 // Constructor / Destructor
-// ============================================================================
 
 WizardConnectionStep::WizardConnectionStep() {
     std::memset(connection_ip_buffer_, 0, sizeof(connection_ip_buffer_));
@@ -102,10 +98,7 @@ void WizardConnectionStep::set_mdns_discovery(std::unique_ptr<IMdnsDiscovery> di
     mdns_discovery_ = std::move(discovery);
 }
 
-// ============================================================================
-// ============================================================================
 // Subject Initialization
-// ============================================================================
 
 void WizardConnectionStep::init_subjects() {
     spdlog::debug("[{}] Initializing subjects", get_name());
@@ -117,7 +110,7 @@ void WizardConnectionStep::init_subjects() {
     // buffer preserves the user's in-progress entry.
     if (!subjects_initialized_) {
         Config* config = Config::get_instance();
-        std::string default_ip = helix::is_android_platform() ? "" : "127.0.0.1";
+        std::string default_ip = helix::is_sandboxed_app_platform() ? "" : "127.0.0.1";
         std::string default_port = "7125"; // Default Moonraker port
 
         try {
@@ -127,7 +120,8 @@ void WizardConnectionStep::init_subjects() {
             // report 127.0.0.1 not pre-filled).
             std::string stored_ip =
                 config->get<std::string>(config->df() + helix::wizard::MOONRAKER_HOST, default_ip);
-            default_ip = resolve_moonraker_host_default(stored_ip, helix::is_android_platform());
+            default_ip =
+                resolve_moonraker_host_default(stored_ip, helix::is_sandboxed_app_platform());
             int port_num = config->get<int>(config->df() + helix::wizard::MOONRAKER_PORT,
                                             helix::kDefaultMoonrakerPort);
             default_port = std::to_string(port_num);
@@ -155,14 +149,7 @@ void WizardConnectionStep::init_subjects() {
     // Every visit re-seeds the subjects below, so a revisit drops the previous visit's
     // observers first: init on a live subject would orphan them.
     if (subjects_initialized_) {
-        for (helix::Subject* subject :
-             {std::addressof(connection_ip_), std::addressof(connection_port_),
-              std::addressof(connection_status_kind_), std::addressof(connection_status_text_),
-              std::addressof(connection_testing_), std::addressof(connection_discovering_),
-              std::addressof(connection_api_key_), std::addressof(connection_login_required_),
-              std::addressof(mdns_status_), std::addressof(discovery_active_)}) {
-            subject->reset();
-        }
+        subjects_.deinit_all();
     }
 
     // The macro snprintf()s initial_value INTO buffer; passing the buffer as
@@ -171,24 +158,24 @@ void WizardConnectionStep::init_subjects() {
     const std::string ip_seed = connection_ip_buffer_;
     const std::string port_seed = connection_port_buffer_;
     const std::string key_seed = connection_api_key_buffer_;
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(connection_ip_, connection_ip_buffer_, ip_seed.c_str(),
-                                        "connection_ip");
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(connection_port_, connection_port_buffer_,
-                                        port_seed.c_str(), "connection_port");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(connection_status_kind_, static_cast<int>(StatusKind::None),
-                                     "connection_status_kind");
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(connection_status_text_, connection_status_text_buffer_, "",
-                                        "connection_status_text");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(connection_testing_, 0, "connection_testing");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(connection_discovering_, 0, "connection_discovering");
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(connection_api_key_, connection_api_key_buffer_,
-                                        key_seed.c_str(), "connection_api_key");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(connection_login_required_, key_seed.empty() ? 0 : 1,
-                                     "connection_login_required");
+    UI_MANAGED_SUBJECT_STRING(connection_ip_, connection_ip_buffer_, ip_seed.c_str(),
+                              "connection_ip", subjects_);
+    UI_MANAGED_SUBJECT_STRING(connection_port_, connection_port_buffer_, port_seed.c_str(),
+                              "connection_port", subjects_);
+    UI_MANAGED_SUBJECT_INT(connection_status_kind_, static_cast<int>(StatusKind::None),
+                           "connection_status_kind", subjects_);
+    UI_MANAGED_SUBJECT_STRING(connection_status_text_, connection_status_text_buffer_, "",
+                              "connection_status_text", subjects_);
+    UI_MANAGED_SUBJECT_INT(connection_testing_, 0, "connection_testing", subjects_);
+    UI_MANAGED_SUBJECT_INT(connection_discovering_, 0, "connection_discovering", subjects_);
+    UI_MANAGED_SUBJECT_STRING(connection_api_key_, connection_api_key_buffer_, key_seed.c_str(),
+                              "connection_api_key", subjects_);
+    UI_MANAGED_SUBJECT_INT(connection_login_required_, key_seed.empty() ? 0 : 1,
+                           "connection_login_required", subjects_);
 
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(mdns_status_, mdns_status_buffer_, lv_tr("Scanning..."),
-                                        "mdns_status");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(discovery_active_, 0, "connection_discovery_active");
+    UI_MANAGED_SUBJECT_STRING(mdns_status_, mdns_status_buffer_, lv_tr("Scanning..."),
+                              "mdns_status", subjects_);
+    UI_MANAGED_SUBJECT_INT(discovery_active_, 0, "connection_discovery_active", subjects_);
 
     lv_subject_set_int(&connection_test_passed, 0);
 
@@ -199,9 +186,7 @@ void WizardConnectionStep::init_subjects() {
                   connection_ip_buffer_, connection_port_buffer_);
 }
 
-// ============================================================================
 // Static Trampolines for LVGL Callbacks
-// ============================================================================
 
 void WizardConnectionStep::on_test_connection_clicked_static(lv_event_t* /*e*/) {
     WizardConnectionStep* self = get_wizard_connection_step();
@@ -229,9 +214,7 @@ void WizardConnectionStep::on_api_key_input_changed_cb(lv_event_t* /*e*/) {
     get_wizard_connection_step()->handle_ip_input_changed();
 }
 
-// ============================================================================
 // Event Handler Implementations
-// ============================================================================
 
 void WizardConnectionStep::handle_test_connection_clicked() {
     LVGL_SAFE_EVENT_CB_BEGIN("[Wizard Connection] handle_test_connection_clicked");
@@ -520,9 +503,7 @@ void WizardConnectionStep::show_connection_failure(ConnectFailureKind kind) {
     lv_subject_set_int(&connection_test_passed, 0);
 }
 
-// ============================================================================
 // Auto-Probe Methods
-// ============================================================================
 
 bool WizardConnectionStep::should_auto_probe() const {
     // Don't probe if already attempted this session
@@ -736,9 +717,7 @@ void WizardConnectionStep::on_auto_probe_failure(const helix::LifetimeToken& /*t
     lv_subject_set_int(&connection_testing_, 0);
 }
 
-// ============================================================================
 // Input Change Handlers
-// ============================================================================
 
 void WizardConnectionStep::handle_ip_input_changed() {
     LVGL_SAFE_EVENT_CB_BEGIN("[Wizard Connection] handle_ip_input_changed");
@@ -808,9 +787,7 @@ void WizardConnectionStep::handle_port_input_changed() {
     LVGL_SAFE_EVENT_CB_END();
 }
 
-// ============================================================================
 // Callback Registration
-// ============================================================================
 
 void WizardConnectionStep::register_callbacks() {
     spdlog::debug("[{}] Registering event callbacks", get_name());
@@ -828,9 +805,7 @@ void WizardConnectionStep::register_callbacks() {
     spdlog::debug("[{}] Event callbacks registered", get_name());
 }
 
-// ============================================================================
 // Screen Creation
-// ============================================================================
 
 lv_obj_t* WizardConnectionStep::create(lv_obj_t* parent) {
     spdlog::debug("[{}] Creating connection screen", get_name());
@@ -928,9 +903,7 @@ lv_obj_t* WizardConnectionStep::create(lv_obj_t* parent) {
     return screen_root_;
 }
 
-// ============================================================================
 // Cleanup
-// ============================================================================
 
 void WizardConnectionStep::cleanup() {
     spdlog::debug("[{}] Cleaning up connection screen", get_name());
@@ -992,9 +965,7 @@ void WizardConnectionStep::cleanup() {
     spdlog::debug("[{}] Cleanup complete", get_name());
 }
 
-// ============================================================================
 // mDNS Discovery Handlers
-// ============================================================================
 
 void WizardConnectionStep::on_printers_discovered(const std::vector<DiscoveredPrinter>& printers) {
     // NOTE: This callback comes from the mDNS discovery thread via queue_update()
@@ -1077,9 +1048,7 @@ void WizardConnectionStep::on_printer_selected_cb(lv_event_t* e) {
     }
 }
 
-// ============================================================================
 // Port Field
-// ============================================================================
 
 void WizardConnectionStep::set_port_field(const std::string& port) {
     port_set_by_app_ = true;
@@ -1104,9 +1073,7 @@ void WizardConnectionStep::adopt_probed_port(int port) {
     }
 }
 
-// ============================================================================
 // Status Helper
-// ============================================================================
 
 void WizardConnectionStep::set_status(StatusKind kind, const char* text) {
     showing_klipper_unavailable_ = false;
@@ -1168,9 +1135,7 @@ std::string WizardConnectionStep::klipper_unavailable_status() const {
            "\n\n" + fault;
 }
 
-// ============================================================================
 // Discovery Watchdog (#1161)
-// ============================================================================
 
 void WizardConnectionStep::start_discovery_watchdog() {
     cancel_discovery_watchdog();
@@ -1242,9 +1207,7 @@ void WizardConnectionStep::discovery_watchdog_expired() {
               "continue — hardware detection stays limited until the printer responds."));
 }
 
-// ============================================================================
 // Utility Functions
-// ============================================================================
 
 bool WizardConnectionStep::get_url(char* buffer, size_t size) const {
     if (!buffer || size == 0) {

@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 
 # Locales in column order (en is the key, so it is not a column).
-LOCALES = ["de", "es", "fr", "it", "ja", "pl", "pt", "ru", "zh"]
+LOCALES = ["de", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "ru", "tr", "zh"]
 
 # Curated anchor terms grouped by theme. Each entry is an English key that
 # exists in the YAML; its committed translations define the canonical rendering.
@@ -180,6 +180,12 @@ def generate_glossary_markdown(yaml_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
+# Weblate's code for a locale whose file name it reads through an alias. A TBX
+# language tag is matched as written, so `zh` would land as an empty Chinese
+# glossary beside the `zh_Hans` one the component holds.
+WEBLATE_LANGUAGE = {"zh": "zh_Hans"}
+
+
 def generate_glossary_tbx(yaml_dir: Path) -> str:
     """The glossary as one multilingual TBX file, for Weblate's glossary upload.
 
@@ -206,6 +212,7 @@ def generate_glossary_tbx(yaml_dir: Path) -> str:
             out.append(f'    <termEntry id="term-{entry}">')
             out.append(f"      <note>{escape(group)}</note>")
             for loc, text in [("en", term), *zip(LOCALES, vals)]:
+                loc = WEBLATE_LANGUAGE.get(loc, loc)
                 out.append(f'      <langSet xml:lang="{loc}"><tig><term>'
                            f"{escape(text)}</term></tig></langSet>")
             out.append("    </termEntry>")

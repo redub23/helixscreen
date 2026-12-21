@@ -206,6 +206,10 @@ size_t duration_to_buffer(char* buf, size_t buf_size, int total_seconds);
  */
 std::string duration_padded(int total_seconds);
 
+/// A clock someone is waiting on: "m:ss", or "h:mm:ss" from an hour up. Negative
+/// times read as 0:00.
+[[nodiscard]] std::string clock(double seconds);
+
 /**
  * @brief Format filament length in mm to human-readable string
  * @param mm Filament length in millimeters
@@ -214,6 +218,21 @@ std::string duration_padded(int total_seconds);
 std::string format_filament_length(double mm);
 
 // Clock Time Formatting
+
+/// A print's finish as a wall clock reads it: the time of day, and how many
+/// calendar days after today that falls on.
+struct FinishClock {
+    std::string time; ///< "2:45 PM" in 12-hour mode, "14:45" in 24-hour mode; "" for none
+    int days_later = 0;
+};
+
+/**
+ * @brief The local wall-clock time @p remaining_seconds after @p now
+ *
+ * @param now Current time (default: system clock). Pass explicit value for deterministic tests.
+ * @return An empty time when remaining_seconds <= 0
+ */
+FinishClock finish_clock(int remaining_seconds, std::time_t now = 0, bool use_24h = false);
 
 /**
  * @brief Format remaining seconds as an estimated finish clock time string

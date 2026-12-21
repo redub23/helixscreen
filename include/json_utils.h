@@ -394,10 +394,22 @@ template <typename T> [[nodiscard]] std::optional<T> read_scalar(const nlohmann:
     return std::nullopt;
 }
 
-/// A JSON integer (not a float) as an int; nullopt for anything else.
+/// A JSON integer (not a float) that fits an int, as an int; nullopt for anything else,
+/// a larger integer included rather than wrapped.
 [[nodiscard]] inline std::optional<int> read_integer(const nlohmann::json& v) {
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<std::uint64_t>();
+        if (u > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return std::nullopt;
+        }
+        return static_cast<int>(u);
+    }
     if (v.is_number_integer()) {
-        return v.get<int>();
+        const auto i = v.get<std::int64_t>();
+        if (i < std::numeric_limits<int>::min() || i > std::numeric_limits<int>::max()) {
+            return std::nullopt;
+        }
+        return static_cast<int>(i);
     }
     return std::nullopt;
 }
@@ -519,6 +531,25 @@ void for_each_member(const nlohmann::json& j,
 /// nothing otherwise. The out-of-line counterpart of a range-for over an array.
 void for_each_element(const nlohmann::json& j, detail::FunctionRef<void(const nlohmann::json&)> fn);
 
+/// Calls @p pred(element) for each element of @p j in order until it returns
+/// true. True when it did; false when none did or @p j is not an array. The
+/// out-of-line counterpart of a range-for that returns or breaks at a match.
+bool any_element(const nlohmann::json& j, detail::FunctionRef<bool(const nlohmann::json&)> pred);
+
+/// any_element over the members of an object: @p pred(key, value) in key order
+/// until it returns true. False when none did or @p j is not an object.
+bool any_member(const nlohmann::json& j,
+                detail::FunctionRef<bool(const std::string&, const nlohmann::json&)> pred);
+
+/// for_each_member over a mutable object: @p fn may change each value in place.
+/// Adding or erasing members of @p j inside @p fn is not allowed.
+void for_each_member(nlohmann::json& j,
+                     detail::FunctionRef<void(const std::string&, nlohmann::json&)> fn);
+
+/// for_each_element over a mutable array: @p fn may change each element in place.
+/// Adding or erasing elements of @p j inside @p fn is not allowed.
+void for_each_element(nlohmann::json& j, detail::FunctionRef<void(nlohmann::json&)> fn);
+
 /**
  * A JSON array of the given strings, in order.
  *
@@ -530,6 +561,9 @@ void for_each_element(const nlohmann::json& j, detail::FunctionRef<void(const nl
  * the `json::array` form.
  */
 nlohmann::json string_array(std::initializer_list<const char*> items);
+
+/// string_array over strings that are only known at run time.
+nlohmann::json string_array(const std::vector<std::string>& items);
 
 /**
  * Builds a JSON object one member at a time through out-of-line adds.
@@ -554,6 +588,11 @@ class ObjectBuilder {
     ObjectBuilder& add(const char* key, const std::string& value);
     ObjectBuilder& add(const char* key, bool value);
     ObjectBuilder& add(const char* key, int value);
+    // long and long long rather than int64_t: int64_t is long on 64-bit hosts and long long
+    // on the 32-bit targets, so one int64_t overload makes a long argument resolve on the
+    // host and turn ambiguous only in the cross build.
+    ObjectBuilder& add(const char* key, long value);
+    ObjectBuilder& add(const char* key, long long value);
     ObjectBuilder& add(const char* key, double value);
     ObjectBuilder& add(const char* key, nlohmann::json value);
     /// An array of the strings in @p values, in order.

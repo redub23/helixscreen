@@ -7,7 +7,7 @@
 #include "core/observer_guard.h"
 #include "core/timer_guard.h"
 #include "i_moonraker_api.h"
-#include "printer_state.h"
+#include "printer_print_state.h"
 #include "thumbnail_cache.h"
 
 #include <atomic>
@@ -15,6 +15,10 @@
 #include <memory>
 #include <optional>
 #include <string>
+
+namespace helix {
+class PrinterState;
+} // namespace helix
 
 namespace helix {
 
@@ -121,7 +125,7 @@ class ActivePrintMediaManager {
      */
     void release_identity();
 
-    // --- Bounded thumbnail retry (metadata/thumbnail fetch failures) ---
+    // Bounded thumbnail retry (metadata/thumbnail fetch failures)
     // Moonraker may not have finished scanning a just-uploaded file when the
     // print starts (OrcaSlicer upload-and-print), so the first metadata query
     // can fail or return no thumbnails. Each failure schedules a one-shot
@@ -161,7 +165,7 @@ class ActivePrintMediaManager {
     void on_retry_timer_fired();
     static void retry_timer_cb(lv_timer_t* timer);
 
-    // --- External re-trigger (Moonraker notifications) ---
+    // External re-trigger (Moonraker notifications)
     void register_moonraker_listeners();
     void unregister_moonraker_listeners();
     /// Main-thread handler for notify_filelist_changed (fields pre-parsed on

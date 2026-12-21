@@ -126,6 +126,7 @@ Runs on the K2's built-in screen and, unlike the K1, **works with stock firmware
 
 ---
 
+
 ### QIDI Plus 4 / Q2 / Plus 5 / Max 4
 
 The 4-series QIDI printers use the **QIDI Box** filament changer. The Q2, Plus 5 and Max 4 can run HelixScreen on the printer's screen. The Plus 4, and the 3-series X-Smart 3, X-Plus 3, X-Max 3 and Q1 Pro, have a serial display that HelixScreen cannot drive, so on those it is **remote only**: run HelixScreen on a separate device pointed at the printer's Moonraker.
@@ -165,6 +166,8 @@ A true four-toolhead changer, running on the U1's built-in 3.5" screen. Each hea
 - **A spool with no material set is caught before the print starts**, instead of the printer heating and homing and then reporting a runout
 - **Faults in plain language**: the U1's numeric fault codes are shown as a sentence saying what went wrong
 - **Screws-tilt calibration** run through the firmware, with a check first that asks you to take the PEI sheet off the bed, because probing through it gives wrong results
+- **Motor vibration compensation** (firmware 2.2.0 and newer): runs from the **Vertical Artifact Compensation** tile under **Advanced > Calibration**, and once calibrated the same tile turns it on or off. See [Calibration](calibration.md)
+- **Calibrations started elsewhere**: when Fluidd or the Snapmaker app starts a calibration, a banner at the top of the screen names it, and the move and home controls are grayed out while the printer moves itself
 - **Print-start tracking** and near-certain recognition. Z-offset baby steps are temporary: the firmware re-applies each head's own stored offset at every tool change. See [Printing: Z-Offset](printing.md#z-offset--baby-steps)
 
 **Requirements:** SSH access, through either stock firmware 1.2 or newer (its **Root access** option) or PAXX Extended Firmware (SSH on by default). Reinstall after any firmware update. See [Installing on the Snapmaker U1](install-u1.md).
@@ -192,6 +195,23 @@ For screen sharing on other printers, see [Screen Sharing](screen-sharing.md).
 
 ---
 
+### WonderMaker ZR Ultra-S
+
+An enclosed four-head tool changer with a chamber heater. HelixScreen runs on the printer's built-in 800x480 screen in place of the stock screen program. Needs HelixScreen 1.2.0-beta.1 or newer, from the Beta channel until 1.2 is released.
+
+**What works:**
+- **Four toolheads**: pick up and park a head from the screen, and see which head is mounted, which are docked and which have filament
+- **Load and Unload per head**, also for a docked head, if the printer has the macros from [wondermaker-zr-ultra-s-fixes](https://github.com/GHswitt/wondermaker-zr-ultra-s-fixes). The stock macros don't pick up the head first, so without the fixes **Pick up...** and **Park** take the place of these buttons. With the fixes, HelixScreen refuses to change heads, load or unload while a print is paused, because each of these can swap the head in the middle of the job
+- **Tool offsets** from the printer's own calibration are shown. HelixScreen doesn't change them
+- **Bed mesh** runs the printer's own leveling, and the **Z offset calibration** asks for the first head, which carries the bed probe
+- **Print start steps** by name: heating, cleaning, homing, bed mesh
+
+**Requirements:** stock firmware; SSH is on by default. The stock screen also runs the end of each print and starts Klipper at boot, so follow [Installing on the ZR Ultra-S](install-zr-ultra-s.md).
+
+**Status:** Community. One owner runs it on firmware System 1.1.13. The ZR Ultra without the chamber heater is recognized as its own model, the WonderMaker ZR Ultra, with the same tool-changer support. It has not been tried on a real printer.
+
+---
+
 ### Anycubic Kobra + ACE Pro, and Sovol SV06 ACE
 
 The **Anycubic ACE Pro** filament system is integrated on the Kobra 2 Pro, Kobra 3, Kobra 3 V2, Kobra 3 Max, Kobra S1 and Kobra S1 Max, and on the Sovol SV06 ACE. These usually run community firmware, with HelixScreen on the printer or on a separate screen.
@@ -211,6 +231,7 @@ The **Anycubic ACE Pro** filament system is integrated on the Kobra 2 Pro, Kobra
 |---|---|---|
 | **Creality Sonic Pad** | Its own 32-bit ARM build for the Sonic Pad's screen. Needs [SonicPad-Debian](https://github.com/Jpe230/SonicPad-Debian), the only firmware tested; stock Creality OpenWrt is untested | Supported |
 | **Elegoo Centauri Carbon** | Runs on the printer with [OpenCentauri COSMOS](https://docs.opencentauri.cc/klipper-conversion/cosmos/cosmos/) firmware, and ships with a factory white-balance setting for the camera | Tested |
+| **Elegoo Centauri Carbon 2 / 2 Combo** | Recognized on [OpenCentauri COSMOS](https://docs.opencentauri.cc/klipper-conversion/cosmos/cosmos/), with the Combo's [CANVAS](filament.md#elegoo-canvas) four-color unit. Running on the printer's own screen is untested; see [Installing on the Centauri Carbon 2](install-cc2.md) | Preliminary |
 | **Creality Hi** | Recognized automatically as a bed-slinger with optional CFS | Preliminary |
 
 ---
@@ -220,7 +241,7 @@ The **Anycubic ACE Pro** filament system is integrated on the Kobra 2 Pro, Kobra
 These filament systems are not tied to one printer model. HelixScreen detects them from Klipper on any machine:
 
 - **Happy Hare** (ERCF, Tradrack, 3MS, EMU and other MMUs)
-- **AFC-Klipper** (Box Turtle, OpenAMS, ViViD)
+- **AFC-Klipper** (Box Turtle, OpenAMS, ViViD, and the Elegoo CANVAS on COSMOS)
 - **OpenAMS** on its own (klipper_openams without AFC, with its UI API installed)
 - **klipper-toolchanger** (multi-toolhead machines)
 - **MedusaHC** (hotend changer, often on a Duender), detected from its controller and dock sensors, with or without klipper-toolchanger

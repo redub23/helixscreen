@@ -120,41 +120,30 @@ jobs:
       uses: ./.github/actions/apt-prepare
 
     - name: Install dependencies
-      uses: nick-fields/retry@v4
-      with:
-        # The window is a backstop, not the fix. When apt wedges on a bad
-        # mirror, retry@v4 cannot rescue it: apt runs under sudo, so the
-        # timeout's process.kill returns EPERM and the step dies with
-        # "Error: kill EPERM" instead of retrying. Widening the cap only moves
-        # the failure later -- Compile hit the ceiling at 10 minutes and then
-        # again at 20. The Prepare apt step above is what actually prevents the
-        # hang, by dropping the azure mirror and capping apt's own timeouts.
-        timeout_minutes: 20
-        max_attempts: 3
-        command: |
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            libsdl2-dev \
-            clang \
-            make \
-            python3 \
-            python3-venv \
-            npm \
-            libssl-dev \
-            pkg-config \
-            libfmt-dev \
-            libcairo2-dev \
-            libpango1.0-dev \
-            libpng-dev \
-            libjpeg-dev \
-            libnl-3-dev \
-            libnl-genl-3-dev \
-            libxml2-utils \
-            libusb-1.0-0-dev \
-            libsystemd-dev \
-            libbluetooth-dev \
-            ccache
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/google-chrome*.list
+        helix-apt update
+        helix-apt install -y \
+          libsdl2-dev \
+          clang \
+          make \
+          python3 \
+          python3-venv \
+          npm \
+          libssl-dev \
+          pkg-config \
+          libfmt-dev \
+          libcairo2-dev \
+          libpango1.0-dev \
+          libpng-dev \
+          libjpeg-dev \
+          libnl-3-dev \
+          libnl-genl-3-dev \
+          libxml2-utils \
+          libusb-1.0-0-dev \
+          libsystemd-dev \
+          libbluetooth-dev \
+          ccache
 
     - name: Cache compiled dependencies
       uses: actions/cache@v5
@@ -342,14 +331,17 @@ jobs:
     - name: Install runtime dependencies
       run: |
         sudo rm -f /etc/apt/sources.list.d/google-chrome*.list
-        sudo apt-get update
-        sudo apt-get install -y libsdl2-2.0-0 libgles2 libfmt-dev libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libpng16-16 libjpeg8
+        helix-apt update
+        helix-apt install -y libsdl2-2.0-0 libgles2 libfmt-dev libcairo2 libpango-1.0-0 libpangocairo-1.0-0 libpng16-16 libjpeg8
 
     - name: Download build artifacts
       uses: actions/download-artifact@v8
       with:
         name: helix-screen-ubuntu-22.04
         path: build/bin/
+
+    - name: Write the compact translation packs
+      uses: ./.github/actions/translation-packs
 
     - name: Make binaries executable
       run: chmod +x build/bin/helix-screen build/bin/helix-tests
@@ -371,12 +363,18 @@ jobs:
       run: |
         NPROCS=8
         LEGS=2
+        # The shards split by measured case time (scripts/shard_plan.py), the
+        # plan land-gate's CI_SHARDS sweep runs when it runs every case (a FULL
+        # plan), so each case shares a process with the same neighbours there
+        # and here. A selected gate sweep plans only its subset.
+        python3 scripts/shard_plan.py plan --bin ./build/bin/helix-tests --weights tests/shard_weights.tsv \
+          --shards $NPROCS --out shard-plan -- "~[.] ~[slow]"
         echo "Running shards ${{ matrix.leg }}, $(( ${{ matrix.leg }} + LEGS )), ... of $NPROCS in parallel..."
         pids=""
         for i in $(seq ${{ matrix.leg }} $LEGS $((NPROCS-1))); do
           # Subshell + pipefail: without both, $! is the sed at the end of the
           # pipeline and `wait` collects sed's status, so a failing shard exits 0.
-          (set -o pipefail; ./build/bin/helix-tests "~[.] ~[slow]" --shard-count $NPROCS --shard-index $i 2>&1 | sed "s/^/[shard $i] /") &
+          (set -o pipefail; ./build/bin/helix-tests -# --input-file shard-plan/$i.txt 2>&1 | sed "s/^/[shard $i] /") &
           pids="$pids $!"
         done
         failed=0
@@ -557,6 +555,104 @@ jobs:
         path: build/bin/helix-screen
         retention-days: 7
 
+  # The iOS app for the simulator: the one place CI proves ios/ and the shared
+  # cmake/helix_app.cmake still configure and link for an Apple SDK. Nothing runs
+  # on the runner: the app is built, not booted. Like build-macos it is not in
+  # build-status's needs: a runner or Xcode image change shows as this job's own
+  # red mark and never turns the Build verdict red.
+  build-ios:
+    name: Build (iOS simulator)
+    runs-on: xcode-27
+    needs: [changes, test-shell, test-telemetry-worker]
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
+    # About 25 minutes cold; the ceiling is for a hung submodule fetch.
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v6
+      with:
+        submodules: false
+
+    - name: Initialize submodules
+      uses: ./.github/actions/init-submodules
+
+    # The xcode-27 image carries several Xcodes and its default moves between
+    # images, so one is named. App Store Connect takes only builds made with
+    # the iOS 27 SDK or later from April 2027; release.yml builds the IPA
+    # with the same Xcode.
+    - name: Select Xcode
+      run: |
+        sudo xcode-select -s /Applications/Xcode_27.2.app
+        xcodebuild -version
+        xcrun --sdk iphonesimulator --show-sdk-path
+
+    - name: Install dependencies
+      run: |
+        brew install ninja ccache make
+        # The patch step needs GNU make >= 4.2; /usr/bin/make is Apple's 3.81.
+        echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+    # Restored from the newest generation and saved from main only, as in
+    # build-macos. The key family is not build-macos's: a simulator build shares
+    # no objects with a macOS one.
+    - name: Restore ccache
+      uses: actions/cache/restore@v5
+      with:
+        path: ~/Library/Caches/ccache
+        key: ccache-ios-sim-xcode-27-${{ github.sha }}
+        restore-keys: |
+          ccache-ios-sim-xcode-27-
+
+    - name: Configure ccache
+      run: |
+        echo "CCACHE_RUN_START=$(date +%s)" >> "$GITHUB_ENV"
+        ccache --set-config=max_size=2G
+        ccache --set-config=compression=true
+        ccache -z
+
+    - name: Apply submodule patches
+      run: make apply-patches
+
+    - name: Configure
+      run: |
+        cmake -S ios -B build/ios-sim -G Ninja \
+          -DCMAKE_SYSTEM_NAME=iOS \
+          -DCMAKE_OSX_SYSROOT=iphonesimulator \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_BUILD_TYPE=Debug \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache
+
+    - name: Build HelixScreen.app (simulator)
+      timeout-minutes: 45
+      run: |
+        ninja -C build/ios-sim
+        test -x build/ios-sim/HelixScreen.app/HelixScreen
+        # App Store Connect wants a purpose string for Bluetooth, which the app never uses.
+        otool -L build/ios-sim/HelixScreen.app/HelixScreen > build/ios-sim/linked.txt
+        grep -q UIKit build/ios-sim/linked.txt
+        if grep CoreBluetooth build/ios-sim/linked.txt; then
+          echo "::error::HelixScreen.app links CoreBluetooth"
+          exit 1
+        fi
+        ccache -s
+
+    - name: Trim ccache
+      if: success() && github.ref == 'refs/heads/main'
+      run: |
+        ccache --evict-older-than "$(( $(date +%s) - CCACHE_RUN_START + 60 ))s"
+        ccache -s | grep -i 'cache size'
+
+    - name: Save ccache
+      if: always() && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@v5
+      with:
+        path: ~/Library/Caches/ccache
+        key: ccache-ios-sim-xcode-27-${{ github.sha }}
+
   build-android:
     name: Build (Android)
     runs-on: ubuntu-22.04
@@ -621,14 +717,17 @@ jobs:
     # there, but a generation is about 1.1 GB and the shared 10 GB budget has
     # no room for a second one per line. The key is not release.yml's: that
     # cache holds release objects, which share nothing with a debug build.
-    # The ccache action runs `apt-get install` without an update, so the mirrors are
-    # set and the index refreshed against them first: the runner image's cached index
-    # names the sources apt-prepare just replaced, and the install fails with exit 100.
+    # The ccache action installs ccache through a bare apt-get when it is not on
+    # PATH ("install: detect"), with no timeout. Installing it here, after the
+    # index refresh against the mirrors apt-prepare set, leaves the action nothing
+    # to install.
     - name: Prepare apt
       uses: ./.github/actions/apt-prepare
 
-    - name: Refresh the apt index
-      run: sudo apt-get update
+    - name: Install ccache
+      run: |
+        helix-apt update
+        helix-apt install -y ccache
 
     # The action restores ccache-android-debug-ubuntu-22.04-* and never saves:
     # its save is a post step, which trims after a failed build too (see
@@ -726,29 +825,24 @@ jobs:
       uses: ./.github/actions/apt-prepare
 
     - name: Install dependencies
-      uses: nick-fields/retry@v4
-      with:
-        # See the note on the first Install dependencies step above.
-        timeout_minutes: 20
-        max_attempts: 3
-        command: |
-          sudo rm -f /etc/apt/sources.list.d/google-chrome*.list
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang \
-            make \
-            python3 \
-            python3-venv \
-            npm \
-            libssl-dev \
-            pkg-config \
-            libfmt-dev \
-            libnl-3-dev \
-            libnl-genl-3-dev \
-            libusb-1.0-0-dev \
-            libsystemd-dev \
-            libbluetooth-dev \
-            ccache
+      run: |
+        sudo rm -f /etc/apt/sources.list.d/google-chrome*.list
+        helix-apt update
+        helix-apt install -y \
+          clang \
+          make \
+          python3 \
+          python3-venv \
+          npm \
+          libssl-dev \
+          pkg-config \
+          libfmt-dev \
+          libnl-3-dev \
+          libnl-genl-3-dev \
+          libusb-1.0-0-dev \
+          libsystemd-dev \
+          libbluetooth-dev \
+          ccache
 
     - name: Cache ccache
       uses: actions/cache@v5
@@ -929,7 +1023,7 @@ jobs:
   # deletes a family's newest entry.
   prune-ccache:
     name: Prune superseded ccaches
-    needs: [changes, compile-ubuntu, build-macos, build-android, link-aux-binaries]
+    needs: [changes, compile-ubuntu, build-macos, build-ios, build-android, link-aux-binaries]
     if: >-
       ${{ always() && needs.changes.outputs.docs_only != 'true' && github.event_name == 'push'
       && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) }}

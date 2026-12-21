@@ -9,6 +9,7 @@
 #include "core/error_reporting.h"
 #include "core/file_io.h"
 #include "core/text_io.h"
+#include "discovery_wiring.h"
 #include "filament_sensor_manager.h"
 #include "helix_fs.h"
 #include "json_utils.h"
@@ -76,9 +77,7 @@ float BuildVolume::printable_z() const {
     return nominal_z > 0.0f ? nominal_z : z_max;
 }
 
-// ============================================================================
 // JSON Database Loader with User Extensions Support
-// ============================================================================
 
 namespace {
 
@@ -278,11 +277,11 @@ struct PrinterDatabase {
             if (aliases == nullptr || !aliases->is_array()) {
                 continue;
             }
-            for (const auto& alias : *aliases) {
+            helix::json_util::for_each_element(*aliases, [&](const json& alias) {
                 if (alias.is_string()) {
                     name_index.emplace(helix::text_io::to_lower(alias.get<std::string>()), i);
                 }
-            }
+            });
         }
     }
 
@@ -422,11 +421,12 @@ struct PrinterDatabase {
                 data["console_filter_sets"] = json::object();
             }
             auto& incoming = extension_data["console_filter_sets"];
-            for (auto it = incoming.begin(); it != incoming.end(); ++it) {
-                data["console_filter_sets"][it.key()] = it.value();
-                merged_sets = true;
-                spdlog::debug("[PrinterDetector] User console filter set '{}'", it.key());
-            }
+            helix::json_util::for_each_member(
+                incoming, [&](const std::string& set_name, const json& set) {
+                    data["console_filter_sets"][set_name] = set;
+                    merged_sets = true;
+                    spdlog::debug("[PrinterDetector] User console filter set '{}'", set_name);
+                });
         }
 
         // Validate structure. A file that only contributes filter sets is
@@ -456,9 +456,7 @@ const PrinterDatabase* resident_database() {
 }
 } // namespace
 
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
 namespace helix {
 // Declared in printer_discovery.h — shared with probe_preparation rules.
@@ -528,6 +526,8 @@ std::vector<std::string> get_field_data(const PrinterHardwareData& hardware,
         return {hardware.mcu};
     if (field == "cpu_arch")
         return {hardware.cpu_arch};
+    if (field == "os_codename")
+        return {hardware.os_codename};
 
     // Unknown field - return empty vector
     return {};
@@ -634,9 +634,7 @@ bool check_build_volume_range(const BuildVolume& volume, const json& heuristic) 
 }
 } // namespace
 
-// ============================================================================
 // Heuristic Execution Engine
-// ============================================================================
 
 namespace {
 // Special return value: -1 means "exclude this printer entirely"
@@ -676,7 +674,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
             return kHeuristicExclude;
         }
     } else if (type == "led_exclude" || type == "sensor_exclude" || type == "fan_exclude" ||
-               type == "object_exclude") {
+               type == "object_exclude" || type == "os_codename_exclude") {
         // Presence as evidence against: the entry's machine never carries this
         // pattern, so a snapshot that has it is some other machine. The
         // counterpart of *_required for the sibling that lacks the hardware.
@@ -1009,9 +1007,7 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
 }
 } // namespace
 
-// ============================================================================
 // Main Detection Entry Point
-// ============================================================================
 
 PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardware) {
     // Verbose debug output for troubleshooting detection issues
@@ -1057,7 +1053,7 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
     };
     std::vector<ScoredCandidate> candidates;
 
-    for (const auto& printer : *printers) {
+    helix::json_util::for_each_element(*printers, [&](const json& printer) {
         PrinterDetectionResult result = execute_printer_heuristics(printer, hardware);
 
         if (result.confidence > 0) {
@@ -1073,16 +1069,16 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
             if (result.confidence > 0) {
                 spdlog::debug("[PrinterDetector]   [excluded from winner - not a real printer]");
             }
-            continue;
+            return;
         }
 
         if (result.confidence <= 0) {
-            continue;
+            return;
         }
 
         candidates.push_back({std::move(result), helix::json_util::safe_string(printer, "preset"),
                               helix::json_util::safe_string(printer, "image")});
-    }
+    });
 
     // Equal on every tiebreaker leaves database order deciding, so the sort
     // has to be stable to keep answering the way the loop that fed it did.
@@ -1209,9 +1205,7 @@ std::string printer_field(const std::string& printer_name, const char* field) {
 }
 } // namespace
 
-// ============================================================================
 // Image Lookup Functions
-// ============================================================================
 
 std::string PrinterDetector::get_image_for_printer(const std::string& printer_name) {
     return get_image_for_printer(printer_name, helix::printer_images::HardwareFacts{});
@@ -1262,7 +1256,7 @@ void collect_filter_set(const json* sets, const std::string& set_name,
                      set_name);
         return;
     }
-    for (const auto& spec : *patterns) {
+    helix::json_util::for_each_element(*patterns, [&](const json& spec) {
         if (spec.is_string()) {
             append_unique_spec(out, spec.get<std::string>());
         } else {
@@ -1270,7 +1264,7 @@ void collect_filter_set(const json* sets, const std::string& set_name,
                          "skipping",
                          set_name);
         }
-    }
+    });
 }
 
 } // namespace
@@ -1293,7 +1287,7 @@ PrinterDetector::get_console_filter_patterns(const std::string& printer_name) {
     // overkill, and is what pre-set databases still carry.
     const json* names = helix::json_util::find_member(*printer, "console_filters");
     if (names != nullptr && names->is_array()) {
-        for (const auto& name : *names) {
+        helix::json_util::for_each_element(*names, [&](const json& name) {
             if (name.is_string()) {
                 collect_filter_set(sets, name.get<std::string>(), patterns);
             } else {
@@ -1301,12 +1295,12 @@ PrinterDetector::get_console_filter_patterns(const std::string& printer_name) {
                              "skipping",
                              helix::json_util::safe_string(*printer, "id", "?"));
             }
-        }
+        });
     }
 
     const json* specs = helix::json_util::find_member(*printer, "console_filter_patterns");
     if (specs != nullptr && specs->is_array()) {
-        for (const auto& spec : *specs) {
+        helix::json_util::for_each_element(*specs, [&](const json& spec) {
             if (spec.is_string()) {
                 append_unique_spec(patterns, spec.get<std::string>());
             } else {
@@ -1314,7 +1308,7 @@ PrinterDetector::get_console_filter_patterns(const std::string& printer_name) {
                              "for '{}', skipping",
                              helix::json_util::safe_string(*printer, "id", "?"));
             }
-        }
+        });
     }
     return patterns;
 }
@@ -1461,9 +1455,7 @@ std::string PrinterDetector::apply_preset_with_variants(helix::Config* config,
     return applied;
 }
 
-// ============================================================================
 // Dynamic List Builder
-// ============================================================================
 
 namespace {
 
@@ -1685,9 +1677,7 @@ int PrinterDetector::get_unknown_list_index() {
     return static_cast<int>(g_list_cache.names.size() - 1);
 }
 
-// ============================================================================
 // Kinematics-Filtered List API
-// ============================================================================
 
 const std::string& PrinterDetector::get_list_options(const std::string& kinematics) {
     if (kinematics.empty())
@@ -1752,9 +1742,7 @@ int PrinterDetector::get_unknown_list_index(const std::string& kinematics) {
     return static_cast<int>(g_filtered_list_cache.names.size() - 1);
 }
 
-// ============================================================================
 // Pre-Print Option Set Lookup (printer-agnostic option framework)
-// ============================================================================
 
 PrePrintOptionSet PrinterDetector::get_pre_print_option_set(const std::string& printer_name) {
     PrePrintOptionSet result;
@@ -1769,9 +1757,7 @@ PrePrintOptionSet PrinterDetector::get_pre_print_option_set(const std::string& p
     return result;
 }
 
-// ============================================================================
 // Z-Offset Calibration Strategy Lookup
-// ============================================================================
 
 std::string PrinterDetector::get_z_offset_calibration_strategy(const std::string& printer_name) {
     return printer_field(printer_name, "z_offset_calibration_strategy");
@@ -1793,9 +1779,7 @@ std::string PrinterDetector::z_offset_save(const std::string& printer_name) {
     return printer_field(printer_name, "z_offset_save");
 }
 
-// ============================================================================
 // Probe Type Lookup
-// ============================================================================
 
 std::string PrinterDetector::get_probe_type(const std::string& printer_name) {
     return printer_field(printer_name, "probe_type");
@@ -1840,17 +1824,15 @@ PrinterDetector::get_calibration_step_tiers(const std::string& printer_name) {
     if (steps == nullptr || !steps->is_object()) {
         return out;
     }
-    for (const auto& [id, tier] : steps->items()) {
+    helix::json_util::for_each_member(*steps, [&](const std::string& id, const json& tier) {
         if (tier.is_string()) {
             out.emplace_back(id, tier.get<std::string>());
         }
-    }
+    });
     return out;
 }
 
-// ============================================================================
 // Pre-print lookups: profile, default phases, heating rates
-// ============================================================================
 
 bool PrinterDetector::get_bed_mesh_self_prepares(const std::string& printer_name) {
     return calibration_flag(printer_name, "bed_mesh_self_prepares");
@@ -1896,27 +1878,26 @@ std::map<std::string, float> PrinterDetector::get_thermal_rates(const std::strin
         return rates;
     }
     const auto& persisted = ThermalRateManager::kPersistedHeaters;
-    for (const auto& [heater, rate] : configured->items()) {
+    helix::json_util::for_each_member(*configured, [&](const std::string& heater,
+                                                       const json& rate) {
         if (std::find(persisted.begin(), persisted.end(), heater) == persisted.end()) {
             spdlog::warn("[PrinterDetector] Ignoring thermal rate for '{}' on '{}': not a heater "
                          "the rate model keeps (extruder, heater_bed)",
                          heater, printer_name);
-            continue;
+            return;
         }
         if (!rate.is_number() || rate.get<float>() <= 0.0f) {
             spdlog::warn("[PrinterDetector] Ignoring thermal rate '{}' for '{}': not a positive "
                          "number",
                          heater, printer_name);
-            continue;
+            return;
         }
         rates[heater] = rate.get<float>();
-    }
+    });
     return rates;
 }
 
-// ============================================================================
 // Toolhead Style Lookup
-// ============================================================================
 
 std::string PrinterDetector::get_toolhead_style(const std::string& printer_name) {
     return printer_field(printer_name, "toolhead_style");
@@ -1980,9 +1961,7 @@ std::optional<helix::PlrDbBlock> PrinterDetector::get_plr_block(const std::strin
     return printer ? helix::plr_parse_db_block(*printer) : std::nullopt;
 }
 
-// ============================================================================
 // Reload and Status Functions
-// ============================================================================
 
 bool PrinterDetector::resident_holds_heuristics() {
     return resident_database() != nullptr && g_database.holds_heuristics();
@@ -2021,9 +2000,7 @@ PrinterDetector::LoadStatus PrinterDetector::get_load_status() {
     return status;
 }
 
-// ============================================================================
 // Auto-Detection on Startup
-// ============================================================================
 
 PrinterDetectionResult PrinterDetector::auto_detect(const helix::PrinterDiscovery& discovery) {
     PrinterHardwareData hw_data;
@@ -2039,6 +2016,7 @@ PrinterDetectionResult PrinterDetector::auto_detect(const helix::PrinterDiscover
     hw_data.mcu = discovery.mcu();
     hw_data.mcu_list = discovery.mcu_list();
     hw_data.cpu_arch = discovery.cpu_arch();
+    hw_data.os_codename = discovery.os_codename();
     hw_data.objects_reported = discovery.objects_reported();
 
     return detect(hw_data);

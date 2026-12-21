@@ -118,19 +118,14 @@ class GCodeViewerState {
                          "driver crash) — using 2D renderer");
         }
 
-        // Enhanced shading tiering lives in decide_ssao_enabled() (pure, unit
-        // tested); this only applies the result and logs why.
-        const bool constrained = helix::get_system_memory_info().is_constrained_device();
+        // Enhanced shading lives in decide_ssao_enabled() (pure, unit tested);
+        // this only applies the result and logs why.
+        constrained_device_ = helix::get_system_memory_info().is_constrained_device();
         const char* ssao_env = std::getenv("HELIX_SSAO");
-        const auto ssao = helix::gcode_viewer::decide_ssao_enabled(constrained, ssao_env);
+        const auto ssao = helix::gcode_viewer::decide_ssao_enabled(ssao_env);
         ssao_enabled_at_init_ = ssao.enabled;
-        antialias_enabled_at_init_ =
-            helix::gcode_viewer::decide_antialias_enabled(constrained, ssao_env);
+        antialias_enabled_at_init_ = helix::gcode_viewer::decide_antialias_enabled(ssao_env);
         switch (ssao.reason) {
-        case helix::gcode_viewer::SsaoReason::ConstrainedReduced:
-            spdlog::info("[GCode Viewer] Constrained device - outline shading on, antialiasing off "
-                         "(HELIX_SSAO=0 to disable both, =1 to force both on)");
-            break;
         case helix::gcode_viewer::SsaoReason::EnvForcedOff:
             spdlog::info("[GCode Viewer] HELIX_SSAO=0: enhanced shading disabled");
             break;
@@ -168,9 +163,7 @@ class GCodeViewerState {
     GCodeViewerState(GCodeViewerState&&) = delete;
     GCodeViewerState& operator=(GCodeViewerState&&) = delete;
 
-    // ========================================================================
     // Async Build Management
-    // ========================================================================
 
     /**
      * @brief Check if a build operation can be cancelled
@@ -234,9 +227,7 @@ class GCodeViewerState {
         }
     }
 
-    // ========================================================================
     // Public State (accessed by static callbacks)
-    // ========================================================================
 
     // G-code data. Shared: the 3D renderer's draw thread holds its own
     // reference for as long as it draws from the file.
@@ -321,9 +312,7 @@ class GCodeViewerState {
     // Ghost build progress label (streaming mode only)
     lv_obj_t* ghost_progress_label_{nullptr};
 
-    // ========================================================================
     // Render Mode (Phase 5: 2D Layer View)
-    // ========================================================================
 
     /// 2D orthographic layer renderer (default for all platforms)
     std::unique_ptr<helix::gcode::GCodeLayerRenderer> layer_renderer_2d_;
@@ -349,7 +338,13 @@ class GCodeViewerState {
     /// — see watchdog_timer_ below.
     uint32_t print_progress_last_change_ms_{0};
 
-    // ========================================================================
+#ifdef ENABLE_3D_RENDERER
+    /// The last frame request of a hidden 3D viewer: its tick and the layer
+    /// it asked for (helix::ui::should_post_hidden_3d()).
+    uint32_t hidden_3d_post_ms_{0};
+    int hidden_3d_post_layer_{helix::ui::kNoHidden3dPost};
+#endif
+
     // Renderer-stall watchdog
     //
     // Self-heals the failure mode where a continuation lv_obj_invalidate from
@@ -366,7 +361,6 @@ class GCodeViewerState {
     // not advanced since the previous tick, force one lv_obj_invalidate(obj).
     // The kick is idempotent: when the renderer is healthy each tick simply
     // observes a moving cached_up_to_layer_ and does nothing.
-    // ========================================================================
     static constexpr uint32_t kWatchdogIntervalMs = 2000;
     // Consecutive confirmed-stall ticks tolerated before the watchdog gives up
     // and surfaces an error. At kWatchdogIntervalMs this is ~60s — generous vs.
@@ -375,10 +369,11 @@ class GCodeViewerState {
     // render permanently (bundle YZQ47HQ6: 4000+ kicks over ~2h).
     static constexpr int kWatchdogMaxStallKicks = 30;
     lv_timer_t* watchdog_timer_{nullptr};
-    int watchdog_last_cached_layer_{-2}; ///< -2 sentinel = never sampled
-    int watchdog_last_target_layer_{-2}; ///< -2 sentinel = never sampled
-    int watchdog_stall_streak_{0};       ///< Consecutive confirmed-stall ticks (resets on progress)
-    uint32_t watchdog_kicks_{0};         ///< Diagnostic counter (cumulative)
+    int watchdog_last_cached_layer_{-2};       ///< -2 sentinel = never sampled
+    int watchdog_last_target_layer_{-2};       ///< -2 sentinel = never sampled
+    size_t watchdog_last_partial_segments_{0}; ///< Part-drawn layer's segments last tick
+    int watchdog_stall_streak_{0}; ///< Consecutive confirmed-stall ticks (resets on progress)
+    uint32_t watchdog_kicks_{0};   ///< Diagnostic counter (cumulative)
     uint32_t watchdog_last_kick_log_ms_{0}; ///< Rate-limit kick warns to ~one per print phase
 
     /// Content offset (stored to apply when 2D renderer is lazily created).
@@ -411,6 +406,9 @@ class GCodeViewerState {
     /// #966 / #1084 / #1085). Read once at construction from
     /// /display/gpu_3d_blocked; when set, is_using_2d_mode() always returns 2D.
     bool gpu_3d_blocked_{false};
+
+    /// MemoryInfo::is_constrained_device() at construction.
+    bool constrained_device_{false};
 
     /// Disable streaming mode (detail panel uses full-load + budget instead)
     bool streaming_disabled_{false};
@@ -507,6 +505,11 @@ void gcode_viewer_watchdog_restart(gcode_viewer_state_t* st);
 /// preview reset handler. Main-thread-only access.
 std::vector<lv_obj_t*>& active_viewers();
 
+/// Publish what the live viewers hold for the memory snapshot: loaded while any viewer holds
+/// a file, and the heaviest render path among them (3D over 2D). Main thread; call after a
+/// viewer's state, render path or membership in active_viewers() changes.
+void publish_viewer_telemetry();
+
 /// The one sequence that creates a 2D renderer for a fully parsed file.
 void create_2d_renderer_for_file(gcode_viewer_state_t* st, int width, int height);
 
@@ -523,9 +526,18 @@ void gcode_viewer_occluder_delete_cb(lv_event_t* e);
 /// Register the touch handlers (press, drag, release, two-finger gesture) on a viewer.
 void install_input_handlers(lv_obj_t* obj);
 
+/// Give the camera and the 3D renderer a @p width x @p height viewport.
+void apply_3d_viewport(gcode_viewer_state_t* st, int width, int height);
+
 #ifdef ENABLE_3D_RENDERER
 /// Build 3D geometry for the file already loaded, on the viewer's build thread.
 void start_on_demand_3d_build(gcode_viewer_state_t* st, lv_obj_t* obj);
+
+/// When the GLES renderer has failed, render this file in 2D from now on:
+/// set the sticky per-file fallback, seed the 2D renderer at @p width x
+/// @p height and queue a redraw. Safe inside a draw callback.
+/// @return true when the renderer has failed (the viewer is now 2D).
+bool apply_gles_failure_fallback(gcode_viewer_state_t* st, lv_obj_t* obj, int width, int height);
 #endif
 
 } // namespace helix::gcode_viewer

@@ -8,6 +8,7 @@
 #include "ui_insert_notice.h"
 #include "ui_widget_ref.h"
 
+#include "ams_error.h"
 #include "ams_tray_projection.h"
 #include "ams_types.h"
 #include "lvgl/lvgl.h"
@@ -187,6 +188,11 @@ namespace ui {
 bool ams_detail_error_in_view(const AmsSystemInfo& info, int unit_index,
                               PathSegment error = PathSegment::NONE);
 
+/// How much of the bowden the path draws filled from the hub (0-100), -1 for none: the
+/// firmware's @p progress during a load or unload. Happy Hare's bowden_progress is already
+/// the share holding filament either way: it counts down on an unload.
+int ams_detail_bowden_fill(AmsAction action, int progress);
+
 /// Tell the path canvas where the spool box's front edge is, so its lanes enter
 /// there. Call after ams_detail_update_tray(); no box leaves the canvas's own
 /// entry row.
@@ -297,12 +303,30 @@ void ams_detail_sync_slot_states(helix::ui::WidgetRef slot_widgets[], int slot_c
 bool ams_dispatch_backend_action(AmsContextMenu::MenuAction action, int slot, lv_obj_t* path_canvas,
                                  std::function<void(int slot)> load_back = {});
 
+/// Why @p slot's spool cannot be cleared now, "" when it can: a print draws from the lane, or
+/// the filament system refuses.
+std::string clear_slot_refusal(int slot);
+
+/// One clear between its write and the printer's confirmation.
+struct SlotClear {
+    int slot = -1;
+    SlotInfo original; ///< the lane as it was
+    SlotInfo cleared;  ///< what was written
+};
+
+/// Commit @p slot empty: its record, its spool link and the server's active spool. The caller
+/// waits for the write to land, then calls finish_slot_clear(). Not for the external spool,
+/// which AmsState::clear_external_spool() clears.
+AmsError start_slot_clear(int slot, SlotClear& clear);
+
+/// The clear landed: drop the lane's own record and say it is clear.
+void finish_slot_clear(const SlotClear& clear);
+
 /**
- * @brief Clear @p slot's spool the way the lane menus' Clear does.
+ * @brief Clear @p slot's spool at once, the way the lane menus' Clear does.
  *
- * Refused while the print draws from the lane (with a warning toast) or when
- * the backend refuses the clear; otherwise the lane's record and Spoolman link
- * are committed empty. The external spool slot clears through its own store.
+ * start_slot_clear() and finish_slot_clear() without waiting for the printer.
+ * A refusal shows as a toast.
  *
  * @return true when the lane's record was cleared (fully, or partly with the
  *         error already shown), false when nothing was cleared

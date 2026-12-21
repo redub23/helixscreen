@@ -29,8 +29,8 @@ Tests: `tests/unit/test_plr_backend.cpp`, `test_plr_offer.cpp`, `test_plr_state.
 plugin cases in `test_plr_offer_preparing.cpp` (tag `[plr]`).
 
 Backend precedence in `plr_select_backend()`: SNAPMAKER first, then GENERIC for
-the plugin's QIDI `print_state` adapter, then QIDI, then CREALITY, then GENERIC
-for the plugin's own recovery. No firmware carries more than one marker set, so
+the plugin's QIDI `print_state` adapter, then QIDI, then CREALITY, then
+FIRMWARE_PROMPT, then GENERIC for the plugin's own recovery. No firmware carries more than one marker set, so
 among the three firmware backends the order only makes a hypothetical tie
 deterministic - and it puts both passive signals ahead of the probe-based one, so
 a marker chosen by mistake never costs a side-effectful probe. Both GENERIC rows
@@ -148,6 +148,41 @@ true**.
 `<base>` is `/usr/data` on K1-class and `/mnt/UDISK` on the OpenWrt-class K2.
 HelixScreen runs on the printer, so the read normally succeeds; it is
 best-effort and **read-only** — never write to that path.
+
+### Firmware prompt (Z-Mod) - the firmware's own offer
+
+Z-Mod keeps its own record, a klipper_data.json in its data folder on the printer, and checks it at boot. Its
+`_ZRESTORE` macro raises an "Interrupted print detected" action prompt with
+Restore (`_ZRESTORE_OK`), Delete data and Cancel, which HelixScreen shows as any
+action prompt. Its resume runs outside Moonraker, over Klipper's socket.
+
+| | |
+|---|---|
+| Capability | `_ZRESTORE` and `_ZRESTORE_OK` both defined (`plr_firmware_prompts_recovery`), and save_variables' `save_restore` not 0 (`plr_parse_firmware_restore_switch`; unset is on) |
+| Availability | never: the firmware's prompt is the offer |
+| Resume, discard | the prompt's own buttons |
+
+The plugin applies the same marker itself (`firmware_prompts_recovery`, over
+configfile's `gcode_macro _zrestore` and `gcode_macro _zrestore_ok`, and only
+while save_variables' `save_restore` is not 0), so an app without this row is
+covered too. `SAVE_ZMOD_DATA SAVE_RESTORE=0` stops Z-Mod's boot script saving
+its record (its start.sh runs console_log with --not-save), so its prompt
+never comes while both macros stay defined; the plugin then acts as on any
+listed printer. The plugin subscribes save_variables and follows the switch
+live, as the app does, so a change takes effect without a Klipper restart
+(Z-Mod itself applies it at its next boot). The switch reads one way on both
+sides: an integer counts as its value, anything else as on. With the marker on: availability reads `firmware_recovery` (the
+feature row says the firmware has its own recovery), no snapshot is saved, the
+offer is blocked by `firmware_recovery`, and prepare and commit refuse. Until
+a configfile read succeeds the marker is unknown, which blocks the offer
+(`klipper_config_unread`), the plan, prepare and commit; a failed later read
+keeps the last answer. Klipper counts as ready for a resume only after the read.
+
+The row exists to displace GENERIC. Both recoveries running after one power cut
+drive the same machine at once: the plugin declares Z and homes XY while the
+firmware's restore heats, homes and starts the file (bundle 4DVFM577). The
+macro pair is the marker because discovery sees macros, not the record file;
+`_ZRESTORE` alone could be a user's macro of that name.
 
 ### Generic (HelixPrint plugin) - asked
 
@@ -575,6 +610,14 @@ be placed in a command (`_check_renders`; refused as `unsafe_value`).
 
 **prepare**
 
+Both `prepare` and `commit` first require an idle toolhead: `idle_timeout`
+reads `Printing` while moves, dwells or heater waits are queued and for 0.5 s
+after, and `Ready` between commands. A wait that ends within `GCODE_IDLE_WAIT_S`
+(2 s, a jog or a temperature set) is waited out; a longer one refuses with
+`plr_busy`. This is a backstop only: a firmware's restore scanning its file
+reads `Ready`, which is why a firmware that prompts its own recovery is
+refused outright (below).
+
 1. `bed_wait`, `chamber_wait`, `nozzle_in_place`: `M140`, the chamber's
    `SET_HEATER_TEMPERATURE` and `M104` go out together, the nozzle heated where it
    stands, then the plugin waits for each. Nothing moves until the bed and the nozzle
@@ -673,7 +716,7 @@ for an unlisted printer, the XY homing check's code (`delta_kinematics`,
 
 | Method (JSON-RPC / HTTP) | Params | Reply |
 |---|---|---|
-| `server.helix.plr.status` / `GET /server/helix/plr/status` | none | `{"saving", "storage": {storage_class, wear_tolerant, source, device}, "tier", "backend": "generic"\|"qidi_print_state"\|"none", "snapshot": {"job_id", "filename", "layer", "z", "saved_at", "age_s"} \| null, "offer": {"available", "blocked_by"}}` |
+| `server.helix.plr.status` / `GET /server/helix/plr/status` | none | `{"saving", "storage": {storage_class, wear_tolerant, source, device}, "tier", "backend": "generic"\|"qidi_print_state"\|"none", "snapshot": {"job_id", "filename", "layer", "z", "saved_at", "age_s"} \| null, "resume_unaccounted", "offer": {"available", "blocked_by"}}`. `resume_unaccounted`: a snapshot waits but its job record is gone, so no client may delete print copies |
 | `server.helix.plr.plan` / `POST .../plan` | none | `{"plan_id", "tier", "filename", "method": "measured"\|"layer_start", "resume_offset", "layer", "z_gcode", "z_physical", "retrace_estimate_mm", "bed": {"target", "current"}, "restores", "warnings", "requires"}`; a scan over 10 s replies `{"pending": true, "plan_id"}` and sends `plr_plan_ready` |
 | `server.helix.plr.prepare` / `POST .../prepare` | `{"plan_id", "skip_chamber_wait"}` | `{"ok": true}` once prepare is done |
 | `server.helix.plr.commit` / `POST .../commit` | `{"plan_id", "confirmations": {name: true}, "z_reference": "part_top"\|"trusted"}` | `{"ok": true, "job_started": true}` |
@@ -793,7 +836,13 @@ skips the purge and the mesh, which QIDI's sequence does itself.
   print after a QIDI resume. QIDI resumes are not refused for it.
 - **The resumed job's name.** QIDI opens `glob(".cache/*")[0]` and passes that path on, so
   history records `/home/qidi/printer_data/.cache/<name>`; the marker is keyed on that
-  path.
+  path. print_stats names the same path for the rest of the job, so the print's identity
+  (thumbnail, metadata) goes through `plr_resumed_job_name()`, which maps the copy to
+  `<name>` in the gcodes root. Older firmware names it `.cache/<name>`, mapped only on a
+  printer detected as QIDI (`plr_job_copy_dir()`).
+- **A resumed subfolder job may show the wrong file's details.** The copy keeps only the
+  basename, so a job resumed from `sub/<name>` shows the thumbnail and metadata of a
+  root file also called `<name>`, if there is one.
 
 ### Testing
 
@@ -1056,7 +1105,7 @@ the relative name is what makes that comparison succeed; anything else that
 still manages to open would **delete the recovery snapshot and print from the
 beginning**.
 
-`plr_creality_sdcard_relative_name()` does the stripping — known data roots
+`plr_gcodes_relative_name()` does the stripping — known data roots
 first (`/usr/data`, `/mnt/UDISK`), then the first `/gcodes/` segment as a
 fallback for a relocated `virtual_sdcard: path`.
 

@@ -108,17 +108,17 @@ print is running.
 
 Before a print starts, HelixScreen compares the file with your printer's own limits: how far
 each axis can travel (or a delta's radius), the highest temperature the nozzle and bed may be
-set to, which tools exist, and the nozzle size and type and printer model your slicer profile
-names. Where the printer reports the nozzle each toolhead has fitted (the Snapmaker U1 does),
-the file is compared with that nozzle.
+set to, which tools exist, and the nozzle size and printer model your slicer profile
+names.
 
 - A file that would move past the travel, heat past a limit, or use a tool the printer does
   not have is stopped with **File Does Not Fit This Printer**, naming each problem. Re-slice it with a profile made for this printer.
-- A file sliced for a different nozzle size or nozzle type (High Flow or standard) gets
+- A file sliced for a different nozzle size, or for High Flow on a standard nozzle (or the reverse), gets
   the softer **Sliced for a Different Setup** warning, with **Start Anyway**. So does a file using a tool that exists only as a tool-change
   macro, since HelixScreen cannot be sure the printer lacks it.
 - A file sliced for a different printer model only shows a note in the file's details. It
   never stops a print.
+- A print another app starts shows the nozzle-size warning once it is running, with **Cancel Print** and **Keep Printing**; see [Print Monitoring](print-monitoring.md#file-does-not-fit-this-printer).
 
 Everything found shows in a card at the top of the file's details, before you tap **Start
 Print**. [Does the file fit this printer?](printing.md#does-the-file-fit-this-printer) in the
@@ -143,7 +143,7 @@ start it from the screen once you have re-sliced it, or ignore it.
   print started separately after the upload (OrcaSlicer's own printer connection when it sends
   its own start command, Mainsail, Fluidd, the job queue) is not held: the plugin never sees a
   request to print it.
-- A different nozzle size, nozzle type or printer model never holds a print.
+- A file sliced for a different nozzle size than the printer's setting is held too. A different flow type or printer model never holds a print.
 - The slicer waits at most 45 seconds. If the plugin has not read the file by then, or cannot
   read the printer's configuration, a G-code file starts as it would without the switch, and
   the printer's Moonraker log says why. A 3MF whose conversion and check take longer is
@@ -428,6 +428,19 @@ the overview, and HelixScreen goes back to checking as before.
 work for the printer's own computer (on an AD5X, that matters most while printing). On a remote
 screen, such as a tablet or the K-Touch, it also means less traffic over Wi-Fi, and changes show
 up without waiting for the next check.
+
+### Status for companion displays
+
+A small display on the same printer, such as helix-knomi, can show what HelixScreen shows:
+which part of PRINT_START the printer is in, and the progress and time left of the print. With
+the plugin installed, HelixScreen passes that to the plugin, and the plugin hands it to every
+display that is connected to Moonraker.
+
+**Setting:** none. It works on its own whenever the plugin is installed, and the overview lists
+it as **Status for companion displays**.
+
+**Without the plugin**, HelixScreen sends nothing and such a display shows what Klipper itself
+reports.
 
 ### Power-loss recovery
 

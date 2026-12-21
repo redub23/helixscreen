@@ -233,6 +233,16 @@ const std::vector<Row>& rows() {
         {"settings_screensaver_clock_face", Mgr::Display, false, "/display/screensaver_clock_face",
          false, 0, 0, 5, "screensaver_clock_face", true, SETI(dm().set_screensaver_clock_face),
          GET(dm().get_screensaver_clock_face), {}},
+        {"settings_chamber_light_sleep", Mgr::Display, false, "/display/chamber_light_sleep", true,
+         0, 0, 1, "chamber_light_sleep", true, SETB(dm().set_chamber_light_sleep),
+         GET(dm().get_chamber_light_sleep), SUBJ(dm().subject_chamber_light_sleep)},
+        {"settings_chamber_light_sleep_delay", Mgr::Display, false,
+         "/display/chamber_light_sleep_delay", false, 1, 0, 4, "chamber_light_sleep_delay", true,
+         SETI(dm().set_chamber_light_sleep_delay_index), GET(dm().get_chamber_light_sleep_delay_index),
+         SUBJ(dm().subject_chamber_light_sleep_delay)},
+        {"settings_screen_orientation", Mgr::Display, false, "/display/screen_orientation", false,
+         0, 0, 2, "screen_orientation", true, SETI(dm().set_screen_orientation),
+         GET(dm().get_screen_orientation), SUBJ(dm().subject_screen_orientation)},
 
         // SystemSettingsManager
         {"update_channel", Mgr::System, false, "/update/channel", false, 0, 0, 2, "update_channel",
@@ -303,7 +313,10 @@ const std::vector<Row>& rows() {
         {"show_printer_switcher", Mgr::Settings, false, "/printers/show_printer_switcher", true, 0,
          0, 1, "show_printer_switcher", true, SETB(sm().set_show_printer_switcher),
          GET(sm().get_show_printer_switcher), SUBJ(sm().subject_show_printer_switcher)},
-        {"show_widget_labels", Mgr::Settings, false, "/appearance/show_widget_labels", true, 0, 0,
+        {"start_on_dashboard", Mgr::Settings, false, "/appearance/start_on_dashboard", true, 0, 0,
+         1, "start_on_dashboard", true, SETB(sm().set_start_on_dashboard),
+         GET(sm().get_start_on_dashboard), SUBJ(sm().subject_start_on_dashboard)},
+        {"show_widget_labels", Mgr::Settings, false, "/appearance/show_widget_labels", true, 1, 0,
          1, "show_widget_labels", true, SETB(sm().set_show_widget_labels),
          GET(sm().get_show_widget_labels), SUBJ(sm().subject_show_widget_labels)},
         {"auto_color_map", Mgr::Settings, true, "filament/auto_color_map", true, 0, 0, 1,
@@ -315,6 +328,20 @@ const std::vector<Row>& rows() {
         {"end_of_print_unload_tools", Mgr::Settings, true, "ams/end_of_print_unload_tools", false,
          0, 0, 255, "end_of_print_unload_tools", true, SETI(sm().set_end_of_print_unload_tools),
          GET(sm().get_end_of_print_unload_tools), SUBJ(sm().subject_end_of_print_unload_tools)},
+        {"timelapse_choice", Mgr::Settings, true, "timelapse/choice", false, 0, 0, 2,
+         "timelapse_choice", false,
+         [](int v) {
+             if (v == 0) {
+                 sm().clear_timelapse_choice();
+             } else {
+                 sm().set_timelapse_choice(v == 2);
+             }
+         },
+         []() -> int {
+             const auto choice = sm().get_timelapse_choice();
+             return choice ? (*choice ? 2 : 1) : 0;
+         },
+         SUBJ(sm().subject_timelapse_choice)},
         {"nozzle_high_flow_heads", Mgr::Settings, true, "nozzle/high_flow_heads", false, 0, 0, 255,
          "nozzle_high_flow_heads", true, SETI(sm().set_nozzle_high_flow_heads),
          GET(sm().get_nozzle_high_flow_heads), SUBJ(sm().subject_nozzle_high_flow_heads)},
@@ -372,6 +399,12 @@ const std::vector<Row>& rows() {
         {"settings_belt_layout", Mgr::Settings, true, "belt_tension/layout", false, 0, 0, 4,
          "belt_layout", true, SETI(sm().set_belt_layout), GET(sm().get_belt_layout),
          SUBJ(sm().subject_belt_layout)},
+        {"settings_belt_settle_laps", Mgr::Settings, true, "belt_tension/settle_laps", true, 1, 0, 1,
+         "belt_settle_laps", true, SETB(sm().set_belt_settle_laps),
+         GET(sm().get_belt_settle_laps), SUBJ(sm().subject_belt_settle_laps)},
+        {"settings_belt_front_clearance", Mgr::Settings, true, "belt_tension/front_clearance", false,
+         0, 0, 150, "belt_front_clearance", true, SETI(sm().set_belt_front_clearance),
+         GET(sm().get_belt_front_clearance), SUBJ(sm().subject_belt_front_clearance)},
         {"temp_graph_show_mcu", Mgr::Settings, true, "temp_graph/show_mcu", true, 0, 0, 1,
          "temp_graph_show_mcu", true, SETB(sm().set_temp_graph_show_mcu), GET(sm().get_temp_graph_show_mcu), NOSUBJ},
         {"temp_graph_show_host", Mgr::Settings, true, "temp_graph/show_host", true, 0, 0, 1,
@@ -386,6 +419,9 @@ const std::vector<Row>& rows() {
         {"host_terminal_warning_seen", Mgr::Settings, false, "/host_terminal/warning_seen", true, 0,
          0, 1, "host_terminal_warning_seen", true, SETB(sm().set_host_terminal_warning_seen),
          GET(sm().get_host_terminal_warning_seen), NOSUBJ},
+        {"spool_tag_pick_here", Mgr::Settings, true, "spool_tags/pick_here", true, 1, 0, 1,
+         "spool_tag_pick_here", true, SETB(sm().set_spool_tag_pick_here),
+         GET(sm().get_spool_tag_pick_here), SUBJ(sm().subject_spool_tag_pick_here)},
     };
     return r;
 }
@@ -689,6 +725,23 @@ TEST_CASE("Persisted settings: the test mirror matches the real tables",
         }
     }
     CHECK(rows().size() == total);
+}
+
+TEST_CASE_METHOD(LVGLTestFixture, "PersistedSettings: load before init reads the saved value",
+                 "[persisted_setting]") {
+    enum class K : uint8_t { Count, COUNT };
+    static constexpr settings::PersistedSetting table[] = {
+        {"test_ps_load", "/test_ps/load", settings::Scope::Global, false, 42, 0, 100, nullptr},
+    };
+    settings::PersistedSettings<K, static_cast<size_t>(K::COUNT)> ps(table);
+    erase_path("/test_ps/load");
+    CHECK(ps.load(K::Count) == 42);
+    Config::get_instance()->set<int>("/test_ps/load", 7);
+    CHECK(ps.load(K::Count) == 7);
+    CHECK(ps.get(K::Count) == 42);
+    Config::get_instance()->set<int>("/test_ps/load", 500);
+    CHECK(ps.load(K::Count) == 100);
+    erase_path("/test_ps/load");
 }
 
 TEST_CASE("PersistedSettings: get before init returns the row default", "[persisted_setting]") {

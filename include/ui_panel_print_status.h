@@ -17,9 +17,9 @@
 #include "core/observer_guard.h"
 #include "overlay_base.h"
 #include "print_control_buttons.h"
+#include "print_job_state.h"
 #include "print_lifecycle_state.h"
 #include "print_status_preview_decision.h"
-#include "printer_state.h"
 #include "subject_managed_panel.h"
 #include "ui/temperature_observer_bundle.h"
 
@@ -45,6 +45,10 @@ struct MemoryInfo;
 #include <set>
 #include <string>
 #include <vector>
+
+namespace helix {
+class PrinterState;
+} // namespace helix
 
 class TemperatureService;
 class PrintStatusPanel;
@@ -72,7 +76,7 @@ class PrintStatusPanel : public OverlayBase {
     ~PrintStatusPanel() override;
 
     //
-    // === OverlayBase Implementation ===
+    // OverlayBase Implementation
     //
 
     /**
@@ -131,6 +135,12 @@ class PrintStatusPanel : public OverlayBase {
      * Pauses G-code viewer rendering to save CPU cycles.
      */
     void on_deactivating(DeactivateReason reason) override;
+    /// Deactivating sends nothing, a pending exclusion outlives the tree and the
+    /// new tree adopts the parsed preview; an open More menu or exclude picker
+    /// would close.
+    [[nodiscard]] bool rebuild_safe() const override {
+        return !more_menu_.is_visible() && !exclude_mode_.is_open();
+    }
 
     /**
      * @brief Clean up resources for async-safe destruction
@@ -239,7 +249,7 @@ class PrintStatusPanel : public OverlayBase {
 
   public:
     //
-    // === Legacy Compatibility ===
+    // Legacy Compatibility
 
     /**
      * @brief Death signal for the subjects this PrintStatusPanel owns.
@@ -282,7 +292,7 @@ class PrintStatusPanel : public OverlayBase {
     }
 
     //
-    // === Public API - Print State Updates ===
+    // Public API - Print State Updates
     //
 
     /**
@@ -305,7 +315,7 @@ class PrintStatusPanel : public OverlayBase {
     }
 
     //
-    // === Pre-Print Preparation State ===
+    // Pre-Print Preparation State
     //
 
     /**
@@ -357,14 +367,14 @@ class PrintStatusPanel : public OverlayBase {
     static helix::MemoryInfo (*memory_info_source_)();
 
     //
-    // === Injected Dependencies ===
+    // Injected Dependencies
     //
 
     helix::PrinterState& printer_state_;
     helix::IMoonrakerAPI* api_;
 
     //
-    // === Subjects (owned by this panel) ===
+    // Subjects (owned by this panel)
     // Note: Display filename uses shared print_display_filename from helix::PrinterState
     //       (populated by ActivePrintMediaManager)
     //
@@ -456,7 +466,7 @@ class PrintStatusPanel : public OverlayBase {
     char print_pause_reason_buf_[256] = ""; ///< Reason line shown under "Print Paused"
 
     //
-    // === Instance State ===
+    // Instance State
     //
 
     // Async callback safety provided by OverlayBase::lifetime_
@@ -537,7 +547,7 @@ class PrintStatusPanel : public OverlayBase {
     lv_obj_t* error_badge_ = nullptr;
 
     //
-    // === Temperature & Tuning Overlays ===
+    // Temperature & Tuning Overlays
     //
 
     TemperatureService* temp_control_panel_ = nullptr;
@@ -550,7 +560,7 @@ class PrintStatusPanel : public OverlayBase {
     bool resize_registered_ = false;
 
     //
-    // === Private Helpers ===
+    // Private Helpers
     //
 
     void bind_fan_observers(); ///< Reclassify + rebind on fans_version
@@ -591,7 +601,7 @@ class PrintStatusPanel : public OverlayBase {
     void open_pending_exclude_map();
 
     //
-    // === Instance Handlers ===
+    // Instance Handlers
     //
 
     void handle_temp_card_click();
@@ -644,7 +654,7 @@ class PrintStatusPanel : public OverlayBase {
     static void on_resize_static();
 
     //
-    // === Observer Instance Methods ===
+    // Observer Instance Methods
     //
 
     void on_temperature_changed();
@@ -747,7 +757,7 @@ class PrintStatusPanel : public OverlayBase {
     ObserverGuard scoped_runout_slots_observer_;
 
     //
-    // === Exclude Object Manager ===
+    // Exclude Object Manager
     //
 
     /// Manages exclude object feature (extracted from PrintStatusPanel)
@@ -757,7 +767,7 @@ class PrintStatusPanel : public OverlayBase {
     helix::ui::ExcludeModeController exclude_mode_;
 
     //
-    // === Filament Runout Handler ===
+    // Filament Runout Handler
     //
 
     /// Manages filament runout guidance (extracted from PrintStatusPanel)

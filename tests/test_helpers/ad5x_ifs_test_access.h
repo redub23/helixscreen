@@ -80,6 +80,15 @@ class Ad5xIfsTestAccess {
         b.has_ifs_vars_ = has_ifs_vars;
         b.ifs_backup_variable_ = backup_variable;
     }
+    /// Name the filament in lane @p slot.
+    static void set_lane_filament(AmsBackendAd5xIfs& b, int slot, const std::string& material,
+                                  const std::string& catalog_id) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        if (auto* lane = b.slots_.get_mut(slot)) {
+            lane->info.material = material;
+            lane->info.catalog_id = catalog_id;
+        }
+    }
     static std::string build_types(const AmsBackendAd5xIfs& b) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         return b.build_type_list_value();
@@ -200,6 +209,10 @@ class Ad5xIfsTestAccess {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.has_ifs_vars_ = val;
     }
+    static void set_direct_feed_store(AmsBackendAd5xIfs& b,
+                                      std::unique_ptr<zmod_direct_feed::SavedSettingsStore> store) {
+        b.direct_feed_store_ = std::move(store);
+    }
     static void set_ifs_macro_confirmed_missing(AmsBackendAd5xIfs& b, bool val) {
         std::lock_guard<std::mutex> lock(b.mutex_);
         b.ifs_macro_confirmed_missing_ = val;
@@ -277,6 +290,10 @@ class Ad5xIfsTestAccess {
     static void set_module_live(AmsBackendAd5xIfs& b, bool live) {
         b.ifs_module_live_.store(live);
     }
+    static void set_external_mode(AmsBackendAd5xIfs& b, bool on) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.external_mode_ = on;
+    }
     // FFMInfo.channel as the file last said it (nullopt = never read).
     static void set_ffm_file_channel(AmsBackendAd5xIfs& b, std::optional<int> chan) {
         std::lock_guard<std::mutex> lock(b.mutex_);
@@ -352,6 +369,11 @@ class Ad5xIfsTestAccess {
         if (it == b.overrides_.end())
             return std::nullopt;
         return it->second;
+    }
+    // Moves the clock past the timeout of the edit waiting for its echo.
+    static void time_out_edit(AmsBackendAd5xIfs& b, int slot_index) {
+        std::lock_guard<std::mutex> lock(b.mutex_);
+        b.edit_awaiting_echo_.at(slot_index).deadline -= helix::ams::kPendingWriteTimeout;
     }
     // Inject an override store so apply_user_edit has somewhere to
     // write. Production creates the store inside on_started(); tests that

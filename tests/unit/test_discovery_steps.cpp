@@ -22,6 +22,7 @@
 #include "../test_helpers/zoffset_calibration_test_access.h"
 #include "app_globals.h"
 #include "async_lifetime_guard.h"
+#include "chamber_light_sleep_wiring.h"
 #include "config.h"
 #include "core/update_queue.h"
 #include "discovery_steps.h"
@@ -30,7 +31,11 @@
 #include "hardware_setup_prompter.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "printer_calibration_state.h"
 #include "printer_detector.h"
+#include "printer_fan_state.h"
+#include "printer_plugin_status_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "thermal_rate_model.h"
 #include "wizard_config_paths.h"
@@ -129,11 +134,12 @@ TEST_CASE("the core discovery steps run in this order", "[discovery_steps]") {
         core.emplace_back(step.name);
     }
     const std::vector<std::string> expected = {
-        "set_hardware",           "zoffset_persistence",    "material_zoffset",
-        "pa_run_recovery",        "temp_graph_seed",        "status_dispatch",
-        "software_versions",      "auto_detect_printer",    "heal_heater_roles",
-        "safety_limits",          "helix_plugin_check",     "job_queue_fetch",
-        "pending_remap_recovery", "timelapse_mode_restore", "settle_light_buttons",
+        "set_hardware",           "zoffset_persistence",  "material_zoffset",
+        "standalone_dryers",      "spool_tags",           "pa_run_recovery",
+        "temp_graph_seed",        "status_dispatch",      "software_versions",
+        "auto_detect_printer",    "heal_heater_roles",    "safety_limits",
+        "helix_plugin_check",     "job_queue_fetch",      "pending_remap_recovery",
+        "timelapse_mode_restore", "settle_light_buttons",
     };
     CHECK(core == expected);
 }
@@ -160,6 +166,7 @@ TEST_CASE("the tail discovery steps run in this order", "[discovery_steps]") {
         "filament_temperatures",
         "remote_screen_webcam",
         "manual_probe_autoopen",
+        "chamber_light_sleep",
     };
     CHECK(tail == expected);
 }
@@ -427,15 +434,22 @@ TEST_CASE_METHOD(StepFixture, "the plugin probe publishes the plugin's features 
 
 TEST_CASE_METHOD(
     StepFixture,
-    "a manual probe at connect does not open Z calibration where heads keep their own offset",
+    "a manual probe at connect does not open Z calibration where its accept would land on a "
+    "head's own offset",
     "[discovery_steps][per_head]") {
     auto& ps = get_printer_state();
     auto& panel = get_global_zoffset_cal_panel();
     panel.set_api(nullptr);
     lv_subject_set_int(ps.calibration_state().get_manual_probe_active_subject(), 1);
+    // Per-head offsets on a firmware-managed strategy: Accept sends an absolute
+    // SET_GCODE_OFFSET.
+    ps.set_printer_type_sync("FlashForge Adventurer 5X");
+    REQUIRE(ps.profile_state().z_offset_calibration_strategy() ==
+            helix::ZOffsetCalibrationStrategy::FIRMWARE_MANAGED);
     ps.profile_state().set_z_offset_per_head(true);
     struct Restore {
         ~Restore() {
+            get_printer_state().set_printer_type_sync("");
             get_printer_state().profile_state().set_z_offset_per_head(false);
             lv_subject_set_int(
                 get_printer_state().calibration_state().get_manual_probe_active_subject(), 0);
@@ -518,4 +532,33 @@ TEST_CASE_METHOD(StepFixture,
     CHECK(fans.classify_primary_fans().hotend == "heater_fan hotend_b");
     fans.set_active_tool_fans("", "");
     fans.set_heater_fans({});
+}
+
+TEST_CASE_METHOD(StepFixture, "a discovery points the display's sleep reports at its session",
+                 "[discovery_steps][display_sleep_report]") {
+    helix::PrinterState session;
+    session.init_subjects(false);
+    MoonrakerAPIMock session_api(client, session);
+    auto run_tail = [&] {
+        DiscoveryContext ctx{session_api, client,  session_api.hardware(),
+                             snapshot,    status,  &prompter,
+                             nullptr,     nullptr, 7,
+                             true,        false};
+        for (const DiscoveryStep& step : helix::discovery_tail_steps()) {
+            if (std::string(step.name) == "chamber_light_sleep") {
+                step.run(ctx);
+            }
+        }
+    };
+    REQUIRE_FALSE(helix::chamber_light_sleep_follows(session));
+    run_tail();
+    CHECK(helix::chamber_light_sleep_follows(session));
+
+    // A rebuild makes new subjects; the next discovery follows them.
+    session.deinit_subjects();
+    session.init_subjects(false);
+    CHECK_FALSE(helix::chamber_light_sleep_follows(session));
+    run_tail();
+    CHECK(helix::chamber_light_sleep_follows(session));
+    session.deinit_subjects();
 }

@@ -41,8 +41,10 @@
 #include "panel_widget_manager.h"
 #include "print_lifecycle_state.h"
 #include "printer_cache_registry.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "runtime_config.h"
+#include "src/ui/panel_widgets/print_status_model.h"
 #include "src/ui/panel_widgets/print_status_widget.h"
 
 #include <memory>
@@ -54,35 +56,16 @@ using namespace helix;
 
 namespace {
 
-/// Only the names attach() looks up; the assertions read widget state, not
-/// these objects.
+/// A bare root: the assertions read widget state, not the tree.
 lv_obj_t* create_print_card_tree(lv_obj_t* parent) {
-    lv_obj_t* container = lv_obj_create(parent);
-    auto add = [container](const char* name, bool as_image = false) {
-        lv_obj_t* obj = as_image ? lv_image_create(container) : lv_obj_create(container);
-        lv_obj_set_name(obj, name);
-    };
-    add("print_card_idle");
-    add("print_card_thumb", /*as_image=*/true);
-    add("print_card_idle_compact");
-    add("print_card_idle_detailed");
-    add("print_card_thumb_compact", /*as_image=*/true);
-    add("print_card_printing");
-    add("print_card_layout");
-    add("print_card_thumb_wrap");
-    add("print_card_active_thumb", /*as_image=*/true);
-    add("print_card_info");
-    add("print_card_preparing_info");
-    add("print_card_printing_detailed");
-    return container;
+    return lv_obj_create(parent);
 }
 
 class IdleRunoutEdgeFixture : public LVGLTestFixture {
   public:
     IdleRunoutEdgeFixture() : mock_client(MoonrakerClientMock::PrinterType::VORON_24) {
         PanelWidgetManager::instance().init_widget_subjects();
-        PrintStatusWidget::init_static_subjects();
-        PrintStatusWidget::destroy_formatter_for_test();
+        helix::print_status_model_init_subjects();
 
         mock_client.connect("ws://mock/websocket", []() {}, []() {});
         api = std::make_unique<MoonrakerAPI>(mock_client, get_printer_state());
@@ -111,7 +94,6 @@ class IdleRunoutEdgeFixture : public LVGLTestFixture {
     }
 
     ~IdleRunoutEdgeFixture() override {
-        PrintStatusWidget::destroy_formatter_for_test();
         set_moonraker_api(previous_api_);
         AmsState::instance().clear_backends();
         settle();
@@ -186,7 +168,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
                  "[print_status_widget][runout][1497]") {
     set_filament(true);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     widget.attach(create_mock_tree(), test_screen());
     settle();
     REQUIRE_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
@@ -198,6 +180,59 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
 }
 
+TEST_CASE_METHOD(IdleRunoutEdgeFixture,
+                 "Filament pulled out of a card built before the first reading stays quiet (1497)",
+                 "[print_status_widget][runout][1497]") {
+    // Boot builds the home card before Moonraker's first status frame. The
+    // sensor then reports filament, which leaves any_runout at the 0 it already
+    // held, so the widget hears nothing until the filament comes out.
+    PrintStatusWidget widget("print_status");
+    widget.attach(create_mock_tree(), test_screen());
+    settle();
+
+    set_filament(true);
+    set_filament(false);
+
+    CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
+}
+
+TEST_CASE_METHOD(
+    IdleRunoutEdgeFixture,
+    "Filament pulled out after a Klipper restart that found it loaded stays quiet (1497)",
+    "[print_status_widget][runout][1497]") {
+    // The report: Klipper restarts with filament in the toolhead, discovery
+    // runs again, the sensor reports it loaded, and minutes later an unload
+    // macro run outside this UI ends with the operator pulling it out.
+    set_filament(true);
+    rediscover();
+
+    PrintStatusWidget widget("print_status");
+    widget.attach(create_mock_tree(), test_screen());
+    settle();
+
+    set_filament(true);
+    set_filament(false);
+
+    CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
+}
+
+TEST_CASE_METHOD(IdleRunoutEdgeFixture,
+                 "A sensor loaded before a Klipper restart but empty after it offers Load",
+                 "[print_status_widget][runout][1497]") {
+    // The filament left while Klipper was down: nobody at this UI saw it go,
+    // so the empty sensor is news the operator may not have.
+    set_filament(true);
+
+    PrintStatusWidget widget("print_status");
+    widget.attach(create_mock_tree(), test_screen());
+    settle();
+
+    rediscover();
+    set_filament(false);
+
+    CHECK(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
+}
+
 TEST_CASE_METHOD(IdleRunoutEdgeFixture, "An empty sensor found on arrival still offers Load",
                  "[print_status_widget][runout][1497]") {
     // Non-vacuity: the case above asserts an absence, and would pass just as well
@@ -207,7 +242,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture, "An empty sensor found on arrival still 
     set_filament(false);
     REQUIRE(get_printer_state().print_state().get_print_lifecycle() == PrintState::Idle);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     widget.attach(create_mock_tree(), test_screen());
     settle();
 
@@ -221,7 +256,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture, "Reloading and pulling again stays quiet
     // clears the one-shot that would otherwise mask the second one.
     set_filament(true);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     widget.attach(create_mock_tree(), test_screen());
     settle();
 
@@ -245,7 +280,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
     CHECK(lv_subject_get_int(fsm.get_any_runout_subject()) == 0);
     CHECK_FALSE(fsm.has_real_runout());
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     widget.attach(create_mock_tree(), test_screen());
     settle();
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
@@ -256,7 +291,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
                  "[print_status_widget][runout][idle_runout_switch]") {
     set_filament(false);
     {
-        PrintStatusWidget first;
+        PrintStatusWidget first("print_status");
         first.attach(create_mock_tree(), test_screen());
         settle();
         REQUIRE(PrintStatusWidgetTestAccess::runout_modal_shown(first));
@@ -268,7 +303,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
     rediscover();
     set_filament(false);
     {
-        PrintStatusWidget second;
+        PrintStatusWidget second("print_status");
         second.attach(create_mock_tree(), test_screen());
         settle();
         CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(second));
@@ -284,7 +319,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
     switch_printer();
     rediscover();
     set_filament(false);
-    PrintStatusWidget third;
+    PrintStatusWidget third("print_status");
     third.attach(create_mock_tree(), test_screen());
     settle();
     CHECK(PrintStatusWidgetTestAccess::runout_modal_shown(third));
@@ -296,7 +331,7 @@ TEST_CASE_METHOD(IdleRunoutEdgeFixture,
     // A switch or a boot builds the home card before discovery, so the
     // widget's first look at the subject is a zero that reports nothing.
     switch_printer();
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     widget.attach(create_mock_tree(), test_screen());
     settle();
 
@@ -335,7 +370,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     };
 
     PanelWidgetManager::instance().init_widget_subjects();
-    PrintStatusWidget::init_static_subjects();
+    helix::print_status_model_init_subjects();
     AmsState::instance().clear_backends();
     auto& fsm = FilamentSensorManager::instance();
     fsm.init_subjects();
@@ -350,7 +385,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     report(kFirst, false);
 
     {
-        PrintStatusWidget widget;
+        PrintStatusWidget widget("print_status");
         widget.attach(create_print_card_tree(test_screen()), test_screen());
         settle();
         REQUIRE(PrintStatusWidgetTestAccess::runout_modal_visible(widget));

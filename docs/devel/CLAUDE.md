@@ -25,9 +25,10 @@ All developer documentation lives here. When working on features, look up the re
 | `RELEASE_PROCESS.md` | Release workflow, versioning |
 | `RELEASE_SIGNING.md` | Signed channel manifests: the `release-signing` environment and secrets, what the installer and update checker verify, rollout order |
 | `CHANGELOG_STYLE.md` | How `CHANGELOG.md` entries are written: user-facing voice, hyphen separator, bare `(#N)` links, daily vs milestone shapes. Read before drafting a release's changelog section |
-| `CHANGELOG_1_1_DRAFT.md` | Running 1.1 release notes for `main`; becomes the `## [1.1]` entry at release, then is deleted |
+| `CHANGELOG_1_2_DRAFT.md` | Running 1.2 release notes for `main`; becomes the `## [1.2.0]` entry at release, then is deleted. User-visible changes landing on `main` add an entry here |
 | `CI_CD_GUIDE.md` | CI pipeline, GitHub Actions |
 | `ANDROID_PLAY_STORE.md` | Play Store publishing pipeline, one-time setup, promotion flow |
+| `IOS.md` | The iOS app: simulator build, bundle layout, platform model, signing secrets and the TestFlight job, what it leaves out |
 | `ANDROID_ASSETS.md` | How assets reach the APK and on-device storage. Read before touching `android/app/src/main/assets/` (a Gradle output, not source) |
 
 ## UI & XML
@@ -59,6 +60,7 @@ All developer documentation lives here. When working on features, look up the re
 | `BED_MESH_RENDERING_INTERNALS.md` | Bed mesh 3D rendering internals, the thread-free static mode with its sticky 2D fallback, and `BedMeshState` / `compute_mesh_stats` |
 | `PERFORMANCE.md` | Measured CPU/RAM per board and what wakes the main loop. Read before claiming a CPU or RAM figure or touching timer periods |
 | `GPU_ACCELERATION.md` | Measured GPU vs software rendering per board. Read before proposing rendering-path work |
+| `VT_SWITCHING.md` | Ctrl+Alt+Fn on the DRM backend (#955): the VT_PROCESS protocol, what happens to drawing, input and DRM master, why a DRM board keeps fbcon bound, and the device check |
 | `FILAMENT_PATH_CANVAS.md` | Filament-path canvas: 3-layer model, pathgeo arc-fillet routing, shared tube stroker, RenderCtx phases, topology renderers (linear/hub/parallel/mixed) |
 | `UNIT_ART.md` | Drawn filament units and toolheads: the Python art kit, baked tintable layers, generated tray shapes and lid profiles, the `<unit_art>` widget, adding a unit |
 | `PRE_RENDERED_IMAGES.md` | Pre-rendered image pipeline |
@@ -80,13 +82,13 @@ All developer documentation lives here. When working on features, look up the re
 | `FILAMENT_SLOT_METADATA.md` | The lane record store (Lane Status Surface RFC shape, writer rule, editing gate). Pair with `../specs/filament_slots.md` for the wire format |
 | `MULTI_EXTRUDER_TEMPERATURE.md` | Multi-extruder temperature tracking, ExtruderInfo, dynamic subjects |
 | `TOOL_ABSTRACTION.md` | ToolState singleton, ToolInfo, tool-to-backend mapping, DetectState |
-| `CALIBRATION.md` | The calibration subsystem: step catalog and database tiers, the Calibration screen and its In-config readers, the history store, the guided run (steps, stop, Save all / Discard all), `SaveConfigWatch` and Kalico `RESTART=0`, Kalico PID tolerance, adding a step |
+| `CALIBRATION.md` | The calibration subsystem: step catalog and database tiers, the Calibration screen and its In-config readers, the history store, the guided run (steps, stop, Save all / Discard all), `SaveConfigWatch` and Kalico `RESTART=0`, Kalico PID tolerance, adding a step, the First-Layer Coach (passes, strip markers and `[respond]`, back-off safety, save timing) |
 | `INPUT_SHAPER.md` | Calibration panels, frequency response charts, CSV parser, PID |
-| `PRESSURE_ADVANCE_TUNING.md` | Pressure advance tuning by eye: tower, ramp, band picker, the Moonraker key slicers read |
+| `PRESSURE_ADVANCE_TUNING.md` | Pressure advance tuning by eye: tower, ramp, band picker, the Moonraker key slicers read; the shared banded session and test-print plumbing the First-Layer Coach also uses |
 | `MAX_VOLUMETRIC_FLOW.md` | Max volumetric flow per material and per head: where the limit comes from (user, catalog product, Orca type default, family, hotend cap), the flow formula, how the PA towers pick their speeds |
-| `BELT_TUNER.md` | Pluck-based belt tuner (Chordata's method: tone and twice the tone, background, toolhead taps, ring time). Belt Tension's Pluck mode. **Read its Validation status first: one machine** |
+| `BELT_TUNER.md` | Pluck-based belt tuner (Chordata's method: tone and twice the tone, background, toolhead taps, ring time). Belt Balance's Pluck mode. **Read its Validation status first: one machine** |
 | `MOTOR_RIPPLE_CHECK.md` | Vertical Artifact Check: motor ripple speed sweep, band rule, FlashForge compensation compare, print-start warning, mock stream |
-| `BELT_TENSION.md` | Belt Tension: `TEST_RESONANCES` sweep comparison, the Start gate, the guided tuning loop, mock knobs |
+| `BELT_TENSION.md` | Belt Balance: `TEST_RESONANCES` sweep comparison, the Start gate, the guided tuning loop, mock knobs |
 | `PREPRINT_PREDICTION.md` | ETA prediction engine, phase timing, weighted history |
 | `EXCLUDE_OBJECTS.md` | Object exclusion, per-object thumbnails, slicer setup, the read-only home tile and the map's Mini mode |
 | `PRINT_STATE_MACHINE.md` | Print lifecycle state machine: states, transitions, guards, resource lifecycle |
@@ -156,6 +158,7 @@ All developer documentation lives here. When working on features, look up the re
 | `printer-research/FLASHFORGE_CREATOR5_FIRMWARE.md` | Creator 5 stock firmware RE: decryption, image layout, stock UI features vs HelixScreen |
 | `printer-research/ANYCUBIC_ACE_DRIVER_LANDSCAPE.md` | Every ACE Pro / ACE 2 Klipper driver project: lineage, status surfaces, which backend reads each. Read before touching ACE detection |
 | `printer-research/ANYCUBIC_ACE_KOBRA_S1_LOG_ANALYSIS.md` | Kobra S1 + ACE Pro real-log analysis: the ACEPRO driver on the `klipper-kobra-s1` firmware (`[ace_status]`), command surface, inventory model |
+| `printer-research/BAMBU_LAN_PROTOCOL_RESEARCH.md` | Bambu Lab LAN protocol: MQTT topics and commands, the unsolved remote print start, FTPS, camera, authorization control. Read before any Bambu backend work |
 
 ## Reference
 

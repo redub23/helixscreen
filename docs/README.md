@@ -16,7 +16,7 @@ Welcome to the HelixScreen documentation. Choose your path:
 | [**Troubleshooting**](user/TROUBLESHOOTING.md) | Solutions to common problems |
 | [**FAQ**](user/FAQ.md) | Quick answers to common questions |
 | [**Telemetry**](user/TELEMETRY.md) | What telemetry collects, privacy controls, opt-in/out |
-| [**Feature Guides**](user/guide/) | 39 guides: per-feature (printing, calibration, filament, sensors, camera, the HelixPrint plugin, and more) plus per-platform install guides (K1C, K2, AD5M, AD5X, CC1, Sonic Pad, U1, K-Touch, Linux desktop window) |
+| [**Feature Guides**](user/guide/) | 39 guides: per-feature (printing, calibration, filament, sensors, camera, the HelixPrint plugin, and more) plus per-platform install guides (K1C, K2, AD5M, AD5X, CC1, Sonic Pad, U1, ZR Ultra-S, K-Touch, Linux desktop window) |
 
 ---
 
@@ -84,7 +84,7 @@ Welcome to the HelixScreen documentation. Choose your path:
 | [**Pressure Advance Tuning**](devel/PRESSURE_ADVANCE_TUNING.md) | Tune K by eye on a live test print; Spoolman and Moonraker persistence |
 | [**Max Volumetric Flow**](devel/MAX_VOLUMETRIC_FLOW.md) | Max flow per material and per head; the speeds the pressure advance towers pick from it |
 | [**Vertical Artifact Check**](devel/MOTOR_RIPPLE_CHECK.md) | Motor ripple speed sweep: speeds to avoid, compensation off/on compare, the outer-wall-speed print-start warning, mock knobs |
-| [**Belt Tension**](devel/BELT_TENSION.md) | Resonance-sweep belt path comparison and guided tuning loop: gate, collector, settling laps, provisional verdicts, mock knobs |
+| [**Belt Balance**](devel/BELT_TENSION.md) | Resonance-sweep belt path comparison and guided tuning loop: gate, collector, settling laps, provisional verdicts, mock knobs |
 | [**Preprint Prediction**](devel/PREPRINT_PREDICTION.md) | ETA prediction engine, phase timing, history |
 | [**Exclude Objects**](devel/EXCLUDE_OBJECTS.md) | Object exclusion, thumbnails, slicer setup |
 | [**Print Start Profiles**](devel/PRINT_START_PROFILES.md) | Print start phase detection, developer guide: pipeline, signal sources, evidence kinds, profiles |
@@ -162,7 +162,7 @@ docs/
 │
 ├── user/                     # END-USER DOCUMENTATION
 │   ├── CLAUDE.md             # Style guide for user docs
-│   ├── INSTALL.md            # Installation: router + generic Linux/Pi path
+│   ├── INSTALL.md            # Installation chooser: which guide for which setup
 │   ├── USER_GUIDE.md         # How to use HelixScreen
 │   ├── CONFIGURATION.md      # Settings reference
 │   ├── TROUBLESHOOTING.md    # Common problems

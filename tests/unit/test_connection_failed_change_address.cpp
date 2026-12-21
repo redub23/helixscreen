@@ -29,6 +29,7 @@
 #include "app_globals.h"
 #include "config.h"
 #include "core/update_queue.h"
+#include "discovery_wiring.h"
 #include "host_identity.h"
 #include "i_moonraker_client.h"
 #include "moonraker_error.h"
@@ -65,6 +66,8 @@ class ReconnectCountingClient : public helix::IMoonrakerClient {
         return empty_;
     }
     void set_auto_reconnect(bool) override {}
+    void set_connection_callbacks(helix::SharedCallback<void()>,
+                                  helix::SharedCallback<void()>) override {}
     int send_jsonrpc(const std::string&) override {
         return 0;
     }
@@ -444,9 +447,7 @@ TEST_CASE_METHOD(ConnFailedFixture,
     helix::ConfigTestAccess::active_printer_id(*cfg) = saved_active;
 }
 
-// ============================================================================
 // Re-discovering a printer whose address changed (#1217)
-// ============================================================================
 
 TEST_CASE("find_moved_printer picks the one printer carrying the saved identity",
           "[connection][mdns][rediscover]") {

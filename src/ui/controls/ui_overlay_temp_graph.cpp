@@ -7,6 +7,7 @@
 #include "ui_callback_helpers.h"
 #include "ui_component_keypad.h"
 #include "ui_error_reporting.h"
+#include "ui_heater_row_fit.h"
 #include "ui_nav.h"
 #include "ui_next_tick.h"
 #include "ui_preset_button_fit.h"
@@ -26,6 +27,8 @@
 #include "observe_language.h"
 #include "panel_widget_manager.h"
 #include "preset_materials.h"
+#include "printer_discovery.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "printer_temperature_state.h"
 #include "settings_manager.h"
@@ -48,9 +51,7 @@
 #include <string_view>
 #include <utility>
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * Map overlay Mode to HeaterType for temperature control.
@@ -72,9 +73,7 @@ static bool mode_to_heater_type(TempGraphOverlay::Mode mode, helix::HeaterType& 
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Visibility snapshot (consumed by home graph card "follow" mode)
-// ─────────────────────────────────────────────────────────────────────────────
 
 namespace {
 struct VisibilitySnapshot {
@@ -128,17 +127,13 @@ void set_temp_graph_visibility_snapshot(std::optional<std::vector<std::string>> 
 }
 } // namespace helix::test_access
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Construction / Destruction
-// ─────────────────────────────────────────────────────────────────────────────
 
 TempGraphOverlay::~TempGraphOverlay() {
     controller_.reset();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // OverlayBase interface
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TempGraphOverlay::init_subjects() {
     {
@@ -419,7 +414,7 @@ void TempGraphOverlay::on_deactivating(DeactivateReason) {
     // Clear any pinned caption before the controller (and its graph) are torn
     // down below.
     if (controller_ && controller_->is_valid()) {
-        helix::temp_graph_internal::temp_graph_tooltip_clear(controller_->graph());
+        helix::temp_graph::detail::temp_graph_tooltip_clear(controller_->graph());
     }
 
     language_observer_.reset();
@@ -449,15 +444,16 @@ void TempGraphOverlay::cleanup() {
 
 void TempGraphOverlay::on_ui_destroyed() {
     chip_row_ = nullptr;
+    for (auto& s : series_) {
+        s.chip = nullptr;
+    }
     graph_container_ = nullptr;
     nozzle_strip_ = nullptr;
     bed_strip_ = nullptr;
     chamber_strip_ = nullptr;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Public API
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TempGraphOverlay::open(Mode mode, lv_obj_t* parent_screen,
                             const std::string& nozzle_extruder) {
@@ -486,9 +482,6 @@ bool TempGraphOverlay::embed_in(Mode mode, lv_obj_t* container) {
 }
 
 void TempGraphOverlay::before_show() {
-    // The pairing must survive a navbar panel switch.
-    helix::nav::register_overlay(overlay_root_, this, true);
-
     // Sync the declarative mode subject on every open: the caller may have chosen
     // a different mode than last time. XML bindings (strip visibility via
     // bind_flag_if_not_eq, graph_outer width via temp_graph_full_width
@@ -496,9 +489,7 @@ void TempGraphOverlay::before_show() {
     lv_subject_set_int(&mode_subject_, static_cast<int>(mode_));
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Series discovery
-// ─────────────────────────────────────────────────────────────────────────────
 
 std::string TempGraphOverlay::heater_series_name(const std::string& heater_name) const {
     if (heater_name == "heater_bed") {
@@ -684,9 +675,7 @@ void TempGraphOverlay::publish_visibility_snapshot() const {
     s_visibility_snapshot = VisibilitySnapshot{current_printer_name(), std::move(visible)};
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Chip creation
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TempGraphOverlay::create_chips() {
     if (!chip_row_)
@@ -832,9 +821,7 @@ void TempGraphOverlay::update_chip_style(size_t series_idx) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Control strip
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TempGraphOverlay::configure_control_strip() {
     // DECLARATIVE: strip visibility and graph_outer width are driven from XML
@@ -916,9 +903,7 @@ void TempGraphOverlay::configure_control_strip() {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Preset / Custom callbacks
-// ─────────────────────────────────────────────────────────────────────────────
 
 void TempGraphOverlay::on_temp_graph_preset_clicked(lv_event_t* e) {
     auto* btn = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
@@ -1142,5 +1127,8 @@ void helix::ui::register_heater_row_callbacks() {
     });
     lv_xml_register_event_cb(nullptr, "on_heater_row_chamber", [](lv_event_t* e) {
         open_from_heater_row(e, TempGraphOverlay::Mode::Chamber);
+    });
+    lv_xml_register_event_cb(nullptr, "heater_row_fit", [](lv_event_t* e) {
+        fit_heater_row(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
     });
 }

@@ -148,7 +148,7 @@ Response:
     "symlink_dir": ".helix_print",
     "cleanup_delay": 86400,
     "active_prints": 0,
-    "version": "1.5.2",
+    "version": "1.5.4",
     "convert_3mf": true,
     "start_3mf_on_upload": true,
     "api": 2,
@@ -373,7 +373,8 @@ and the files.
 ### File-fits-printer check (`fit_check_blocks_autostart`)
 
 Holds a slicer's upload-and-print (an upload carrying `print=true`, as OrcaSlicer's
-**Print** button sends) while the file breaks a limit of this printer. Off until the user
+**Print** button sends) while the file breaks a limit of this printer or was sliced for another
+nozzle size than the printer's. Off until the user
 opts in; the screen's switch is Settings > Safety & Alerts.
 
 With the feature on, `helix_fitcheck.py` stores an upload of any extension Moonraker prints
@@ -391,11 +392,11 @@ Moonraker's would. With the analysis queue held the start goes ahead unchecked. 
 or paused right now (`print_stats.state` and `filename`), already in the job queue, or with a
 start already under way in this process is never started or queued again. A check that raises
 starts unchecked. Only uploads carrying `print=true` reach the hook: a client that uploads and then
-sends `SDCARD_PRINT_FILE` itself (OrcaSlicer's Moonraker printer agent) is not held. With no blocking finding the print starts through Moonraker's own rules (started,
+sends `SDCARD_PRINT_FILE` itself (OrcaSlicer's Moonraker printer agent) is not held. With no holding finding the print starts through Moonraker's own rules (started,
 or queued when the printer is busy and `queue_gcode_uploads` is on); with one, nothing starts,
 the file stays uploaded, the upload response says `print_started: false`, and a
 `helix:fit_check_refused` notification (`notify_fit_check_refused` to clients) names the file
-and the blocking findings:
+and the holding findings (every block, and a `nozzle_mismatch`, which keeps its `warn` severity):
 
 ```json
 {"filename": "big_part.gcode",
@@ -418,8 +419,9 @@ The checker compares a file analysis record (`bounds`, `header`, tools) with Kli
 | `nozzle_mismatch` | warn | `tool`, `file`, `printer` | The slicer's nozzle for an extruder differs from that extruder's `nozzle_diameter` by more than 0.005 mm |
 | `printer_model_mismatch` | note | `file`, `printer` | Neither model name contains the other, ignoring case and punctuation. The file's model is the slicer's `printer_model` (Cura: its machine name), never a preset name; the printer's comes from the screen, so the plugin never reports this one |
 
-A block stops a start; a warn asks before one on the screen; a note is only shown. Neither a
-warn nor a note holds a slicer's start. The screen runs the same checker as print-start gates
+A block stops a start; a warn asks before one on the screen; a note is only shown. A slicer's
+start is held for a block and for a `nozzle_mismatch`: the screen answers that warn with Start
+Anyway, and a slicer's start has no one to ask. A flow-type or printer-model finding never holds it. The screen runs the same checker as print-start gates
 (`src/printer/fit_check.cpp`); `tests/fixtures/fit_check/cases.json` holds both to one table.
 
 ### Power-loss recovery (`plr`)
@@ -602,8 +604,9 @@ one analysis record, written in the background after it is uploaded, changed or
 found at startup. Each file is read by a worker process (`helix_analysis.py`
 run as a script under Moonraker's own Python), one at a time, at nice 19 and
 idle I/O priority where `ionice` exists, so the scan never stalls Moonraker.
-While a print runs, analysis continues only on a multi-core host; on a one-core
-host the worker is stopped and the file waits for the print to end. A worker
+While a print runs, analysis continues only on a multi-core host with at least
+256 MB of memory; on any other the worker is stopped and the file waits for the
+print to end. A worker
 that crashes or runs past its timeout (10 minutes plus 60 s per MB) is retried
 once; after that the file reads `failed` until it changes, across Moonraker restarts too
 (the `helix_analysis_failures` namespace keeps the failed version's size and mtime).
@@ -680,8 +683,8 @@ never a guess:
   extrusion as its polygon (`label`), else `none`.
 - `layers.index`: the layer index sidecar below, gcodes-relative.
 - `thumbnail`: set when the analyzer published one because Moonraker's metadata
-  had none: the largest PNG embedded in the file, else a top-down render of the
-  print. It is written where Moonraker keeps thumbnails
+  had none: the largest PNG embedded in the file, else a shaded isometric view
+  of the print, in each tool's color on a transparent background. It is written where Moonraker keeps thumbnails
   (`<dir>/.thumbs/<name>-300x300.png`) and added to the file's metadata, so
   every client shows it.
 
@@ -750,7 +753,7 @@ history had open, or null.
 | `mcu_disconnect` | a shutdown or failed start reports a lost MCU | the message and its class |
 | `klippy_disconnect` / `klippy_ready` | Klippy leaves or reaches ready | |
 | `firmware_restart` | a client sends `FIRMWARE_RESTART` | |
-| `pause` | a print pauses | `detail`: `runout`, `error`, `command` or `unknown` |
+| `pause` | a print pauses | `detail`: `runout`, `error`, `command` or `unknown`; when the firmware reports a cause (`print_stats.exception`, e.g. Snapmaker U1) the entry also carries it raw in `exception`, which the screen words. Absent on other firmware and on older entries |
 | `runout` | a runout sensor loses filament during a job: one defined in the printer's config with `pause_on_runout` on (Klipper's default) or a `runout_gcode` of its own. A filament system's own switches (Happy Hare's gates and tension switch, AFC lanes) are not journaled | `detail`: the sensor's name |
 | `gcode_error` | Klipper prints a `!!` line | the line and its class |
 | `job_end` | history finishes a job | `detail`: history's status |
@@ -1013,6 +1016,25 @@ JSON-RPC: `server.helix.signal_migration`. The last result, kept in Moonraker's 
 
 Paths in `planned`, `edited`, `skipped` and `failed` are relative to the config directory.
 
+### Companion Status
+
+Feature `companion_status` (`helix_companion.py`): HelixScreen posts the print status it shows
+(the PRINT_START phase, progress, ETA, layers) and the plugin rebroadcasts it, since Moonraker
+sends no notification for a database write. For companion displays such as helix-knomi.
+
+```
+POST /server/helix/companion_status
+{"status": {"version": 1, "phase": "HEATING_BED", "phase_progress": 40,
+            "phase_message": "Heating bed", "preprint_remaining_s": 90, "progress": 12,
+            "eta_s": 3600, "layer": null, "layers": null}}
+```
+
+JSON-RPC: `server.helix.companion_status`. A status that is not an object with `version` 1, or
+over 2048 bytes, is refused with 400. A valid one is kept in memory and broadcast as
+`notify_helix_companion_status` with params `[status]` when it differs from the last one
+broadcast. A request with no `status` answers `{"status": <the last copy, null when none or older than 60 s>}`. Keys and
+values: `docs/devel/HELIXPRINT_PLUGIN.md` § Companion Status.
+
 ## Visible symlink directory
 
 A print started through `print_modified` runs `SDCARD_PRINT_FILE` on the link
@@ -1041,7 +1063,9 @@ beside it, so Moonraker's metadata, thumbnails and every client work.
 - **When:** on each upload, copy or overwrite of a `.3mf` (Moonraker's
   `file_manager:filelist_changed`), and once at startup for any `.3mf` not yet
   converted. One conversion runs at a time, off Moonraker's event loop, streaming
-  the inflate (well under 1MB of memory).
+  the inflate (well under 1MB of memory). While a print runs on a single-core host
+  or one with under 256 MB of memory, it takes at most 15% of one core and 4 MB/s,
+  so a large file takes longer to appear.
 - **Name:** `<stem>.gcode` (`<stem>` is the name without `.gcode.3mf`). It is
   written only if that path is free or holds the plugin's own earlier conversion
   of the same source; a file there already identical to the plate (same md5) is

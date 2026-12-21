@@ -2102,9 +2102,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "ACE's REST bridge files on the same lanes as 
     CHECK_FALSE(slot1.firmware->color_rgb.has_value());
 }
 
-// ============================================================================
 // Snapmaker
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "Snapmaker's RFID product line is not a spool name",
                  "[lane][ingest][snapmaker]") {
@@ -2290,9 +2288,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "an override never reaches Snapmaker's vendor-
     CHECK(lane.firmware->material == "PLA");
 }
 
-// ============================================================================
 // Tool changer
-// ============================================================================
 
 TEST_CASE_METHOD(LVGLTestFixture, "a tool changer senses docking and declares nothing",
                  "[lane][ingest][toolchanger]") {
@@ -2613,9 +2609,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "a Snapmaker edit leaves the tag's next readin
     CHECK(*read.firmware->total_weight_g == 1000.0F);
 }
 
-// ---------------------------------------------------------------------------
 // QIDI Box
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(LVGLTestFixture, "Qidi's saved ids resolve into a vendor cache",
                  "[lane][ingest][qidi]") {
@@ -3059,9 +3053,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "what the colordict admits decides the write-b
     CHECK(QidiBoxTestAccess::resolve_color_id(palette_of(widened, {1, 2, 3}), kNearRed) == 3);
 }
 
-// ---------------------------------------------------------------------------
 // Mock
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(LVGLTestFixture, "the mock's simulated population becomes lane readings",
                  "[lane][ingest][mock]") {
@@ -3275,10 +3267,8 @@ TEST_CASE_METHOD(LVGLTestFixture, "a second backend paints its own lane, not bac
 // are live, the other two pin the two states where a missing store is
 // expected and must stay quiet.
 
-// ============================================================================
 // A lane written from outside a backend reaches its cached slot on request
 // (prestonbrown/helixscreen#1653)
-// ============================================================================
 
 namespace {
 
@@ -3460,9 +3450,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "clearing a Snapmaker spool restates the tag's
     }
 }
 
-// ============================================================================
 // Tag readings: what each tag-reading backend keeps of the tag under an edit
-// ============================================================================
 
 using helix::ams::TagField;
 
@@ -3748,23 +3736,20 @@ TEST_CASE_METHOD(LVGLTestFixture, "a Snapmaker tag leaving takes its multi-colou
     CHECK_FALSE(harness->tag_reading(0).has_value());
 }
 
-TEST_CASE_METHOD(LVGLTestFixture, "AFC's colour scan is the lane's tag reading",
-                 "[lane][afc][tag_reading]") {
+TEST_CASE_METHOD(LVGLTestFixture, "AFC's color scan is the lane's measurement, not a tag",
+                 "[lane][afc][tag_reading][td1]") {
     AfcHarness harness(nullptr, nullptr);
     init_afc_lanes(*harness);
     feed_afc_lane(
         *harness, "lane1",
         nlohmann::json{{"color", "#FFFFFF"}, {"material", "PLA"}, {"td1_color", "FF8800"}});
 
-    const auto tag = harness->tag_reading(0);
-    REQUIRE(tag.has_value());
-    CHECK(tag->color_rgb == std::optional<uint32_t>(0xFF8800u));
-    CHECK_FALSE(tag->material.has_value());
-    CHECK_FALSE(harness->tag_provenance(0).from_tag(TagField::Color));
-
-    const auto reset = helix::ams::reset_to_tag(harness->get_slot_info(0), *tag);
-    CHECK(reset.color_rgb == 0xFF8800u);
-    CHECK(reset.material == "PLA");
-
-    CHECK_FALSE(harness->tag_reading(1).has_value());
+    // The scan stays on the slot, where the editor's Measured row offers it.
+    const helix::SlotInfo slot = harness->get_slot_info(0);
+    REQUIRE(slot.has_scan());
+    CHECK(*slot.scanned_color_rgb == 0xFF8800u);
+    // With no tag on the lane there is nothing for the tag badge, Reset to Tag
+    // or a tag-declared Spoolman link to act on.
+    CHECK_FALSE(harness->tag_reading(0).has_value());
+    CHECK_FALSE(harness->tag_provenance(0).any());
 }

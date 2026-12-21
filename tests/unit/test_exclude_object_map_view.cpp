@@ -17,9 +17,7 @@
 
 #include "../catch_amalgamated.hpp"
 
-// ============================================================================
 // Object color palette token tests
-// ============================================================================
 
 TEST_CASE_METHOD(XMLTestFixture, "all 8 object color tokens are registered",
                  "[exclude_map][tokens]") {
@@ -39,18 +37,14 @@ TEST_CASE_METHOD(XMLTestFixture, "all 8 object color tokens are registered",
     }
 }
 
-// ============================================================================
 // Coordinate mapping tests
-// ============================================================================
 
 #include "ui_exclude_object_map_view.h"
 
 using helix::ui::ExcludeObjectMapView;
 using helix::ui::ExcludeTapMode;
 
-// ============================================================================
 // Coordinate mapping tests
-// ============================================================================
 
 TEST_CASE("Coordinate mapping: mm to pixels", "[exclude_map][coords]") {
     SECTION("square bed in square viewport") {
@@ -86,9 +80,7 @@ TEST_CASE("Coordinate mapping: mm to pixels", "[exclude_map][coords]") {
     }
 }
 
-// ============================================================================
 // Bed size fallback: derive bed extents from object bounding boxes
-// ============================================================================
 
 TEST_CASE("Bed size fallback from object extents", "[exclude_map][bed_size]") {
     // When bed dimensions are unknown (0x0), the caller derives them from the
@@ -103,9 +95,7 @@ TEST_CASE("Bed size fallback from object extents", "[exclude_map][bed_size]") {
     REQUIRE(cy < 250.0f);
 }
 
-// ============================================================================
 // CoordMapper edge cases
-// ============================================================================
 
 TEST_CASE("CoordMapper edge cases", "[exclude_map][coords]") {
     SECTION("very narrow bed (portrait)") {
@@ -127,9 +117,7 @@ TEST_CASE("CoordMapper edge cases", "[exclude_map][coords]") {
     }
 }
 
-// ============================================================================
 // create()/destroy() lifecycle — canvas-buffer ordering + deferred deletion
-// ============================================================================
 //
 // Regression for the LVGL event-list-corruption bug: destroy() must NOT call a
 // bare synchronous lv_obj_delete(root_) (it can run inside a UpdateQueue
@@ -168,6 +156,29 @@ void seed_objects(helix::PrinterExcludedObjectsState& st) {
     st.set_defined_objects_with_geometry(objs);
 }
 } // namespace
+
+TEST_CASE_METHOD(XMLTestFixture, "The map's close button shows unless its owner hides it",
+                 "[exclude_map]") {
+    REQUIRE(register_component("components/exclude_object_map"));
+    REQUIRE(register_component("components/exclude_object_rect"));
+    seed_objects(state().excluded_objects_state());
+    const auto bed = helix::bed_dimensions_from_volume(0.0f, 235.0f, 0.0f, 235.0f);
+
+    for (const bool visible : {true, false}) {
+        CAPTURE(visible);
+        ExcludeObjectMapView view;
+        view.set_close_visible(visible);
+        view.create(test_screen(), &state().excluded_objects_state(), bed, {},
+                    ExcludeTapMode::ExcludeOnly, nullptr);
+        REQUIRE(view.is_active());
+        process_lvgl(30);
+        lv_obj_t* close = lv_obj_find_by_name(view.root(), "close_btn");
+        REQUIRE(close != nullptr);
+        CHECK(lv_obj_is_hidden(close) == !visible);
+        view.destroy();
+        process_lvgl(30);
+    }
+}
 
 TEST_CASE_METHOD(XMLTestFixture, "ExcludeObjectMapView create/destroy roundtrip is crash-free",
                  "[exclude_map][lifecycle]") {
@@ -572,9 +583,7 @@ TEST_CASE_METHOD(XMLTestFixture, "Every object rect and its badge fit inside the
     }
 }
 
-// ============================================================================
 // Mini mode and resize
-// ============================================================================
 
 namespace {
 lv_obj_t* make_host(int w, int h) {

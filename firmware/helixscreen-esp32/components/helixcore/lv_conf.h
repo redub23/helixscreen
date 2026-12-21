@@ -56,8 +56,12 @@
  *  - LV_STDLIB_CLIB: C standard library (vsnprintf)
  *  - LV_STDLIB_RTTHREAD: RT-Thread (rt_vsnprintf)
  *  - LV_STDLIB_CUSTOM: Custom (implemented externally)
+ *
+ * CLIB here (desktop: BUILTIN): newlib's vsnprintf is linked into the image
+ * regardless, so LVGL's own 4.8 KB formatter is a second copy of it. No LVGL
+ * or app format string uses the builtin-only %pV.
  */
-#define LV_USE_STDLIB_SPRINTF LV_STDLIB_BUILTIN
+#define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
 
 #if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
 /** Size of the pool `lv_malloc()` allocates from. Needs to be at least 2kB (2048). */
@@ -999,8 +1003,9 @@
  */
 #define LV_TXT_ENC LV_TXT_ENC_UTF8
 
-/** Characters to break (wrap) text on */
-#define LV_TXT_BREAK_CHARS " ,.;:-_)]}"
+/** Characters to break (wrap) text on: spaces and hyphens only, so a number, version,
+ *  time or identifier ("3.00 mm", "v1.2.3", "12:30", "flowguard_max_relief") stays whole */
+#define LV_TXT_BREAK_CHARS " -"
 
 /** If a word is at least this long, will break wherever 'prettiest'.
  *  To disable, set to a value <= 0.

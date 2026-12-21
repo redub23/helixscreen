@@ -27,7 +27,7 @@ HelixScreen supports the Snapmaker U1 toolchanger as an alternative touchscreen 
 
 The U1 is a 4-toolhead color printer. Each head has its own nozzle, extruder, heater, and filament sensor. Tool changes take approximately 5 seconds with no purging required.
 
-The U1 does **not** use the standard [viesturz/klipper-toolchanger](https://github.com/viesturz/klipper-toolchanger) module. Instead, it uses native multi-extruder with custom Klipper extensions. Extruders are named `extruder`, `extruder1`, `extruder2`, `extruder3` with custom state fields (`park_pin`, `active_pin`, `activating_move`, `state`) and the fitted nozzle (`nozzle_diameter`, `nozzle_volume_type`, which the firmware stores outside `printer.cfg` and changes through the `printer.control.nozzle_properties` webhook). HelixScreen has a dedicated `AmsBackendSnapmaker` that tracks tool state, RFID filament data, and supports tool switching via `T0`–`T3` gcodes, and lets each head's nozzle be set from its Toolhead settings section ([FILAMENT_BACKEND_SNAPMAKER_U1.md](../FILAMENT_BACKEND_SNAPMAKER_U1.md#changing-a-heads-nozzle)).
+The U1 does **not** use the standard [viesturz/klipper-toolchanger](https://github.com/viesturz/klipper-toolchanger) module. Instead, it uses native multi-extruder with custom Klipper extensions. Extruders are named `extruder`, `extruder1`, `extruder2`, `extruder3` with custom state fields (`park_pin`, `active_pin`, `activating_move`, `state`), and each extruder also reports the nozzle fitted to it (`nozzle_diameter`, `nozzle_volume_type`), which the firmware keeps outside `printer.cfg` and changes through a webhook. HelixScreen has a dedicated `AmsBackendSnapmaker` that tracks tool state, RFID filament data, and supports tool switching via `T0`–`T3` gcodes. Each head's nozzle size and flow type can be set from Toolhead settings after a swap ([details](../FILAMENT_BACKEND_SNAPMAKER_U1.md#changing-a-heads-nozzle)).
 
 ## Firmware Requirements
 
@@ -78,6 +78,8 @@ To own the display and auto-start at boot, the installer:
    - **PAXX 1.4** → `/etc/init.d/S99fb-http` (`S99screen` was removed); delegate is *helix-instead-of-stock-UI*.
    - **Stock firmware** → `/etc/init.d/S99input-event-daemon`. Stock ships **no display launcher** in `/etc/init.d` (the stock UI is started by a supervisor binary), so there is nothing UI-shaped to hook. `S99input-event-daemon` is the one squashfs-resident, late-running script present on stock; the delegate *preserves* its function (runs the saved `.stock` to keep `input-event-daemon` going) and **then** starts HelixScreen. Because `helixscreen.init start` is idempotent, this same hook is harmless on PAXX (where an earlier launcher already started HelixScreen).
 2. **Disables the stock UI binary itself** with `chmod -x /usr/bin/gui` (launcher-independent belt-and-suspenders so nothing can re-grab the framebuffer/DRM, regardless of which launcher or supervisor starts it). The uninstaller restores the exec bit.
+
+**Every start runs in the root cgroup.** The U1 caps services with cgroup v2 memory limits: stock puts Moonraker, nginx and the camera daemons in `apps`, and PAXX gives each of its services an `ext/<name>` cgroup (`firmware-config` 64M, `fb-http` 48M). A child inherits its parent's cgroup, so a restart run by one of them (PAXX's Remote Screen toggle runs `S99fb-http restart` from `firmware-config`) would put the app, its watchdog and fb-http under that cap, where the cgroup's OOM killer takes the app (prestonbrown/helixscreen#2326). `helixscreen.init start` calls `platform_place_service` first, and the U1 hook moves the init shell to the root cgroup, where boot starts it, logging the cgroup and `memory.max` it left to the launcher log (`assets/config/platform/hooks-snapmaker-u1.sh#platform_place_service`).
 
 Both changes live in the persistent overlay upper and survive reboot via `/oem/.debug`. A **firmware upgrade** re-flashes the rootfs and removes `/oem/.debug`, so HelixScreen must be reinstalled after any firmware update (stock or PAXX).
 
@@ -323,7 +325,7 @@ adjustment is for this head until a Save after the print (`ZOffsetTuneHint::SAVE
 
 `Z_OFFSET_APPLY_PROBE` writes that coil section as `z_offset - homing_origin.z`, and
 here `homing_origin.z` also holds the mounted head's own offset. So the save folds the
-user's adjustment alone (`src/ui/calibration/z_offset_utils.cpp#per_head_fold_gcode`): it sets the
+user's adjustment alone (`src/ui/calibration/z_offset_utils.cpp#adjustment_fold_gcode`): it sets the
 live offset to the pending delta, then applies, in one script, then runs `SAVE_CONFIG`.
 What counts as unsaved is that pending delta, never the live offset
 (`current_save_availability()`). Adjustments on several heads in one print add up.
@@ -415,6 +417,50 @@ Verified against two real slices: a single-color file with `enable_pressure_adva
 | `abort calibration: <reason>` | failed |
 
 K is set through the extruder stepper directly, so no `SET_PRESSURE_ADVANCE` echo reaches the console. HelixScreen drives this from its Pressure Advance screen: its `SNAPMAKER_U1` provider row in `src/printer/pa_calibration.cpp` holds the command and patterns, and `src/printer/pa_calibration.cpp#procedure_for` turns it into a run.
+
+## Motor Vibration Compensation (phase stepping)
+
+Firmware 2.2.0 adds phase stepping: the MCU reshapes each XY motor's current waveform from
+correction tables, which removes the fine vertical lines motor ripple prints into walls
+(klippy/extras/phase_stepping*.py, src/stm32/phase_stepping/ in Snapmaker/u1-klipper). The
+stock screen calls it **Motor Vibration Compensation**.
+
+| Piece | What it is |
+|---|---|
+| `STEPPER_RESONANCE_FACTORY_CALIBRATE` | Native command (no macro). Sets main state 14 (`STEPPER_RESONANCE_CALIBRATE`) and action code 896, homes, mounts T0, sweeps both motors through T0's accelerometer, installs the tables and turns the saved switch on. About 8 minutes; no `SAVE_CONFIG` |
+| `stepper_resonance_calibrate` | Status object: `state` (idle, homing, calibrating, completed, failed), `error`, `auto_enable`, `calibration_valid` |
+| `PHASE_STEPPING_AUTO_ENABLE ENABLE=0/1` | The saved switch; the stock screen's on/off toggle |
+| `PHASE_STEPPING_ENABLE` / `_DISABLE` | Switches it until the next `G28`, which applies the saved switch again |
+
+HelixScreen runs the calibration from **Vertical Artifact Compensation**
+(`src/printer/stepper_resonance_calibration.cpp`, the `phase_stepping_calibrate` row) and
+compares off against on in the Vertical Artifact Check once `calibration_valid` is true
+(`../MOTOR_RIPPLE_CHECK.md`). The firmware lists two accelerometer chips per head
+(`lis2dw`, `sc7a20`), and only `lis2dw` is in HelixScreen's accelerometer table, so the
+check on an `sc7a20` head is unverified.
+
+U1 boards with a GD32H757 main MCU boot `printer_v2.cfg` instead (`/etc/init.d/S60klipper`
+picks by `show-model mcu0`). It has no phase stepping: `[stepper_resonance_tester]` and
+`[stepper_resonance_calibrate]` drive the older resonance damping, and the same native
+`STEPPER_RESONANCE_FACTORY_CALIBRATE` saves its results to its own JSON file. HelixScreen runs
+that command with no `SAVE_CONFIG`, and offers no switch there.
+
+Once a calibration backs it, the Vertical Artifact Compensation tile opens a dialog with
+the saved switch (`printer_motor_compensation_on`) and **Calibrate again**.
+
+## Machine state while idle
+
+`machine_state_manager.main_state` names what the printer is doing outside a print. A
+calibration started from Fluidd or the Snapmaker app sets it with no print job, so
+HelixScreen reads it through `helix::firmware_activity` (`src/printer/firmware_activity.cpp`,
+the U1 row): a banner above every panel names the routine, and the routines the firmware
+runs by itself and always ends (input shaper, firmware update, motor compensation) also
+hold `machine_motion_blocked`. Bed leveling and flow calibration show the banner and hold
+nothing: the firmware leaves BED_LEVELING (from `BED_MESH_CALIBRATE_PREPARE`) and
+FLOW_CALIBRATION only when a screen sends `EXIT_TO_IDLE`, so a hold there could stick.
+The offset, screws, park point and homing calibrations are stepped through by a screen,
+so they show the banner and hold nothing. PRINTING, the
+filament states (9-11) and ABNORMAL are shown by the print, filament and fault screens.
 
 ## Error codes
 
@@ -714,7 +760,7 @@ These are resolution-specific issues, not Snapmaker-specific. Any 480x320 device
 - **480x320 UI needs work** -- Multiple panels have layout issues at this resolution (see above).
 - **SSH access required** -- deployment needs SSH. Stock firmware (1.2+) provides it via the **Root access** option / debug mode; the community [Extended Firmware](https://github.com/paxx12-snapmaker-u1/SnapmakerU1-Extended-Firmware) enables it by default. Either works — PAXX is **not** required. (Stock boot-time autostart is newly added and pending verification on stock hardware; see [Firmware Requirements](#firmware-requirements).)
 - **Auto-start requires `/oem/.debug`** -- The overlay filesystem is wiped on boot unless `/oem/.debug` exists. This flag must be created once during installation to persist the boot-launcher hook (see [How HelixScreen takes over the display](#how-helixscreen-takes-over-the-display)).
-- **WiFi management** -- Stopping `unisrv` (stock UI) does not affect WiFi — the U1 uses standard `wpa_supplicant` managed by the OS. HelixScreen has its own WiFi manager with `wpa_supplicant` support.
+- **WiFi management** -- Stopping `gui` (the stock UI) does not affect WiFi — the U1 uses standard `wpa_supplicant` managed by the OS. HelixScreen has its own WiFi manager with `wpa_supplicant` support.
 - **Remote screen ("gui" webcam)** -- Wired up via the U1 platform hook (`assets/config/platform/hooks-snapmaker-u1.sh`): `start_remote_screen` launches the firmware's `fb-http` tool on every HelixScreen start (so it survives the overlay boot-glob trap for free — the hook already runs on every boot), gated on the PAXX `web remote_screen` toggle. **The working path is fbdev + the in-app fb0 mailbox mirror.** Every shipping `fb-http` (on-device build, mainline `paxx12/screen-apps`, and the exact commit the Extended-Firmware submodule pins) reads `/dev/fb0` and exposes only `--port/--bind/--fb/--touch/--html-dir`; **no `fb-http` with a DRM backend exists in any public/shipping source** (verified 2026-07-09). HelixScreen renders into its own DRM dumb buffer and never touches `/dev/fb0`, so on its own the fbdev daemon would serve a stale frame — the hook therefore exports `HELIX_REMOTE_SCREEN_FB0=/dev/fb0` on the fbdev path, and HelixScreen mirrors each rendered frame into `/dev/fb0` (`RemoteScreenManager`/`Fb0MailboxSink`, tapped from the flush hook), so `fb-http`'s snapshot is the live UI. Hardware-verified 2026-07-09: fb0 is decoupled from the DRM scanout (writing to it does not disturb the panel), BGRA maps straight through (plain memcpy), and the served snapshot matched what was written. The hook still **probes** the tool (`_remote_screen_backend_args`) and would prefer a `--backend drm` capture path *if* a DRM-capable `fb-http` ever ships (no mirror needed then) — but that is dormant/forward-looking today. nginx `/screen/` route (`/etc/nginx/fluidd.d/remote-screen.conf`) and the `[webcam gui]` Moonraker slot are provided by the firmware — but the `[webcam gui]` section ships **commented out** in `extended/moonraker/04_remote_screen.cfg`. Setting `web remote_screen` in `extended2.cfg` alone only gates fb-http startup; the firmware-config web UI toggle (/usr/local/share/firmware-config/functions/12_settings_remote_screen.yaml) is what uncomments `[webcam gui]`, sets `enabled: true`, and restarts `S99fb-http` (= HelixScreen, via the hijacked delegate) plus Moonraker. Enabling by hand requires replicating all of that (`extended-config.py add/uncomment/update` + both restarts).
 - **Two benign Moonraker warnings on buildroot** -- After install, Mainsail/Fluidd surface *"Unable to find DBus PolKit Interface"* (Moonraker's always-loaded `machine` component on a no-PolKit OS) and *"Unable to initialize System Update Provider for distribution: buildroot"* (Moonraker's `update_manager` initializes a system/OS package provider by default, which can't detect apt/PackageKit on buildroot). The PolKit one is not ours — it's inherent to Moonraker on buildroot and re-surfaces because our installer restarts Moonraker. The system-update one appears whenever Moonraker loads the `update_manager` component without `enable_system_updates: False`. Stock U1 Moonraker loads no `update_manager` at all (`/machine/update/status` returns 404), so nothing triggers it until the installer runs. The U1's Moonraker still ships the old zip updater module (no `asset_name` support, #993), so `configure_moonraker_updates` never writes `[update_manager helixscreen]` there: it removes a stale one if present, then `disable_system_updates_on_buildroot` adds a bare `[update_manager]` with `enable_system_updates: False` (stock: creates the section; where one exists, merges the key into it; a PAXX rig ends up with exactly that and no helixscreen section). In-app updates are HelixScreen's own updater. Both are harmless. Same condition applies to K1/K2 (also buildroot).
 

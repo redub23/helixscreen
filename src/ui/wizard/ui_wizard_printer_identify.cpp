@@ -49,24 +49,18 @@ constexpr int kViewCandidates = 3; // the printers a tied detection could not se
 constexpr int kNoSelection = -1;   // printer_type_selected when nothing is picked
 } // namespace
 
-// ============================================================================
 // External Subject (defined in ui_wizard.cpp)
-// ============================================================================
 
 // Controls wizard Next button globally - shared across wizard steps
 extern helix::Subject connection_test_passed;
 
-// ============================================================================
 // Global Instance
-// ============================================================================
 
 WizardPrinterIdentifyStep* get_wizard_printer_identify_step() {
     return &helix::lazy_global<WizardPrinterIdentifyStep>("WizardPrinterIdentifyStep");
 }
 
-// ============================================================================
 // Constructor / Destructor
-// ============================================================================
 
 WizardPrinterIdentifyStep::WizardPrinterIdentifyStep() {
     std::memset(printer_name_buffer_, 0, sizeof(printer_name_buffer_));
@@ -80,16 +74,18 @@ WizardPrinterIdentifyStep::~WizardPrinterIdentifyStep() {
     // NOTE: Do NOT log here - spdlog may be destroyed first
     screen_root_ = nullptr;
     printer_preview_image_ = nullptr;
-    // list_cache_container_ / tile_cache_container_ are parented to
-    // lv_layer_sys() — lv_deinit() handles them
+    // The cache containers hang off lv_layer_sys(), which no teardown deletes.
+    // destroy_all() runs this destructor in its no-delete window, so hand them
+    // to its caller: a printer switch frees them, and on exit lv_deinit() does.
+    if (!StaticPanelRegistry::is_destroyed()) {
+        StaticPanelRegistry::instance().record_orphaned_widget(list_cache_container_);
+        StaticPanelRegistry::instance().record_orphaned_widget(tile_cache_container_);
+    }
     list_cache_container_ = nullptr;
     tile_cache_container_ = nullptr;
 }
 
-// ============================================================================
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
 int WizardPrinterIdentifyStep::find_printer_type_index(const std::string& printer_name) {
     // NOTE: This static method uses the unfiltered list. For kinematics-filtered
@@ -156,19 +152,12 @@ static PrinterDetectionHint detect_printer_type(const std::string& kinematics,
     return hint;
 }
 
-// ============================================================================
 // Subject Initialization
-// ============================================================================
 
 void WizardPrinterIdentifyStep::forget_subjects() {
     subjects_initialized_ = false;
     // The next init_subjects() seeds them again; drop their observers first.
-    for (helix::Subject* subject :
-         {std::addressof(printer_name_), std::addressof(printer_type_selected_),
-          std::addressof(printer_detection_status_), std::addressof(printer_view_),
-          std::addressof(vendor_title_), std::addressof(match_count_)}) {
-        subject->reset();
-    }
+    subjects_.deinit_all();
 }
 
 void WizardPrinterIdentifyStep::init_subjects() {
@@ -265,8 +254,8 @@ void WizardPrinterIdentifyStep::init_subjects() {
     strncpy(printer_name_buffer_, default_name.c_str(), sizeof(printer_name_buffer_) - 1);
     printer_name_buffer_[sizeof(printer_name_buffer_) - 1] = '\0';
 
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(printer_name_, printer_name_buffer_, printer_name_buffer_,
-                                        "printer_name");
+    UI_MANAGED_SUBJECT_STRING(printer_name_, printer_name_buffer_, printer_name_buffer_,
+                              "printer_name", subjects_);
 
     // Always run auto-detection (even when config has a saved type, e.g. re-running wizard)
     PrinterDetectionHint hint = detect_printer_type(detected_kinematics_, saved_type);
@@ -293,14 +282,15 @@ void WizardPrinterIdentifyStep::init_subjects() {
         spdlog::debug("[{}] Auto-detection: no match", get_name());
     }
 
-    UI_SUBJECT_INIT_AND_REGISTER_INT(printer_type_selected_, default_type, "printer_type_selected");
+    UI_MANAGED_SUBJECT_INT(printer_type_selected_, default_type, "printer_type_selected",
+                           subjects_);
 
     // Selector view state: starts at the vendor tile grid; create() re-targets
     // it to the selected machine's bucket when a real machine is selected.
-    UI_SUBJECT_INIT_AND_REGISTER_INT(printer_view_, kViewTiles, "wizard_printer_view");
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(vendor_title_, vendor_title_buffer_, "",
-                                        "wizard_printer_vendor_title");
-    UI_SUBJECT_INIT_AND_REGISTER_INT(match_count_, 1, "wizard_printer_match_count");
+    UI_MANAGED_SUBJECT_INT(printer_view_, kViewTiles, "wizard_printer_view", subjects_);
+    UI_MANAGED_SUBJECT_STRING(vendor_title_, vendor_title_buffer_, "",
+                              "wizard_printer_vendor_title", subjects_);
+    UI_MANAGED_SUBJECT_INT(match_count_, 1, "wizard_printer_match_count", subjects_);
 
     const char* status_msg;
     if (hint.ambiguous) {
@@ -319,8 +309,8 @@ void WizardPrinterIdentifyStep::init_subjects() {
         status_msg = "No printer detected - please confirm type";
     }
 
-    UI_SUBJECT_INIT_AND_REGISTER_STRING(printer_detection_status_, printer_detection_status_buffer_,
-                                        status_msg, "printer_detection_status");
+    UI_MANAGED_SUBJECT_STRING(printer_detection_status_, printer_detection_status_buffer_,
+                              status_msg, "printer_detection_status", subjects_);
 
     name_valid_ = (default_name.length() > 0);
     update_validation();
@@ -330,9 +320,7 @@ void WizardPrinterIdentifyStep::init_subjects() {
                   printer_identify_validated_ ? "valid" : "invalid");
 }
 
-// ============================================================================
 // Static Trampolines for LVGL Callbacks
-// ============================================================================
 
 void WizardPrinterIdentifyStep::on_printer_name_changed_static(lv_event_t* e) {
     WizardPrinterIdentifyStep* self = get_wizard_printer_identify_step();
@@ -341,9 +329,7 @@ void WizardPrinterIdentifyStep::on_printer_name_changed_static(lv_event_t* e) {
     }
 }
 
-// ============================================================================
 // Event Handler Implementations
-// ============================================================================
 
 void WizardPrinterIdentifyStep::handle_printer_name_changed(lv_event_t* event) {
     LVGL_SAFE_EVENT_CB_BEGIN("[Wizard Printer] handle_printer_name_changed");
@@ -389,9 +375,7 @@ void WizardPrinterIdentifyStep::handle_printer_name_changed(lv_event_t* event) {
     LVGL_SAFE_EVENT_CB_END();
 }
 
-// ============================================================================
 // Callback Registration
-// ============================================================================
 
 void WizardPrinterIdentifyStep::register_callbacks() {
     spdlog::debug("[{}] Registering event callbacks", get_name());
@@ -408,9 +392,7 @@ void WizardPrinterIdentifyStep::register_callbacks() {
     spdlog::debug("[{}] Event callbacks registered", get_name());
 }
 
-// ============================================================================
 // Screen Creation
-// ============================================================================
 
 lv_obj_t* WizardPrinterIdentifyStep::create(lv_obj_t* parent) {
     spdlog::debug("[{}] Creating printer identification screen", get_name());
@@ -504,9 +486,7 @@ lv_obj_t* WizardPrinterIdentifyStep::create(lv_obj_t* parent) {
     return screen_root_;
 }
 
-// ============================================================================
 // Cleanup
-// ============================================================================
 
 void WizardPrinterIdentifyStep::cleanup() {
     spdlog::debug("[{}] Cleaning up printer identification screen", get_name());
@@ -634,9 +614,7 @@ void WizardPrinterIdentifyStep::cleanup() {
     spdlog::debug("[{}] Cleanup complete", get_name());
 }
 
-// ============================================================================
 // Validation
-// ============================================================================
 
 bool WizardPrinterIdentifyStep::is_validated() const {
     return printer_identify_validated_;
@@ -648,9 +626,7 @@ void WizardPrinterIdentifyStep::update_validation() {
     lv_subject_set_int(&connection_test_passed, printer_identify_validated_ ? 1 : 0);
 }
 
-// ============================================================================
 // Printer Type List Helpers
-// ============================================================================
 
 void WizardPrinterIdentifyStep::populate_printer_type_list() {
     if (!printer_type_list_) {
@@ -679,9 +655,7 @@ void WizardPrinterIdentifyStep::populate_printer_type_list() {
     }
 }
 
-// ============================================================================
 // Vendor Drill-In + Search
-// ============================================================================
 
 void WizardPrinterIdentifyStep::build_selector_entries() {
     const auto& list = PrinterDetector::get_list_entries(detected_kinematics_);

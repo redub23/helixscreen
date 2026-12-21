@@ -48,8 +48,10 @@
 #include "moonraker_client_mock.h"
 #include "panel_widget_manager.h"
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "runtime_config.h"
+#include "src/ui/panel_widgets/print_status_model.h"
 
 #include <chrono>
 #include <memory>
@@ -354,7 +356,7 @@ class IdleRunoutGraceFixture : public LVGLTestFixture {
   public:
     IdleRunoutGraceFixture() : mock_client(MoonrakerClientMock::PrinterType::VORON_24) {
         helix::PanelWidgetManager::instance().init_widget_subjects();
-        PrintStatusWidget::init_static_subjects();
+        helix::print_status_model_init_subjects();
 
         mock_client.connect("ws://mock/websocket", []() {}, []() {});
         api = std::make_unique<MoonrakerAPI>(mock_client, state);
@@ -370,8 +372,9 @@ class IdleRunoutGraceFixture : public LVGLTestFixture {
         fsm.set_master_enabled(true);
         discover_filament_sensors(fsm, {SENSOR});
         fsm.set_role(SENSOR, static_cast<uint8_t>(FilamentSensorRole::RUNOUT));
-        // Baseline present, then empty — the state a runout leaves behind.
-        fsm.update_from_status(sensor_status(true));
+        // Empty with no earlier filament reading: an empty sensor that was
+        // reported loaded first is a hand-pull, which the idle check settles
+        // before it reaches the grace.
         fsm.update_from_status(sensor_status(false));
         PostUnloadGraceTestAccess::clear_startup_grace(fsm);
         helix::ui::UpdateQueue::instance().drain();
@@ -420,12 +423,27 @@ TEST_CASE_METHOD(IdleRunoutGraceFixture, "Idle runout check takes the grace when
     AmsStateTestAccess::arm_post_unload_runout_grace(ams);
     set_print_state(PrintJobState::STANDBY);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     PrintStatusWidgetTestAccess::check_idle_runout(widget);
 
     // The grace did its job: no modal, and it is spent.
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
     CHECK_FALSE(ams.consume_post_unload_runout_grace());
+}
+
+TEST_CASE_METHOD(IdleRunoutGraceFixture,
+                 "An unload's grace covers every Print Status copy on the home screen",
+                 "[runout][grace][print_status_widget]") {
+    AmsStateTestAccess::arm_post_unload_runout_grace(AmsState::instance());
+    set_print_state(PrintJobState::STANDBY);
+
+    PrintStatusWidget first("print_status");
+    PrintStatusWidget second("print_status_2");
+    PrintStatusWidgetTestAccess::check_idle_runout(first);
+    PrintStatusWidgetTestAccess::check_idle_runout(second);
+
+    CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(first));
+    CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(second));
 }
 
 TEST_CASE_METHOD(IdleRunoutGraceFixture, "A runout during an active print does not burn the grace",
@@ -439,7 +457,7 @@ TEST_CASE_METHOD(IdleRunoutGraceFixture, "A runout during an active print does n
     // once the job is over — pops the modal unsuppressed.
     set_print_state(PrintJobState::PRINTING);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     PrintStatusWidgetTestAccess::check_idle_runout(widget);
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
 
@@ -474,7 +492,7 @@ TEST_CASE_METHOD(IdleRunoutGraceFixture,
     REQUIRE(ps.print_state().get_print_job_state() == PrintJobState::STANDBY);
     REQUIRE(ps.print_state().get_print_lifecycle() == PrintState::Preparing);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     PrintStatusWidgetTestAccess::check_idle_runout(widget);
 
     CHECK_FALSE(PrintStatusWidgetTestAccess::runout_modal_shown(widget));
@@ -488,7 +506,7 @@ TEST_CASE_METHOD(IdleRunoutGraceFixture, "An already-shown modal does not burn t
     AmsStateTestAccess::arm_post_unload_runout_grace(ams);
     set_print_state(PrintJobState::STANDBY);
 
-    PrintStatusWidget widget;
+    PrintStatusWidget widget("print_status");
     // The dialog is already on screen; this call has nothing to do. Spending the
     // one-shot here would leave the next deliberate unload unprotected.
     PrintStatusWidgetTestAccess::set_runout_modal_shown(widget, true);

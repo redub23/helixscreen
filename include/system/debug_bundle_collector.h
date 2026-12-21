@@ -305,12 +305,27 @@ class DebugBundleCollector {
     static std::string last_klippy_log_stamp(const std::string& log);
 
     /// The latest time Klippy is known to have connected, 0 when none: the last
-    /// "Klippy Connection Established" in @p moonraker_log (local time, read
-    /// only when @p moonraker_clock_is_local) and the last klippy_ready in
-    /// @p journal. @p from names which one won.
+    /// "Klippy Connection Established" in @p moonraker_log, its stamp read in
+    /// the zone of the POSIX rule @p moonraker_posix_tz (nullptr: unknown, so
+    /// skipped), and the last klippy_ready in @p journal. @p from names which
+    /// one won.
+    /// A moonraker.log time later than @p not_after (when set) cannot have
+    /// happened, its zone is wrong, and it is discarded.
     static std::time_t last_klippy_connection(const std::string& moonraker_log,
                                               const std::vector<JournalEntry>& journal,
-                                              bool moonraker_clock_is_local, std::string* from);
+                                              const char* moonraker_posix_tz, std::string* from,
+                                              std::time_t not_after = 0);
+
+    /// last_klippy_connection() as a bundle taken at @p bundle_time reads it: a
+    /// Moonraker on this host stamps in the host's zone
+    /// (timezone_env::host_log_posix_tz over @p localtime_path); a remote one's
+    /// zone is unknown. A connection after the bundle (beyond kLogStaleSlackS)
+    /// is discarded.
+    static std::time_t klippy_connected_for_bundle(const std::string& moonraker_log,
+                                                   const std::vector<JournalEntry>& journal,
+                                                   bool moonraker_same_host,
+                                                   std::time_t bundle_time, std::string* from,
+                                                   const char* localtime_path = "/etc/localtime");
 
     /// The `klipper_log_meta` section. `stale` is true when the log was last
     /// written more than kLogStaleSlackS before Klippy's latest connection (a
@@ -387,9 +402,21 @@ class DebugBundleCollector {
     /// Read crash_report.txt from config_dir (persists after crash.txt consumed)
     static std::string collect_crash_report_txt(const std::string& config_dir);
 
-    /// Read the newest raw crash record: crash.txt in config_dir, then in the
-    /// other config roots, then the rotated crash_1.txt to crash_3.txt
+    /// The newest crash record (find_crash_txt()), sanitized
     static std::string collect_crash_txt(const std::string& config_dir);
+
+    /// collect_crash_txt()'s record before sanitizing: in the first config root holding
+    /// one (@p config_dir first), the newest by rotation order: crash.txt, then
+    /// crash_1.txt to crash_3.txt.
+    static std::string find_crash_txt(const std::string& config_dir);
+
+    /// Take the watchdog's copy of the kernel OOM report (its `kill_oom_report:`
+    /// lines) out of @p crash_txt and return it, one kernel log line each. The
+    /// bundle carries it as `kill_oom_report`, which outlives a reboot's kernel log.
+    static std::vector<std::string> take_kill_oom_report(std::string& crash_txt);
+
+    /// The `timestamp:` epoch of a raw crash record; -1 when it has none.
+    static long long crash_record_epoch(const std::string& crash_txt);
 
     /// Get double-hashed device ID from telemetry_device.json (for R2 cross-ref)
     static std::string collect_device_id(const std::string& device_file);
@@ -579,8 +606,8 @@ class DebugBundleCollector {
     /// Distinct from the config dump Klipper writes into klippy.log, which
     /// strip_klipper_config_dumps() deliberately removes: that dump is pure
     /// unique shapes, so it survived shape-collapse and spent the whole log
-    /// line budget on config (84/63/58% of klipper_log on AD5X bundles
-    /// 4QA7SZAM / LYGVE39Y / XSNN7PX5, commit ce4f21914). Fetching the files
+    /// line budget on config (over half of klipper_log on AD5X bundles).
+    /// Fetching the files
     /// into their own field gives back the content without putting it back in
     /// competition with the incident window, and beats the log dump anyway -
     /// the log copy arrives head-truncated when the fetch slices through it.

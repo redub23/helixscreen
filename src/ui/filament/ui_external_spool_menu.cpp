@@ -3,6 +3,7 @@
 
 #include "ui_external_spool_menu.h"
 
+#include "ui_ams_detail.h"
 #include "ui_ams_edit_overlay.h"
 #include "ui_ams_sidebar.h"
 #include "ui_error_reporting.h"
@@ -14,6 +15,7 @@
 #include "filament_op_execute.h"
 #include "filament_op_slot_resolver.h"
 #include "lvgl.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "spoolman_types.h"
 
@@ -54,7 +56,6 @@ void open_external_spool_editor(lv_obj_t* parent_screen, bool open_on_picker) {
         [](const AmsEditOverlay::EditResult& result) {
             if (result.saved) {
                 helix::AmsState::instance().commit_external_spool_edit(result.slot_info);
-                NOTIFY_INFO(lv_tr("External spool updated"));
             }
         },
         open_on_picker);
@@ -139,16 +140,9 @@ void show_external_spool_menu(lv_obj_t* parent_screen, lv_obj_t* anchor_widget,
             // The gate was decided when the menu opened; a print or an AMS op
             // can start while it sits there. execute_filament_purge() has no
             // guard of its own, so re-ask before extruding.
-            AmsBackend* backend = helix::AmsState::instance().get_backend();
-            AmsSystemInfo info;
-            if (backend) {
-                info = backend->get_system_info();
-            }
-            const OpButtonState state = build_external_spool_gating_state(
-                read_unload_target_loaded(backend, info, kExternalSpoolSlot),
-                backend && info.is_busy(), get_printer_state().print_state().get_print_lifecycle(),
-                backend && backend->filament_ops_self_home());
-            if (compute_op_button_gating(state).purge_disabled) {
+            if (read_external_spool_gating(helix::AmsState::instance().get_backend(),
+                                           get_printer_state().print_state().get_print_lifecycle())
+                    .purge_disabled) {
                 NOTIFY_WARNING(lv_tr("Wait for the current filament operation to finish"));
                 break;
             }
@@ -186,8 +180,7 @@ void show_external_spool_menu(lv_obj_t* parent_screen, lv_obj_t* anchor_widget,
         }
 
         case AmsContextMenu::MenuAction::CLEAR_SPOOL:
-            helix::AmsState::instance().commit_external_spool_edit(SlotInfo{});
-            NOTIFY_INFO(lv_tr("External spool cleared"));
+            (void)helix::ui::clear_slot_spool(helix::ui::kExternalSpoolSlot);
             break;
 
         case AmsContextMenu::MenuAction::CANCELLED:

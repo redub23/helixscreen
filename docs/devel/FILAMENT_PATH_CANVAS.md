@@ -265,6 +265,22 @@ walls. Detail lanes use `ThemeCache::tube_gauge` (`line_width_active + 2`).
 - Opaque passes round-join every segment and chord; translucent passes use
   butt caps at interior joints (no double-blending). First/last caps are round.
 
+### Multi-color filament
+
+A lane whose spool holds 2+ colors in a mode of `gradient` or `coaxial` (`SlotInfo::multi_color_hexes`,
+`::color_mode`) paints them inside its bore. `ui_filament_path_canvas_set_slot_ink()` hands the canvas
+a `FilamentInk` (`include/filament_ink.h`); `attach_lane_inks()` puts it on route *i* (lane *i*) and
+`stroke_layer()` paints the bore in the ink's first color, then `paint_filament_ink()` over it.
+Coaxial colors sit side by side across the strand and turn once every 60 px of route length
+(`ink_coaxial_rgb()`); a pixel that straddles two bands blends them by how much of each it covers,
+so the twist is antialiased. A gradient fades to the next color every 60 px. The period scales with
+the tube gauge (60 px at gauge 6). Walls, halo, bands and the empty and error states are untouched; a
+solid lane paints as before. The ink is cut into short pieces: about 30 line draws per 200 px of gradient tube and about
+150 per 200 px of coaxial tube at gauge 6 (a bend roughly doubles the coaxial count), so it
+lives in the cached tube layer and never in a per-frame draw. The detail canvas only: the
+overview canvas (`ui_system_path_canvas.cpp`) keeps one color per unit. `HELIX_MOCK_AMS_STATE=multicolor`
+shows it; `tests/unit/test_filament_ink.cpp` (`[filament-ink]`).
+
 ### Public interface
 
 ```cpp
@@ -388,7 +404,9 @@ its top edge sloping under them, and the room under it for the bypass merge and 
 band) holds for its sheared corners. A lone lane, with no box drawn, drops to the bus's
 row, runs along it to the trunk and down, filleted at each corner. A ratio layout lowers its hub to
 there, and a canvas too short for it asks `linear_hub_required_height()` for more
-(`hub_bus_fits()`). A hub on the head keeps `build_merge_bus()`. With the bypass hidden,
+(`hub_bus_fits()`). A hub on the head keeps `build_merge_bus()`, and its bypass is a direct feed
+into the head: it merges midway down the short stub between that hub and the toolhead band, and
+owns the stub while engaged (`place_head()`). With the bypass hidden,
 the hub and buffer stack above the toolhead glyph (`glyph_top` is
 `toolhead_top_y()`), and the toolhead band sits in the gap above the glyph.
 
@@ -479,6 +497,20 @@ which lanes show one (none for an empty lane) are the unit view's: FILAMENT_MANA
   `LANE`, so filament only the entry sensor sees fills the tube to that band. `band_state()`: Error on the active
   route at the error segment, Active once triggered on the active route, Loaded
   (the lane's own filament color) once triggered off it, else Empty.
+- **Path sensors.** A backend with `IPathSensors` (`include/ams_path_sensors.h`) publishes every
+  sensor on the filament path with its live reading. `AmsState::sync_path_sensors()` judges the
+  active lane's route (`classify_path_truth()`): the tip is never drawn past the first sensor
+  downstream of the furthest triggered one that reads empty, nor short of a triggered one, and a
+  sensor whose reading contradicts the backend's own expectation is a conflict once it outlasts
+  the settle (2 s idle, 15 s during an operation; the clock restarts whenever the conflict's
+  sensor or kind changes). The detail view hands the verdict to the canvas
+  (`helix::ui::filament_path_canvas_set_sensor_marks()`, `path_sensor_marks()`), and
+  `marked_band_state()` refines `band_state()` per band: an error stays, then Conflict (the
+  warning color, with a "!" beside it whose tap target is `HitRects::sensor_mark`), Homing (the
+  accent, ringed in DRAW_POST by `draw_glow_rings()` at the error pulse's opacity, from
+  `HitRects::pulse_marks`, so the cached canvas never repaints for it), Disabled (most of the
+  way to the background). The extruder entry and toolhead sensors share the toolhead band; the
+  downstream one speaks for it.
 - **Paint.** `coalesce()` joins adjacent painted segments with equal styles into
   one stroke, so a run has caps only at its ends. `paint_tubes()` strokes halo
   (Active strokes only, dropped by `reduced_effects()`), then every wall, then
@@ -619,6 +651,11 @@ transition, error pulse, heat pulse, flow, output-X slide). Each ticks
 (`render_animation_overlay()`) reads `AnimState` and paints on top of the cached
 canvas:
 
+- **Pulse rings**: the error pulse rings each band recorded in `HitRects::pulse_marks` by
+  `paint_sensor_marks()`: an error's band in the error color, a homing move's target in the
+  accent (`draw_glow_rings()`). The tubes and bands themselves stay in the cached canvas at
+  their static colors; a pulse that recolored them would freeze at whatever shade the last
+  repaint caught.
 - **Flow chevrons**: `chevrons_along()` (`filament_path_geometry.h`) placing
   chevrons along the cached `path_cache`, sized from the tube gauge, pointing
   the way the filament travels, at an animated phase. They run during a
@@ -649,7 +686,9 @@ canvas:
   with filament drawn from the fill's end to the tip: a load heads for the next
   sensor; an unload retreats from it (the sensor that just cleared) toward the
   fill's end. `tip_progress()` places it: a backend's measured bowden
-  position where there is one, else 90% of the run in the expected time (AFC:
+  position where there is one (`ams_detail_bowden_fill()`: the share of the bowden holding
+  filament, either way; AmsState's `path_bowden_progress` redraws the path as it moves
+  within one segment), else 90% of the run in the expected time (AFC:
   `afc_bowden_length` / `long_moves_speed`, `AmsSystemInfo::bowden_move_ms`;
   otherwise `kTipRunGenericMs`) and a creep after, never past
   `kTipMaxFraction`, so it never reaches a sensor before that sensor reads. A
@@ -722,10 +761,7 @@ each label in its own slot over its spool and no wider. Every spool takes a tap 
 drawn, and a back lane's tube where it passes the front row takes its own lane's: the front
 slots give up their edges beside their spools, and each back slot takes the strip under it
 (`AmsSlotHitBand::tube_drop`, `helix::ui::ams_slot_takes_tap()`), as a tube tap on the canvas
-below does. The linked-lanes bracket over the row drops each lane's tick to its own slot's
-top, a front lane's between two back spools (`anchor_loose_lanes()`,
-`helix::ui::endless_spool_arrows_set_lane_anchors()`), measured from the row so the ticks follow
-it as the panel lays it out and scrolls.
+below does.
 
 The canvas reads each lane's spool where the grid stands it: `ams_detail_sync_lane_entry()`
 measures every spool's flange, the lanes enter at the lowest, and each back lane's
@@ -754,9 +790,14 @@ canvas (the head row's columns, its share of the width for the head size, the by
 it inside the whole row instead, and the lanes, read live from their slots, keep their heads
 under them. The buffer covers the canvas alone, so scrolling costs no memory: each panel
 (`AmsPanel`, the overview's unit view) repaints the canvas on the row's `LV_EVENT_SCROLL`
-and moves the bypass spool and the endless-spool arrows with it.
+and moves the bypass spool with it.
 
 A drawn unit's row (a tray or the unit's own drawing) still fits its lanes to the width.
+The bypass card stands beside the drawing where it fits, else below it across the merge line,
+else lower still at token size: just under the drawing's foot beside the head, its labels at
+its left under the tube (`BypassSpoolSpot::labels_beside`). A spot is taken only with a
+clearance check; the home spot, which has none, is the last resort
+(`src/ui/filament/ui_bypass_spool_widget.cpp#bypass_spool_spot_below`).
 
 ---
 

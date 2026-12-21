@@ -31,6 +31,7 @@
 #include "app_globals.h"
 #include "lvgl/src/misc/lv_area_private.h" // lv_area_intersect
 #include "mock/moonraker_client_mock_impl.h"
+#include "printer_motion_state.h"
 #include "theme_manager.h"
 
 #include <spdlog/sinks/ringbuffer_sink.h>
@@ -57,9 +58,7 @@ using namespace helix::calibration;
 // helix::ui one into this scope collides with it.
 namespace ispta = helix::ui;
 
-// ============================================================================
 // Calibrator state machine basics (no API attached)
-// ============================================================================
 
 TEST_CASE("InputShaperCalibrator state machine basics", "[calibrator][input_shaper]") {
     InputShaperCalibrator calibrator;
@@ -81,9 +80,7 @@ TEST_CASE("InputShaperCalibrator state machine basics", "[calibrator][input_shap
     }
 }
 
-// ============================================================================
 // Results-card lookup tables (pure statics on the panel)
-// ============================================================================
 
 TEST_CASE("Shaper type explanation mapping", "[input_shaper][panel][results]") {
     // Every type the results card can be handed maps to its own sentence
@@ -150,9 +147,7 @@ TEST_CASE("Vibration quality thresholds", "[input_shaper][panel][results]") {
     }
 }
 
-// ============================================================================
 // Live-before delta display + firmware X-overwrite warning
-// ============================================================================
 //
 // Drives the REAL panel through the mock client's full Calibrate All
 // transcript (preflight -> X sweep/analysis/CSV -> Y sweep/analysis/CSV) with
@@ -468,9 +463,7 @@ TEST_CASE_METHOD(InputShaperDeltaFixture,
     CHECK(capture.count("SHAPER_TYPE_Y") == 1);
 }
 
-// ============================================================================
 // Test print pattern
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperDeltaFixture, "Print test pattern sends the acceleration tuning tower",
                  "[input_shaper][panel][test_pattern]") {
@@ -497,9 +490,7 @@ TEST_CASE_METHOD(InputShaperDeltaFixture, "Print test pattern sends the accelera
     CHECK(it->find("BAND=5") != std::string::npos);
 }
 
-// ============================================================================
 // Current-config header card
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperDeltaFixture, "InputShaperPanel current config subjects",
                  "[input_shaper][panel][subjects]") {
@@ -550,9 +541,7 @@ TEST_CASE_METHOD(InputShaperDeltaFixture, "InputShaperPanel current config subje
     }
 }
 
-// ============================================================================
 // Per-axis results card
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperDeltaFixture, "Per-axis result population",
                  "[input_shaper][panel][results]") {
@@ -590,9 +579,7 @@ TEST_CASE_METHOD(InputShaperDeltaFixture, "Per-axis result population",
     CHECK(subject_int("is_y_num_shapers") == 0);
 }
 
-// ============================================================================
 // Live sweep chart in MEASURING (prestonbrown/helixscreen#1812)
-// ============================================================================
 
 #include "../test_helpers/sweep_preview_fakes.h"
 #include "resonance_console.h"

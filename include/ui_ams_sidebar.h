@@ -64,6 +64,11 @@ std::string preheat_status_text(bool step_list_shows_temp, int current_c, int ta
 
 class AmsOperationSidebar {
   public:
+    /// How long a load whose preheat has finished waits for an operation the
+    /// firmware started on its own before giving it up. A Happy Hare load or
+    /// unload on a QIDI Box runs 13-19 s, so 60 s covers one with room to spare.
+    static constexpr uint32_t kBackendBusyWaitMs = 60000;
+
     explicit AmsOperationSidebar(PrinterState& ps);
 
     /// A sidebar set up on @p panel with its observers registered; what an AMS
@@ -226,6 +231,8 @@ class AmsOperationSidebar {
 
     // Observers
     ObserverGuard action_observer_;
+    // Moves when the backend's step list changes mid-operation.
+    ObserverGuard steps_revision_observer_;
     ObserverGuard current_slot_observer_;
     ObserverGuard active_tool_observer_;
     ObserverGuard extruder_temp_observer_;
@@ -348,6 +355,10 @@ class AmsOperationSidebar {
     // LOADING optimistically at gcode dispatch (CFS, ACE, AD5x), and even firmware-driven
     // backends can fire the next phase before the printer leaves heating.
     void refresh_heat_step_display();
+    /// Rebuilds the step bar when the backend's step list no longer matches the
+    /// bar on screen. A list that went empty (the operation ended) keeps the bar:
+    /// the action observer hides it.
+    void rebuild_steps_if_list_changed();
     bool is_extruder_below_target() const;
 
     /// The temperature @p op on @p slot_index heats for (helix::ui::preheat_material_for_op());
@@ -367,7 +378,7 @@ class AmsOperationSidebar {
                                       int slot_index,
                                       helix::SharedCallback<void(helix::ui::FilamentOpTicket)> run);
 
-    // ---- Shared dispatch plan (filament_op_dispatch.h) ----------------------
+    // Shared dispatch plan (filament_op_dispatch.h)
     // Read the live backend's capabilities into the planner's plain-value form.
     // `info_out` receives the system info the caps were derived from so callers
     // that need current_slot / slot mapping don't re-fetch it.
@@ -379,7 +390,7 @@ class AmsOperationSidebar {
     [[nodiscard]] helix::ui::BackendCaps read_backend_caps(AmsSystemInfo& info_out,
                                                            int target_slot) const;
 
-    // ---- Tiers 2 and 3 (configured macro, then raw gcode) ------------------
+    // Tiers 2 and 3 (configured macro, then raw gcode)
     // Reached when there is no AMS backend, or when bypass hands the op to the
     // user's macro. Neither tier has an AMS operation to narrate, so they run
     // through the shared executor without the stepper bookkeeping.
@@ -392,13 +403,19 @@ class AmsOperationSidebar {
     /// macro_temp_prefill() offers the macro.
     [[nodiscard]] helix::ui::FilamentOpSurface op_surface(const char* tag, int slot_index);
 
-    // ---- Action button gating (filament_op_slot_resolver.h) -----------------
+    // Action button gating (filament_op_slot_resolver.h)
     // Recompute every gated sidebar button and publish the results on
     // ams_sidebar_unload_disabled, ams_sidebar_load_disabled,
     // ams_sidebar_reset_disabled and ams_sidebar_check_gates_disabled. Load
     // and Unload come from decide_filament_actions() (filament_action_set.h); Reset and Check slots
     // come from compute_machine_op_gating().
     void refresh_button_gating();
+    /// Each action label whole if it fits its button, else its short form that keeps
+    /// what matters ("Gate 0", "Slots"). Runs on every text change and resize.
+    void fit_action_labels();
+    /// The direct Load's full and short labels, set by refresh_button_gating().
+    std::string load_direct_full_;
+    std::string load_direct_short_;
 
     // What the Load and Unload cells offer, decided by decide_filament_actions()
     // over the live backend: the one answer refresh_button_gating() publishes
@@ -444,6 +461,10 @@ class AmsOperationSidebar {
     void handle_bypass_toggle();
     void handle_reset();
     void handle_check_gates();
+    /// Enable: switches a unit the user disabled back on (IUnitLink::enable_unit()).
+    void handle_enable_unit();
+    /// Whether a job holds the machine, so Enable greys and refuses.
+    [[nodiscard]] bool enable_blocked_by_job() const;
     /// The loaded card's tap: the loaded lane's spool in the editor, or the
     /// spool picker when Spoolman is up and the lane links no spool (#2094).
     void handle_loaded_card_tap();
@@ -457,5 +478,9 @@ class AmsOperationSidebar {
     // Static XML callbacks
     static void on_settings_clicked_cb(lv_event_t* e);
 };
+
+/// Forget a load waiting on the filament system's own operation, sending
+/// nothing. The test fixture's reset; production lets a wait end on its own.
+void drop_busy_load_wait();
 
 } // namespace helix::ui

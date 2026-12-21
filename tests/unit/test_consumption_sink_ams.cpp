@@ -13,7 +13,9 @@
 #include "core/update_queue.h"
 #include "filament_consumption_tracker.h"
 #include "filament_consumption_tracker_test_access.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 
 #include <string>
 #include <vector>
@@ -93,6 +95,18 @@ TEST_CASE_METHOD(AmsSlotSinkFixture, "AmsSlotSink: skipped when spoolman_id is s
     helix::SlotInfo info = mock->get_slot_info(0);
     info.spoolman_id = 42;
     helix::test::apply_edit(*mock, 0, info);
+
+    AmsSlotSink sink(backend_idx, 0);
+    sink.snapshot(0.0f);
+    REQUIRE_FALSE(sink.is_trackable());
+}
+
+TEST_CASE_METHOD(AmsSlotSinkFixture, "AmsSlotSink: skipped when a registry spool is linked",
+                 "[consumption_sink][ams][local_spool]") {
+    helix::SlotInfo info = mock->get_slot_info(0);
+    helix::set_spool_link(info, helix::LinkedSpool::local(7));
+    helix::test::apply_edit(*mock, 0, info);
+    REQUIRE(mock->get_slot_info(0).local_spool_id == 7);
 
     AmsSlotSink sink(backend_idx, 0);
     sink.snapshot(0.0f);
@@ -235,9 +249,25 @@ TEST_CASE_METHOD(AmsSlotSinkFixture,
     REQUIRE(mock->get_slot_info(0).remaining_weight_g == before);
 }
 
-// ---------------------------------------------------------------------------
+TEST_CASE_METHOD(AmsSlotSinkFixture,
+                 "AmsSlotSink: apply_delta gates mid-stream when a registry spool is linked",
+                 "[consumption_sink][ams][local_spool]") {
+    AmsSlotSink sink(backend_idx, 0);
+    sink.snapshot(0.0f);
+    REQUIRE(sink.is_trackable());
+
+    helix::SlotInfo info = mock->get_slot_info(0);
+    helix::set_spool_link(info, helix::LinkedSpool::local(7));
+    helix::test::apply_edit(*mock, 0, info);
+    REQUIRE(mock->get_slot_info(0).local_spool_id == 7);
+
+    float before = mock->get_slot_info(0).remaining_weight_g;
+    sink.apply_delta(1000.0f);
+    REQUIRE_FALSE(sink.is_trackable());
+    REQUIRE(mock->get_slot_info(0).remaining_weight_g == before);
+}
+
 // Tracker sink registry
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(LVGLTestFixture,
                  "FilamentConsumptionTracker: register_sink returns a usable handle",
@@ -572,11 +602,9 @@ TEST_CASE_METHOD(SlotPersistFixture,
     CHECK(remaining > 296.0f);
 }
 
-// ---------------------------------------------------------------------------
 // A slot mapped to an extruder Klipper does not report never receives a delta,
 // so it silently stops tracking. The tracker names such mappings at print
 // start instead (prestonbrown/helixscreen#1373).
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(AmsSlotSinkFixture,
                  "tracker reports slot mappings past the printer's extruder count",

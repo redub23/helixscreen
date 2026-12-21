@@ -157,6 +157,7 @@ Each `widgets` entry:
 | `colspan`, `rowspan` | number | `1` | 1 to 8 grid cells; whole cells unless `half_cells` |
 | `max_colspan`, `max_rowspan` | number | `0` | `0` = not resizable on that axis; otherwise `colspan` to 8 |
 | `half_cells` | boolean | `false` | resizes in half cells, and the spans above may be written as halves (`1.5`) |
+| `hidden_when_native` | string | absent | a Klipper object (1-64 printable ASCII bytes, e.g. `ff_vds`). While HelixScreen reads it natively (the rule of `helix.printer.native`), the tile is out of the catalog and home does not draw it, even where a user placed it. The saved placement stays and returns when the object is no longer native. An invalid value rejects the manifest |
 
 Widget tiles appear in the home panel's widget catalog under the Plugins category, never
 enabled by default, one instance each. A tile's saved placement survives a disabled or
@@ -253,6 +254,7 @@ Allowed elements (`src/ui/plugin/plugin_xml_policy.cpp#is_allowed_element`):
 - the structural `component`, `view`, `api`, `prop`
 - `style`, `remove_style*`, `play_timeline_event`, `bind_*` elements
 - `event_cb`
+- `color_dot`, the app's color swatch for a color that is only shown (below)
 - the app chrome widgets `overlay_panel`, `ui_card`, `icon` (its `src` an app icon name or
   one of the plugin's own `icons`, §5), `text_heading`,
   `text_body`, `text_muted`, `text_small`, `text_xs`, `text_tiny`
@@ -360,6 +362,28 @@ A plugin component sizes itself the way an app component does.
   `<bind_flag_if_lt subject="ui_breakpoint" flag="hidden" ref_value="2"/>` hides an
   object below the small tier.
 
+### color_dot
+
+`<color_dot color_hex_subject="<id>__tag_color" size="#space_xl"/>` draws the app's own
+color swatch (`docs/devel/COLOR_SWATCHES.md`): a round disc with the same contrast edge
+as a spool color anywhere else. `color_hex_subject` names one of the plugin's **string**
+subjects holding a hex color, and the disc repaints whenever the subject changes:
+
+```lua
+local tag_color = helix.ui.subject("tag_color", "string")
+tag_color:set("#E8442F")
+```
+
+| Subject text | Disc |
+|---|---|
+| `#RRGGBB`, `RRGGBB`, `0xRRGGBB`, or `#RGB` | that color |
+| `#RRGGBBAA` | the color; the alpha byte is dropped |
+| anything else, including empty | the app's unknown-color grey (`#808080`) |
+
+`color` takes a fixed color (a `#token` or hex) and `colors_subject` a comma-separated
+list of hex colors (two or more draw the multi-color split). `color_dot` takes no tap:
+put the click on its row. Its `size` is a token or pixels.
+
 ### plugin_canvas
 
 `<plugin_canvas name="<id>__<name>" .../>` is the plugin drawing surface
@@ -424,6 +448,7 @@ Subjects are the plugin's whole output: XML binds to them, Lua sets them.
 | `helix.ui.dialog(component[, attrs])` | handle | opens one of the plugin's own components as a dialog: a centred card over a dimmed backdrop, dismissed like any app dialog. Build it from `ui_dialog`, `modal_header` and `modal_button_row` (§7) so it looks like one. `attrs` as for `overlay`; at most one dialog shown or waiting per plugin; not during `on_unload` |
 | `helix.ui.edit_number(opts)` | | opens the app's numeric keypad for one value (Editors, below) |
 | `helix.ui.edit_text(opts)` | | opens a text dialog with the app's keyboard for one line of text (Editors, below) |
+| `helix.ui.open_settings(id)` | boolean | opens the settings of the loaded plugin `id` (this plugin's own or another's) as Settings > Plugins does: its `settings_overlay` component, else the generated screen. Queued like `overlay`; a screen already open for `id` is not opened twice. `false` when `id` is not loaded or has neither settings nor a `settings_overlay`; not during `on_unload` |
 
 A handle from `overlay` or `dialog` has `close()` and `is_open()` (both also callable as
 `h:close()`). `close()` closes a shown surface or withdraws one still waiting.
@@ -592,7 +617,7 @@ Declared in `manifest.json`:
 
 `handler` and `check` are local names, the same 1-48 chars of `[a-z0-9_-]` that
 `helix.ui.on` takes. A malformed item rejects the manifest with the field named. Per-menu limits (items per
-plugin, and plugin rows per menu so a menu never scrolls) are in §10.
+plugin, and plugin rows per menu) are in §10.
 
 **The handler** receives one table:
 
@@ -600,7 +625,7 @@ plugin, and plugin rows per menu so a menu never scrolls) are in §10.
 |---|---|
 | `print_file` | `source` (`"printer"` or `"usb"`), `path` (relative to the gcodes root; `nil` for a USB file), `local_path` (USB files only), `name`, `estimated_time_s`, `filament` (a list, one per tool: `tool`, `material`, `color`, `grams`), `layer_height`, `object_height`, `tools_used` |
 | `filament_slot` | `unit`, `slot` (both 0-based), `label` (the slot's name as the menu shows it), `tool` (the mapped tool or `nil`), and what is loaded when known: `material`, `color` (`"#RRGGBB"`; `nil` when the slot reports the app's default grey `#808080`, which stands for an unknown colour, so a grey spool reads as unknown), `brand`, `spool_id` (Spoolman). An empty slot carries none of these four |
-| `spool` | `spool_id`, `material`, `color` (`"#RRGGBB"`), `brand`, `remaining_g` (`nil` when Spoolman reports no remaining weight or 0 g: the two cannot be told apart) |
+| `spool` | `spool_id` (Spoolman; `nil` for a spool the printer keeps itself, without Spoolman), `material`, `color` (`"#RRGGBB"`), `brand`, `remaining_g` (`nil` when Spoolman reports no remaining weight or 0 g: the two cannot be told apart) |
 | `tile` | `widget` (the widget's name: its declared id without the `<id>__` prefix) |
 
 A field the printer does not report, or that has not loaded yet, is `nil`: the print
@@ -658,11 +683,13 @@ end)
 - In the filament slot menu, plugin items get their own column (`col_plugins` in
   `ui_xml/ams_context_menu.xml`) beside Filament and Spool, each plugin's items headed
   with its name; the column is hidden when no item shows, so the menu is then unchanged.
-  The card already scrolls at 480x272 without plugin rows, so the column adds width, never
-  height: it is a fixed width per screen size (110 px at micro, 120 at tiny, 160 at small,
+  The column is a fixed width per screen size (110 px at micro, 120 at tiny, 160 at small,
   200 at medium, 220 at large; the `ams_context_plugin_col_w` tokens) and a longer label
-  ellipsizes. The row cap of 5 (§10) is the most that keeps the column no taller than the
-  Filament column at 480x272. The Tool and Endless Spool dropdowns stay below the columns.
+  ellipsizes. It is as tall as its rows until the card would outgrow the screen; from
+  there it takes the height the card has left (at least three rows) and scrolls by itself,
+  so the app's own columns stay in view (480x272: a 260 px card, 800x480: 460 px). One
+  plugin may add up to 12 slot items; 16 rows show across all plugins (§10). The Tool and
+  Endless Spool dropdowns stay below the columns.
 - In the spool menu plugin items sit under a divider after the app's items, headed the
   same way. In every menu plugins are in load order and items in manifest order; a plugin
   cannot choose its position among other plugins.
@@ -705,6 +732,82 @@ fire-and-forget: nothing calls back, so unloading the plugin leaves nothing pend
 ```lua
 helix.ui.on("job_done", function() helix.sound.play("print_complete", "event") end)
 ```
+
+### helix.dryer (`src/plugin/lua_bind_dryer.cpp`)
+
+A plugin registers a filament dryer that is not part of the printer's filament system. It
+appears on the Dryer home widget, in the box list and on the box screen, beside the
+printer's own boxes and marked "Plugin: <your manifest name>" (the host sets that line; a
+plugin cannot). No permission is needed: registering puts rows on HelixScreen's own
+screens and commands nothing. Commands reach the hardware only through your own
+callbacks, which run under your own permissions (`helix.gcode` needs `gcode`).
+
+| Call | Returns | Notes |
+|---|---|---|
+| `helix.dryer.native(object)` | boolean | `true` when HelixScreen reads that dryer object itself, on any printer, before or after discovery. `object` is 1-64 printable ASCII bytes. `helix.printer.native` answers for every object, dryers included |
+| `helix.dryer.register(spec)` | handle | raises with the refusal reason; registering an id again replaces that dryer; at most 4 dryers per plugin |
+| `d:update(t)` | | merges a reading; raises on an invalid one and merges nothing |
+| `d:remove()` | | the dryer leaves every screen and its callbacks are released |
+
+```lua
+local d = helix.dryer.register({
+    id = "vds",                       -- [a-z0-9_-], 1-48 bytes, unique in this plugin
+    name = "VDS Dryer",               -- 1-48 bytes, shown as the device name
+    limits = { min_temp = 45, max_temp = 85, min_minutes = 60, max_minutes = 2880 },
+    zones = { { id = "a", label = "Chamber A" }, { id = "b", label = "Chamber B" } }, -- 1-4
+    presets = { { name = "PLA", temp = 55, minutes = 480 } },  -- optional, at most 8
+    keep_dry = { off_stops_cycle = true },                     -- optional: claims keep-dry
+    start = function(zone, temp_c, minutes) end,               -- required
+    stop = function(zone) end,                                 -- required
+    set_keep_dry = function(zone, on) end,                     -- required with keep_dry
+})
+```
+
+Every key above is required unless marked optional, and an unknown key raises. The
+limits must sit inside the host ceiling of 120 C and 48 hours.
+
+```lua
+d:update({
+    offline = false, hint = "Check the USB adapter",    -- hint: at most 160 bytes
+    max_temp = 80, max_minutes = 1440,                  -- narrow the limits, never widen
+    presets = { { name = "PETG", temp = 65, minutes = 480 } },
+    zones = {
+        a = { temperature = 52.1, humidity = 18, target = 55, remaining = 300,
+              duration = 480, state = "drying", keep_dry = true, faults = { "sensor" } },
+    },
+})
+```
+
+Every field is optional and keeps its last value when omitted; `false` clears a reading
+(or the hint, or the faults) to "not reported". `state` is `"idle"`, `"heating"` (drying,
+climbing), `"holding"` (drying, at target) or `"drying"` (drying, phase unknown). `faults`
+names are `"overtemp"`, `"sensor"`, `"comms"` and `"other"`. Temperature must be -40 to
+150, humidity 0 to 100, the target inside the limits, minutes 0 to 2880; anything else
+raises.
+
+The callbacks receive the zone's id; `start` also gets a whole number of degrees and whole
+minutes, after the host has refused anything outside the limits (or any start while the
+dryer is offline or reports an over-temperature or sensor fault). Each runs as its own
+entry under your time budget, so it may call `helix.gcode`. The return value is ignored:
+the screen reports "Drying started" once the call is handed on, and your next `d:update`
+is what it shows. A callback that raises counts toward the plugin's error limit; to tell
+the user a command failed, call `helix.ui.toast` yourself.
+
+When the plugin unloads, faults or hot-reloads, its dryers leave the home widget and the
+box list; an open box screen keeps the zone, marked offline with its controls disabled.
+HelixScreen sends the dryer nothing: a cycle already running continues on the dryer.
+Register and update raise inside a menu check.
+
+A plugin that wraps a dryer HelixScreen may already read skips registering:
+
+```lua
+if not (helix.dryer and helix.dryer.native("ff_vds")) then register_vds() end
+```
+
+Guard on `helix.dryer` itself so the plugin keeps loading on a build without it.
+
+To retire a plugin's own tile for the same dryer, set `"hidden_when_native": "ff_vds"` on the
+widget entry in `manifest.json` (§5): the tile disappears while HelixScreen provides the dryer.
 
 ### helix.widget (`src/plugin/lua_bind_widget.cpp`)
 
@@ -793,6 +896,7 @@ place.
 |---|---|---|
 | `helix.printer.get(name)` | value or `nil` | `nil` before the app subject exists; an unknown name is an error |
 | `helix.printer.watch(name, fn)` | | `fn(value)` on each change, not for the current value; a watch lives until the plugin unloads, there is no unwatch |
+| `helix.printer.native(object)` | boolean | `true` while HelixScreen serves that Klipper object itself (a dryer it drives, `lanetag_klipper` once its contract is read), so a plugin for it stands down. `object` is 1-64 printable ASCII bytes |
 
 Fields (`src/plugin/lua_bind_printer.cpp#printer_fields`):
 
@@ -841,7 +945,9 @@ end)
 Read-only methods callable through `helix.moonraker.call` without any permission
 (`src/plugin/plugin_permissions.cpp#is_readonly_moonraker_method`):
 `printer.objects.query`, `printer.objects.list`, `server.info`, `server.files.list`,
-`server.files.metadata`, `server.temperature_store`, `machine.system_info`, and the
+`server.files.metadata`, `server.temperature_store`, `machine.system_info`, the print
+history reads `server.history.list`, `server.history.get_job` and `server.history.totals`
+(deleting a job or resetting totals needs `moonraker_write`), and the
 HelixPrint plugin's reads: `server.helix.status`, `server.helix.3mf_conversions`,
 `server.helix.analysis`, `server.helix.journal`, `server.helix.config`,
 `server.helix.filament_usage`, `server.helix.storage`, `server.helix.plr.status`.
@@ -1016,8 +1122,10 @@ approval* instead of loading; enabling it again approves only the new lines.
 | Tables | 8 columns, 500 rows, 256 bytes per cell or title, 128 bytes per row key; rows and columns count against `memory_mb` | `include/plugin_table.h#kMaxTableRows` |
 | Home tiles | at most 32 `widgets` per plugin | `include/plugin_manifest.h#kMaxWidgetsPerPlugin` |
 | Custom icons | at most 16 per plugin; a PNG of at most 64 KB and 256 x 256 pixels, else its fallback draws | `include/plugin_manifest.h#kMaxIconsPerPlugin`, `include/ui_icon_image.h#kMaxImageIconFileBytes` |
-| Menu items | at most 4 per menu per plugin, 16 per manifest; a label is one line of at most 48 bytes | `include/plugin_manifest.h#kMaxMenuItemsPerMenu` |
-| Plugin rows per menu | across every plugin, per opening: print details 8, filament slot 5, spool 6, a tile 4; rows past it are left out in load order | `src/plugin/plugin_menu.cpp#row_cap` |
+| Menu items | at most 4 per menu per plugin (12 in the filament slot menu), 16 per manifest; a label is one line of at most 48 bytes | `include/plugin_manifest.h#max_menu_items_per_plugin` |
+| Plugin rows per menu | across every plugin, per opening: print details 8, filament slot 16 (its column scrolls), spool 6, a tile 4; rows past it are left out in load order | `src/plugin/plugin_menu.cpp#row_cap` |
+| Dryers | 4 per plugin, 4 zones per dryer, 8 presets, 8 faults per zone; ids 1-48 bytes of `[a-z0-9_-]`, names and labels 1-48 bytes, hint 160 bytes; limits inside 120 C and 48 h | `include/standalone_dryer.h#kMaxDryersPerOwner` |
+| Dryer updates | not rate-limited: each is validated inside the entry budget, and the screens refresh once per main-loop drain however many updates landed | `src/printer/standalone_dryer_registry.cpp#notify_changed` |
 | Menu checks | 10 ms of CPU or 100 ms in all, separate from the entry budget; an overrun is an error (it counts toward the error limit), never a fault by itself | `include/lua_runtime.h#LuaRuntime/CheckLimits` |
 
 A fault (time budget, memory, error count, or `main.lua` failing to load) unloads the
@@ -1184,6 +1292,17 @@ and `on_size` adapts the tile to its width in whole cells:
 
 ```lua
 helix.widget("tile", { on_size = function(cols) wide:set(cols >= 2 and 1 or 0) end })
+```
+
+**demo-dryer** (`examples/plugins/demo-dryer`) - no permissions, and the `helix.dryer`
+worked example: one simulated dryer whose callbacks change a simulated chamber and report
+it, with a timer standing in for the hardware's own readings:
+
+```lua
+d = helix.dryer.register({ id = "demo", name = "Demo Dryer", limits = {...}, zones = {...},
+    start = function(zone, temp_c, minutes) chamber.target = temp_c; ...; report() end,
+    stop = function(zone) ...; report() end })
+ticker = helix.timer.every(1000, tick)
 ```
 
 The maintainer's view of the same system - the sync pipeline, the sandbox internals, the

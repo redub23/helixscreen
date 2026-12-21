@@ -8,6 +8,7 @@
 #include "chamber_heater_backend.h"
 #include "color_utils.h"
 #include "core/gcode_filename.h"
+#include "core/snapmaker_nozzle_firmware.h"
 #include "core/text_io.h"
 #include "core/timer_guard.h"
 #include "core/update_queue.h"
@@ -29,6 +30,7 @@
 #include "moonraker_client_mock_internal.h"
 #include "moonraker_client_mock_multiace.h"
 #include "print_cost.h"
+#include "printer_discovery.h"
 #include "printer_state.h"
 #include "runtime_config.h"
 #include "shaper_response.h"
@@ -52,6 +54,7 @@
 #include <string_view>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 
 using namespace helix;
 using mock_internal::mock_heater_duty;
@@ -113,6 +116,10 @@ constexpr const char* kM112ShutdownMessage =
 } // namespace
 
 // Delegating constructor - uses default speedup of 1.0
+helix::PrinterDiscovery MoonrakerClientMock::Impl::hardware() const {
+    return hub_.hardware();
+}
+
 std::vector<WebcamInfo> MoonrakerClientMock::Impl::parse_mock_webcams(const char* spec) {
     std::vector<WebcamInfo> cams;
     if (!spec || !*spec)
@@ -126,11 +133,17 @@ std::vector<WebcamInfo> MoonrakerClientMock::Impl::parse_mock_webcams(const char
         if (item.empty())
             continue;
         WebcamInfo cam;
+        // "Name=URL" streams from an absolute MJPEG URL (a local test server).
+        std::string url;
+        if (size_t eq = item.find('='); eq != std::string::npos) {
+            url = item.substr(eq + 1);
+            item = item.substr(0, eq);
+        }
         size_t colon = item.find(':');
         cam.name = item.substr(0, colon);
         cam.service = colon == std::string::npos ? "mjpegstreamer" : item.substr(colon + 1);
         std::string path = index == 0 ? "/webcam/" : "/webcam" + std::to_string(index + 1) + "/";
-        cam.stream_url = path + "?action=stream";
+        cam.stream_url = url.empty() ? path + "?action=stream" : url;
         cam.snapshot_url = path + "?action=snapshot";
         cams.push_back(std::move(cam));
         ++index;
@@ -203,6 +216,9 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
         const char* top = std::getenv("HELIX_MOCK_ENCLOSURE_TOP");
         purifier_.present = !(top && std::string(top) == "0");
     }
+    init_ff_vds_from_env();
+    init_lanetag_from_env();
+    init_phase_stepping();
     panda_breath_auto_ = helix::env_flag("HELIX_MOCK_PANDA_BREATH_AUTO");
     if (const char* chamber = std::getenv("HELIX_MOCK_CHAMBER_TARGET"); chamber && *chamber) {
         chamber_target_.store(helix::text_io::parse_leading<int>(chamber).value_or(0));
@@ -273,6 +289,7 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
     mock_internal::register_server_handlers(method_handlers_);
     mock_internal::register_queue_handlers(method_handlers_);
     mock_internal::register_plr_handlers(method_handlers_);
+    mock_internal::register_lanetag_handlers(method_handlers_);
     spdlog::debug("[MoonrakerClientMock] Registered {} RPC method handlers",
                   method_handlers_.size());
 
@@ -367,6 +384,28 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
                          {"vendor_name", "Polymaker"}});
     }
 
+    // AFC keeps its statistics in the afc_stats namespace: a blade 200 cuts from
+    // its default threshold, and each lane's load count.
+    if (is_mock_afc_rig()) {
+        mock_db_set(
+            "afc_stats", "extruder",
+            json{{"cut", {{"cut_total", 12480}, {"cut_total_since_changed", 9800}}},
+                 {"change_count", {{"total", 1342}, {"tool_load", 1350}, {"tool_unload", 1344}}}});
+        mock_db_set("afc_stats", "error_stats",
+                    json{{"changes_without_error", 211},
+                         {"total_load_errors", 6},
+                         {"total_unload_errors", 2}});
+        mock_db_set("afc_stats", "average_time",
+                    json{{"new_average_calc", 1},
+                         {"tool_load", 1350 * 21.4},
+                         {"tool_unload", 1344 * 12.8},
+                         {"tool_change", 1342 * 48.5}});
+        for (int i = 0; i < 4; ++i) {
+            mock_db_set("afc_stats", "lane" + std::to_string(i + 1),
+                        json{{"load_count", 420 - i * 60}});
+        }
+    }
+
     // Populate hardware immediately (available for wizard without calling discover_printer())
     populate_hardware();
     spdlog::debug(
@@ -386,7 +425,7 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
         spdlog::info("[MoonrakerClientMock] Mock Spoolman disabled via HELIX_MOCK_SPOOLMAN=0");
     }
 
-    // HELIX_MOCK_WEBCAMS="Name[:service],Name[:service],..." — the webcam list
+    // HELIX_MOCK_WEBCAMS="Name[:service][=URL],..." — the webcam list
     // discovery publishes, so the camera widget's source picker has something
     // to offer. Unset: one unnamed MJPEG feed, as a printer with a single
     // stock webcam presents. Each entry gets its own /webcamN/ path so a log
@@ -474,9 +513,9 @@ void MoonrakerClientMock::Impl::init(PrinterType type, double speedup_factor) {
     if (const char* klippy_error = std::getenv("HELIX_MOCK_KLIPPY_ERROR");
         klippy_error && klippy_error[0]) {
         klippy_state_.store(KlippyState::ERROR);
-        klippy_error_message_ = klippy_error;
+        set_klippy_error_message(klippy_error);
         spdlog::info("[MoonrakerClientMock] HELIX_MOCK_KLIPPY_ERROR — Klippy in error: \"{}\"",
-                     klippy_error_message_);
+                     klippy_error);
     }
 
     // HELIX_MOCK_EXCLUDE_OBJECTS=<n>|1 — publish a synthetic multi-object plate at
@@ -688,6 +727,14 @@ bool MoonrakerClientMock::Impl::has_motors_sync() const {
     return std::find(objects.begin(), objects.end(), "motors_sync") != objects.end();
 }
 
+json MoonrakerClientMock::Impl::awd_stepper_sections() const {
+    if (!awd_steppers_.load()) {
+        return json::object();
+    }
+    const json motor = {{"rotation_distance", 40.0}, {"full_steps_per_rotation", 200}};
+    return {{"stepper_x1", motor}, {"stepper_y1", motor}};
+}
+
 bool MoonrakerClientMock::Impl::has_chamber_sensor() const {
     // The simulation thread calls this every iteration while discover_printer()
     // is still reassigning discovery_.sensors() on the calling thread — the same
@@ -821,9 +868,9 @@ void MoonrakerClientMock::Impl::shutdown() {
     calibration_timers_.clear();
 }
 
-int MoonrakerClientMock::Impl::connect_body(
-    const char* url, helix::SharedCallback<void()> on_connected,
-    [[maybe_unused]] helix::SharedCallback<void()> on_disconnected) {
+int MoonrakerClientMock::Impl::connect_body(const char* url,
+                                            helix::SharedCallback<void()> on_connected,
+                                            helix::SharedCallback<void()> on_disconnected) {
     spdlog::debug("[MoonrakerClientMock] Simulating connection to: {}", url ? url : "(null)");
 
     // Record the URL exactly as the real connect() does. Without this,
@@ -891,14 +938,17 @@ int MoonrakerClientMock::Impl::connect_body(
         start_replay_timer();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(connect_callbacks_mutex_);
+        last_on_connected_ = on_connected;
+        last_on_disconnected_ = on_disconnected;
+    }
+
     // Immediately invoke connection callback
     if (on_connected) {
         spdlog::debug("[MoonrakerClientMock] Simulated connection successful");
         on_connected();
     }
-
-    // Store disconnect callback (never invoked in mock, but stored for consistency)
-    // Note: Not needed for this simple mock implementation
 
     return 0; // Success
 }
@@ -1575,6 +1625,37 @@ RequestId MoonrakerClientMock::send_jsonrpc(const std::string& method, const jso
     return send_jsonrpc(method, params, cb, noop_error_cb);
 }
 
+namespace {
+
+/// The intent of the send whose handler runs on this thread. Handlers run inline
+/// inside send_jsonrpc(), on the caller's thread or the restart thread's
+/// rediscovery, so each reads its own send's intent, never another thread's.
+thread_local const helix::rpc_error_policy::CallerIntent* t_dispatch_intent = nullptr;
+
+class DispatchIntentScope {
+  public:
+    explicit DispatchIntentScope(const helix::rpc_error_policy::CallerIntent& intent)
+        : saved_(std::exchange(t_dispatch_intent, &intent)) {}
+    ~DispatchIntentScope() {
+        t_dispatch_intent = saved_;
+    }
+    DispatchIntentScope(const DispatchIntentScope&) = delete;
+    DispatchIntentScope& operator=(const DispatchIntentScope&) = delete;
+
+  private:
+    const helix::rpc_error_policy::CallerIntent* saved_;
+};
+
+} // namespace
+
+helix::rpc_error_policy::CallerIntent MoonrakerClientMock::Impl::current_send_intent() const {
+    if (t_dispatch_intent) {
+        return *t_dispatch_intent;
+    }
+    std::lock_guard<std::mutex> lock(last_send_mutex_);
+    return current_send_intent_;
+}
+
 RequestId MoonrakerClientMock::Impl::send_jsonrpc_body(
     const std::string& method, const json& params,
     helix::SharedCallback<void(const json&)> success_cb,
@@ -1597,17 +1678,21 @@ RequestId MoonrakerClientMock::Impl::send_jsonrpc_body(
 
     // Same fallback inference MoonrakerRequestTracker::send() applies, so a
     // handler asking rpc_error_policy::decide() gets the hardware answer.
-    current_send_intent_ =
+    const rpc_error_policy::CallerIntent send_intent =
         intent.value_or(rpc_error_policy::CallerIntent{silent, error_cb != nullptr});
 
     // Capture for test inspection — used by tests verifying that specific callers pass
     // non-default timeout/silent values (e.g. exclude_object which must be silent+long).
-    last_send_method_ = method;
-    last_send_timeout_ms_ = timeout_ms;
-    last_send_silent_ = silent;
-    if (method == "printer.gcode.script") {
-        last_send_script_ =
-            json_util::read_field<std::string>(params, "script").value_or(last_send_script_);
+    {
+        std::lock_guard<std::mutex> lock(last_send_mutex_);
+        current_send_intent_ = send_intent;
+        last_send_method_ = method;
+        last_send_timeout_ms_ = timeout_ms;
+        last_send_silent_ = silent;
+        if (method == "printer.gcode.script") {
+            last_send_script_ =
+                json_util::read_field<std::string>(params, "script").value_or(last_send_script_);
+        }
     }
 
     std::optional<MoonrakerError> injected_error;
@@ -1621,7 +1706,8 @@ RequestId MoonrakerClientMock::Impl::send_jsonrpc_body(
             if (--d->second == 0) {
                 defer_next_.erase(d);
             }
-            held_requests_[method].push_back(HeldRequest{params, success_cb, error_cb});
+            held_requests_[method].push_back(
+                HeldRequest{send_intent, params, success_cb, error_cb});
             return next_mock_request_id();
         }
     }
@@ -1634,6 +1720,7 @@ RequestId MoonrakerClientMock::Impl::send_jsonrpc_body(
 
     auto it = method_handlers_.find(method);
     if (it != method_handlers_.end()) {
+        const DispatchIntentScope scope(send_intent);
         it->second(&hub_, params, success_cb, error_cb);
         return next_mock_request_id();
     }
@@ -1679,6 +1766,7 @@ void MoonrakerClientMock::Impl::fire_deferred(const std::string& method) {
         return;
     }
     if (auto it = method_handlers_.find(method); it != method_handlers_.end()) {
+        const DispatchIntentScope scope(held->intent);
         it->second(&hub_, held->params, held->success_cb, held->error_cb);
     }
 }
@@ -1760,6 +1848,7 @@ bool MoonrakerClientMock::Impl::start_print_internal(const std::string& filename
 
     // Extract metadata from G-code file
     auto meta = helix::gcode::extract_header_metadata(full_path);
+    load_respond_markers(full_path);
 
     // Populate simulation metadata
     {
@@ -1812,6 +1901,7 @@ bool MoonrakerClientMock::Impl::start_print_internal(const std::string& filename
             happy_hare_load_tool_now(dominant);
         }
     }
+    happy_hare_begin_print(get_runtime_config()->mock_auto_start_print);
 
     // Set temperature targets for preheat
     double nozzle_target, bed_target;
@@ -2139,6 +2229,7 @@ bool MoonrakerClientMock::Impl::cancel_print_internal() {
                   print_progress_.load() * 100.0);
 
     dispatch_print_state_notification("cancelled");
+    u1_reset_print_info();
     return true;
 }
 
@@ -2268,7 +2359,9 @@ void MoonrakerClientMock::Impl::advance_print_progress(double dt_simulated) {
 
 void MoonrakerClientMock::Impl::step_printing(double dt_simulated) {
     advance_print_progress(dt_simulated);
+    service_happy_hare_toolchanges();
     service_pa_tower();
+    service_respond_markers();
     if (print_progress_.load() >= 1.0) {
         complete_print_internal();
     }
@@ -2282,6 +2375,7 @@ void MoonrakerClientMock::Impl::complete_print_internal() {
     end_pa_tower();
     spdlog::info("[MoonrakerClientMock] Print complete!");
     dispatch_print_state_notification("complete");
+    u1_reset_print_info();
 }
 
 void MoonrakerClientMock::Impl::dispatch_print_state_notification(const std::string& state) {
@@ -2441,6 +2535,7 @@ void MoonrakerClientMock::Impl::dispatch_initial_state() {
 
     double z_offset = gcode_offset_z_.load();
     KlippyState klippy = klippy_state_.load();
+    const std::string error_message = klippy_error_message();
     std::string klippy_str = "ready";
     switch (klippy) {
     case KlippyState::STARTUP:
@@ -2482,8 +2577,8 @@ void MoonrakerClientMock::Impl::dispatch_initial_state() {
         {"webhooks",
          {{"state", klippy_str},
           {"state_message", klippy == KlippyState::SHUTDOWN ? std::string(kM112ShutdownMessage)
-                            : klippy == KlippyState::ERROR && !klippy_error_message_.empty()
-                                ? klippy_error_message_
+                            : klippy == KlippyState::ERROR && !error_message.empty()
+                                ? error_message
                                 : std::string("Printer is ready")}}},
         {"print_stats", {{"state", print_state_str}, {"filename", filename}}},
         {"virtual_sdcard", {{"progress", progress}}},
@@ -2629,6 +2724,7 @@ void MoonrakerClientMock::Impl::dispatch_initial_state() {
     // the leveling-skip objects it never asked for are announced with the rest.
     initial_status.update(skip_wrapper_status());
     initial_status.update(layer_pause_status());
+    initial_status.update(led_idle_status());
     if (is_mock_indx()) {
         const nlohmann::json indx = indx_status_json();
         initial_status.update(indx);
@@ -3004,77 +3100,77 @@ std::array<double, 3> MoonrakerClientMock::Impl::nozzle_offset(int head) const {
     return nozzle_offsets_[static_cast<size_t>(head)];
 }
 
-bool MoonrakerClientMock::Impl::nozzle_calibration_active() const {
+MoonrakerClientMock::Impl::FittedNozzle MoonrakerClientMock::Impl::fitted_nozzle(int head) const {
     std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
-    return nozzle_cal_active_;
-}
-
-std::pair<double, std::string> MoonrakerClientMock::Impl::nozzle_properties(int head) const {
-    std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
-    if (head < 0 || head >= static_cast<int>(nozzle_props_.size())) {
-        return {0.0, {}};
+    if (head < 0 || head >= static_cast<int>(fitted_nozzles_.size())) {
+        return {0.0, ""};
     }
-    return nozzle_props_[static_cast<size_t>(head)];
+    return fitted_nozzles_[static_cast<size_t>(head)];
 }
 
 json MoonrakerClientMock::Impl::set_nozzle_properties(const json& params) {
-    // The firmware's own checks, in its order (extruder.py
-    // _handle_control_nozzle_properties): it cannot read a call with no diameter,
-    // it compares each value exactly against its lists, and a diameter is applied
-    // before the flow type is checked, so a bad flow type still leaves a good
-    // diameter set.
-    static constexpr std::array<double, 4> kValidDiameters = {0.2, 0.4, 0.6, 0.8};
-    static constexpr std::array<const char*, 2> kValidTypes = {"standard", "high_flow"};
-    auto refuse = [](std::string message) {
-        return json{{"state", "error"}, {"message", std::move(message)}};
+    namespace nozzle = helix::snapmaker::nozzle;
+    const auto refuse = [](const std::string& message) {
+        return json{{"state", "error"}, {"message", message}};
     };
-
-    const auto ext = helix::json_util::read_integer_field(params, "extruder");
-    if (!ext) {
+    // The firmware's checks, in its order.
+    const auto head = helix::json_util::read_integer_field(params, "extruder");
+    if (!head) {
         return refuse("extruder must be specified!");
     }
-    if (const auto d = params.find("diameter"); d == params.end() || d->is_null()) {
+    const json* diameter = helix::json_util::find_member(params, "diameter");
+    if (diameter == nullptr || diameter->is_null()) {
         return refuse("float() argument must be a string or a real number, not 'NoneType'");
     }
-    const int head = *ext;
-    if (head < 0 || head >= static_cast<int>(nozzle_props_.size())) {
+    if (*head < 0 || *head >= static_cast<int>(fitted_nozzles_.size())) {
         return refuse("extruder not found!");
     }
-    const int state = print_state_.load();
-    if (state == 1 || state == 2) { // printing, paused
+    if (const int state = print_state_.load(); state == 1 || state == 2) {
         return refuse("Cannot change nozzle properties during printing!");
     }
 
     json changed = json::object();
-    json reply = {{"state", "success"}};
     {
         std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
-        auto& nozzle = nozzle_props_[static_cast<size_t>(head)];
-        const auto d = params.find("diameter");
-        const double mm = d->is_number() ? d->get<double>() : -1.0;
-        if (std::find(kValidDiameters.begin(), kValidDiameters.end(), mm) ==
-            kValidDiameters.end()) {
-            return refuse("nozzle_diameter error: " + d->dump());
+        auto& nozzle_now = fitted_nozzles_[static_cast<size_t>(*head)];
+        // The firmware compares exactly, and changes memory before it checks the
+        // flow type, so a good diameter with a bad flow type stays applied.
+        const bool listed =
+            diameter->is_number() && std::find(nozzle::kDiameters.begin(), nozzle::kDiameters.end(),
+                                               diameter->get<double>()) != nozzle::kDiameters.end();
+        if (!listed) {
+            return refuse("nozzle_diameter error: " + diameter->dump());
         }
-        nozzle.first = mm;
-        changed["nozzle_diameter"] = mm;
-        if (const auto t = params.find("volume_type"); t != params.end() && !t->is_null()) {
-            const std::string type = t->is_string() ? t->get<std::string>() : t->dump();
-            if (std::find_if(kValidTypes.begin(), kValidTypes.end(),
-                             [&type](const char* v) { return type == v; }) == kValidTypes.end()) {
-                reply = refuse("nozzle_volume_type error: " + type);
-            } else {
-                nozzle.second = type;
-                changed["nozzle_volume_type"] = type;
-            }
+        nozzle_now.diameter_mm = diameter->get<double>();
+        changed["nozzle_diameter"] = nozzle_now.diameter_mm;
+    }
+    std::string refusal;
+    if (const json* volume_type = helix::json_util::find_member(params, "volume_type");
+        volume_type != nullptr && !volume_type->is_null()) {
+        const bool valid =
+            volume_type->is_string() && (volume_type->get<std::string>() == nozzle::kStandard ||
+                                         volume_type->get<std::string>() == nozzle::kHighFlow);
+        if (valid) {
+            std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
+            fitted_nozzles_[static_cast<size_t>(*head)].volume_type =
+                volume_type->get<std::string>();
+            changed["nozzle_volume_type"] = volume_type->get<std::string>();
+        } else {
+            refusal =
+                "nozzle_volume_type error: " +
+                (volume_type->is_string() ? volume_type->get<std::string>() : volume_type->dump());
         }
     }
-    if (!changed.empty()) {
-        const std::string object = head == 0 ? "extruder" : "extruder" + std::to_string(head);
-        dispatch_status_update({{object, changed}});
-        spdlog::info("[MoonrakerClientMock] {} nozzle set: {}", object, changed.dump());
-    }
-    return reply;
+
+    const std::string object = *head == 0 ? "extruder" : "extruder" + std::to_string(*head);
+    dispatch_status_update(json{{object, changed}});
+    spdlog::info("[MoonrakerClientMock] {} nozzle set: {}", object, changed.dump());
+    return refusal.empty() ? json{{"state", "success"}} : refuse(refusal);
+}
+
+bool MoonrakerClientMock::Impl::nozzle_calibration_active() const {
+    std::lock_guard<std::mutex> lock(nozzle_cal_mutex_);
+    return nozzle_cal_active_;
 }
 
 bool MoonrakerClientMock::Impl::simulate_nozzle_offset_calibration(
@@ -4169,7 +4265,25 @@ void MoonrakerClientMock::Impl::advance_print_start_simulation() {
 
 // Restart Simulation Helper Methods
 
+void MoonrakerClientMock::Impl::deliver_klippy_notification(const std::string& method) {
+    // Nothing reaches a client whose link is down.
+    if (sim_link_down_) {
+        return;
+    }
+    helix::SharedCallback<void()> on_connected;
+    helix::SharedCallback<void()> on_disconnected;
+    {
+        std::lock_guard<std::mutex> lock(connect_callbacks_mutex_);
+        on_connected = last_on_connected_;
+        on_disconnected = last_on_disconnected_;
+    }
+    dispatch_method_callback(method, json{{"jsonrpc", "2.0"}, {"method", method}});
+    hub_.handle_klippy_notification(method, on_connected, on_disconnected);
+}
+
 void MoonrakerClientMock::Impl::trigger_restart(bool is_firmware) {
+    // Klippy's process goes away, and Moonraker says so before anything else.
+    deliver_klippy_notification("notify_klippy_disconnected");
     klippy_state_.store(KlippyState::STARTUP);
     motor_confirm_axes_.clear();
     apply_written_config();
@@ -4223,13 +4337,8 @@ void MoonrakerClientMock::Impl::trigger_restart(bool is_firmware) {
         dispatch_configfile_update();
     }
 
-    // Dispatch klippy state change notification
-    json status = {{"webhooks",
-                    {{"state", "startup"},
-                     {"state_message", is_firmware ? "Firmware restart in progress"
-                                                   : "Klipper restart in progress"}}}};
-    dispatch_status_update(status);
-
+    // No status frame while Klippy is down: its subscription went with it, and the
+    // client hears of it again through notify_klippy_ready or its printer.info poll.
     spdlog::info("[MoonrakerClientMock] {} triggered - klippy_state='startup'",
                  is_firmware ? "FIRMWARE_RESTART" : "RESTART");
 
@@ -4269,15 +4378,19 @@ void MoonrakerClientMock::Impl::trigger_restart(bool is_firmware) {
             const KlippyState outcome = restart_outcome_.load();
             klippy_state_.store(outcome);
             const bool ready = outcome == KlippyState::READY;
-            const std::string message =
-                ready ? "Printer is ready"
-                      : (klippy_error_message_.empty() ? "Config error" : klippy_error_message_);
-            json ready_status = {
-                {"webhooks", {{"state", ready ? "ready" : "error"}, {"state_message", message}}}};
-            // Named, not virtual: a test subclass's destructor runs before this
-            // class's joins the thread, and a virtual call here would read the
-            // vtable it is rewriting.
-            hub_.MoonrakerClientMock::dispatch_status_update(ready_status);
+            if (ready) {
+                // Moonraker announces a clean start; the frame stands in for the
+                // webhooks state the rediscovery's subscription reply carries.
+                hub_.dispatch_status_update(json{
+                    {"webhooks", {{"state", "ready"}, {"state_message", "Printer is ready"}}}});
+                deliver_klippy_notification("notify_klippy_ready");
+            } else {
+                // A failed start is never announced: the client's printer.info poll
+                // finds it, queued behind the disconnect's SHUTDOWN. The mock has no
+                // health timer, so it takes that poll step itself, which also ends
+                // the poll.
+                hub_.poll_klippy_state();
+            }
 
             spdlog::info("[MoonrakerClientMock] {} complete - klippy_state='{}'",
                          is_firmware ? "FIRMWARE_RESTART" : "RESTART", ready ? "ready" : "error");

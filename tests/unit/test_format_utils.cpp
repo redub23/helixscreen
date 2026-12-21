@@ -1,9 +1,12 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../test_helpers/scoped_tz.h"
 #include "display_format.h"
 #include "format_utils.h"
+#include "locale_formats.h"
 #include "lvgl.h"
+#include "print_progress_text.h"
 
 #include <cstring>
 #include <ctime>
@@ -14,17 +17,13 @@
 
 using namespace helix::format;
 
-// =============================================================================
 // UNAVAILABLE constant
-// =============================================================================
 
 TEST_CASE("UNAVAILABLE constant is em dash", "[format_utils]") {
     CHECK(std::string(UNAVAILABLE) == "—");
 }
 
-// =============================================================================
 // Percentage formatting
-// =============================================================================
 
 TEST_CASE("format_percent basic cases", "[format_utils][percent]") {
     char buf[16];
@@ -59,9 +58,7 @@ TEST_CASE("format_percent_float with decimals", "[format_utils][percent]") {
     }
 }
 
-// =============================================================================
 // Distance formatting
-// =============================================================================
 
 TEST_CASE("format_distance_mm with precision", "[format_utils][distance]") {
     char buf[32];
@@ -77,9 +74,7 @@ TEST_CASE("format_distance_mm with precision", "[format_utils][distance]") {
     }
 }
 
-// =============================================================================
 // Speed formatting
-// =============================================================================
 
 TEST_CASE("format_speed_mm_s", "[format_utils][speed]") {
     char buf[32];
@@ -113,9 +108,7 @@ TEST_CASE("format_speed_mm_s_float", "[format_utils][speed]") {
     }
 }
 
-// =============================================================================
 // Acceleration formatting
-// =============================================================================
 
 TEST_CASE("format_accel_mm_s2", "[format_utils][accel]") {
     char buf[32];
@@ -125,9 +118,7 @@ TEST_CASE("format_accel_mm_s2", "[format_utils][accel]") {
     CHECK(std::string(format_accel_mm_s2(0.0, buf, sizeof(buf))) == "0 mm/s²");
 }
 
-// =============================================================================
 // Frequency formatting
-// =============================================================================
 
 TEST_CASE("format_frequency_hz", "[format_utils][frequency]") {
     char buf[32];
@@ -137,9 +128,7 @@ TEST_CASE("format_frequency_hz", "[format_utils][frequency]") {
     CHECK(std::string(format_frequency_hz(0.0, buf, sizeof(buf))) == "0.0 Hz");
 }
 
-// =============================================================================
 // Buffer safety
-// =============================================================================
 
 TEST_CASE("formatters handle small buffers safely", "[format_utils][safety]") {
     char tiny[4];
@@ -155,9 +144,7 @@ TEST_CASE("formatters handle small buffers safely", "[format_utils][safety]") {
     }
 }
 
-// =============================================================================
 // Duration formatting (padded)
-// =============================================================================
 
 TEST_CASE("duration_padded shows seconds under 5 minutes", "[format_utils][duration]") {
     SECTION("zero seconds") {
@@ -196,9 +183,7 @@ TEST_CASE("duration_padded shows seconds under 5 minutes", "[format_utils][durat
     }
 }
 
-// =============================================================================
 // Duration remaining formatting
-// =============================================================================
 
 TEST_CASE("duration_remaining shows seconds under 5 minutes", "[format_utils][duration]") {
     SECTION("zero seconds") {
@@ -235,9 +220,7 @@ TEST_CASE("duration_remaining shows seconds under 5 minutes", "[format_utils][du
     }
 }
 
-// =============================================================================
 // Filament length formatting
-// =============================================================================
 
 TEST_CASE("format_filament_length formats correctly", "[format_utils][filament]") {
     SECTION("sub-meter values show as mm") {
@@ -260,9 +243,7 @@ TEST_CASE("format_filament_length formats correctly", "[format_utils][filament]"
     }
 }
 
-// =============================================================================
 // Short date formatting (helix::ui)
-// =============================================================================
 
 TEST_CASE("format_short_date current year omits year", "[format_utils][date]") {
     // Build a timestamp for March 10 of the current year
@@ -311,9 +292,7 @@ TEST_CASE("format_short_date handles zero timestamp", "[format_utils][date]") {
     CHECK(result != "Unknown");
 }
 
-// =============================================================================
 // ETA clock time formatting
-// =============================================================================
 
 // Helper: build a local time_t from hour:minute on 2026-03-27
 static std::time_t make_ref_time(int hour, int minute) {
@@ -371,9 +350,64 @@ TEST_CASE("eta_clock_time produces clock time from remaining seconds", "[format_
     }
 }
 
-// =============================================================================
+TEST_CASE("finish_clock counts the calendar days the finish falls after today",
+          "[format_utils][eta]") {
+    // Same day, then just past midnight, then two midnights later.
+    auto same = finish_clock(3 * 3600, make_ref_time(14, 0), true);
+    CHECK(same.time == "17:00");
+    CHECK(same.days_later == 0);
+
+    auto tomorrow = finish_clock(2 * 60, make_ref_time(23, 59), true);
+    CHECK(tomorrow.time == "0:01");
+    CHECK(tomorrow.days_later == 1);
+
+    auto later = finish_clock(34 * 3600, make_ref_time(14, 0));
+    CHECK(later.time == "12:00 AM");
+    CHECK(later.days_later == 2);
+
+    CHECK(finish_clock(0, make_ref_time(14, 0)).time.empty());
+}
+
+TEST_CASE("finish_clock writes the 12-hour marker in the active language", "[format_utils][eta]") {
+    helix::locale::locale_set_language("ko");
+    const auto pm = finish_clock(3 * 3600, make_ref_time(14, 0));
+    const auto am = finish_clock(34 * 3600, make_ref_time(14, 0));
+    helix::locale::locale_set_language("en");
+    CHECK(pm.time == "오후 5:00");
+    CHECK(am.time == "오전 12:00");
+}
+
+TEST_CASE("finish_clock reads the clock across a daylight-saving change", "[format_utils][eta]") {
+    // New York springs forward at 2:00 on 2026-03-08: 36 hours after 14:00 on the
+    // 7th is 03:00 on the 9th, not 02:00, and still two days later.
+    helix::test::ScopedTz tz("America/New_York");
+    struct tm t = {};
+    t.tm_year = 126;
+    t.tm_mon = 2;
+    t.tm_mday = 7;
+    t.tm_hour = 14;
+    t.tm_isdst = -1;
+    const std::time_t now = mktime(&t);
+
+    auto across = finish_clock(36 * 3600, now, true);
+    CHECK(across.time == "3:00");
+    CHECK(across.days_later == 2);
+
+    // 23:30 plus an hour lands at 00:30 on the change day: one day later.
+    t.tm_hour = 23;
+    t.tm_min = 30;
+    auto midnight = finish_clock(3600, mktime(&t), true);
+    CHECK(midnight.time == "0:30");
+    CHECK(midnight.days_later == 1);
+}
+
+TEST_CASE("finish_text names the day only when the finish is a later one", "[format_utils][eta]") {
+    CHECK(helix::ui::finish_text({"10:21 PM", 0}) == "Done 10:21 PM");
+    CHECK(helix::ui::finish_text({"0:01", 1}) == "Done 0:01 +1");
+    CHECK(helix::ui::finish_text({"", 0}).empty());
+}
+
 // Second-resolution time formatting (helix::ui)
-// =============================================================================
 
 TEST_CASE("format_time_with_seconds matches format_time plus seconds", "[format][time]") {
     struct tm t {};

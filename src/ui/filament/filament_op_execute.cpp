@@ -9,6 +9,7 @@
 #include "ui_temperature_utils.h"
 
 #include "ams_backend.h"
+#include "ams_next_spool.h"
 #include "ams_print_routing.h"
 #include "ams_state.h"
 #include "ams_tool_park.h"
@@ -23,9 +24,11 @@
 #include "lvgl.h"
 #include "moonraker_api.h"
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "safety_settings_manager.h"
 #include "standard_macros.h"
+#include "system/usage_actions.h"
 #include "tool_state.h"
 #include "toolhead_homing.h"
 
@@ -201,6 +204,15 @@ bool read_unload_target_loaded(AmsBackend* backend, const AmsSystemInfo& info, i
                                    info.current_slot == target_slot, info.filament_loaded,
                                    backend->toolhead_filament_unaccounted().value_or(false)) ||
            backend->slot_filament_parked_in_toolhead(target_slot);
+}
+
+OpButtonGating read_external_spool_gating(AmsBackend* backend, PrintState lifecycle) {
+    AmsSystemInfo info;
+    if (backend)
+        info = backend->get_system_info();
+    return compute_op_button_gating(build_external_spool_gating_state(
+        read_unload_target_loaded(backend, info, kExternalSpoolSlot), backend && info.is_busy(),
+        lifecycle, backend && backend->filament_ops_self_home()));
 }
 
 FilamentOpPlan plan_live_unload(const BackendCaps& caps, int target_slot, bool target_is_loaded) {
@@ -748,6 +760,7 @@ void execute_filament_load(AmsBackend* backend, int slot, const FilamentOpSurfac
         dispatch_load(backend, slot, surface, plan, 0);
         return;
     }
+    helix::usage::count(helix::usage::Action::FilamentLoadUi);
     const PreheatSkip skip = preheat_skip_reason(plan, StandardMacroSlot::LoadFilament, backend);
     preheat_then(
         FilamentHeatOp::Load, skip, slot, surface,
@@ -909,6 +922,7 @@ void execute_filament_unload(AmsBackend* backend, int slot, bool target_is_loade
         dispatch_unload(backend, slot, surface, plan, 0);
         return;
     }
+    helix::usage::count(helix::usage::Action::FilamentUnloadUi);
     const PreheatSkip skip = preheat_skip_reason(plan, StandardMacroSlot::UnloadFilament, backend);
     preheat_then(
         FilamentHeatOp::Unload, skip, slot, surface,
@@ -1016,6 +1030,7 @@ void execute_filament_purge(const char* log_tag) {
     if (!get_moonraker_api()) {
         return;
     }
+    helix::usage::count(helix::usage::Action::FilamentPurge);
     // A purge pushes whatever is already in the melt zone: the loaded lane names it.
     AmsBackend* backend = AmsState::instance().get_backend();
     FilamentOpSurface surface;
@@ -1026,5 +1041,33 @@ void execute_filament_purge(const char* log_tag) {
         [log_tag](FilamentOpTicket ticket) { dispatch_purge(log_tag, ticket); },
         [log_tag](FilamentOpTicket ticket) { dispatch_purge(log_tag, ticket); });
 }
+
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+helix::INextSpoolAssign* next_spool_assign() {
+    AmsBackend* backend = AmsState::instance().get_backend();
+    return backend ? backend->as<helix::INextSpoolAssign>() : nullptr;
+}
+
+bool assign_next_load(int spool_id) {
+    helix::INextSpoolAssign* next = next_spool_assign();
+    if (!next) {
+        NOTIFY_WARNING("{}", lv_tr("No Multi-Filament System connected"));
+        return false;
+    }
+    const AmsError result = next->assign_next_spool(spool_id);
+    if (!result.success()) {
+        notify_ams_error(result, spool_id > 0 ? lv_tr("Assign to next load failed")
+                                              : lv_tr("Cancel next load failed"));
+        return false;
+    }
+    // A system that shows the pending spool says so in its own status line;
+    // one that does not gets the only confirmation there will be.
+    if (spool_id > 0 && !next->reports_pending_next_spool()) {
+        NOTIFY_INFO("{}", fmt::format(fmt::runtime(lv_tr("Spool #{} goes to the next lane loaded")),
+                                      spool_id));
+    }
+    return true;
+}
+#endif // HELIX_HAS_AMS_DEVICE_EXTRAS
 
 } // namespace helix::ui

@@ -4,6 +4,7 @@
 #include "helix/ui/text_metrics.h"
 
 #include "lvgl/src/misc/lv_text_private.h" // lv_text_get_width
+#include "theme_manager.h"
 
 #include <algorithm>
 #include <climits>
@@ -88,6 +89,11 @@ int32_t label_width(lv_obj_t* label) {
                       lv_obj_get_style_text_letter_space(label, LV_PART_MAIN));
 }
 
+int32_t gap_beside(lv_obj_t* line) {
+    const int32_t own = line ? lv_obj_get_style_pad_column(line, LV_PART_MAIN) : 0;
+    return std::max<int32_t>(own, theme_manager_get_spacing("space_xs"));
+}
+
 void show_label_that_fits(lv_obj_t* full, lv_obj_t* fallback, int32_t reserved) {
     if (!full || !fallback) {
         return;
@@ -101,6 +107,15 @@ void show_label_that_fits(lv_obj_t* full, lv_obj_t* fallback, int32_t reserved) 
     // DECLARATIVE_OK: measured layout; which line shows depends on drawn text width.
     lv_obj_set_hidden(full, !fits);
     lv_obj_set_hidden(fallback, fits);
+}
+
+const char* text_that_fits(lv_obj_t* label, const char* full, const char* fallback) {
+    if (!label || !full) {
+        return fallback;
+    }
+    const int32_t wide = text_width(full, lv_obj_get_style_text_font(label, LV_PART_MAIN),
+                                    lv_obj_get_style_text_letter_space(label, LV_PART_MAIN));
+    return fits_beside(lv_obj_get_content_width(label), 0, wide) ? full : fallback;
 }
 
 } // namespace helix::ui

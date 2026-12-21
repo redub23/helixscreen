@@ -14,7 +14,9 @@
 #include "core/update_queue.h"
 #include "lvgl/lvgl.h"
 #include "moonraker_types.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "temperature_history_manager.h"
 #include "temperature_sensor_manager.h"
 
@@ -25,9 +27,7 @@
 
 using namespace helix;
 
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
 // XMLTestFixture brings the theme up, as the app does before any graph exists: a graph
 // binds the theme's change subject when it is created.
@@ -258,10 +258,10 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
         SeriesId id = controller->series_id_for(name);
         REQUIRE(id != SeriesId::None);
         return lv_chart_get_series_y_array(
-            chart, helix::temp_graph_internal::find_meta_by_id(graph, id)->chart_series)[0];
+            chart, helix::temp_graph::detail::find_meta_by_id(graph, id)->chart_series)[0];
     };
     auto target_of = [&](const char* name) {
-        return helix::temp_graph_internal::find_meta_by_id(graph, controller->series_id_for(name))
+        return helix::temp_graph::detail::find_meta_by_id(graph, controller->series_id_for(name))
             ->target_temp;
     };
 
@@ -278,9 +278,7 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
     ps.temperature_state().set_chamber_heater_name("");
 }
 
-// ============================================================================
 // Regression test for #1124 — persistent graph misses post-connect history
-// ============================================================================
 //
 // A graph built before the WebSocket connects (persistent panels created at
 // app startup: filament mini graph, home dashboard widget) runs its
@@ -417,9 +415,7 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
     CHECK(count_series_points_eq(controller->graph(), 2000) > 0);
 }
 
-// ============================================================================
 // Regression tests for #1117 — deferred-delete / queued-callback races
-// ============================================================================
 //
 // Crash signature: SIGSEGV in TempGraphController::setup_observers() on K1
 // after ~6h uptime. Root cause: a queued connection-state observer fires
@@ -531,9 +527,7 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
     REQUIRE(controller == nullptr);
 }
 
-// ============================================================================
 // Regression: series built before extruder discovery must still go live
-// ============================================================================
 //
 // get_extruder_temp_subject() is a plain map lookup that returns nullptr until
 // PrinterTemperatureState::init_extruders() runs. Persistent graphs (the home
@@ -607,7 +601,7 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
     // Nozzle is the first series: read its newest sample and ring position.
     auto* g = controller->graph();
     auto* nozzle =
-        helix::temp_graph_internal::find_meta_by_id(g, controller->series_id_for("extruder"))
+        helix::temp_graph::detail::find_meta_by_id(g, controller->series_id_for("extruder"))
             ->chart_series;
     auto newest = [&] {
         const uint32_t pc = lv_chart_get_point_count(g->chart);
@@ -676,9 +670,7 @@ TEST_CASE("sample_due puts every series on the same wall-clock slots", "[temp_gr
     CHECK_FALSE(TempGraphController::sample_due(base + 100, base + slot - 100));
 }
 
-// ============================================================================
 // A controller whose chart was deleted stops feeding it
-// ============================================================================
 
 TEST_CASE_METHOD(TempGraphControllerFixture,
                  "Controller makes no graph calls after its container is deleted",
@@ -708,15 +700,13 @@ TEST_CASE_METHOD(TempGraphControllerFixture,
     controller.reset();
 }
 
-// ============================================================================
 // Per-series visibility (TempGraphSeriesSpec::visible, set_series_visible)
-// ============================================================================
 
 namespace {
 
 bool controller_series_visible(TempGraphController& controller, const std::string& name) {
-    const auto* meta = helix::temp_graph_internal::find_meta_by_id(controller.graph(),
-                                                                   controller.series_id_for(name));
+    const auto* meta = helix::temp_graph::detail::find_meta_by_id(controller.graph(),
+                                                                  controller.series_id_for(name));
     REQUIRE(meta != nullptr);
     return meta->visible;
 }
@@ -740,9 +730,8 @@ TEST_CASE_METHOD(TempGraphControllerFixture, "A hidden series keeps recording it
     REQUIRE_FALSE(controller_series_visible(*controller, "extruder"));
 
     auto* g = controller->graph();
-    auto* ser =
-        helix::temp_graph_internal::find_meta_by_id(g, controller->series_id_for("extruder"))
-            ->chart_series;
+    auto* ser = helix::temp_graph::detail::find_meta_by_id(g, controller->series_id_for("extruder"))
+                    ->chart_series;
     const auto newest = [&] {
         const uint32_t pc = lv_chart_get_point_count(g->chart);
         const uint32_t sp = lv_chart_get_x_start_point(g->chart, ser);

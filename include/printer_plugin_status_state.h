@@ -110,9 +110,7 @@ class PrinterPluginStatusState {
      */
     void deinit_subjects();
 
-    // ========================================================================
     // Setters
-    // ========================================================================
 
     /**
      * @brief Set helix plugin installed status
@@ -217,9 +215,7 @@ class PrinterPluginStatusState {
      */
     void set_helix_macros_restart_pending(bool pending);
 
-    // ========================================================================
     // Subject accessors
-    // ========================================================================
 
     /// -1 unknown, else a kHelixPlugin* value (0 absent, 1 installed and enabled)
     lv_subject_t* get_helix_plugin_installed_subject() {
@@ -304,9 +300,7 @@ class PrinterPluginStatusState {
         return &plr_saving_enabled_;
     }
 
-    // ========================================================================
     // Query methods
-    // ========================================================================
 
     /**
      * @brief Plugin presence as published, without collapsing the unknown
@@ -344,8 +338,8 @@ class PrinterPluginStatusState {
     helix::Subject plr_saving_enabled_{};
     helix::Subject plr_mesh_include_{};
     std::function<bool()> is_local_;
-    /// Never null. Held by pointer so printer_state.h, which holds this class by
-    /// value, compiles against json_fwd.h instead of the whole json library.
+    /// Never null. Held by pointer so this header compiles against json_fwd.h
+    /// instead of the whole json library.
     std::unique_ptr<nlohmann::json> stored_opt_ins_;
     std::array<helix::Subject, kPluginSwitchFeatures.size()> switch_mode_{};
     std::array<helix::Subject, kPluginSwitchFeatures.size()> switch_on_{};

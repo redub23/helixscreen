@@ -15,9 +15,7 @@ using nlohmann::json;
 
 namespace ju = helix::json_util;
 
-// ============================================================================
 // safe_string tests
-// ============================================================================
 
 TEST_CASE("safe_string returns value for normal string", "[json_utils]") {
     json j = {{"name", "PLA Red"}};
@@ -46,9 +44,7 @@ TEST_CASE("safe_string handles empty string", "[json_utils]") {
     CHECK(helix::json_util::safe_string(j, "name") == "");
 }
 
-// ============================================================================
 // safe_int tests
-// ============================================================================
 
 TEST_CASE("safe_int returns value for normal int", "[json_utils]") {
     json j = {{"id", 42}};
@@ -89,9 +85,7 @@ TEST_CASE("safe_int handles float JSON values", "[json_utils]") {
     CHECK(helix::json_util::safe_int(j, "id") == 3);
 }
 
-// ============================================================================
 // safe_float tests
-// ============================================================================
 
 TEST_CASE("safe_float returns value for normal float", "[json_utils]") {
     json j = {{"density", 1.24f}};
@@ -139,9 +133,7 @@ TEST_CASE("safe_float returns default for inf string", "[json_utils]") {
     CHECK(helix::json_util::safe_float(j, "weight") == 0.0f);
 }
 
-// ============================================================================
 // safe_double tests
-// ============================================================================
 
 TEST_CASE("safe_double returns value for normal double", "[json_utils]") {
     json j = {{"weight", 1000.5}};
@@ -174,11 +166,9 @@ TEST_CASE("safe_double returns default for infinity value", "[json_utils]") {
     CHECK(helix::json_util::safe_double(j, "weight") == 0.0);
 }
 
-// ============================================================================
 // Non-object receiver — every helper must survive `j` itself not being an
 // object. nlohmann's .value() throws type_error.306 here; contains() returns
 // false without throwing, which is what the helpers are built on.
-// ============================================================================
 
 TEST_CASE("helpers return default when receiver is not an object", "[json_utils]") {
     const json nul = json(nullptr);
@@ -206,9 +196,7 @@ TEST_CASE("default-constructed json is a safe receiver", "[json_utils]") {
     CHECK(ju::safe_string(data, "version", "unknown") == "unknown");
 }
 
-// ============================================================================
 // safe_bool tests
-// ============================================================================
 
 TEST_CASE("safe_bool returns value for real booleans", "[json_utils]") {
     json j = {{"yes", true}, {"no", false}};
@@ -279,9 +267,7 @@ TEST_CASE("safe_bool returns default for object and array types", "[json_utils]"
     CHECK(ju::safe_bool(j, "a", true) == true);
 }
 
-// ============================================================================
 // safe_int range guard
-// ============================================================================
 
 TEST_CASE("safe_int returns default for values outside int range", "[json_utils]") {
     json j;
@@ -311,9 +297,7 @@ TEST_CASE("safe_int returns default for non-finite float", "[json_utils]") {
     CHECK(ju::safe_int(j, "v", -1) == -1);
 }
 
-// ============================================================================
 // safe_int64 tests
-// ============================================================================
 
 TEST_CASE("safe_int64 round-trips values int cannot hold", "[json_utils]") {
     json j;
@@ -356,9 +340,7 @@ TEST_CASE("safe_int64 rejects out-of-range and non-finite floats", "[json_utils]
     CHECK(ju::safe_int64(j, "v", -1) == -1);
 }
 
-// ============================================================================
 // safe_uint64 tests
-// ============================================================================
 
 TEST_CASE("safe_uint64 round-trips large unsigned values", "[json_utils]") {
     json j;
@@ -404,9 +386,7 @@ TEST_CASE("safe_uint64 rejects out-of-range and non-finite floats", "[json_utils
     CHECK(ju::safe_uint64(j, "v", 5u) == 5u);
 }
 
-// ============================================================================
 // safe_size_t tests
-// ============================================================================
 
 TEST_CASE("safe_size_t behaves as safe_uint64 within range", "[json_utils]") {
     json j = {{"v", 4096}};
@@ -437,9 +417,7 @@ TEST_CASE("safe_size_t rejects negatives rather than wrapping", "[json_utils]") 
     CHECK(ju::safe_size_t(j, "v", 5u) == static_cast<std::size_t>(5));
 }
 
-// ============================================================================
 // Notification payload
-// ============================================================================
 // A method callback is handed the whole JSON-RPC message, and Moonraker wraps a
 // notification's payload in a single-element params array. Three subscribers
 // walk down to it, so the walk is one function.
@@ -483,9 +461,7 @@ TEST_CASE("notification_payload rejects frames shaped any other way",
               .empty());
 }
 
-// ============================================================================
 // safe_dump
-// ============================================================================
 
 namespace {
 
@@ -533,9 +509,7 @@ TEST_CASE("safe_dump honors the indent argument", "[json_utils][safe_dump]") {
     CHECK(ju::safe_dump(j, 2).find("\n  ") != std::string::npos);
 }
 
-// ============================================================================
 // UTF-8 decoder table
-// ============================================================================
 
 TEST_CASE("dump() escapes multi-byte UTF-8 through the real decoder table",
           "[json_utils][safe_dump]") {
@@ -603,9 +577,7 @@ TEST_CASE("find_object find_array and find_path accept only the container they n
     CHECK(ju::find_path(j, "a", "0") == nullptr);
 }
 
-// ============================================================================
 // read_field / read_integer_field: strict readers, nullopt on any mismatch
-// ============================================================================
 
 TEST_CASE("read_field reads only the asked type", "[json_utils]") {
     json j = {{"s", ""}, {"b", true}, {"i", 7}, {"f", -2.75}, {"null", nullptr}};
@@ -621,6 +593,17 @@ TEST_CASE("read_field reads only the asked type", "[json_utils]") {
     CHECK(ju::read_integer_field(j, "i") == std::optional<int>(7));
     CHECK_FALSE(ju::read_integer_field(j, "f").has_value());
     CHECK_FALSE(ju::read_integer_field(j, "b").has_value());
+}
+
+TEST_CASE("read_integer refuses an integer an int cannot hold rather than wrapping it",
+          "[json_utils]") {
+    CHECK(ju::read_integer(json(2147483647)) == std::optional<int>(2147483647));
+    CHECK(ju::read_integer(json(-2147483647 - 1)) == std::optional<int>(-2147483647 - 1));
+    CHECK_FALSE(ju::read_integer(json(2147483648LL)).has_value());
+    CHECK_FALSE(ju::read_integer(json(-2147483649LL)).has_value());
+    // 2^32 + 1: wraps to 1 when narrowed.
+    CHECK_FALSE(ju::read_integer(json::parse("4294967297")).has_value());
+    CHECK_FALSE(ju::read_integer(json::parse("18446744073709551615")).has_value());
 }
 
 TEST_CASE("string_array builds the array json::array builds, in order", "[json_utils]") {
@@ -639,6 +622,29 @@ TEST_CASE("string_array of nothing is an empty array, not null", "[json_utils]")
     const json built = helix::json_util::string_array({});
     CHECK(built.is_array());
     CHECK(built.empty());
+}
+
+TEST_CASE("string_array over a runtime list keeps order, duplicates and emptiness",
+          "[json_utils]") {
+    const json built = helix::json_util::string_array(std::vector<std::string>{"b", "a", "b"});
+    CHECK(built == json::array({"b", "a", "b"}));
+    const json none = helix::json_util::string_array(std::vector<std::string>{});
+    CHECK(none.is_array());
+    CHECK(none.empty());
+}
+
+TEST_CASE("ObjectBuilder stores a 64-bit value past the int range as an integer",
+          "[json_utils][builder]") {
+    const std::int64_t big = 1'700'000'000'000LL;
+    // long and long long are distinct types on every target; both must store the value.
+    const json built = helix::json_util::ObjectBuilder()
+                           .add("timestamp", big)
+                           .add("ll", static_cast<long long>(big))
+                           .add("n", 3)
+                           .build();
+    REQUIRE(built["timestamp"].is_number_integer());
+    CHECK(built["timestamp"].get<std::int64_t>() == big);
+    CHECK(built.dump() == R"({"ll":1700000000000,"n":3,"timestamp":1700000000000})");
 }
 
 TEST_CASE("for_each_member visits every member of an object in key order",
@@ -678,6 +684,68 @@ TEST_CASE("for_each_element visits an array in order and skips objects", "[json_
     helix::json_util::for_each_element(json{{"a", 1}}, [&](const json&) { ++calls; });
     helix::json_util::for_each_element(json("str"), [&](const json&) { ++calls; });
     CHECK(calls == 0);
+}
+
+TEST_CASE("any_element stops at the first element the predicate accepts",
+          "[json_utils][for_each]") {
+    std::string seen;
+    const auto stop_at_two = [&](const json& e) {
+        seen += e.dump();
+        return e == 2;
+    };
+    CHECK(helix::json_util::any_element(json::array({1, 2, 3}), stop_at_two));
+    CHECK(seen == "12");
+
+    seen.clear();
+    CHECK_FALSE(helix::json_util::any_element(json::array({1, 3}), stop_at_two));
+    CHECK(seen == "13");
+
+    CHECK_FALSE(helix::json_util::any_element(json{{"a", 2}}, stop_at_two));
+    CHECK_FALSE(helix::json_util::any_element(json(2), stop_at_two));
+}
+
+TEST_CASE("any_member stops at the first member the predicate accepts, in key order",
+          "[json_utils][for_each]") {
+    std::string seen;
+    const auto stop_at_b = [&](const std::string& key, const json&) {
+        seen += key;
+        return key == "b";
+    };
+    CHECK(helix::json_util::any_member(json{{"c", 3}, {"a", 1}, {"b", 2}}, stop_at_b));
+    CHECK(seen == "ab");
+
+    seen.clear();
+    CHECK_FALSE(helix::json_util::any_member(json{{"c", 3}, {"a", 1}}, stop_at_b));
+    CHECK(seen == "ac");
+
+    CHECK_FALSE(helix::json_util::any_member(json::array({"b"}), stop_at_b));
+}
+
+TEST_CASE("for_each_member on a mutable object changes each value in place",
+          "[json_utils][for_each]") {
+    json obj = {{"a", 1}, {"b", {{"n", 2}}}};
+    std::string keys;
+    helix::json_util::for_each_member(obj, [&](const std::string& key, json& value) {
+        keys += key;
+        value = key + "!";
+    });
+    CHECK(keys == "ab");
+    CHECK(obj == json{{"a", "a!"}, {"b", "b!"}});
+
+    json not_object = json::array({1});
+    helix::json_util::for_each_member(not_object, [&](const std::string&, json& v) { v = 0; });
+    CHECK(not_object == json::array({1}));
+}
+
+TEST_CASE("for_each_element on a mutable array changes each element in place",
+          "[json_utils][for_each]") {
+    json arr = json::array({1, "x", nullptr});
+    helix::json_util::for_each_element(arr, [](json& e) { e = json::array({e}); });
+    CHECK(arr == json::array({json::array({1}), json::array({"x"}), json::array({nullptr})}));
+
+    json not_array = {{"a", 1}};
+    helix::json_util::for_each_element(not_array, [](json& e) { e = 0; });
+    CHECK(not_array == json{{"a", 1}});
 }
 
 TEST_CASE("null_object builds the object a brace-init list of nulls builds",

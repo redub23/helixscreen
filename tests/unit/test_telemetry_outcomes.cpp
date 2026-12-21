@@ -69,9 +69,7 @@ TEST_CASE("Failure class: no evidence is unknown for a failure and none for a ca
     CHECK(class_of("", false) == "none");
 }
 
-// ============================================================================
 // filament_op [telemetry][filament_op]
-// ============================================================================
 
 namespace {
 
@@ -160,4 +158,20 @@ TEST_CASE("Filament op error class: the fault's text picks a fixed class",
     CHECK(cls("Load timed out waiting for the gate sensor") == "sensor_timeout");
     CHECK(cls("Unit 1 is not responding") == "backend_error");
     CHECK(cls("") == "other");
+}
+
+TEST_CASE("Filament op tracker: a discarded operation reports nothing and the next starts clean",
+          "[telemetry][filament_op]") {
+    FilamentOpTracker t;
+    const auto now = FilamentOpTracker::Clock::now();
+    CHECK_FALSE(t.on_action(AmsAction::LOADING, now, false));
+    REQUIRE(t.active());
+
+    t.discard();
+    CHECK_FALSE(t.active());
+    CHECK_FALSE(t.on_action(AmsAction::IDLE, now, false));
+
+    auto next = run(t, {AmsAction::LOADING, AmsAction::IDLE});
+    REQUIRE(next);
+    CHECK(next->outcome == FilamentOpOutcome::Succeeded);
 }

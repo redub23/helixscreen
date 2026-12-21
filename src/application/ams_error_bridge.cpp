@@ -10,6 +10,7 @@
 #include "fault_surface_correlation.h"
 #include "lvgl.h"
 #include "post_op_cooldown_manager.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include <spdlog/spdlog.h>
@@ -39,9 +40,11 @@ void AmsErrorBridge::start() {
         [](AmsErrorBridge* self, const char* detail) { self->on_detail_changed(detail); },
         AmsState::instance().get_subjects_lifetime());
 
+    // Backend data landing can raise a fault on its own: INDX's stop record
+    // can arrive after the pause and its reason have already been seen.
     data_revision_observer_ = helix::ui::observe<int>(
         AmsState::instance().get_ams_data_revision_subject(), this,
-        [](AmsErrorBridge* self, int) { self->refresh_shown_lane_actions(); },
+        [](AmsErrorBridge* self, int) { self->evaluate_current_error_with_cause(); },
         AmsState::instance().get_subjects_lifetime());
 
     auto& printer = get_printer_state();
@@ -71,8 +74,8 @@ bool AmsErrorBridge::shown_fault_still_stands() const {
     if (shown == nullptr) {
         return false;
     }
-    const auto standing = AmsState::instance().standing_fault_for(*shown);
-    return standing && standing->detail == shown->detail;
+    // The same fault by source and code: its cause text can change under it.
+    return AmsState::instance().standing_fault_for(*shown).has_value();
 }
 
 void AmsErrorBridge::refresh_shown_lane_actions() {
@@ -88,6 +91,15 @@ void AmsErrorBridge::refresh_shown_lane_actions() {
     const helix::ErrorEvent* shown = presenter_.shown_fault();
     if (shown == nullptr) {
         return;
+    }
+    if (held_past_edge_) {
+        // Nothing else re-presents a held fault, so it takes the standing
+        // copy's words here.
+        if (const auto standing = AmsState::instance().standing_fault_for(*shown);
+            standing && standing->detail != shown->detail) {
+            presenter_.present(*standing);
+            return;
+        }
     }
     helix::ErrorEvent next = *shown;
     auto& actions = next.recovery_actions;
@@ -164,7 +176,17 @@ void AmsErrorBridge::evaluate_current_error_with_cause() {
 void AmsErrorBridge::on_action_changed(int action) {
     const bool now_error = (action == static_cast<int>(AmsAction::ERROR));
     const bool was_error = (prev_action_ == static_cast<int>(AmsAction::ERROR));
+    const bool was_idle = (prev_action_ == static_cast<int>(AmsAction::IDLE));
     prev_action_ = action;
+    // A new operation starting closes whatever fault episode came before it. A
+    // fault raised from the console (Happy Hare's load failure) never takes the
+    // action through ERROR, so without this boundary the same text failing on
+    // the next load would stay suppressed as "already answered". The load a
+    // recovery tap started is that answer at work, not a new operation.
+    if (was_idle && !now_error && action != static_cast<int>(AmsAction::IDLE) &&
+        !presenter_.watching_load()) {
+        presenter_.forget_handled_fault();
+    }
     if (now_error && !was_error) {
         held_past_edge_ = false;
         // Disarm the post-op cooldown an EARLIER operation left running. Nothing

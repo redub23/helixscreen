@@ -111,9 +111,7 @@ run_env_setup() {
     sh -c ". \"$BATS_TEST_TMPDIR/env_setup.sh\" && echo \"\$$1\""
 }
 
-# =============================================================================
 # Display backend defaulting
-# =============================================================================
 
 @test "launcher defaults HELIX_DISPLAY_BACKEND to fbdev on Linux" {
     # Only meaningful on Linux, but the logic checks uname
@@ -139,9 +137,7 @@ run_env_setup() {
     [ "$result" = "sdl" ]
 }
 
-# =============================================================================
 # Env file sourcing
-# =============================================================================
 
 @test "launcher sources helixscreen.env from install dir" {
     cat > "$MOCK_INSTALL/config/helixscreen.env" << 'EOF'
@@ -195,9 +191,7 @@ EOF
     [ "$result_port" = "7125" ]
 }
 
-# =============================================================================
 # Precedence: environment > env file > hardcoded default
-# =============================================================================
 
 @test "existing env var takes precedence over env file" {
     cat > "$MOCK_INSTALL/config/helixscreen.env" << 'EOF'
@@ -315,9 +309,7 @@ EOF
     [ "$result" = "sdl" ]
 }
 
-# =============================================================================
 # No env file present
-# =============================================================================
 
 @test "launcher works with no env file present" {
     # No helixscreen.env in either location
@@ -331,9 +323,7 @@ EOF
     fi
 }
 
-# =============================================================================
 # All env file variables from helixscreen.env are supported
-# =============================================================================
 
 @test "env file supports HELIX_FB_DEVICE" {
     cat > "$MOCK_INSTALL/config/helixscreen.env" << 'EOF'
@@ -371,9 +361,7 @@ EOF
     [ "$result" = "5000" ]
 }
 
-# =============================================================================
 # Tolerant parsing: common user typos that historically silently no-op'd
-# =============================================================================
 
 @test "env file accepts 'export VAR=value' (bash habit)" {
     cat > "$MOCK_INSTALL/config/helixscreen.env" << 'EOF'
@@ -444,13 +432,11 @@ EOF
     echo "$err_output" | grep -qE "warning.*invalid variable name|warning.*ignored malformed line"
 }
 
-# =============================================================================
 # Trust gate: the parse evaluates file lines, so owner and mode decide whether
 # the file is read at all. A refused file is skipped with a warning naming the
 # fix; the launcher comes up (or answers --print-env) on defaults. Coverage of
 # both branches of the owner rule needs uids the test user cannot produce, so
 # `stat` is faked on PATH for those (same technique as the heap-diag uname).
-# =============================================================================
 
 # Fake stat answering the gate's exact question (`stat -L -c '%u %a' FILE`)
 # with a fixed uid/mode pair, on every call alike - so a self-heal re-stat
@@ -729,10 +715,8 @@ run_launcher_as_root() {
     grep -q "cannot determine owner/mode" "$BATS_TEST_TMPDIR/refuse.log"
 }
 
-# =============================================================================
 # No stat at all: Forge-X's BusyBox (AD5M) ships without the applet, so the
 # trust gate reads owner, mode and link count from `ls -lnLd` instead.
-# =============================================================================
 
 # A stat that is not there: BusyBox answers a missing applet like this.
 make_no_stat() {
@@ -1198,7 +1182,6 @@ devel_doc_env_keys() {
     grep -q "owned by uid 1000" "$BATS_TEST_TMPDIR/gate.log"
 }
 
-# =============================================================================
 # Launcher -> app handoff (prestonbrown/helixscreen#1712)
 #
 # A refusal only the log knows about changes nothing for the user, so the
@@ -1207,7 +1190,6 @@ devel_doc_env_keys() {
 # observes exactly the value the app would read: the same parse runs, then the
 # variable is printed - and the handoff variables are unset before the parse,
 # so an ambient value cannot forge a refusal.
-# =============================================================================
 
 @test "a refused env file is handed to the app as HELIX_ENV_FILE_REFUSED" {
     cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
@@ -1329,13 +1311,11 @@ devel_doc_env_keys() {
     [ "$(cat "$BATS_TEST_TMPDIR/skipped.out")" = "" ]
 }
 
-# =============================================================================
 # MALLOC_ARENA_MAX on memory-constrained boards
 #
 # These extract the block from the REAL helix-launcher.sh rather than copying it
 # into the harness above. A copied snippet passes forever after the original is
 # changed or deleted; extraction fails loudly instead (assert_extracted).
-# =============================================================================
 
 # The arena block and the MemTotal reader it calls, out of the launcher.
 extract_arena_block() {
@@ -1370,19 +1350,34 @@ assert_extracted() {
     grep -q "MALLOC_ARENA_MAX" "$BATS_TEST_TMPDIR/arena_block.sh"
 }
 
-@test "arena cap: applied on a CC1-sized board (114 MB)" {
+@test "arena cap: one arena on a CC1-sized board (114 MB)" {
     result=$(run_arena_block 114656)
     assert_extracted
-    [ "$result" = "2" ]
+    [ "$result" = "1" ]
 }
 
-@test "arena cap: applied on an AD5M-sized board (110 MB)" {
+@test "arena cap: one arena on an AD5M-sized board (110 MB)" {
     result=$(run_arena_block 110404)
     assert_extracted
-    [ "$result" = "2" ]
+    [ "$result" = "1" ]
 }
 
-@test "arena cap: applied on a K2 Plus-sized board (488 MB)" {
+@test "arena cap: one arena on a K1C-sized board (209 MB)" {
+    result=$(run_arena_block 214000)
+    assert_extracted
+    [ "$result" = "1" ]
+}
+
+@test "arena cap: two arenas from 256 MB up" {
+    # The tier line itself: 256 MB exactly is the two-arena tier.
+    result=$(run_arena_block 262144)
+    assert_extracted
+    [ "$result" = "2" ]
+    result=$(run_arena_block 262143)
+    [ "$result" = "1" ]
+}
+
+@test "arena cap: two arenas on a K2 Plus-sized board (488 MB)" {
     # Closest measured device below the threshold — pins the gap, so moving the
     # line down past 488 MB has to be a deliberate edit, not an accident.
     result=$(run_arena_block 499952)
@@ -1453,7 +1448,6 @@ assert_extracted() {
     [ "$output" = "exit-ok:unset" ]
 }
 
-# =============================================================================
 # AD5X heap-diag predicate — ZMOD or Forge-X
 #
 # Same extraction discipline as the arena block: pull the real block out of
@@ -1463,7 +1457,6 @@ assert_extracted() {
 # sandbox fake root — these tests must never create /ZMOD or /usr/prog on the
 # build host. Pinned to the SAME truth table as the C++ predicate
 # helix::flashforge_mod_tree() (tests/unit/test_platform_info.cpp).
-# =============================================================================
 
 # Echo the resulting MALLOC_CHECK_ (empty when the block left it unset) for a
 # given fake uname -m and sandbox rootfs layout.

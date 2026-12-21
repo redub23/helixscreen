@@ -263,7 +263,7 @@ void render_heatmap_overlay(lv_layer_t* layer, const bed_mesh_renderer_t* render
     lv_draw_label_dsc_t label_dsc;
     lv_draw_label_dsc_init(&label_dsc);
     label_dsc.color = helix::render_theme::color("text");
-    label_dsc.font = &noto_sans_14;
+    label_dsc.font = helix::render_theme::font("noto_sans_14", &noto_sans_14);
     label_dsc.text = z_text;
     label_dsc.text_local = 1; // z_text is a stack buffer; the draw is deferred
     label_dsc.align = LV_TEXT_ALIGN_CENTER;
@@ -299,7 +299,8 @@ void render_axis_labels(lv_layer_t* layer, const bed_mesh_renderer_t* renderer, 
     lv_draw_label_dsc_t label_dsc;
     lv_draw_label_dsc_init(&label_dsc);
     label_dsc.color = helix::render_theme::color("text");
-    label_dsc.font = small_canvas ? &noto_sans_10 : &noto_sans_14;
+    label_dsc.font = small_canvas ? helix::render_theme::font("noto_sans_10", &noto_sans_10)
+                                  : helix::render_theme::font("noto_sans_14", &noto_sans_14);
     label_dsc.opa = LV_OPA_90;
     label_dsc.align = LV_TEXT_ALIGN_CENTER;
 
@@ -422,8 +423,9 @@ void render_numeric_axis_ticks(lv_layer_t* layer, const bed_mesh_renderer_t* ren
     lv_draw_label_dsc_t label_dsc;
     lv_draw_label_dsc_init(&label_dsc);
     label_dsc.color = helix::render_theme::color("text");
-    label_dsc.font = &noto_sans_10; // Smaller font for numeric labels
-    label_dsc.opa = LV_OPA_80;      // Slightly more transparent than axis letters
+    label_dsc.font =
+        helix::render_theme::font("noto_sans_10", &noto_sans_10); // Smaller font for numeric labels
+    label_dsc.opa = LV_OPA_80; // Slightly more transparent than axis letters
     label_dsc.align = LV_TEXT_ALIGN_CENTER;
     label_dsc.text_local = 1; // Tell LVGL to copy text (we use stack buffers)
 
@@ -614,7 +616,7 @@ void render_reference_grids(PixelBuffer& buf, const bed_mesh_renderer_t* rendere
                                  canvas_width, canvas_height, &renderer->view_state);
     };
 
-    // ========== 1. BOTTOM GRID (XY plane at Z=z_floor) ==========
+    // 1. BOTTOM GRID (XY plane at Z=z_floor)
     // Outline: the floor rectangle, or the circle inscribed in the bed.
     for (const auto& seg :
          helix::bed_outline_segments(frame.edge_x_min, frame.edge_x_max, frame.edge_y_min,
@@ -627,7 +629,7 @@ void render_reference_grids(PixelBuffer& buf, const bed_mesh_renderer_t* rendere
         floor_line(seg.x1, seg.y1, seg.x2, seg.y2);
     }
 
-    // ========== 2. BACK WALL GRID (XZ plane at Y=y_min) ==========
+    // 2. BACK WALL GRID (XZ plane at Y=y_min)
     for (double x_mm = x_grid_start; x_mm <= x_grid_end + 0.001; x_mm += kGridSpacingMm) {
         double x_world = helix::mesh::printer_x_to_world_x(x_mm, bed_center_x, coord_scale);
         draw_axis_line_to_buffer(buf, line_r, line_g, line_b, ref_alpha, x_world, y_min, z_floor,
@@ -643,7 +645,7 @@ void render_reference_grids(PixelBuffer& buf, const bed_mesh_renderer_t* rendere
                                  y_min, z, canvas_width, canvas_height, &renderer->view_state);
     }
 
-    // ========== 3. LEFT WALL GRID (YZ plane at X=x_min) ==========
+    // 3. LEFT WALL GRID (YZ plane at X=x_min)
     for (double y_mm = y_grid_start; y_mm <= y_grid_end + 0.001; y_mm += kGridSpacingMm) {
         double y_world = helix::mesh::printer_y_to_world_y(y_mm, bed_center_y, coord_scale);
         draw_axis_line_to_buffer(buf, line_r, line_g, line_b, ref_alpha, x_min, y_world, z_floor,

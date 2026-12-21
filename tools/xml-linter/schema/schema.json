@@ -147,6 +147,9 @@
         "disabled": {
           "type": "bool"
         },
+        "key_nav_start": {
+          "type": "bool"
+        },
         "name": {
           "type": "string"
         },
@@ -1541,6 +1544,9 @@
           "type": "enum",
           "enum": "button_variant"
         },
+        "solid": {
+          "type": "string"
+        },
         "text": {
           "type": "string"
         },
@@ -1841,6 +1847,9 @@
         "fill": {
           "type": "string"
         },
+        "min_height_subject": {
+          "type": "string"
+        },
         "bars_align": {
           "type": "string"
         }
@@ -1909,17 +1918,6 @@
         },
         "filament_loaded": {
           "type": "string"
-        }
-      },
-      "inherits": "lv_obj"
-    },
-    "endless_spool_arrows": {
-      "attributes": {
-        "slot_count": {
-          "type": "int"
-        },
-        "slot_width": {
-          "type": "int"
         }
       },
       "inherits": "lv_obj"
@@ -2063,12 +2061,23 @@
       "attributes": {},
       "inherits": "lv_obj"
     },
+    "progress_bar_core": {
+      "attributes": {
+        "sheen": {
+          "type": "string"
+        }
+      },
+      "inherits": "lv_bar"
+    },
     "swatch_paint": {
       "attributes": {
         "color": {
           "type": "color"
         },
         "bind_color": {
+          "type": "color"
+        },
+        "bind_color_hex": {
           "type": "color"
         },
         "colors": {
@@ -2168,6 +2177,9 @@
       "attributes": {
         "tier": {
           "type": "string"
+        },
+        "fit": {
+          "type": "string"
         }
       },
       "inherits": "lv_obj"
@@ -2206,6 +2218,10 @@
           "type": "string"
         }
       },
+      "inherits": "lv_obj"
+    },
+    "print_render_view": {
+      "attributes": {},
       "inherits": "lv_obj"
     },
     "setting_group": {
@@ -3173,7 +3189,6 @@
     "spool_canvas",
     "filament_path_canvas",
     "system_path_canvas",
-    "endless_spool_arrows",
     "ui_split_button",
     "z_offset_indicator",
     "belt_gap_gauge",
@@ -3186,6 +3201,7 @@
     "helix_sparkline",
     "leader_line",
     "plate_glow",
+    "progress_bar_core",
     "swatch_paint",
     "ams_lane_bar",
     "ams_lane_spool",
@@ -3197,6 +3213,7 @@
     "lv_obj-bind_tile_rung",
     "plugin_canvas",
     "plugin_table",
+    "print_render_view",
     "setting_group"
   ],
   "runtime_constants": [
@@ -3735,6 +3752,8 @@
     "button_height_xlarge",
     "button_height_xxlarge",
     "button_padding",
+    "button_radius_size",
+    "button_style",
     "button_width_action",
     "cal_arrow_w",
     "cal_arrow_w_large",
@@ -3965,6 +3984,7 @@
     "card_max_width",
     "card_min_width",
     "card_radius",
+    "card_style",
     "card_width",
     "catalog_min_width",
     "cell_ring_inner",
@@ -4100,6 +4120,22 @@
     "cpv_value_w_small",
     "cpv_value_w_tiny",
     "danger",
+    "dashboard_tile_min_height",
+    "dashboard_tile_min_height_large",
+    "dashboard_tile_min_height_medium",
+    "dashboard_tile_min_height_micro",
+    "dashboard_tile_min_height_small",
+    "dashboard_tile_min_height_tiny",
+    "dashboard_tile_min_height_xlarge",
+    "dashboard_tile_min_height_xxlarge",
+    "dashboard_tile_min_width",
+    "dashboard_tile_min_width_large",
+    "dashboard_tile_min_width_medium",
+    "dashboard_tile_min_width_micro",
+    "dashboard_tile_min_width_small",
+    "dashboard_tile_min_width_tiny",
+    "dashboard_tile_min_width_xlarge",
+    "dashboard_tile_min_width_xxlarge",
     "dialog_close_hit",
     "dialog_close_hit_large",
     "dialog_close_hit_medium",
@@ -4142,6 +4178,14 @@
     "dialog_content_recovery_max_xxlarge",
     "dialog_max_width",
     "disc",
+    "disc_icon_size",
+    "disc_icon_size_large",
+    "disc_icon_size_medium",
+    "disc_icon_size_micro",
+    "disc_icon_size_small",
+    "disc_icon_size_tiny",
+    "disc_icon_size_xlarge",
+    "disc_icon_size_xxlarge",
     "dot",
     "dot_gap",
     "dot_size",
@@ -4587,6 +4631,13 @@
     "keypad_width_small",
     "keypad_width_tiny",
     "keypad_width_xlarge",
+    "lane_chip_min_w",
+    "lane_disc",
+    "lane_disc_large",
+    "lane_disc_medium",
+    "lane_disc_micro",
+    "lane_disc_small",
+    "lane_disc_tiny",
     "language_flag_h",
     "language_flag_w",
     "layer_hint_room",
@@ -4753,6 +4804,7 @@
     "meter_track_h_tiny",
     "meter_track_h_xlarge",
     "meter_track_h_xxlarge",
+    "micro_button_pad_ver",
     "modal_backdrop_opacity",
     "modal_button_height",
     "modal_button_height_large",
@@ -4970,6 +5022,9 @@
     "preview_offset_y",
     "primary",
     "progress_bar_height",
+    "progress_bar_height_glass",
+    "progress_bar_height_glow",
+    "progress_style",
     "ps_strip_button",
     "ps_strip_button_large",
     "ps_strip_button_medium",
@@ -5136,6 +5191,7 @@
     "spool_body_shade",
     "spool_hub_bottom",
     "spool_hub_top",
+    "spool_tag_scanned_spool",
     "stats_section_width",
     "status_line_gap",
     "status_line_height",
@@ -5396,6 +5452,7 @@
     "tune_pa_btn_w_tiny",
     "tune_pa_btn_w_xlarge",
     "warning",
+    "widget_spacing",
     "wizard_dropdown_height",
     "wizard_dropdown_height_large",
     "wizard_dropdown_height_medium",

@@ -67,6 +67,30 @@ MoonrakerFileTransferAPIMock::MoonrakerFileTransferAPIMock(MoonrakerClient& clie
 MoonrakerAdvancedAPIMock::MoonrakerAdvancedAPIMock(MoonrakerClient& client, MoonrakerAPI& api)
     : MoonrakerAdvancedAPI(client, api) {}
 
+namespace {
+
+/// HELIX_MOCK_CONFIG_DIR: a directory the mock serves as its config root and writes back to.
+std::filesystem::path mock_config_dir() {
+    const char* dir = std::getenv("HELIX_MOCK_CONFIG_DIR");
+    return dir != nullptr ? std::filesystem::path(dir) : std::filesystem::path();
+}
+
+std::map<std::string, std::string> read_mock_config_dir(const std::filesystem::path& root) {
+    std::map<std::string, std::string> files;
+    std::error_code ec;
+    for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (!it->is_regular_file(ec))
+            continue;
+        std::ifstream in(it->path(), std::ios::binary);
+        files[std::filesystem::relative(it->path(), root).generic_string()] =
+            std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    return files;
+}
+
+} // namespace
+
 MoonrakerAPIMock::MoonrakerAPIMock(MoonrakerClient& client, PrinterState& state)
     : MoonrakerAPI(client, state) {
     spdlog::debug("[MoonrakerAPIMock] Created - using mock sub-APIs");
@@ -80,7 +104,14 @@ MoonrakerAPIMock::MoonrakerAPIMock(MoonrakerClient& client, PrinterState& state)
     rest_api_ = std::make_unique<MoonrakerRestAPIMock>(client, get_http_base_url());
     timelapse_api_ = std::make_unique<MoonrakerTimelapseAPIMock>(client, get_http_base_url());
 
-    if (auto files = MoonrakerClientMock::Impl::material_zoffset_config_files(); !files.empty()) {
+    if (const auto dir = mock_config_dir(); !dir.empty()) {
+        auto files = read_mock_config_dir(dir);
+        spdlog::info("[MoonrakerAPIMock] Serving {} config file(s) from {}", files.size(),
+                     dir.string());
+        files_mock().set_config_files(files);
+        transfers_mock().set_config_files(std::move(files));
+    } else if (auto files = MoonrakerClientMock::Impl::material_zoffset_config_files();
+               !files.empty()) {
         files_mock().set_config_files(files);
         transfers_mock().set_config_files(files);
     } else if (auto heater = MoonrakerClientMock::Impl::kalico_heater_config_files();
@@ -182,6 +213,7 @@ void MoonrakerAPIMock::suppress_disconnect_modal(uint32_t duration_ms) {
 void MoonrakerAPIMock::get_gcode_store(
     int /*count*/, std::function<void(const std::vector<GcodeStoreEntry>&)> on_success,
     helix::SharedCallback<void(const MoonrakerError&)> /*on_error*/) {
+    ++gcode_store_calls_;
     if (on_success) {
         double now = static_cast<double>(std::time(nullptr));
         std::vector<GcodeStoreEntry> entries = {
@@ -344,46 +376,73 @@ void MoonrakerFileAPIMock::list_files(const std::string& root, const std::string
     MoonrakerFileAPI::list_files(root, path, recursive, std::move(on_success), std::move(on_error));
 }
 
+namespace {
+
+/// What server.files.get_directory answers for @p path, from a recursive listing of the root.
+void answer_directory(const std::vector<FileInfo>& files, const std::string& path,
+                      const IFilesAPI::FileListCallback& on_success,
+                      const IFilesAPI::ErrorCallback& on_error) {
+    const std::string prefix = path.empty() ? std::string() : path + "/";
+    std::vector<FileInfo> out;
+    std::set<std::string> dirs;
+    for (const auto& f : files) {
+        const std::string full = f.path.empty() ? f.filename : f.path;
+        if (f.is_dir || full.rfind(prefix, 0) != 0)
+            continue;
+        const std::string rest = full.substr(prefix.size());
+        const size_t slash = rest.find('/');
+        if (slash == std::string::npos) {
+            FileInfo info = f;
+            info.filename = rest;
+            info.path.clear();
+            out.push_back(std::move(info));
+        } else {
+            dirs.insert(rest.substr(0, slash));
+        }
+    }
+    if (out.empty() && dirs.empty() && !path.empty()) {
+        if (on_error)
+            on_error(MoonrakerError::file_not_found("get_directory", path));
+        return;
+    }
+    for (const auto& dir : dirs) {
+        FileInfo info;
+        info.filename = dir;
+        info.is_dir = true;
+        out.push_back(std::move(info));
+    }
+    if (on_success)
+        on_success(out);
+}
+
+} // namespace
+
 void MoonrakerFileAPIMock::get_directory(const std::string& root, const std::string& path,
                                          FileListCallback on_success, ErrorCallback on_error) {
     if (root != "config") {
         MoonrakerFileAPI::get_directory(root, path, std::move(on_success), std::move(on_error));
         return;
     }
+    // An AFC mock rig's own files, as download_file() serves them, when no config root
+    // was injected.
+    if (config_files_.empty()) {
+        if (const auto afc = MoonrakerClientMock::Impl::afc_rig_config_files(); !afc.empty()) {
+            std::vector<FileInfo> listing;
+            for (const auto& [file_path, content] : afc) {
+                FileInfo info;
+                info.path = file_path;
+                info.filename = helix::gcode::get_filename_basename(file_path);
+                info.size = content.size();
+                listing.push_back(std::move(info));
+            }
+            answer_directory(listing, path, on_success, on_error);
+            return;
+        }
+    }
     list_files(
         root, "", true,
         [path, on_success, on_error](const std::vector<FileInfo>& files) {
-            const std::string prefix = path.empty() ? std::string() : path + "/";
-            std::vector<FileInfo> out;
-            std::set<std::string> dirs;
-            for (const auto& f : files) {
-                const std::string full = f.path.empty() ? f.filename : f.path;
-                if (f.is_dir || full.rfind(prefix, 0) != 0)
-                    continue;
-                const std::string rest = full.substr(prefix.size());
-                const size_t slash = rest.find('/');
-                if (slash == std::string::npos) {
-                    FileInfo info = f;
-                    info.filename = rest;
-                    info.path.clear();
-                    out.push_back(std::move(info));
-                } else {
-                    dirs.insert(rest.substr(0, slash));
-                }
-            }
-            if (out.empty() && dirs.empty() && !path.empty()) {
-                if (on_error)
-                    on_error(MoonrakerError::file_not_found("get_directory", path));
-                return;
-            }
-            for (const auto& dir : dirs) {
-                FileInfo info;
-                info.filename = dir;
-                info.is_dir = true;
-                out.push_back(std::move(info));
-            }
-            if (on_success)
-                on_success(out);
+            answer_directory(files, path, on_success, on_error);
         },
         on_error);
 }
@@ -972,13 +1031,37 @@ void MoonrakerFileTransferAPIMock::upload_file_from_path(
     }
 }
 
+void MoonrakerFileTransferAPIMock::release_held_config_uploads() {
+    auto held = std::move(held_config_uploads_);
+    held_config_uploads_.clear();
+    for (auto& upload : held) {
+        if (!config_files_.empty()) {
+            config_files_[upload.path] = upload.content;
+        }
+        if (upload.on_success) {
+            upload.on_success();
+        }
+    }
+}
+
 void MoonrakerFileTransferAPIMock::upload_file(const std::string& root, const std::string& path,
                                                const std::string& content,
                                                SuccessCallback on_success, ErrorCallback on_error) {
-    (void)on_error; // Unused - mock always succeeds
-
     spdlog::info("[MoonrakerAPIMock] Mock upload_file: root='{}', path='{}', size={} bytes", root,
                  path, content.size());
+    if (root == "config") {
+        config_uploads_.push_back(path);
+        if (hold_config_uploads_) {
+            held_config_uploads_.push_back({path, content, std::move(on_success)});
+            return;
+        }
+        if (const auto it = config_upload_errors_.find(path); it != config_upload_errors_.end()) {
+            if (on_error) {
+                on_error(it->second);
+            }
+            return;
+        }
+    }
 
     // Record writes to the injected config root so tests can assert on what a
     // config edit actually wrote, and so a later download reads it back.
@@ -987,6 +1070,12 @@ void MoonrakerFileTransferAPIMock::upload_file(const std::string& root, const st
     }
     if (root == "config") {
         client_.simulate_config_file_written(path, content);
+        if (const auto dir = mock_config_dir(); !dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories((dir / path).parent_path(), ec);
+            std::ofstream out(dir / path, std::ios::binary);
+            out << content;
+        }
     }
     // A gcode upload is kept on disk, so starting a print of it reads the
     // file's own metadata (layer count, estimate) as Moonraker would.

@@ -15,6 +15,7 @@
 #include "display_settings_manager.h"
 #include "environment_config.h"
 #include "hv/hlog.h" // libhv logging - sync level with spdlog
+#include "install_provenance.h"
 #include "install_root_cwd.h"
 #include "logging_init.h"
 #include "runtime_config.h"
@@ -61,33 +62,37 @@ void Application::ensure_project_root_cwd() {
     }
 
     // Fall back to auto-detection from executable path
-    char exe_path[PATH_MAX];
-
+    std::string exe_path;
 #ifdef __APPLE__
-    uint32_t size = sizeof(exe_path);
-    if (_NSGetExecutablePath(exe_path, &size) != 0) {
+    char raw[PATH_MAX];
+    uint32_t size = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &size) == 0) {
+        char resolved[PATH_MAX];
+        exe_path = realpath(raw, resolved) ? resolved : raw;
+    } else {
         spdlog::warn("[Application] Could not get executable path");
-        return;
-    }
-    char resolved[PATH_MAX];
-    if (realpath(exe_path, resolved)) {
-        strncpy(exe_path, resolved, PATH_MAX - 1);
-        exe_path[PATH_MAX - 1] = '\0';
     }
 #elif defined(__linux__)
-    ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-    if (len == -1) {
+    char raw[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (len != -1) {
+        exe_path.assign(raw, static_cast<size_t>(len));
+    } else {
         spdlog::warn("[Application] Could not read /proc/self/exe");
-        return;
     }
-    exe_path[len] = '\0';
-#else
-    return;
 #endif
 
     std::string data_root = helix::board::chdir_to_install_root(exe_path);
     if (!data_root.empty()) {
         spdlog::info("[Application] Auto-detected data root: {}", data_root);
+        return;
+    }
+
+    // The resolved path misses a tree whose build/ is a symlink; the path the
+    // binary was invoked by still names it.
+    data_root = helix::board::chdir_to_install_root(helix::app_invoked_path());
+    if (!data_root.empty()) {
+        spdlog::info("[Application] Auto-detected data root from invoked path: {}", data_root);
         return;
     }
 
@@ -157,9 +162,20 @@ bool Application::init_config() {
     // anything puts them back (#2147). Relink before init reads settings.json.
     if (!get_runtime_config()->test_mode) {
         const std::string install_root = app_get_install_root();
-        if (UpdateChecker::startup_runs_restore(getenv("HELIX_SERVICE_RESTARTS"), install_root)) {
+        // The printer's user config and rolling backups belong to the install
+        // its service starts; a copy beside it reads them but never writes them.
+        const bool printers_install = helix::install_provenance::is_printers_install(install_root);
+        if (!printers_install) {
+            spdlog::info("[Application] {} is not the install this host's service starts; its "
+                         "config is not linked to the printer's and the rolling backups are "
+                         "left alone",
+                         install_root);
+        }
+        if (UpdateChecker::startup_runs_restore(getenv("HELIX_SERVICE_RESTARTS"), install_root,
+                                                printers_install)) {
             UpdateChecker::run_restore_user_config(install_root);
         }
+        m_config->set_writes_shared_backups(printers_install);
     }
     m_config->init(config_path);
 

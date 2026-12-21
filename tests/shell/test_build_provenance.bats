@@ -233,6 +233,16 @@ PY
     [[ "$output" != *'ENABLE_REMOTE_CONTROL=yes'* ]]
 }
 
+@test "HOTCODE=0 reaches the container, and nothing is passed by default" {
+    run bash -c "make -n armv7-docker HOTCODE=0 2>/dev/null | grep -c -- '-e HOTCODE=0'"
+    [ "$output" = 1 ]
+    run bash -c "HOTCODE=0 make -n armv7-docker 2>/dev/null | grep -c -- '-e HOTCODE=0'"
+    [ "$output" = 1 ]
+    run bash -c "make -n armv7-docker 2>/dev/null | grep 'docker run'"
+    [ "$status" -eq 0 ]
+    [[ "$output" != *"-e HOTCODE="* ]]
+}
+
 @test "package-% marks packaging for every platform, shared docker targets included" {
     # package-mips, package-k1 and package-ad5x all drive mips-docker. A
     # per-target variable written on the docker rule instead of the package rule
@@ -292,4 +302,34 @@ PY
     run grep -F 'build-features' mk/pi-dual-link.mk
     [ "$status" -eq 0 ]
     [[ "$output" == *'remote_control'* ]]
+}
+
+# --- a build/ symlink onto another drive resolves inside the container -------
+
+@test "the docker context mounts a build/ symlink's real directory, and nothing for a real dir" {
+    tmp="$BATS_TEST_TMPDIR/tree"
+    mkdir -p "$tmp/real-scratch" "$tmp/plain/build"
+    mkdir -p "$tmp/linked"
+    ln -s "$tmp/real-scratch" "$tmp/linked/build"
+    run ./scripts/build-dir-mount.sh "$tmp/linked"
+    [ "$status" -eq 0 ]
+    [ "$output" = "$tmp/real-scratch" ]
+    run ./scripts/build-dir-mount.sh "$tmp/plain"
+    [ "$status" -eq 0 ]
+    [ -z "$output" ]
+    run ./scripts/build-dir-mount.sh "$tmp/nothing-here"
+    [ -z "$output" ]
+}
+
+@test "DOCKER_HOST_CONTEXT in a tree with a build/ symlink carries -v for its target" {
+    tmp="$BATS_TEST_TMPDIR/ctx"
+    mkdir -p "$tmp/scratch" "$tmp/scripts"
+    cp scripts/build-dir-mount.sh "$tmp/scripts/"
+    ln -s "$tmp/scratch" "$tmp/build"
+    printf 'include %s/mk/cross.mk\nshow:\n\t@echo "$(DOCKER_HOST_CONTEXT)"\n' "$PWD" > "$tmp/probe.mk"
+    run make --no-print-directory -s -C "$tmp" -f probe.mk show
+    [[ "$output" == *"-v $tmp/scratch:$tmp/scratch"* ]] || { echo "$output" >&2; return 1; }
+    rm "$tmp/build"; mkdir "$tmp/build"
+    run make --no-print-directory -s -C "$tmp" -f probe.mk show
+    [[ "$output" != *"$tmp/scratch"* ]]
 }

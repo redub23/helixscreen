@@ -17,9 +17,24 @@ export interface OomKill {
   invoker?: string;
   fn?: string;
   order?: number;
+  /** "CONSTRAINT_MEMCG" for a memory cgroup's limit, "CONSTRAINT_NONE" for the machine. */
+  constraint?: string;
+  /** The memory cgroup whose limit was hit, and that limit. */
+  memcg?: string;
+  memcgLimitKb?: number;
+  /** memory.peak of the app's own cgroup when the watchdog reaped it. */
+  cgroupMemPeakKb?: number;
   peakRssKb?: number;
   memTotalKb?: number;
   memAvailableKb?: number;
+  memFreeKb?: number;
+  cmaTotalKb?: number;
+  cmaFreeKb?: number;
+  shmemKb?: number;
+  anonKb?: number;
+  gpuDrivers?: string;
+  gpuMemKb?: number;
+  gpuMemPeakKb?: number;
 }
 
 const OOM_CAUSES = new Set(["oom_kill_on_system", "oom_kill_in_cgroup"]);
@@ -28,6 +43,12 @@ const OOM_CAUSES = new Set(["oom_kill_on_system", "oom_kill_in_cgroup"]);
 const INVOKER_SHAPE = /^[A-Za-z0-9_./:+ -]{1,32}$/;
 /** A kernel symbol (kOomFunctionMaxChars). */
 const FUNCTION_SHAPE = /^[A-Za-z0-9_.]{1,64}$/;
+/** DRM driver names, space-separated (the record's charset, kOomFunctionMaxChars). */
+const DRIVERS_SHAPE = /^[A-Za-z0-9_-]+( [A-Za-z0-9_-]+)*$/;
+/** The oom-kill: line's constraint (kOomInvokerMaxChars). */
+const CONSTRAINT_SHAPE = /^CONSTRAINT_[A-Z_]{1,21}$/;
+/** A cgroup path in the record's charset (kOomMemcgMaxChars, memcg_token). */
+const MEMCG_SHAPE = /^\/[A-Za-z0-9_.:@+\/-]{0,127}$/;
 /** Allocation orders the watchdog records (kOomMaxOrder). */
 const MAX_ORDER = 20;
 /** Larger than any printer's memory in kB; bounds a hostile number. */
@@ -35,6 +56,12 @@ const MAX_KB = 2 ** 40;
 
 function shaped(value: unknown, shape: RegExp): string | undefined {
   return typeof value === "string" && shape.test(value) ? value : undefined;
+}
+
+/** A cgroup path GitHub would not turn into a link. */
+function memcgPath(value: unknown): string | undefined {
+  const path = shaped(value, MEMCG_SHAPE);
+  return path && !path.includes("//") ? path : undefined;
 }
 
 /** A task name GitHub would not turn into a link. */
@@ -58,9 +85,26 @@ export function oomKill(report: CrashReport): OomKill | null {
     ["invoker", invokerName(report.kill_oom_invoker)],
     ["fn", shaped(report.kill_oom_function, FUNCTION_SHAPE)],
     ["order", boundedInt(report.kill_oom_order, MAX_ORDER)],
+    ["constraint", shaped(report.kill_oom_constraint, CONSTRAINT_SHAPE)],
+    ["memcg", memcgPath(report.kill_oom_memcg)],
+    ["memcgLimitKb", boundedInt(report.kill_oom_memcg_limit_kb, MAX_KB)],
+    ["cgroupMemPeakKb", boundedInt(report.kill_cgroup_mem_peak_kb, MAX_KB)],
     ["peakRssKb", boundedInt(report.kill_peak_rss_kb, MAX_KB)],
     ["memTotalKb", boundedInt(report.kill_mem_total_kb, MAX_KB)],
     ["memAvailableKb", boundedInt(report.kill_mem_available_kb, MAX_KB)],
+    ["memFreeKb", boundedInt(report.kill_mem_free_kb, MAX_KB)],
+    ["cmaTotalKb", boundedInt(report.kill_mem_cma_total_kb, MAX_KB)],
+    ["cmaFreeKb", boundedInt(report.kill_mem_cma_free_kb, MAX_KB)],
+    ["shmemKb", boundedInt(report.kill_mem_shmem_kb, MAX_KB)],
+    ["anonKb", boundedInt(report.kill_mem_anon_kb, MAX_KB)],
+    [
+      "gpuDrivers",
+      typeof report.kill_gpu_drivers === "string" && report.kill_gpu_drivers.length <= 64
+        ? shaped(report.kill_gpu_drivers, DRIVERS_SHAPE)
+        : undefined,
+    ],
+    ["gpuMemKb", boundedInt(report.kill_gpu_mem_kb, MAX_KB)],
+    ["gpuMemPeakKb", boundedInt(report.kill_gpu_mem_peak_kb, MAX_KB)],
   ];
   for (const [key, value] of fields) {
     if (value !== undefined) (kill as unknown as Record<string, unknown>)[key] = value;
@@ -85,6 +129,31 @@ export function oomKillSummary(kill: OomKill): string {
   return detail ? `Killed by the kernel OOM killer (${detail})` : "Killed by the kernel OOM killer";
 }
 
+/**
+ * What bounded the OOM: "memory cgroup `<path>`, limit N kB", "the whole machine",
+ * or another kernel constraint, then "; the app's cgroup peaked at N kB" when its
+ * memory.peak was read; undefined when the kernel's report was not read.
+ * CrashReporter::oom_scope_summary() on the device words it the same way.
+ */
+export function oomScopeSummary(kill: OomKill): string | undefined {
+  if (!kill.constraint) return undefined;
+  let out: string;
+  if (kill.constraint === "CONSTRAINT_NONE") {
+    out = "the whole machine";
+  } else if (kill.constraint !== "CONSTRAINT_MEMCG") {
+    out = kill.constraint;
+  } else {
+    // A code span: GitHub neither links nor mentions inside one, and MEMCG_SHAPE
+    // has no backtick to close it.
+    out = kill.memcg ? `memory cgroup \`${kill.memcg}\`` : "a memory cgroup";
+    if (kill.memcgLimitKb !== undefined) out += `, limit ${kill.memcgLimitKb} kB`;
+  }
+  if (kill.cgroupMemPeakKb !== undefined) {
+    out += `; the app's cgroup peaked at ${kill.cgroupMemPeakKb} kB`;
+  }
+  return out;
+}
+
 /** A platform key's shape (UpdateChecker::get_platform_key()). */
 const PLATFORM_SHAPE = /^[a-z0-9-]{1,24}$/;
 
@@ -100,7 +169,11 @@ export function oomPlatform(report: CrashReport): string {
  */
 export const APP_OOM_SHARE = 0.3;
 
-/** The app's peak RSS as a share of MemTotal; undefined when either is unknown. */
+/**
+ * The app's peak RSS as a share of MemTotal; undefined when either is unknown.
+ * The GPU memory the record carries is shown, not counted: a scanout buffer shared
+ * between the display and render drivers can appear in both drivers' fdinfo.
+ */
 export function appShareOfMemory(kill: OomKill): number | undefined {
   if (kill.peakRssKb === undefined || !kill.memTotalKb) return undefined;
   return kill.peakRssKb / kill.memTotalKb;

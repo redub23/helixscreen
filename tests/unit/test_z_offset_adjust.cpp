@@ -10,6 +10,8 @@
 #include "../test_helpers/scoped_env.h"
 #include "core/update_queue.h"
 #include "printer_discovery.h"
+#include "printer_motion_state.h"
+#include "printer_profile_state.h"
 #include "save_config_restart.h"
 #include "tool_state.h"
 
@@ -44,7 +46,7 @@ class ZOffsetFixture : public LVGLTestFixture {
         lv_subject_set_string(state.motion_state().get_homed_axes_subject(), axes);
     }
 
-    const std::string& last_sent() const {
+    std::string last_sent() const {
         return mock_client.last_send_script();
     }
 
