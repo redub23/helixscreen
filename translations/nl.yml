@@ -827,6 +827,8 @@ translations:
   CANCELED: GEANNULEERD
   CAPABILITIES: MOGELIJKHEDEN
   CARTOGRAPHER: CARTOGRAPHER
+  "CFS bus": "CFS bus"
+  "CFS error": "CFS error"
   CFS is busy: CFS is bezig
   CFS motor overloaded: CFS-motor overbelast
   CFS system error: CFS-systeemfout
@@ -2334,6 +2336,7 @@ translations:
   First it heats and homes, about {}: Eerst opwarmen en homen, ongeveer {}
   First pull: Eerste trek
   First-Layer Coach: Eerste-laagcoach
+  "First-layer check": "First-layer check"
   First-layer coach: Eerste-laagcoach
   Fit how the part fan cools the nozzle: Bepaal hoe de printventilator de nozzle koelt
   Fit the heater model with the part fan off: Bepaal het verwarmingsmodel met de printventilator uit
@@ -4334,6 +4337,7 @@ translations:
   Print Tower: Toren printen
   Print Tuning: Print finetunen
   Print Was Terminated: Print is afgebroken
+  "Print a test row and pick the first-layer height with the toolhead camera": "Print a test row and pick the first-layer height with the toolhead camera"
   Print a test tower and tune K by eye: Print een testtoren en stel K op het oog af
   Print a test tower instead: Print in plaats daarvan een testtoren
   Print canceled: Print geannuleerd

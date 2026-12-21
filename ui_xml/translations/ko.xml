@@ -793,6 +793,8 @@
   <translation tag="CANCELED" ko="취소됨"/>
   <translation tag="CAPABILITIES" ko="지원 기능"/>
   <translation tag="CARTOGRAPHER" ko="CARTOGRAPHER"/>
+  <translation tag="CFS bus" ko="CFS bus"/>
+  <translation tag="CFS error" ko="CFS error"/>
   <translation tag="CFS is busy" ko="CFS 사용 중"/>
   <translation tag="CFS motor overloaded" ko="CFS 모터 과부하"/>
   <translation tag="CFS system error" ko="CFS 시스템 오류"/>
@@ -2213,6 +2215,7 @@
   <translation tag="First it heats and homes, about {}" ko="먼저 가열 및 원점 복귀를 진행합니다 (약 {})"/>
   <translation tag="First pull" ko="1차 당기기"/>
   <translation tag="First-Layer Coach" ko="첫 레이어 코치"/>
+  <translation tag="First-layer check" ko="First-layer check"/>
   <translation tag="First-layer coach" ko="첫 레이어 코치"/>
   <translation tag="Fit how the part fan cools the nozzle" ko="파트 쿨링 팬이 노즐을 냉각하는 특성 보정"/>
   <translation tag="Fit the heater model with the part fan off" ko="파트 쿨링 팬을 끈 상태에서 히터 모델 보정"/>
@@ -4095,6 +4098,7 @@
   <translation tag="Print Tower" ko="테스트 타워"/>
   <translation tag="Print Tuning" ko="출력 튜닝"/>
   <translation tag="Print Was Terminated" ko="출력이 강제 종료됨"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" ko="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" ko="테스트 타워를 출력하여 육안으로 K 값 조정"/>
   <translation tag="Print a test tower instead" ko="대신 테스트 타워 출력"/>
   <translation tag="Print canceled" ko="출력 취소됨"/>

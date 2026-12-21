@@ -793,6 +793,8 @@
   <translation tag="CANCELED" tr="İPTAL EDİLDİ"/>
   <translation tag="CAPABILITIES" tr="ÖZELLİKLER"/>
   <translation tag="CARTOGRAPHER" tr="CARTOGRAPHER"/>
+  <translation tag="CFS bus" tr="CFS bus"/>
+  <translation tag="CFS error" tr="CFS error"/>
   <translation tag="CFS is busy" tr="CFS meşgul"/>
   <translation tag="CFS motor overloaded" tr="CFS motoru aşırı yüklendi"/>
   <translation tag="CFS system error" tr="CFS sistem hatası"/>
@@ -2213,6 +2215,7 @@
   <translation tag="First it heats and homes, about {}" tr="Önce ısınır ve referans konumuna döner, yaklaşık {}"/>
   <translation tag="First pull" tr="İlk çekiş"/>
   <translation tag="First-Layer Coach" tr="İlk Katman Rehberi"/>
+  <translation tag="First-layer check" tr="First-layer check"/>
   <translation tag="First-layer coach" tr="İlk katman rehberi"/>
   <translation tag="Fit how the part fan cools the nozzle" tr="Parça fanının nozul üzerindeki soğutma etkisini modelle"/>
   <translation tag="Fit the heater model with the part fan off" tr="Parça fanı kapalıyken ısıtıcı modelini ayarla"/>
@@ -4095,6 +4098,7 @@
   <translation tag="Print Tower" tr="Baskı Kulesi"/>
   <translation tag="Print Tuning" tr="Baskı Ayarı"/>
   <translation tag="Print Was Terminated" tr="Baskı Sonlandırıldı"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" tr="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" tr="Test kulesi yazdırıp K değerini gözle ayarlayın"/>
   <translation tag="Print a test tower instead" tr="Bunun yerine test kulesi yazdır"/>
   <translation tag="Print canceled" tr="Baskı iptal edildi"/>

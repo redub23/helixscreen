@@ -793,6 +793,8 @@
   <translation tag="CANCELED" nl="GEANNULEERD"/>
   <translation tag="CAPABILITIES" nl="MOGELIJKHEDEN"/>
   <translation tag="CARTOGRAPHER" nl="CARTOGRAPHER"/>
+  <translation tag="CFS bus" nl="CFS bus"/>
+  <translation tag="CFS error" nl="CFS error"/>
   <translation tag="CFS is busy" nl="CFS is bezig"/>
   <translation tag="CFS motor overloaded" nl="CFS-motor overbelast"/>
   <translation tag="CFS system error" nl="CFS-systeemfout"/>
@@ -2213,6 +2215,7 @@
   <translation tag="First it heats and homes, about {}" nl="Eerst opwarmen en homen, ongeveer {}"/>
   <translation tag="First pull" nl="Eerste trek"/>
   <translation tag="First-Layer Coach" nl="Eerste-laagcoach"/>
+  <translation tag="First-layer check" nl="First-layer check"/>
   <translation tag="First-layer coach" nl="Eerste-laagcoach"/>
   <translation tag="Fit how the part fan cools the nozzle" nl="Bepaal hoe de printventilator de nozzle koelt"/>
   <translation tag="Fit the heater model with the part fan off" nl="Bepaal het verwarmingsmodel met de printventilator uit"/>
@@ -4095,6 +4098,7 @@
   <translation tag="Print Tower" nl="Toren printen"/>
   <translation tag="Print Tuning" nl="Print finetunen"/>
   <translation tag="Print Was Terminated" nl="Print is afgebroken"/>
+  <translation tag="Print a test row and pick the first-layer height with the toolhead camera" nl="Print a test row and pick the first-layer height with the toolhead camera"/>
   <translation tag="Print a test tower and tune K by eye" nl="Print een testtoren en stel K op het oog af"/>
   <translation tag="Print a test tower instead" nl="Print in plaats daarvan een testtoren"/>
   <translation tag="Print canceled" nl="Print geannuleerd"/>

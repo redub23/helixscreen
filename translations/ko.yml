@@ -827,6 +827,8 @@ translations:
   CANCELED: 취소됨
   CAPABILITIES: 지원 기능
   CARTOGRAPHER: CARTOGRAPHER
+  "CFS bus": "CFS bus"
+  "CFS error": "CFS error"
   CFS is busy: CFS 사용 중
   CFS motor overloaded: CFS 모터 과부하
   CFS system error: CFS 시스템 오류
@@ -2314,6 +2316,7 @@ translations:
   First it heats and homes, about {}: '먼저 가열 및 원점 복귀를 진행합니다 (약 {})'
   First pull: '1차 당기기'
   First-Layer Coach: '첫 레이어 코치'
+  "First-layer check": "First-layer check"
   First-layer coach: '첫 레이어 코치'
   Fit how the part fan cools the nozzle: '파트 쿨링 팬이 노즐을 냉각하는 특성 보정'
   Fit the heater model with the part fan off: '파트 쿨링 팬을 끈 상태에서 히터 모델 보정'
@@ -4217,6 +4220,7 @@ translations:
   Print Tower: '테스트 타워'
   Print Tuning: '출력 튜닝'
   Print Was Terminated: '출력이 강제 종료됨'
+  "Print a test row and pick the first-layer height with the toolhead camera": "Print a test row and pick the first-layer height with the toolhead camera"
   Print a test tower and tune K by eye: '테스트 타워를 출력하여 육안으로 K 값 조정'
   Print a test tower instead: '대신 테스트 타워 출력'
   Print canceled: '출력 취소됨'
