@@ -92,12 +92,17 @@ class AmsPanel : public PanelBase {
     AmsPanel(helix::PrinterState& printer_state, helix::IMoonrakerAPI* api);
     ~AmsPanel() override;
 
-    // === PanelBase Interface ===
+    // PanelBase Interface
 
     void init_subjects() override;
     void setup(lv_obj_t* panel, lv_obj_t* parent_screen) override;
     void on_activate() override;
     void on_deactivating(DeactivateReason reason) override;
+    /// Hosted in a side band, deactivating only pauses polling and path
+    /// animations, which on_activate() restarts; an open slot or selector menu
+    /// would be lost. Open as an overlay it holds the rebuild: rebuild() keeps a
+    /// tree that is showing, and the held rebuild drops it once it closes.
+    [[nodiscard]] bool rebuild_safe() const override;
 
     /// Whether THIS panel currently holds a SpoolmanManager polling reference.
     ///
@@ -131,7 +136,7 @@ class AmsPanel : public PanelBase {
         return "ams_panel";
     }
 
-    // === Public API ===
+    // Public API
 
     /**
      * @brief Get the root panel object
@@ -189,14 +194,14 @@ class AmsPanel : public PanelBase {
     /// Heat glow and the loading-error dialog for an AMS action.
     void apply_action(int action_int, int prev_action);
 
-    // === Slot Management ===
+    // Slot Management
 
     static constexpr int kMaxVisibleSlots = kAmsDetailMaxSlots; ///< Max slots displayed
     helix::ui::WidgetRef slot_widgets_[kMaxVisibleSlots];
     lv_obj_t* label_widgets_[kMaxVisibleSlots] = {nullptr}; ///< Separate label layer for z-order
     AmsDetailWidgets detail_widgets_;                       ///< Shared component widget pointers
 
-    // === Extracted UI Modules ===
+    // Extracted UI Modules
 
     std::unique_ptr<helix::ui::AmsContextMenu> context_menu_;      ///< Slot context menu
     std::unique_ptr<helix::ui::AmsSelectorMenu> selector_menu_;    ///< Selector/hub context menu
@@ -218,7 +223,7 @@ class AmsPanel : public PanelBase {
     /// error raised mid-print the instant it appeared.
     int prev_print_state_ = -1;
 
-    // === Observers (RAII cleanup via ObserverGuard) ===
+    // Observers (RAII cleanup via ObserverGuard)
 
     ObserverGuard slots_version_observer_;
     ObserverGuard action_observer_;
@@ -227,6 +232,10 @@ class AmsPanel : public PanelBase {
     ObserverGuard path_segment_observer_;
     ObserverGuard path_topology_observer_;
     ObserverGuard path_lane_motion_observer_;
+    ObserverGuard path_bowden_progress_observer_;
+#if HELIX_HAS_PATH_SENSORS
+    ObserverGuard path_sensors_observer_;
+#endif
     ObserverGuard buffer_present_observer_;
     ObserverGuard buffer_slider_observer_;
     ObserverGuard buffer_bias_observer_;
@@ -244,10 +253,7 @@ class AmsPanel : public PanelBase {
     ObserverGuard bypass_active_observer_; ///< Active ring follows bypass engage/disengage
     ObserverGuard filament_loaded_observer_;    ///< Bypass path follows the toolhead sensor
     ObserverGuard always_show_bypass_observer_; ///< Node follows the always-show setting
-    /// The endless-spool status line under the path showing or hiding re-fits the unit above it.
-    ObserverGuard endless_status_observer_;
-    int endless_status_shown_ = -1; ///< whether that line showed at the last layout; -1 unknown
-    bool slot_creation_pending_ = false; ///< Coalesces rapid slot count changes
+    bool slot_creation_pending_ = false;        ///< Coalesces rapid slot count changes
     /// The picks that took effect (helix::ui::unit_art_effective_picks) when the slots were laid
     /// out: a change lays them out again, since the drawing decides where the spools stand.
     std::map<std::string, std::string> laid_out_drawings_;
@@ -263,7 +269,7 @@ class AmsPanel : public PanelBase {
     [[nodiscard]] bool drawings_changed(const helix::AmsSystemInfo& info) const;
     bool path_update_pending_ = false; ///< Coalesces rapid path state changes
 
-    // === Dynamic Slot State ===
+    // Dynamic Slot State
 
     int current_slot_count_ = 0; ///< Number of slots currently created
     static constexpr int kMaxRelayoutPasses = helix::ui::kAmsDetailMaxRelayoutPasses;
@@ -272,11 +278,11 @@ class AmsPanel : public PanelBase {
     lv_obj_t* slot_grid_ = nullptr; ///< Container for dynamically created slots
     helix::ui::WidgetRef lane_row_; ///< slot_grid_'s parent, the row the lanes scroll in
 
-    // === Filament Path Canvas ===
+    // Filament Path Canvas
 
     helix::ui::WidgetRef path_canvas_; ///< Filament path visualization widget
 
-    // === Bypass Spool Holder (overlay on path canvas) ===
+    // Bypass Spool Holder (overlay on path canvas)
     //
     // Owned via the shared BypassSpoolWidgets helper so the Multi-Filament panel
     // and Multi-Filament Overview panel share one source of truth for the spool
@@ -290,11 +296,7 @@ class AmsPanel : public PanelBase {
     static void on_lane_row_scrolled(lv_event_t* e);
     void detach_path_canvas_hooks();
 
-    // === Endless Spool Arrows Canvas ===
-
-    lv_obj_t* endless_arrows_ = nullptr; ///< Endless spool backup chain visualization
-
-    // === Setup Helpers ===
+    // Setup Helpers
 
     void setup_slots();
     void setup_path_canvas();
@@ -307,8 +309,9 @@ class AmsPanel : public PanelBase {
     void setup_bypass_spool();
     void update_bypass_spool_position();
     void update_bypass_spool_from_state();
-    void setup_endless_arrows();
-    void update_endless_arrows_from_backend();
+    /// Bypass support, its state or its always-show setting changed: the path takes the new
+    /// bypass layout, then the spool is placed on it.
+    void sync_bypass_path();
 
     /**
      * @brief Create slot widgets dynamically based on slot count
@@ -319,22 +322,22 @@ class AmsPanel : public PanelBase {
      */
     void create_slots(int count);
 
-    // === Slot Count Observer ===
+    // Slot Count Observer
     // on_slot_count_changed migrated to lambda observer factory
 
-    // === UI Update Handlers ===
+    // UI Update Handlers
 
     void update_slot_colors();
     void update_current_slot_highlight(int slot_index);
 
-    // === Event Callbacks (static trampolines) ===
+    // Event Callbacks (static trampolines)
 
     static void on_slot_clicked(lv_event_t* e);
 
-    // === Observer Callbacks ===
+    // Observer Callbacks
     // All observer callbacks migrated to lambda observer factory in init_subjects()
 
-    // === Path Canvas Callbacks ===
+    // Path Canvas Callbacks
 
     static void on_path_slot_clicked(int slot_index, void* user_data);
     static void on_path_toolhead_clicked(int slot_index, void* user_data);
@@ -356,13 +359,17 @@ class AmsPanel : public PanelBase {
     void handle_bypass_spool_click();
 
     static void on_buffer_clicked(void* user_data);
+#if HELIX_HAS_PATH_SENSORS
+    /// The "!" beside a sensor that contradicts the path: opens the path sensors readout.
+    static void on_sensor_mark_clicked(void* user_data);
+#endif
     void handle_buffer_click();
 
-    // === Spoolman Integration ===
+    // Spoolman Integration
 
     void sync_spoolman_active_spool();
 
-    // === UI Module Helpers (internal, show modals with callbacks) ===
+    // UI Module Helpers (internal, show modals with callbacks)
 
     void show_context_menu(int slot_index, lv_obj_t* near_widget,
                            std::optional<lv_point_t> tap = std::nullopt);
@@ -377,7 +384,7 @@ class AmsPanel : public PanelBase {
      */
     void dismiss_error_modal_silently(const char* reason);
 
-    // === Action Handlers (public for XML event callbacks) ===
+    // Action Handlers (public for XML event callbacks)
   public:
     void handle_slot_tap(int slot_index);
 };

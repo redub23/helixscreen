@@ -27,7 +27,9 @@
 #include "app_globals.h"
 #include "core/update_queue.h"
 #include "lvgl/lvgl.h"
+#include "printer_network_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 
 #include <memory>
 
@@ -120,9 +122,7 @@ std::unique_ptr<TempGraphController> make_stale_controller(lv_obj_t* parent, int
 
 } // namespace
 
-// ============================================================================
 // The attach-time fire must not reach the chart
-// ============================================================================
 
 TEST_CASE_METHOD(TempGraphReattachFixture,
                  "Reattach does not push the stale subject value onto the chart",

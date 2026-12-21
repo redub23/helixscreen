@@ -17,6 +17,7 @@
 #include "moonraker_client_mock.h"
 #include "print_start_inputs.h"
 #include "printer_pending_restore.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "timelapse_state.h"
 
@@ -198,6 +199,9 @@ namespace {
 /// parking on; writes are accepted and change nothing.
 class TimelapsePluginServer : public helix::test::LoopbackHttpServer {
   public:
+    ~TimelapsePluginServer() {
+        stop();
+    }
     TimelapsePluginServer() {
         service().GET("/machine/timelapse/settings", [](HttpRequest*, HttpResponse* resp) {
             resp->content_type = APPLICATION_JSON;

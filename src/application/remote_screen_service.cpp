@@ -15,6 +15,7 @@
 #include "helix_version.h"
 #include "host_identity.h"
 #include "panel_widget_manager.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "remote_pointer.h"
 #include "remote_screen_http_server.h"
@@ -455,13 +456,15 @@ bool RemoteScreenService::apply_touch(const TouchEvent& e) {
             baseline->set_value(kNoPointer);
             return;
         }
-        // RemotePointer's read callback owns waking and swallowing the wake
-        // gesture. Activity here could wake the display before it samples the press.
         auto& ptr = remote::RemotePointer::instance();
         if (!ptr.ensure_created()) {
             baseline->set_value(kNoPointer);
             return;
         }
+        // No display-activity call (lv_display_trigger_activity and the like) belongs
+        // here. The pointer's own read wakes the display when the press is the wake
+        // touch; waking it first would leave that press looking like an ordinary tap
+        // on whatever sits under it.
         const uint64_t before = ptr.read_count();
         ptr.set_logical_state(e.x, e.y, e.type != TouchEvent::Type::Up);
         baseline->set_value(before);

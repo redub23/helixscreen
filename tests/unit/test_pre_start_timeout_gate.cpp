@@ -29,6 +29,9 @@
 #include "moonraker_timelapse_api.h"
 #include "pre_start_exclude.h"
 #include "print_job_ref.h"
+#include "printer_calibration_state.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "test_helpers/printer_state_test_access.h"
 
@@ -164,7 +167,7 @@ TEST_CASE_METHOD(PreStartGateFixture, "a start that turns timelapse off updates 
                  "[print_preparation][timelapse]") {
     state.set_printer_type_sync("Voron 2.4");
     state.set_timelapse_available(true);
-    state.set_timelapse_default_enabled(true);
+    state.set_timelapse_plugin_enabled(true);
     drain();
     const auto default_enabled = [this] {
         return state.profile_state().pre_print_option_set().find("timelapse")->default_enabled;
@@ -451,9 +454,7 @@ TEST_CASE_METHOD(PreStartGateFixture,
     CHECK(errors[0].rfind("Failed to start print: ", 0) == 0);
 }
 
-// ============================================================================
 // printer.print.start's own RPC ceiling
-// ============================================================================
 
 TEST_CASE("start_print outlives a print-start macro that heats synchronously",
           "[moonraker][job][pre_start][1451]") {

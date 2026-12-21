@@ -120,7 +120,7 @@ class FilamentRunoutHandler {
     }
 
     //
-    // === Testing API ===
+    // Testing API
     //
 
     /**
@@ -140,15 +140,20 @@ class FilamentRunoutHandler {
     }
 
   private:
+    /// For a backend that raises its own runout fault: whether that fault has
+    /// failed to appear within the grace (helix::runout_ownership). While the
+    /// grace runs, arms backend_fault_timer_ to ask again when it ends.
+    bool backend_runout_fault_overdue();
+
     //
-    // === Dependencies ===
+    // Dependencies
     //
 
     IMoonrakerAPI* api_;
     WakeFn wake_;
 
     //
-    // === State ===
+    // State
     //
 
     /// Runout guidance modal (RAII - auto-hides when destroyed)
@@ -207,6 +212,9 @@ class FilamentRunoutHandler {
     /// watching_paused_: a pause cause naming the run-out lane after the pause.
     ObserverGuard pause_cause_observer_;
 
+    /// Rechecks a runout pause once the backend's own fault is overdue.
+    LvglTimerGuard backend_fault_timer_;
+
     /// The head the guidance offers "Use Another Toolhead" for; -1 while no
     /// guidance is up.
     int other_head_runout_head_{-1};
@@ -232,7 +240,7 @@ class FilamentRunoutHandler {
     helix::AsyncLifetimeGuard lifetime_;
 
     //
-    // === Internal Methods ===
+    // Internal Methods
     //
 
     /**

@@ -30,10 +30,10 @@
 #include <vector>
 
 using helix::display_format::format_time;
-using helix::temp_graph_internal::temp_graph_compute_geometry;
-using helix::temp_graph_internal::temp_graph_geometry_t;
-using helix::temp_graph_internal::temp_graph_time_axis;
-using helix::temp_graph_internal::temp_graph_time_axis_t;
+using helix::temp_graph::detail::temp_graph_compute_geometry;
+using helix::temp_graph::detail::temp_graph_geometry_t;
+using helix::temp_graph::detail::temp_graph_time_axis;
+using helix::temp_graph::detail::temp_graph_time_axis_t;
 
 // Internal scale factor: store deci-degrees (×10) in the LVGL chart for 0.1°C precision.
 // Without this, float→int32_t truncation creates visible staircases in the line chart.
@@ -55,7 +55,7 @@ static ui_temp_series_meta_t* find_series(ui_temp_graph_t* graph, SeriesId serie
     if (!graph || !graph->chart) {
         return nullptr;
     }
-    return helix::temp_graph_internal::find_meta_by_id(graph, series_id);
+    return helix::temp_graph::detail::find_meta_by_id(graph, series_id);
 }
 
 // False when @p graph cannot be drawn into. LVGL deletes the chart with its
@@ -89,7 +89,7 @@ static ui_temp_series_meta_t* find_series_or_report(ui_temp_graph_t* graph, Seri
     if (!graph_usable(graph, call)) {
         return nullptr;
     }
-    ui_temp_series_meta_t* meta = helix::temp_graph_internal::find_meta_by_id(graph, series_id);
+    ui_temp_series_meta_t* meta = helix::temp_graph::detail::find_meta_by_id(graph, series_id);
     if (!meta) {
         auto& seen = graph->missing_series_ids;
         const int id = static_cast<int>(series_id);
@@ -101,7 +101,7 @@ static ui_temp_series_meta_t* find_series_or_report(ui_temp_graph_t* graph, Seri
     return meta;
 }
 
-namespace helix::temp_graph_internal {
+namespace helix::temp_graph::detail {
 
 // Split a target buffer into [start, end) runs of strictly positive samples.
 // Pure: no LVGL, no allocation beyond the return vector. Exposed for unit testing.
@@ -193,7 +193,7 @@ int label_tick_stride(int32_t plot_width, int tick_count, int32_t label_width, i
     return stride;
 }
 
-} // namespace helix::temp_graph_internal
+} // namespace helix::temp_graph::detail
 
 // First tick at or after `leftmost`, snapped to a whole multiple of `interval`
 // counted from the epoch. Shared by the grid lines and the labels so a thinned
@@ -453,7 +453,7 @@ int32_t series_stroke_width(int32_t plot_width, int32_t plot_height) {
 } // namespace helix::temp_graph
 
 // See temp_graph_internal.h for the doc comment — shared with the hit test.
-namespace helix::temp_graph_internal {
+namespace helix::temp_graph::detail {
 
 bool temp_graph_compute_geometry(ui_temp_graph_t* graph, temp_graph_geometry_t* g) {
     lv_obj_t* chart = graph->chart;
@@ -496,7 +496,7 @@ bool temp_graph_compute_geometry(ui_temp_graph_t* graph, temp_graph_geometry_t* 
     return true;
 }
 
-} // namespace helix::temp_graph_internal
+} // namespace helix::temp_graph::detail
 
 // Render the per-column gradient fill for every visible series into `target`,
 // with column 0 at x_off and the chart floor at y_off + ch (content-relative
@@ -634,15 +634,25 @@ static bool gradient_ensure_cache_buf(ui_temp_graph_t* graph, const temp_graph_g
 
     if (!graph->gradient_cache_buf || graph->gradient_cache_w != g.cw ||
         graph->gradient_cache_h != g.ch) {
-        // The draw callback blits the old buffer; drain before replacing it.
-        helix::safe_draw_buf_destroy(graph->gradient_cache_buf, "tg_grad");
+        // The old buffer is freed only after the canvas lets go of it:
+        // lv_canvas_set_draw_buf() and lv_image_set_src() read the canvas's
+        // current image source, and a freed one is a use-after-free read.
+        lv_draw_buf_t* old_buf = graph->gradient_cache_buf;
         graph->gradient_cache_buf = lv_draw_buf_create(g.cw, g.ch, LV_COLOR_FORMAT_ARGB8888, 0);
         if (graph->gradient_cache_buf) {
+            // Cleared before set_draw_buf: its image-source probe reads the pixels.
+            lv_draw_buf_clear(graph->gradient_cache_buf, nullptr);
             // Bind the draw-buf directly. lv_canvas_set_buffer() would treat its
             // pointer arg as raw pixel data; passing a lv_draw_buf_t* there makes
             // the canvas rasterize ~cw*ch*4 bytes onto the 40-byte struct address
             // (heap overrun). set_draw_buf assigns the buffer as-is.
             lv_canvas_set_draw_buf(graph->gradient_canvas, graph->gradient_cache_buf);
+        } else if (old_buf) {
+            lv_image_set_src(graph->gradient_canvas, nullptr);
+        }
+        // The draw callback blits the old buffer; this drains it before the free.
+        helix::safe_draw_buf_destroy(old_buf, "tg_grad");
+        if (graph->gradient_cache_buf) {
             graph->gradient_cache_w = g.cw;
             graph->gradient_cache_h = g.ch;
             graph->gradient_cache_dirty = true;
@@ -744,6 +754,20 @@ static bool gradient_series_fit(const ui_temp_graph_t* graph) {
     return count_visible_series(graph) <= 3;
 }
 
+// Frees the gradient buffer of a graph nobody can see. The canvas lets go of it
+// first, and the free waits out any blend of it still in flight.
+static void gradient_release_cache_buf(ui_temp_graph_t* graph) {
+    if (!graph->gradient_cache_buf)
+        return;
+    if (graph->gradient_canvas)
+        lv_image_set_src(graph->gradient_canvas, nullptr);
+    helix::safe_draw_buf_destroy(graph->gradient_cache_buf, "tg_grad");
+    graph->gradient_cache_w = 0;
+    graph->gradient_cache_h = 0;
+    graph->gradient_cache_dirty = true;
+    graph->gradient_cache_sig_valid = false;
+}
+
 // Recompute the cached gradient buffer. lv_canvas_init_layer / finish_layer run a
 // nested synchronous draw dispatch and end with lv_obj_invalidate(canvas), which
 // is ILLEGAL during an active render pass (disp->rendering_in_progress) — doing it
@@ -829,10 +853,18 @@ static void gradient_recompute(ui_temp_graph_t* graph) {
 // A stale cache is rebuilt after layout and before anything draws, so the frame
 // that shows new data blits the gradient once. Left to the draw callback, that
 // frame draws it directly and the recompute it schedules repaints the chart.
+//
+// A graph off screen (its panel left, an overlay closed) gives its cache back; the
+// first frame that shows it again draws directly and rebuilds the cache.
 static void gradient_render_start_cb(lv_event_t* e) {
     auto* graph = static_cast<ui_temp_graph_t*>(lv_event_get_user_data(e));
-    if (graph->chart && graph->gradient_cache_dirty && gradient_series_fit(graph) &&
-        lv_obj_is_visible(graph->chart))
+    if (!graph->chart)
+        return;
+    if (!lv_obj_is_visible(graph->chart)) {
+        gradient_release_cache_buf(graph);
+        return;
+    }
+    if (graph->gradient_cache_dirty && gradient_series_fit(graph))
         gradient_recompute(graph);
 }
 
@@ -906,7 +938,7 @@ static void apply_top_pad(ui_temp_graph_t* graph) {
     lv_obj_set_style_pad_top(graph->chart, top_pad, LV_PART_MAIN);
 }
 
-lv_area_t helix::temp_graph_internal::temp_graph_legend_row(ui_temp_graph_t* graph) {
+lv_area_t helix::temp_graph::detail::temp_graph_legend_row(ui_temp_graph_t* graph) {
     lv_area_t row{0, 0, -1, -1};
     if (!graph || !graph->chart || !legend_drawn(graph))
         return row;
@@ -928,7 +960,7 @@ static void draw_legend_cb(lv_event_t* e) {
         return;
 
     lv_obj_t* chart = graph->chart;
-    lv_area_t row = helix::temp_graph_internal::temp_graph_legend_row(graph);
+    lv_area_t row = helix::temp_graph::detail::temp_graph_legend_row(graph);
     if (row.x2 < row.x1)
         return;
 
@@ -1073,9 +1105,7 @@ static void draw_legend_cb(lv_event_t* e) {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
 // Shared plot geometry — one definition for every draw hook
-// ─────────────────────────────────────────────────────────────────────────────
 
 // The chart's plot rectangle in absolute screen coordinates: the area inside
 // the widget's padding that every hook interpolates data positions across.
@@ -1112,7 +1142,7 @@ static temp_graph_plot_area_t temp_graph_plot_area(lv_obj_t* chart) {
 // The labels and the grid both derive from this; one source is what actually
 // guarantees a grid line under every label. See temp_graph_internal.h for the
 // struct's doc comment — shared with the hit test.
-namespace helix::temp_graph_internal {
+namespace helix::temp_graph::detail {
 
 temp_graph_time_axis_t temp_graph_time_axis(const ui_temp_graph_t* graph) {
     temp_graph_time_axis_t t;
@@ -1133,7 +1163,7 @@ temp_graph_time_axis_t temp_graph_time_axis(const ui_temp_graph_t* graph) {
     return t;
 }
 
-} // namespace helix::temp_graph_internal
+} // namespace helix::temp_graph::detail
 
 // Draw each visible series as one continuous line through the curve's row in
 // every pixel column (helix::temp_graph::series_line_points), on top of the
@@ -1221,7 +1251,7 @@ static void draw_target_lines_cb(lv_event_t* e) {
         return;
 
     bool history_mode = (graph->features & TEMP_GRAPH_FEATURE_TARGET_HISTORY) != 0;
-    const auto dash = helix::temp_graph_internal::target_dash_pattern(chart_width, chart_height);
+    const auto dash = helix::temp_graph::detail::target_dash_pattern(chart_width, chart_height);
 
     for (int i = 0; i < UI_TEMP_GRAPH_MAX_SERIES; i++) {
         ui_temp_series_meta_t* meta = &graph->series_meta[i];
@@ -1295,8 +1325,8 @@ static void draw_target_lines_cb(lv_event_t* e) {
         seg_dsc.dash_width = dash.dash;
         seg_dsc.dash_gap = dash.gap;
 
-        auto segments = helix::temp_graph_internal::segment_target_buf(meta->target_deci_buf,
-                                                                       meta->target_head);
+        auto segments =
+            helix::temp_graph::detail::segment_target_buf(meta->target_deci_buf, meta->target_head);
 
         for (const auto& seg : segments) {
             // Vertical riser at segment start (target transitioned from 0 → value).
@@ -1322,8 +1352,8 @@ static void draw_target_lines_cb(lv_event_t* e) {
             // single line so a held setpoint draws one dashed line instead of
             // one sub-pixel line per sample (#979 — the per-frame cost that
             // froze the touch UI on slow 32-bit boards). Geometry is identical.
-            auto runs = helix::temp_graph_internal::coalesce_target_runs(meta->target_deci_buf,
-                                                                         seg.first, seg.second);
+            auto runs = helix::temp_graph::detail::coalesce_target_runs(meta->target_deci_buf,
+                                                                        seg.first, seg.second);
             for (const auto& run : runs) {
                 seg_dsc.p1.x = x_for_index(run.first);
                 seg_dsc.p1.y = y_for_deci(meta->target_deci_buf[run.first]);
@@ -1429,8 +1459,8 @@ static void draw_x_axis_labels_cb(lv_event_t* e) {
             widest_label = tick_size.x;
     }
 
-    const int stride = helix::temp_graph_internal::label_tick_stride(content_width, base_tick_count,
-                                                                     widest_label, label_gap);
+    const int stride = helix::temp_graph::detail::label_tick_stride(content_width, base_tick_count,
+                                                                    widest_label, label_gap);
     const int64_t label_interval_ms = axis.interval_ms * stride;
     const int64_t first_label_ms = align_first_tick(leftmost_ms, label_interval_ms);
 
@@ -1868,7 +1898,7 @@ ui_temp_graph_t* ui_temp_graph_create(lv_obj_t* parent) {
     // whenever nothing is pinned, and nothing can be pinned while the tooltip is
     // disabled, so there is no behavior difference — only one fewer add/remove
     // pair to keep in sync with ui_temp_graph_set_tooltip_enabled.
-    lv_obj_add_event_cb(graph->chart, helix::temp_graph_internal::temp_graph_tooltip_draw_cb,
+    lv_obj_add_event_cb(graph->chart, helix::temp_graph::detail::temp_graph_tooltip_draw_cb,
                         LV_EVENT_DRAW_POST, graph);
 
     lv_subject_t* theme_subject = theme_manager_get_changed_subject();
@@ -1889,7 +1919,7 @@ void ui_temp_graph_destroy(ui_temp_graph_t* graph) {
         return;
 
     // Unconditional — runs regardless of which teardown branch below fires.
-    helix::temp_graph_internal::temp_graph_tooltip_destroy(graph);
+    helix::temp_graph::detail::temp_graph_tooltip_destroy(graph);
 
     // Transfer ownership to RAII wrapper - automatic cleanup
     std::unique_ptr<ui_temp_graph_t> graph_ptr(graph);
@@ -2076,7 +2106,7 @@ void ui_temp_graph_remove_series(ui_temp_graph_t* graph, SeriesId series_id) {
     mark_gradient_cache_dirty(graph);
     apply_top_pad(graph);
 
-    helix::temp_graph_internal::temp_graph_tooltip_on_series_hidden(graph, series_id);
+    helix::temp_graph::detail::temp_graph_tooltip_on_series_hidden(graph, series_id);
 
     spdlog::trace("[TempGraph] Removed series {} ({} series remaining)", series_id,
                   graph->series_count);
@@ -2108,7 +2138,7 @@ void ui_temp_graph_show_series(ui_temp_graph_t* graph, SeriesId series_id, bool 
     apply_top_pad(graph);
 
     if (!visible) {
-        helix::temp_graph_internal::temp_graph_tooltip_on_series_hidden(graph, series_id);
+        helix::temp_graph::detail::temp_graph_tooltip_on_series_hidden(graph, series_id);
     }
 
     lv_obj_invalidate(graph->chart);
@@ -2145,7 +2175,7 @@ void ui_temp_graph_update_series(ui_temp_graph_t* graph, SeriesId series_id, flo
     lv_chart_set_next_value(graph->chart, meta->chart_series,
                             static_cast<int32_t>(temp * kTempScale));
 
-    helix::temp_graph_internal::temp_graph_tooltip_on_sample_pushed(graph, series_id);
+    helix::temp_graph::detail::temp_graph_tooltip_on_sample_pushed(graph, series_id);
 
     // Mirror the push into the parallel target buffer.
     push_target_sample(meta);
@@ -2202,7 +2232,7 @@ void ui_temp_graph_update_series_with_time(ui_temp_graph_t* graph, SeriesId seri
     lv_chart_set_next_value(graph->chart, meta->chart_series,
                             static_cast<int32_t>(temp * kTempScale));
 
-    helix::temp_graph_internal::temp_graph_tooltip_on_sample_pushed(graph, series_id);
+    helix::temp_graph::detail::temp_graph_tooltip_on_sample_pushed(graph, series_id);
 
     // Mirror the push into the parallel target buffer.
     push_target_sample(meta);

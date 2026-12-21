@@ -6,14 +6,12 @@
 # assignment through qc_trigger_re.
 # shellcheck disable=SC2034,SC2154
 
-# ====================================================================
 # Declarative UI and source-shape hard gates: required names, guarded
 # queue_update, gcode error ownership, timer cancels, X11 macros, clang/GCC
 # divergence, source rules, 64-bit off_t sites, target overrides, the
 # platform manifest (advisory) and guarded ThumbnailCache access. Imperative
 # UI, orphan subjects, overlay boilerplate, raw widget pointers and comment
 # SHAs are design ratchets: qc_design_ratchets warns on them.
-# ====================================================================
 # True when the caller has said this tree cannot answer the clang question. The
 # gate derives its repo root from its own location and needs a compile database
 # there; the pre-push isolated checkout has neither, and refusing to report green
@@ -196,7 +194,7 @@ fi
 echo ""
 
 SECTION_START=$(date +%s)
-echo -n "🧭 Checking source rules (print-state casts and reads, JSON dumps, XML create-then-hide, touch rotation, grid metrics)..."
+echo -n "🧭 Checking source rules (print-state casts and reads, JSON dumps, XML create-then-hide, NSS lookups, touch rotation, grid metrics)..."
 
 # Shapes the compiler accepts and no unit test reaches; each rule's reason,
 # scope and opt-out marker sit beside it in scripts/check_source_rules.py.
@@ -204,7 +202,7 @@ echo -n "🧭 Checking source rules (print-state casts and reads, JSON dumps, XM
 # qc_xml_create_registered.sh run the rest.
 if python3 scripts/check_source_rules.py --rule print-state-cast --rule json-dump-utf8 \
     --rule raw-print-state --rule touch-rotation-source --rule grid-metrics-single-source \
-    --rule xml-create-then-hide >/tmp/source_rules.out 2>&1; then
+    --rule xml-create-then-hide --rule nss-lookup >/tmp/source_rules.out 2>&1; then
   :
 else
   EXIT_CODE=1

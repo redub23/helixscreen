@@ -47,11 +47,15 @@
 #include "job_queue_start.h"
 #include "job_queue_state.h"
 #include "moonraker_api.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
 #include "panel_widget_manager.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "queued_job_options.h"
 #include "queued_job_start.h"
 #include "src/ui/panel_widgets/job_queue_widget.h"
+#include "standing_print_options.h"
 #include "test_helpers/pre_print_option_sets.h"
 #include "test_helpers/printer_state_test_access.h"
 
@@ -527,9 +531,7 @@ TEST_CASE_METHOD(QueuedStartFixture,
     CHECK(*pending == "0001");
 }
 
-// ============================================================================
 // The home tile's starter shares the after-start bookkeeping
-// ============================================================================
 
 namespace {
 
@@ -591,9 +593,7 @@ TEST_CASE_METHOD(QueuedStartFixture,
     CHECK(warnings.contains("Could not remove the job from the queue"));
 }
 
-// ============================================================================
 // The home tile's start button
-// ============================================================================
 
 namespace {
 
@@ -627,7 +627,7 @@ class TileStartFixture : public helix::test::QueuedStartMockedFixture {
 
     /// Click @p button_name on a tile granted @p w x @p h and run the start to its end.
     void tap_start(int w, int h, const char* button_name) {
-        PanelWidgetHarness<JobQueueWidget> tile(test_screen());
+        PanelWidgetHarness<JobQueueWidget> tile(test_screen(), "job_queue");
         tile.resize(1, 1, w, h);
         lv_obj_t* button = tile.child(button_name);
         REQUIRE(button != nullptr);
@@ -681,12 +681,14 @@ TEST_CASE_METHOD(TileStartFixture, "the tile reads Starting with no button while
                  "[job_queue][queue_start][widget_size]") {
     PlantedGcode file("tile_start_busy.gcode");
     show_queue(entry("0001", file.name()));
-    PanelWidgetHarness<JobQueueWidget> tile(test_screen());
+    PanelWidgetHarness<JobQueueWidget> tile(test_screen(), "job_queue");
     tile.resize(1, 1, test::kCell.w, test::kCell.h);
     lv_obj_t* button = tile.child("jq_action");
     REQUIRE(button != nullptr);
     REQUIRE_FALSE(lv_obj_is_hidden(button));
-    auto state = []() { return lv_subject_get_int(lv_xml_get_subject(nullptr, "jq_tile_state")); };
+    auto state = []() {
+        return lv_subject_get_int(lv_xml_get_subject(nullptr, "job_queue_tile_state"));
+    };
 
     mock_client_.defer_next("server.database.get_item"); // hold the saved-options read
     lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
@@ -710,7 +712,7 @@ TEST_CASE_METHOD(TileStartFixture, "a tap on the tile outside the button opens t
                  "[job_queue][widget_size]") {
     PlantedGcode file("tile_tap_modal.gcode");
     show_queue(entry("0001", file.name()));
-    PanelWidgetHarness<JobQueueWidget> tile(test_screen());
+    PanelWidgetHarness<JobQueueWidget> tile(test_screen(), "job_queue");
     tile.resize(1, 1, test::kCell.w, test::kCell.h);
 
     REQUIRE(ModalStack::instance().top_dialog() == nullptr);
@@ -783,4 +785,44 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK_FALSE(shown("btn_toggle_queue"));
     CHECK(shown("btn_start_queue"));
     lv_obj_delete(modal);
+}
+
+TEST_CASE_METHOD(LVGLUITestFixture,
+                 "starting a paused queue is this screen's start; a refused start is not",
+                 "[job_queue][external_nozzle]") {
+    JobQueueState jqs{nullptr, nullptr};
+    helix::ScopedJobQueueSubjects subject_guard;
+    helix::ScopedJobQueueState scoped_state(&jqs);
+    jqs.init_subjects();
+    JobQueueStatus status;
+    status.queue_state = "paused";
+    JobQueueStateTestAccess::deliver_status(jqs, status);
+    REQUIRE(jqs.run_state() == helix::QueueRunState::Paused);
+
+    MoonrakerClientMock client;
+    MoonrakerAPIMock api(client, get_printer_state());
+    client.connect("ws://mock/websocket", []() {}, []() {});
+    set_moonraker_api(&api);
+    JobQueueModal modal;
+
+    // Nothing is queued: the start adds no job, so it must not silence a later outside start.
+    helix::screen_start_ledger().withdraw_any();
+    JobQueueModalTestAccess::toggle_queue(modal);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK_FALSE(helix::screen_start_ledger().claim("outside.gcode"));
+
+    status.queued_jobs = {{"0001", "queued.gcode", 0.0, 0.0}};
+    JobQueueStateTestAccess::deliver_status(jqs, status);
+    REQUIRE(jqs.get_jobs().size() == 1);
+    helix::screen_start_ledger().withdraw_any();
+    JobQueueModalTestAccess::toggle_queue(modal);
+    helix::ui::UpdateQueue::instance().drain();
+    // Moonraker starts the next file itself; history adds it with no start call here.
+    CHECK(helix::screen_start_ledger().claim("queued.gcode"));
+
+    client.fail_next("server.job_queue.start", MoonrakerError::unknown("queue refused"));
+    JobQueueModalTestAccess::toggle_queue(modal);
+    helix::ui::UpdateQueue::instance().drain();
+    CHECK_FALSE(helix::screen_start_ledger().claim("other.gcode"));
+    set_moonraker_api(nullptr);
 }

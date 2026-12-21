@@ -61,8 +61,11 @@
 # A whole-suite C++ verdict comes from sweep, which shards the way CI and the
 # local gate do. test with no tag runs the suite in one process, where
 # cross-test contamination fails cases no branch touched, so it is not a gate.
-# bats is not run here: the container is root with no shellcheck, so the shell
-# suite fails on its environment; run `make test-shell` locally instead.
+# bats is not run here, and exec refuses it: the container is root (a
+# read-only directory is writable), its mirror has no .git, and it has no GNU
+# parallel or shellcheck, so the shell suite fails on its environment. Run
+# `make test-shell` locally, or on helix-dev (docker/Dockerfile.dev), which is
+# built for it.
 #
 # Why these two in particular:
 #
@@ -415,7 +418,7 @@ if [ -f $MANIFEST ]; then
     # ssh user's, which writes there through sudo or not at all.
     stale=\$(mktemp "${TMPDIR:-/tmp}/helix-mirror-stale.XXXXXX")
     trap 'rm -f "\$stale"' EXIT
-    comm -z -23 <(sort -z $MANIFEST) <(sort -z $MANIFEST.new) > "\$stale"
+    LC_ALL=C comm -z -23 <(LC_ALL=C sort -z $MANIFEST) <(LC_ALL=C sort -z $MANIFEST.new) > "\$stale"
     sudo -n xargs -0 -r rm -f -- < "\$stale" || true
     while IFS= read -r -d '' p; do
         case \$p in */*) ;; *) continue ;; esac
@@ -852,7 +855,9 @@ hold() {
         (
             # A status over 128 is a signal, which a killed process does not
             # print itself, so the log names it.
-            nohup \$_s bash -c 'bash "\$0/script" 9>&- > "\$0/log" 2>&1; rc=\$?; [ \$rc -le 128 ] || echo "✗ the job ended with status \$rc: something in it was stopped by signal \$((rc - 128))" >> "\$0/log"; echo \$rc > "\$0/rc.new"; mv "\$0/rc.new" "\$0/rc"' "$JOB_DIR" < /dev/null > /dev/null 2>&1 &
+            # The log is opened to append: the watchdog writes its reason there while
+            # the job still has it open.
+            nohup \$_s bash -c 'bash "\$0/script" 9>&- >> "\$0/log" 2>&1; rc=\$?; [ \$rc -le 128 ] || echo "✗ the job ended with status \$rc: something in it was stopped by signal \$((rc - 128))" >> "\$0/log"; echo \$rc > "\$0/rc.new"; mv "\$0/rc.new" "\$0/rc"' "$JOB_DIR" < /dev/null > /dev/null 2>&1 &
             echo \$! > "$JOB_DIR/pid"
         )
         # The watchdog runs in a session of its own, so nothing that kills the
@@ -1318,6 +1323,13 @@ case "$WHAT" in
                 esac
             done
             [ $# -gt 0 ] || { echo "✗ exec needs a command after --" >&2; exit 2; }
+            case "${1##*/}" in
+                bats)
+                    echo "✗ bats does not run in the test container: it runs as root, its mirror has no .git," >&2
+                    echo "  and it has neither GNU parallel nor shellcheck, so the shell suite fails there on" >&2
+                    echo "  its environment. Run make test-shell locally, or on helix-dev (docker/Dockerfile.dev)." >&2
+                    exit 2 ;;
+            esac
             CMD=$(printf '%q ' "$@")
             [ "$_build" = 0 ] || CMD='make test $HELIX_JFLAG && '"$CMD" ;;
     # Trailing args become make overrides, e.g. SHARD_CONCURRENCY=24.

@@ -325,6 +325,29 @@ bool snapshot_not_modified(std::string_view if_none_match, std::string_view etag
     return false;
 }
 
+std::optional<usage::Action> setup_route_usage_action(SetupRoute route) {
+    switch (route) {
+    case SetupRoute::ApplyLayout:
+        return usage::Action::WebSetupLayoutApplied;
+    case SetupRoute::ApplySettings:
+        return usage::Action::WebSetupSettingsApplied;
+    case SetupRoute::ApplyMaterials:
+        return usage::Action::WebSetupMaterialsApplied;
+    case SetupRoute::SaveTheme:
+        return usage::Action::WebSetupThemeSaved;
+    case SetupRoute::ApplyZOffset:
+        return usage::Action::WebSetupZOffsetApplied;
+    case SetupRoute::ApplyDevices:
+        return usage::Action::WebSetupDevicesApplied;
+    case SetupRoute::ApplyLeds:
+        return usage::Action::WebSetupLedsApplied;
+    case SetupRoute::ApplyLabels:
+        return usage::Action::WebSetupLabelsApplied;
+    default:
+        return std::nullopt;
+    }
+}
+
 bool setup_route_changes_state(SetupRoute route) {
     switch (route) {
     case SetupRoute::GetLayout:
@@ -684,6 +707,11 @@ bool ScreenHttpServer::start(const ScreenServerConfig& cfg) {
                 SetupReply download;
                 const int status =
                     setup_api(ctx->request.get(), ctx->response.get(), route, download);
+                if (status >= 200 && status < 300) {
+                    if (const auto action = setup_route_usage_action(route)) {
+                        usage::count(*action);
+                    }
+                }
                 if (!download.download) {
                     return status;
                 }
@@ -794,7 +822,7 @@ bool ScreenHttpServer::start(const ScreenServerConfig& cfg) {
 
     impl->server.registerHttpService(&impl->router);
     impl->server.setListenFD(fd);
-    impl->server.setPort(0); // leave libhv's own Listen() path disabled
+    impl->server.port = -1; // libhv opens no listener of its own; it serves fd
     impl->server.setThreadNum(1);
     impl->server.setMaxWorkerConnectionNum(kMaxConnections);
     impl->router.keepalive_timeout = cfg.idle_timeout_ms;

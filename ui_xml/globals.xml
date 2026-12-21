@@ -494,6 +494,23 @@
     <px name="calib_tile_min_height_medium" value="56"/>
     <px name="calib_tile_min_height_large" value="76"/>
     <px name="calib_tile_min_height_xlarge" value="88"/>
+    <!-- Printers dashboard: the smallest printer tile that still reads as a camera
+         frame with a name and time left over it. The grid shows every printer while
+         their tiles clear this, and scrolls past that. -->
+    <px name="dashboard_tile_min_width_micro" value="140"/>
+    <px name="dashboard_tile_min_width_tiny" value="150"/>
+    <px name="dashboard_tile_min_width_small" value="170"/>
+    <px name="dashboard_tile_min_width_medium" value="200"/>
+    <px name="dashboard_tile_min_width_large" value="240"/>
+    <px name="dashboard_tile_min_width_xlarge" value="280"/>
+    <px name="dashboard_tile_min_width_xxlarge" value="360"/>
+    <px name="dashboard_tile_min_height_micro" value="100"/>
+    <px name="dashboard_tile_min_height_tiny" value="110"/>
+    <px name="dashboard_tile_min_height_small" value="140"/>
+    <px name="dashboard_tile_min_height_medium" value="180"/>
+    <px name="dashboard_tile_min_height_large" value="200"/>
+    <px name="dashboard_tile_min_height_xlarge" value="200"/>
+    <px name="dashboard_tile_min_height_xxlarge" value="240"/>
     <!-- Calibration screen (calibration_hub_overlay.xml): a step tile's height, the
          rounded square holding its glyph, and the guided banner's round mark. -->
     <px name="cal_hub_tile_h_micro" value="44"/>
@@ -675,6 +692,24 @@
     <px name="button_height_xlarge" value="80"/>
     <px name="button_height_xxlarge" value="96"/>
 
+    <!-- micro_button_pad_ver: a ui_button's top and bottom padding at the micro
+         breakpoint only (ui_button.cpp#micro_button_pad_style): room for an 18px
+         icon in a 24px (button_height_sm) button with its 1px border. Every other
+         breakpoint keeps the theme's own button padding. -->
+    <px name="micro_button_pad_ver" value="2"/>
+
+    <!-- disc_icon_size: the icon in a round button as tall as button_height
+         (the navbar E-stop and drying discs, the camera and timelapse E-stops).
+         It keeps the glyph's ink near half the disc at every breakpoint; the
+         icon_font_* table below sets what each size name draws there. -->
+    <string name="disc_icon_size_micro" value="sm"/>
+    <string name="disc_icon_size_tiny" value="md"/>
+    <string name="disc_icon_size_small" value="md"/>
+    <string name="disc_icon_size_medium" value="md"/>
+    <string name="disc_icon_size_large" value="lg"/>
+    <string name="disc_icon_size_xlarge" value="md"/>
+    <string name="disc_icon_size_xxlarge" value="md"/>
+
     <!-- modal_button_height: a dialog's footer button row (modal_button_row and
          the hand-built footers shaped like it). A dialog's confirm/cancel pair is
          the one control the user must hit, so at 480x272 it stands taller than
@@ -729,6 +764,9 @@
     <!-- components/progress_bar.xml's height, read by the print status layout
          fitter to estimate the strip before it is laid out. -->
     <px name="progress_bar_height" value="12"/>
+    <!-- Heights of the glow and glass progress styles (theme progress_style). -->
+    <px name="progress_bar_height_glow" value="4"/>
+    <px name="progress_bar_height_glass" value="10"/>
 
     <!-- Other component dimensions -->
     <!-- header_height is responsive: _small/_medium/_large registered as header_height based on screen height -->

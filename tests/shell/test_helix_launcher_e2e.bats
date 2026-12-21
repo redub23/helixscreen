@@ -109,33 +109,11 @@ ENVEOF
     # No DRM card unless a test adds one, so the launcher probes only when asked.
     export HELIX_DRI_DIR="$BATS_TEST_TMPDIR/dri"
     mkdir -p "$HELIX_DRI_DIR"
-}
 
-# Install a mock display binary that records its args and the display backend
-# it was started with, for test inspection. Its --probe-egl answers with
-# MOCK_PROBE_RC (default 1, a binary without the EGL path) and records nothing.
-install_recording_binary() {
-    cat > "$MOCK_INSTALL/bin/$1" << 'MOCKEOF'
-#!/bin/sh
-if [ "$1" = "--probe-egl" ]; then
-    exit "${MOCK_PROBE_RC:-1}"
-fi
-for arg in "$@"; do
-    echo "$arg"
-done > "$MOCK_INSTALL/helix_screen_args.txt"
-echo "$(basename "$0") ${HELIX_DISPLAY_BACKEND-<unset>}" > "$MOCK_INSTALL/helix_screen_backend.txt"
-exit 0
-MOCKEOF
-    chmod +x "$MOCK_INSTALL/bin/$1"
-}
-
-# Run the real launcher from the mock install and print "<binary> <backend>":
-# the display binary it chose and the backend that binary was started with
-launcher_backend() {
-    cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
-    rm -f "$MOCK_INSTALL/helix_screen_backend.txt"
-    MOCK_INSTALL="$MOCK_INSTALL" sh "$MOCK_INSTALL/bin/helix-launcher.sh" >/dev/null 2>&1 || true
-    cat "$MOCK_INSTALL/helix_screen_backend.txt"
+    # A bound fbcon, so a test reads whether the launcher unbound it.
+    export HELIX_VTCONSOLE_DIR="$BATS_TEST_TMPDIR/vtconsole"
+    mkdir -p "$HELIX_VTCONSOLE_DIR/vtcon1"
+    echo 1 > "$HELIX_VTCONSOLE_DIR/vtcon1/bind"
 }
 
 # Helper: run the env setup snippet and print a variable's value
@@ -144,9 +122,7 @@ run_env_setup() {
     sh -c ". \"$BATS_TEST_TMPDIR/env_setup.sh\" && echo \"\$$1\""
 }
 
-# =============================================================================
 # Launcher script validity
-# =============================================================================
 
 @test "helix-launcher.sh has valid sh syntax" {
     sh -n "$LAUNCHER"
@@ -156,13 +132,37 @@ run_env_setup() {
     grep -q 'helixscreen.env' "$LAUNCHER"
 }
 
-# =============================================================================
 # End-to-end: the display backend the chosen binary is started with
-# =============================================================================
 
 # A /dev/dri stand-in with a card node, so the launcher probes for rungs.
 with_dri_card() {
     : > "$HELIX_DRI_DIR/card0"
+}
+
+# Replace $MOCK_INSTALL/bin/$1 with a mock that answers --probe-egl with
+# ${MOCK_PROBE_RC:-1} and otherwise records its argv (one entry per line) and
+# "<binary> <backend>" for the launcher to be checked against.
+install_recording_binary() {
+    cat > "$MOCK_INSTALL/bin/$1" << MOCKEOF
+#!/bin/sh
+if [ "\$1" = "--probe-egl" ]; then
+    exit "\${MOCK_PROBE_RC:-1}"
+fi
+for arg in "\$@"; do
+    printf '%s\n' "\$arg"
+done > "$MOCK_INSTALL/helix_screen_args.txt"
+echo "\$(basename "\$0") \${HELIX_DISPLAY_BACKEND-<unset>}" > "$MOCK_INSTALL/helix_screen_backend.txt"
+exit 0
+MOCKEOF
+    chmod +x "$MOCK_INSTALL/bin/$1"
+}
+
+# Runs the real launcher once and prints "<binary> <backend>" as the app saw it.
+launcher_backend() {
+    cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
+    rm -f "$MOCK_INSTALL/helix_screen_backend.txt"
+    MOCK_INSTALL="$MOCK_INSTALL" sh "$MOCK_INSTALL/bin/helix-launcher.sh" >/dev/null 2>&1 || true
+    cat "$MOCK_INSTALL/helix_screen_backend.txt"
 }
 
 # helix-screen that appends "<binary> <backend>" per run and crashes (SIGSEGV
@@ -183,11 +183,70 @@ run_launcher_once() {
     MOCK_INSTALL="$MOCK_INSTALL" sh "$MOCK_INSTALL/bin/helix-launcher.sh" >/dev/null 2>&1 || true
 }
 
-@test "e2e: a forced EGL rung starts helix-screen with egl" {
+@test "e2e: a DRM crash that steps down to fbdev unbinds fbcon" {
+    export HELIX_DISPLAY_BACKEND=drm
+    install_crashing_binary drm
+
+    run_launcher_once
+    [ "$(cat "$MOCK_INSTALL/runs.txt")" = "helix-screen drm
+helix-screen fbdev" ]
+    [ "$(cat "$HELIX_VTCONSOLE_DIR/vtcon1/bind")" = "0" ]
+}
+
+@test "e2e: a forced egl backend reaches the app" {
     export HELIX_DISPLAY_BACKEND=egl
 
     run launcher_backend
     [ "$output" = "helix-screen egl" ]
+}
+
+@test "e2e: a forced drm backend reaches the app and leaves fbcon bound" {
+    export HELIX_DISPLAY_BACKEND=drm
+
+    run launcher_backend
+    [ "$output" = "helix-screen drm" ]
+    [ "$(cat "$HELIX_VTCONSOLE_DIR/vtcon1/bind")" = "1" ]
+}
+
+@test "e2e: a forced fbdev backend reaches the app and unbinds fbcon" {
+    export HELIX_DISPLAY_BACKEND=fbdev
+
+    run launcher_backend
+    [ "$output" = "helix-screen fbdev" ]
+    [ "$(cat "$HELIX_VTCONSOLE_DIR/vtcon1/bind")" = "0" ]
+}
+
+@test "e2e: a DRM card whose probe declines starts the app with drm" {
+    with_dri_card
+    export MOCK_PROBE_RC=1
+
+    run launcher_backend
+    [ "$output" = "helix-screen drm" ]
+}
+
+@test "e2e: a DRM card without libdrm starts the app with fbdev" {
+    with_dri_card
+    export MOCK_PROBE_RC=3
+
+    run launcher_backend
+    [ "$output" = "helix-screen fbdev" ]
+}
+
+@test "e2e: helix-screen-egl and helix-screen-fbdev left by an older release are never run" {
+    install_recording_binary helix-screen-egl
+    install_recording_binary helix-screen-fbdev
+    with_dri_card
+    export MOCK_PROBE_RC=0
+    run launcher_backend
+    [ "$output" = "helix-screen egl" ]
+
+    export HELIX_DISPLAY_BACKEND=egl
+    run launcher_backend
+    [ "$output" = "helix-screen egl" ]
+
+    export HELIX_DISPLAY_BACKEND=fbdev
+    run launcher_backend
+    [ "$output" = "helix-screen fbdev" ]
 }
 
 @test "e2e: a board whose probe succeeds starts helix-screen with egl" {
@@ -196,14 +255,6 @@ run_launcher_once() {
 
     run launcher_backend
     [ "$output" = "helix-screen egl" ]
-}
-
-@test "e2e: a board whose probe declines starts helix-screen with drm" {
-    with_dri_card
-    export MOCK_PROBE_RC=1
-
-    run launcher_backend
-    [ "$output" = "helix-screen drm" ]
 }
 
 # PATH as the test has it, minus `timeout`, the way BusyBox builds without the
@@ -337,11 +388,13 @@ RUNEOF
     # its 20 s deadline, the hung one reaches its 2 s deadline and stops.
     export MOCK_PROBE_RC=0 HELIX_EGL_PROBE_SECS=20
     read -r rc ms < <(run_deadline_fn "busybox sh")
+    echo "probe deadline: rc=$rc ms=$ms, clock $(date +%T.%3N)"
     [ "$rc" = 0 ]
     [ "$ms" -lt 10000 ]
 
     export MOCK_PROBE_HANG=1 HELIX_EGL_PROBE_SECS=2
     read -r rc ms < <(run_deadline_fn "busybox sh")
+    echo "probe deadline: rc=$rc ms=$ms, clock $(date +%T.%3N)"
     [ "$rc" = 137 ]
     [ "$ms" -ge 2000 ]
     [ "$ms" -lt 10000 ]
@@ -358,14 +411,6 @@ RUNEOF
     [ "$output" = "10 $MOCK_INSTALL/bin/helix-screen --probe-egl" ]
 }
 
-@test "e2e: a DRM card without libdrm starts helix-screen with fbdev" {
-    with_dri_card
-    export MOCK_PROBE_RC=3
-
-    run launcher_backend
-    [ "$output" = "helix-screen fbdev" ]
-}
-
 @test "e2e: a binary without rungs, or a board without a DRM card, auto-detects" {
     with_dri_card
     export MOCK_PROBE_RC=2
@@ -376,26 +421,6 @@ RUNEOF
     export MOCK_PROBE_RC=0
     run launcher_backend
     [ "$output" = "helix-screen <unset>" ]
-}
-
-@test "e2e: helix-screen-egl or helix-screen-fbdev left by an older release is never run" {
-    # Every update path replaces bin/ wholesale, but a stale copy must not
-    # matter if one survives: it would run an old build.
-    install_recording_binary helix-screen-fbdev
-    install_recording_binary helix-screen-egl
-    with_dri_card
-    export MOCK_PROBE_RC=0
-
-    run launcher_backend
-    [ "$output" = "helix-screen egl" ]
-
-    export HELIX_DISPLAY_BACKEND=egl
-    run launcher_backend
-    [ "$output" = "helix-screen egl" ]
-
-    export HELIX_DISPLAY_BACKEND=fbdev
-    run launcher_backend
-    [ "$output" = "helix-screen fbdev" ]
 }
 
 @test "e2e: a crash on the EGL rung retries helix-screen with drm, not fbdev" {
@@ -416,16 +441,7 @@ RUNEOF
     [ "$output" = "$(printf 'helix-screen drm\nhelix-screen fbdev')" ]
 }
 
-@test "e2e: a backend the user set reaches the app unchanged" {
-    export HELIX_DISPLAY_BACKEND=fbdev
-
-    run launcher_backend
-    [ "$output" = "helix-screen fbdev" ]
-}
-
-# =============================================================================
 # Splash PID routing (must go to watchdog args, not passthrough/child args)
-# =============================================================================
 
 @test "HELIX_SPLASH_PID routes to SPLASH_ARGS not PASSTHROUGH_ARGS" {
     # The launcher should put --splash-pid into SPLASH_ARGS (before --)
@@ -443,9 +459,7 @@ RUNEOF
     grep -q '"${WATCHDOG_BIN}" ${SPLASH_ARGS} --' "$LAUNCHER"
 }
 
-# =============================================================================
 # Debug mode: HELIX_DEBUG env var and --debug flag
-# =============================================================================
 
 @test "HELIX_DEBUG=1 in environment enables debug mode (simulates systemd Environment=)" {
     # This is the case that works TODAY: systemd sets HELIX_DEBUG=1 before launcher runs
@@ -493,9 +507,7 @@ EOF
     [ "$result" = "1" ]
 }
 
-# =============================================================================
 # End-to-end: launcher passes -vv to helix-screen when debug enabled
-# =============================================================================
 
 @test "e2e: HELIX_DEBUG=1 in environment causes launcher to pass -vv" {
     cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
@@ -549,9 +561,7 @@ EOF
     grep -q '^-vv$' "$MOCK_INSTALL/helix_screen_args.txt"
 }
 
-# =============================================================================
 # HELIX_LOG_LEVEL: env var and --log-level flag
-# =============================================================================
 
 @test "HELIX_LOG_LEVEL in env file is resolved" {
     cat > "$MOCK_INSTALL/config/helixscreen.env" << 'EOF'
@@ -619,12 +629,10 @@ EOF
     fi
 }
 
-# =============================================================================
 # Platform hooks: platform_pre_start exports HELIX_LOG_DEST / HELIX_LOG_FILE on
 # six of the seven platforms, so the launcher must resolve LOG_DEST/LOG_FILE
 # AFTER sourcing platform/hooks.sh. Resolving first reads unset variables and
 # the flags never reach the binary (#1249).
-# =============================================================================
 
 # Install a platform/hooks.sh into the mock layout whose platform_pre_start
 # exports the logging vars, the way assets/config/platform/hooks-*.sh do.
@@ -713,9 +721,7 @@ HOOKEOF
     fi
 }
 
-# =============================================================================
 # Splash PID routing end-to-end
-# =============================================================================
 
 @test "splash PID routing end-to-end with mock watchdog" {
     # Create a mock watchdog that captures its arguments
@@ -756,12 +762,10 @@ WDEOF
     fi
 }
 
-# =============================================================================
 # Splash heartbeat seed: the launcher writes one status-file heartbeat right
 # before launching so the boot splash stays visible (no blank gap) and shows a
 # counting "Starting HelixScreen…" until helix-screen signals it. This brings
 # the gap-free handoff to gate-less platforms (Pi, K1, CC1, AD5X, …).
-# =============================================================================
 
 @test "e2e: launcher seeds splash heartbeat when a splash is active" {
     cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"
@@ -790,9 +794,7 @@ WDEOF
     [ ! -f "$status_file" ]
 }
 
-# =============================================================================
 # display-sleep.service is stopped only while it is running
-# =============================================================================
 
 @test "e2e: launcher leaves display-sleep.service alone when it is not running" {
     cp "$LAUNCHER" "$MOCK_INSTALL/bin/helix-launcher.sh"

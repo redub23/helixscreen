@@ -187,7 +187,7 @@ sudo systemctl restart helixscreen
 
 **Supported hardware for `drm`:** Raspberry Pi 3B+, Pi 4, Pi 5, BTT CB1 (and other Allwinner H616 boards). Requires a display connected via HDMI or DSI — SPI displays are not supported with `drm`. If the `drm` backend fails to initialize, HelixScreen falls back to `fbdev` automatically.
 
-**Rotation paths:** A GPU-accelerated DRM/EGL build rotates the completed display texture in its OpenGL ES presentation pass, including 90° and 270°, and keeps the DRM backend active. A dumb-buffer DRM build uses the KMS plane when it supports the requested angle. If neither path is available, HelixScreen switches to `fbdev` and uses LVGL's software rotation. That fallback is logged as:
+**Automatic fbdev fallback for rotation:** When display rotation is configured (e.g., `"rotate": 180`) and the DRM plane does not support hardware rotation (common on Pi DSI displays where the plane rotation mask is `0x0`), HelixScreen automatically switches from `drm` to `fbdev` before applying rotation. The fbdev backend uses LVGL's native software rotation which is flicker-free — unlike the DRM path which must do CPU pixel reversal in the flush callback, risking visible tearing. This fallback is transparent and logged as:
 ```
 DRM lacks hardware rotation for 180°, falling back to fbdev (flicker-free software rotation)
 ```
@@ -340,9 +340,11 @@ HELIX_DISPLAY_ROTATION=180 ./build/bin/helix-screen
 
 **Note:** Software rotation is only supported on embedded backends (fbdev/DRM). On SDL (desktop dev), rotation is logged as a warning and skipped due to LVGL's DIRECT render mode limitation.
 
-**Automatic backend switching:** DRM/EGL performs every supported rotation on the GPU and does not switch backends. A dumb-buffer DRM build switches to fbdev when its KMS plane cannot rotate to the requested angle. The DRM software rotation path remains a last resort for direct backend use.
+**Rotation paths:** A GPU-accelerated DRM/EGL build rotates the completed display texture in its OpenGL ES presentation pass, including 90° and 270°, and stays on the DRM backend (log line `GPU presentation rotation 90° (OpenGL ES)`). A dumb-buffer DRM build uses the KMS plane when the plane supports the angle. If neither is available, HelixScreen switches to `fbdev` with LVGL software rotation and logs `DRM lacks hardware rotation for 180°, falling back to fbdev (flicker-free software rotation)`.
 
-**Touch auto-rotation:** On DRM/EGL and fbdev, LVGL rotates panel-attached absolute touch coordinates with the display. DRM plane rotation uses HelixScreen's pointer-frame hook because LVGL remains unrotated on that path. Relative mouse positions are protected from a second transform. `HELIX_TOUCH_SWAP_AXES` remains available as a manual override for edge cases.
+**Automatic backend switching:** DRM/EGL does every supported rotation on the GPU and never switches. Dumb-buffer DRM switches to fbdev when the plane cannot do the angle, so users get flicker-free rotation without setting `HELIX_DISPLAY_BACKEND=fbdev`. The DRM software rotation path (CPU pixel reversal in `drm_flush()`) stays a last resort for direct backend use.
+
+**Touch auto-rotation:** On DRM/EGL and fbdev, LVGL rotates panel-attached absolute touch (e.g., Goodix, sun4i_ts) together with the display. USB HID touchscreens (e.g., BTT HDMI) report logical coordinates natively and are not transformed. DRM plane rotation leaves LVGL unrotated, so HelixScreen's pointer-frame hook (`include/pointer_frame_hook.h`) turns the touch point instead; relative mouse positions are protected from a second transform. `HELIX_TOUCH_SWAP_AXES` remains a manual override for edge cases.
 
 ### `HELIX_SHOW_ROTATION_SETTING`
 
@@ -536,6 +538,8 @@ Drop the SDL window's title bar and borders. Decorations are kept by default so 
 HELIX_SDL_BORDERLESS=1 ./build/bin/helix-screen --test
 ```
 
+The desktop window is resizable either way, down to 272x272, the short side of the smallest layout. A drag reaches the layout through the same `SDL_WINDOWEVENT_RESIZED` handler, once the startup compensation has settled.
+
 **Android is unaffected:** that build path forces `SDL_WINDOW_FULLSCREEN_DESKTOP` and never consults this variable.
 
 ### `HELIX_REQUIRE_POINTER`
@@ -584,13 +588,13 @@ HELIX_REMOTE_SCREEN_FB0=/dev/fb0 ./build/bin/helix-screen
 
 ### `HELIX_SCREENSAVER_NOW`
 
-Force the screensaver to start immediately instead of waiting for the idle timeout. Checked once, on the first `check_display_sleep()` tick, so the screensaver comes up within a frame or two of startup — the fast path for iterating on screensaver rendering.
+Force the screensaver to start immediately instead of waiting for the idle timeout. Read once, on the first `check_display_sleep()` tick; the saver starts on the first tick past the 500 ms activity window (`kIdleActivityWindowMs`), about half a second after startup, so startup's own activity cannot dismiss it. The fast path for iterating on screensaver rendering. It never starts while sleep entry is held off: a job holding the machine with Sleep While Printing off, or `display_awake_hold()` held. Those restart the idle clock every tick, so the activity window never ends.
 
 | Property | Value |
 |----------|-------|
-| **Values** | A saver name from `include/screensaver_registry.h#"kScreensavers[]"` (`toasters`, `starfield`, `pipes`, `bounce`, `fireworks`, `logo`, `maze`, `hyperspace`, `flipclock`, `fireflies`, `aqua`, `highfly`), `random` (a random saver the board can run), or `1` / any other value (uses the configured type, falling back to flying toasters). A saver stored as too heavy for the board runs its fallback, as the idle screen would (`docs/devel/SCREENSAVERS.md` § "The gate") |
+| **Values** | A saver name from `include/screensaver_registry.h#"kScreensavers[]"` (`toasters`, `starfield`, `pipes`, `bounce`, `fireworks`, `logo`, `maze`, `hyperspace`, `flipclock`, `fireflies`, `aqua`, `highfly`, `nixie`, `analog`, `eyes`), `random` (a random saver the board can run), or `1` / any other value (uses the configured type, falling back to flying toasters). A saver stored as too heavy for the board runs its fallback, as the idle screen would (`docs/devel/SCREENSAVERS.md` § "The gate") |
 | **Default** | Unset — normal idle-timeout behavior |
-| **File** | `src/application/display_manager.cpp`, names in `include/screensaver_registry.h` |
+| **File** | `src/application/display_sleep_controller.cpp#tick_decide_and_act`, the start in `include/display_idle_decision.h#decide_idle`, names in `include/screensaver_registry.h` |
 
 ```bash
 # Jump straight into the starfield screensaver
@@ -786,7 +790,7 @@ HELIX_FBDEV_VSYNC=1 ./bin/helix-screen -vv
 
 ### `HELIX_RENDER_SCALE`
 
-Render scale on the Linux framebuffer and DRM dumb-buffer backends, for development. LVGL lays the UI out at the native panel size divided by the scale, and every flush is upscaled (nearest pixel) and rotated into the framebuffer in one copy (`src/platform/render_scale.cpp`). A 1920x1200 panel at `150` lays out at 1280x800. Touch follows without configuration, since the evdev driver scales the digitizer's range to the smaller display. The persistent setting is `/display/render_scale` in `settings.json` (`0` automatic, or a percent from `100` to `400`); this variable overrides it. Both are read once at startup, so a change applies after a restart. Automatic is 1 on Linux. The EGL path ignores it with a warning. A stored touch calibration records the scale it was solved at (`/input/calibration/scale`) and is moved to the running scale, so the crash dialog (always native) and the app agree.
+Render scale on the Linux framebuffer and DRM dumb-buffer backends, for development. LVGL lays the UI out at the native panel size divided by the scale, and every flush is upscaled (nearest pixel) and rotated into the framebuffer in one copy (`src/platform/render_scale.cpp`). A 1920x1200 panel at `150` lays out at 1280x800. Touch follows without configuration, since the evdev driver scales the digitizer's range to the smaller display. The persistent setting is `/display/render_scale` in `settings.json` (`0` automatic, or a percent from `100` to `400`); this variable overrides it. Both are read once at startup, so a change applies after a restart. Automatic is 1 on Linux. Android always draws at the native size and ignores both. The EGL path ignores it with a warning. A stored touch calibration records the scale it was solved at (`/input/calibration/scale`) and is moved to the running scale, so the crash dialog (always native) and the app agree.
 
 | Property | Value |
 |----------|-------|
@@ -1045,6 +1049,84 @@ that works everywhere), not to Auto; unset is the only path to Auto.
 HELIX_GCODE_MODE=2D ./build/bin/helix-screen
 ```
 
+### `HELIX_GCODE_TRI_CAP`
+
+Lower the triangle cap a 3D G-code build plans against, below the one derived from the
+GPU's measured draw rate (`/display/gcode_3d_rate`) or its driver's budget. A development
+and screenshot aid: it shows on a fast desktop GPU which tier, band depth or 2D fallback a
+slower board would get for the same file. It can only lower the cap: a value above the
+derived cap is ignored, so no setting lifts the cap that keeps a vc4 or panfrost GPU from
+hanging on a large draw.
+
+| Property | Value |
+|----------|-------|
+| **Values** | a positive whole number of triangles |
+| **Default** | unset: the derived cap |
+| **Files** | `include/gcode_gl_fallback.h#pinned_triangle_cap`, `src/ui/gcode/gcode_viewer_loader.cpp#build_3d_geometry_in_budget` |
+
+`0`, an empty value or anything that is not a whole number leaves the derived cap.
+
+```bash
+# What a BTT CB1 (about 1.3k triangles/ms, 250 ms build frame) gets
+HELIX_GCODE_TRI_CAP=324000 HELIX_GCODE_MODE=3D ./build/bin/helix-screen --test
+```
+
+### `HELIX_GCODE_WALL_RIBBONS`
+
+Set to `0` to keep a capped 3D still's outer walls 4-sided tubes where the planner
+(`include/gcode_render_schedule.h#plan_capped_still`) would pick wall ribbons, and to plan
+its bands at the tube cost. A comparison aid for the two wall shapes; any other value, or
+unset, lets the planner choose.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `0` (tubes) |
+| **Default** | unset: the planner chooses |
+| **Files** | `src/ui/gcode/gcode_viewer_loader.cpp#build_3d_geometry_in_budget` |
+
+### `HELIX_GPU_DENYLIST`
+
+Let the 3D G-code preview draw where it would refuse: Mesa panfrost before 25.0 with its draws
+unbounded (`HELIX_GPU_DRAW_CHUNKS=off`). A device-test diagnostic, never a setting: that driver
+crashes the process when a draw's varying allocation fails (issues #966, #1084, #1085).
+
+| Property | Value |
+|----------|-------|
+| **Values** | `off` (draw anyway), unset (refusal applies) |
+| **Default** | Unset |
+| **File** | `include/gcode_gl_fallback.h#gl_renderer_is_refused` |
+
+With default settings no GPU is refused, since bounded draws keep every allocation small, so this
+only matters together with `HELIX_GPU_DRAW_CHUNKS=off`. Only the exact string `off` switches the
+refusal off, and the renderer then warns naming the GPU and its GL_VERSION. It does not lift
+`/display/gpu_3d_blocked`, which the crash-loop breaker sets after a crash inside the driver; clear
+that key between runs. Neither variable is an env-file key: set them on the command line of a
+hand-started `--test` run, which keeps the run off the printer's shared config.
+
+```bash
+# The unbounded crash path on panfrost before Mesa 25.0
+HELIX_GPU_DRAW_CHUNKS=off HELIX_GPU_DENYLIST=off HELIX_GCODE_MODE=3D ./bin/helix-screen --test -vv
+```
+
+### `HELIX_GPU_DRAW_CHUNKS`
+
+Draw each layer of the 3D G-code preview in one call with no mid-frame flush, to reproduce on a
+device the allocation that crashes Mesa panfrost. A diagnostic, never a setting.
+
+| Property | Value |
+|----------|-------|
+| **Values** | `off` (unbounded), unset (chunked) |
+| **Default** | Unset |
+| **File** | `include/gcode_draw_batch.h#for_each_draw_chunk` |
+
+By default the renderer splits every triangle draw at `kMaxDrawVertices` (262143) and flushes
+between layers before a batch would pass `kFlushEveryVertices` (1048576) vertices; a layer is never
+interrupted, since a flush between two pieces of one layer loses most of the frame on panfrost.
+Mesa panfrost allocates a draw's varyings as one buffer sized by its vertex count and keeps it until
+the batch is submitted, so the caps bound that memory. Only the exact string `off` switches them off,
+and the renderer logs which it uses. With them off, panfrost before Mesa 25.0 is refused (see
+`HELIX_GPU_DENYLIST`).
+
 ### `HELIX_FORCE_GCODE_MEMORY_FAIL`
 
 Force the G-code memory safety check to fail, simulating a memory-constrained device like AD5M. Useful for testing thumbnail fallback behavior without deploying to embedded hardware.
@@ -1113,20 +1195,19 @@ and the 3D preview can follow the print):
 ### `HELIX_SSAO`
 
 Control enhanced 2D G-code shading: per-segment directional lighting, a
-silhouette outline post-process, and anti-aliased line drawing (Wu's algorithm).
+silhouette outline post-process, and anti-aliased line drawing.
 
-The outline pass and the antialiasing are **separate flags** internally, because
-they cost very different amounts. `HELIX_SSAO` overrides both together so a
-forced comparison covers all of it; the device tier sets them independently.
+The outline pass and the antialiasing are separate flags internally.
+`HELIX_SSAO` overrides both together so a forced comparison covers all of it.
 
 | Property | Value |
 |----------|-------|
-| **Values** | `1` (force both on), `0` (force both off), unset (device tier decides) |
-| **Default** | Unconstrained: both on. Constrained: outline on, antialiasing off. |
+| **Values** | `1` (force both on), `0` (force both off), unset (both on) |
+| **Default** | Both on, on every device tier |
 | **File** | `include/gcode_ssao_policy.h`, `src/ui/gcode/ui_gcode_viewer.cpp`, `src/rendering/gcode_layer_renderer.cpp` |
 
-Only the exact strings `0` and `1` are honoured; anything else (including empty,
-`true`, `yes`) falls through to the tier.
+Only the exact strings `0` and `1` are honored; anything else (including empty,
+`true`, `yes`) falls through to the default.
 
 ```bash
 # Disable enhanced shading (use original flat rendering)
@@ -1137,16 +1218,17 @@ HELIX_SSAO=0 ./build/bin/helix-screen --test --gcode-file model.gcode -vv &
 
 **What it adds:**
 - **Normal-based directional shading:** Each extrusion segment is shaded based on its surface normal relative to a fixed upper-left light source, creating visible surface variation
-- **Anti-aliased lines:** Wu's line algorithm replaces Bresenham for smoother edges
+- **Anti-aliased lines:** each stroke covers every pixel by the fraction of its area it overlaps, at the extrusion's exact fractional width, instead of snapping to whole pixels
 - **Silhouette outline:** 1px darkened border on the alpha boundary of the model for edge definition
 
 **Performance.** The outline pass is ~2 ms per cache revalidation, measured on a
-real AD5M. The antialiasing is not minimal:
-Wu's algorithm measures about **6.1x** the aliased rasterization cost. On the 135,197-segment test plate
-that is roughly 29 ms aliased against 178 ms antialiased, and the adaptive
-controller settles at 49 layers per frame instead of 22 - so a preview appears
-about 2.2x faster with antialiasing off. That is why the constrained tier keeps
-the outline and drops the antialiasing rather than turning everything off.
+real AD5M. Antialiasing costs rasterization time once per cache build, spread
+over frames by the per-frame batch budget: on a 4-color test pie (11,712
+segments, 1.27 px lines) about 29M instructions against 5.6M aliased. It stays
+on for constrained devices because the aliased look is worst exactly there: a
+small preview puts extrusions near one pixel wide, and whole-pixel strokes then
+leave a gap or a double row every few lines, so a solid fill reads as a dotted
+moire.
 
 ---
 
@@ -1204,18 +1286,19 @@ HELIX_PWM_MIN_NOTE_MS=35 ./build/bin/helix-screen
 
 ### `HELIX_PCM_PLAYER`
 
-The player the PCM pipe backend streams through (the unified MIPS build: a static binary that cannot open the K1's ALSA codec itself, so a child `aplay` reads raw S16 mono from a pipe). Unset, the backend takes the first executable of `/usr/bin/aplay`, `/usr/local/bin/aplay`, `/bin/aplay`, `/usr/sbin/aplay` and additionally requires a playback node (`pcmC*D*p`) under `/dev/snd`; a named path skips the `/dev/snd` check. Read once at backend probe (`SoundManager::create_backend()`); relaunch to change it. Set it in the shell that starts the binary: `helixscreen.env` does not reach it, because the launcher's allowlist admits no variable that names a program to run. To turn sound off on a device, use the `disable_sound` setting.
+Names the player the PCM pipe backend (K1 series) runs, or turns the backend off. The player must accept raw signed 16-bit little-endian mono at 44100 Hz on stdin with `aplay`'s flags (`-q -t raw -f S16_LE -c 1 -r 44100 -B <us> -`). A named path skips the `/dev/snd` playback-node check. Read once, when `SoundManager::create_backend()` probes, so relaunch to change it. It does not reach the app through `helixscreen.env`: the launcher's allowlist admits no variable that names a program to run. Set it in the shell that starts the binary.
 
 | Property | Value |
 |----------|-------|
-| **Values** | a path to an `aplay`-compatible player; `0`, `off` or `no` disables the backend |
-| **Default** | unset |
+| **Values** | path to an `aplay`-compatible player, or `0`, `off`, `no` to disable the backend |
+| **Default** | `unset` - the first executable `aplay` in `/usr/bin`, `/usr/local/bin`, `/bin`, `/usr/sbin`, and a playback node under `/dev/snd` |
 | **File** | `src/sound/pcm_pipe_sound_backend.cpp` (`PcmPipeSoundBackend::find_player`) |
 
 ```bash
-# K1: play through a wrapper script instead of the stock aplay
-HELIX_PCM_PLAYER=/usr/data/aplay-wrapper.sh ./helix-screen
-# Keep the Sound row hidden even though aplay exists
+# Use a wrapper script as the player
+HELIX_PCM_PLAYER=/usr/data/bin/my-aplay ./helix-screen
+
+# Keep the backend off
 HELIX_PCM_PLAYER=0 ./helix-screen
 ```
 
@@ -1561,7 +1644,7 @@ single-column fills, not the pixels themselves.
 ### `HELIX_SWEEP_PREVIEW_OFF`
 
 Turn the live sweep preview off for one run: the Input Shaper panel and wizard step MEASURING
-charts and the Belt Tension chart draw nothing while the sweep runs, and the CSV curve appears
+charts and the Belt Balance chart draw nothing while the sweep runs, and the CSV curve appears
 at the end as it does without a stream. It exists for measuring what the preview costs on a
 board (the on/off CPU comparison in `BELT_TENSION.md` § Live preview), so it is a temporary
 override and not a setting. Logged once at info: `[LiveSweepPreview] HELIX_SWEEP_PREVIEW_OFF set`.
@@ -1593,7 +1676,7 @@ an incrementing sequence number so same-second events cannot collide:
 | **Default** | Unset |
 | **File** | `include/belt_capture.h`, `src/calibration/belt_capture.cpp`, `src/calibration/belt_listen_session.cpp` |
 
-Belt Tension's pluck mode runs a `BeltListenSession`, so a pluck session on the screen writes
+Belt Balance's pluck mode runs a `BeltListenSession`, so a pluck session on the screen writes
 here. The sweeps never pass through it.
 
 **Setting it on a device:** the launcher refuses directory keys from `helixscreen.env` (it
@@ -2658,6 +2741,12 @@ These are set at compile time to enable/disable features:
 | `HELIX_BUILD_LOCK` | `0` turns the build lock off, so a make never waits for another in the same tree | On where `flock(1)` exists |
 | `HELIX_BUILD_LOCK_TIMEOUT` | Whole seconds a make waits for a lock before it fails | `0` (waits) |
 | `HELIX_BUILD_LOCK_REPEAT` | Seconds between repeats of the waiting line | `300` |
+
+### Worktree Build Output (`scripts/setup-worktree.sh`, `scripts/teardown-worktree.sh`)
+
+| Variable | Purpose | Default |
+|----------|---------|---------|
+| `HELIX_BUILD_ROOT` | Absolute directory (a fast separate drive) that holds each new worktree's build output. Setup makes `build/` a symlink to `$HELIX_BUILD_ROOT/<worktree dir name>`, writing a `.helix-build-owner` marker (the worktree path) into it. Setup refuses an existing target that has no marker or names another worktree, and empties only its own; teardown removes the target only when it is exactly `<root>/<worktree dir name>` and the marker names the worktree | Unset: `build/` is a plain directory in the worktree |
 
 ### Screenshot Script (`scripts/screenshot.sh`)
 

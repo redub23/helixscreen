@@ -28,8 +28,8 @@
                 style_flex_main_place="start" style_flex_cross_place="start">
           <text_body width="100%" text="Printer Name"/>
           <text_input name="printer_name_input"
-                      width="100%" height="#input_height" bind_text="printer_name" placeholder_text="My Printer"
-                      placeholder_tag="My Printer" translation_tag="My Printer" scrollbar_mode="off">
+                      width="100%" height="#input_height" placeholder_text="My Printer" placeholder_tag="My Printer"
+                      bind_text="printer_name" scrollbar_mode="off">
             <event_cb trigger="value_changed" callback="on_printer_name_changed"/>
           </text_input>
         </lv_obj>
@@ -90,7 +90,7 @@
           <!-- Empty search result message -->
           <lv_obj width="100%"
                   flex_grow="1" scrollable="false" hidden="true" flex_flow="column" style_flex_main_place="center"
-                  style_flex_cross_place="center">
+                  style_flex_cross_place="center" style_flex_track_place="center">
             <bind_flag_if cond="wizard_printer_view eq 2 and wizard_printer_match_count eq 0"
                           flag="hidden" invert="true"/>
             <text_body text="No printers found" style_text_color="#text_muted" style_text_align="center"/>

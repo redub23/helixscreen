@@ -3,6 +3,7 @@
 
 #include "helix_plugin_installer.h"
 
+#include "app_globals.h"
 #include "board_identity.h"
 #include "config.h"
 #include "core/file_io.h"
@@ -10,6 +11,7 @@
 #include "helix_fs.h"
 #include "helix_version.h"
 #include "host_identity.h"
+#include "install_provenance.h"
 #include "local_plugin_installer.h"
 #include "lvgl.h"
 #include "memory_utils.h"
@@ -40,12 +42,6 @@
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
-#endif
-
-#if !defined(ESP_PLATFORM)
-extern "C" {
-extern char** environ; // the libc environment, which install.sh inherits
-}
 #endif
 
 namespace hfs = helix::fs;
@@ -191,14 +187,8 @@ static WaitResult run_sh(const std::vector<std::string>& sh_args, int timeout_se
     fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
 
     // Built before the fork: the child of a threaded process may not allocate.
-    constexpr std::string_view kJobStateVar = "HELIX_JOB_STATE=";
-    std::vector<char*> envp;
-    for (char** e = environ; e != nullptr && *e != nullptr; ++e) {
-        if (std::string_view(*e).substr(0, kJobStateVar.size()) != kJobStateVar) {
-            envp.push_back(*e);
-        }
-    }
-    envp.push_back(nullptr);
+    auto env = ChildEnvironment::snapshot();
+    env.unset("HELIX_JOB_STATE");
     std::vector<const char*> argv = {"sh"};
     for (const auto& arg : sh_args) {
         argv.push_back(arg.c_str());
@@ -207,7 +197,7 @@ static WaitResult run_sh(const std::vector<std::string>& sh_args, int timeout_se
     ChildIo io;
     io.stdout_fd = fds[1];
     io.stderr_fd = fds[1];
-    const pid_t pid = spawn_child("/bin/sh", argv.data(), envp.data(), io);
+    const pid_t pid = spawn_child("/bin/sh", argv.data(), env.envp(), io);
     if (pid < 0) {
         result.error = result.spawn_failed = true;
         result.error_message = strerror(errno);
@@ -363,6 +353,10 @@ void HelixPluginInstaller::set_script_timeout_seconds(int seconds) {
     script_timeout_seconds_ = seconds;
 }
 
+void HelixPluginInstaller::set_service_definition_root(const std::string& root) {
+    service_definition_root_ = root;
+}
+
 bool HelixPluginInstaller::is_local_moonraker() const {
     const std::string url = current_websocket_url();
     if (url.empty()) {
@@ -438,6 +432,12 @@ HelixPluginInstaller::run_local_install(const LocalInstallJob& job) {
     return run;
 }
 
+namespace {
+// install.sh --auto's exit code for a read-only Moonraker with no writable
+// layer over its components (moonraker-plugin/install.sh, EXIT_INSTALL_READ_ONLY).
+constexpr int kInstallExitReadOnly = 5;
+} // namespace
+
 HelixPluginInstaller::SyncInstallResult
 HelixPluginInstaller::finish_local_install(const LocalInstallJob& job, const LocalInstallRun& run) {
     if (job.script_path.empty()) {
@@ -463,6 +463,10 @@ HelixPluginInstaller::finish_local_install(const LocalInstallJob& job, const Loc
         return {false, lv_tr("Installation failed: ") + result.error};
     }
     spdlog::error("[PluginInstaller] Installation failed (exit code {})", result.exit_code);
+    if (result.exit_code == kInstallExitReadOnly) {
+        return {false, lv_tr("This printer's firmware keeps Moonraker read-only, so the "
+                             "HelixPrint plugin cannot be installed on it.")};
+    }
     return {false, lv_tr("Installation failed. Check logs for details.")};
 }
 
@@ -573,7 +577,7 @@ PluginLinkCheck relink_plugin(const std::string& script_path, int timeout_second
         return PluginLinkCheck::Failed;
     }
     const WaitResult result =
-        run_install_script(script_path, "--relink", timeout_seconds, "Plugin relink");
+        run_install_script(script_path, "--relink-owner", timeout_seconds, "Plugin relink");
     if (result.spawn_failed || result.timed_out || result.error) {
         log_script_output(result.output, false);
         return PluginLinkCheck::Failed;
@@ -792,6 +796,19 @@ std::string HelixPluginInstaller::bundled_plugin_file() const {
     return std::string(hfs::parent_path(script)) + "/helix_print.py";
 }
 
+install_provenance::ServiceClaim HelixPluginInstaller::install_claim() const {
+#if defined(ESP_PLATFORM)
+    return install_provenance::ServiceClaim::NamesNoInstall;
+#else
+    const std::string script = get_install_script_path();
+    if (script.empty()) {
+        return install_provenance::ServiceClaim::NamesNoInstall;
+    }
+    const std::string install_root(hfs::parent_path(hfs::parent_path(script)));
+    return install_provenance::service_claim(install_root, service_definition_root_);
+#endif
+}
+
 std::string HelixPluginInstaller::bundled_plugin_version() const {
     const std::string plugin = bundled_plugin_file();
     if (plugin.empty()) {
@@ -836,25 +853,39 @@ std::string HelixPluginInstaller::get_install_script_path() const {
         exe_dir = script_search_root_;
         search_paths = {script_search_root_ + "/moonraker-plugin/install.sh"};
     } else {
+        // The app's own install root first: it also tries the path the binary was
+        // invoked by, which still names a tree whose build/ is a symlink.
+        // A set executable stands for another install, so it is resolved alone.
+        if (running_exe_override_.empty()) {
+            const std::string app_root = app_get_install_root();
+            if (!app_root.empty()) {
+                search_paths.push_back(app_root + "/moonraker-plugin/install.sh");
+            }
+        }
+
         const std::string exe = running_exe();
-        if (exe.empty()) {
+        if (exe.empty() && search_paths.empty()) {
             return "";
         }
-        exe_dir = std::string(hfs::parent_path(exe));
+        exe_dir = exe.empty() ? std::string() : std::string(hfs::parent_path(exe));
 
-        const std::string install_root = board::resolve_install_root(exe, probe_root_);
+        const std::string install_root =
+            exe.empty() ? std::string() : board::resolve_install_root(exe, probe_root_);
         if (!install_root.empty()) {
             search_paths.push_back(install_root + "/moonraker-plugin/install.sh");
         }
         // Layouts with no install root of their own: the script beside the binary,
         // or in a share dir.
-        for (const std::string& candidate :
-             {exe_dir + "/moonraker-plugin/install.sh", exe_dir + "/../moonraker-plugin/install.sh",
-              exe_dir + "/../../moonraker-plugin/install.sh",
-              exe_dir + "/../share/helix/moonraker-plugin/install.sh",
-              std::string("/usr/share/helix/moonraker-plugin/install.sh")}) {
-            search_paths.push_back(candidate);
+        if (!exe_dir.empty()) {
+            for (const std::string& candidate :
+                 {exe_dir + "/moonraker-plugin/install.sh",
+                  exe_dir + "/../moonraker-plugin/install.sh",
+                  exe_dir + "/../../moonraker-plugin/install.sh",
+                  exe_dir + "/../share/helix/moonraker-plugin/install.sh"}) {
+                search_paths.push_back(candidate);
+            }
         }
+        search_paths.push_back("/usr/share/helix/moonraker-plugin/install.sh");
     }
 
     for (const auto& candidate : search_paths) {
@@ -928,6 +959,7 @@ bool HelixPluginInstaller::firmware_owns_plugin() const {
     if (firmware_supervised()) {
         return true;
     }
+    // The real path: the firmware's package dir is matched against the file it runs.
     const std::string exe = running_exe();
     return board::firmware_manages_updates(board::current(), exe.empty() ? "/proc/self/exe" : exe,
                                            probe_root_);

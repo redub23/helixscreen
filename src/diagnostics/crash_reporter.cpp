@@ -258,9 +258,21 @@ CrashReporter::CrashReport CrashReporter::collect_report() {
     copy_field("kill_oom_invoker", report.kill.oom_invoker);
     copy_field("kill_oom_function", report.kill.oom_function);
     copy_field("kill_oom_order", report.kill.oom_order);
+    copy_field("kill_oom_constraint", report.kill.oom_constraint);
+    copy_field("kill_oom_memcg", report.kill.oom_memcg);
+    copy_field("kill_oom_memcg_limit_kb", report.kill.oom_memcg_limit_kb);
+    copy_field("kill_cgroup_mem_peak_kb", report.kill.cgroup_mem_peak_kb);
     copy_field("kill_peak_rss_kb", report.kill.peak_rss_kb);
     copy_field("kill_mem_total_kb", report.kill.mem_total_kb);
     copy_field("kill_mem_available_kb", report.kill.mem_available_kb);
+    copy_field("kill_mem_free_kb", report.kill.mem_free_kb);
+    copy_field("kill_mem_cma_total_kb", report.kill.mem_cma_total_kb);
+    copy_field("kill_mem_cma_free_kb", report.kill.mem_cma_free_kb);
+    copy_field("kill_mem_shmem_kb", report.kill.mem_shmem_kb);
+    copy_field("kill_mem_anon_kb", report.kill.mem_anon_kb);
+    copy_field("kill_gpu_drivers", report.kill.gpu_drivers);
+    copy_field("kill_gpu_mem_kb", report.kill.gpu_mem_kb);
+    copy_field("kill_gpu_mem_peak_kb", report.kill.gpu_mem_peak_kb);
 
     // Heap snapshot (cached from main loop)
     auto copy_heap = [&](const char* key, long& dst) {
@@ -418,6 +430,18 @@ nlohmann::json CrashReporter::report_to_json(const CrashReport& report) {
         if (k.oom_order >= 0) {
             j["kill_oom_order"] = k.oom_order;
         }
+        if (!k.oom_constraint.empty()) {
+            j["kill_oom_constraint"] = k.oom_constraint;
+        }
+        if (!k.oom_memcg.empty()) {
+            j["kill_oom_memcg"] = k.oom_memcg;
+        }
+        if (k.oom_memcg_limit_kb >= 0) {
+            j["kill_oom_memcg_limit_kb"] = k.oom_memcg_limit_kb;
+        }
+        if (k.cgroup_mem_peak_kb >= 0) {
+            j["kill_cgroup_mem_peak_kb"] = k.cgroup_mem_peak_kb;
+        }
         if (k.peak_rss_kb >= 0) {
             j["kill_peak_rss_kb"] = k.peak_rss_kb;
         }
@@ -426,6 +450,21 @@ nlohmann::json CrashReporter::report_to_json(const CrashReport& report) {
         }
         if (k.mem_available_kb >= 0) {
             j["kill_mem_available_kb"] = k.mem_available_kb;
+        }
+        for (const auto& [key, value] :
+             {std::pair<const char*, long long>{"kill_mem_free_kb", k.mem_free_kb},
+              {"kill_mem_cma_total_kb", k.mem_cma_total_kb},
+              {"kill_mem_cma_free_kb", k.mem_cma_free_kb},
+              {"kill_mem_shmem_kb", k.mem_shmem_kb},
+              {"kill_mem_anon_kb", k.mem_anon_kb},
+              {"kill_gpu_mem_kb", k.gpu_mem_kb},
+              {"kill_gpu_mem_peak_kb", k.gpu_mem_peak_kb}}) {
+            if (value >= 0) {
+                j[key] = value;
+            }
+        }
+        if (!k.gpu_drivers.empty()) {
+            j["kill_gpu_drivers"] = k.gpu_drivers;
         }
     }
     j["backtrace"] = report.backtrace;
@@ -606,6 +645,30 @@ std::string CrashReporter::oom_kill_summary(const CrashReport& report) {
     return out;
 }
 
+std::string CrashReporter::oom_scope_summary(const CrashReport& report) {
+    const auto& k = report.kill;
+    if (!k.is_oom() || k.oom_constraint.empty()) {
+        return {};
+    }
+    std::string out;
+    if (k.oom_constraint == "CONSTRAINT_NONE") {
+        out = "the whole machine";
+    } else if (k.oom_constraint != "CONSTRAINT_MEMCG") {
+        out = k.oom_constraint;
+    } else {
+        // A code span: GitHub neither links nor mentions inside one, and the path
+        // charset has no backtick to close it.
+        out = k.oom_memcg.empty() ? "a memory cgroup" : "memory cgroup `" + k.oom_memcg + "`";
+        if (k.oom_memcg_limit_kb >= 0) {
+            out += ", limit " + std::to_string(k.oom_memcg_limit_kb) + " kB";
+        }
+    }
+    if (k.cgroup_mem_peak_kb >= 0) {
+        out += "; the app's cgroup peaked at " + std::to_string(k.cgroup_mem_peak_kb) + " kB";
+    }
+    return out;
+}
+
 std::string CrashReporter::report_to_text(const CrashReport& report) {
     std::ostringstream ss;
 
@@ -621,6 +684,9 @@ std::string CrashReporter::report_to_text(const CrashReport& report) {
     }
     if (const std::string oom = oom_kill_summary(report); !oom.empty()) {
         ss << "Cause:     " << oom << "\n";
+        if (const std::string scope = oom_scope_summary(report); !scope.empty()) {
+            ss << "OOM scope: " << scope << "\n";
+        }
         if (report.kill.peak_rss_kb >= 0) {
             ss << "Peak RSS:  " << report.kill.peak_rss_kb << " kB";
             if (report.kill.mem_total_kb > 0) {
@@ -628,6 +694,20 @@ std::string CrashReporter::report_to_text(const CrashReport& report) {
             }
             if (report.kill.mem_available_kb >= 0) {
                 ss << ", " << report.kill.mem_available_kb << " kB available after the kill";
+            }
+            ss << "\n";
+        }
+        if (report.kill.mem_cma_free_kb >= 0 && report.kill.mem_cma_total_kb > 0) {
+            ss << "CMA free:  " << report.kill.mem_cma_free_kb << " kB of "
+               << report.kill.mem_cma_total_kb << " kB after the kill\n";
+        }
+        if (!report.kill.gpu_drivers.empty()) {
+            ss << "GPU:       " << report.kill.gpu_drivers;
+            if (report.kill.gpu_mem_kb >= 0) {
+                ss << ", " << report.kill.gpu_mem_kb << " kB at the last sample";
+            }
+            if (report.kill.gpu_mem_peak_kb >= 0) {
+                ss << ", peak " << report.kill.gpu_mem_peak_kb << " kB";
             }
             ss << "\n";
         }
@@ -788,6 +868,9 @@ std::string CrashReporter::generate_github_url(const CrashReport& report) {
     }
     if (!oom.empty()) {
         body << "- **Cause:** " << oom << "\n";
+        if (const std::string scope = oom_scope_summary(report); !scope.empty()) {
+            body << "- **OOM scope:** " << scope << "\n";
+        }
     }
     if (!report.exception_what.empty()) {
         body << "- **Exception:** " << report.exception_what << "\n";

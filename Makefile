@@ -164,9 +164,11 @@ ifeq ($(origin RANLIB),undefined)
 endif
 
 # Ccache integration - auto-detect and use if available (10x faster rebuilds)
+# CI passes CC="ccache gcc" and CXX="ccache g++" already; wrapping a compiler that is
+# already wrapped runs ccache on ccache, which fails. Each compiler is checked on its
+# own because an environment may wrap one and not the other.
 CCACHE := $(shell command -v ccache 2>/dev/null)
 ifneq ($(CCACHE),)
-    # Avoid double-wrapping when CC/CXX already include ccache (common in CI env).
     ifneq ($(notdir $(firstword $(CC))),ccache)
         CC := ccache $(CC)
     endif
@@ -206,6 +208,18 @@ else
     ifneq ($(OPT),0)
         CFLAGS += -D_FORTIFY_SOURCE=2
         CXXFLAGS += -D_FORTIFY_SOURCE=2
+    endif
+endif
+
+# The project is C++17. GCC rejects some C++20 features outright (a defaulted
+# operator==; older GCC also a structured binding captured by a lambda) where
+# clang only warns, so clang refuses them too and a native build catches what
+# every cross build would. What GCC takes stays a warning: designated initializers,
+# and (clang 21 and later) a variadic macro called with no variadic argument.
+ifneq ($(findstring clang,$(shell $(CXX) --version 2>/dev/null | head -n 1)),)
+    CXXFLAGS += -Werror=c++20-extensions -Wno-error=c++20-designator
+    ifneq ($(shell $(CXX) -Werror=unknown-warning-option -Wno-error=variadic-macro-arguments-omitted -x c++ -fsyntax-only /dev/null 2>/dev/null && echo yes),)
+        CXXFLAGS += -Wno-error=variadic-macro-arguments-omitted
     endif
 endif
 
@@ -373,6 +387,21 @@ FLAGS_STAMP := $(OBJ_DIR)/.build-flags
 # a build with no $(OBJ_DIR) yet is affected, which is why CI sees it and an
 # incremental tree never does. mk/rules.mk fills in the flag text below.
 $(shell mkdir -p $(OBJ_DIR); [ -e $(FLAGS_STAMP) ] || : > $(FLAGS_STAMP))
+
+# $(eval $(call write_flags_stamp,STAMP,TEXT_VAR)): rewrite STAMP with the value
+# of TEXT_VAR when it differs, so objects naming STAMP rebuild on a flag change.
+# The dry-run, concurrency and creation rules are explained at $(FLAGS_STAMP) in
+# mk/rules.mk.
+define write_flags_stamp
+$$(shell mkdir -p $$(dir $(1)); [ -e $(1) ] || : > $(1))
+ifeq ($$(findstring n,$$(firstword -$$(MAKEFLAGS)))$$(findstring q,$$(firstword -$$(MAKEFLAGS))),)
+FLAGS_STAMP_TMP := $(1).new.$$(shell echo $$$$PPID)
+$$(file >$$(FLAGS_STAMP_TMP),$$($(2)))
+$$(shell cmp -s $$(FLAGS_STAMP_TMP) $(1) || mv -f $$(FLAGS_STAMP_TMP) $(1); rm -f $$(FLAGS_STAMP_TMP))
+else ifneq ($$(file <$(1)),$$($(2)))
+.PHONY: $(1)
+endif
+endef
 
 # LVGL
 LVGL_DIR := lib/lvgl
@@ -552,11 +581,10 @@ else
     APP_SRCS := $(filter-out $(SRC_DIR)/sound/jz_pwm_sound_backend.cpp,$(APP_SRCS))
 endif
 
-# PCM piped to the rootfs player (aplay) for boards whose binary cannot reach
-# libasound (static musl) but whose userland ships alsa-utils and a card: the
-# Creality K1 series. Probed at runtime, after JzPwm: the player must be
-# executable and /dev/snd must list a playback stream, so a FlashForge board
-# without a card falls through to the M300 gate as before.
+# A board with an ALSA playback card and an `aplay` binary whose static musl
+# HelixScreen binary cannot reach libasound (the K1 series): PCM is piped to a
+# child player. Compiled into the unified MIPS build and probed at runtime after
+# jz_pwm, so an AD5X keeps its piezo and a board with neither falls through.
 ifneq (,$(filter mips k1 ad5x,$(PLATFORM_TARGET)))
     PCM_PIPE_CXXFLAGS := -DHELIX_HAS_PCM_PIPE
 else
@@ -747,8 +775,10 @@ else
     LIBHV_LIBS := $(LIBHV_LIB)
 endif
 
-# libhv generates include/hv headers during libhv-build. Track json.hpp so a
-# stale archive cannot be reused when generated headers are missing.
+# libhv's build generates the headers under include/hv/ (json.hpp among them). A
+# libhv built into build/ keeps its archive across a checkout that lost the
+# generated headers, so the header is tracked on its own: with a system or Yocto
+# libhv there is nothing to rebuild and the variable stays empty.
 ifneq ($(LIBHV_LIB),)
     LIBHV_JSON_HEADER := $(LIBHV_DIR)/include/hv/json.hpp
 else
@@ -1332,7 +1362,7 @@ MOCK_OBJS := $(patsubst $(TEST_MOCK_DIR)/%.cpp,$(OBJ_DIR)/tests/mocks/%.o,$(MOCK
 # Default target
 .DEFAULT_GOAL := all
 
-.PHONY: all build clean run test tests compile_commands compile_commands_full libhv-build apply-patches generate-fonts validate-fonts regen-fonts check-doc-anchors docs-pinned regen-lvgl-event-codes check-lvgl-event-codes update-mdi-cache help check-deps install-deps venv-setup icon format format-staged screenshots tools moonraker-inspector strict quality setup translations symbols strip dev install regen-filaments
+.PHONY: all build clean run test tests compile_commands compile_commands_full libhv-build apply-patches generate-fonts validate-fonts regen-fonts regen-text-fonts check-doc-anchors docs-pinned regen-lvgl-event-codes check-lvgl-event-codes update-mdi-cache help check-deps install-deps venv-setup icon format format-staged screenshots tools moonraker-inspector strict quality setup translations symbols strip dev install regen-filaments
 
 # Fast development build: -O0 skips optimization passes (~2x faster compilation)
 # Library code still builds at -O2 (via SUBMODULE_CFLAGS) since it rarely changes
@@ -1378,6 +1408,7 @@ help:
 	echo "  $${G}moonraker-inspector$${X} - Query Moonraker printer metadata"; \
 	echo "  $${G}validate-fonts$${X}    - Check all icons are in compiled fonts"; \
 	echo "  $${G}regen-fonts$${X}       - Regenerate MDI icon fonts"; \
+	echo "  $${G}regen-text-fonts$${X}  - Regenerate Noto Sans text/CJK fonts"; \
 	echo "  $${G}docs-pinned$${X}       - Render docs with real citation line numbers into build/"; \
 	echo "  $${G}regen-lvgl-event-codes$${X} - Mirror lv_event_code_t into the crash worker"; \
 	echo "  $${G}quality$${X}           - Run all quality checks"; \
@@ -1508,9 +1539,19 @@ $(GIT_HASH_H): force-git-hash
 # written. OBJ_DIR follows the sanitizer variants, so this covers those too.
 $(OBJ_DIR)/core/helix_version.o: $(GIT_HASH_H)
 
+# Generated list of the static name="..." attributes in ui_xml, which tap
+# telemetry accepts as control names. Rewritten only when the list changes.
+XML_NAMES_INC := $(BUILD_DIR)/generated/xml_static_names.inc
+
+$(XML_NAMES_INC): $(shell find ui_xml -name '*.xml' 2>/dev/null) scripts/gen-xml-names.sh
+	$(Q)BUILD_DIR=$(BUILD_DIR) ./scripts/gen-xml-names.sh
+
+$(OBJ_DIR)/ui/ui_tap_audit.o: $(XML_NAMES_INC)
+
 # Refresh CONTRIBUTORS.txt from git history (respects .mailmap).
 # Unions primary authors (%aN) with Co-authored-by trailer names so pair- and
-# co-authored work is credited too. Run before release to pick up new
+# co-authored work is credited too, minus the names in .contributors-exclude
+# (authors none of whose code ships any more). Run before release to pick up new
 # contributors, then commit the result.
 .PHONY: update-contributors
 update-contributors:
@@ -1525,7 +1566,9 @@ update-contributors:
 			| sed -E 's/ *<[^>]*>//'; \
 	} | sort -u \
 		| grep -ivE 'bot\b|\[bot\]|dependabot|github-actions|claude' \
-		| awk 'length >= 2' > CONTRIBUTORS.txt
+		| awk 'length >= 2' \
+		| awk 'NR == FNR { if ($$0 !~ /^#/ && $$0 != "") skip[$$0] = 1; next } !($$0 in skip)' \
+			.contributors-exclude - > CONTRIBUTORS.txt
 	@if [ -s $(BUILD_DIR)/.contrib-extras ]; then cat $(BUILD_DIR)/.contrib-extras >> CONTRIBUTORS.txt; fi
 	@rm -f $(BUILD_DIR)/.contrib-extras
 	@echo "$(GREEN)✓ CONTRIBUTORS.txt updated ($$(wc -l < CONTRIBUTORS.txt) contributors)$(RESET)"
@@ -1559,6 +1602,7 @@ EGL_PATH_OBJS :=
 ifeq ($(ENABLE_EGL_RUNG),yes)
 include mk/egl-link.mk
 endif
+include mk/hotcode.mk
 include mk/rules.mk
 
 # Debug helpers — print computed variables for bats tests.
@@ -1637,7 +1681,7 @@ $(foreach f,$(filter $(TEST_DIR)/%,$(F)),$(eval print-compile-command/$(f).pcc: 
 # generated headers under $(BUILD_DIR)/generated. A syntax-only check of a tree
 # that was never built makes this and nothing else.
 .PHONY: compile-prereqs
-compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) $(PATCH_MARKER_STAMP) $(CONTRIBUTORS_H) $(GIT_HASH_H)
+compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(ABI_STAMP) $(FLAGS_STAMP) $(PATCH_MARKER_STAMP) $(CONTRIBUTORS_H) $(GIT_HASH_H) $(XML_NAMES_INC)
 
 # =============================================================================
 # Install target — stages binary + assets under $(DESTDIR)/opt/helixscreen/
@@ -1649,7 +1693,7 @@ compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(
 # Layout:
 #   $(DESTDIR)/opt/helixscreen/
 #     bin/          helix-screen, helix-splash, helix-watchdog, libhelix-bluetooth.so (if built)
-#     ui_xml/       runtime XML layouts (components, panels, translations)
+#     ui_xml/       runtime XML layouts (components, panels) and compact translation packs
 #     assets/
 #       fonts/      (only tiers enabled for this platform)
 #       images/     LVGL bitmaps, SVGs
@@ -1661,7 +1705,7 @@ compile-prereqs: lv_conf.h $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(PATCHES_STAMP) $(
 # create /data/helixscreen/{config,cache,log}/ on first boot.
 # =============================================================================
 .PHONY: install
-install:
+install: translation-packs
 	@if [ -z "$(DESTDIR)" ]; then \
 		echo "$(RED)error: DESTDIR is required (e.g. make install DESTDIR=/tmp/staging)$(RESET)" >&2; \
 		exit 1; \
@@ -1694,6 +1738,8 @@ install:
 	@find "$(DESTDIR)/opt/helixscreen/ui_xml" \
 		\( -name '*.c' -o -name '*.h' -o -name 'CMakeLists.txt' -o -name '*.cmake' \) \
 		-type f -delete
+	@# The app reads the compact translation packs; the XML they come from stays behind.
+	@python3 scripts/compact_translation_pack.py ship ui_xml/translations "$(DESTDIR)/opt/helixscreen/ui_xml/translations"
 	@echo "  → ui_xml/"
 	@# assets: fonts, images, sounds, config, plus root-level runtime files
 	@install -d "$(DESTDIR)/opt/helixscreen/assets"

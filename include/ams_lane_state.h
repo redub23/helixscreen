@@ -27,6 +27,17 @@ enum class LaneState {
     Empty,
 };
 
+/**
+ * @brief The lane state of a slot already classified elsewhere: one that a mapping
+ * row carries as an empty flag plus a ghost flag (helix::AvailableSlot).
+ *
+ * A ghost is a slot that is empty but still shows the spool it remembers, so the
+ * ghost flag outranks the empty one.
+ */
+[[nodiscard]] constexpr LaneState lane_state_of(bool is_empty, bool ghost) {
+    return ghost ? LaneState::Ghosted : is_empty ? LaneState::Empty : LaneState::Present;
+}
+
 /// Fill level for a lane that has filament but no weight data.
 inline constexpr float kAssumedFillLevel = 1.0f;
 
@@ -37,7 +48,7 @@ inline constexpr float kAssumedFillLevel = 1.0f;
  * eject (#1071), so a lane with one is "assigned, not present".
  */
 [[nodiscard]] inline bool lane_has_identity(const SlotInfo& slot) {
-    return slot.spoolman_id > 0 || !slot.material.empty() || !slot.brand.empty() ||
+    return has_tracked_spool(slot) || !slot.material.empty() || !slot.brand.empty() ||
            !slot.spool_name.empty();
 }
 

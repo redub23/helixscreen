@@ -10,7 +10,7 @@ On the Settings screen, the **Language & Time** row shows your choices, for exam
 
 ## Language
 
-The language for everything on screen. The list shows each language in its own name: English, English (UK), Deutsch, Français, Español, Русский, Português, Italiano, Polski, 中文 and 日本語. English (UK) is British English: British spellings, with day-month-year dates and a 24-hour clock until you pick otherwise. The screen switches as soon as you pick one. No restart needed.
+The language for everything on screen. The list shows each language in its own name: English, English (UK), Deutsch, Français, Español, Русский, Português, Italiano, Polski, Türkçe, Nederlands, 中文, 日本語 and 한국어. English (UK) is British English: British spellings, with day-month-year dates and a 24-hour clock until you pick otherwise. The screen switches as soon as you pick one. No restart needed.
 
 ![The Language & Time page](../../../images/user/language-time-rows.png)
 
@@ -19,7 +19,7 @@ The language for everything on screen. The list shows each language in its own n
 3. Time Format.
 4. Date Format.
 
-The BTT K-Touch has no Chinese or Japanese, because its firmware has no room for those fonts.
+The BTT K-Touch has no Chinese, Japanese, Korean or Turkish, because its firmware has no room for them.
 
 Print filenames written in Chinese or Japanese characters show correctly whatever language you pick. HelixScreen loads the extra characters only when it first has to show such a filename.
 

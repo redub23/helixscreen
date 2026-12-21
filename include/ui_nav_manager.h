@@ -19,6 +19,8 @@
 #include "subject_managed_panel.h"
 
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -29,6 +31,10 @@
 // Forward declarations for lifecycle dispatch
 class PanelBase;
 class OverlayBase;
+
+namespace helix {
+enum class LayoutChange : uint8_t; // layout_manager.h
+} // namespace helix
 
 /**
  * @brief Singleton manager for navigation and panel management
@@ -122,6 +128,10 @@ class NavigationManager {
      */
     void wire_events(lv_obj_t* navbar);
 
+    /// Registers on_nav_clicked, the navbar buttons' XML callback. Each button's
+    /// user_data is its PanelId; the switch is queued like any panel request.
+    static void register_navbar_callback();
+
     /// The panel button under @p point, or nullptr. How a tap on the
     /// backdrop over the navbar reaches the live navbar under an overlay.
     [[nodiscard]] static lv_obj_t* navbar_target_at(lv_obj_t* navbar, const lv_point_t& point);
@@ -135,6 +145,19 @@ class NavigationManager {
     /// The navigation bar wire_events() was given, or nullptr before then.
     [[nodiscard]] lv_obj_t* navbar() const {
         return navbar_widget_;
+    }
+
+    /// The overlay on top of the nav stack, or nullptr while a main panel is on top.
+    [[nodiscard]] lv_obj_t* top_overlay() const;
+
+    /// True when @p obj is an overlay backdrop this manager tracks.
+    [[nodiscard]] bool is_overlay_backdrop(const lv_obj_t* obj) const {
+        return backdrop_.holds(obj);
+    }
+
+    /// The app layout set_app_layout() was given (navbar and panel slots), or nullptr.
+    [[nodiscard]] lv_obj_t* app_layout() const {
+        return app_layout_widget_.get();
     }
 
     /// The E-stop kept over the navbar's nav_estop_slot, or nullptr.
@@ -306,11 +329,17 @@ class NavigationManager {
      * Marks every built main panel stale; set_active() rebuilds a stale panel
      * before it shows it. The visible panel and the closed overlays are rebuilt
      * once nothing is in use: no overlay open or closing, no modal, no keyboard,
-     * not suspended. Until then a timer retries, so an open dialog, a running
-     * measurement or a half-typed field is never torn down. Call after the
-     * tokens are refreshed and the components re-registered.
+     * not suspended, and every open view rebuild_safe(). Until then a timer
+     * retries, so an open dialog, a running measurement or a half-typed field is
+     * never torn down. After a Rotation an open overlay no longer waits when
+     * every open view says it is rebuild_safe(): the open stack is rebuilt in
+     * place, in order, each view keeping its scroll,
+     * field text and key focus by widget name (helix::ui::ViewStateCarry). Call
+     * after the tokens are refreshed and the components re-registered.
+     *
+     * @param change What the resize moved (classify_layout_change())
      */
-    void rebuild_for_layout_change();
+    void rebuild_for_layout_change(helix::LayoutChange change);
 
     /**
      * @brief Activate the initial panel after all panels are registered
@@ -321,6 +350,12 @@ class NavigationManager {
      * aren't registered yet at that point).
      */
     void activate_initial_panel();
+
+    /// The id panel_usage reports @p overlay under: the lifecycle's telemetry_id()
+    /// when it fixes one, else overlay_telemetry_id() of its root name.
+    static std::string overlay_usage_id(lv_obj_t* overlay, const IPanelLifecycle* lc);
+    /// The lifecycle paired with @p overlay, persistent or not; nullptr when none.
+    const IPanelLifecycle* lifecycle_of(lv_obj_t* overlay) const;
 
     /**
      * @brief Register C++ overlay instance for lifecycle callbacks
@@ -518,6 +553,11 @@ class NavigationManager {
      */
     bool go_back();
 
+    /// The user pressed a back control (the header's back button) on the top
+    /// overlay. A go_back() or close_overlay() of that overlay asked for in the
+    /// same click is recorded as a close the user made; any other is the app's own.
+    void mark_user_back();
+
     /**
      * @brief Pop a specific overlay, decided in queue order
      *
@@ -711,7 +751,9 @@ class NavigationManager {
     // The body behind go_back()'s queued operation: pop panel_stack_.back()
     // with the full deactivate/animate/restore sequence. Runs on the UI thread
     // inside a queue callback (go_back, close_overlay).
-    void go_back_now();
+    /// @p user_target: the overlay a user's back press asked to pop, if any. The
+    /// pop is the user's only when that overlay is the one on top.
+    void go_back_now(lv_obj_t* user_target = nullptr);
 
     // Cancel every queued push of @p panel and retire it as if it had closed.
     void cancel_pending_push(lv_obj_t* panel);
@@ -730,6 +772,8 @@ class NavigationManager {
 
     // Rebuild every overlay, and the active panel and the top modal if asked.
     void rebuild_views(bool rebuild_panel, bool rebuild_top_modal);
+    /// The root @p inst is registered under, else nullptr.
+    lv_obj_t* root_of(const IPanelLifecycle* inst) const;
     // Nothing on screen is in use, so a layout rebuild loses nothing.
     bool layout_rebuild_is_safe() const;
     // Run a pending layout rebuild now if it is safe, else retry shortly.
@@ -827,6 +871,7 @@ class NavigationManager {
     helix::PanelId active_panel_ = helix::PanelId::Home;
     bool suspended_ = false; // True when screensaver has suspended lifecycle
     bool layout_rebuild_pending_ = false;
+    bool layout_rebuild_rotation_ = false; ///< the pending rebuild follows a rotation
     helix::ui::CoalescedTimer layout_rebuild_retry_{250};
     helix::ui::CoalescedTimer heap_trim_timer_{helix::kHeapTrimSettleMs};
     std::optional<uint32_t> last_heap_trim_ms_;
@@ -916,6 +961,12 @@ class NavigationManager {
     // Exactly-once latch for the restored panel/overlay activation of one
     // overlay close. See activate_restored_target().
     bool restore_activation_pending_ = false;
+
+    /// The overlay a back press in the current click was on; cleared by the
+    /// next pop request and at the next queue drain.
+    helix::ui::WeakWidget user_back_target_;
+    /// The pending back-press target, cleared.
+    lv_obj_t* take_user_back();
 
     // True while the active main panel sits deactivated underneath an overlay.
     // Set when the first overlay covers it, cleared by whoever activates a main

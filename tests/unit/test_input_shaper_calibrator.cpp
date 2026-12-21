@@ -40,6 +40,7 @@
 #include "../test_helpers/printer_state_test_access.h"
 #include "../ui_test_utils.h"
 #include "app_globals.h"
+#include "printer_motion_state.h"
 
 #include <atomic>
 #include <cstdio>
@@ -122,9 +123,7 @@ class HomingGateAPI : public MoonrakerAPI {
 
 } // namespace
 
-// ============================================================================
 // Test Fixture
-// ============================================================================
 
 /**
  * @brief Test fixture for InputShaperCalibrator testing
@@ -276,9 +275,7 @@ class InputShaperCalibratorTestFixture : public LVGLTestFixture {
     std::string captured_error_;
 };
 
-// ============================================================================
 // State Machine Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "InputShaperCalibrator initial state is IDLE",
                  "[calibrator][input_shaper][state]") {
@@ -364,9 +361,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "cancel() is safe to call whe
     REQUIRE(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
 }
 
-// ============================================================================
 // check_accelerometer() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
                  "check_accelerometer changes state to CHECKING_ADXL",
@@ -385,6 +380,8 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
 
     // Homing lands, the noise measurement runs, and the calibrator releases.
     release_homing();
+    // The measurement answers on the WebSocket thread; its outcome lands through the queue.
+    helix::ui::UpdateQueue::instance().drain();
 
     REQUIRE(accel_check_complete_);
     REQUIRE_FALSE(error_received_);
@@ -412,6 +409,8 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
                  "[calibrator][input_shaper][accel][edge_case]") {
     // Runs the whole measurement chain with nowhere to report it.
     REQUIRE_NOTHROW(calibrator_.check_accelerometer(nullptr, nullptr));
+    // The measurement answers on the WebSocket thread; its outcome lands through the queue.
+    helix::ui::UpdateQueue::instance().drain();
     REQUIRE(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
     // The measurement still landed in the results container.
     REQUIRE(calibrator_.get_results().noise_level > 0.0f);
@@ -422,6 +421,8 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
                  "[calibrator][input_shaper][accel]") {
     calibrator_.check_accelerometer([this](float noise) { on_accel_check(noise); },
                                     [this](const std::string& err) { on_error(err); });
+    // The measurement answers on the WebSocket thread; its outcome lands through the queue.
+    helix::ui::UpdateQueue::instance().drain();
 
     REQUIRE(accel_check_complete_);
     REQUIRE_FALSE(error_received_);
@@ -441,6 +442,8 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
 
     calibrator_.check_accelerometer([this](float noise) { on_accel_check(noise); },
                                     [this](const std::string& err) { on_error(err); });
+    // The measurement answers on the WebSocket thread; its outcome lands through the queue.
+    helix::ui::UpdateQueue::instance().drain();
 
     REQUIRE(error_received_);
     REQUIRE_FALSE(accel_check_complete_);
@@ -449,9 +452,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
 }
 
-// ============================================================================
 // run_calibration() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
                  "run_calibration transitions to the axis's TESTING state",
@@ -556,6 +557,26 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::READY);
 }
 
+TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
+                 "a calibrator destroyed mid-run never delivers that run's result",
+                 "[calibrator][input_shaper][calibration][lifetime]") {
+    // The input shaper overlay rebuilds its calibrator when it is reopened, while
+    // the printer is still sweeping for the one it had before.
+    auto doomed = std::make_unique<InputShaperCalibrator>(api_.get());
+    doomed->run_calibration(
+        'X', [this](int pct, ShaperCalibrationPhase ph, float hz) { on_progress(pct, ph, hz); },
+        [this](const InputShaperResult& r) { on_result(r); },
+        [this](const std::string& err) { on_error(err); });
+    REQUIRE(pump_until([this] { return !progress_updates_.empty(); }));
+    REQUIRE_FALSE(result_received_);
+
+    doomed.reset();
+    pump_until([this] { return result_received_.load() || error_received_.load(); });
+
+    CHECK_FALSE(result_received_);
+    CHECK_FALSE(error_received_);
+}
+
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "cannot start calibration while already running",
                  "[calibrator][input_shaper][calibration][guard]") {
     calibrator_.run_calibration('X', nullptr, nullptr, nullptr);
@@ -591,9 +612,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::TESTING_Y);
 }
 
-// ============================================================================
 // Progress Callback Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "progress callback is called during calibration",
                  "[calibrator][input_shaper][progress]") {
@@ -633,9 +652,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "progress callback is called 
     CHECK(saw_analyzing);
 }
 
-// ============================================================================
 // apply_settings() Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "apply_settings sends SET_INPUT_SHAPER",
                  "[calibrator][input_shaper][apply]") {
@@ -773,9 +790,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "apply_settings accepts a ver
     CHECK(mock_client_.gcode_script_history()[0].find("SHAPER_FREQ_X=1000") != std::string::npos);
 }
 
-// ============================================================================
 // Error Handling Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "error callback receives meaningful message",
                  "[calibrator][input_shaper][error]") {
@@ -835,9 +850,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture,
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
 }
 
-// ============================================================================
 // Move Semantics Tests
-// ============================================================================
 
 TEST_CASE("InputShaperCalibrator is movable", "[calibrator][input_shaper][move]") {
     // Pins the unique_ptr<AsyncLifetimeGuard> indirection documented at
@@ -854,9 +867,7 @@ TEST_CASE("InputShaperCalibrator is movable", "[calibrator][input_shaper][move]"
     CHECK(calibrator3.get_state() == InputShaperCalibrator::State::IDLE);
 }
 
-// ============================================================================
 // Integration Scenario Tests
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "Full calibration workflow scenario",
                  "[calibrator][input_shaper][integration]") {
@@ -864,6 +875,8 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "Full calibration workflow sc
     // driven end-to-end through the mock printer.
     calibrator_.check_accelerometer([this](float noise) { on_accel_check(noise); },
                                     [this](const std::string& err) { on_error(err); });
+    // The measurement answers on the WebSocket thread; its outcome lands through the queue.
+    helix::ui::UpdateQueue::instance().drain();
     REQUIRE(accel_check_complete_);
     REQUIRE_FALSE(error_received_);
     CHECK(captured_noise_level_ > 0.0f);
@@ -898,9 +911,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "Full calibration workflow sc
     reset_callbacks();
 }
 
-// ============================================================================
 // Edge Cases
-// ============================================================================
 
 TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "multiple cancel calls are safe",
                  "[calibrator][input_shaper][edge_case]") {
@@ -930,9 +941,7 @@ TEST_CASE_METHOD(InputShaperCalibratorTestFixture, "get_results is always valid 
     CHECK(calibrator_.get_state() == InputShaperCalibrator::State::IDLE);
 }
 
-// ============================================================================
 // firmware_halt_message() — classify firmware-halt faults (#1021)
-// ============================================================================
 //
 // When a calibration command (G28, MEASURE_AXES_NOISE, SHAPER_CALIBRATE)
 // trips a Klipper "Internal error on command" / shutdown — e.g. the Creality

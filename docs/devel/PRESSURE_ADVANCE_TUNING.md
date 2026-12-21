@@ -9,7 +9,9 @@ firmware-measured calibration is a separate screen (`include/ui_panel_calibratio
 
 | File | Role |
 |------|------|
-| `include/pa_tuning.h`, `src/printer/pa_tuning.cpp` | Pure logic: tower geometry, gcode generator, ramp, `BandLog`, `TuningSession` state machine, Moonraker record merge |
+| `include/pa_tuning.h`, `src/printer/pa_tuning.cpp` | Pure logic: tower geometry, gcode generator, ramp, `TuningSession` (the shared session with layers as positions and K as the value), Moonraker record merge |
+| `include/banded_tuning.h`, `src/printer/banded_tuning.cpp` | The banded session every by-eye tuner shares (also the First-Layer Coach): states, ramp versus manual, `BandLog`, `fit_bands`, pick, abandon restores the original |
+| `include/tuning_test_print.h`, `src/printer/tuning_test_print.cpp` | Test-print plumbing with no K in it: start and end macros, printable area, machine ready and finish lines, flow hold, prime line, `is_tuner_print` |
 | `include/ui_overlay_pa_tuning.h`, `src/ui/calibration/ui_overlay_pa_tuning.cpp`, `ui_xml/pa_tuning_overlay.xml` | The tuner: setup, running dial, band picker, result |
 | `src/print/tune_controller.cpp#set_pressure_advance` | The one send path, shared by the tuner, the Tune overlay row and spool activation |
 | `ui_xml/components/tune_pa_row.xml` | The Tune overlay's live K row, both orientations |
@@ -55,9 +57,9 @@ field added to the extruder subscription),
    leaves a test K live; only an accepted band changes it. A run that printed no layer,
    or one the user discards, also restores the K it started with.
 7. The result is applied live and shown with a note to turn pressure advance off in the slicer's
-   filament profile. Save for <material> stores it per material (below). Save to Config writes `pressure_advance` into the extruder's section (the
-   same `KlipperConfigEditor` route the nonlinear tuner saves through, with a Klipper
-   restart). Save to Spool writes it to the active spool's Spoolman filament. It is always
+   filament profile. Save for <material> stores it per material (below). Save to Config writes `pressure_advance` into the extruder's section and applies it live
+   (`settings_apply`, `rules::pressure_advance`, the route the nonlinear tuner also uses: no
+   Klipper restart, the value is read back from the extruder's status). Save to Spool writes it to the active spool's Spoolman filament. It is always
    published to Moonraker's database (below).
 
 The run belongs to the overlay object, not its widget tree: backing out to Print Status
@@ -280,9 +282,11 @@ Firmware behavior the overlay is built around:
   `printing` frame. After the command returns, a terminal state for `PA tower` ends
   PREPARING, and a tower not printing within `kTowerStartTimeoutMs` gives up.
 - **Save** writes `pa::nonlinear_config_keys` into the extruder's section through
-  `KlipperConfigEditor::safe_multi_edit` and comments out `pressure_advance`, which Klipper
-  refuses once nothing reads it. A `pressure_advance` in another file's `[extruder]` is not
-  reached; the error then says so.
+  `settings_apply` (`rules::nonlinear_pressure_advance`) and comments out `pressure_advance`,
+  which Klipper refuses once nothing reads it. The model's `SET_PRESSURE_ADVANCE_MODEL`
+  command applies the values live, with no restart. Every other copy of
+  `pressure_advance` (an include, or a repeat in the same file) is commented out too; one the
+  SAVE_CONFIG block holds refuses the save.
 
 Not yet verified on hardware: nothing in the fleet runs bleeding-edge-v2.
 

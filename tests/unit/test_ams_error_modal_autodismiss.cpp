@@ -23,7 +23,6 @@
 #include "ui_ams_loading_error_modal.h"
 #include "ui_ams_sidebar.h"
 #include "ui_ams_slot.h"
-#include "ui_endless_spool_arrows.h"
 #include "ui_filament_path_canvas.h"
 #include "ui_panel_ams.h"
 #include "ui_spool_canvas.h"
@@ -42,6 +41,7 @@
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_spoolman.h"
 #include "print_lifecycle_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 
 #include <memory>

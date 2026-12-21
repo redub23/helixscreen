@@ -83,6 +83,13 @@ class RecoveryModalPresenter {
 
     [[nodiscard]] bool is_visible() const;
 
+    /// Whether a tapped load is being followed toward an offer of Resume
+    /// (RecoveryAction::resume_after_load_lane). Its own operation starting is
+    /// not a new fault episode.
+    [[nodiscard]] bool watching_load() const {
+        return load_watch_lane_ >= 0;
+    }
+
     /// The fault the dialog shows, nullptr when none is on screen.
     [[nodiscard]] const helix::ErrorEvent* shown_fault() const;
 
@@ -154,7 +161,7 @@ class RecoveryModalPresenter {
     /// The whole fault last presented, for shown_fault().
     helix::ErrorEvent shown_fault_;
 
-    // === The user's answer to the fault currently being shown ===
+    // The user's answer to the fault currently being shown
     //
     // A dismiss-only event carries one {"OK", ""} action; RecoveryFaultModal
     // treats an empty gcode as "close and send nothing", so the tap never

@@ -62,12 +62,23 @@ void register_print_handlers(std::unordered_map<std::string, MethodHandler>& reg
 
         // A MedusaHC swap blocks its script until the docks confirm it, so a
         // run that starts one stops there and is answered when the swap ends.
+        self->impl().forget_happy_hare_move();
         MoonrakerClientMock::Impl::GcodeScriptRun run =
             self->impl().run_gcode_script_lines(script, 0);
         if (run.result == 0 && run.resume_at != std::string::npos) {
             self->impl().hold_medusa_reply(script, run.resume_at,
                                            self->impl().current_send_intent(),
                                            std::move(success_cb), std::move(error_cb));
+            return true;
+        }
+        // Happy Hare answers a move (MMU_LOAD, T<n>, MMU_EJECT...) when it ends;
+        // a refusal a test forces answers at once, as Klipper's does.
+        if (auto move = self->impl().playing_happy_hare_move();
+            move && !self->impl().forced_gcode_error_pending(script)) {
+            move->on_end = [self, script, run, intent = self->impl().current_send_intent(),
+                            success_cb, error_cb] {
+                self->impl().answer_gcode_script(script, run, intent, success_cb, error_cb);
+            };
             return true;
         }
         self->impl().answer_gcode_script(script, run, self->impl().current_send_intent(),
@@ -176,10 +187,9 @@ void register_print_handlers(std::unordered_map<std::string, MethodHandler>& reg
         return true;
     };
 
-    // printer.control.nozzle_properties - the U1 firmware's webhook for a
-    // head's fitted nozzle, proxied by Moonraker. It answers inside a
-    // successful reply, refusals included. Other printers have no such
-    // endpoint. VENDOR_OK: the mock simulates that firmware.
+    // printer.control.nozzle_properties - the U1 firmware's per-head nozzle webhook,
+    // proxied by Moonraker. A refusal rides inside a successful reply. VENDOR_OK:
+    // the mock simulates that firmware; any other printer has no such method.
     registry["printer.control.nozzle_properties"] =
         [](MoonrakerClientMock* self, const json& params,
            helix::SharedCallback<void(const json&)> success_cb,
@@ -191,9 +201,8 @@ void register_print_handlers(std::unordered_map<std::string, MethodHandler>& reg
             }
             return true;
         }
-        const json reply = self->impl().set_nozzle_properties(params);
         if (success_cb) {
-            success_cb(json{{"result", reply}});
+            success_cb(json{{"result", self->impl().set_nozzle_properties(params)}});
         }
         return true;
     };
@@ -219,10 +228,11 @@ void register_print_handlers(std::unordered_map<std::string, MethodHandler>& reg
     // the klippy state would leave the mock claiming a print still runs on a
     // machine that just rebooted, with unsaved per-tool offsets alive.
     //
-    // trigger_restart() dispatches the webhooks status update a real restart
-    // arrives as, to whoever subscribed to THIS client rather than the
-    // process-global get_printer_state(), and returns to READY without an
-    // lv_timer, which never fires in a test that does not pump LVGL.
+    // trigger_restart() delivers what a real restart arrives as - Moonraker's
+    // notify_klippy_disconnected and notify_klippy_ready, which the client acts on
+    // as the real one does, and the webhooks frame of the reloaded Klippy - and
+    // returns to READY without an lv_timer, which never fires in a test that does
+    // not pump LVGL.
     //
     // The ack is right, though, and stays: Moonraker's do_restart() catches
     // "Klippy Disconnected" and returns "ok" (klippy_apis.py). That is exactly

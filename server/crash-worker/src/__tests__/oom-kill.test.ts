@@ -146,6 +146,51 @@ describe("filing an OOM kill", () => {
     expect(md).toContain("| **Available after the kill** | 127100 kB |");
   });
 
+  it("names the memory cgroup whose limit bounded the kill", () => {
+    const report: CrashReport = {
+      ...U1_KILL,
+      kill_cause: "oom_kill_in_cgroup",
+      kill_oom_constraint: "CONSTRAINT_MEMCG",
+      kill_oom_memcg: "/ext/firmware-config",
+      kill_oom_memcg_limit_kb: 65536,
+    };
+    expect(formatIssueBody(report, "OOM/snapmaker-u1", null)).toContain(
+      "| **OOM scope** | memory cgroup `/ext/firmware-config`, limit 65536 kB |"
+    );
+    expect(
+      formatIssueBody({ ...report, kill_cgroup_mem_peak_kb: 65532 }, "OOM/snapmaker-u1", null)
+    ).toContain(
+      "| **OOM scope** | memory cgroup `/ext/firmware-config`, limit 65536 kB; the app's cgroup peaked at 65532 kB |"
+    );
+    expect(oomKill({ ...report, kill_cgroup_mem_peak_kb: -3 })?.cgroupMemPeakKb).toBeUndefined();
+    // A path GitHub would turn into a mention or a link stays inside the code span.
+    for (const path of ["/@x", "/www.evil.example"]) {
+      expect(formatIssueBody({ ...report, kill_oom_memcg: path }, "x", null)).toContain(
+        `| **OOM scope** | memory cgroup \`${path}\`, limit 65536 kB |`
+      );
+    }
+    expect(
+      formatIssueBody({ ...U1_KILL, kill_oom_constraint: "CONSTRAINT_NONE" }, "x", null)
+    ).toContain("| **OOM scope** | the whole machine |");
+    expect(formatIssueBody(U1_KILL, "x", null)).not.toContain("**OOM scope**");
+  });
+
+  it("drops a constraint or cgroup that is not the shape the device writes", () => {
+    const k = oomKill({
+      ...U1_KILL,
+      kill_oom_constraint: "x | [link](http://evil)",
+      kill_oom_memcg: "//evil.example/x",
+      kill_oom_memcg_limit_kb: -1,
+    });
+    expect(k?.constraint).toBeUndefined();
+    expect(k?.memcg).toBeUndefined();
+    expect(k?.memcgLimitKb).toBeUndefined();
+    expect(oomKill({ ...U1_KILL, kill_oom_memcg: "/a b" })?.memcg).toBeUndefined();
+    expect(oomKill({ ...U1_KILL, kill_oom_memcg: "/user.slice/user@1000.service" })?.memcg).toBe(
+      "/user.slice/user@1000.service"
+    );
+  });
+
   it("leaves a crash's summary table without OOM rows", () => {
     const md = formatIssueBody(
       { signal: 11, signal_name: "SIGSEGV", app_version: "1.2.0" },
@@ -153,5 +198,72 @@ describe("filing an OOM kill", () => {
       null
     );
     expect(md).not.toContain("**Cause**");
+  });
+});
+
+describe("an OOM kill's CMA and GPU evidence", () => {
+  const PI_KILL: CrashReport = {
+    ...U1_KILL,
+    platform: "pi",
+    kill_oom_invoker: "kthreadd",
+    kill_oom_function: "__alloc_frozen_pages_noprof",
+    kill_oom_order: 0,
+    kill_peak_rss_kb: 175008,
+    kill_mem_total_kb: 747836,
+    kill_mem_available_kb: 432700,
+    kill_mem_free_kb: 401000,
+    kill_mem_cma_total_kb: 262144,
+    kill_mem_cma_free_kb: 250000,
+    kill_mem_shmem_kb: 9000,
+    kill_mem_anon_kb: 120000,
+    kill_gpu_drivers: "v3d vc4",
+    kill_gpu_mem_kb: 98304,
+    kill_gpu_mem_peak_kb: 131072,
+  };
+
+  it("reads each figure the watchdog wrote", () => {
+    expect(oomKill(PI_KILL)).toMatchObject({
+      memFreeKb: 401000,
+      cmaTotalKb: 262144,
+      cmaFreeKb: 250000,
+      shmemKb: 9000,
+      anonKb: 120000,
+      gpuDrivers: "v3d vc4",
+      gpuMemKb: 98304,
+      gpuMemPeakKb: 131072,
+    });
+  });
+
+  it("drops a driver list or figure that is not the shape the device writes", () => {
+    const k = oomKill({
+      ...PI_KILL,
+      kill_gpu_drivers: "v3d | [x](http://evil)",
+      kill_mem_cma_free_kb: -1,
+      kill_gpu_mem_kb: 2 ** 60,
+    })!;
+    expect(k.gpuDrivers).toBeUndefined();
+    expect(k.cmaFreeKb).toBeUndefined();
+    expect(k.gpuMemKb).toBeUndefined();
+  });
+
+  it("shows the GPU memory but leaves it out of the app's share", () => {
+    expect(appShareOfMemory(oomKill(PI_KILL)!)).toBeCloseTo(175008 / 747836, 4);
+    expect(crashFingerprint(PI_KILL)).toBe("OOM/pi/system");
+  });
+
+  it("puts CMA, the memory left and the GPU in the summary table", () => {
+    const md = formatIssueBody(PI_KILL, "OOM/pi", null);
+    expect(md).toContain("| **CMA free after the kill** | 250000 kB of 262144 kB |");
+    expect(md).toContain("| **Memory after the kill** | free 401000 kB, shmem 9000 kB, anon 120000 kB |");
+    expect(md).toContain("| **GPU (v3d vc4)** | 98304 kB at the last sample, peak 131072 kB |");
+  });
+
+  it("says when the driver reports no GPU memory", () => {
+    const md = formatIssueBody(
+      { ...PI_KILL, kill_gpu_mem_kb: undefined, kill_gpu_mem_peak_kb: undefined },
+      "OOM/pi",
+      null
+    );
+    expect(md).toContain("| **GPU (v3d vc4)** | memory not reported by the driver |");
   });
 });

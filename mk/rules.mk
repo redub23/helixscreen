@@ -102,9 +102,9 @@ else
     EGL_RUNG_GOALS :=
 endif
 ifdef PI_DUAL_LINK
-all: apply-patches generate-fonts $(TRANS_XML) splash watchdog $(TARGET) $(FBDEV_TARGET) verify-fbdev strip-both $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin
+all: apply-patches generate-fonts $(TRANS_XML) translation-packs splash watchdog $(TARGET) $(FBDEV_TARGET) verify-fbdev strip-both $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin
 else
-all: apply-patches generate-fonts $(TRANS_XML) splash watchdog $(TARGET) strip $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin
+all: apply-patches generate-fonts $(TRANS_XML) translation-packs splash watchdog $(TARGET) strip $(EGL_RUNG_GOALS) $(IMPLIB_GOALS) bluetooth-plugin
 endif
 	$(ECHO) "$(GREEN)$(BOLD)✓ Build complete!$(RESET)"
 	$(ECHO) "$(CYAN)Run with: $(YELLOW)./$(TARGET)$(RESET)"
@@ -145,11 +145,13 @@ MERGE_COMPILE_COMMANDS = if [ -d "$(BUILD_DIR)" ] && [ -f scripts/merge_compile_
 $(LIBHV_LIB): $(PATCHES_STAMP) $(LIBHV_PATCHED_SRCS) | $(PATCH_MARKER_STAMP)
 	$(Q)$(MAKE) libhv-build
 
+# A header libhv's build generates may be missing while the archive is present (a
+# fresh checkout of lib/libhv, or a clean of its include/ dir). Rebuilding libhv
+# regenerates it; the keep-mtimes wrapper there leaves unchanged headers alone.
 ifneq ($(LIBHV_JSON_HEADER),)
-# Ensure generated libhv headers exist even if the archive is already present.
 $(LIBHV_JSON_HEADER): $(LIBHV_LIB)
 	$(Q)if [ ! -f "$@" ]; then \
-		echo "$(YELLOW)→ libhv generated headers missing; rebuilding libhv...$(RESET)"; \
+		echo "$(YELLOW)libhv generated headers missing; rebuilding libhv...$(RESET)"; \
 		$(MAKE) libhv-build; \
 	fi
 endif
@@ -166,18 +168,18 @@ atomic-link = $(build_lock_link) tmp='$(dir $@).$(notdir $@).link.'$$$$; \
 	trap 'rm -f "$$tmp"' EXIT; trap 'exit 1' INT TERM HUP; \
 	$(1) -o "$$tmp" $(2) && mv -f "$$tmp" '$@'
 
-# Link binary (SDL2_LIB is empty if using system SDL2)
-# Keep broad filtering so non-object prerequisites can be added safely later.
-$(TARGET): $(SDL2_LIB) $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(CONTRIBUTORS_H) $(APP_C_OBJS) $(APP_OBJS) $(APP_MODULE_OBJS) $(REMOTE_LINENOISE_OBJ) $(OBJCPP_OBJS) $(LVGL_OBJS) $(HELIX_XML_OBJS) $(THORVG_OBJS) $(SPDLOG_OBJS) $(LVGL_OPENGLES_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(APP_DNS_RESOLV_OBJ) $(WPA_DEPS)
+# Link binary (SDL2_LIB is empty if using system SDL2). The prerequisites include
+# headers such as hv/json.hpp and the hot-code linker script, which the link command filters out of $^.
+$(TARGET): $(SDL2_LIB) $(LIBHV_LIB) $(LIBHV_JSON_HEADER) $(CONTRIBUTORS_H) $(APP_C_OBJS) $(APP_OBJS) $(APP_MODULE_OBJS) $(REMOTE_LINENOISE_OBJ) $(OBJCPP_OBJS) $(LVGL_OBJS) $(HELIX_XML_OBJS) $(THORVG_OBJS) $(SPDLOG_OBJS) $(LVGL_OPENGLES_OBJS) $(LV_MARKDOWN_OBJS) $(QUIRC_OBJS) $(MONOCYPHER_OBJS) $(VTERM_OBJS) $(LUA_OBJS) $(FONT_OBJS) $(APP_DNS_RESOLV_OBJ) $(WPA_DEPS) $(HOTCODE_LD) $(HOTCODE_LINK_STAMP)
 	$(call check_abi_unchanged)
-	$(Q)mkdir -p $(BIN_DIR)
+	$(Q)mkdir -p $(BIN_DIR) $(HOTCODE_DIR)
 	$(ECHO) "$(MAGENTA)$(BOLD)[LD]$(RESET) $@"
-	# Exclude header prerequisites (including .hpp generated deps like hv/json.hpp).
-	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(filter-out %.a %.h %.hh %.hpp %.hxx,$^),$(LDFLAGS)) || { \
+	$(Q)$(call atomic-link,$(CXX) $(CXXFLAGS) $(filter-out %.a %.h %.hh %.hpp %.hxx %.ld $(HOTCODE_LINK_STAMP),$^),$(LDFLAGS) $(HOTCODE_LINK_FLAGS)) || { \
 		echo "$(RED)$(BOLD)✗ Linking failed!$(RESET)"; \
-		echo "$(YELLOW)Command:$(RESET) $(CXX) $(CXXFLAGS) [objects] -o $@ $(LDFLAGS)"; \
+		echo "$(YELLOW)Command:$(RESET) $(CXX) $(CXXFLAGS) [objects] -o $@ $(LDFLAGS) $(HOTCODE_LINK_FLAGS)"; \
 		exit 1; \
 	}
+	$(if $(HOTCODE_LD),$(Q)$(hotcode-coverage))
 	@# Record the optional subsystems this binary actually contains, beside it.
 	@# `make deploy-*` runs as a SEPARATE make invocation with no PLATFORM_TARGET,
 	@# so it re-derives ENABLE_REMOTE_CONTROL as the native default (yes) and
@@ -301,13 +303,7 @@ endif
 # renames it over the stamp only when the text differs: a shared temp file
 # would let one parse truncate it while another compares it.
 FLAGS_STAMP_TEXT := $(CC) $(CFLAGS) $(CXX) $(CXXFLAGS) $(SUBMODULE_CXXFLAGS) $(SUBMODULE_CFLAGS) $(LVGL_C_CFLAGS) $(TEST_DBG_FLAGS)
-ifeq ($(findstring n,$(firstword -$(MAKEFLAGS)))$(findstring q,$(firstword -$(MAKEFLAGS))),)
-FLAGS_STAMP_TMP := $(FLAGS_STAMP).new.$(shell mkdir -p $(OBJ_DIR) && echo $$PPID)
-$(file >$(FLAGS_STAMP_TMP),$(FLAGS_STAMP_TEXT))
-$(shell cmp -s $(FLAGS_STAMP_TMP) $(FLAGS_STAMP) || mv -f $(FLAGS_STAMP_TMP) $(FLAGS_STAMP); rm -f $(FLAGS_STAMP_TMP))
-else ifneq ($(file <$(FLAGS_STAMP)),$(FLAGS_STAMP_TEXT))
-.PHONY: $(FLAGS_STAMP)
-endif
+$(eval $(call write_flags_stamp,$(FLAGS_STAMP),FLAGS_STAMP_TEXT))
 
 # Compile app C++ sources (depend on libhv and the LVGL patch stamp)
 # Uses DEPFLAGS to generate .d files for header dependency tracking

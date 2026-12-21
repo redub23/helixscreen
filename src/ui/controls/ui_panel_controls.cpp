@@ -18,6 +18,7 @@
 #include "ui_panel_motion.h"
 #include "ui_panel_screws_tilt.h"
 #include "ui_position_utils.h"
+#include "ui_service_mode.h"
 #include "ui_settings_sensors.h"
 #include "ui_temperature_utils.h"
 #include "ui_toast_manager.h"
@@ -37,6 +38,9 @@
 #include "i18n_plural.h"
 #include "lvgl.h"
 #include "moonraker_api.h"
+#include "observe_language.h"
+#include "printer_fan_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "quick_action_slots.h"
 #include "sort_small.h"
@@ -82,6 +86,62 @@ void format_fan_speed(int pct, char* buf, size_t size) {
     } else {
         std::snprintf(buf, size, "%s", lv_tr("Off"));
     }
+}
+
+/// Motion's icon sits beside its label where the button lays them inline; where
+/// the label cannot fit beside it the icon goes, so the label always shows whole.
+void fit_motion_button(lv_obj_t* any) {
+    lv_obj_t* button = any;
+    while (button && !lv_obj_find_by_name(button, "btn_motion_icon")) {
+        button = lv_obj_get_parent(button);
+    }
+    lv_obj_t* icon = button ? lv_obj_find_by_name(button, "btn_motion_icon") : nullptr;
+    lv_obj_t* label = button ? lv_obj_find_by_name(button, "btn_motion_label") : nullptr;
+    lv_obj_t* line = icon ? lv_obj_get_parent(icon) : nullptr;
+    if (!label || !line) {
+        return;
+    }
+    bool fits = true;
+    if (lv_obj_get_style_flex_flow(line, LV_PART_MAIN) == LV_FLEX_FLOW_ROW) {
+        fits = helix::ui::fits_beside(lv_obj_get_content_width(button),
+                                      lv_obj_get_width(icon) +
+                                          lv_obj_get_style_pad_column(line, LV_PART_MAIN),
+                                      helix::ui::label_width(label));
+    }
+    // DECLARATIVE_OK: measured layout; whether the icon fits depends on drawn widths.
+    lv_obj_set_hidden(icon, !fits);
+}
+
+/// Where Motors Off carries its caption the row splits evenly with Motion; a
+/// caption longer than its half takes what it needs from Motion, down to Motion's
+/// own width, and wraps inside the tile beyond that.
+void fit_motors_tile(lv_obj_t* any) {
+    lv_obj_t* slot = any;
+    while (slot && !lv_obj_find_by_name(slot, "btn_motors")) {
+        slot = lv_obj_get_parent(slot);
+    }
+    lv_obj_t* row = slot ? lv_obj_get_parent(slot) : nullptr;
+    lv_obj_t* button = slot ? lv_obj_find_by_name(slot, "btn_motors") : nullptr;
+    lv_obj_t* caption = button ? lv_obj_find_by_name(button, "home_tile_caption") : nullptr;
+    lv_obj_t* motion = row ? lv_obj_find_by_name(row, "btn_motion") : nullptr;
+    if (!caption || !motion) {
+        return;
+    }
+    // DECLARATIVE_OK: measured layout; the slot's minimum follows the drawn caption.
+    if (lv_obj_is_hidden(caption)) {
+        lv_obj_remove_local_style_prop(slot, LV_STYLE_MIN_WIDTH, LV_PART_MAIN);
+        return;
+    }
+    lv_obj_t* motion_content = lv_obj_get_child(motion, 0);
+    const int32_t motion_need = (motion_content ? lv_obj_get_width(motion_content) : 0) +
+                                lv_obj_get_style_pad_left(motion, LV_PART_MAIN) +
+                                lv_obj_get_style_pad_right(motion, LV_PART_MAIN);
+    const int32_t room = lv_obj_get_content_width(row) -
+                         lv_obj_get_style_pad_column(row, LV_PART_MAIN) - motion_need;
+    const int32_t want = helix::ui::label_width(caption) +
+                         lv_obj_get_style_pad_left(button, LV_PART_MAIN) +
+                         lv_obj_get_style_pad_right(button, LV_PART_MAIN);
+    lv_obj_set_style_min_width(slot, std::max<int32_t>(0, std::min(want, room)), LV_PART_MAIN);
 }
 
 } // namespace
@@ -222,6 +282,8 @@ void ControlsPanel::init_subjects() {
          [](lv_event_t*) { get_global_controls_panel().handle_calibration_nozzle_offset(); }},
         {"on_calibration_motors",
          [](lv_event_t*) { get_global_controls_panel().handle_calibration_motors(); }},
+        {"on_controls_service_mode",
+         [](lv_event_t*) { get_global_controls_panel().handle_service_mode(); }},
         {"on_calib_grid_layout_changed",
          [](lv_event_t* e) { update_calib_grid(lv_event_get_current_target_obj(e)); }},
 
@@ -253,6 +315,14 @@ void ControlsPanel::init_subjects() {
          [](lv_event_t*) { get_global_controls_panel().handle_secondary_temps_clicked(); }},
         {"on_controls_secondary_fans",
          [](lv_event_t*) { get_global_controls_panel().handle_secondary_fans_clicked(); }},
+        {"controls_motors_fit",
+         [](lv_event_t* e) {
+             fit_motors_tile(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
+         }},
+        {"controls_motion_fit",
+         [](lv_event_t* e) {
+             fit_motion_button(static_cast<lv_obj_t*>(lv_event_get_current_target(e)));
+         }},
 
         // The temperature card's tool chip: aim the card at another tool
         {"on_controls_target_tool_chip",
@@ -413,6 +483,21 @@ void ControlsPanel::register_observers() {
             }
         },
         printer_state_.get_subjects_lifetime());
+
+    // Text formatted here with lv_tr() is re-formatted in the new language. While
+    // the panel is hidden the fan texts wait for on_activate(), which rebuilds them.
+    language_observer_ = helix::ui::observe_language_change(this, [](ControlsPanel* self) {
+        self->update_more_sensors();
+        // The Motors Off caption changed width without its tile changing size.
+        if (lv_obj_t* slot =
+                self->panel_ ? lv_obj_find_by_name(self->panel_, "motors_slot") : nullptr)
+            fit_motors_tile(slot);
+        if (self->active_) {
+            self->update_fan_display();
+            if (self->secondary_fans_list_)
+                self->populate_secondary_fans();
+        }
+    });
 
     // Sensor discovery can land off the main thread; the link's subjects are touched there.
     temp_sensor_count_observer_ = observe<int>(
@@ -638,7 +723,9 @@ void ControlsPanel::populate_secondary_fans() {
                       helix::ui::tr_plural("%d additional fan", "%d additional fans",
                                            static_cast<uint64_t>(additional)),
                       additional);
-        const char* attrs[] = {"caption", more_buf, nullptr};
+        char short_buf[16];
+        std::snprintf(short_buf, sizeof(short_buf), "+%d", additional);
+        const char* attrs[] = {"caption", more_buf, "caption_short", short_buf, nullptr};
         lv_xml_create(secondary_fans_list_, "controls_fan_more_row", attrs);
     }
 
@@ -995,6 +1082,10 @@ void ControlsPanel::run_nozzle_offset_cal() {
                              err(none);
                          }
                      });
+}
+
+void ControlsPanel::handle_service_mode() {
+    helix::ui::toggle_service_mode(service_mode_dialog_, object_lifetime_.token());
 }
 
 void ControlsPanel::handle_calibration_motors() {

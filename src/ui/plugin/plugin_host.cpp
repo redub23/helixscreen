@@ -486,12 +486,28 @@ bool PluginHost::load(PluginInfo& info) {
                                     std::function<void()> cancelled) {
         surfaces_.queue_confirm(id, std::move(present), std::move(cancelled));
     };
+    // Waits behind app dialogs like the plugin's own overlays. The target is looked
+    // up again when it presents: it may have unloaded meanwhile, and a screen already
+    // showing for it is not pushed a second time.
+    l.ui.open_settings = [this, id](const std::string& target) {
+        if (!has_settings(target))
+            return false;
+        presenter_.request(id, SurfaceKind::Overlay,
+                           [this, target] {
+                               if (settings_screen(target))
+                                   return true;
+                               return open_settings(target);
+                           },
+                           {});
+        return true;
+    };
     l.ctx->ui = &l.ui;
     register_plugin_translations(root);
     for (Installer install :
          {&install_core_bindings, &install_ui_bindings, &install_printer_bindings,
           &install_moonraker_bindings, &install_io_bindings, &install_widget_bindings,
-          &install_canvas_bindings, &install_sound_bindings, &install_table_bindings})
+          &install_canvas_bindings, &install_sound_bindings, &install_table_bindings,
+          &install_dryer_bindings})
         install(*l.ctx);
 
     if (!l.rt->run_file("main.lua")) {
@@ -507,15 +523,16 @@ bool PluginHost::load(PluginInfo& info) {
         def.display_name = d.name;
         def.icon = d.icon.empty() ? kDefaultPluginIcon : d.icon;
         def.description = d.description;
+        def.hidden_when_native = d.hidden_when_native;
         def.colspan = d.colspan;
         def.rowspan = d.rowspan;
         def.max_colspan = d.max_colspan;
         def.max_rowspan = d.max_rowspan;
         def.supports_half_col = d.half_cells;
         def.supports_half_row = d.half_cells;
-        def.factory = [pid = id, wid = d.id, comp = d.component,
-                       tok = l.rt->token()](const std::string&) {
-            return std::make_unique<LuaPanelWidget>(pid, wid, comp, tok);
+        def.factory = [pid = id, comp = d.component,
+                       tok = l.rt->token()](const std::string& instance_id) {
+            return std::make_unique<LuaPanelWidget>(instance_id, pid, comp, tok);
         };
         if (helix::register_runtime_widget_def(std::move(def))) {
             l.widget_ids.push_back(d.id);
@@ -922,6 +939,14 @@ bool PluginHost::open_settings(const std::string& id) {
         }
     });
     return true;
+}
+
+bool PluginHost::has_settings(const std::string& id) const {
+    auto it = loaded_.find(id);
+    if (it == loaded_.end())
+        return false;
+    const Manifest& m = it->second.ctx->manifest;
+    return !m.settings_overlay.empty() || !m.settings.empty();
 }
 
 EnablePlan PluginHost::enable_plan(const std::string& id) const {

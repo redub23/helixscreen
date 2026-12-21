@@ -27,6 +27,7 @@
 #include "moonraker_client_mock.h"
 #include "printer_discovery.h"
 #include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "scripted_step.h"
 
@@ -80,9 +81,7 @@ std::vector<std::string> variant_labels(const Routine& r) {
 
 } // namespace
 
-// ---------------------------------------------------------------------------
 // The table: which printer offers which routine
-// ---------------------------------------------------------------------------
 
 TEST_CASE("routines: the Kalico K2 port in mixed probe mode offers every routine",
           "[calibration_routines]") {
@@ -152,9 +151,7 @@ TEST_CASE("routines: every routine the table offers is one the catalog knows",
     }
 }
 
-// ---------------------------------------------------------------------------
 // ScriptedStep
-// ---------------------------------------------------------------------------
 
 namespace {
 
@@ -741,9 +738,7 @@ TEST_CASE("history: the resume point round-trips with the history", "[calibratio
     CHECK_FALSE(resume_from_json(bad));
 }
 
-// ---------------------------------------------------------------------------
 // The routine screen
-// ---------------------------------------------------------------------------
 
 namespace {
 

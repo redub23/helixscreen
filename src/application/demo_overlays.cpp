@@ -11,6 +11,7 @@
 #include "ui_ams_loading_error_modal.h"
 #include "ui_dialog.h"
 #include "ui_error_reporting.h"
+#include "ui_guided_device_flow.h"
 #include "ui_guided_load_modal.h"
 #include "ui_lock_screen.h"
 #include "ui_modal.h"
@@ -24,6 +25,7 @@
 #include "ui_runout_other_head_modal.h"
 #include "ui_spaghetti_detection_modal.h"
 #include "ui_volume_hud.h"
+#include "ui_wifi_setup_hint.h"
 
 #include "action_prompt_manager.h"
 #include "action_prompt_modal.h"
@@ -40,12 +42,14 @@
 #include "core/update_queue.h"
 #include "demo_prompt_lines.h"
 #include "display_numbering.h"
+#include "external_print_nozzle_warning.h"
 #include "filament_macro_profiles.h"
 #include "gcode_response_lines.h"
 #include "helix-xml/src/xml/lv_xml.h"
 #include "i_moonraker_client.h"
 #include "led/ui_led_control_overlay.h"
 #include "preflight_validator.h"
+#include "print_start_inputs.h"
 #include "recovery_fault_modal.h"
 #include "runtime_config.h"
 
@@ -210,6 +214,13 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         return true;
     }
 
+    if (name == "wifi-setup" || name == "wifi-setup-joined") {
+        // The K-Touch's first-run hint while its setup access point is up; the
+        // address is the one the firmware's portal uses.
+        return helix::ui::show_wifi_setup_hint("HelixScreen-8CFD", "4.3.2.1",
+                                               name == "wifi-setup-joined", [] {}) != nullptr;
+    }
+
     if (name == "leds") {
         return helix::open_led_control_overlay(screen) != nullptr;
     }
@@ -346,6 +357,48 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
             return true;
         }
         auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
+        // The stack frees the demo instance when the dialog closes.
+        if (modal->show_fault(screen, e->title, e->detail, e->recovery_actions)) {
+            lv_obj_t* backdrop = modal->backdrop();
+            ModalStack::instance().assume_ownership(backdrop, std::move(modal));
+        }
+        return true;
+    }
+
+    if (name == "recovery-fault-hh-flowguard") {
+        // A FlowGuard clog pausing the print, worded by the Happy Hare backend
+        // from the console line Happy Hare prints for it. Needs the Happy Hare
+        // mock (HELIX_MOCK_AMS=hh); its FlowGuard never trips on its own.
+        AmsBackend* backend = AmsState::instance().get_backend();
+        ClassifyContext paused;
+        paused.is_paused = true;
+        const auto e = backend ? backend->classify_error(
+                                     "!! MMU issue detected. Print paused\nReason: A clog has been "
+                                     "detected on extruder by FlowGuard and requires manual "
+                                     "intervention\nFlowGuard trip reason: Compression stuck "
+                                     "after 12.00 mm motion and 3.00 mm relief (triggering "
+                                     "parameter: flowguard_max_relief)",
+                                     paused)
+                               : std::nullopt;
+        if (!e) {
+            spdlog::warn("[Demo] recovery-fault-hh-flowguard needs the Happy Hare mock");
+            return true;
+        }
+        auto modal = std::make_unique<helix::ui::RecoveryFaultModal>();
+        // Clog Settings opens its flow after the dialog closes, as the presenter
+        // does; the gcode buttons send nothing.
+        modal->set_action_callback([](const helix::RecoveryAction& action) {
+            if (action.guided_flow.empty()) {
+                return;
+            }
+            helix::ui::queue_update("demo_guided_flow",
+                                    [id = action.guided_flow, label = action.label]() {
+                                        const auto* flow = helix::ui::find_guided_device_flow(id);
+                                        if (flow && flow->start) {
+                                            flow->start(label);
+                                        }
+                                    });
+        });
         // The stack frees the demo instance when the dialog closes.
         if (modal->show_fault(screen, e->title, e->detail, e->recovery_actions)) {
             lv_obj_t* backdrop = modal->backdrop();
@@ -528,6 +581,29 @@ bool show_demo_overlay(const std::string& name, std::string* error) {
         // binds it to the paused job, and a mock with no paused job would
         // close it at once.
         return Modal::show_owned(std::make_unique<helix::detection::BedCheckModal>(), screen);
+    }
+
+    if (name == "external-print-nozzle") {
+        // The question a print another client started raises when its file was
+        // sliced for a 0.6 mm nozzle: the finding comes from the same rule, against
+        // the printer's own nozzle.
+        FileMetadata metadata;
+        metadata.nozzle_diameter = 0.6;
+        const auto mismatches =
+            helix::external_job_nozzle_findings(current_fit_machine(), std::nullopt, metadata);
+        if (mismatches.empty()) {
+            if (error != nullptr) {
+                *error = name + ": the printer's nozzle size is not known, or is already 0.6 mm";
+            }
+            return false;
+        }
+        static helix::ExternalPrintNozzleWarning demo(nullptr, nullptr, [] {
+            helix::RunningJob job;
+            job.in_progress = true;
+            return job;
+        });
+        demo.ask("demo", "demo.gcode", mismatches);
+        return true;
     }
 
     if (name == "guided-load" || name == "guided-load-confirm") {

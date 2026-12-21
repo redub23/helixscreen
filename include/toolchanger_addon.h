@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -121,6 +122,10 @@ struct ToolReading {
     /// said" is what decides whether the step bar can name the release/grip
     /// phases (see AmsBackendToolChanger::get_operation_step_model).
     std::optional<bool> feeder_open;
+    /// Per-head filament switch, indexed by tool number: true filament in the
+    /// head, false none, nullopt not reported in this frame (WonderMaker ZR's
+    /// filament<n> switches on the tool boards). Same delta rule as `docks`.
+    std::vector<std::optional<bool>> head_filament;
 };
 
 /// How a swap is commanded on a machine where klipper-toolchanger is not the
@@ -177,6 +182,11 @@ struct MaterialSource {
     /// and @p rgb one of its palette colours.
     std::string (*write_gcode)(int slot_index, const std::string& type,
                                std::uint32_t rgb) = nullptr;
+    /// Gcode that stores "nothing set" for @p slot_index, or nullptr when the
+    /// firmware keeps no such value (Z-Mod: every head is some type in some
+    /// colour). Without one, a Clear writes nothing to the firmware and the lane
+    /// record says the lane is unset over what the firmware states.
+    std::string (*clear_gcode)(int slot_index) = nullptr;
 };
 
 /// Filament feed through a changer's own shim, where the firmware offers one.
@@ -188,6 +198,28 @@ struct ToolFeed {
     /// printer published nothing to feed that head with; callers refuse rather
     /// than build a command of their own.
     std::vector<std::string> head_gcode;
+    /// The gcode that unloads head n, same indexing. Empty entries (or an empty
+    /// vector) mean the firmware has no unload for that head.
+    std::vector<std::string> head_unload_gcode;
+    /// Feeding or unloading a docked head mounts it first, so each is a tool change.
+    bool mounts_head = false;
+
+    /// The unload command for @p head, or empty when there is none.
+    [[nodiscard]] const std::string& unload_for(int head) const {
+        static const std::string kNone;
+        return head >= 0 && static_cast<size_t>(head) < head_unload_gcode.size()
+                   ? head_unload_gcode[static_cast<size_t>(head)]
+                   : kNone;
+    }
+    /// Whether any head has an unload command.
+    [[nodiscard]] bool has_unload() const {
+        for (const auto& g : head_unload_gcode) {
+            if (!g.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 /// The feed this printer offers, or an absent capability.
@@ -225,6 +257,11 @@ helix::ui::ToolNumberStyle tool_number_style(const PrinterDiscovery& hw);
 /// panel wants) from a machine that is really a head changer.
 bool zmod_c5_present(const PrinterDiscovery& hw);
 
+/// Whether this is a WonderMaker ZR Ultra / ZR Ultra-S: the row whose own
+/// T<n> macros swap its four heads. The tool offset model asks this too: the
+/// printer keeps each head's offset in its own save_variables.
+bool wondermaker_zr_present(const PrinterDiscovery& hw);
+
 /// Whether the firmware picks each tool's lane itself at print time. Z-Mod's
 /// afclite, a lane-picking shim that publishes AFC-shaped objects, asks for the
 /// lanes in its own material prompt when the print starts, and refuses SET_MAP.
@@ -237,6 +274,8 @@ bool firmware_picks_lanes_at_print(const PrinterDiscovery& hw);
 /// Z-Mod dialect — whose swap phases arrive as gcode-response markers rather
 /// than a status object's phase word.
 inline constexpr const char* kZmodC5ProviderName = "Creator 5 Pro";
+/// Provider name of the WonderMaker ZR Ultra row.
+inline constexpr const char* kZrProviderName = "WonderMaker ZR";
 
 /// Classify one gcode-response line from Z-Mod's Creator 5 changer macros into
 /// the phase word the changer state machine consumes. Z-Mod narrates a swap
@@ -259,9 +298,10 @@ std::optional<ToolReading> parse_zmod_marker(const std::string& line);
 /// `home` and none said HEAD. nullopt for every other console line.
 std::optional<ToolReading> parse_zmod_tinfo_line(const std::string& line, bool& block_ended_out);
 
-/// One step of Z-Mod's Creator 5 extruder calibration (`_T_CALIBRATE_EXTRUDERS`,
-/// run by `CALIBRATE_EXTRUDERS`), as its `[CALIB]` console lines report it.
-struct ZmodCalibrationStep {
+/// One step of a changer firmware's extruder calibration, as its console lines report it.
+/// Z-Mod's Creator 5 calibration (`_T_CALIBRATE_EXTRUDERS`, run by `CALIBRATE_EXTRUDERS`)
+/// and its `[CALIB]` lines are the one dialect read today.
+struct ChangerCalibrationStep {
     enum class Kind {
         Started,  ///< "[CALIB] T1: ...": measuring has begun on this target
         Skipped,  ///< "[CALIB] T1: Skipped (parameter T1=0)": left out by the T<n>=0 flag
@@ -294,10 +334,10 @@ struct ZmodCalibrationStep {
 /// The Russian-language build words Skipped and Complete differently, so those
 /// two key on the parts that are the same in both: the `T<n>=0)` tail, and the
 /// English or Russian completion sentence. nullopt for every other console line.
-std::optional<ZmodCalibrationStep> parse_zmod_calibration_line(const std::string& line);
+std::optional<ChangerCalibrationStep> parse_changer_calibration_line(const std::string& line);
 
 /// One head's offset from Z-Mod's stored summary, relative to T0, in microns.
-struct ZmodHeadOffset {
+struct ChangerHeadOffset {
     int tool = -1;
     int x_um = 0;
     int y_um = 0;
@@ -311,8 +351,8 @@ struct ZmodHeadOffset {
 /// Z on the same footing. T0 first. Nullopt unless every head the summary
 /// carries (T0..T3) is there exactly once: a summary with a garbled or missing
 /// line shows nothing rather than a partial or shifted table.
-std::optional<std::vector<ZmodHeadOffset>>
-zmod_calibration_offsets(const std::vector<ZmodCalibrationStep>& stored);
+std::optional<std::vector<ChangerHeadOffset>>
+changer_calibration_offsets(const std::vector<ChangerCalibrationStep>& stored);
 
 /// What Z-Mod's afclite shim said in one status frame. The object is the
 /// firmware's own AFC compat surface; the fields read here are the ones whose
@@ -420,6 +460,11 @@ std::vector<std::string> required_status_objects(const PrinterDiscovery& hw);
 /// none of its fields. Callers must treat nullopt as no news, never as cleared:
 /// Moonraker only republishes fields whose value CHANGED.
 std::optional<ToolReading> read_tool(const nlohmann::json& status);
+
+/// read_tool() for the matched provider @p provider_name (ToolSensor::provider_name).
+/// Readers whose objects are not unique to their machine (WonderMaker ZR reads
+/// save_variables and plain filament switches) run only for their own row.
+std::optional<ToolReading> read_tool(const nlohmann::json& status, std::string_view provider_name);
 
 /// Whether a reading's sensor_error names a fault the user must act on, rather
 /// than the transitional geometry every swap produces.

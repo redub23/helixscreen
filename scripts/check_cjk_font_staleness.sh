@@ -7,8 +7,8 @@
 # Compares the CJK characters needed by the translations, C++ sources, XML
 # layouts and printer database against the codepoint manifest
 # regen_text_fonts.sh records for the runtime .bin fonts. A codepoint on the
-# left and not the right renders as tofu in zh/ja, with no build error and no
-# runtime warning — this gate is the only thing that says so.
+# left and not the right renders as tofu, with no build error and no runtime
+# warning — this gate is the only thing that says so.
 #
 # The first-run language chooser renders in the default locale, before any
 # .bin loads, so its CJK comes from the compiled .c fonts instead. Those bake
@@ -21,6 +21,9 @@
 
 set -e
 cd "$(dirname "$0")/.."
+
+# uutils' sort and comm disagree on order under a UTF-8 locale; byte order is the same for both.
+export LC_ALL=C
 
 ROOT="."
 if [ "$1" = "--root" ] && [ -n "$2" ]; then

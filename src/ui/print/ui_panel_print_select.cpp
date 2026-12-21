@@ -65,6 +65,9 @@
 #include "print_lifecycle_state.h" // job_holds_machine()
 #include "print_start_analyzer.h"
 #include "print_start_inputs.h"
+#include "printer_network_state.h"
+#include "printer_plugin_status_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "published_hold.h"
 #include "queued_job_options.h"
@@ -72,6 +75,7 @@
 #include "runtime_config.h"
 #include "storage_report_service.h"
 #include "system/subject_registry.h"
+#include "system/usage_actions.h"
 #include "theme_manager.h"
 #include "thumbnail_cache.h"
 #include "try_reserve.h"
@@ -1028,6 +1032,9 @@ void PrintSelectPanel::refresh_files(bool force) {
     if (!file_provider_->is_ready()) {
         spdlog::debug("[{}] Cannot refresh files: not connected (API state: {})", get_name(),
                       api_ ? static_cast<int>(api_->get_connection_state()) : -1);
+        // No listing is coming, so the views show what is held now: with
+        // nothing held, the empty state rather than a bare grid.
+        update_empty_state();
         return;
     }
 
@@ -1407,6 +1414,7 @@ void PrintSelectPanel::process_metadata_result(size_t i, const std::string& file
             self->file_list_[d->index].filament_types = std::move(d->filament_types);
             self->file_list_[d->index].filament_names = std::move(d->filament_names);
             self->file_list_[d->index].filament_colors = std::move(d->filament_colors);
+            take_archive_palette(self->file_list_[d->index]);
 
             spdlog::trace(
                 "[{}] Updated metadata for {}: {}min, {}g, {} layers, {} types, {} colors",
@@ -1907,6 +1915,9 @@ void PrintSelectPanel::on_activate() {
     // Back from the detail view: its image goes, its card keeps its own.
     release_esp_detail_thumbnail();
 #endif
+    if (card_view_)
+        card_view_->restore_gradient();
+
     // "Print Last" flow: suppress panel flash while detail view is pending/open
     if (return_to_home_on_close_) {
         bool detail_open = detail_view_ && detail_view_->is_visible();
@@ -2048,6 +2059,8 @@ void PrintSelectPanel::on_deactivating(DeactivateReason) {
     // is not leaving.
     if (!NavigationManager::instance().main_panel_deactivated_for_overlay()) {
         cancel_archive_reads();
+        if (card_view_)
+            card_view_->release_gradient();
     }
 
     if (pending_queued_start_ && !pending_queued_start_->start_attempted &&
@@ -2259,6 +2272,12 @@ void PrintSelectPanel::show_detail_view() {
                            selected_file_size_bytes_, selected_modified_timestamp_,
                            selected_gcode_end_byte_, selected_local_path_);
         detail_view_->update_history_status(selected_history_status_, selected_success_count_);
+        const auto shown = std::find_if(file_list_.begin(), file_list_.end(), [&](const auto& f) {
+            return !f.is_dir && f.filename == filename;
+        });
+        if (shown != file_list_.end()) {
+            show_archive_tools_in_detail(*shown);
+        }
     }
 }
 
@@ -3335,6 +3354,7 @@ void PrintSelectPanel::queue_file(const std::string& filename, const std::string
              tapped](const JobQueueStatus& status) {
                 queue_add_in_flight_ = false;
                 update_print_button_state();
+                helix::usage::count(helix::usage::Action::JobQueueAdded);
 
                 // A queued job carries no picks. Another file opened since the
                 // tap keeps its own.
@@ -3754,7 +3774,7 @@ void PrintSelectPanel::apply_remap(const std::vector<helix::ToolMapping>& update
         // than a second opinion about which head a tool defaults to.
         const helix::FirmwareRouting routing = AmsState::instance().collect_firmware_routing();
         for (const auto& m : updated) {
-            if (m.tool_index >= 0 && m.mapped_slot >= 0 &&
+            if (m.tool_index >= 0 && m.names_source() &&
                 m.mapped_slot != routing.head(m.tool_index)) {
                 spdlog::debug("[{}] pre-print remap applied: tool {} -> slot {}", get_name(),
                               m.tool_index, m.mapped_slot);
@@ -3799,7 +3819,7 @@ void PrintSelectPanel::delete_file() {
             full_path,
             // Success callback - dispatch to main thread for LVGL safety
             [self, token]() {
-                // === MAIN THREAD: log uses self->get_name(); inner queue_update preserved ===
+                // MAIN THREAD: log uses self->get_name(); inner queue_update preserved
                 token.defer("PrintSelectPanel::delete_file_success", [self, token]() {
                     spdlog::info("[{}] File deleted successfully", self->get_name());
                     struct SuccessContext {
@@ -3819,7 +3839,7 @@ void PrintSelectPanel::delete_file() {
             },
             // Error callback - dispatch to main thread for LVGL safety
             [self, token](const MoonrakerError& error) {
-                // === MAIN THREAD: log uses self->get_name(); inner queue_update preserved ===
+                // MAIN THREAD: log uses self->get_name(); inner queue_update preserved
                 token.defer("PrintSelectPanel::delete_file_error", [self, token, error]() {
                     LOG_ERROR_INTERNAL("[{}] File delete error: {} ({})", self->get_name(),
                                        error.message, error.get_type_string());

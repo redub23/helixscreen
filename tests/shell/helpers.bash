@@ -61,6 +61,12 @@ export BATS_TEST_TMPDIR
 # test that needs a session id sets it on the command.
 unset HELIX_SESSION_ID CLAUDE_CODE_SESSION_ID
 
+# setup-worktree.sh links each fixture worktree's build/ into $HELIX_BUILD_ROOT
+# by worktree name. Inherited from a developer's shell, every fixture would write
+# into the real build drive, and two fixtures sharing a name would refuse each
+# other's target. A test that needs it sets it on the command.
+unset HELIX_BUILD_ROOT
+
 # Where the installer writes systemd drop-ins. A test run as root (the CI and
 # zeus containers) would otherwise write into the real /etc/systemd/system.
 export HELIX_SYSTEMD_UNIT_DIR="$BATS_TEST_TMPDIR/etc/systemd/system"
@@ -93,10 +99,7 @@ mock_proc() {
     fi
 }
 
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
 # Release-target derivation from mk/cross.mk
-# ---------------------------------------------------------------------------
 
 # Real release packaging targets: every `release-<plat>:` target minus
 # aggregates (release-all, release-clean*) minus pure aliases - a target whose
@@ -154,7 +157,6 @@ PY
 # fails the run when a test reaches one. A mock here is how a test opts out of
 # that block for a command it means to exercise: it is found first, so the
 # sandbox shim never runs and nothing is recorded against the test.
-# ---------------------------------------------------------------------------
 
 # Create a mock command that outputs specific text
 # Usage: mock_command "systemctl" "User=biqu"
@@ -302,6 +304,17 @@ MOCK
     mock_fake_clock
 }
 
+# Copy installer module <src> to <dst> with the absolute paths a device layout
+# hardcodes (/usr/data/, /etc/init.d/, /opt/, /home/) redirected into $MOCK_ROOT,
+# so the real functions run against a fake root.
+redirect_into_mock_root() { # <src> <dst>
+    sed -e "s|/usr/data/|$MOCK_ROOT/usr/data/|g" \
+        -e "s|/etc/init.d/|$MOCK_ROOT/etc/init.d/|g" \
+        -e "s|/opt/|$MOCK_ROOT/opt/|g" \
+        -e "s|/home/|$MOCK_ROOT/home/|g" \
+        "$1" > "$2"
+}
+
 # Create temp directory structure mimicking a Pi system
 setup_mock_pi() {
     export MOCK_ROOT="$BATS_TEST_TMPDIR/root"
@@ -352,13 +365,11 @@ create_fake_aarch64_elf() {
     create_fake_elf "$1" "02" "b7"
 }
 
-# ---------------------------------------------------------------------------
 # BSD/macOS portability
 #
 # The installer scripts ship to Linux devices, so their GNU idioms (sed -i EXPR,
 # stat -c) are correct there. Only the test host may differ, so the shims live
 # here rather than in scripts/lib/installer/.
-# ---------------------------------------------------------------------------
 
 # Put a GNU-compatible `sed` on PATH when the host sed is BSD (macOS).
 #
@@ -443,7 +454,6 @@ last_line() {
     printf '%s' "${lines[$((${#lines[@]} - 1))]}"
 }
 
-# ---------------------------------------------------------------------------
 # Negative assertions
 #
 # POSIX makes the `!` reserved word exempt from errexit, and bats runs each
@@ -458,7 +468,6 @@ last_line() {
 # Use `refute` for a simple command, `refute_sh` when you need a pipeline or
 # other shell syntax, and `refute_grep` for the common file case (it dumps the
 # file on failure, which is usually what you want to see).
-# ---------------------------------------------------------------------------
 
 # Stop bats tracking the current line, for a file whose tests run installer or
 # launcher code in-process. bats records every simple command through a DEBUG
@@ -508,7 +517,6 @@ refute_grep() {
     fi
 }
 
-# ---------------------------------------------------------------------------
 # Positive assertions
 #
 # bash 3.2 is what macOS ships, and it does not apply errexit to a failing
@@ -530,7 +538,6 @@ refute_grep() {
 # (anchored at either end, or several ordered segments) or any other compound
 # condition keeps its `[[ ]]` and appends `|| fail "..."`, which ends the list
 # in a simple command and is therefore honoured too.
-# ---------------------------------------------------------------------------
 
 # Assert that $2 contains the literal substring $1.
 contains() {
@@ -548,7 +555,7 @@ lacks() {
     esac
 }
 
-# --- GNU sed on a BSD host (macOS) ----------------------------------------
+# GNU sed on a BSD host (macOS)
 #
 # BSD sed differs from GNU/BusyBox sed in two ways this suite trips over: it
 # needs `-i ''` where the others take a bare `-i`, and it does not expand `\n`
@@ -588,7 +595,6 @@ require_gnu_sed() {
     skip "needs GNU sed (BSD sed differs on -i and \\n): brew install gnu-sed"
 }
 
-# ---------------------------------------------------------------------------
 # Host systemctl is shadowed for every test, by default
 #
 # Installer code reaches systemctl through paths a test never names: the
@@ -602,7 +608,6 @@ require_gnu_sed() {
 # calls mock_command* afterwards, whose later write to the same PATH slot
 # wins. HELIX_TEST_REAL_SYSTEMCTL=1 restores the host binary for debugging
 # the helpers themselves - no test should need it.
-# ---------------------------------------------------------------------------
 install_systemctl_shim() {
     [ -n "${_HELIX_SYSTEMCTL_SHIM:-}" ] && return 0
     _HELIX_SYSTEMCTL_SHIM=1
@@ -621,7 +626,6 @@ install_systemctl_shim() {
 
 [ -z "${HELIX_TEST_REAL_SYSTEMCTL:-}" ] && install_systemctl_shim
 
-# ---------------------------------------------------------------------------
 # The shared app lock: serialising the files that own a live helix-screen
 #
 # bats runs FILES in parallel, and only one of them may own a running app at a
@@ -645,7 +649,6 @@ install_systemctl_shim() {
 # What a directory costs is that a holder killed outright leaves it behind, so
 # the owner's pid inside it is the recovery handle: a waiter that finds a dead
 # owner breaks the lock and retries.
-# ---------------------------------------------------------------------------
 HELIX_APP_LOCK_DIR="${TMPDIR:-/tmp}/helix-bats-app.lock.d"
 HELIX_APP_LOCK_HELD=""
 
@@ -777,7 +780,6 @@ SHIM
     export SUDO
 }
 
-# ---------------------------------------------------------------------------
 # The quality gate is scripts/quality-checks.sh (the driver) plus one file per
 # gate under scripts/qc/: the gate's qc_<gate> function and its
 # QC_TRIGGER_qc_<gate> staged-path regex. Helpers every gate calls live in
@@ -804,7 +806,6 @@ qc_verdict_defs() {
     printf '%s\n' "$defs"
 }
 
-# ---------------------------------------------------------------------------
 # Print one platform's branch of set_install_paths.
 #
 # The branches are an if/elif chain, so a fixed `grep -A N` window stops
@@ -821,7 +822,6 @@ platform_branch() {
     ' "$script"
 }
 
-# ---------------------------------------------------------------------------
 # make, kept out of the tree under test.
 #
 # setup_suite blocks a make whose directory is the tree (it races a gate's own

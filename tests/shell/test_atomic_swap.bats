@@ -30,6 +30,8 @@ setup() {
     export INSTALL_DIR="$BATS_TEST_TMPDIR/opt/helixscreen"
     export SUDO=""
     export BACKUP_CONFIG=""
+    # cleanup_old_install sweeps every rollback mount; keep it off the host.
+    export HELIX_ROLLBACK_CANDIDATES="$BATS_TEST_TMPDIR/no-rollback-mount"
 
     mkdir -p "$TMP_DIR"
 
@@ -84,9 +86,38 @@ mock_has_privs() {
     _has_no_new_privs() { return 1; }
 }
 
-# =============================================================================
+# A 10MB archive needs 2 x 10 + 20 = 40MB free to unpack.
+stage_10mb_archive() {
+    setup_existing_install
+    create_test_tarball "pi"
+    # gzip ignores zero padding after the stream, so the archive still unpacks.
+    truncate -s 10M "$TMP_DIR/helixscreen.tar.gz"
+}
+
+@test "extraction goes ahead with twice the archive plus 20MB free" {
+    stage_10mb_archive
+    _fs_free_mb() { echo 40; }
+
+    run extract_release "pi"
+    [ "$status" -eq 0 ] || fail "$output"
+    [ -f "$INSTALL_DIR/ui_xml/test.xml" ]
+}
+
+@test "extraction refused for space: the first error line has the free and needed MB" {
+    stage_10mb_archive
+    _fs_free_mb() { echo 39; }
+
+    run extract_release "pi"
+    [ "$status" -ne 0 ]
+    local first
+    first=$(printf '%s\n' "$output" | grep -m1 '^ERROR:')
+    [[ "$first" == *"39MB free"* ]] || fail "$output"
+    [[ "$first" == *"needs 40MB"* ]] || fail "$output"
+    # The existing install is untouched.
+    grep -q "old binary" "$INSTALL_DIR/bin/helix-screen"
+}
+
 # Atomic swap when parent dir is writable
-# =============================================================================
 
 @test "self-update: uses atomic swap when parent dir is writable" {
     setup_existing_install
@@ -129,9 +160,7 @@ mock_has_privs() {
     [ -f "${INSTALL_DIR}.old/ui_xml/old.xml" ]
 }
 
-# =============================================================================
 # In-place fallback when parent dir is read-only
-# =============================================================================
 
 @test "self-update: falls back to in-place when parent dir is read-only" {
     setup_existing_install
@@ -183,9 +212,7 @@ mock_has_privs() {
     [ ! -f "$INSTALL_DIR/ui_xml/old.xml" ]
 }
 
-# =============================================================================
 # In-place: new config defaults are merged
-# =============================================================================
 
 @test "self-update: in-place merges new config defaults" {
     setup_existing_install
@@ -213,9 +240,7 @@ mock_has_privs() {
     grep -q '"old"' "$INSTALL_DIR/config/settings.json"
 }
 
-# =============================================================================
 # INSTALL_DIR not writable under NoNewPrivileges
-# =============================================================================
 
 @test "self-update: fails gracefully when INSTALL_DIR is read-only" {
     setup_existing_install
@@ -234,9 +259,7 @@ mock_has_privs() {
     [[ "$output" == *"Cannot write to"* ]]
 }
 
-# =============================================================================
 # Without NoNewPrivileges (SSH install) — always uses atomic swap
-# =============================================================================
 
 @test "SSH install: uses atomic swap regardless of parent writability" {
     setup_existing_install
@@ -254,9 +277,7 @@ mock_has_privs() {
     [[ "$output" != *"parent read-only"* ]]
 }
 
-# =============================================================================
 # Service template substitution for @@INSTALL_PARENT@@
-# =============================================================================
 
 @test "install_service_systemd: substitutes @@INSTALL_PARENT@@" {
     # Source service.sh module
@@ -318,9 +339,7 @@ SUDOEOF
     ! grep -q '@@INSTALL_PARENT@@' "$dest"
 }
 
-# =============================================================================
 # The swap mark the failure report reads (INSTALL_SWAPPED)
-# =============================================================================
 
 # extract_release, then print the mark whether it returned or exited.
 _extract_reporting_swap() {
@@ -375,9 +394,7 @@ _extract_reporting_swap() {
     lacks "SWAPPED=in-place" "$output"
 }
 
-# =============================================================================
 # Automatic install: keep the previous version for rollback (#1304)
-# =============================================================================
 
 @test "keep previous: an atomic-swap update keeps the old tree and records it" {
     setup_existing_install

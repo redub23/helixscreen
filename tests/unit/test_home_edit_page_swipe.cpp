@@ -194,13 +194,11 @@ class ScopedHomeConfig {
 /// carries the configure button beside the remove button.
 class ConfigurableTestWidget : public helix::PanelWidget {
   public:
+    ConfigurableTestWidget() : PanelWidget("temperature") {}
     void attach(lv_obj_t* /*widget_obj*/, lv_obj_t* /*parent_screen*/) override {}
     void detach() override {}
     bool has_edit_configure() const override {
         return true;
-    }
-    const char* id() const override {
-        return "temperature";
     }
     /// Counts the configure requests; false asks for no rebuild.
     bool on_edit_configure() override {
@@ -298,13 +296,9 @@ constexpr const char* kFocusControl = "focus_control";
 /// created from @p component.
 class StandInWidget : public helix::PanelWidget {
   public:
-    StandInWidget(std::string id, const char* component)
-        : id_(std::move(id)), component_(component) {}
+    StandInWidget(std::string id, const char* component) : PanelWidget(id), component_(component) {}
     void attach(lv_obj_t* /*widget_obj*/, lv_obj_t* /*parent_screen*/) override {}
     void detach() override {}
-    const char* id() const override {
-        return id_.c_str();
-    }
     void on_edit_mode_exited() override {
         ++edit_mode_exits;
     }
@@ -323,7 +317,6 @@ class StandInWidget : public helix::PanelWidget {
     }
 
   private:
-    std::string id_;
     const char* component_;
 };
 
@@ -3543,9 +3536,10 @@ TEST_CASE_METHOD(EditHomeFixture,
     check_session_on_screen();
 }
 
-TEST_CASE_METHOD(EditHomeFixture,
-                 "a tap on the + the next-page slot carries adds a page and lands on it",
-                 "[1638][edit-swipe][home][grid_edit]") {
+TEST_CASE_METHOD(
+    EditHomeFixture,
+    "a tap on the + the next-page slot carries asks for a layout, adds the page and lands on it",
+    "[1638][edit-swipe][home][grid_edit]") {
     build_home(); // two pages, below the page cap
     show_page(1);
 
@@ -3559,6 +3553,16 @@ TEST_CASE_METHOD(EditHomeFixture,
     const PageSetChange change = watch_page_set_change();
     indev.press(c.x, c.y);
     indev.release(c.x, c.y);
+    // The + asks which layout the page starts from; Empty adds a blank page.
+    settle();
+    REQUIRE(config().page_count() == 2);
+    lv_obj_t* picker = Modal::get_top();
+    REQUIRE(picker != nullptr);
+    lv_obj_t* empty_card = lv_obj_find_by_name(picker, "layout_card_empty");
+    REQUIRE(empty_card != nullptr);
+    const lv_point_t card = center_of(empty_card);
+    indev.press(card.x, card.y);
+    indev.release(card.x, card.y);
     REQUIRE(config().page_count() == 3);
 
     // The tap went through the same landing every page-set change takes: the
@@ -3577,7 +3581,8 @@ TEST_CASE_METHOD(EditHomeFixture,
 }
 
 TEST_CASE_METHOD(EditHomeFixture,
-                 "a tap on the + in edit mode adds a page and re-scopes the session onto it",
+                 "a tap on the + in edit mode asks for a layout, adds the page and re-scopes the "
+                 "session onto it",
                  "[1638][edit-swipe][home][grid_edit]") {
     build_home();
     enter_edit_mode(1);
@@ -3594,6 +3599,16 @@ TEST_CASE_METHOD(EditHomeFixture,
     const PageSetChange change = watch_page_set_change();
     indev.press(c.x, c.y);
     indev.release(c.x, c.y);
+    // The + asks which layout the page starts from; Empty adds a blank page.
+    settle();
+    REQUIRE(config().page_count() == 2);
+    lv_obj_t* picker = Modal::get_top();
+    REQUIRE(picker != nullptr);
+    lv_obj_t* empty_card = lv_obj_find_by_name(picker, "layout_card_empty");
+    REQUIRE(empty_card != nullptr);
+    const lv_point_t card = center_of(empty_card);
+    indev.press(card.x, card.y);
+    indev.release(card.x, card.y);
     REQUIRE(config().page_count() == 3);
 
     run_page_set_rebuild(change, 2);
@@ -5168,6 +5183,25 @@ TEST_CASE_METHOD(XMLTestFixture, "the page badge tracks edit mode and populated 
     lv_subject_set_int(edit_mode, 0);
 }
 
+TEST_CASE_METHOD(XMLTestFixture, "a page badge built on a numbered page shows that page",
+                 "[1638][edit-swipe][home][bind_flag]") {
+    ScopedHomeConfig home_config(2);
+    app_globals_init_subjects();
+    HomePanel& panel = get_global_home_panel();
+    // The page is numbered before the home panel's XML exists, as when the
+    // panel is rebuilt over a session that already turned pages.
+    HomePanelTestAccess::fire_page_changed(panel, 0);
+    HomePanelTestAccess::fire_page_changed(panel, 1);
+
+    REQUIRE(register_component("home_panel"));
+    lv_obj_t* root = create_component("home_panel");
+    REQUIRE(root != nullptr);
+    lv_obj_t* badge = lv_obj_find_by_name(root, "page_badge");
+    REQUIRE(badge != nullptr);
+    CHECK(std::string(lv_label_get_text(badge)) == "2 / 2");
+    HomePanelTestAccess::fire_page_changed(panel, 0);
+}
+
 TEST_CASE_METHOD(XMLTestFixture, "deinit_subjects withdraws the page badge subjects",
                  "[1638][edit-swipe][home]") {
     app_globals_init_subjects();
@@ -5359,9 +5393,7 @@ TEST_CASE_METHOD(EditHomeFixture,
     CHECK(widget_on(1, "fan") != nullptr);
 }
 
-// ============================================================================
 // Drag surfaces: a widget's drag-consuming object keeps the hold and the swipe
-// ============================================================================
 
 namespace {
 
@@ -5467,9 +5499,7 @@ TEST_CASE_METHOD(LVGLTestFixture, "mark_drag_surface sets the flag and the input
     CHECK_FALSE(helix::ui::is_drag_surface_hit(child, child));
 }
 
-// ---------------------------------------------------------------------------
 // Undo on the removal toast
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(EditHomeFixture, "Undo shows the widget back on its own page",
                  "[undo][home][grid_edit]") {
@@ -5535,9 +5565,7 @@ TEST_CASE_METHOD(EditHomeFixture, "opening the widget catalog withdraws the undo
     CHECK_FALSE(config().is_placed("temperature"));
 }
 
-// ---------------------------------------------------------------------------
 // The tile callout (prestonbrown/helixscreen#2025)
-// ---------------------------------------------------------------------------
 
 namespace {
 

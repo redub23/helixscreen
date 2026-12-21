@@ -11,12 +11,17 @@
 #include "core/temperature_units.h"
 #include "core/timer_guard.h"
 #include "dryer_summary.h"
+#include "dryer_text.h"
 #include "filament_sensor_manager.h"
 #include "i_moonraker_api.h"
 #include "lvgl.h"
 #include "motion_presets.h"
 #include "panel_widget_manager.h"
+#include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "settings_manager.h"
 #include "spdlog/spdlog.h"
 #include "temperature_controller.h"
@@ -74,6 +79,15 @@ void BedDryingController::init_subjects() {
     UI_MANAGED_SUBJECT_INT(bed_drying_chamber_assist_, 0, "bed_drying_chamber_assist", subjects_);
     UI_MANAGED_SUBJECT_STRING(bed_drying_chamber_text_, chamber_text_buf_, "",
                               "bed_drying_chamber_text", subjects_);
+    UI_MANAGED_SUBJECT_INT(bed_drying_custom_shown_, 0, "bed_drying_custom_shown", subjects_);
+    UI_MANAGED_SUBJECT_STRING(bed_drying_custom_temp_options_, custom_temp_options_buf_, "",
+                              "bed_drying_custom_temp_options", subjects_);
+    UI_MANAGED_SUBJECT_INT(bed_drying_custom_temp_index_, 0, "bed_drying_custom_temp_index",
+                           subjects_);
+    UI_MANAGED_SUBJECT_STRING(bed_drying_custom_hours_options_, custom_hours_options_buf_, "",
+                              "bed_drying_custom_hours_options", subjects_);
+    UI_MANAGED_SUBJECT_INT(bed_drying_custom_hours_index_, 0, "bed_drying_custom_hours_index",
+                           subjects_);
     subjects_initialized_ = true;
     print_watch_ = ui::observe<int>(
         state_.print_state().get_print_lifecycle_subject(), this,
@@ -228,6 +242,64 @@ void BedDryingController::describe_chamber(const Material& material) {
     lv_subject_set_string(&bed_drying_chamber_text_, text.c_str());
 }
 
+Material BedDryingController::choice(size_t index) const {
+    if (index < kMaterials.size()) {
+        return kMaterials[index];
+    }
+    return custom_material(SettingsManager::instance().get_bed_drying_custom());
+}
+
+void BedDryingController::choose(size_t index) {
+    const Material m = choice(index);
+    describe_chamber(m);
+    if (!subjects_initialized_) {
+        return;
+    }
+    const bool custom = index >= kMaterials.size();
+    lv_subject_set_int(&bed_drying_custom_shown_, custom ? 1 : 0);
+    if (!custom) {
+        return;
+    }
+    const int max_c = custom_max_bed_c();
+    std::string temps;
+    for (size_t i = 0; i < custom_temp_count(max_c); ++i) {
+        temps += (i ? "\n" : "") + helix::units::format_display_temp(custom_temp_at(i));
+    }
+    std::string hours;
+    for (size_t i = 0; i < kCustomHours.size(); ++i) {
+        hours += (i ? "\n" : "") + format_duration_hours(kCustomHours[i] * 60) + "h";
+    }
+    // Options before the index: a dropdown clamps a selection past its options.
+    lv_subject_set_string(&bed_drying_custom_temp_options_, temps.c_str());
+    lv_subject_set_string(&bed_drying_custom_hours_options_, hours.c_str());
+    lv_subject_set_int(&bed_drying_custom_temp_index_,
+                       static_cast<int>(custom_temp_index(bed_temp_for(m), max_c)));
+    lv_subject_set_int(&bed_drying_custom_hours_index_,
+                       static_cast<int>(custom_hours_index(m.hours)));
+}
+
+void BedDryingController::set_custom(const CustomRun& run) {
+    const Material m = custom_material(run);
+    SettingsManager::instance().set_bed_drying_custom({m.bed_c, m.hours});
+    choose(kMaterials.size());
+}
+
+void BedDryingController::pick_custom_temp(size_t index) {
+    auto run = SettingsManager::instance().get_bed_drying_custom();
+    run.bed_c = custom_temp_at(std::min(index, custom_temp_count(custom_max_bed_c()) - 1));
+    set_custom(run);
+}
+
+void BedDryingController::pick_custom_hours(size_t index) {
+    auto run = SettingsManager::instance().get_bed_drying_custom();
+    run.hours = kCustomHours[std::min(index, kCustomHours.size() - 1)];
+    set_custom(run);
+}
+
+int BedDryingController::custom_max_bed_c() const {
+    return bed_temp_for(custom_material({kMaxBedC, kCustomMinHours}));
+}
+
 BedDryingController::State BedDryingController::state() const {
     if (!record_.latched) {
         switch (pre_run_) {
@@ -249,8 +321,11 @@ BedDryingController::State BedDryingController::state() const {
 }
 
 void BedDryingController::set_latch(bool on) {
-    state_.print_state().set_spool_latch(on, on && tc_ ? tc_->chamber_dryer_tokens()
-                                                       : std::vector<std::string>{});
+    std::vector<std::string> tokens;
+    if (on && tc_) {
+        tokens = tc_->chamber_dryer_tokens();
+    }
+    state_.print_state().set_spool_latch(on, std::move(tokens));
 }
 
 void BedDryingController::restore() {
@@ -261,9 +336,8 @@ void BedDryingController::restore() {
     }
     spdlog::info("[BedDrying] Restoring a run: {} (spools on the bed)",
                  record_.placing ? "placing" : (record_.ended ? "ended" : "in progress"));
-    if (record_.placing && record_.material >= 0 &&
-        record_.material < static_cast<int>(kMaterials.size())) {
-        pending_material_ = kMaterials[static_cast<size_t>(record_.material)];
+    if (record_.placing && record_.material >= 0 && record_.material <= kCustomMaterial) {
+        pending_material_ = choice(static_cast<size_t>(record_.material));
         pending_appliance_ = record_.appliance;
     }
     set_latch(true);
@@ -373,6 +447,9 @@ bool BedDryingController::begin_placement() {
     placing.latched = true;
     placing.placing = true;
     placing.appliance = pending_appliance_;
+    if (pending_material_.name == kCustomName) {
+        placing.material = kCustomMaterial;
+    }
     for (size_t i = 0; i < kMaterials.size(); ++i) {
         if (kMaterials[i].name == pending_material_.name) {
             placing.material = static_cast<int>(i);

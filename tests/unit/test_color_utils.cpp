@@ -15,9 +15,7 @@
 
 #include "../catch_amalgamated.hpp"
 
-// ============================================================================
 // parse_hex_color Tests
-// ============================================================================
 
 TEST_CASE("parse_hex_color: valid 6-digit formats", "[color][parse]") {
     uint32_t rgb;
@@ -160,9 +158,7 @@ TEST_CASE("parse_hex_color: invalid inputs", "[color][parse]") {
     }
 }
 
-// ============================================================================
 // 8-digit #RRGGBBAA (prestonbrown/helixscreen#1419)
-// ============================================================================
 
 TEST_CASE("parse_hex_color: 8-digit #RRGGBBAA drops alpha", "[color][parse]") {
     uint32_t rgb = 0;
@@ -220,9 +216,7 @@ TEST_CASE("parse_hex_color: 8-digit through the optional overload", "[color][par
     REQUIRE(*purple == 0x800080);
 }
 
-// ============================================================================
 // parse_hex_color optional overload Tests
-// ============================================================================
 
 TEST_CASE("parse_hex_color optional overload", "[color]") {
     SECTION("parses standard 6-digit hex with #") {
@@ -255,9 +249,7 @@ TEST_CASE("parse_hex_color optional overload", "[color]") {
     }
 }
 
-// ============================================================================
 // describe_color Tests
-// ============================================================================
 
 TEST_CASE("describe_color: basic colors", "[color][describe]") {
     SECTION("Pure red") {
@@ -274,6 +266,25 @@ TEST_CASE("describe_color: basic colors", "[color][describe]") {
         std::string name = helix::describe_color(0x0000FF);
         REQUIRE(name.find("Blue") != std::string::npos);
     }
+}
+
+TEST_CASE("describe_color: hues between green and blue", "[color][describe]") {
+    auto hue_word = [](uint32_t rgb) {
+        const std::string name = helix::describe_color(rgb);
+        return name.substr(name.rfind(' ') + 1);
+    };
+    CHECK(hue_word(0x1E88E5) == "Blue"); // clear blue, hue 208
+    CHECK(hue_word(0x2196F3) == "Blue"); // hue 207
+    CHECK(hue_word(0x1E90FF) == "Blue"); // hue 210
+    // Teal and cyan share hues; a dark one, or a light one leaning green, is teal.
+    CHECK(hue_word(0x00FFFF) == "Cyan"); // hue 180, lightness 50
+    CHECK(hue_word(0x00CED1) == "Cyan"); // dark turquoise: hue 181, lightness 41
+    CHECK(hue_word(0x00BCD4) == "Cyan"); // hue 187
+    CHECK(hue_word(0x26C6DA) == "Cyan"); // hue 187, saturation 71
+    CHECK(hue_word(0x008080) == "Teal"); // HTML teal: hue 180, lightness 25
+    CHECK(hue_word(0x009688) == "Teal"); // hue 174
+    CHECK(hue_word(0x20B2AA) == "Teal"); // light sea green: hue 177, lightness 41
+    CHECK(hue_word(0x00C853) == "Green");
 }
 
 TEST_CASE("describe_color: grayscale", "[color][describe]") {
@@ -329,9 +340,7 @@ TEST_CASE("is_derived_color_name accepts every name describe_color gives", "[col
     samples.done(16 * 16 * 16);
 }
 
-// ============================================================================
 // nearest_palette_key Tests
-// ============================================================================
 
 TEST_CASE("nearest_palette_key picks the closest entry by RGB distance", "[color_utils][palette]") {
     const std::vector<std::pair<int, uint32_t>> palette = {

@@ -214,12 +214,11 @@ const helix::ui::PathViewScale& refresh_view_scale(lv_obj_t* from) {
     if (h != s_logged_column) {
         s_logged_column = h;
         spdlog::debug("[AmsDetail] View scale: column {} unit {:.2f} tube {} sensor_r {} hub_h {} "
-                      "cap_h {} head {} (w {}) bracket {} hub_min_w {} spool_max {} in_hub {} "
+                      "cap_h {} head {} (w {}) hub_min_w {} spool_max {} in_hub {} "
                       "badge {} label {}",
                       h, scale.unit, scale.tube_gauge, scale.sensor_r, scale.hub_h, scale.cap_h,
-                      scale.head_scale, head_glyph_width(scale.head_scale), scale.bracket_h,
-                      scale.hub_min_w, scale.spool_max, scale.buffer_in_hub, scale.badge_d,
-                      scale.label_font_px);
+                      scale.head_scale, head_glyph_width(scale.head_scale), scale.hub_min_w,
+                      scale.spool_max, scale.buffer_in_hub, scale.badge_d, scale.label_font_px);
     }
     return s_view_scale;
 }
@@ -1280,7 +1279,7 @@ helix::ui::BypassSpoolSpot bypass_spot_for_unit(lv_obj_t* canvas,
         helix::ui::bypass_spool_spot(lane, token, beside, [&](int32_t top, int32_t bottom) {
             return unit.right_in(top, bottom);
         });
-    if (by.spool >= lane)
+    if (by.clear && by.spool >= lane)
         return by;
 
     // Below the unit, right of everything the trunk carries down from the hub.
@@ -1301,6 +1300,9 @@ helix::ui::BypassSpoolSpot bypass_spot_for_unit(lv_obj_t* canvas,
     // Clear of the card's rounded corner, with a little straight edge to spare.
     below.side_entry_clear =
         theme_manager_get_spacing("border_radius") + theme_manager_get_spacing("space_xs");
+    below.floor = c.y2;
+    below.labels_w = helix::ui::bypass_spool_labels_width(w);
+    below.labels_h = helix::ui::bypass_spool_labels_height(w);
     const helix::ui::BypassSpoolSpot under = helix::ui::bypass_spool_spot_below(
         lane, token, below, [&](int32_t x) { return unit.bottom_right_of(x); });
     return helix::ui::bypass_spool_better(by, under, lane);
@@ -1325,7 +1327,8 @@ void helix::ui::ams_detail_place_bypass_spool(lv_obj_t* canvas, BypassSpoolWidge
     lv_area_t parent_abs;
     lv_obj_get_content_coords(lv_obj_get_parent(w.box), &parent_abs);
     if (spot.side_entry)
-        bypass_spool_set_card_position(w, spot.cx - parent_abs.x1, spot.top - parent_abs.y1);
+        bypass_spool_set_card_position(w, spot.cx - parent_abs.x1, spot.top - parent_abs.y1,
+                                       spot.labels_beside);
     else
         bypass_spool_set_position(w, spot.cx - parent_abs.x1, merge_y - parent_abs.y1);
     // Hidden, the spool keeps its room for the pill to clear but gives the path no spot to
@@ -1355,17 +1358,8 @@ void helix::ui::ams_detail_place_bypass_spool(lv_obj_t* canvas, BypassSpoolWidge
 bool helix::ui::ams_detail_sync_lane_entry(lv_obj_t* canvas, lv_obj_t* slot_grid) {
     if (!canvas)
         return false;
-    {
-        // The path and the linked-lanes bracket take the view's scale.
-        const helix::ui::PathViewScale& scale = refresh_view_scale(canvas);
-        ui_filament_path_canvas_set_view_scale(canvas, scale);
-        lv_obj_t* column = view_column(canvas);
-        lv_obj_t* bracket = column ? lv_obj_find_by_name(column, "endless_arrows") : nullptr;
-        if (bracket && scale.bracket_h > 0 && lv_obj_get_height(bracket) != scale.bracket_h) {
-            // DECLARATIVE_OK: measured layout; the bracket's height is a share of the column
-            lv_obj_set_height(bracket, scale.bracket_h);
-        }
-    }
+    // The path takes the view's scale.
+    ui_filament_path_canvas_set_view_scale(canvas, refresh_view_scale(canvas));
     int32_t offset = INT32_MIN;
     // How far above the lowest spool's flanges each loose lane leaves its own: a back row's.
     int32_t loose_rise[kAmsDetailMaxSlots] = {};

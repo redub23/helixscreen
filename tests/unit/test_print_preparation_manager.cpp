@@ -41,9 +41,14 @@
 #include "print_start_checks.h"
 #include "print_start_collector.h"
 #include "print_start_phase_label.h"
+#include "printer_composite_visibility_state.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
+#include "printer_plugin_status_state.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
+#include "printer_temperature_state.h"
 #include "storage_report.h"
 
 #include <spdlog/sinks/null_sink.h>
@@ -3618,9 +3623,8 @@ TEST_CASE_METHOD(HelixTestFixture,
     const bool forgex = GENERATE(true, false);
     const std::string route = GENERATE(std::string("remap"), std::string("modify"));
     CAPTURE(forgex, route);
-    REQUIRE(state.profile_state().set_printer_type(forgex ? "FlashForge Adventurer 5M (ForgeX)"
-                                                          : "FlashForge Adventurer 5M",
-                                                   true, false, false));
+    REQUIRE(state.profile_state().set_printer_type(
+        forgex ? "FlashForge Adventurer 5M (ForgeX)" : "FlashForge Adventurer 5M", true, false));
     const std::string root = forgex ? "helix_staging/modified_" : ".helix_temp/modified_";
     if (route == "remap") {
         manager.modify_and_print_with_remap(kRemapFixture, {{1, 2}}, nullptr);

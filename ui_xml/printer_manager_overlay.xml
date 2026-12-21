@@ -151,7 +151,7 @@
           <setting_group_header title="SOFTWARE" event_bubble="true"/>
           <!-- The firmware row names the Klipper fork the printer runs. -->
           <setting_info_row name="pm_row_klipper"
-                            label="Klipper" icon="toy_brick_outline" bind_label="klipper_firmware_name"
+                            label="Klipper" label_tag="" icon="toy_brick_outline" bind_label="klipper_firmware_name"
                             event_bubble="true" bind_value="klipper_version"/>
           <setting_info_row name="pm_row_moonraker"
                             label="Moonraker" icon="toy_brick_outline" event_bubble="true"
@@ -332,7 +332,7 @@
               <bind_flag_if_eq subject="printer_has_spoolman" flag="hidden" ref_value="0"/>
             </capability_chip>
             <capability_chip name="pm_chip_timelapse" icon="camera_timer" text="pm_chip_text_timelapse">
-              <bind_flag_if_eq subject="printer_has_timelapse" flag="hidden" ref_value="0"/>
+              <bind_flag_if_eq subject="timelapse_recorder" flag="hidden" ref_value="0"/>
             </capability_chip>
             <capability_chip name="pm_chip_helix_macros" icon="code_braces" text="pm_chip_text_helix_macros">
               <bind_flag_if cond="helix_macros_status lt 1" flag="hidden"/>

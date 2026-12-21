@@ -14,6 +14,7 @@
 #include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "helix-xml/src/xml/lv_xml.h"
+#include "printer_fan_state.h"
 #include "printer_state.h"
 
 #include <array>
@@ -80,6 +81,34 @@ TEST_CASE_METHOD(LVGLUITestFixture, "fan settings rows show each fan's speed", "
     CHECK(ScopedImageMissCounter::count() == 0);
 
     fans.update_fan_speed("fan", 0.0);
+    StaticPanelRegistry::instance().destroy_all();
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+}
+
+// A section with no fans is hidden; the one with fans shows.
+TEST_CASE_METHOD(LVGLUITestFixture, "fan settings: a section with no fans is hidden",
+                 "[fans][settings]") {
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
+    for (auto& p : panels) {
+        p = lv_obj_create(lv_screen_active());
+    }
+    NavigationManager::instance().set_panels(panels.data());
+
+    get_printer_state().fan_state().init_fans({"fan"});
+
+    auto& overlay = helix::settings::get_fan_settings_overlay();
+    REQUIRE(overlay.show(lv_screen_active()));
+    helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+
+    lv_obj_t* controllable = lv_obj_find_by_name(lv_screen_active(), "controllable_section");
+    lv_obj_t* automatic = lv_obj_find_by_name(lv_screen_active(), "auto_section");
+    REQUIRE(controllable != nullptr);
+    REQUIRE(automatic != nullptr);
+    CHECK_FALSE(lv_obj_is_hidden(controllable));
+    CHECK(lv_obj_is_hidden(automatic));
+
     StaticPanelRegistry::instance().destroy_all();
     helix::ui::UpdateQueue::instance().drain();
     process_lvgl(20);

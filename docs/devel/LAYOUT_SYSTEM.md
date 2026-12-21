@@ -72,13 +72,15 @@ When HelixScreen starts up, it detects your screen's aspect ratio and picks a la
 | `standard` | Normal landscape (4:3 to 16:9) | 800x480, 1024x600, 1280x720 |
 | `ultrawide` | Very wide (ratio > 2.5:1) | 1920x480, 1920x400 |
 | `portrait` | Tall/narrow (ratio < 0.8:1) | 480x800, 600x1024 |
-| `micro` | Very small landscape (max dimension ≤ 480 and min dimension ≤ 272) | 480x272 |
+| `micro` | Very small landscape (max dimension ≤ 480 and min dimension ≤ 272) | 480x272, 320x240 |
 | `micro_portrait` | Very small portrait (max dimension ≤ 480 and min dimension ≤ 272) | 272x480 |
 | `tiny` | Small landscape (max dimension ≤ 480, min dimension > 272) | 480x320, 480x400 |
 | `tiny_portrait` | Small portrait (max dimension ≤ 480, min dimension > 272) | 320x480, 400x480 |
 
 You can also force a layout manually:
-- **CLI flag:** `--layout ultrawide`
+- **CLI flag:** `--layout ultrawide`. Valid values are `auto`, `standard`, `ultrawide`,
+  `portrait`, `micro`, `micro-portrait`, `tiny` and `tiny-portrait`; the command line
+  spells the portrait classes with a hyphen, the config file with an underscore.
 - **Config file:** Set `display.layout` to `"ultrawide"` in `settings.json`
 
 The layout class reaches XML as the `ui_is_portrait` and `ui_is_ultrawide` subjects, and
@@ -564,7 +566,6 @@ The table has two kinds of entry in `anchors`.
 
 ```json
 { "id": "print_status",
-  "config": { "layout_style": "detailed" },
   "placements": {
     "medium": { "col": 0, "row": 2, "colspan": 8, "rowspan": 4 }
   } }
@@ -662,8 +663,8 @@ in that table's `disabled` map, unless a candidate list names it (the resolver s
 losers off itself). The guard is the "no shipped table mixes authored and inherited
 placements" case in `test_default_layout.cpp`.
 
-**`config` on an anchor** seeds that widget's per-instance settings, so a layout can ship
-`print_status` in its Detailed style without a C++ branch. Anchor-level config is merged
+**`config` on an anchor** seeds that widget's per-instance settings, so a layout can ship a
+widget preconfigured without a C++ branch. Anchor-level config is merged
 *under* placement-level config.
 
 **No default places `toolhead`, `host_health` or `exclude_map`.** They stay in the catalog.
@@ -680,14 +681,29 @@ the fallback warning above for why leaving one out is dangerous rather than mere
 `variants.ultrawide` authors `tiny`, `small`, `medium` (1920x480 on a 30x8 grid) and
 `xlarge` (2560x720 on 34x10);
 `micro` inherits `tiny`. A table that authors nothing for the resolved tier, even through
-its fallback chain, resolves as a whole at the nearest tier it does author whose every
-placement fits the measured grid (the smaller tier on a tie). Only when no authored tier fits does the caller fall back to
-`build_default_grid`'s hardcoded printer image, print status and tips. The xxlarge landscape table is authored on the 12x7-cell grid
-(portrait xxlarge is 14 tracks wide). Four grids carry grid-qualified tables of their own:
-the 320x240 micro panel (`micro@8x6`), the two ultratall portrait strips, 320x1480
-(`tiny@8x34`) and 440x1920 (`small@10x44`), and the 1080x2400 portrait panel
-(`xxlarge@14x32`), whose eight rows past the 14x24 table hold a taller temperature graph and
-a declared empty block.
+its fallback chain, or whose tier does not fit the measured grid, resolves as a whole at the
+nearest tier it does author that fits (the smaller tier on a tie). A tier fits when every fixed
+anchor it places stays on the grid and every slot has an alternative that does, leaving out
+the anchors that tier disables: a 14x12 grid with no table of its own cannot hold xlarge's
+16 columns and resolves at medium. A tier that fits nowhere
+resolves at its own placements when it has any; only when the table authors none that fit does
+the caller fall back to `build_default_grid`'s hardcoded printer image, print status and tips. The xxlarge landscape table is authored on the 12x7-cell grid
+(portrait xxlarge is 14 tracks wide). Grids that carry grid-qualified tables of their own:
+
+- the 320x240 micro panel (`micro@8x6`)
+- the two ultratall portrait strips, 320x1480 (`tiny@8x34`) and 440x1920 (`small@10x44`)
+- the 1080x2400 portrait panel (`xxlarge@14x32`), whose eight rows past the 14x24 table hold a
+  taller temperature graph and a declared empty block
+- the landscape iPhone and iPad grids: `tiny@14x10` (iPhone SE), `medium@14x8` (iPhone 16
+  class), `xlarge@14x10` (iPad mini), `xlarge@14x12` (iPad and iPad Air 11) and `xxlarge@16x14`
+  (iPad Pro 13). Each widens the printer image to 6 columns (8 on the iPad Pro) with the
+  temperature tiles, fans and notifications along the top beside it, and gives the temperature
+  graph the right-hand column.
+- the 16x10 grid (`large@16x10` and `xlarge@16x10`): 1024x600 and 1280x720 panels and the
+  iPhone Plus and Pro Max in landscape. A 6x6 printer image with one readout band beside it,
+  the print status filling the rest of the image's height, and under the image the bed mesh
+  and a tall fan stack beside a full-width temperature graph. A tool changer's strip takes the
+  temperature tiles' place in the band. Tips are off.
 
 What every table shares: notifications in the top-right corner; temperatures, fans and the
 spool slot (the AMS tile, or a pair of `ENV_FIL` readouts) beside the printer image;
@@ -703,27 +719,37 @@ If no tier in the chain matches, the anchor is dropped and that widget is auto-p
 
 #### A default stays live until the user edits it
 
-The layout stores a `default` block beside its pages, inside the `serialize_pages()` payload,
-so a parked per-grid copy carries its own:
+Each page that came from the default table or a template stores a `default` record inside
+the page, in the `serialize_pages()` payload, so a parked per-grid copy carries its own:
 
 ```json
-"default": { "signature": "<tier>|<cols>|<rows>|<variant chain>|<preset>|<subject>=<value>,...|table=<version>", "hash": "<arrangement hash>" }
+"pages": [ { "id": "main", "widgets": [ ... ],
+             "default": { "template": "glance",
+                          "signature": "<tier>|<cols>|<rows>|<variant chain>|<preset>|<subject>=<value>,...|table=<version>|template=glance@1",
+                          "hash": "<arrangement hash>" } } ]
 ```
 
+- `template` names the layout template the page follows; it is absent for Balanced, the
+  default table itself.
 - `signature` is what the resolver consulted: tier, grid, variant chain, preset, every
-  consulted subject's value, sorted, and the table's `version` when it has one.
-- `hash` is `helix::layout::arrangement_hash()` of the pages: per page, the id, column, row and
-  spans of each enabled, positioned entry, plus the page count. Per-widget `config` is not in
-  it, so choosing an LED strip or a print_status style does not make a layout the user's.
-- **Unedited** means the stored pages still hash to `default.hash`
-  (`PanelWidgetConfig::is_unedited_default()`). No write path needs to know about this: Edit
-  Mode, the catalog, `ctl home`, plugin RPCs, page add and remove and an older build that keeps
-  unknown keys all change the arrangement, and any of them makes the layout the user's.
+  consulted subject's value, sorted, the table's `version` when it has one, and
+  `template=<name>@<version>` when a template applies.
+- `hash` is `helix::layout::arrangement_hash()` of that page alone: the id, column, row and
+  spans of each enabled, positioned entry. Per-widget `config` is not in it, so choosing an LED
+  strip or a print_status style does not make a page the user's.
+- **Unedited** means the page still hashes to its record's `hash`
+  (`PanelWidgetConfig::page_is_unedited()`); a page with no record is the user's.
+  `is_unedited_default()` is every page unedited. No write path needs to know about this: Edit
+  Mode, the catalog, `ctl home`, plugin RPCs and an older build that keeps unknown keys all
+  change the arrangement, and any of them makes that page the user's. Adding or removing a
+  page leaves the other pages' records alone.
+- A layout saved with one panel-level `default` block moves it onto page 0 when that block's
+  hash still matches the whole layout; otherwise the layout loads as the user's.
 - **When it re-resolves:** at the top of `PanelWidgetManager::populate_widgets`
   (`refresh_live_default`), before enabled ids are collected and before the "Widget list
   unchanged" early return. Only while the printer is connected and Klippy is READY (a teardown
   or retarget zeroes subjects such as `ams_slot_count` and must not reshuffle the panel), only
-  for an unedited default, only when the signature differs, and not while home Edit Mode is open
+  for an unedited page, only when its signature differs, and not while home Edit Mode is open
   (`PanelWidgetConfig::set_edit_session_open`). The signature is compared before any entries
   are built. A changed signature saves once; an unchanged one writes nothing.
 - **Offline** (not CONNECTED): a pending block, or an unedited default whose grid changed, is
@@ -740,8 +766,39 @@ so a parked per-grid copy carries its own:
   unedited default that a grid change restores is re-resolved before it is shown.
 - A re-resolve carries each surviving widget's `config` across, merged over the table's
   `config` for the new placement, so a key the widget never set keeps the table's value.
-- Reset to defaults (`reset_to_defaults()`) stamps a pending block, which the next measured
+- Reset to defaults (`reset_to_defaults()`) stamps page 0 pending, which the next measured
   populate resolves. Crash-loop safe mode shows defaults and writes nothing.
+
+#### Layout templates
+
+A page can follow one of three arrangements: **Balanced** is the default table, **Glance**
+(a tall Print Status, the printer picture, temperatures, alerts and filament) and **Pro** (graph,
+mesh, fans, macros, console, z-offset) are overlays on it in
+`assets/config/layout_templates/<name>.json`. A template sets the arrangement only.
+
+- Each overlay is generated by `scripts/gen_layout_templates.py` from hand-written per-grid
+  layouts and carries `"whole": true`: its anchors, `disabled`, `gaps` and variants replace the
+  table's outright, and only `candidate_lists` merge, so the table's grid-qualified keys never
+  leak into a template. Edit the script, never the JSON; `tests/python/test_gen_layout_templates.py`
+  fails a stale file.
+- `build_default_grid()` applies the vendor preset overlay, then the template, then resolves
+  as usual, so templates adapt to hardware through the same slots.
+- **Pro is offered from medium (800x480) up** (`PanelWidgetConfig::template_offered()`). Below
+  that a Pro page resolves as Balanced, and the shipped-table test holds every template at or
+  below Balanced's tile count on micro, tiny and small screens. Glance places no filler
+  widgets; Pro is exempt from that rule.
+- A template file loads through the per-name table cache that `release_cached_tables()` drops,
+  so it is parsed only while a page resolves. The K-Touch builds with
+  `HELIX_HAS_LAYOUT_TEMPLATES=0`: no template loads or applies, `template_available()` is
+  false for all but Balanced, and the picker compiles out, so it shows Balanced only.
+- `apply_template(page, name, cols, rows)` replaces one page and stamps its record;
+  `add_page_from_template()` appends one; `template_preview()` returns the tiles a template
+  would place without changing anything. Page 0 holds the registry's full list and takes the
+  template as Reset would; any other page takes only the placed tiles, as copies where a
+  `multi_instance` widget already sits elsewhere.
+- In the UI, home Edit Mode's Layout button and the add-page + open the picker
+  (`home_layout_picker_modal.xml`): a card per template, each with a map of its tiles on the
+  current grid. Replacing a page the user arranged asks first.
 
 #### Preset overlays
 
@@ -780,7 +837,9 @@ switches off printer_image and fan_stack so print_status can be two cells tall (
 no room for its progress ring) under a top row of nozzle, bed, one `ENV_FIL` readout and
 notifications in the corner; 480x272 keeps both. Every entry with a bare key for the tier
 needs a grid-qualified placement or a place in that list, or it inherits the bare key's
-coordinates off the smaller grid. The "every measured grid is covered or declared empty" case
+coordinates off the smaller grid. A slot has no place in `disabled`: a grid with no room for
+one gives it a `null` placement (`"xlarge@14x10": null`), which leaves it off that grid and
+stops the bare key's region applying there. The "every measured grid is covered or declared empty" case
 in `test_default_layout.cpp` resolves each measured grid with every gate open, every gate
 open but no AMS, every gate open but no tool changer, and every gate closed. With gates open
 the empty tracks must be exactly the grid's declared `gaps`; with no tool changer or gates
@@ -1217,8 +1276,6 @@ The px tokens a component's `<styles>` use are fixed when it registers. On a run
 }
 ```
 
-Valid values: `"auto"` (default), `"standard"`, `"ultrawide"`, `"portrait"`, `"micro"`,
-`"micro_portrait"`, `"tiny"`, `"tiny_portrait"`.
 
 CLI flag `--layout <name>` overrides the config file.
 
@@ -1227,9 +1284,9 @@ CLI flag `--layout <name>` overrides the config file.
 ```
 ratio = width / height
 
-if (max dimension ≤ 480 and min dimension ≤ 272)
+if (larger dimension <= 480 and smaller dimension <= 272)
     → micro (landscape) or micro_portrait (portrait)
-else if (max dimension ≤ 480)
+else if (larger dimension <= 480)
     → tiny (landscape) or tiny_portrait (portrait)
 else if (ratio > 2.5)
     → ultrawide
@@ -1247,5 +1304,5 @@ else
 | Detection | Auto with override | Users shouldn't need to configure, but can |
 | One file per panel | Branch in place on the layout subjects | Two copies of a panel drift unless someone keeps them in step by hand |
 | globals.xml | Never overridden; new responsive tokens still go there | Design tokens are universal across all layouts, and discovery only reads the top level of `ui_xml/` |
-| Runtime layout switching | Rebuilds the views | A resize that changes the layout type, a token or the scale calls `NavigationManager::rebuild_for_layout_change()` |
+| Runtime layout switching | Rebuilds the views | A resize that changes the layout type, a token or the scale calls `NavigationManager::rebuild_for_layout_change()`; a portrait/landscape crossing also rebuilds the open overlays in place (UI_CONTRIBUTOR_GUIDE.md, "Built widgets keep their tokens") |
 | Runtime breakpoint/token refresh | Supported on resize | `theme_manager_refresh_layout_constants()` re-registers tokens and moves the `ui_breakpoint` subject; driven by the resize callback in `src/application/application_display.cpp` (desktop SDL, Android fold/unfold). On-device rotation is fixed at startup, so nothing fires there |

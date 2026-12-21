@@ -19,9 +19,7 @@
 
 namespace helix::calibration {
 
-// ============================================================================
 // Constructors / Destructor
-// ============================================================================
 
 BeltTensionCalibrator::BeltTensionCalibrator() : api_(nullptr) {
     spdlog::debug("[BeltTension] Created without API (test mode)");
@@ -35,9 +33,7 @@ BeltTensionCalibrator::~BeltTensionCalibrator() {
     cancel();
 }
 
-// ============================================================================
 // Path names
-// ============================================================================
 
 const char* BeltTensionCalibrator::axis_param(BeltPath p) {
     return p == BeltPath::PATH_A ? "1,-1" : "1,1";
@@ -47,9 +43,7 @@ const char* BeltTensionCalibrator::output_name(BeltPath p) {
     return p == BeltPath::PATH_A ? "helix_belt_a" : "helix_belt_b";
 }
 
-// ============================================================================
 // detect_hardware() — thin wrapper around API
-// ============================================================================
 
 void BeltTensionCalibrator::detect_hardware(BeltHardwareDetectCallback on_complete,
                                             BeltErrorCallback on_error) {
@@ -80,9 +74,19 @@ void BeltTensionCalibrator::detect_hardware(BeltHardwareDetectCallback on_comple
                         }));
 }
 
-// ============================================================================
+namespace {
+
+/// Ends one counted motion when its answer's handler returns, after the state it stores.
+struct MotionEnd {
+    std::function<void()> end;
+    ~MotionEnd() {
+        end();
+    }
+};
+
+} // namespace
+
 // measure_path() — home, then sweep one belt diagonal
-// ============================================================================
 
 void BeltTensionCalibrator::measure_path(
     BeltPath path, std::function<void(int percent, float freq_hz)> on_progress,
@@ -101,6 +105,10 @@ void BeltTensionCalibrator::measure_path(
     const uint32_t generation = ++run_generation_;
 
     state_.store(State::HOMING);
+    // One counted motion spans the homing and the sweep: it ends when the printer answers the
+    // TEST_RESONANCES request, or earlier when homing fails or the run was cancelled before
+    // the sweep was sent.
+    motion_begin();
     spdlog::info("[BeltTension] Measuring belt path {}", output_name(path));
 
     ensure_homed_then(
@@ -108,6 +116,7 @@ void BeltTensionCalibrator::measure_path(
         [this, generation, path, window, on_progress, on_complete, on_error]() {
             if (generation != run_generation_) {
                 spdlog::debug("[BeltTension] Cancelled while homing; not starting the sweep");
+                motion_end();
                 return;
             }
             state_.store(State::MEASURING);
@@ -137,9 +146,12 @@ void BeltTensionCalibrator::measure_path(
                                     if (on_error)
                                         on_error(err.message);
                                 }),
-                window);
+                window, lifetime_.bg_cb("BeltTensionCalibrator::sweep_answered", [this]() {
+                    motion_end();
+                }));
         },
         [this, generation, on_error](const MoonrakerError& err) {
+            const MotionEnd end{[this]() { motion_end(); }};
             if (generation != run_generation_)
                 return;
             state_.store(State::ERROR);
@@ -149,21 +161,7 @@ void BeltTensionCalibrator::measure_path(
         });
 }
 
-// ============================================================================
 // settle() - home, then run the settling laps
-// ============================================================================
-
-namespace {
-
-/// Ends one counted motion when its answer's handler returns, after the state it stores.
-struct MotionEnd {
-    std::function<void()> end;
-    ~MotionEnd() {
-        end();
-    }
-};
-
-} // namespace
 
 void BeltTensionCalibrator::motion_begin() {
     motion_in_flight_.fetch_add(1);
@@ -202,8 +200,11 @@ void BeltTensionCalibrator::settle(const BeltSettleInputs& inputs, std::function
 
     state_.store(State::HOMING);
     motion_begin(); // ends with the laps' answer, or the homing's when nothing follows it
-    spdlog::info("[BeltTension] Settling belts: {} laps at {:.0f} mm/s, about {:.0f} s",
-                 std::max(1, inputs.laps), plan.speed_mm_s, plan.seconds);
+    spdlog::info("[BeltTension] Settling belts: {} laps at {:.0f} mm/s, about {:.0f} s, over "
+                 "X[{:.1f},{:.1f}] Y[{:.1f},{:.1f}] (front clearance {:.0f} mm, plate {})",
+                 std::max(1, inputs.laps), plan.speed_mm_s, plan.seconds, plan.lap_area.x_min,
+                 plan.lap_area.x_max, plan.lap_area.y_min, plan.lap_area.y_max,
+                 inputs.front_clearance_mm, inputs.plate ? "known" : "unknown");
 
     ensure_homed_then(
         api_, lifetime_,
@@ -249,9 +250,7 @@ void BeltTensionCalibrator::settle(const BeltSettleInputs& inputs, std::function
         });
 }
 
-// ============================================================================
 // buzz_path() - identify a path's motor
-// ============================================================================
 
 void BeltTensionCalibrator::buzz_path(BeltPath path, std::function<void()> on_done,
                                       BeltErrorCallback on_error) {
@@ -294,9 +293,7 @@ void BeltTensionCalibrator::buzz_path(BeltPath path, std::function<void()> on_do
                         /*caller_surfaces_errors=*/true);
 }
 
-// ============================================================================
 // cancel() / emergency_abort() / reset()
-// ============================================================================
 
 void BeltTensionCalibrator::cancel() {
     spdlog::info("[BeltTension] Cancelling (was state={})", static_cast<int>(state_.load()));

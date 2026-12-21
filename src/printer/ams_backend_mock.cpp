@@ -400,12 +400,46 @@ AmsError AmsBackendMock::start() {
                     entry->info.color_name = lane.color_name;
                     entry->info.color_rgb = lane.rgb;
                     entry->info.multi_color_hexes = lane.multi;
-                    entry->info.spoolman_id = 0;
+                    set_spool_link(entry->info, LinkedSpool{});
                     entry->info.spool_name.clear();
                 }
             }
             emit_event(kEventSlotChanged);
             spdlog::info("[AMS Mock] Applied initial state scenario: finishes");
+        } else if (scenario == "multicolor") {
+            // Lane 1 holds a three-color coaxial spool, lane 2 a three-color gradient and lane 3
+            // a two-color coaxial one, each in its tube and on its spool.
+            struct MultiLane {
+                const char* color_name;
+                uint32_t rgb;
+                const char* multi;
+                const char* mode;
+            };
+            static constexpr MultiLane kLanes[] = {
+                {"Green Purple Red", 0x129153, "#129153,#6C2DA2,#C83D30", "coaxial"},
+                {"Green Purple Red", 0x129153, "#129153,#6C2DA2,#C83D30", "gradient"},
+                {"Red Blue", 0xE53935, "#E53935,#1E88E5", "coaxial"},
+            };
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (int i = 0; i < slots_.slot_count(); ++i) {
+                    auto* entry = slots_.get_mut(i);
+                    if (!entry) {
+                        continue;
+                    }
+                    const MultiLane& lane = kLanes[static_cast<size_t>(i) % std::size(kLanes)];
+                    entry->info.material = "PLA";
+                    entry->info.product_name = "PLA Multi-Color";
+                    entry->info.color_name = lane.color_name;
+                    entry->info.color_rgb = lane.rgb;
+                    entry->info.multi_color_hexes = lane.multi;
+                    entry->info.color_mode = lane.mode;
+                    set_spool_link(entry->info, LinkedSpool{});
+                    entry->info.spool_name.clear();
+                }
+            }
+            emit_event(kEventSlotChanged);
+            spdlog::info("[AMS Mock] Applied initial state scenario: multicolor");
         } else if (scenario == "translucent") {
             // The loaded lane holds a translucent red and the next a clear
             // filament, so every surface that paints a spool shows the
@@ -431,7 +465,7 @@ AmsError AmsBackendMock::start() {
                     entry->info.color_rgb = lane.rgb;
                     entry->info.multi_color_hexes.clear();
                     entry->info.translucent = true;
-                    entry->info.spoolman_id = 0;
+                    set_spool_link(entry->info, LinkedSpool{});
                     entry->info.spool_name.clear();
                 }
             }
@@ -1507,7 +1541,7 @@ void AmsBackendMock::force_slot_cleared(int slot_index) {
         entry->info.spool_name.clear();
         entry->info.color_name.clear();
         entry->info.color_rgb = 0;
-        entry->info.spoolman_id = 0;
+        set_spool_link(entry->info, LinkedSpool{});
         entry->info.total_weight_g = 0.0f;
         entry->info.remaining_weight_g = -1.0f;
     }
@@ -1524,6 +1558,15 @@ void AmsBackendMock::force_slot_remaining(int slot_index, float remaining_m) {
         entry->info.remaining_length_m = remaining_m;
         spdlog::debug("[AmsBackendMock] Forced slot {} remaining length to {}", slot_index,
                       remaining_m);
+    }
+}
+
+void AmsBackendMock::force_slot_scan(int slot_index, uint32_t rgb, float td) {
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (auto* entry = slots_.get_mut(slot_index)) {
+        entry->info.scanned_color_rgb = rgb;
+        entry->info.scanned_td = td;
     }
 }
 
@@ -1617,9 +1660,7 @@ void AmsBackendMock::set_toolchange_progress(int current, int total) {
     spdlog::debug("[AmsBackendMock] Toolchange progress set to {}/{}", current, total);
 }
 
-// ============================================================================
 // Environment sensor simulation
-// ============================================================================
 
 void AmsBackendMock::set_environment_mode(const std::string& mode) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2101,9 +2142,7 @@ AmsError AmsBackendMock::stop_drying(int unit) {
     return AmsError{AmsResult::SUCCESS};
 }
 
-// ============================================================================
 // Realistic mode implementation
-// ============================================================================
 
 void AmsBackendMock::set_realistic_mode(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2511,9 +2550,7 @@ void AmsBackendMock::schedule_completion(AmsAction action, const std::string& co
         });
 }
 
-// ============================================================================
 // Endless spool implementation
-// ============================================================================
 
 helix::printer::EndlessSpoolCapabilities AmsBackendMock::get_endless_spool_capabilities() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2548,9 +2585,7 @@ AmsError AmsBackendMock::apply_endless_spool_backup(int slot_index, int backup_s
     return AmsErrorHelper::success();
 }
 
-// ============================================================================
 // Tool mapping implementation
-// ============================================================================
 
 AmsBackendMock::RemapStrategy AmsBackendMock::get_remap_strategy() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2592,13 +2627,9 @@ std::vector<int> AmsBackendMock::get_tool_mapping() const {
     return slots_.build_system_info().tool_to_slot_map;
 }
 
-// ============================================================================
 // Factory method implementations (in ams_backend.cpp, but included here for mock)
-// ============================================================================
 
-// ============================================================================
 // Device actions implementation
-// ============================================================================
 
 std::vector<helix::printer::DeviceSection> AmsBackendMock::get_device_sections() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2735,9 +2766,7 @@ void AmsBackendMock::set_initial_state_scenario(const std::string& scenario) {
     spdlog::debug("[AMS Mock] Initial state scenario set to '{}'", scenario);
 }
 
-// ============================================================================
 // Factory method implementations (in ams_backend.cpp, but included here for mock)
-// ============================================================================
 
 std::unique_ptr<AmsBackend> AmsBackend::create_mock(int slot_count) {
     return std::make_unique<AmsBackendMock>(slot_count);

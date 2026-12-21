@@ -36,13 +36,19 @@
  * against recorders that log their order and snapshot what had been arranged by then.
  */
 
+#include "ams_state.h"
 #include "app_globals.h"
 #include "application_test_fixture.h"
 #include "config.h"
 #include "core/update_queue.h"
+#include "moonraker_api_mock.h"
+#include "moonraker_client_mock.h"
 #include "printer_cache_registry.h"
+#include "spool_save_queue.h"
 #include "test_helpers/application_test_access.h"
 #include "test_helpers/config_test_access.h"
+#include "test_helpers/printer_cache_registry_test_access.h"
+#include "test_helpers/toast_log.h"
 #include "test_helpers/update_queue_test_access.h"
 
 #include <algorithm>
@@ -79,10 +85,6 @@ class PrinterSwitchFixture : public ApplicationTestFixture {
         helix::ConfigTestAccess::data(*cfg_) = data;
         helix::ConfigTestAccess::active_printer_id(*cfg_) = "alpha";
         helix::ConfigTestAccess::read_only_mode(*cfg_) = false;
-
-        // The restart paths fire the real registry. Registrations other tests left behind
-        // can capture objects that no longer exist, so start from an empty one.
-        helix::PrinterCacheRegistry::instance().clear();
 
         // Count per-printer cache invalidations without caring who triggers them.
         helix::PrinterCacheRegistry::instance().register_invalidator(
@@ -152,6 +154,9 @@ class PrinterSwitchFixture : public ApplicationTestFixture {
         ApplicationTestAccess::set_restart_hooks(app_, std::move(hooks));
     }
 
+    // The restart paths fire the real registry, so it starts empty: registrations
+    // other tests left behind can capture objects that no longer exist.
+    helix::ScopedPrinterCacheRegistry scoped_registry_;
     helix::Config* cfg_ = nullptr;
     Application app_;
     int invalidations_ = 0;
@@ -167,9 +172,7 @@ class PrinterSwitchFixture : public ApplicationTestFixture {
 
 } // namespace
 
-// ============================================================================
 // switch_printer() — re-entrancy latch
-// ============================================================================
 
 TEST_CASE_METHOD(PrinterSwitchFixture,
                  "PrinterSession::switch_printer is ignored while a soft restart is running",
@@ -192,9 +195,7 @@ TEST_CASE_METHOD(PrinterSwitchFixture,
     CHECK(ApplicationTestAccess::soft_restart_in_progress(app_));
 }
 
-// ============================================================================
 // switch_printer() — unknown printer id
-// ============================================================================
 
 TEST_CASE_METHOD(PrinterSwitchFixture,
                  "PrinterSession::switch_printer rejects an unknown printer without mutating state",
@@ -223,9 +224,7 @@ TEST_CASE_METHOD(PrinterSwitchFixture,
     CHECK_FALSE(ApplicationTestAccess::soft_restart_in_progress(app_));
 }
 
-// ============================================================================
 // cancel_add_printer_wizard() — recovery surgery
-// ============================================================================
 
 TEST_CASE_METHOD(
     PrinterSwitchFixture,
@@ -307,9 +306,7 @@ TEST_CASE_METHOD(
     CHECK(invalidations_ == 0);
 }
 
-// ============================================================================
 // Discovery session state across a printer scope
-// ============================================================================
 
 TEST_CASE_METHOD(PrinterSwitchFixture,
                  "Application: a new printer scope's first discovery counts as a hardware change "
@@ -331,9 +328,7 @@ TEST_CASE_METHOD(PrinterSwitchFixture,
     CHECK_FALSE(ApplicationTestAccess::hardware_setup_prompt_shown(app_));
 }
 
-// ============================================================================
 // Success paths: the order the soft restart runs its steps in
-// ============================================================================
 
 TEST_CASE_METHOD(
     PrinterSwitchFixture,
@@ -351,6 +346,44 @@ TEST_CASE_METHOD(
     CHECK(latch_in_teardown_);
     CHECK(latch_in_rebuild_);
     CHECK_FALSE(ApplicationTestAccess::soft_restart_in_progress(app_));
+}
+
+TEST_CASE_METHOD(PrinterSwitchFixture,
+                 "a spool change still being saved at a printer switch is given up before the "
+                 "teardown and reported after the rebuild",
+                 "[application][switch_printer][live_save]") {
+    MoonrakerClientMock client;
+    MoonrakerAPIMock api(client, get_printer_state());
+    const helix::test::ToastLog toasts;
+    auto& queue = helix::ui::SpoolSaveQueue::instance();
+
+    helix::ui::SpoolChange change;
+    change.lane_label = "Gate 1";
+    change.backend_generation = helix::AmsState::instance().backend_generation();
+    change.api = &api;
+    change.seen.spoolman_id = change.base.spoolman_id = change.wanted.spoolman_id = 7;
+    change.read_target = [seen = change.seen] { return seen; };
+    change.details_patch["location"] = "Shelf B";
+    client.defer_next("server.spoolman.proxy");
+    queue.submit(change);
+    REQUIRE(queue.busy(change.slot_index));
+
+    bool busy_at_teardown = true;
+    size_t toasts_at_rebuild = 99;
+    helix::PrinterSession::Restart hooks;
+    hooks.teardown = [&] { busy_at_teardown = queue.busy(change.slot_index); };
+    hooks.rebuild = [&] {
+        toasts_at_rebuild = toasts.shown.size();
+        return true;
+    };
+    hooks.land_home = [] {};
+    ApplicationTestAccess::set_restart_hooks(app_, std::move(hooks));
+    ApplicationTestAccess::switch_printer(app_, "beta");
+
+    CHECK_FALSE(busy_at_teardown);
+    CHECK(toasts_at_rebuild == 0);
+    REQUIRE(toasts.shown.size() == 1);
+    CHECK(toasts.shown[0].message == "Gate 1: Not saved: the printer changed.");
 }
 
 TEST_CASE_METHOD(PrinterSwitchFixture,

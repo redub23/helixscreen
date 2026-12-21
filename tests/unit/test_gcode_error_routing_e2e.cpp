@@ -37,6 +37,7 @@
 #include "lvgl/lvgl.h"
 #include "moonraker_api.h"    // concrete MoonrakerAPI for upcast to its interface
 #include "moonraker_client.h" // concrete MoonrakerClient for upcast to its interface
+#include "printer_print_state.h"
 #include "printer_state.h"
 #include "recovery_modal_presenter.h"
 
@@ -170,7 +171,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     process_lvgl(20);
 }
 
-// ---------------------------------------------------------------------------
 // MODAL_WITH_RECOVER path: AFC jam → real recovery modal actually SHOWN.
 //
 // Unlike the generic PresentAs::MODAL arm above (which terminates in the
@@ -268,7 +268,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     process_lvgl(20);
 }
 
-// ---------------------------------------------------------------------------
 // MODAL_WITH_RECOVER path: Happy Hare runout → real recovery modal actually SHOWN.
 //
 // Mirrors the AFC routing-e2e case above. Confirms that an HH-classified `!!`

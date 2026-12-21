@@ -13,6 +13,9 @@
  * @threading Main thread only
  */
 
+#include "ui_key_nav.h"
+#include "ui_tap_audit.h"
+
 #include "config.h"
 #include "display_manager.h"
 #include "display_settings_manager.h"
@@ -158,9 +161,14 @@ void DisplayManager::sleep_aware_read_cb(lv_indev_t* indev, lv_indev_data_t* dat
     if (was_swallowing && !dm->m_wake_latch.swallowing()) {
         spdlog::info("[DisplayManager] Wake touch released; input resumes");
     }
+    if (!was_swallowing && dm->m_wake_latch.swallowing()) {
+        // A wake touch is still a touch: the key focus ring hides as for any other.
+        helix::ui::KeyNavigator::instance().pointer_input();
+    }
 
     // After the wake handling, so a suppressed press can never cost a wake request.
     dm->m_scroll_guard.filter(data->state, data->point, lv_tick_get());
+    helix::tap_audit::on_pointer_sample(indev, data->state == LV_INDEV_STATE_PRESSED, data->point);
 }
 
 void DisplayManager::install_sleep_aware_input_wrapper() {
@@ -198,5 +206,8 @@ DisplaySleepConfig DisplayManager::read_idle_config(helix::Config& cfg) {
     if (!sleep_config.sleep_backlight_off) {
         spdlog::info("[DisplayManager] Backlight will stay on during sleep (config override)");
     }
+    // The idle tick runs on the live LVGL loop here; helix::select_sleep_fade decides per
+    // board and animation setting whether sleep and wake actually fade.
+    sleep_config.fade_enabled = true;
     return sleep_config;
 }

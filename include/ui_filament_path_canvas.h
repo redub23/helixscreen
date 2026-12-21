@@ -292,6 +292,19 @@ void ui_filament_path_canvas_set_slot_filament(lv_obj_t* obj, int slot_index, in
                                                uint32_t color);
 
 /**
+ * @brief Set how a slot's filament paints inside its tube when it has several colors
+ *
+ * A coaxial or gradient spool shows its colors in the tube (filament_ink.h); one color,
+ * or a solid mode, paints as ever. The slot's segment and base color come from
+ * ui_filament_path_canvas_set_slot_filament().
+ *
+ * @param colors_csv SlotInfo::multi_color_hexes
+ * @param mode SlotInfo::color_mode
+ */
+void ui_filament_path_canvas_set_slot_ink(lv_obj_t* obj, int slot_index, const char* colors_csv,
+                                          const char* mode);
+
+/**
  * @brief Get the per-slot filament path segment currently drawn for a slot
  *
  * Returns the PathSegment enum value (as int) the canvas is rendering for the
@@ -418,6 +431,29 @@ void ui_filament_path_canvas_set_bypass_callback(lv_obj_t* obj, filament_path_by
 typedef void (*filament_path_buffer_cb_t)(void* user_data);
 void ui_filament_path_canvas_set_buffer_callback(lv_obj_t* obj, filament_path_buffer_cb_t cb,
                                                  void* user_data);
+
+#if HELIX_HAS_PATH_SENSORS
+/**
+ * @brief What the path sensors say about one lane, beyond how far its filament reached
+ *
+ * The lane's band for a disabled sensor is drawn faded; the band of a sensor that contradicts
+ * the tracked position is drawn in the warning color with a "!" beside it, which is a tap
+ * target (filament_path_canvas_set_sensor_mark_callback()); a homing move's target band
+ * pulses in the accent color.
+ *
+ * @param slot the lane these marks are for; -1 clears them
+ */
+namespace helix {
+struct PathSensorMarks;
+} // namespace helix
+namespace helix::ui {
+void filament_path_canvas_set_sensor_marks(lv_obj_t* obj, int slot,
+                                           const helix::PathSensorMarks& marks);
+/// Called when the "!" beside a contradicting sensor is tapped.
+void filament_path_canvas_set_sensor_mark_callback(lv_obj_t* obj, filament_path_buffer_cb_t cb,
+                                                   void* user_data);
+} // namespace helix::ui
+#endif // HELIX_HAS_PATH_SENSORS
 
 /**
  * @brief Set the units of this unit's hub that sit on other pages of a paging screen

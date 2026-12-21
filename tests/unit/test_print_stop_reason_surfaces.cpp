@@ -20,9 +20,11 @@
 #include "core/update_queue.h"
 #include "display_wake_request.h"
 #include "moonraker_manager.h"
-#include "pa_tuning.h"
 #include "print_completion.h"
+#include "printer_print_state.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
+#include "tuning_test_print.h"
 
 #include <algorithm>
 #include <lvgl.h>
@@ -256,7 +258,7 @@ struct HeaterOffScope {
     }
     ~HeaterOffScope() {
         set_moonraker_manager(nullptr);
-        state.profile_state().set_printer_type(saved_type, true, false, false);
+        state.profile_state().set_printer_type(saved_type, true, false);
         helix::ui::set_test_toast_hook(nullptr);
         AudioSettingsManager::instance().set_completion_alert_mode(saved_mode);
         test::set_wire_state(state, PrintJobState::STANDBY);
@@ -275,8 +277,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     const bool firmware_owns = GENERATE(false, true);
     CAPTURE(firmware_owns);
     REQUIRE(state().profile_state().set_printer_type(
-        firmware_owns ? "Creality K2 Plus (Jacobean firmware)" : "Creality K2 Plus", true, false,
-        false));
+        firmware_owns ? "Creality K2 Plus (Jacobean firmware)" : "Creality K2 Plus", true, false));
     REQUIRE(state().profile_state().firmware_owns_error_heaters() == firmware_owns);
     test::set_wire_state(state(), PrintJobState::PRINTING);
     UpdateQueue::instance().drain();
@@ -337,11 +338,14 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     UpdateQueue::instance().drain();
 }
 
-TEST_CASE("is_tuner_print names only the PA tuners' towers", "[pa_tuner]") {
-    CHECK(helix::pa::is_tuner_print("PA tower"));
-    CHECK(helix::pa::is_tuner_print("helix_pa_tuning.gcode"));
-    CHECK(helix::pa::is_tuner_print(".helix_temp/modified_helix_pa_tuning.gcode"));
-    CHECK_FALSE(helix::pa::is_tuner_print("benchy.gcode"));
-    CHECK_FALSE(helix::pa::is_tuner_print("PA tower calibration.gcode"));
-    CHECK_FALSE(helix::pa::is_tuner_print(""));
+TEST_CASE("is_tuner_print names only the tuners' own prints", "[pa_tuner][first_layer_coach]") {
+    using helix::tuning::is_tuner_print;
+    CHECK(is_tuner_print("PA tower"));
+    CHECK(is_tuner_print("helix_pa_tuning.gcode"));
+    CHECK(is_tuner_print(".helix_temp/modified_helix_pa_tuning.gcode"));
+    CHECK(is_tuner_print("helix_first_layer_coach.gcode"));
+    CHECK_FALSE(is_tuner_print("benchy.gcode"));
+    CHECK_FALSE(is_tuner_print("PA tower calibration.gcode"));
+    CHECK_FALSE(is_tuner_print("first_layer.gcode"));
+    CHECK_FALSE(is_tuner_print(""));
 }

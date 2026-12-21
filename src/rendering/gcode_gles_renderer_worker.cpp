@@ -1,8 +1,11 @@
 // Copyright (C) 2025-2026 356C LLC
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "core/update_queue.h"
 #include "gcode_gles_renderer_internal.h"
 #include "system/telemetry_manager.h"
+
+#include <cstdlib>
 
 #ifdef ENABLE_GLES_3D
 
@@ -14,6 +17,19 @@ namespace gcode {
 void GCodeGLESRenderer::render(lv_layer_t* layer,
                                const std::shared_ptr<const ParsedGCodeFile>& gcode,
                                const GCodeCamera& camera, const lv_area_t* widget_coords) {
+    request_frame(gcode, camera, widget_coords ? lv_area_get_width(widget_coords) : 0,
+                  widget_coords ? lv_area_get_height(widget_coords) : 0);
+    if (!gl_initialized_ || render_failed() || !layer || !widget_coords) {
+        return;
+    }
+    // The draw event fires once per invalidated area of a refresh, so a frame
+    // adopted here could show in some strips and not others. New frames are
+    // adopted between refreshes (adopt_ready_frame); this only blits.
+    draw_cached_to_lvgl(layer, widget_coords);
+}
+
+void GCodeGLESRenderer::request_frame(const std::shared_ptr<const ParsedGCodeFile>& gcode,
+                                      const GCodeCamera& camera, int width, int height) {
     // GL comes up here, on the LVGL thread: the EGL path reuses the display
     // backend's current EGLDisplay (current per thread) and SDL creates its
     // window here. init_gl() leaves the context current on no thread, and the
@@ -29,20 +45,16 @@ void GCodeGLESRenderer::render(lv_layer_t* layer,
     // Sticky bail: once a fatal GL error or a denylisted GPU has disabled the
     // GPU path this session, nothing more is drawn. The viewer polls
     // render_failed() and falls back to the pure-CPU 2D renderer.
-    if (render_failed())
+    if (render_failed()) {
         return;
+    }
 
     RenderRequest req;
     req.camera = camera;
-    req.width = lv_area_get_width(widget_coords);
-    req.height = lv_area_get_height(widget_coords);
+    req.width = width;
+    req.height = height;
     req.gcode = gcode;
     worker_.post(std::move(req));
-
-    // The draw event fires once per invalidated area of a refresh, so a frame
-    // adopted here could show in some strips and not others. New frames are
-    // adopted between refreshes (adopt_ready_frame); this only blits.
-    draw_cached_to_lvgl(layer, widget_coords);
 }
 
 bool GCodeGLESRenderer::adopt_ready_frame() {
@@ -90,6 +102,7 @@ void GCodeGLESRenderer::install_frame(const RenderFrame& frame) {
     }
     latch_shown_image(frame.mvp, frame.width, frame.height);
     shown_gen_ = frame.generation;
+    ++frame_version_;
 }
 
 bool GCodeGLESRenderer::has_frame() const {
@@ -193,22 +206,48 @@ GCodeRenderWorker::StepOutcome GCodeGLESRenderer::step_locked(const RenderReques
         return {};
     }
 
-    // Layer 1 — proactive GL_RENDERER denylist (issues #966 / #1084 / #1085).
-    // Evaluated exactly once, now that the GL context is current so GL_RENDERER
-    // is valid. Known-bad Mali/Panfrost GPUs SIGSEGV inside glDrawArrays, which
-    // the reactive glGetError() guard cannot catch — bail before the first draw.
+    // Decided once, now that the context is current so GL_RENDERER and GL_VERSION are
+    // valid: how triangle draws are split, and whether this driver may draw at all. Mesa
+    // panfrost before 25.0 dereferences NULL inside glDrawArrays when a draw's varying
+    // buffer cannot be allocated (#966, #1084, #1085), which the glGetError() guard cannot
+    // catch, so with draws unbounded such a driver is refused before the first one.
     if (!gpu_checked_) {
         gpu_checked_ = true;
         const char* renderer = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
-        spdlog::info("[GCode GLES] GL_RENDERER: {}", renderer ? renderer : "(null)");
-        helix::telemetry_context::set_gl_renderer(renderer);
-        if (gl_renderer_is_denylisted(renderer)) {
-            spdlog::error("[GCode GLES] GPU '{}' is denylisted (known to fault inside the driver) "
-                          "— disabling GPU rendering, falling back to 2D",
-                          renderer ? renderer : "(null)");
+        const char* gl_version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+        const auto mesa = parse_mesa_version(gl_version);
+        spdlog::info("[GCode GLES] GL_RENDERER: {}, GL_VERSION: {} (Mesa {})",
+                     renderer ? renderer : "(null)", gl_version ? gl_version : "(null)",
+                     mesa ? fmt::format("{}.{}", mesa->major, mesa->minor) : "none");
+        draw_batch_.set_enabled(!gpu_draw_chunks_disabled(std::getenv(kGpuDrawChunksEnv)));
+        if (draw_batch_.enabled()) {
+            spdlog::info("[GCode GLES] Draws split at {} vertices, flushed every {} vertices",
+                         kMaxDrawVertices, kFlushEveryVertices);
+        } else {
+            spdlog::warn("[GCode GLES] {}=off: each layer is one draw, with no mid-frame flush",
+                         kGpuDrawChunksEnv);
+        }
+        const char* denylist_env = std::getenv(kGpuDenylistEnv);
+        const bool faults = gl_driver_faults_on_failed_allocation(renderer, gl_version);
+        const bool refused =
+            gl_renderer_is_refused(renderer, gl_version, draw_batch_.enabled(), denylist_env);
+        helix::telemetry_context::set_gl_renderer(renderer, gl_version, refused);
+        // Config is main-thread only; this runs on the render worker.
+        helix::ui::queue_update("GCodeGLESWorker::persist_gl_identity",
+                                []() { helix::telemetry_context::persist_gl_renderer(); });
+        if (refused) {
+            spdlog::error("[GCode GLES] GPU '{}' ({}) crashes when a draw's allocation fails and "
+                          "its draws are unbounded — disabling GPU rendering, falling back to 2D",
+                          renderer ? renderer : "(null)", gl_version ? gl_version : "(null)");
             gl_render_failed_ = true;
             cancel_job();
             return {};
+        }
+        if (faults && !draw_batch_.enabled()) {
+            spdlog::warn("[GCode GLES] {}=off: drawing unbounded 3D on '{}' ({}), which crashes "
+                         "the process if a draw's allocation fails; diagnostic use only",
+                         kGpuDenylistEnv, renderer ? renderer : "(null)",
+                         gl_version ? gl_version : "(null)");
         }
     }
 

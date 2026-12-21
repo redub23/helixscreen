@@ -70,6 +70,8 @@ never `EnterWorktree`. `scripts/teardown-worktree.sh my-branch` removes one, sin
 `git worktree remove` refuses here; `-n` prints the plan. Setup refuses an existing
 `.worktrees/<last-segment>`: check that it is not a peer's tree. `docs/devel/BUILD_SYSTEM.md`
 § "Git Worktrees" covers what each script does and refuses.
+With `HELIX_BUILD_ROOT=<dir>` set (thelio: `/mnt/scratch/helix-build`), setup makes the worktree's
+`build/` a symlink to `<dir>/<worktree name>` and teardown removes that target.
 
 `build/bin/helix-tests` and `helix-screen` can be one inode across worktrees. Compare `stat`
 inodes before trusting a control run against a sibling tree.
@@ -81,6 +83,10 @@ fastest free machine (thelio, then zeus; never a Mac). Quote the ETA it prints, 
 Watch its log for `: FAIL in|: TIMEOUT in` and report a failed stage the moment it lands. A red
 step: `make land-gate STAGES=<step>` reruns just it on the same clean HEAD. Stages and stamps:
 `tests/CLAUDE.md`, `scripts/CLAUDE.md`.
+
+Before `land-main` on a train, read the train's esp32-build "Size budget gate" log (it runs on
+`train/**` pushes): the `esp32 size delta` line and any WARNING. +16 KB fails the job unless a
+commit in the batch carries a `Size: <reason>` trailer.
 
 ## Sharing the tree with other sessions
 

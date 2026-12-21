@@ -5,6 +5,7 @@
 
 #include "ams_backend.h"
 #include "ams_backend_registry.h"
+#include "ams_path_sensors.h"
 #include "ams_runout_grace.h"
 #include "ams_step_operation.h"
 #include "ams_types.h"
@@ -16,6 +17,7 @@
 #include "core/timer_guard.h"
 #include "filament_consumption_tracker.h"
 #include "filament_mapper.h"
+#include "filament_sensor_types.h"
 #include "filament_slot_override_store.h"
 #include "lvgl/lvgl.h"
 #include "moonraker_error.h"
@@ -31,6 +33,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -132,8 +135,9 @@ namespace helix {
 inline constexpr bool kPreprintSeedFollowsUserSetting = false;
 
 /// Who made a slot edit: the user in HelixScreen, or anything else (a tag, an
-/// import, a sync with Spoolman's active spool).
-enum class SlotEditOrigin { Automatic, User };
+/// import, a sync with Spoolman's active spool). Registry is the printer's own spool
+/// registry, which already knows which spool the lane holds and is not told again.
+enum class SlotEditOrigin { Automatic, User, Registry };
 
 /**
  * @brief A printer's own tool map, held while a print's remap is still on it.
@@ -402,6 +406,13 @@ class AmsState {
     [[nodiscard]] AmsBackend* get_backend() const;
 
     /**
+     * @brief The lane of the primary backend, other than @p except, linked to the spool
+     * @p link names (Spoolman or registry); -1 when none is, or @p link names none.
+     * Main thread only.
+     */
+    [[nodiscard]] int lane_holding_spool(const LinkedSpool& link, int except) const;
+
+    /**
      * @brief A number that changes whenever the set of backends does
      *
      * Bumped by every add_backend() and clear_backends() (so set_backend()
@@ -535,6 +546,10 @@ class AmsState {
      * independent of any UI/card visibility — the card's update() returns early
      * for non-editable backends (Snapmaker U1 / ACE), so its own cache is empty
      * for exactly those backends, but this accessor still reports their slots.
+     *
+     * A backend whose pre-print map can name the external spool
+     * (IPrintRouting::print_map_reaches_external_spool()) also gets one entry
+     * for it, last, at helix::ui::kExternalSpoolSlot.
      *
      * @return One AvailableSlot per slot, backend_index 0 (empty with no backend).
      */
@@ -794,9 +809,7 @@ class AmsState {
      */
     void set_gcode_response_callback(std::function<void(const std::string&)> callback);
 
-    // ========================================================================
     // System-level Subject Accessors
-    // ========================================================================
 
     /**
      * @brief Get backend count subject
@@ -825,6 +838,12 @@ class AmsState {
      */
     lv_subject_t* get_ams_data_revision_subject() {
         return &ams_data_revision_;
+    }
+
+    /// Ticks each time the backend reports an operation the firmware answered
+    /// without starting (AmsBackend::kEventOperationIgnored), after the sync.
+    lv_subject_t* get_ams_operation_ignored_subject() {
+        return &ams_operation_ignored_;
     }
 
     /// Tick ams_data_revision. Main thread only; call it AFTER the sync it
@@ -960,6 +979,21 @@ class AmsState {
     }
 
     /**
+     * @brief The AMS panel's Endless Spool chip (helix::printer::endless_spool_chip()):
+     * `ams_endless_chip_shown` (1 shown), `ams_endless_chip_text` and
+     * `ams_endless_chip_tone` (EndlessSpoolChipTone).
+     */
+    lv_subject_t* get_endless_chip_shown_subject() {
+        return &ams_endless_chip_shown_;
+    }
+    lv_subject_t* get_endless_chip_text_subject() {
+        return &ams_endless_chip_text_;
+    }
+    lv_subject_t* get_endless_chip_tone_subject() {
+        return &ams_endless_chip_tone_;
+    }
+
+    /**
      * @brief 1 while the active backend lets the user switch Endless Spool on
      * and off (EndlessSpoolCapabilities::switchable), else 0.
      *
@@ -1004,6 +1038,18 @@ class AmsState {
      */
     lv_subject_t* get_ams_operation_phase_subject() {
         return &ams_operation_phase_;
+    }
+
+    /**
+     * @brief Counter that moves when the backend's operation step list changes.
+     *
+     * Mirrors AmsSystemInfo::operation_steps_revision, set before the phase
+     * so an observer rebuilds its bar against the new list and then receives
+     * the index into it. Registered with subjects_; observe with
+     * get_subjects_lifetime().
+     */
+    lv_subject_t* get_ams_operation_steps_revision_subject() {
+        return &ams_operation_steps_revision_;
     }
 
     /**
@@ -1093,8 +1139,37 @@ class AmsState {
      * already normalized its firmware counter to a 0-based index (-1 = none yet).
      * Empty string when not applicable.
      */
+    lv_subject_t* get_next_load_text_subject() {
+        return &ams_next_load_text_;
+    }
+    lv_subject_t* get_next_load_spool_subject() {
+        return &ams_next_load_spool_;
+    }
+
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    /// The status line for a spool pending the next load: "Next load: #12 PLA",
+    /// the material only when @p material names one, with the time left as m:ss
+    /// when the assignment expires at @p expires_at (wall-clock seconds, 0 for
+    /// never), read at @p now.
+    [[nodiscard]] static std::string next_load_text(int spool_id, std::string_view material,
+                                                    int64_t expires_at, int64_t now);
+#endif
+
     lv_subject_t* get_toolchange_text_subject() {
         return &toolchange_text_;
+    }
+    /// The tool ("T3") a change under way is loading: the one the firmware names, else the
+    /// target lane's mapped tool; "" when none.
+    lv_subject_t* get_toolchange_next_text_subject() {
+        return &toolchange_next_text_;
+    }
+    /// That lane's color (0xRRGGBB).
+    lv_subject_t* get_toolchange_next_color_subject() {
+        return &toolchange_next_color_;
+    }
+    /// 1 while the toolchange line has a tool to name.
+    lv_subject_t* get_toolchange_next_shown_subject() {
+        return &toolchange_next_shown_;
     }
     lv_subject_t* get_ams_current_toolchange_subject() {
         return &ams_current_toolchange_;
@@ -1162,6 +1237,44 @@ class AmsState {
     lv_subject_t* get_feeder_open_subject() {
         return &ams_feeder_open_;
     }
+
+    /**
+     * @brief The sensors on the filament path and what they say about the active lane
+     *
+     * Read from the backend's IPathSensors on every sync. `ams_path_sensor_count` is how many
+     * there are (0 without the capability), `ams_path_sensor_conflict` is 1 while
+     * path_truth() shows a conflict, and `ams_path_sensors_version` moves whenever either
+     * list or verdict changes. Main thread. Without HELIX_HAS_PATH_SENSORS only the count and
+     * conflict subjects exist, at 0, for the XML that binds them.
+     */
+    lv_subject_t* get_path_sensor_count_subject() {
+        return &ams_path_sensor_count_;
+    }
+    lv_subject_t* get_path_sensor_conflict_subject() {
+        return &ams_path_sensor_conflict_;
+    }
+#if HELIX_HAS_PATH_SENSORS
+    [[nodiscard]] const std::vector<PathSensor>& path_sensors() const {
+        return path_sensors_;
+    }
+    /// The active lane's verdict (classify_path_truth()); drawn is NONE with no active lane.
+    [[nodiscard]] const PathTruth& path_truth() const {
+        return path_truth_;
+    }
+    /// The active lane's route, in path order: what path_truth().conflict_sensor indexes.
+    [[nodiscard]] const std::vector<PathSensor>& path_truth_route() const {
+        return path_truth_route_;
+    }
+    /// The global slot path_truth() judged, -1 for none.
+    [[nodiscard]] int path_truth_slot() const {
+        return path_truth_slot_;
+    }
+    lv_subject_t* get_path_sensors_version_subject() {
+        return &ams_path_sensors_version_;
+    }
+    /// Enable or disable one path sensor through the backend that publishes it.
+    AmsError set_path_sensor_enabled(const std::string& id, bool enabled);
+#endif // HELIX_HAS_PATH_SENSORS
 
     /**
      * @brief Get slot count subject
@@ -1259,9 +1372,7 @@ class AmsState {
      */
     void set_active_tool_port_present(bool present);
 
-    // ========================================================================
     // Filament Path Visualization Subjects
-    // ========================================================================
 
     /**
      * @brief Get path topology subject
@@ -1290,13 +1401,17 @@ class AmsState {
         return &path_lane_motion_;
     }
 
+    /// The firmware's bowden progress (IGateSelector::get_bowden_progress()): 0-100 share of
+    /// the bowden holding filament during a bowden move, -1 otherwise.
+    lv_subject_t* get_path_bowden_progress_subject() {
+        return &path_bowden_progress_;
+    }
+
     /// The first lane of @p info that moves on its own, as `global_index * 3 + LaneMotion`; -1
     /// when none moves.
     static int path_lane_motion_value(const AmsSystemInfo& info);
 
-    // ========================================================================
     // Dryer Subject Accessors (for AMS systems with integrated drying)
-    // ========================================================================
 
     /**
      * @brief Get dryer supported subject
@@ -1373,9 +1488,7 @@ class AmsState {
     /// Select which AMS unit the scalar dryer subjects mirror (the opened unit).
     void set_dryer_mirror_unit(int unit);
 
-    // ========================================================================
     // Clog Detection Meter Subjects
-    // ========================================================================
 
     /**
      * @brief Get clog meter mode subject
@@ -1491,6 +1604,7 @@ class AmsState {
         lv_subject_t* mode_text;
         lv_subject_t* danger_pct;
         lv_subject_t* peak_pct;
+        lv_subject_t* peak_lo_pct;
         lv_subject_t* center_text;
         lv_subject_t* label_left;
         lv_subject_t* label_right;
@@ -1504,17 +1618,37 @@ class AmsState {
      */
     [[nodiscard]] ClogMeterSubjects clog_meter_subjects();
 
+    /// What the clog meter's reading is computed from, kept from the last sync
+    /// so a configured meter can compute its own reading between syncs.
+    struct ClogInputs {
+        AmsSystemInfo::ClogSources sources;
+        FlowguardInfo flowguard;
+        EncoderClogInfo encoder;
+        /// The first unit's buffer health whose fault detection is on.
+        std::optional<BufferHealth> fault_buffer;
+        AmsType type = AmsType::NONE;
+        int clog_detection = 0;
+        int encoder_flow_rate = -1;
+        std::optional<ClogMotionSensor> motion;
+        bool print_running = false;
+    };
     /**
-     * @brief Set source override for the clog meter
-     * @param source 0=auto (priority logic), 1=encoder, 2=flowguard, 3=afc
+     * @brief Publish the reading a configured clog meter shows onto @p out
+     *
+     * The clog_meter_* subjects carry the unconfigured reading (automatic
+     * source, the source's own danger threshold). A meter with its own config
+     * publishes its reading onto its own subjects, from the inputs of the last
+     * sync, whenever get_clog_meter_revision_subject() moves.
+     *
+     * @param source 0=auto (priority logic), 1=encoder, 2=flowguard, 3=buffer fault
+     * @param danger_threshold 0=the source's own, 50-90=where the danger zone starts
      */
-    void set_source_override(int source);
+    void publish_clog_meter(const ClogMeterSubjects& out, int source, int danger_threshold);
 
-    /**
-     * @brief Set danger threshold override for clog meter
-     * @param pct 0=use computed default, 50-90=override danger zone percentage
-     */
-    void set_danger_threshold_override(int pct);
+    /// Moves on every clog meter sync; observe with get_subjects_lifetime().
+    lv_subject_t* get_clog_meter_revision_subject() {
+        return &clog_meter_revision_;
+    }
 
     /**
      * @brief Re-sync the clog meter whenever a filament motion sensor changes
@@ -1567,9 +1701,7 @@ class AmsState {
      */
     void set_modal_preset(int temp_c, int duration_min);
 
-    // ========================================================================
     // Currently Loaded Display Subjects (for reactive "Currently Loaded" card)
-    // ========================================================================
 
     /**
      * @brief Get current material text subject
@@ -1669,9 +1801,7 @@ class AmsState {
         return &current_fill_pct_;
     }
 
-    // ========================================================================
     // Per-Slot Subject Accessors
-    // ========================================================================
 
     /**
      * @brief Get slot color subject for a specific slot
@@ -1835,9 +1965,7 @@ class AmsState {
      */
     [[nodiscard]] lv_subject_t* get_slot_paint_subject(int slot_index, SubjectLifetime& lifetime);
 
-    // ========================================================================
     // Per-Slot LIVE State Subject Accessors
-    // ========================================================================
     //
     // These reflect real-time, Moonraker-fed per-slot state the panel observes
     // to redraw the filament path and active-lane highlight as sensors change.
@@ -1885,9 +2013,7 @@ class AmsState {
     [[nodiscard]] lv_subject_t* get_slot_active_loaded_subject(int slot_index,
                                                                SubjectLifetime& lifetime);
 
-    // ========================================================================
     // Per-Unit Subject Accessors (CFS environment sensors)
-    // ========================================================================
 
     /**
      * @brief Get temperature subject for a unit (tenths of degrees C)
@@ -1909,9 +2035,7 @@ class AmsState {
      */
     [[nodiscard]] lv_subject_t* get_unit_humidity_subject(int unit_index);
 
-    // ========================================================================
     // Per-Unit Environment Indicator Display Subjects
-    // ========================================================================
 
     /// Formatted temperature text for indicator (e.g., "24°C")
     [[nodiscard]] lv_subject_t* get_env_ind_temp_text_subject(int unit_index);
@@ -1955,9 +2079,7 @@ class AmsState {
         return &ams_units_dryer_version_;
     }
 
-    // ========================================================================
     // Direct State Update (called by backend event handler)
-    // ========================================================================
 
     /**
      * @brief Update state from backend system info
@@ -2054,8 +2176,16 @@ class AmsState {
 
     /**
      * @brief Delete the bypass spool's record
+     *
+     * The spool is gone from the screen at once. A deletion that fails puts it back.
+     *
+     * @param done Hears how the deletion ended, on the main thread
      */
-    void clear_external_spool_info();
+    void clear_external_spool_info(helix::ams::PendingSettled done = {});
+
+    /// A person's Clear of the external spool: clear_external_spool_info(), and the server's
+    /// active spool with it where this is the one that feeds.
+    void clear_external_spool(helix::ams::PendingSettled done);
 
     /// Re-read the external spool and notify its subjects' observers, for a
     /// source filed on the bypass lane outside an edit (the meter, a load
@@ -2102,6 +2232,13 @@ class AmsState {
     AmsError commit_slot_edit(int slot_index, const SlotInfo& original, const SlotInfo& info,
                               SlotEditOrigin origin = SlotEditOrigin::Automatic);
 
+    /// Runs after a lane (kBypassSlotIndex: the external spool) took an edit, or lost its
+    /// spool with no edit, with what it held before and what it was given. One listener:
+    /// the link between lanes and the printer's spool registry. Main thread.
+    using LaneEditListener = std::function<void(int slot_index, const SlotInfo& before,
+                                                const SlotInfo& after, SlotEditOrigin origin)>;
+    void set_lane_edit_listener(LaneEditListener listener);
+
     /// The result of the last commit_slot_edit() on @p slot_index, taken (a
     /// second call answers nullopt). Lets the spool editor, which hands its
     /// edit to a caller's completion, learn whether the commit was refused.
@@ -2137,7 +2274,8 @@ class AmsState {
      * S6: invalidate the replaced link's identity cache entry on a link change
      * (mirrors commit_slot_edit).
      */
-    void commit_external_spool_edit(const SlotInfo& info);
+    void commit_external_spool_edit(const SlotInfo& info,
+                                    SlotEditOrigin origin = SlotEditOrigin::Automatic);
 
     /**
      * @brief Server-first variant for callers that must gate the local store
@@ -2402,8 +2540,9 @@ class AmsState {
      * helix::ui::queue_update().
      *
      * @param backend Active primary backend; nullptr resets the row to Hidden.
+     * @param total_slots The lane count of the sync's reading, which names the chip's lanes.
      */
-    void sync_endless_spool_from_backend(AmsBackend* backend);
+    void sync_endless_spool_from_backend(AmsBackend* backend, int total_slots);
 
     /** @brief Set up observer on HumiditySensorManager dryer humidity subject */
 
@@ -2424,6 +2563,16 @@ class AmsState {
     /// Every backend-derived subject back to its init_subjects() value.
     void reset_backend_subjects();
     void sync_system_subjects(const AmsSystemInfo& info);
+    /// The pending target slot and the toolchange line's tool, color and visibility, from
+    /// one rule whether the backend or the sidebar names the target. @p tool is the tool
+    /// the firmware names, -1 to take the lane's mapped tool.
+    void publish_pending_target(const AmsSystemInfo& info, int slot, int tool);
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    /// The spool assigned to the next load (AmsSystemInfo::pending_spool_id),
+    /// and its countdown while the firmware holds it for a limited time.
+    void sync_next_load(const AmsSystemInfo& info);
+    void refresh_next_load_text();
+#endif
     /// Push or drop the AMS tool topology in ToolState.
     void sync_tool_topology(AmsBackend* backend, const AmsSystemInfo& info);
     /// Heat-blocked and can-cancel subjects, and the swap preheat latch on a
@@ -2438,12 +2587,32 @@ class AmsState {
     void sync_bypass(AmsBackend* backend, const AmsSystemInfo& info);
     /// ams_feeder_open from the backend's frame-side feeder, 0 without one.
     void sync_feeder(AmsBackend* backend);
+#if HELIX_HAS_PATH_SENSORS
+    /// path_sensors(), path_truth() and their subjects; arms the recheck a pending conflict
+    /// needs to cross its window without another status frame.
+    void sync_path_sensors(AmsBackend* backend, const AmsSystemInfo& info);
+#endif
     /// Bump tool_map_version when the physical or applied routing moved.
     void sync_tool_routing(AmsBackend* backend, const AmsSystemInfo& info);
     /// On a backend whose lane record is a lane's only identity, tell it when
     /// a lane goes from holding filament to empty, with the Keep Spool Info on
-    /// Eject setting (AmsBackend::lane_emptied()).
+    /// Eject setting (AmsBackend::lane_emptied()). A backend with an active
+    /// ILaneEmptySettle hears of it once the lane has read empty for the whole
+    /// settle with Klipper ready; readings while Klipper is not ready are no edge.
     void sync_lanes_emptied(AmsBackend* backend, const AmsSystemInfo& info);
+    /// Tell the lane edit listener of each registry spool @p backend took off a lane by
+    /// itself (AmsBackend::take_dropped_local_links()).
+    void report_dropped_local_links(AmsBackend& backend);
+    /// The settle ended: tell the backend about each lane that still reads
+    /// empty. With Klipper not ready, re-arms the lanes instead.
+    void finish_lanes_emptied();
+    /// Forget the lanes waiting out the settle and cancel its timer, for a
+    /// backend that no longer asks for one.
+    void drop_lanes_emptying();
+    /// Mark each lane waiting out the settle as holding filament again, then
+    /// drop it, so the next ready frame that reads it empty is a fresh edge
+    /// with a full settle. Klipper is not ready: its readings are no lane truth.
+    void rearm_lanes_emptying();
     /// Per-unit temperature, humidity and environment-indicator subjects.
     void sync_unit_environment(AmsBackend* backend, const AmsSystemInfo& info);
     /// Link a primary-backend lane to the Spoolman spool its tag names, when
@@ -2538,7 +2707,8 @@ class AmsState {
     /// S5+S7 store subset shared by both commit_external_spool_edit arms:
     /// persist non-empty records, erase empty ones (kills empty
     /// assigned=true records).
-    void apply_external_spool_store(const SlotInfo& info);
+    void apply_external_spool_store(const SlotInfo& info,
+                                    SlotEditOrigin origin = SlotEditOrigin::Automatic);
 
     /// Clear Moonraker's active spool only while it is @p spool_id: an unlink
     /// takes back its own spool, never one something else made active since.
@@ -2565,6 +2735,7 @@ class AmsState {
 
     helix::Subject backend_count_{};
     helix::Subject ams_data_revision_{};
+    helix::Subject ams_operation_ignored_{};
 
     // System-level subjects
     helix::Subject ams_type_{};
@@ -2575,6 +2746,7 @@ class AmsState {
     helix::Subject ams_lane_records_ready_{};
     /// commit_slot_edit()'s last result, for take_slot_edit_result().
     std::optional<std::pair<int, AmsError>> last_slot_edit_;
+    LaneEditListener lane_edit_listener_;
     AmsError commit_slot_edit_unrecorded(int slot_index, const SlotInfo& original,
                                          const SlotInfo& info);
     /// The mounted tool last seen on a shared-heater backend, -2 before any.
@@ -2589,6 +2761,8 @@ class AmsState {
     /// Granular load/unload sub-phase (-1=none, 0=Home, 1=Select, 2=Heat,
     /// 3=Move). Snapmaker U1 only; registered with subjects_.
     helix::Subject ams_operation_phase_{};
+    /// AmsSystemInfo::operation_steps_revision. Registered with subjects_.
+    helix::Subject ams_operation_steps_revision_{};
     /// 1 while an active op's phase-progress feed has stalled (~8s) so the frozen
     /// live-temp number should read as "Working…"; 0 otherwise. AD5X IFS only.
     /// Registered with subjects_.
@@ -2649,6 +2823,17 @@ class AmsState {
     helix::Subject ams_cards_compact_{};
     helix::Subject ams_cards_env_line_{};
     helix::Subject ams_feeder_open_{};
+    helix::Subject ams_path_sensor_count_{};
+    helix::Subject ams_path_sensor_conflict_{};
+#if HELIX_HAS_PATH_SENSORS
+    helix::Subject ams_path_sensors_version_{};
+    std::vector<PathSensor> path_sensors_;
+    std::vector<PathSensor> path_truth_route_;
+    PathTruth path_truth_;
+    int path_truth_slot_ = -1;
+    PathTruthTracker path_truth_tracker_;
+    helix::ui::LvglTimerGuard path_truth_recheck_timer_;
+#endif
     helix::Subject slots_version_{};
     helix::Subject tool_map_version_{};
     /// First-gate (port) filament-present flag for the ACTIVE tool (#991).
@@ -2667,11 +2852,22 @@ class AmsState {
     /// Per primary-backend lane, whether it last read as holding filament
     /// (unset until a status states it): the edge sync_lanes_emptied() acts on.
     std::vector<std::optional<bool>> lane_presence_seen_;
+    /// Lanes that went from holding filament to empty, waiting out the
+    /// backend's ILaneEmptySettle before it hears of it. A lane that reads
+    /// filament again inside the settle never emptied.
+    std::vector<int> lanes_emptying_;
+    /// One-shot: fires finish_lanes_emptied() when the settle ends. One
+    /// deadline for every lane waiting: a new empty edge restarts it for all.
+    helix::ui::LvglTimerGuard lanes_emptied_timer_;
 
     /// Most recent backend-supplied operation detail (cached so the print-state
     /// observer can rerun the action-detail derivation without re-querying the
     /// backend). Updated from sync_from_backend() and set_action_detail().
     std::string last_operation_detail_;
+    /// The backend refused commands through unit_link_refusal() at the last sync.
+    bool last_unit_refused_ = false;
+    std::optional<bool> last_selector_homed_;
+    std::optional<AmsSystemInfo::BowdenTravel> last_bowden_travel_;
 
     /// fault_cause()'s held answer; cleared when the fault does.
     std::string fault_cause_;
@@ -2881,6 +3077,11 @@ class AmsState {
     helix::Subject ams_endless_state_{};
     helix::Subject ams_endless_text_{};
     char ams_endless_text_buf_[384];
+    helix::Subject ams_endless_chip_shown_{};
+    helix::Subject ams_endless_chip_text_{};
+    char ams_endless_chip_text_buf_[helix::printer::kEndlessChipTextMax + 1];
+    helix::Subject ams_endless_chip_tone_{};
+    helix::Subject ams_endless_chip_compact_{};
     helix::Subject ams_endless_spool_switchable_{};
     helix::Subject ams_endless_spool_on_{};
 
@@ -2893,11 +3094,28 @@ class AmsState {
     helix::Subject ams_number_of_toolchanges_{}; // Total expected toolchanges
     helix::Subject toolchange_text_{};           // "2 / 5" formatted display
     char toolchange_text_buf_[32]{};
+    // The lane the change under way is loading (pending_target_slot): its tool and color.
+    helix::Subject toolchange_next_text_{}; // "T3", "" when no tool is named or mapped
+    char toolchange_next_text_buf_[16]{};
+    helix::Subject toolchange_next_color_{}; // 0xRRGGBB
+    helix::Subject toolchange_next_shown_{}; // 1 while toolchange_next_text_ names a tool
+    helix::Subject ams_next_load_spool_{};   // Spoolman id the next load takes, 0 for none
+    helix::Subject ams_next_load_text_{};    // "Next load: #12 PLA (4:32)"
+    // Translated, with a Spoolman material: ru "Следующая загрузка: #12345 PLA+ Silk
+    // (14:59)" is 61 bytes.
+    char ams_next_load_text_buf_[96]{};
+    helix::Subject ams_next_load_text_short_{}; // The same line without the material
+    char ams_next_load_text_short_buf_[64]{};
+#if HELIX_HAS_AMS_DEVICE_EXTRAS
+    int64_t next_load_expires_at_ = 0; // Wall-clock seconds; 0 when it does not expire
+    helix::ui::LvglTimerGuard next_load_tick_;
+#endif
 
     // Filament path visualization subjects
     helix::Subject path_topology_{};
     helix::Subject path_filament_segment_{};
     helix::Subject path_lane_motion_{};
+    helix::Subject path_bowden_progress_{};
 
     // Dryer subjects (for AMS systems with integrated drying)
     helix::Subject dryer_supported_{};
@@ -2920,9 +3138,7 @@ class AmsState {
     helix::Subject modal_target_temp_{};  ///< Modal's target temp in °C (raw int subject)
     helix::Subject modal_duration_min_{}; ///< Modal's duration in minutes (raw int subject)
 
-    // Clog detection config overrides (set by ClogDetectionConfigModal)
-    int source_override_ = 0;           // 0=auto, 1=encoder, 2=flowguard, 3=afc
-    int danger_threshold_override_ = 0; // 0=use computed default
+    ClogInputs clog_inputs_;
 
     // Clog detection meter subjects
     /// Buffer reading traces, keyed by unit position, -1 for the system-level reading.
@@ -2930,7 +3146,7 @@ class AmsState {
 
     helix::Subject buffer_present_{};    // 0/1: a proportional reading exists (widget gate)
     helix::Subject buffer_slider_{};     // 0/1: it has a set point, so the slider draws
-    helix::Subject buffer_bias_pct_{};   // -100 tight .. +100 loose; 0 for a fill gauge
+    helix::Subject buffer_bias_pct_{};   // -100 expanded .. +100 compressed; 0 for a fill gauge
     helix::Subject buffer_status_{};     // ClogMeterStatus of the reading
     helix::Subject buffer_gauge_{};      // BufferGauge: 0 bias, 1 fill
     helix::Subject buffer_value_pct_{};  // fill gauge: the pressure, 0..100
@@ -2962,6 +3178,7 @@ class AmsState {
     char clog_meter_mode_text_buf_[32]{};
     helix::Subject clog_meter_danger_pct_{};  // 0-100, where danger zone starts
     helix::Subject clog_meter_peak_pct_{};    // 0-100, peak-hold marker position
+    helix::Subject clog_meter_peak_lo_pct_{}; // 0-100, the symmetrical mode's low-end peak
     helix::Subject clog_meter_center_text_{}; // Enhanced center display
     char clog_meter_center_text_buf_[32]{};
     helix::Subject clog_meter_label_left_{}; // Left endpoint label
@@ -2972,6 +3189,7 @@ class AmsState {
     helix::Subject clog_meter_note_kind_{}; // helix::ui::ClogNote; 0 hides the note line
     helix::Subject clog_meter_note_text_{};
     char clog_meter_note_text_buf_[96]{}; // a firmware-supplied trip reason, or a translated phrase
+    helix::Subject clog_meter_revision_{}; // bumped by every clog meter sync
 
     // Currently Loaded display subjects (reactive binding for "Currently Loaded" card)
     helix::Subject current_material_text_{};

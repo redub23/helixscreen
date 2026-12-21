@@ -150,7 +150,7 @@ TEST_CASE("BusThread stop breaks pending futures", "[bt][slow]") {
     // stop() runs while the worker is still inside the slow item; pending stays queued
     // and gets its promise broken in stop()'s post-join drain. A worker that has not
     // dequeued slow yet when stop() lands breaks slow's promise too.
-    slow_running.wait();
+    REQUIRE(slow_running.wait_for(5s) == std::future_status::ready);
     t.stop();
 
     REQUIRE_NOTHROW(slow.get());
@@ -209,10 +209,9 @@ TEST_CASE("BusThread concurrent start+submit: on_thread never races thread_id_",
 }
 
 TEST_CASE("BusThread submit racing with stop: no orphan tasks", "[bt][bus_thread][slow]") {
-    // Regression: submit()'s pre-check of running_/stopping_ was outside mu_,
-    // so a concurrent stop() could drain the queue between the check and the
-    // emplace — leaving the newly-pushed item as an orphan whose promise never
-    // resolved until ~BusThread. With the in-lock re-check, every future
+    // submit() re-checks running_/stopping_ under mu_: a concurrent stop() could
+    // otherwise drain the queue between the check and the emplace, orphaning the
+    // new item with a promise that never resolves until ~BusThread. Every future
     // either completes successfully or throws; none hang.
     for (int iter = 0; iter < 50; ++iter) {
         BusThread bt(nullptr);
@@ -271,9 +270,16 @@ TEST_CASE("BusThread post-loop drain breaks promises before destructor", "[bt][b
     auto bt = std::make_unique<BusThread>(nullptr);
     bt->start();
 
-    // Block the worker on a slow item so the next submits sit in the queue.
-    auto slow = bt->submit([](sd_bus*) { std::this_thread::sleep_for(50ms); });
-    std::this_thread::sleep_for(5ms); // ensure worker picked up `slow`
+    // Block the worker on a slow item so the next submits sit in the queue. A
+    // worker that has not dequeued `slow` when stop() lands breaks its promise
+    // too, so wait until it is running.
+    std::promise<void> started;
+    auto slow_running = started.get_future();
+    auto slow = bt->submit([&started](sd_bus*) {
+        started.set_value();
+        std::this_thread::sleep_for(50ms);
+    });
+    REQUIRE(slow_running.wait_for(5s) == std::future_status::ready);
 
     std::vector<std::future<void>> pending;
     for (int i = 0; i < 5; ++i) {

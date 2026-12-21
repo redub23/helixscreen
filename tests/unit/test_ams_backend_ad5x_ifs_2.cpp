@@ -31,7 +31,6 @@
 #include "lane_translation.h"
 #include "moonraker_api_mock.h"
 #include "preflight_validator.h"
-#include "printer_discovery.h"
 #include "printer_state.h"
 #include "test_helpers/ad5x_ifs_test_access.h"
 #include "test_helpers/backend_harness.h"
@@ -143,6 +142,35 @@ TEST_CASE_METHOD(WiredAd5xIfs, "AD5X IFS phase: RESPOND line sets target before 
     // A temp frame whose target is 240 reaches target → CUTTING.
     backend.fire_status(make_extruder(240.0, 240.0));
     REQUIRE(backend.get_current_action() == AmsAction::CUTTING);
+}
+
+TEST_CASE_METHOD(WiredAd5xIfs,
+                 "AD5X IFS phase: a load's own heat target reopens HEATING over a leftover one",
+                 "[ams][ad5x_ifs][phase]") {
+    // Bundle 27557RA5: a nozzle left holding 121°C by Clean Nozzle. The op seeds that
+    // target, sits on it, then the macro announces 220°C and heats for a minute.
+    Ad5xIfsTestAccess::set_head_filament(backend, false);
+    backend.fire_status(make_extruder(121.0, 121.0));
+    Ad5xIfsTestAccess::begin_phase(backend, /*is_unload=*/false);
+    backend.fire_status(make_extruder(121.0, 121.0));
+
+    SECTION("announced by the macro's RESPOND line") {
+        Ad5xIfsTestAccess::on_gcode_response_line(backend, "// Heating the nozzle to 220 degrees");
+        REQUIRE(backend.get_current_action() == AmsAction::HEATING);
+    }
+    SECTION("seen first in an extruder frame") {
+        backend.fire_status(make_extruder(150.0, 220.0));
+        REQUIRE(backend.get_current_action() == AmsAction::HEATING);
+    }
+
+    // The heat-up is past the 90s feed budget and still within its own.
+    Ad5xIfsTestAccess::check_action_timeout(backend, std::chrono::seconds(95));
+    REQUIRE(backend.get_current_action() == AmsAction::HEATING);
+
+    backend.fire_status(make_extruder(220.0, 220.0));
+    REQUIRE(backend.get_current_action() == AmsAction::LOADING);
+    Ad5xIfsTestAccess::check_action_timeout(backend, std::chrono::seconds(30));
+    REQUIRE(backend.get_current_action() == AmsAction::LOADING);
 }
 
 TEST_CASE("AD5X IFS phase: RESPOND direction disambiguation", "[ams][ad5x_ifs][phase]") {

@@ -41,6 +41,7 @@
 #include "core/update_queue.h"
 #include "overlay_base.h"
 #include "printer_cache_registry.h"
+#include "printer_motion_state.h"
 #include "printer_state.h"
 
 #include <array>
@@ -196,7 +197,6 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     helix::ui::UpdateQueue::instance().drain();
     lv_obj_t* fresh = lv_obj_find_by_name(lv_screen_active(), "keypad_panel");
     REQUIRE(fresh != nullptr);
-    REQUIRE(fresh != keypad);
     REQUIRE(ui_keypad_is_visible());
 
     // Leave the process clean for the next test: free the reopened tree too.

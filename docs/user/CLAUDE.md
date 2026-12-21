@@ -22,10 +22,16 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/install-ad5m.md` | End-to-end Adventurer 5M / 5M Pro setup: Forge-X / ZMOD / Klipper Mod install, service control, updating, uninstall |
 | `guide/install-ad5x.md` | Adventurer 5X (ZMOD) setup: ZMOD prerequisite, chroot install, updating, uninstall |
 | `guide/install-cc1.md` | Centauri Carbon setup: COSMOS firmware flash, HelixScreen install, gui-switcher, updating, uninstall |
+| `guide/install-cc2.md` | Centauri Carbon 2 (untested): COSMOS CC2 caution, the Centauri Carbon install steps, what is unknown |
 | `guide/install-k2.md` | End-to-end K2 / K2 Plus / K2 Pro setup: stock-firmware install, service control, updating, uninstall |
 | `guide/install-sonicpad.md` | Sonic Pad setup: SonicPad-Debian requirement, install, updating, uninstall |
 | `guide/install-u1.md` | Snapmaker U1 setup: SSH paths, install, firmware upgrades, blank-screen recovery, uninstall |
+| `guide/install-zr-ultra-s.md` | WonderMaker ZR Ultra-S setup: what the stock screen does in the background, macro fixes, install, Klipper at boot, firmware updates, uninstall |
 | `guide/install-linux-desktop.md` | x86_64 Linux desktop package: the app in a window, per-user install with `--desktop`, connecting to a remote printer, window size, updating, uninstall, running from the tarball |
+| `guide/install-generic.md` | Raspberry Pi and other Klipper hosts: getting started, what you need, the command-line install, the easy installer (sign-in, sudo, updating), service control, display configuration (HDMI, DSI, SPI, rotation, DRM/fbdev, Pi 5), updating, uninstalling |
+| `guide/install-android.md` | Android phone, tablet and TV app: Google Play vs APK, which APK, first run, Nearby devices permission, updating, kiosk mode |
+| `guide/install-ios.md` | iPhone and iPad app through TestFlight: what you need, installing, the Local Network prompt, updates |
+| `guide/installer-reference.md` | Every install.sh option, R2_CHANNEL and INSTALL_DIR, the installer log, installing a downloaded package, Moonraker's update manager entry, uninstalling by hand, preinstalling into SD card images |
 | `guide/install-esp32.md` | BigTreeTech K-Touch (ESP32-S3) beta firmware: browser flasher, esptool install, first-boot hotspot setup, updating, recovery, other ESP32-S3 panels |
 | `guide/home-panel.md` | Home dashboard, printer manager, custom images |
 | `guide/home-widgets.md` | Widget catalog: every Home Panel widget by group, sizes and hardware needs |
@@ -41,7 +47,7 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/temperature.md` | Nozzle/bed temperature panels, presets, reassigning preset filament types, graphs, drying filament on the bed, chamber heater diagnostics card |
 | `guide/chamber-heater.md` | Add-on chamber heater setup (BIGTREETECH Panda Breath): network step, stock vs DragonBreath firmware, the Klipper module and config each needs, the Snapmaker U1 menu shortcut, troubleshooting |
 | `guide/motion.md` | Jog/Move/Bed tabs, jog pad, bed map, tap-to-move coordinates, bed position grid, lifting over a print left on the bed (Cleared), park, motors off, homing, E-stop |
-| `guide/filament.md` | Extrusion, the QIDI M604 load wizard, AMS, CFS (and a K2 with none), Spoolman, filament drying and humidity by box |
+| `guide/filament.md` | Extrusion, the QIDI M604 load wizard, AMS, the Elegoo CANVAS on COSMOS, CFS (and a K2 with none), Spoolman, filament drying and humidity by box |
 | `guide/filament-ams-panel.md` | The multi-filament panel: slots, path, sidebar (Mounted line), slot editor, load/unload, tool picker |
 | `guide/filament-mapping.md` | Slot-to-tool mapping per print and as a standing table, OrcaSlicer sync |
 | `guide/filament-tool-changers.md` | Tool Changers: MedusaHC, Snapmaker U1 (runout and resume, continuing on another toolhead, a failed load, ACE units through multiACE), Creator 5, Bondtech INDX (Suite and Macros), pick up/park and the target tool |
@@ -51,7 +57,7 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/bluetooth-setup.md` | Enabling Bluetooth on Raspberry Pi and BTT Pi, UART conflicts, USB dongle setup |
 | `guide/barcode-scanner.md` | USB + Bluetooth barcode scanner setup, keymaps, BT-HID bonded-only workaround |
 | `guide/label-printing.md` | Label printer setup, supported printers (Brother/Phomemo/Niimbot/MakeID), Bluetooth pairing, labels printed for new Spoolman spools, troubleshooting |
-| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, belt tension, pressure advance, PID/MPC |
+| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, belt balance, pressure advance, the First-Layer Coach (the `[respond]` line it needs), PID/MPC |
 | `guide/touch-calibration.md` | Touch screen calibration, forcing recalibration, config reference |
 | `guide/settings.md` | Settings hub: the three groups (Screen, Printer, HelixScreen) and their pages |
 | `guide/settings/display.md` | Screen rotation, UI scale, brightness, screen dim, display sleep, screensaver, sleep while printing |
@@ -83,9 +89,9 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/advanced.md` | Console, Host Terminal, macros, power, history, timelapse |
 | `guide/timelapse.md` | Timelapse recording modes (Layer vs Hyperlapse), the TIMELAPSE_TAKE_FRAME slicer line per slicer, parking, the No Timelapse Frames warning and its choices, on/off controls, gotchas |
 | `guide/helixprint-plugin.md` | The HelixPrint plugin: installing it, what each feature does with and without it, what its "Requires…" labels mean |
-| `guide/beta-features.md` | Beta activation, feature list, update channels |
+| `guide/beta-features.md` | What a beta release is, trying the beta per platform, going back to stable, update channels, the hidden beta features switch, ESP32 firmware status |
 | `guide/tips.md` | Workflow tips, troubleshooting, panel reference |
-| `INSTALL.md` | Installation guide for all platforms |
+| `INSTALL.md` | The install chooser: where HelixScreen will run, quick start (easy installer, one-line command), the per-printer table, remote screen setup, uninstalling |
 | `CONFIGURATION.md` | All settings explained with examples |
 | `configuration/*.md` | One page per config area (display, input, appearance, home panel, printer, filament, LEDs, sound, safety and alerts, label printer, network, system, environment variables, the settings file); `CONFIGURATION.md` is their index |
 | `TROUBLESHOOTING.md` | Common problems and solutions |
@@ -100,6 +106,6 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 
 - New features: Add to the appropriate `guide/*.md` sub-page
 - New settings: Add to appropriate `guide/settings/*.md` sub-page and the matching `configuration/*.md` page
-- New platforms: give them their own `guide/install-*.md`; universal install methods go in `INSTALL.md`
+- New platforms: give them their own `guide/install-*.md` and a row in `INSTALL.md` (the chooser); installer options and other details every install shares go in `guide/installer-reference.md`
 - Known issues: Add to the matching `troubleshooting/*.md` page
 - After every release: Review all user docs for accuracy

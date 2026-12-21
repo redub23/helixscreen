@@ -22,7 +22,7 @@ The slot view shows all your filament slots in a visual tray layout:
 - **Spool icons**: Each slot displays a 3D spool visualization with its filament color
 - **Spool labels**: Above each spool. With four slots or fewer, the label shows the spool's name (for example "Bone White") over its material (PLA, PETG, ABS, etc.). When the name already says the material, as in "PLA+ Bone White", only the name is shown, and a slot with no name shows just the material. A slot that holds filament but has no material set reads **Set material** in a dimmed color where there is room for it (crowded labels show **--**); tap the label to set it. With five or more slots there is only room for the material, shortened to its first four letters. On smaller screens five or more labels alternate between two rows, so neighbors never overlap, and a thin line leads from a raised label down to its spool.
 - **Status badge**: Slot number with color-coded background (green = loaded, gray = empty, red = error)
-- **Slot numbers**: On AFC and Happy Hare, slots count from 0 as those systems do, so gate 0 on Happy Hare reads as Gate 0 next to T0; on every other system they count from 1. **Number slots from 0** under **Settings > Printing** shows which applies and changes it for the printer, counting slots, lanes, gates and tools from 0 or from 1. Only the display changes; tool names stay T0, T1 and so on.
+- **Slot numbers**: On AFC and Happy Hare, slots count from 0 as those systems do (an Elegoo CANVAS counts from 1, as printed on the unit), so gate 0 on Happy Hare reads as Gate 0 next to T0; on every other system they count from 1. **Number slots from 0** under **Settings > Printing** shows which applies and changes it for the printer, counting slots, lanes, gates and tools from 0 or from 1. Only the display changes; tool names stay T0, T1 and so on.
 - **Tool badge**: A small badge (T0, T1, etc.) on a slot shows which tool prints from it. When every tool feeds the slot of its own number (T0 the first slot, T1 the second, and so on), the badges would only repeat the slot numbers, so they are hidden. They appear when the tools are mapped any other way, for example after you change a slot's [Assigned Tool](#assigned-tool) or when two tools share a slot. A badge in the warning color marks a mapping you set yourself rather than the one your system reports.
 - **Environment pill**: On a box that reports temperature or humidity, a pill stands at the right end of the box: a thermometer with the temperature over a water drop with the humidity. The drop fills to the humidity reading, so a wet box shows a full drop at a glance; a box whose sensor gives no reading shows an empty outline. While the box dries, the temperature line shows the heat icon and the time left. Tap the pill to open that box's drying and humidity screen (see [Filament Drying and Humidity](filament-drying.md)). Boxes with no readings have no pill, and the box takes the full width.
 
@@ -40,6 +40,10 @@ Below the slot grid, a **filament path diagram** shows the routing from slots th
 - **An eject draws its own lane.** The lane being ejected shows its filament leaving, while the lane that is loaded keeps its filament drawn.
 - **Filament and spools move with the unit.** When AFC, the ACE or Happy Hare moves a lane's filament, the filament streams along its tube and the spool spins to match. This covers preloads, gate checks, staging and ejects, in a unit's own view, in the overview of all units and in the mixed path.
 - **A unit's page opens on the lane being worked**, so the lane that is loading or ejecting is the one you see.
+- **Sensors have the last word.** On Happy Hare and AFC, the filament is never drawn past a sensor that reads empty, and never short of one that reads filament, even when the system's own position says otherwise. A sensor on the path shows its state on the drawing:
+  - **Amber with a "!"** marks a sensor that disagrees with where the system thinks the filament is. It appears only after the disagreement has held for 2 seconds while idle, or 15 seconds during a load or unload, so the normal lag of a move does not trigger it. Tap the "!" to open the [Path Sensors](#path-sensors) screen.
+  - **Faded** marks a sensor that is switched off.
+  - **A pulsing ring** marks the sensor a homing move is seeking (Happy Hare 4.3).
 - **On the Anycubic ACE** the path reads the hub and toolhead sensors the driver publishes, so a strand parked partway down the tube is drawn where it actually sits, short of the hub, rather than back at the spool.
 
 ### Reading Error States
@@ -62,6 +66,22 @@ When a slot runs into trouble, HelixScreen shows it visually so you don't have t
 - **Recover** - lets Happy Hare work out where the filament is with its own sensors. First in the list when nothing is paused. Works on a cold nozzle.
 - **Unload** - when filament is at the toolhead. Heats the nozzle first.
 - **Unlock** - a last resort that clears Happy Hare's pause lock without moving anything.
+- **Clog Settings**, only after FlowGuard stopped the print. The popup gives FlowGuard's reason on its own line (**FlowGuard tripped: ...**). **Clog Settings** opens the Accessories section on the Multi-Filament System Management screen with the **FlowGuard** switch in view.
+
+While the print is paused, the popup also shows the [pause countdown](#pause-countdown).
+
+**On AFC, when a load is refused because filament is still in the hub**, a paused print opens a **Filament System Error** dialog that names the lane that couldn't load and, when AFC says which, the lane whose filament is still in the hub. Below the message a card shows that lane's color and name and the hub sensor's live reading:
+
+- **Hub: filament** (amber) - the hub sensor still sees filament.
+- **Hub: clear** (green) - the strand is out. The message changes to say the lane can load now.
+
+The card has a jog for the lane in the hub: pick **5 mm**, **10 mm** or **20 mm**, then tap **Retract** or **Feed**. The jog runs one move at a time, **Feed** is grayed out while the hub reads filament, **Retract** is grayed out once it reads clear, and the total travel in one dialog is capped. The jog row is hidden when HelixScreen can't tell which lane is in the hub. The buttons are:
+
+- **Load T<n>** (or **Load <lane>** when the lane has no tool number) - loads the refused lane. Grayed out until the hub reads clear, and also while the hub has no reading. If the nozzle is too cold to extrude, HelixScreen heats it first, says "Heating to ... before ...", and loads once it is hot.
+- **Eject <lane>** - pulls the lane that is in the hub back to its spool. Only shown when that lane is known.
+- **Recover** - runs `AFC_RESET`.
+
+When the lane reads loaded, a **Filament loaded** prompt asks "The lane is loaded. Resume the print?" and **Resume** continues the print.
 
 ## Sidebar
 
@@ -80,6 +100,12 @@ When your system has a buffer or flow sensor, its meters sit under the two lines
 
 - **Buffer slider**: When your system has a filament buffer with a proportional reading (a filament pressure sensor, or Happy Hare sync feedback), a small upright gauge appears in the strip, with the short reading and, on wider screens, its **FPS** or **Sync** label under it. For Happy Hare and AFC pressure-sensor buffers it is a slider: loose is up and tight is down; the block is gray on target, amber off target and red near an end. For an OpenAMS pressure sensor it is a fill that rises from the bottom with the pressure, with a tick at the target, gray until it nears the top or bottom end. It is the same reading the [Filament Buffer widget](home-panel.md#filament-buffer-widget) shows. Without a target a slider reading shows as a number only, and a fill keeps its gauge with no tick. On smaller screens a small up-and-down arrow icon stands in for the gauge, beside the reading.
 - **Clog detection meter**: When your system has flow monitoring (encoder, FlowGuard, or AFC buffer), an arc meter shows the current reading, with the sensor named underneath. It is the same reading the [Clog Detection widget](home-panel.md#clog-detection-widget) draws as a bar on the dashboard. When the sensor is armed but has nothing to report, the arc is replaced by a check mark. On smaller screens the sensor name is left off.
+
+Tap the buffer slider or the clog meter to open **Buffer Status**. On **Happy Hare 4** with sync feedback, its **Buffer** row says what the sync-feedback state is, in the same words other buffers use: **Expanded**, **Compressed**, **Neutral**, **Inactive** (sync feedback is on but not synced to the extruder) or **Off**. The row is left out when Happy Hare reports nothing. Its **Flow** row says how much of the gear's feed the extruder takes. Tap the **(i)** beside it for the explanation: below 100% means the extruder pulls less than the gear feeds, and it never means the nozzle over-extrudes.
+
+**FlowGuard on Happy Hare.** The clog meter reads from **TANGLE** on the left to **CLOG** on the right. On the dashboard's Clog Detection bar, a tick at each end marks the furthest the level has reached toward that end since FlowGuard was last reset. The ticks are high-water marks, not the trip points. FlowGuard is switched on and off under Accessories on [Multi-Filament System Management](#multi-filament-system-management).
+
+**Next load.** While the system is idle and a Spoolman spool is waiting for the next lane that loads, the sidebar shows **Next load: #18 PLA (4:55)** in place of the idle status: the spool number, its material when HelixScreen already knows it from Spoolman, and the time left before the assignment lapses. A small cross beside it cancels the assignment. Without a time limit, the line is **Next load: #18**. The smallest sidebars leave out the material. Set it from a spool's menu in the Spoolman list with **Use for Next Load**. The button appears on **Happy Hare** and **AFC**. It is grayed out with its reason underneath when the system cannot take it: **Happy Hare's Spoolman mode is pull** on Happy Hare, or **AFC has no Spoolman. Set it up in Moonraker, then restart Klipper** on AFC. The countdown needs Happy Hare 4.3, and AFC does not report the waiting spool, so on AFC a message says **Spool #18 goes to the next lane loaded** instead of the sidebar line.
 
 **During load/unload operations**, the sidebar switches to a **step progress display** showing each stage of the operation. The exact steps come from your filament system, so they match what it actually does rather than a generic list.
 
@@ -108,7 +134,7 @@ On small portrait screens there is room for the steps only as a row of dots, so 
 | Button | Action |
 |--------|--------|
 | **Bypass** (toggle) | Feed filament directly to the extruder, bypassing the AMS. Shown when your hardware supports bypass, or when you turn on **Enable Bypass Controls** - see [When Bypass Doesn't Appear](#when-bypass-doesnt-appear). The toggle is guarded: it can't be changed while a job holds the machine (a "Bypass cannot be changed while printing" warning appears), if a lane's filament is loaded it is unloaded first before bypass engages, and where a hardware sensor owns the bypass the toggle only reports that the sensor is in control. |
-| **Load...** | Opens a picker naming each tool and the slot it loads from - the slot set as its **Assigned Tool**. Pick the tool and confirm. To load any other slot, tap that slot in the slot view and choose **Load** |
+| **Load...** | Opens a picker naming each tool and the slot it loads from - the slot set as its **Assigned Tool**. Pick the tool and confirm. To load any other slot, tap that slot in the slot view and choose **Load**. While bypass is on, it loads the bypass spool instead, with no picker |
 | **Unload** | Retract the currently loaded filament back to its slot. It also works when filament is stuck in the toolhead and no slot claims it, on systems that can tell. If your system needs to know which slot that filament came from and cannot tell, Unload first asks **Which lane is in the toolhead?** and lists the lanes that hold filament, even when there is only one. Pick the lane, tap **Clear extruder only** to cut and clear the extruder without pulling any lane back (the rest of that strand stays in its tube, near the toolhead), or tap **Cancel**. When no lane holds filament it asks **Clear the extruder?** instead. On the FlashForge AD5X, a lane whose load failed partway is remembered and unloaded without asking. On a printer with several toolheads it reads **Unload...** and opens the picker instead - see below |
 | **Pick up...** / **Park** | Tool changers. **Pick up...** picks a tool and puts it on the carriage; **Park** puts the mounted tool back in its dock. On a tool changer that cannot feed filament itself, these stand where Load and Unload would be |
 | **Reset** | Reset the AMS system state (useful after jams or errors). Hidden on systems that have nothing to reset |
@@ -134,7 +160,7 @@ Some filament systems do not report a bypass position. On those, the Bypass togg
 |--------|--------|------------------------|
 | Anycubic ACE Pro | The ACE protocol has no bypass position - unless your rig has the fifth-spool master switch (see below) | Offered |
 | Happy Hare | Only when `[mmu_machine] has_bypass` is `0` | Offered |
-| AD5X IFS | The printer never reports a bypass | Offered |
+| AD5X IFS on Forge-X | Forge-X has no bypass mode to switch (stock zMod and the lessWaste/bambufy plugins do, and show Bypass) | Offered |
 | Creality CFS on fork firmware | Only when the printer has no external slot | Offered |
 | Snapmaker U1 | Each toolhead has its own path, so there is nothing to bypass | Never offered |
 | Tool changers (generic Klipper) | Each tool has its own path | Never offered |
@@ -195,16 +221,26 @@ Tapping the mounted toolhead, or any slot's filament tube or spool, opens the sl
 | **Recover** | Pull filament that is stranded partway down the tube back toward its slot, without heating the nozzle. Takes the place of **Unload** when the system can tell that this slot's filament is stuck past the hub. |
 | **Check Slot** | Happy Hare only. Check this gate's filament sensor. Grayed out while the MMU is busy. |
 | **Preload** | Happy Hare only. Feed filament from the spool into its gate, ready for a later load. Grayed out during a print, while any filament is loaded, or while the MMU is busy. |
+| **Mark Available** | Happy Hare only. Tell Happy Hare this gate holds filament. Shown only when Happy Hare has marked the gate empty, which usually happens after a load couldn't pick the filament up while the spool is still there. It moves nothing. Grayed out while the MMU is busy, and during a print until the print is paused. |
 | **Edit Spool** | Open the spool editor to see or change what the slot holds: the material, brand, color and remaining weight, and in its Lane Settings the tool the slot feeds and its Endless Spool backup. See [Editing Filament Properties](#editing-filament-properties). |
 | **Select Spool** | Open the spool editor on your list of Spoolman spools, to put one in this slot. Only shown when Spoolman is configured. See [Putting in a different spool](#putting-in-a-different-spool). |
 | **Scan QR Code** | Scan a filament QR code to auto-fill spool data. Only shown when Spoolman is configured. |
 | **Clear Spool** | Erase everything HelixScreen and the printer's firmware remember about this slot: your saved edits, the slot's spool details, and the Spoolman link, plus the printer's own record where the firmware lets it be wiped (Happy Hare's whole gate map entry, the QIDI Box's stored slot values, the CFS's stored color and material, an ACE slot on the ACEPRO driver). What is left afterwards is only what the hardware can physically read - on the Snapmaker U1 and on ACE drivers other than ACEPRO the firmware's record cannot be wiped (it is read-only), so the slot repopulates from it, and an RFID spool's tag is read again the next time it goes in. Shown whenever the slot carries an assignment, loaded or not. Refused on the lane feeding an active, paused or preparing print - the button grays out and says why. |
 
+**Remove filament (ACE units under AFC).** An ACE's feeders keep their grip on a strand after an eject. When you tap **Eject** on one of its lanes and the eject finishes with filament still in the lane, a toast says the lane "stays in" the unit "until you remove it" and offers **Remove filament**, which stays up for about ten seconds. Tapping it opens a **Remove Filament** dialog:
+
+- The text tells you to press the lane's lever and pull the filament out.
+- A pill reads **Lane: filament** (amber) until the lane reads empty, then **Lane: empty** (green).
+- **Done** is grayed out until the lane reads empty.
+- **Load It Back** feeds the strand back in the way the slot menu's **Load** does. It is grayed out once the lane is empty.
+
+No toast appears while the eject runs, after a failed or aborted eject, or when the lane already reads empty.
+
 > **Note:** On a Happy Hare printer that fills its gates from Spoolman (Spoolman pull mode), the firmware side is refused for both edits and Clear Spool, and the reason names Spoolman: make color, material and spool changes in Spoolman itself. Clear Spool still clears HelixScreen's own copy, so remove the spool in Spoolman to finish the job.
 
 **Endless Spool** switches to another spool when one runs out mid-print. Creality calls it Auto-Refill, Snapmaker Auto-Replenish, zMod Infinite Spool Mode, AFC infinite spool and Happy Hare EndlessSpool; HelixScreen calls it Endless Spool everywhere except on a vendor's own toggle. On systems that support it, the spool editor's **Lane Settings** page has:
 
-- **Runout Backup**: Choose where to switch to if this spool runs out mid-print. The backup must hold a compatible material; a slot holding something else is marked **(incompatible)** and can't be picked. A slot holding the *same* material in a different grade, PLA-CF behind PLA, say, is marked **(different grade)** and *can* be picked: the swap will work, but filled filaments print slower and wear a brass nozzle, and this one happens mid-print without you there, so the label tells you before you choose it. This picker appears on **AFC (Box Turtle)** and on **single-unit Happy Hare** setups; a multi-unit Happy Hare shows its groups read-only, because the command that edits them acts on whichever unit is selected.
+- **Runout Backup**: Choose where to switch to if this spool runs out mid-print. The backup must hold a compatible material; a slot holding something else is marked **(incompatible)** and can't be picked. A slot holding the *same* material in a different grade, PLA-CF behind PLA, say, is marked **(different grade)** and *can* be picked: the swap will work, but filled filaments print slower and wear a brass nozzle, and this one happens mid-print without you there, so the label tells you before you choose it. This picker appears on **AFC (Box Turtle)** and on **Happy Hare**, including a Happy Hare with several units. It is read-only when Happy Hare builds its groups itself from each gate's material and color (`endless_spool_auto_groups`). The [Tool Map](#tool-map) screen edits every slot's backup in one batch.
 
 **Assigned Tool** - On systems where HelixScreen can set which tool number a slot answers to, the same page has an **Assigned Tool** dropdown: pick the tool number (the `T0` a slicer or console sends) that loads this slot. See [Assigned Tool](#assigned-tool) below.
 
@@ -279,6 +315,7 @@ The Filament page says what the spool is. Its changes are held until you tap **S
 - **Filament** picks the brand first, then the spool:
   - Under a brand, pick the **product** (for example **PolyTerra PLA**). The product brings its material and temperatures with it. If your product isn't listed, pick **Other…** and choose the material instead.
   - Under **Generic**, pick the **material** from one list of exact types, such as **PLA**, **PLA-CF**, **ASA** or **ASA-CF**.
+  - A spool with no material yet shows **Not set**. If you change its color, weight or brand first, the material list opens: your change saves together with the material you pick, or not at all.
   - **Browse catalog...** at the end of either list opens the full filament catalog, where you can search, or type a filament it doesn't list.
   - With Spoolman, the brands and materials of your recent spools come first.
   - **Favorites ★** leads the brand list once you have starred a filament. It opens the filament catalog on your starred filaments, so you can pick one in a tap.
@@ -288,6 +325,8 @@ The Filament page says what the spool is. Its changes are held until you tap **S
 - **Spoolman Details** appears on a slot linked to a Spoolman spool: see [Spoolman Details](#spoolman-details).
 
 **The color view** shows the color's name and hex code in its header, with a **Grid | Sliders** switch. **Grid** is a block of filament colors, grays first, then ten hues from light to dark. **Sliders** has Hue, Saturation and Brightness, each with **-** and **+** for fine steps, and a **Hex** button to type a color code. Under either sits **Recent**, your recently saved filament colors; to remove some, press and hold one, tap each color to remove, then tap the **Done** beside them. Every change shows in the editor straight away. Tap back (the arrow or the color name) to return with the new color; it is kept when you tap **Save**, and its colors are added to **Recent** then.
+
+**Measured.** On a lane with a TD-1 scan (Happy Hare and AFC), a **Measured** row under the color shows the scanned color and its transmission distance (**TD 1.2**). Tap **Use Measured Color** to make the scanned color the spool's color; it is kept when you tap **Save**. The scan never changes the spool's color by itself, and a scan that arrives while the editor is open shows up in the row.
 
 **Multi-color spools.** Where the slot can store several colors (the filament system keeps HelixScreen's own slot record, or the slot is linked to a Spoolman spool), the color view has a dropdown above the picker that reads **Single** for a one-color spool. Choose **Gradient** (the color changes along the filament) or **Coaxial** (the colors run side by side, as in dual-color silk) to add a second color; switching between the two keeps the colors. The row then shows each color as a dot: tap a dot to edit that color in the picker below, press and hold to remove it, and tap **+** to add one, up to four. Choose **Single** to go back to one color, the one you were editing. Back on the Filament page, a multi-color spool shows its dots and a bar of its colors, blended for Gradient and in bands for Coaxial; tap a dot to pick which color the recent colors and the color view change. Removing colors down to one makes the spool single-color again. On a slot that can keep only one color, a multi-color spool shows its first color, and picking a color replaces all of them. A linked Spoolman spool saves its colors and Gradient or Coaxial to its filament in Spoolman.
 
@@ -362,7 +401,9 @@ Tapping Back with unsaved changes asks whether to **Save** or **Discard** them.
 
 **When a save doesn't go through**, a line above the spool says why and the editor keeps what you entered, for example **Not saved: the printer did not confirm it. Try again.** When a save is only partly done, a message says what did and didn't save:
 
-- **Saved. Spoolman is offline, so price, location, lot and notes stay here unsaved.** The slot's own changes are saved; the Spoolman Details fields stay in the editor for when Spoolman is back.
+- **Saved on this printer only: Spoolman is offline.** The slot has the new weight or color; the spool's record in Spoolman does not.
+- **Saved on this printer only. Spoolman is offline, so price, location, lot and notes stay here unsaved.** The slot's own changes are saved; the Spoolman Details fields stay in the editor for when Spoolman is back.
+- **The spool was added, but the lane didn't take it**, or **The spool's record was saved, but not the lane**, followed by the reason.
 - **This spool's details haven't loaded from Spoolman yet. Try Save again.** The Spoolman Details fields have nothing to save into yet. Nothing is lost; tap Save again in a moment.
 - **Saved to Spoolman, but the spool's price, location, lot and notes didn't save.** Everything else was saved.
 - **Spoolman saved the price, location, lot and notes, but not the rest. Nothing else changed on this printer.**
@@ -419,6 +460,65 @@ The row is left out where the system keeps no table HelixScreen can write, such 
 
 Filament Mapping is chosen per print, from the file you are about to print. Assigned Tool is the printer's standing table, which a print uses when nothing maps it otherwise.
 
+## Tool Map
+
+The **Tool Map** screen edits the printer's standing tool-to-slot table and its Endless Spool backups together. Changes are held as a draft and sent to the printer in one batch when you tap **Apply**. Open it from **Tool Map** (**Remap tools and Endless Spool backups**) on the [Multi-Filament System Management](#multi-filament-system-management) screen. The row appears on Happy Hare and AFC, where HelixScreen can change the tool table or the Endless Spool backups. It is hidden when neither can be changed.
+
+The screen has up to two pages, switched with **Tools** and **Runout** at the top. A switch appears only when both pages can be edited; otherwise the screen opens on the one that can.
+
+- **Tools** shows one cell per tool: the tool name (T0, T1 and so on), the color of the slot it feeds, that slot's number on the color and its material underneath. Tap a cell to open a picker titled **T3 feeds** and choose the slot. The tool loaded now has a ring in the primary color. A tool that points at an empty slot shows a warning mark. An empty slot shows only an outline and reads **Empty**; a slot that is empty but remembers its spool shows that spool dimmed, as the slot view does. The slot picker draws them the same way.
+- **Runout** shows one cell per slot, with its backup on the color. Tap a cell to open its picker. The text beside the page switch says how to read it:
+  - On AFC and any system that gives each slot one backup, the picker is titled with the slot's name and **backup** (for example **Lane 2 backup**), the number on each color is its backup, and **No backup** clears it.
+  - On Happy Hare, slots are grouped: **Spools with the same letter take over from each other on runout.** The picker is titled with the slot's name and **runs out into** (for example **Gate 2 runs out into**); choosing a slot puts this one in that slot's group, and **On its own** takes it out of its group.
+
+A cell with a ring in the warning color differs from what the printer would have by default. On the Tools page that means a tool pointed somewhere other than its configured slot. On the Runout page it means a slot whose backup you changed in this draft.
+
+The buttons in the header:
+
+- **Undo** steps back one edit.
+- **Reset** stages the printer's configured defaults, so you can look at them and still **Apply** or **Undo**. See below for what it restores on Happy Hare. It is hidden where the system keeps no defaults HelixScreen can read (AFC).
+- **Apply** sends everything that changed and closes the screen, with **Tool map applied**. It is grayed out until something differs. If the printer refuses, a **Tool map not applied** message says why and the draft stays open.
+- **Back** closes the screen. With unsaved edits it asks **Discard changes?**
+
+If someone else changes the tool map on the printer while the screen is open, **Apply** asks **The printer's map changed**. **Apply** replaces the printer's map with yours; **Reload** drops your draft and starts again from the printer's map.
+
+**On Happy Hare**, a tool can point at any slot, and several tools can share one. Apply sends one `MMU_TTG_MAP` for the tools and one `MMU_ENDLESS_SPOOL` for the groups. **Reset** restores the map and groups from Happy Hare's own configuration. Happy Hare 4 keeps them as `default_ttg_map` and `default_endless_spool_groups`. Happy Hare 3 keeps them as `tool_to_gate_map` and `endless_spool_groups`, and Reset reads those. If the configuration does not list one of them, Reset uses one tool per slot and each slot on its own. Version 3 also ignores group changes while Endless Spool is off, so Apply refuses them with **Endless Spool is turned off** and **Turn Endless Spool on, then edit the backups**. Version 4 keeps the groups either way.
+
+**On AFC**, a slot answers to exactly one tool, so pointing a tool at a slot that another tool uses hands the slot you left to that other tool. The cells show the swap as soon as you pick.
+
+## Statistics
+
+**Statistics** on the [Multi-Filament System Management](#multi-filament-system-management) screen shows what the filament system has counted over its lifetime and its service counters. The row shows a red badge, for example **2 over limit**, when a counter is past its limit. It appears on **Happy Hare** and **AFC** once they have statistics to show; a system that keeps none has no row. The screen groups its rows, and leaves out a group with nothing in it:
+
+- **SERVICE COUNTERS** are wear counters, each with a **Reset** button. A count against its limit, such as **9800 / 10000**, sits in a colored pill: gray while it is fine, amber when it is close to the limit, red once it is over. The system's own advice shows under the name, for example "Inspect/replace filament cutting blade". **Reset** asks **Reset this counter to 0? Do this after servicing the part.**; use it after you have serviced the part.
+- **TOTALS** are the lifetime counts the system keeps, such as **Swaps**, **Loads**, **Unloads**, **Load errors**, **Unload errors**, **Pauses**, **Time paused** and **Swaps since a problem** (with the best run in parentheses, when the system keeps it).
+- **AVERAGE SWAP TIME** is the average seconds a swap spends in each phase, such as **Unload**, **Load**, **Purge** and **Total**.
+- **LOADING HEALTH** has one row per slot: a grade from **Perfect** down to **Terrible**, the slip as a percentage (it needs an encoder), and the number of failed loads and unloads. A slot with only a load count shows **12 loads**.
+
+When a counter crosses its limit while HelixScreen is running, a warning says **<counter> is over its service limit**, followed by the system's advice. A counter that was already over when HelixScreen connected does not raise it.
+
+**On Happy Hare**, the counters are the ones Happy Hare keeps itself, such as **Cutter blade cuts**, **Servo down moves** and **MMU restarts**, plus any others it defines. A counter is over its limit when it is above the limit. Reset sends `MMU_STATS COUNTER=<name> RESET=1`. The totals, swap times and slot health come from Happy Hare's saved statistics, and slip needs an encoder.
+
+**On AFC**, the counter is **Cutter blade cuts** for each extruder (the extruder's name is added in parentheses when there are several). The limit is AFC's `tool_cut_threshold`, 10000 by default, the pill turns amber 1000 cuts before it, and the blade counts as over at the limit itself. Reset sends `AFC_CHANGE_BLADE` for that extruder. The screen refreshes when it opens and after each print.
+
+## Path Sensors
+
+The **Path Sensors** screen shows the reading of every sensor on the filament path, so you can see what the drawing is based on. Open it from **Sensors** at the top of the [Multi-Filament System Management](#multi-filament-system-management) screen, or by tapping the "!" on the filament path. The row shows the sensor count and how many are disabled, for example **8 sensors · 1 disabled**, and turns amber while a disagreement is showing. It is hidden when the system publishes no path sensors. It appears on **Happy Hare** and **AFC**.
+
+Each sensor has a row titled by where it stands, with the firmware's name for it under that: **Gate 2 entry** and **Gate 2 exit** (**Lane 2** on AFC), **Hub output**, **Extruder entry**, **Toolhead** and, on AFC, **Toolhead exit**. The state reads **Filament**, **Empty** or **Disabled**, or **Homing** while a homing move is seeking that sensor. A row in amber is the sensor that disagrees with where the system thinks the filament is, and a banner above the list says which way: **<sensor> reads empty, but the filament should be past it.** or **<sensor> sees filament the system does not expect there.**
+
+Tap the **(i)** for a short legend of those colors.
+
+A sensor the firmware lets you turn off has a switch on its row. A disabled sensor is ignored until you switch it back on, and Happy Hare remembers the choice. The switches appear on **Happy Hare 4**. Happy Hare 3 and AFC show the readings only.
+
+## Pause Countdown
+
+When a **Happy Hare** pause holds the print, a line in the warning color counts down to what happens next: **Heater off in 9:59** while the hotend heater is still on, then **Idle timeout in 19:50:01** while Klipper's idle timeout runs. It shows on the paused print's status card and in the filament system's recovery popup, and takes no room when nothing is counting. It needs Happy Hare 4.3, which reports the deadlines; with 4.2 a pause shows no countdown.
+
+## The Toolchange Line
+
+On the print status screen, the tool-change count (for example **2 / 5**) names the lane a change is loading while the change runs: an arrow, that lane's color and its tool, such as **2 / 5** followed by an arrow, the lane's color and **T3**. On **Happy Hare** it follows the tool Happy Hare reports it is loading, so it is right even when several tools share one slot. Without a tool-change total from the slicer, the arrow and tool show on their own. A lane no tool maps to shows nothing. The smallest screens leave the line off.
+
 ## Multi-Filament System Management
 
 Tap the **gear** in the panel header to open **Multi-Filament System Management**, the screen for advanced controls. Its top section, **Quick Actions**, has the buttons below, and **Status** and **Details** at the bottom describe the system's state:
@@ -427,11 +527,14 @@ Tap the **gear** in the panel header to open **Multi-Filament System Management*
 - **Recover**: Attempt to recover from an error state. On Happy Hare this runs `MMU_RECOVER`, which tells Happy Hare what is really selected and loaded when its tracking has gone wrong; nothing moves. A dialog asks which gate is actually selected (it starts on the current one; you can also pick **Bypass**, or **Keep current** to leave the gate alone) and whether filament is loaded (**Detect automatically**, the default, lets Happy Hare check its sensors; or choose **Loaded** / **Unloaded**). HelixScreen then sends `MMU_RECOVER` with only what you set: `GATE=` or `BYPASS=1`, plus `LOADED=1` or `LOADED=0`. On AFC, Recover sends `AFC_RESET`, the same as Home.
 - **Abort**: Cancel the current operation immediately. It is available only while something can be stopped, including work the screen does not draw as an operation, such as an AFC eject queue. With nothing running it is grayed out, so nothing is sent to the printer.
 - **Bypass Mode**: Toggle direct-feed mode (if supported by hardware). The toggle refuses while a filament operation is running, and on systems that require it, while filament is still loaded - unload first. When a hardware sensor owns the bypass, this row becomes a read-only "Controlled by hardware sensor" indicator instead of a toggle. If your machine has no bypass according to its firmware, an **Enable Bypass Controls** toggle appears here instead - see [When Bypass Doesn't Appear](#when-bypass-doesnt-appear)
+- **Auto-Heat on Load**: An information row reading **On** on systems whose firmware heats the nozzle by itself when it loads filament (AFC, the Creality CFS, the Snapmaker U1, QIDI, the AD5X IFS, INDX and tool changers). There, HelixScreen leaves the heating to the firmware. Hidden on systems without it.
 - **Always Show Bypass Spool**: Keep the external spool visible on the filament path even while bypass is disengaged (AFC systems only)
 - **Keep Spool Info on Eject**: When a lane is emptied, keep its spool details so reloading the same spool after maintenance needs no re-selection (on by default). Turn it off to start fresh when a lane empties. Shown only where HelixScreen's own record is all the printer knows about a lane's spool: tool changers (including MedusaHC and INDX), OpenAMS without `[openams_spoolman]`, and the ACE without the ACEPRO driver. Elsewhere the printer's firmware holds the spool and decides what an eject keeps; on AFC the same row switches AFC's own `remember_spool` for every lane.
 - **Link Spools from Tags** - When a spool whose tag names a Spoolman spool is put in a slot, link the slot to that spool (on by default). Shown on systems whose tags can carry a Spoolman spool number (Creality CFS) when Spoolman is set up. See [Tags and Spoolman](filament-cfs.md#rfid-detection).
+- **Sensors**: Above Quick Actions, when the system publishes path sensors (Happy Hare, AFC). Opens the [Path Sensors](#path-sensors) screen.
 - **Endless Spool**: Turns the firmware's own runout switching on or off, on systems whose firmware takes the switch (Happy Hare, the ACE, the Creality CFS and the Snapmaker U1; this is the Creality CFS's Auto-Refill and the U1's Auto-Replenish).
 - **Reset Endless Spool**: Clear every slot's backup at once, so a runout stops the print until you set up Endless Spool again. Only appears on systems whose Endless Spool backups you can edit here (AFC, single-unit Happy Hare); hidden on CFS and AD5X, which manage it in firmware. Asks you to confirm before clearing. See [Endless Spool and Runout Backup](#slot-context-menu) above.
+- **Tool Map**: Opens the [Tool Map](#tool-map) editor for the tool-to-slot table and the Endless Spool backups, on Happy Hare and AFC.
 - **System status**: Current system state and firmware version
 - **Unit Type**: The drawing HelixScreen shows for a unit. **Automatic**, the default, draws what the system reports. Some setups report nothing that names their hardware, for example Happy Hare on a QIDI Box running a community config, so the unit is drawn as a plain tray; pick the real unit here (QIDI Box, Box Turtle, EMU and so on) to draw it as that hardware on the unit cards and the unit's page. Only units drawn with your unit's number of slots are listed. With several units, pick which one first in **Unit**, which starts on the unit you were viewing. The choice is saved for this printer and changes only the drawing, never how HelixScreen drives the system. It follows the unit's name as your system reports it: units that share a name share a drawing, and a unit renamed in its configuration starts again from Automatic.
 
@@ -456,7 +559,17 @@ Below the top-level controls, **device-specific settings appear as expandable se
 - **Motors** (Maintenance) switches the MMU's motors on or off. Switching them on does not home the MMU.
 - **Refresh Spoolman** (Accessories) asks Happy Hare to re-read its spool details from Spoolman. Grayed out when Spoolman support is off in Happy Hare.
 
-Other backends show their own (usually smaller) set of sections, or none at all.
+**Happy Hare 4** adds these to Accessories:
+
+- **Sync Feedback**: Buffer-driven gear speed control, with **Save Autotuned Rotation** and **Reset Sync Feedback** (grayed out with **Sync feedback is off** while it is off) and **Neutralize Tension** (grayed out until filament is loaded).
+- **Release Buffer Spring** moves the gear until the buffer rests on its spring. It appears only when the unit has a proportional buffer with a spring, and is grayed out until filament is loaded.
+- **FlowGuard**: **Pause the print on a clog or tangle.** It appears when Happy Hare reports FlowGuard. Happy Hare refuses it unless sync feedback is on or the unit has an encoder, so the row is grayed out with **Needs sync feedback on, or an encoder** otherwise.
+
+Other backends show their own (usually smaller) set of sections, or none at all. **Statistics** sits below the sections when the system keeps statistics: see [Statistics](#statistics).
+
+## On the K-Touch
+
+The BigTreeTech K-Touch (ESP32) screen leaves out some of these screens to save space: Tool Map, Statistics, Path Sensors and the sensor marks on the filament path, the pause countdown, and the Happy Hare 4 controls under Accessories (FlowGuard, sync feedback and the rest), the Next load line, the Measured row and the Flow explanation.
 
 ## Tips
 

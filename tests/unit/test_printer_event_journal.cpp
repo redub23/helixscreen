@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "pause_descriptor.h"
 #include "printer_discovery.h"
 #include "printer_event_journal.h"
 #include "system/debug_bundle_collector.h"
@@ -413,6 +414,94 @@ TEST_CASE("view and bundle read the plugin's journal and the screen's alike",
     CHECK(section["entries"][0]["job"]["filename"] == "benchy.gcode");
     CHECK(build_event_journal_section(JournalSource::Screen, from_screen)["source"] == "screen");
     CHECK(build_event_journal_section(JournalSource::None, {})["source"] == "none");
+}
+
+TEST_CASE("journal entries serialize to the plugin's whole shape", "[plugin_event_journal][json]") {
+    JournalEntry rich = entry(journal_kind::kGcodeError, 1000.5, "Move out of range");
+    rich.id = 42;
+    rich.cls = "motion";
+    rich.detail = "d";
+    rich.job_id = "7";
+    rich.filename = "f.gcode";
+    rich.exception_json = R"({"type":"filament_runout"})";
+    rich.recovered = true;
+    rich.count = 3;
+    rich.last_time = 1002.5;
+    CHECK(journal_entry_to_json(rich) == json{{"id", 42},
+                                              {"time", 1000.5},
+                                              {"kind", journal_kind::kGcodeError},
+                                              {"text", "Move out of range"},
+                                              {"class", "motion"},
+                                              {"detail", "d"},
+                                              {"job", {{"job_id", "7"}, {"filename", "f.gcode"}}},
+                                              {"recovered", true},
+                                              {"exception", {{"type", "filament_runout"}}},
+                                              {"count", 3},
+                                              {"last_time", 1002.5}});
+
+    const JournalEntry plain = entry(journal_kind::kShutdown, 5.0, "x");
+    CHECK(journal_entry_to_json(plain) == json{{"id", 0},
+                                               {"time", 5.0},
+                                               {"kind", journal_kind::kShutdown},
+                                               {"text", "x"},
+                                               {"class", ""},
+                                               {"detail", ""},
+                                               {"job", nullptr},
+                                               {"recovered", false}});
+
+    CHECK(build_event_journal_section(JournalSource::Screen, {plain}) ==
+          json{{"source", "screen"}, {"entries", json::array({journal_entry_to_json(plain)})}});
+    CHECK(build_event_journal_section(JournalSource::None, {}) ==
+          json{{"source", "none"}, {"entries", json::array()}});
+
+    LocalEventJournal journal;
+    CHECK(journal.to_json() == json{{"entries", json::array()}});
+    journal.append(plain, 6.0);
+    CHECK(journal.to_json() == json{{"entries", json::array({journal_entry_to_json(plain)})}});
+}
+
+TEST_CASE("a pause carrying a firmware descriptor reads in the print status's wording",
+          "[plugin_event_journal]") {
+    const json descriptor = {{"id", 523}, {"index", 1}, {"code", 0}, {"level", 2}};
+    const std::string wording = pause_descriptor::reason_of(descriptor);
+    REQUIRE_FALSE(wording.empty());
+
+    const json wire = {{"id", 4},
+                       {"time", kT0},
+                       {"kind", "pause"},
+                       {"detail", "command"},
+                       {"exception", descriptor}};
+    const auto e = journal_entry_from_json(wire);
+    REQUIRE(e.has_value());
+    const JournalRow row = describe_journal_entry(*e);
+    CHECK(row.message == wording);
+    CHECK(row.message_tag == nullptr);
+    CHECK(journal_entry_to_json(*e)["exception"] == descriptor);
+
+    // A descriptor with no wording of its own shows its message, else the plugin's cause.
+    const auto messaged =
+        journal_entry_from_json({{"time", kT0},
+                                 {"kind", "pause"},
+                                 {"detail", "command"},
+                                 {"exception", {{"id", 1}, {"message", "Bed lost"}}}});
+    REQUIRE(messaged.has_value());
+    CHECK(describe_journal_entry(*messaged).message == "Bed lost");
+
+    const auto unworded = journal_entry_from_json(
+        {{"time", kT0}, {"kind", "pause"}, {"detail", "command"}, {"exception", {{"id", 1}}}});
+    REQUIRE(unworded.has_value());
+    CHECK(std::string(describe_journal_entry(*unworded).message_tag) == "Paused by a command");
+}
+
+TEST_CASE("a pause entry without a descriptor reads as before", "[plugin_event_journal]") {
+    const auto old = journal_entry_from_json(
+        {{"time", kT0}, {"kind", "pause"}, {"detail", "unknown"}, {"exception", json::object()}});
+    REQUIRE(old.has_value());
+    CHECK(old->exception_json.empty());
+    const JournalRow row = describe_journal_entry(*old);
+    CHECK(row.message.empty());
+    CHECK(row.message_tag == nullptr);
+    CHECK_FALSE(journal_entry_to_json(*old).contains("exception"));
 }
 
 TEST_CASE("each journal kind describes itself", "[plugin_event_journal]") {

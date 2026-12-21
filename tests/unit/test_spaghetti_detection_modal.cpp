@@ -3,6 +3,8 @@
 
 #include "ui_spaghetti_detection_modal.h"
 
+#include "printer_state.h"
+
 // LVGLUITestFixture registers ALL XML components (via
 // helix::register_xml_components()), including spaghetti_detection_modal.xml,
 // so the modal can be created from XML inside the test.
@@ -211,9 +213,7 @@ TEST_CASE_METHOD(LVGLUITestFixture, "SpaghettiDetectionModal preview follows the
     }
 }
 
-// ---------------------------------------------------------------------------
 // present_detection: the response ladder, end to end
-// ---------------------------------------------------------------------------
 // DetectionManager maps settings + policy to Suppressed / WarnOnly /
 // PauseAndRespond; present_detection is what each response does to the user.
 // A mock print makes the pause half real: SDCARD_PRINT_FILE reaches PREHEAT

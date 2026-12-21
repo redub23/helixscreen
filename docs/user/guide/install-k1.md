@@ -14,7 +14,7 @@ How to put HelixScreen on the built-in screen of a Creality K1, K1C or K1 Max: g
 
 ## Two Ways to Install
 
-- **The [HelixScreen easy installer](https://helixscreen.org/installer/)**, a desktop app. Today it installs on a K1 that already runs Simple AF or is rooted with Moonraker, and it updates an existing install. The stock-firmware path (it turns on root access and installs Simple AF for you) is coming; until it ships, use the steps on this page. See [With the Easy Installer](#with-the-easy-installer).
+- **The [HelixScreen easy installer](https://helixscreen.org/installer/)**, a desktop app coming with HelixScreen 1.2. It will install on a K1 that already runs Simple AF or is rooted with Moonraker, and update an existing install; the stock-firmware path comes later. Until then, use the steps on this page. See [With the Easy Installer](#with-the-easy-installer).
 - **By hand over SSH**, Steps 1 to 4 below. This works on every K1.
 
 ---
@@ -98,13 +98,15 @@ sh /usr/data/install.sh --local /usr/data/helixscreen-k1.zip
 - Stops the screen program that was running (Creality's own screen, GuppyScreen, or GrumpyScreen on Simple AF) and keeps it from starting at boot. On Simple AF, GrumpyScreen's boot script `/etc/init.d/S99grumpyscreen` stays on the printer but is no longer executable.
 - Keeps Creality's backend services running and starts them at every boot, so Creality Print and Creality Cloud keep working. On Simple AF those services were already removed by Simple AF.
 - Keeps SSH working: on stock firmware, SSH was started by the screen program the installer turns off, so the installer starts it on its own.
-- Installs HelixScreen to `/usr/data/helixscreen` with the boot service `/etc/init.d/S99helixscreen`, and adds HelixScreen to Moonraker's update manager so Fluidd or Mainsail can update it.
+- Installs HelixScreen to `/usr/data/helixscreen` with the boot service `/etc/init.d/S99helixscreen`, and adds HelixScreen to Moonraker's update manager so Fluidd or Mainsail can update it on the Stable channel.
 
 The installer warns if Moonraker does not seem to be running. If you see that warning, finish Step 3 first.
 
 ---
 
 ## With the Easy Installer
+
+> **Coming with HelixScreen 1.2:** the easy installer is not released yet. Until it is, install from the command line as this page describes.
 
 The [easy installer](https://helixscreen.org/installer/) recognizes the model by the name the printer reports (`CR-K1`, `K1C` or `CR-K1 Max`) and stops on anything else. It signs in as `root` with the password `creality_2023` (if you changed it, type yours when asked) and picks a path:
 
@@ -165,7 +167,7 @@ Both logs are kept outside the HelixScreen folder, so an update does not delete 
 ## Updating
 
 - **On the touchscreen:** **Settings > Updates**. See [Updates](settings/updates.md).
-- **From Fluidd or Mainsail**, if you have one: HelixScreen is listed in the update manager.
+- **From Fluidd or Mainsail**, if you have one: HelixScreen is listed in the update manager while you follow the Stable channel. On Beta or Dev, update from the touchscreen.
 - **Over SSH**, with the installer HelixScreen keeps in its own folder:
 
   ```bash

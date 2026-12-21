@@ -146,7 +146,7 @@ void SpoolmanListView::configure_row(RowWidgets& rw, const SpoolInfo& spool, int
 
         // remaining_percent() reports 0 for an unweighed spool, which is honest for
         // the percent label but would draw the spool empty. Weightless draws full.
-        float fill_level = (spool.initial_weight_g > 0)
+        float fill_level = (spool.initial_weight_g > 0 && spool.remaining_known())
                                ? static_cast<float>(spool.remaining_percent()) / 100.0f
                                : 1.0f;
         ui_spool_canvas_set_fill_level(rw.canvas, fill_level);
@@ -178,27 +178,37 @@ void SpoolmanListView::configure_row(RowWidgets& rw, const SpoolInfo& spool, int
 
     if (rw.weight_label) {
         // Grams here; the row's percent column beside it carries the percent.
-        const std::string weight = helix::format_spool_grams(spool.remaining_weight_g);
+        // A weight the source does not state reads "Unknown", never "-1 g" or "0 g".
+        const std::string weight = spool.remaining_known()
+                                       ? helix::format_spool_grams(spool.remaining_weight_g)
+                                       : std::string(lv_tr("Unknown"));
         // DECLARATIVE_OK: a recycled pool row rebound to the spool it now shows
         lv_label_set_text(rw.weight_label, weight.c_str());
     }
 
     if (rw.percent_label) {
-        char percent_buf[16];
-        helix::format::format_percent(static_cast<int>(spool.remaining_percent()), percent_buf,
-                                      sizeof(percent_buf));
+        char percent_buf[16] = "";
+        if (spool.remaining_known()) {
+            // A spool of unstated size reads 0%.
+            const int percent =
+                helix::spool_remaining_percent(static_cast<float>(spool.remaining_weight_g),
+                                               static_cast<float>(spool.initial_weight_g));
+            helix::format::format_percent(std::max(0, percent), percent_buf, sizeof(percent_buf));
+        }
         // DECLARATIVE_OK: a recycled pool row rebound to the spool it now shows
         lv_label_set_text(rw.percent_label, percent_buf);
     }
 
     // Low stock warning
     if (rw.low_stock_icon) {
+        // DECLARATIVE_OK: a recycled pool row rebound to the spool it now shows
         lv_obj_set_hidden(rw.low_stock_icon, !spool.is_low());
     }
 
     // Active spool: show checkmark + highlight row with checked state
     bool is_active = (spool.id == active_spool_id);
     if (rw.active_indicator) {
+        // DECLARATIVE_OK: a recycled pool row rebound to the spool it now shows
         lv_obj_set_hidden(rw.active_indicator, !is_active);
     }
     lv_obj_set_state(rw.root, LV_STATE_CHECKED, is_active);
@@ -354,6 +364,7 @@ void SpoolmanListView::update_active_indicators(const std::vector<SpoolInfo>& sp
         lv_obj_set_state(rw.root, LV_STATE_CHECKED, is_active);
 
         if (rw.active_indicator) {
+            // DECLARATIVE_OK: a recycled pool row rebound to the spool it now shows
             lv_obj_set_hidden(rw.active_indicator, !is_active);
         }
     }

@@ -37,6 +37,8 @@
 #include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
+#include "printer_discovery.h"
+#include "printer_profile_state.h"
 #include "printer_state.h"
 #include "save_config_restart.h"
 #include "z_offset_utils.h"
@@ -236,6 +238,8 @@ TEST_CASE_METHOD(ExpectedRestartFixture, "bed-mesh SAVE_CONFIG initiates the res
 
 TEST_CASE_METHOD(ExpectedRestartFixture, "input-shaper SAVE_CONFIG initiates the restart contract",
                  "[expectedrestart][1359]") {
+    // The settings layer takes no change while the app's Klippy is not ready.
+    get_printer_state().set_klippy_state_sync(helix::KlippyState::READY);
     InputShaperPanel panel;
     panel.set_api(&client, &api);
     // The merged panel refuses to SAVE_CONFIG with nothing selected (the

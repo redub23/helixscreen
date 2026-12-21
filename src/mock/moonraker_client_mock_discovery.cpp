@@ -13,6 +13,7 @@
 #include "mock_persona.h"
 #include "moonraker_client_mock.h"
 #include "moonraker_client_mock_internal.h"
+#include "printer_discovery.h"
 #include "timelapse_host_mock.h"
 #include "tool_state.h"
 
@@ -163,10 +164,23 @@ void MoonrakerClientMock::Impl::apply_written_config() {
         std::lock_guard<std::mutex> lock(written_config_mutex_);
         written.swap(written_config_);
     }
+    // A mock switch for the failure a real restart can show: Klipper comes back ready on a
+    // config whose values differ from what the edit wrote.
+    const bool keeps_old_values = helix::env_flag("HELIX_MOCK_RESTART_KEEPS_OLD_VALUES");
     for (const auto& [path, content] : written) {
+        if (keeps_old_values) {
+            spdlog::info("[MoonrakerClientMock] Restart keeps the old values of {}", path);
+            continue;
+        }
         const auto extruder = extruder_options(content);
         if (!extruder) {
             continue;
+        }
+        if (const auto nozzle = extruder->find("nozzle_diameter"); nozzle != extruder->end()) {
+            if (const auto mm = helix::text_io::parse_leading<double>(nozzle->second);
+                mm && *mm > 0.0) {
+                extruder_nozzle_diameter_ = *mm;
+            }
         }
         const auto control = extruder->find("control");
         const auto fan = extruder->find("cooling_fan");
@@ -506,6 +520,34 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
             mock_objects.push_back(obj);
         }
         break;
+    case PrinterType::ELEGOO_CC2:
+        // COSMOS's shared macros, and the CC2's own from its macros.cfg (M6211, G180) and
+        // machine.cfg (the front-cover switch).
+        for (const char* obj : {"configfile",
+                                "print_stats",
+                                "virtual_sdcard",
+                                "pause_resume",
+                                "display_status",
+                                "screws_tilt_adjust",
+                                "gcode_macro _COSMOS_SETTINGS",
+                                "gcode_macro SAVE_CONFIG",
+                                "gcode_macro _KAMP_Settings",
+                                "gcode_macro LINE_PURGE",
+                                "gcode_macro ELEGOO_PURGE",
+                                "gcode_macro SMART_PARK",
+                                "gcode_macro PRINT_START",
+                                "gcode_macro PRINT_END",
+                                "gcode_macro CLEAN_NOZZLE",
+                                "gcode_macro MOVE_TO_TRAY",
+                                "gcode_macro KICK",
+                                "gcode_macro M6211",
+                                "gcode_macro G180",
+                                "gcode_macro CUT_FILAMENT",
+                                "gcode_macro CALIBRATE_Z_OFFSET",
+                                "gcode_button toolhead_front_cover_detection"}) {
+            mock_objects.push_back(obj);
+        }
+        break;
     case PrinterType::FLASHFORGE_AD5X:
         // The stock AD5X's public IFS macro, which names the machine. The IFS
         // itself is native Z-Mod's, published by the persona's default AMS mode
@@ -524,9 +566,10 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
             // tensioners, the BELT_TENSION macro, and motor_control's Python
             // CALIBRATE_CUT_POS, which is no gcode_macro. `box` rides on
             // is_mock_cfs() (HELIX_MOCK_AMS=cfs); the cutter calibration needs it.
-            for (const char* obj : {"motor_control", "fan_feedback", "temperature_sensor mcu_temp",
-                                    "chamber_heater_circulation_fan chamber_heater_fan",
-                                    "belt_mdl x", "belt_mdl y", "gcode_macro BELT_TENSION"}) {
+            for (const char* obj :
+                 {"motor_control", "fan_feedback", "temperature_sensor mcu_temp",
+                  "chamber_heater_circulation_fan chamber_heater_fan", "belt_mdl x", "belt_mdl y",
+                  "gcode_macro BELT_TENSION", "led_idle_manager"}) {
                 mock_objects.push_back(obj);
             }
             break;
@@ -550,7 +593,10 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
               "defect_detection", "gcode_macro FILAMENT_DT_UPDATE", "gcode_macro FILAMENT_DT_QUERY",
               "gcode_macro EXTRUDER_OFFSET_ACTION_PROBE_CALIBRATE_ALL",
               "gcode_macro _EXTRUDER_OFFSET_ACTION_PRESTART",
-              "gcode_macro _EXTRUDER_OFFSET_ACTION_EXIT"}) {
+              "gcode_macro _EXTRUDER_OFFSET_ACTION_EXIT",
+              // Firmware 2.2.0's motor phase stepping.
+              "phase_stepping", "phase_stepping stepper_x", "phase_stepping stepper_y",
+              "phase_stepping_calibrate", "stepper_resonance_calibrate"}) {
             mock_objects.push_back(obj);
         }
         // The per-head hooks the offset calibration steps run.
@@ -660,6 +706,11 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     if (is_mock_happy_hare()) {
         mock_objects.push_back("mmu");
         mock_objects.push_back("mmu_machine");
+        // Happy Hare persists its statistics and counters in save_variables.
+        if (std::find(mock_objects.begin(), mock_objects.end(), "save_variables") ==
+            mock_objects.end()) {
+            mock_objects.push_back("save_variables");
+        }
     }
 
     // Probe objects: HELIX_MOCK_PROBE_TYPE, else the persona's own probe
@@ -721,6 +772,14 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     } else if (printer_type_ == PrinterType::ELEGOO_CC1) {
         // The chassis runout switch, named as in assets/config/presets/cc1.json.
         mock_objects.push_back("filament_switch_sensor filament_sensor");
+    } else if (printer_type_ == PrinterType::ELEGOO_CC2) {
+        // COSMOS's canvas.cfg removes the CC2's own runout sensors; without a CANVAS they
+        // read through canvas_filament_sensor.
+        if (!is_mock_afc_rig()) {
+            mock_objects.push_back("canvas_filament_sensor");
+            mock_objects.push_back("filament_switch_sensor filament_sensor");
+            mock_objects.push_back("filament_motion_sensor filament_motion");
+        }
     } else if (printer_type_ == PrinterType::FLASHFORGE_AD5X) {
         // The toolhead switch, named as in assets/config/presets/ad5x.json.
         mock_objects.push_back("filament_switch_sensor head_switch_sensor");
@@ -875,9 +934,10 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     // Native Z-Mod IFS mock modes (HELIX_MOCK_AMS=ifs, ifs-jacker): Z-Mod's own IFS
     // objects and the stock IFS sensors, which discovery reads as AD5X IFS.
     if (is_mock_zmod_ifs()) {
-        for (const char* obj : {"zmod", "zmod_ifs", "zmod_color", "save_variables",
-                                "filament_motion_sensor ifs_motion_sensor",
-                                "filament_switch_sensor head_switch_sensor"}) {
+        for (const char* obj :
+             {"zmod", "zmod_ifs", "zmod_color", "save_variables", "gcode_macro SAVE_ZMOD_DATA",
+              "filament_motion_sensor ifs_motion_sensor",
+              "filament_switch_sensor head_switch_sensor"}) {
             if (std::find(mock_objects.begin(), mock_objects.end(), obj) == mock_objects.end()) {
                 mock_objects.push_back(obj);
             }
@@ -932,6 +992,15 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         }
     }
 
+    // HELIX_MOCK_FF_VDS: the ff-vds Klipper module's status object.
+    if (ff_vds_enabled()) {
+        mock_objects.push_back("ff_vds");
+    }
+    // HELIX_MOCK_LANETAG: lanetag-klipper's status object.
+    if (lanetag_enabled()) {
+        mock_objects.push_back("lanetag_klipper");
+    }
+
     append_skip_wrapper_objects(mock_objects);
     const std::vector<std::string> all_objects = first_listed(mock_objects);
 
@@ -976,6 +1045,12 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
                                 {"position_max", axis_max.y},
                                 {"rotation_distance", 40.0},
                                 {"full_steps_per_rotation", 200}};
+    // motors-sync runs on all-wheel-drive printers: the second X and Y motors
+    // come with it, as [stepper_x1] / [stepper_y1].
+    const bool awd =
+        std::find(all_objects.begin(), all_objects.end(), "motors_sync") != all_objects.end();
+    awd_steppers_.store(awd);
+    mock_config.merge_patch(awd_stepper_sections());
     mock_config["stepper_z"] = {{"position_min", axis_min.z},
                                 {"position_max", axis_max.z},
                                 {"position_endstop", stepper_z_position_endstop()}};
@@ -995,6 +1070,9 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         hw.parse_probe_xy_offset(mock_config);
         hw.parse_z_position_endstop(mock_config);
         hw.parse_calibration_in_config(mock_config);
+        if (awd) {
+            hw.parse_stepper_geometry(mock_config);
+        }
         macros_snapshot = hw.macros();
     });
 
@@ -1077,6 +1155,13 @@ void MoonrakerClientMock::Impl::rebuild_hardware_from_lists() {
     }
     for (const auto& obj : additional_objects_) {
         objects.push_back(obj);
+    }
+    // The ff-vds module is not part of any discovery list, so a rebuild keeps it here.
+    if (ff_vds_enabled()) {
+        objects.push_back("ff_vds");
+    }
+    if (lanetag_enabled()) {
+        objects.push_back("lanetag_klipper");
     }
 
     // Chamber-backend surfaces (bare diagnostics object, filter-fan pin) are

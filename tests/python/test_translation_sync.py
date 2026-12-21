@@ -19,9 +19,7 @@ sys.path.insert(0, str(scripts_dir))
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "translation_sync"
 
 
-# =============================================================================
 # Test Fixtures
-# =============================================================================
 
 
 @pytest.fixture
@@ -72,9 +70,7 @@ def sample_xml_content():
     """)
 
 
-# =============================================================================
 # Test: Extractor Module
-# =============================================================================
 
 
 class TestExtractSimpleText:
@@ -538,9 +534,7 @@ class TestExtractHeaderRules:
         assert "Other Status" in result
 
 
-# =============================================================================
 # Test: YAML Manager Module
-# =============================================================================
 
 
 class TestYamlMergeNewKeys:
@@ -958,6 +952,24 @@ class TestYamlSurgicalDeletion:
         # Re-deleting is a no-op (keys already gone).
         assert delete_obsolete_keys(yaml_dir, {"Dead One"}) == 0
 
+    def test_delete_takes_the_keys_plural_forms_with_it(self, tmp_path):
+        """A deleted key's entry in plurals/<locale>.yml goes too, and only the
+        locale files' entries are counted."""
+        from translations.obsolete import delete_obsolete_keys
+
+        yaml_dir = tmp_path / "translations"
+        (yaml_dir / "plurals").mkdir(parents=True)
+        (yaml_dir / "ru.yml").write_text(
+            "locale: ru\ntranslations:\n  '%d dead': '%d мёртвых'\n  '%d kept': '%d живых'\n")
+        (yaml_dir / "plurals" / "ru.yml").write_text(
+            "locale: ru\ntranslations:\n"
+            "  '%d dead':\n    one: '%d мёртвый'\n    few: '%d мёртвых'\n"
+            "  '%d kept':\n    one: '%d живой'\n")
+
+        assert delete_obsolete_keys(yaml_dir, {"%d dead"}) == 1
+        assert (yaml_dir / "plurals" / "ru.yml").read_text() == (
+            "locale: ru\ntranslations:\n  '%d kept':\n    one: '%d живой'\n")
+
 
 class TestYamlDryRun:
     """Test dry-run mode for YAML operations."""
@@ -977,9 +989,7 @@ class TestYamlDryRun:
         assert (sample_yaml_dir / "en.yml").read_text() == original_en
 
 
-# =============================================================================
 # Test: Coverage Module
-# =============================================================================
 
 
 class TestCoverageStats:
@@ -1032,9 +1042,7 @@ class TestCoverageReport:
         assert any(char.isdigit() for char in report)
 
 
-# =============================================================================
 # Test: Obsolete Detection Module
-# =============================================================================
 
 
 class TestObsoleteDetection:
@@ -1219,9 +1227,7 @@ class TestObsoleteActions:
         assert (yaml_dir / "en.yml").read_text() == original
 
 
-# =============================================================================
 # Test: CLI Interface
-# =============================================================================
 
 
 class TestCliSyncCommand:
@@ -1353,9 +1359,7 @@ class TestCliObsoleteCommand:
         assert result.would_delete > 0
 
 
-# =============================================================================
 # Test: Integration
-# =============================================================================
 
 
 class TestFullWorkflow:

@@ -297,7 +297,8 @@ release only while that moves it forward: a stable `1.1.2` goes to a beta manife
 `1.1.1`, and skips one already at `1.2.0-beta.1` while stable still publishes.
 
 Each maintenance line carries its own value, so cutting a release is just tagging
-the right branch (`release/1.0` holds `stable`, `main` holds `dev`).
+the right branch (`release/1.0` holds `stable`; `main` holds `dev` while it ships alphas
+and `beta` while it ships betas and release candidates).
 
 **Why not derive it from the tag.** Routing is a property of the branch, not of the
 version string. Three things break when the tag decides: the `dev` channel cannot
@@ -308,7 +309,7 @@ tested on a prerelease channel while still belonging to the stable line. Declari
 the channel in a tracked file per branch makes cutting a release nothing but tagging
 the right branch. The version string is then free to say only what it means:
 `1.1.0-beta.3` is the third beta of 1.1, and `helix::version::Version` orders it
-below `1.1.0` on precedence. See `RELEASE_PROCESS.md` § "The trunk's alpha line".
+below `1.1.0` on precedence. See `RELEASE_PROCESS.md` § "The trunk's prerelease line".
 
 **Stable does not publish to `dev`.** The `dev` channel follows the devel line, whose
 alphas of the next minor outrank every stable release of the current one.
@@ -532,7 +533,7 @@ itself to that thread via `queue_update()`, with a 5s backstop in case no main l
 
 1. **Safety check**: Refuses to download while a job holds the machine: a print preparing, active or paused.
 2. **Signature gate**: Refuses a release that did not come from a manifest whose signature verified, or has no SHA-256 (`helix::release_is_verified()`).
-3. **Directory selection**: Scans candidate directories (`$TMPDIR`, `/tmp`, `/data`, `$HOME`, etc.) and picks the one with the **most free space** (at least 50 MB required, and for a known size four times the archive plus 28 MB: what `install.sh` needs beside the download to extract, and 8 MB for its rounding and the script it extracts first).
+3. **Directory selection**: Scans candidate directories (`$TMPDIR`, `/tmp`, `/data`, `$HOME`, etc.) and picks the one with the **most free space** (at least 50 MB required, and for a known size three times the archive plus 28 MB: what `install.sh` needs beside the download to extract, and 8 MB for its rounding and the script it extracts first).
 4. **HTTP download**: Uses `helix::tls::trusted_download()` with progress callback. UI updates throttled to every 2%.
 5. **Size validation**: Rejects files < 1 MB or > 150 MB.
 6. **Archive verification**: Validates archive integrity (python's `zipfile.testzip()` when python3 can test, `unzip -l` when it cannot, `gunzip -t` for a tar.gz from an older release) via `safe_exec()` (fork/exec, no shell).
@@ -729,7 +730,7 @@ Locations used in the table:
 | `self_restart_sentinel` (fallback dir; the update unit and the launcher use `<install parent>/.helixscreen/`, the same directory whenever the install is under `$HOME`). Empty, or install.sh's PID while it runs. Legacy copy: `/tmp/helixscreen_self_restart` | The app before install.sh (with its PID) and before the restart (`UpdateChecker::write_self_restart_sentinel`); the launcher during a rollback restore | `helixscreen-update.service`: skips its restart while it exists, because the watchdog handles it. The app: `sentinel_installer_running` and `settle_sentinel_after_connect` | The app: `settle_self_restart_sentinel` when nothing installed; `settle_sentinel_after_connect` once it is older than `kFreshSentinelSeconds` after Moonraker connects; the legacy path on every connect | `helixscreen-update.path` skips the restart after a later Moonraker update, so Mainsail shows a new version while the old one runs |
 | `update_success.json` (writable dir of the new install; JSON `version`, `from_version`, `platform`, `timestamp`) | `TelemetryManager::write_update_success_flag`, called by the app after a successful install and before the restart | `TelemetryManager::check_previous_update` at init: enqueues the `update_success` event. Crash checks: a `<dir>/crash.txt` beside it is the old binary dying after the swap, so it is not reported | `check_previous_update`, always, even when telemetry is off or the file is malformed | A real crash hidden from telemetry as an update restart |
 | `<dir>/crash.txt` (writable dir) | The app's crash handler, or the watchdog for a signal death (`crash_record::write_external`) | `TelemetryManager` (crash event) and `CrashReporter::consume_crash_file`, which rotates it to `<dir>/crash_1.txt` | Rotated at the next start; the installer deletes the old tree's crash files from the config it restores | A repeated crash report, or one wrongly suppressed while `update_success.json` also exists |
-| `.crash_restart_count` (writable dir). One start timestamp per line | The app at every start (`src/application/process_guards.cpp#crash_loop_detected_and_record`) | The app: three starts in 120 s is a crash loop and enters Safe Mode, and with an armed guard writes `update_rollback.request` | A clean shutdown or a supervisor SIGTERM clears it (`clear_crash_marker_signal_safe`); the launcher clears it on a restore; the installer deletes it from the config it restores into a new tree | A false crash loop on the next start, and Safe Mode |
+| `.crash_restart_count` (writable dir). One start per line: kernel boot id and seconds since boot | The app at every start (`src/application/process_guards.cpp#crash_loop_detected_and_record`) | The app: three starts in 120 s within one boot is a crash loop and enters Safe Mode, and with an armed guard writes `update_rollback.request` | A clean shutdown or a supervisor SIGTERM clears it (`clear_crash_marker_signal_safe`); the launcher clears it on a restore; the installer deletes it from the config it restores into a new tree | A false crash loop on the next start, and Safe Mode |
 | `safe_mode.flag` (writable dir, fallback `/tmp/helix-screen-safe-mode.flag`) | The watchdog, when the user picks Safe Mode after a crash loop (`write_safe_mode_marker`) | The app at start (`src/application/process_guards.cpp#consume_safe_mode_marker`): boots without the Moonraker connection | The app on reading; the launcher on a restore (`helix_rollback_clear_trial_markers`) | One start without the printer connection |
 | `.uninstalling` (`/var/lib/helixscreen/` and `<install parent>/.helixscreen/`). Empty | `uninstall.sh` before any destructive work | `helixscreen-update.service`: does not restart helixscreen while it exists | `clean_helix_state_dirs` at the end of the uninstall | An update restart that never happens on that device |
 | `.helixscreen-update.tar.gz` or `.zip`, with `.validate` and `.installer` scratch dirs (the writable directory with the most free space, never inside the install root; `compute_update_staging_dir`) | The app while downloading | The app (ELF check, installer extraction) and `install.sh --local` | The app after the install and on every failure path | Occupied space on a small partition; the next download overwrites it |
@@ -1118,7 +1119,7 @@ Run with:
 
 **Symptom**: "Error: No space for download"
 
-- The checker requires the archive plus three times the archive plus 28 MB free in the download directory (what `install.sh` needs beside the download to extract it, and 8 MB for its rounding and the installer script it extracts first; 50 MB at the minimum)
+- The checker requires the archive plus twice the archive plus 28 MB free in the download directory (what `install.sh` needs beside the download to extract it, and 8 MB for its rounding and the installer script it extracts first; 50 MB at the minimum)
 - Check disk space: `df -h`
 - On embedded devices, `/tmp` may be a small tmpfs. The checker tries `/data`, `/mnt/data`, and other persistent storage paths.
 

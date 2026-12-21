@@ -26,11 +26,14 @@
 #include "moonraker_error.h"
 #include "moonraker_types.h"
 #include "print_control_buttons.h"
+#include "printer_discovery.h"
 #include "printer_event_journal.h"
+#include "printer_print_state.h"
 #include "printer_recovery_service.h"
 #include "printer_state.h"
 #include "recovery_modal_presenter.h"
 #include "rpc_error_correlation.h"
+#include "runout_surface_ownership.h"
 
 #include <spdlog/spdlog.h>
 
@@ -372,6 +375,15 @@ void GcodeErrorRouter::present_recovery_modal(const ErrorEvent& e) {
     presenter_.present(e);
 }
 
+bool dialog_restates_shown_cause(const ErrorEvent& e, PresentAs how) {
+    // Only a dialog stands a dialog down, never a toast. A dialog with recovery
+    // actions always opens: the cause's dialog may not have offered them.
+    if (how != PresentAs::MODAL || e.command_refusal)
+        return false;
+    return fault_surface_correlation::modal_recently_surfaced_within(e.detail) ||
+           fault_surface_correlation::modal_recently_surfaced_within(e.raw_detail);
+}
+
 RecoverDispatch decide_recover_dispatch(const ErrorEvent& e) {
     if (e.recovery_actions.empty())
         return RecoverDispatch::PLAIN_TOAST;
@@ -543,6 +555,7 @@ void GcodeErrorRouter::show_deferred(const ErrorEvent& e, PresentAs how,
     case PresentAs::MODAL:
         // CRITICAL without a recovery action -- see helix::ui::modal_title_for().
         ui_notification_printer_fault(helix::ui::modal_title_for(e), e.detail.c_str());
+        helix::runout_ownership::note_fault_alert(e, helix::ui::modal_title_for(e));
         break;
     case PresentAs::MODAL_WITH_RECOVER:
         present_recovery_modal(e);
@@ -552,6 +565,13 @@ void GcodeErrorRouter::show_deferred(const ErrorEvent& e, PresentAs how,
             return; // nothing was shown; do not count it
         break;
     case PresentAs::TOAST:
+        if (e.notice) {
+            if (e.title.empty())
+                ui_notification_warning(short_form.c_str());
+            else
+                ui_notification_warning(e.title.c_str(), short_form.c_str());
+            break;
+        }
         // A classifier that named the fault leads with that name.
         ui_notification_error(e.title.empty() ? lv_tr("Klipper Error") : e.title.c_str(),
                               short_form.c_str(), /*modal=*/false);
@@ -635,11 +655,14 @@ void GcodeErrorRouter::process_line(const std::string& line, bool firmware_repor
         ev->severity = ErrorSeverity::WARNING;
     }
 
-    spdlog::error("[GcodeError] sev={} src={} code={}: {}", static_cast<int>(ev->severity),
-                  static_cast<int>(ev->source), ev->code.empty() ? "-" : ev->code, ev->detail);
+    spdlog::log(ev->notice ? spdlog::level::info : spdlog::level::err,
+                "[GcodeError] sev={} src={} code={}{}: {}", static_cast<int>(ev->severity),
+                static_cast<int>(ev->source), ev->code.empty() ? "-" : ev->code,
+                ev->notice ? " notice" : "", ev->detail);
     // Support threads need the firmware's exact line, which worded text replaces.
     if (!ev->raw_detail.empty() && ev->raw_detail != ev->detail) {
-        spdlog::error("[GcodeError] firmware said: {}", ev->raw_detail);
+        spdlog::log(ev->notice ? spdlog::level::info : spdlog::level::err,
+                    "[GcodeError] firmware said: {}", ev->raw_detail);
     }
 
     // Release an optimistic Pause/Resume spinner. A RESUME macro can refuse by
@@ -648,8 +671,11 @@ void GcodeErrorRouter::process_line(const std::string& line, bool firmware_repor
     // otherwise sit disabled on "Resuming..." until the backstop. The buttons
     // decide whether this error ended the action. Deliberately BEFORE the
     // RPC-dedup return below: that suppression is about avoiding a duplicate
-    // *toast*, not about whether the command failed.
-    ui::PrintControlButtons::instance().notify_printer_error(ev->detail);
+    // *toast*, not about whether the command failed. A notice reports no
+    // failure, so it leaves a pending action alone.
+    if (!ev->notice) {
+        ui::PrintControlButtons::instance().notify_printer_error(ev->detail);
+    }
 
     // Cross-source dedup: when an RPC caller triggered the gcode that
     // emitted this error, the caller's error_cb already surfaced a
@@ -685,6 +711,12 @@ void GcodeErrorRouter::process_line(const std::string& line, bool firmware_repor
         spdlog::info("[GcodeError] Suppressing duplicate toast (already surfaced): {}", ev->detail);
         return;
     }
+    const bool modal_arm = how == PresentAs::MODAL || how == PresentAs::MODAL_WITH_RECOVER;
+    if (dialog_restates_shown_cause(*ev, how)) {
+        spdlog::info("[GcodeError] Suppressing duplicate dialog (already surfaced): {}",
+                     ev->detail);
+        return;
+    }
 
     // Not recorded as surfaced: every head's runout shares one detail text,
     // and another head's runout must still reach the screen.
@@ -714,6 +746,7 @@ void GcodeErrorRouter::process_line(const std::string& line, bool firmware_repor
         case PresentAs::MODAL:
             // CRITICAL without a recovery action -- see helix::ui::modal_title_for().
             ui_notification_printer_fault(helix::ui::modal_title_for(*ev), ev->detail.c_str());
+            helix::runout_ownership::note_fault_alert(*ev, helix::ui::modal_title_for(*ev));
             break;
         case PresentAs::MODAL_WITH_RECOVER:
             present_recovery_modal(*ev);
@@ -736,9 +769,12 @@ void GcodeErrorRouter::process_line(const std::string& line, bool firmware_repor
     // notification for the fault just shown. Both spellings are recorded: the
     // bridge holds the backend's operation_detail, which matches Klipper's raw
     // wording, while the wording table may have reworded `detail`.
-    fault_surface_correlation::record_surfaced(ev->detail);
+    // A held presentation has not reached the screen yet, so it does not count
+    // as a dialog that can stand down a later one.
+    const bool shown_as_modal = modal_arm && !coded_twin_may_follow;
+    fault_surface_correlation::record_surfaced(ev->detail, shown_as_modal);
     if (ev->raw_detail != ev->detail) {
-        fault_surface_correlation::record_surfaced(ev->raw_detail);
+        fault_surface_correlation::record_surfaced(ev->raw_detail, shown_as_modal);
     }
 }
 
@@ -872,6 +908,7 @@ void GcodeErrorRouter::on_connected() {
                     // duplicating.
                     ui_notification_printer_fault(helix::ui::modal_title_for(*ev),
                                                   ev->detail.c_str());
+                    helix::runout_ownership::note_fault_alert(*ev, helix::ui::modal_title_for(*ev));
                     return;
                 }
             }),

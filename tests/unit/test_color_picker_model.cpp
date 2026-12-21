@@ -34,9 +34,7 @@ using Kind = ColorRecents::Kind;
 
 } // namespace
 
-// ---------------------------------------------------------------------------
 // Palettes
-// ---------------------------------------------------------------------------
 
 TEST_CASE("Palette tables have the grid sizes their callers lay out", "[color_picker]") {
     CHECK(helix::color_palette(ColorPalette::Filament).size() == 60);
@@ -76,9 +74,7 @@ TEST_CASE("The LED grid's first row runs warm to cool", "[color_picker]") {
     }
 }
 
-// ---------------------------------------------------------------------------
 // HSV
-// ---------------------------------------------------------------------------
 
 TEST_CASE("HSV converts both ways for primaries and grays", "[color_picker]") {
     CHECK(helix::rgb_to_hsv(0xFF0000) == Hsv{0, 100, 100});
@@ -147,9 +143,7 @@ TEST_CASE("A channel change recomputes the RGB", "[color_picker]") {
     CHECK(m.rgb() == 0x0000FF);
 }
 
-// ---------------------------------------------------------------------------
 // Hex keypad
-// ---------------------------------------------------------------------------
 
 TEST_CASE("Hex keypad: OK waits for six digits, backspace removes one", "[color_picker]") {
     HexKeypad k;
@@ -171,9 +165,7 @@ TEST_CASE("Hex keypad: OK waits for six digits, backspace removes one", "[color_
     CHECK_FALSE(k.push('G'));
 }
 
-// ---------------------------------------------------------------------------
 // Recents
-// ---------------------------------------------------------------------------
 
 TEST_CASE_METHOD(HelixTestFixture, "Recents: a fresh install reads the seed lists",
                  "[color_picker]") {
@@ -182,20 +174,22 @@ TEST_CASE_METHOD(HelixTestFixture, "Recents: a fresh install reads the seed list
     CHECK(ColorRecents::list(Kind::Led) == ColorRecents::seed(Kind::Led));
 }
 
-TEST_CASE_METHOD(HelixTestFixture, "Recents: newest first, and a repeat moves to the front",
+TEST_CASE_METHOD(HelixTestFixture, "Recents: a new color leads, and a repeat keeps its place",
                  "[color_picker]") {
     forget_recents();
     ColorRecents::remember(Kind::Filament, 0x112233);
-    auto l = ColorRecents::list(Kind::Filament);
+    const auto l = ColorRecents::list(Kind::Filament);
     CHECK(l.front() == 0x112233);
     CHECK(l.size() == ColorRecents::seed(Kind::Filament).size() + 1);
 
-    const uint32_t white = 0xFFFFFF; // in the seed, not at its front
-    ColorRecents::remember(Kind::Filament, white);
-    l = ColorRecents::list(Kind::Filament);
-    CHECK(l[0] == white);
-    CHECK(l[1] == 0x112233);
-    CHECK(std::count(l.begin(), l.end(), white) == 1);
+    ColorRecents::remember(Kind::Filament, 0xFFFFFF); // in the seed, not at its front
+    CHECK(ColorRecents::list(Kind::Filament) == l);
+
+    // Several at once: only the ones the list lacks join it, in their order.
+    ColorRecents::remember_all(Kind::Filament, {0x445566, 0x112233, 0x778899});
+    std::vector<uint32_t> expected{0x445566, 0x778899};
+    expected.insert(expected.end(), l.begin(), l.end());
+    CHECK(ColorRecents::list(Kind::Filament) == expected);
 }
 
 TEST_CASE_METHOD(HelixTestFixture, "Recents: the cap drops the oldest", "[color_picker]") {

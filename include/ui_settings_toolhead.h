@@ -24,9 +24,9 @@
 
 #include "core/static_panel_registry.h"
 #include "core/subject.h"
-#include "klipper_config_editor.h"
 #include "nozzle_size.h"
 #include "overlay_base.h"
+#include "setting_apply.h"
 #include "subject_managed_panel.h"
 #include "unit_colors.h"
 
@@ -70,8 +70,15 @@ class ToolheadSettingsOverlay : public OverlayBase {
     void on_colors_picked(int extruder_index, int option);
     void on_color_clicked(int extruder_index, UnitColorRegion region);
 
+    /// Shows the page with the Colors row of the head heated by @p extruder (empty: the active
+    /// tool's) in view. False, showing nothing, for a head with no colors to pick: a stock
+    /// head, or an extruder the printer does not list.
+    bool show_head_colors(lv_obj_t* parent_screen, const std::string& extruder);
+
   private:
     void populate();
+    /// Scrolls the Colors row of head @p extruder_index into view.
+    void scroll_to_colors(int extruder_index);
 
     /// Executes @p plan, after the confirmation it calls for.
     /// What a pick asks for: a size in mm, or a flow variant, on one head.
@@ -97,9 +104,10 @@ class ToolheadSettingsOverlay : public OverlayBase {
     char summary_buf_[160] = {};
     helix::Subject summary_{};
     helix::Subject head_count_{};
-    helix::system::KlipperConfigEditor config_editor_;
+    helix::settings_apply::SettingApplier applier_;
 
     void on_ui_destroyed() override {
+        colors_focus_ = -1;
         list_.reset();
     }
     helix::ui::WidgetRef list_;
@@ -107,10 +115,17 @@ class ToolheadSettingsOverlay : public OverlayBase {
     /// for as long as the page stays open.
     std::set<std::string> custom_colors_;
     helix::ui::ColorPickerModal color_picker_;
+    /// The head whose Colors row the page scrolls to once its cards are built, or -1.
+    int colors_focus_ = -1;
 };
 
 inline ToolheadSettingsOverlay& get_toolhead_settings_overlay() {
     return lazy_global<ToolheadSettingsOverlay>("ToolheadSettingsOverlay");
 }
+
+/// A long press on the drawing of the head heated by @p extruder (empty: the active tool's):
+/// opens its Colors row on the current screen. False, opening nothing, for a head with no
+/// colors to pick.
+bool open_head_colors(const std::string& extruder);
 
 } // namespace helix::settings

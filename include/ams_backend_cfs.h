@@ -23,6 +23,7 @@ namespace helix::printer {
 #include "ams_print_routing.h"
 #include "ams_slot_material_codes.h"
 #include "ams_spoolman_tag_links.h"
+#include "ams_step_model.h"
 #include "ams_subscription_backend.h"
 #include "async_lifetime_guard.h"
 #include "cfs_daemon_sync.h"
@@ -40,6 +41,7 @@ namespace helix::printer {
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -136,7 +138,8 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
                       public IPrintRouting,
                       public IPrintAreaIntrusion,
                       public ISpoolmanTagLinks,
-                      public helix::ISlotMaterialCodes {
+                      public helix::ISlotMaterialCodes,
+                      public helix::IStepOperation {
   public:
     AmsBackendCfs(IMoonrakerAPI* api, helix::IMoonrakerClient* client);
 
@@ -156,8 +159,25 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         if (tag == helix::type_tag<helix::ISlotMaterialCodes>()) {
             return static_cast<helix::ISlotMaterialCodes*>(this);
         }
+        // Only a box that publishes `operation` has a step list to show; every
+        // other box keeps the coarse bar.
+        if (tag == helix::type_tag<helix::IStepOperation>() &&
+            box_operation_reported_.load(std::memory_order_relaxed)) {
+            return static_cast<helix::IStepOperation*>(this);
+        }
         return AmsSubscriptionBackend::capability(tag);
     }
+
+    /// The step list of the command the box module reports, in the order it
+    /// reports it; empty while none runs. @p op is not consulted: the module
+    /// names its own steps, and the sidebar's guess of the operation says less.
+    [[nodiscard]] helix::OperationStepModel
+    get_operation_step_model(StepOperationType op) const override;
+    /// AmsState's operation-phase subject, which carries the active step's index.
+    [[nodiscard]] lv_subject_t* get_operation_step_index_subject(StepOperationType op) override;
+    /// The operation the module's `kind` names while that command runs, so a panel
+    /// opened mid-run, a print's change and a macro's are all followed.
+    [[nodiscard]] std::optional<StepOperationType> running_step_operation() const override;
 
     /// The status objects the CFS backend pushes (`box`, `motor_control`).
     /// Empty unless @p hw detected CFS.
@@ -183,10 +203,8 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         return AmsType::CFS;
     }
 
-    // State queries
     [[nodiscard]] AmsSystemInfo get_system_info() const override;
 
-    // Path visualization
     [[nodiscard]] PathTopology get_topology() const override {
         return PathTopology::HUB;
     }
@@ -220,6 +238,11 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         // does so while a job runs.
         t.raises_runout_fault = true;
         t.raises_runout_fault_during_job = true;
+        // The box answers a runout only after Klipper's PAUSE has parked the head
+        // and the runout gcode has purged: 11.2 s of measured motion plus the
+        // untimed park and wipe (FILAMENT_BACKEND_CFS.md, "A runout with no box
+        // fault").
+        t.runout_fault_grace_s = 30;
         // The style for a CFS printer the printer database does not cover.
         t.toolhead_style_hint = helix::ToolheadStyle::CREALITY_K2;
         // The CFS cuts the filament at the end of a print and retracts it into
@@ -314,8 +337,9 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     AmsError enable_bypass() override;
     AmsError disable_bypass() override;
     [[nodiscard]] bool is_bypass_active() const override;
-
-    // Capabilities
+    /// The Flat payload's `external: true` entry: its presence and whatever
+    /// spool data the box holds for it. nullopt on the stock schema.
+    [[nodiscard]] std::optional<SlotInfo> external_spool_reading() const override;
 
     /**
      * @brief CFS auto-refill: available, firmware-managed, read-only.
@@ -397,14 +421,28 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
 
     /// Refuses a remap whose target slot is not one a manual load could
     /// feed (firmware_slot_locked()) or sits in a box that is not answering.
+    /// A tool on kExternalSpoolSlot is refused when the firmware reports no
+    /// external slot while it has BOX_PRINT_MAP.
     /// Only entries print_map_gcode() would send are checked: a tool left at
     /// its own slot, or one the file does not use, cannot refuse the print.
     /// @note Takes `mutex_`; callers must NOT hold it.
     [[nodiscard]] AmsError check_preprint_remap(const std::set<int>& tools_used,
                                                 const std::map<int, int>& remap) const override;
 
+  private:
+    /// check_preprint_remap() against @p external_slot, the external slot index
+    /// the caller read under the same hold of `mutex_`. Caller holds `mutex_`.
+    [[nodiscard]] AmsError check_preprint_remap_locked(const std::set<int>& tools_used,
+                                                       const std::map<int, int>& remap,
+                                                       int external_slot) const;
+
+  public:
     /// The Fork map for the next print, in BOX_PRINT_START's MAP= format: file
-    /// tool, then global slot (our bay index).
+    /// tool, then global slot (our bay index). A tool remapped to
+    /// kExternalSpoolSlot goes out as @p external_slot, the `index` the
+    /// firmware reports for its `external: true` slot; with none reported
+    /// (@p external_slot < 0) that entry is dropped, as any other negative
+    /// slot is.
     ///
     /// With @p tools_used known the map names exactly those tools, a tool
     /// @p remap leaves out at its own slot (box.py's default T<n> = slot n),
@@ -417,7 +455,12 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     /// With @p tools_used empty (the file's tools are unknown) the map is the
     /// remap's entries alone, and "" when none moves a tool off its own slot.
     [[nodiscard]] static std::string print_map_gcode(const std::set<int>& tools_used,
-                                                     const std::map<int, int>& remap);
+                                                     const std::map<int, int>& remap,
+                                                     int external_slot = -1);
+
+    /// True on Fork firmware with BOX_PRINT_MAP that reports an `external: true`
+    /// slot: the print map can then put a tool on the external spool.
+    [[nodiscard]] bool print_map_reaches_external_spool() const override;
 
     /// Whether the print map carries @p tool: every tool when the file's
     /// tools are unknown, else only the ones it uses.
@@ -458,7 +501,7 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     [[nodiscard]] std::vector<helix::printer::DeviceAction> get_device_actions() const override;
     AmsError do_execute_device_action(const std::string& action_id, const std::any& value) override;
 
-    // --- Cutter / purge-chute calibration and K2 belt tensioning ---
+    // Cutter / purge-chute calibration and K2 belt tensioning
     //
     // K1 choreography verified against a K1 Max klippy.log, fw 2.3.5.33
     // (prestonbrown/helixscreen#1282); the chute flow is K1-only. A K2 has
@@ -503,15 +546,14 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
                             ChuteStepFailed on_failed = nullptr,
                             std::shared_ptr<std::atomic<bool>> cancel_requested = nullptr) override;
 
+    /// Jog X by @p delta_mm with the same script form as jog_chute_y.
+    AmsError jog_chute_x(float delta_mm) override;
+
     /// Jog Y by @p delta_mm using the stock screen's exact script form
     /// (SAVE_GCODE_STATE/G91/G0/M400/RESTORE_GCODE_STATE). The caller clamps
     /// the delta (ChuteJogGuard); the stepper's own position_min/max is the
     /// hard limit either way. Refused while a print owns the machine.
     AmsError jog_chute_y(float delta_mm) override;
-
-    /// Jog X the same way. The stock screen never moves X in this flow, so the
-    /// caller's ChuteJogGuard keeps it near the park and out of the rear zone.
-    AmsError jog_chute_x(float delta_mm) override;
 
     /// Chute save: COORDINATES_ADJUST_SAVE_POS (the firmware reads the LIVE
     /// toolhead position and rewrites extrude_pos_x/y in box.cfg; HelixScreen
@@ -906,14 +948,12 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     [[nodiscard]] bool
     record_material_stands_locked(const std::optional<helix::ams::Observation>& record) const;
 
-    /// Tell Creality's local daemon (cfs_daemon_sync.h) that a bay changed, so
-    /// Creality Print and the Creality Cloud app show the edit. Called on the
-    /// main thread once Klipper has acknowledged the BOX_MODIFY_TN_DATA write;
-    /// queues the send on an HttpExecutor worker and returns. Virtual so a test
-    /// can capture the record instead of sending it.
+    /// Tells Creality's local daemon what an acknowledged slot-identity write set
+    /// (cfs_daemon_sync.h). Best effort and non-blocking: it queues the notice and
+    /// returns. Virtual so a test can capture the record instead of sending it.
     virtual void notify_slot_daemon(const helix::cfs::DaemonMaterial& material);
 
-    /// Where notify_slot_daemon sends. A test points it at its own port.
+    /// Where notify_slot_daemon() sends; a test points it at its own port.
     helix::cfs::DaemonEndpoint daemon_endpoint_;
 
   private:
@@ -1019,6 +1059,9 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     /// and never touches this (#1270).
     uint64_t firmware_map_generation_ = 0;
 
+    /// The last Flat payload's external-holder entry (external_spool_reading()).
+    std::optional<SlotInfo> external_spool_reading_;
+
     /// Box schema last seen on the wire, latched by handle_status.
     ///
     /// Separate axis from macro_variant_ above: the dialect is latched once in
@@ -1109,6 +1152,9 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     /// The bay @p slot_index names, or nullptr when it names none. Caller
     /// holds mutex_.
     SlotInfo* bay_locked(int slot_index);
+
+    /// Whether @p edited is the bay as it stands, less the link to its spool. Takes mutex_.
+    [[nodiscard]] bool only_unlinks_bay(int slot_index, const SlotInfo& edited) const;
 
     /// Dispatch a load/unload/swap CR_BOX_* script with proper completion
     /// semantics: ensures the toolhead is homed, sends the gcode, and flips
@@ -1522,6 +1568,89 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
         int baseline_target_deci = 0;      // extruder target when heating first completed
     };
     PhaseTracker phase_tracker_;
+
+    /// The module publishes `box.operation` (the key is present, null or not).
+    /// Written by handle_status on the main thread; read by capability() from any.
+    std::atomic<bool> box_operation_reported_{false};
+    /// The command the module reports now; nullopt between commands. Under mutex_.
+    std::optional<cfs::BoxOperation> box_operation_;
+    /// Moves whenever the step list the sidebar draws changes. Under mutex_.
+    int box_operation_revision_ = 0;
+    /// system_info_.action was raised for a command this app did not dispatch,
+    /// to the direction stored here. Under mutex_.
+    std::optional<AmsAction> box_operation_borrowed_action_;
+    /// Step names already logged as unknown, so each is logged once. Under mutex_.
+    std::set<std::string> box_unknown_steps_logged_;
+
+    /// The running command's temperature step lowers the nozzle to the print
+    /// temperature rather than raising it (the purge ran hotter). Latched when
+    /// the step turns active, cleared when the command ends. Under mutex_.
+    bool box_temperature_cooling_ = false;
+
+    /// What the status line says on the module's behalf.
+    enum class BoxNotice {
+        None,
+        PullPrompt, ///< the command waits for the user to pull the filament out
+        Stopped,    ///< a command stopped in a print: the module's own instruction
+        UserStop,   ///< a change outside a print ended for the user to act
+    };
+    /// The notice system_info_.operation_detail holds and its text, so only that
+    /// text is withdrawn. Under mutex_.
+    BoxNotice box_notice_ = BoxNotice::None;
+    std::string box_notice_detail_;
+    /// The stopped command's message as last applied. Under mutex_.
+    std::string box_stopped_message_;
+    /// The stopped command on show when the app dispatched its own is an earlier
+    /// one's (a pause the user answers with a load): its resent frames say nothing
+    /// about the new command. Cleared by a running frame, or by a stop whose
+    /// elapsed restarted (Operation.stop() resets it). Under mutex_.
+    bool box_stop_predates_dispatch_ = false;
+    /// A change's last running frame had a step only the user can do (pull the
+    /// External filament out, insert it) not yet done. The module raises its stop
+    /// in the same reactor slice that activates the step, so no running frame
+    /// shows it active: a change that ends while it is still ahead stopped there.
+    /// Under mutex_.
+    struct BoxUserStep {
+        cfs::BoxStepName step;
+        int target;
+    };
+    std::optional<BoxUserStep> box_user_step_;
+    /// `!! [BOX]:` lines seen (a copy the router synthesizes counts twice; only a
+    /// change matters), and the count at the last running frame. A command that fails outside a
+    /// print ends on a null operation with only its error line, sent after the command ended, to
+    /// tell it from a success or a stop for the user.
+    mutable std::atomic<uint32_t> box_error_lines_{0};
+    uint32_t box_error_lines_at_frame_ = 0;
+
+    /// Takes the `operation` value of a box frame: parses it, publishes the step
+    /// list and index, and borrows the busy action for a command the app did not
+    /// start. Main thread; takes mutex_.
+    void apply_box_operation(const nlohmann::json& operation);
+    /// Forgets the module's operation, as when the box speaks the stock schema.
+    /// Caller holds mutex_.
+    void drop_box_operation_locked();
+    /// The step the bar marks current: the active one, else the leading heat step
+    /// of a command that has begun none. An unload, a swap and an External change
+    /// turn the heater on, home, then activate heat; a primed resume moves to the
+    /// wastebin before it heats. -1 for none. Caller holds mutex_.
+    [[nodiscard]] int box_shown_step_locked() const;
+    /// Puts @p text on the status line as @p kind. Caller holds mutex_.
+    void set_box_notice_locked(BoxNotice kind, std::string text);
+    /// Withdraws the notice when it is @p kind. Caller holds mutex_.
+    void clear_box_notice_locked(BoxNotice kind);
+    /// Ends the app's own command or a borrowed one that stopped on box_user_step_.
+    /// A pull outside a print is the External -> bay change that wants a second
+    /// tap: the status line and a toast say so. Caller holds mutex_.
+    void settle_box_user_stop_locked();
+
+    /// A frame that reports no loaded slot leaves the current slot alone.
+    /// Caller holds mutex_.
+    [[nodiscard]] bool keeps_optimistic_slot_locked() const;
+    /// The module is running a command whose steps drive the action. Caller holds mutex_.
+    [[nodiscard]] bool box_operation_running_locked() const {
+        return box_operation_ && box_operation_->running;
+    }
+    [[nodiscard]] std::optional<AmsAction> step_action_locked() const override;
     // The verdict behind a phase-verification ERROR, so a later sensor edge can
     // tell whether it resolves that fault. Ok when no such fault is raised.
     PhaseVerdict phase_fault_ = PhaseVerdict::Ok;
@@ -1563,6 +1692,17 @@ class AmsBackendCfs : public AmsSubscriptionBackend,
     // key8xx `!!` line. Cleared by the job-end BOX_ERROR_CLEAR. Atomic and
     // mutable: the const classify_error() sets it (see the note there).
     mutable std::atomic<bool> box_fault_reported_{false};
+    // Bays box.py has said run out while printing on from the tube, already
+    // warned about (-1: a line that named no bay). One warning per runout: a
+    // bay re-arms when box.py loads it again or ends the runout with the bay
+    // still feeding, every bay when the job ends.
+    // Main thread only, like classify_error() and the lifecycle observer.
+    mutable std::set<int> tube_runout_warned_;
+    // box.py's status showed a runout open on the last flat frame. Main thread.
+    bool flat_runout_open_ = false;
+    /// Ends the tube-runout warning when box.py closes a runout while the bay
+    /// still feeds the print, and says the print carries on normally.
+    void watch_flat_runout_episode(const nlohmann::json& state);
     PrintState last_lifecycle_ = PrintState::Idle;
     ::ObserverGuard print_lifecycle_observer_;
     void watch_print_lifecycle();

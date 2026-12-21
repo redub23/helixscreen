@@ -20,6 +20,10 @@
 #   2 - Script error
 
 set -e
+
+# comm needs its inputs in the order sort wrote them, and uutils' sort and comm
+# disagree on that order under a UTF-8 locale. Byte order is the same for both.
+export LC_ALL=C
 cd "$(dirname "$0")/.."
 
 CODEPOINTS_FILE="include/ui_icon_codepoints.h"
@@ -122,9 +126,7 @@ if [[ ${#STALE_SCRIPTS[@]} -gt 0 ]]; then
 fi
 echo "✓ All defined icons are present in compiled fonts"
 
-# =============================================================================
 # REVERSE CHECK: XML icon="" → codepoints.h
-# =============================================================================
 echo ""
 echo "Validating XML icon references..."
 
@@ -191,15 +193,17 @@ else
     echo "✓ All XML icon references are defined"
 fi
 
-# =============================================================================
 # SORTED CHECK: kIconMap must be alphabetically sorted for binary search
-# =============================================================================
 echo ""
 echo "Validating kIconMap sort order..."
 
 # Extract icon names in order (as they appear in the file)
 ICON_NAMES_ACTUAL=$(grep -E '\{"[^"]+",\s*"\\x' "$CODEPOINTS_FILE" | sed -E 's/.*\{"([^"]+)".*/\1/')
-ICON_NAMES_SORTED=$(echo "$ICON_NAMES_ACTUAL" | env LANG=en_EN.UTF-8 sort)
+
+# The same names in byte order, which is how the C++ side compares them. The
+# locale is pinned so a host's collation (case folding, punctuation skipping)
+# cannot reorder the names and report a sorted map as broken.
+ICON_NAMES_SORTED=$(printf '%s\n' "$ICON_NAMES_ACTUAL" | LC_ALL=C sort)
 
 # Compare actual order with sorted order
 if [[ "$ICON_NAMES_ACTUAL" != "$ICON_NAMES_SORTED" ]]; then

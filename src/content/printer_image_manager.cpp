@@ -14,6 +14,7 @@
 #include "helix_fs.h"
 #include "lvgl_image_writer.h"
 #include "prerendered_images.h"
+#include "printer_capabilities_state.h"
 #include "printer_image_regions.h"
 #include "printer_image_variants.h"
 #include "printer_images.h"
@@ -103,7 +104,23 @@ void PrinterImageManager::set_active_image(const std::string& id) {
 }
 
 std::string PrinterImageManager::get_active_image_path(int screen_width) {
-    std::string id = get_active_image_id();
+    return image_path_for_id(get_active_image_id(), screen_width);
+}
+
+std::string PrinterImageManager::get_image_path_for_printer(const std::string& printer_id,
+                                                            int screen_width) {
+    Config* config = Config::get_instance();
+    const std::string entry = "/printers/" + printer_id + "/";
+    if (std::string path =
+            image_path_for_id(config->get<std::string>(entry + PRINTER_IMAGE, ""), screen_width);
+        !path.empty()) {
+        return path;
+    }
+    return printer_images::get_image_path_for_name(
+        config->get<std::string>(entry + wizard::PRINTER_TYPE, ""), screen_width);
+}
+
+std::string PrinterImageManager::image_path_for_id(const std::string& id, int screen_width) {
     if (id.empty()) {
         return ""; // Auto-detect — caller uses existing printer_type logic
     }

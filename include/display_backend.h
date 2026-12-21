@@ -20,6 +20,7 @@
 #include "display_metrics.h"
 #include "input_wake_source_list.h"
 #include "touch_calibration.h"
+#include "vt_switch_controller.h"
 
 #include <cstdlib>
 #include <lvgl.h>
@@ -429,9 +430,7 @@ class DisplayBackend {
     /// reach so PINCH and two-finger pan are the only two-finger gestures that win.
     static void configure_touch_gestures(lv_indev_t* indev);
 
-    // ========================================================================
     // Display Creation
-    // ========================================================================
 
     /**
      * @brief Initialize the display
@@ -445,9 +444,7 @@ class DisplayBackend {
      */
     virtual lv_display_t* create_display(int width, int height) = 0;
 
-    // ========================================================================
     // Input Device Creation
-    // ========================================================================
 
     /**
      * @brief Create pointer input device (mouse/touchscreen)
@@ -522,9 +519,7 @@ class DisplayBackend {
         return false;
     }
 
-    // ========================================================================
     // Backend Information
-    // ========================================================================
 
     /**
      * @brief Get the backend type
@@ -704,6 +699,17 @@ class DisplayBackend {
     }
 
     /**
+     * @brief Whether repainting the whole screen every ~20 ms costs little.
+     *
+     * Gates the black-overlay fade on boards whose backlight cannot fade
+     * (helix::select_sleep_fade). False for a CPU-blitted framebuffer, where a
+     * full-screen alpha blend per frame is slow; those boards switch instantly.
+     */
+    virtual bool full_redraw_is_cheap() const {
+        return true;
+    }
+
+    /**
      * @brief Make the next presented frame carry every pixel, not only the flushed areas.
      *
      * A backend that sends the GPU only the areas LVGL flushes keeps what it last
@@ -713,6 +719,29 @@ class DisplayBackend {
      * present whole frames have nothing to do.
      */
     virtual void request_full_upload() {}
+
+    /**
+     * @brief Let Ctrl+Alt+Fn hand the screen to another VT and back (#955)
+     *
+     * Only the running app calls this, never the splash: the switch needs the main
+     * loop to call service_vt_switch(). A backend that cannot hand the screen over,
+     * or a process with no VT, does nothing.
+     *
+     * @param wake async-signal-safe function that wakes the main loop
+     */
+    virtual void enable_vt_switching(void (*wake)() noexcept) {
+        (void)wake;
+    }
+
+    /// Acts on VT switch signals that arrived since the last call. Main thread only.
+    virtual helix::VtTransition service_vt_switch() {
+        return helix::VtTransition::None;
+    }
+
+    /// False while another VT owns the screen: nothing drawn reaches it.
+    virtual bool owns_screen() const {
+        return true;
+    }
 
     /**
      * @brief Apply a rotation, and decide what LVGL is told about it
@@ -791,9 +820,7 @@ class DisplayBackend {
         return false; // Not supported by default
     }
 
-    // ========================================================================
     // Touch Calibration
-    // ========================================================================
 
     /**
      * @brief Apply new touch calibration coefficients
@@ -883,9 +910,7 @@ class DisplayBackend {
         return false;
     }
 
-    // ========================================================================
     // Factory Methods
-    // ========================================================================
 
     /**
      * @brief Create a specific backend type
@@ -970,7 +995,7 @@ class DisplayBackend {
  *
  *  - `--rotate` / HELIX_DISPLAY_ROTATION with no `/display/rotate` key: the
  *    display is rotated and the key reads 0.
- *  - A DRM→fbdev rotation fallback that fails on a non-EGL build, or any rotation
+ *  - A DRM→fbdev rotation fallback that fails (a non-EGL build), or any rotation
  *    asked for on SDL: the key is non-zero and the display is NOT rotated -
  *    DisplayManager logs "Continuing without rotation" and leaves it at 0.
  *
@@ -1020,9 +1045,7 @@ inline bool display_is_rotated(lv_display_t* disp = nullptr) {
     return display_rotation_degrees(disp) != 0;
 }
 
-// ============================================================================
 // Backend-Specific Headers (conditionally included)
-// ============================================================================
 
 // These are only available when the corresponding backend is compiled in.
 // Check with #ifdef HELIX_DISPLAY_SDL etc.

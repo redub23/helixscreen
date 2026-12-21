@@ -30,7 +30,6 @@
 
 struct MoonrakerError; // NAMESPACE_OK: MoonrakerError itself is global (moonraker_error.h)
 
-// Forward declaration - enums are defined in printer_state.h
 namespace helix {
 enum class PrintJobState;
 }
@@ -71,9 +70,7 @@ class PrinterPrintState {
      */
     void init_subjects(bool register_xml = true);
 
-    /**
-     * @brief Deinitialize subjects (called by SubjectManager automatically)
-     */
+    /// Called by SubjectManager automatically.
     void deinit_subjects();
 
     /// Forget the printer this state described: the plain members that
@@ -99,6 +96,7 @@ class PrinterPrintState {
         slicer_progress_active_ = false;
         file_progress_fraction_ = -1.0;
         eta_estimator_.reset();
+        eta_prep_end_ = {};
         sdcard_active_ = false;
         // print_stats.exception parses under Moonraker delta semantics: an absent
         // key leaves these unchanged, so a latched exception outlives every frame
@@ -106,6 +104,7 @@ class PrinterPrintState {
         print_exception_id_ = -1;
         print_exception_code_ = -1;
         print_exception_message_.clear();
+        print_exception_json_.clear();
         print_exception_runout_lane_ = -1;
         // A console error is evidence about this printer's next stop only.
         last_gcode_error_.clear();
@@ -139,9 +138,7 @@ class PrinterPrintState {
      */
     void reset_for_new_print();
 
-    // ========================================================================
     // Subject accessors
-    // ========================================================================
 
     /// Print progress as 0-100 percent, straight from Moonraker.
     /// Drives time estimates, which key off progress being 0 before a print.
@@ -164,7 +161,6 @@ class PrinterPrintState {
         return &print_progress_text_;
     }
 
-    // ========================================================================
     // Scheduled-pause markers (prestonbrown/helixscreen#1509)
     //
     // The pauses found in the active print's gcode, when a path already
@@ -173,7 +169,6 @@ class PrinterPrintState {
     // whose file was never fetched, a file over the 2D-streaming gate, or a
     // print begun during the setup wizard all simply have no list — never a
     // wrong one.
-    // ========================================================================
 
     /// Publish a scan result. It stays hidden unless the print's identity
     /// (get_effective_print_filename()) still equals @p source_filename, so a
@@ -219,13 +214,11 @@ class PrinterPrintState {
         return &pause_markers_version_;
     }
 
-    // ========================================================================
     // Layer pause (prestonbrown/helixscreen#1703)
     //
     // A pause the user schedules into the running print through the printer's
     // own macros. helix::layer_pause owns the macros, their state and the
     // rules; this holds the per-print state and publishes it to the UI.
-    // ========================================================================
 
     /// The status object the schedule reads back from (layer_pause::
     /// state_object()); empty when the printer publishes none. Called on every
@@ -705,7 +698,8 @@ class PrinterPrintState {
 
     /**
      * @brief Whether anything may move the toolhead: a job holds the machine,
-     *        or spools lie on the bed (prestonbrown/helixscreen#1730)
+     *        spools lie on the bed (prestonbrown/helixscreen#1730), or the
+     *        firmware runs a routine that moves it by itself
      *
      * What `moves_machine="true"` controls bind to. job_holds_machine keeps its
      * own meaning, "a print owns the machine", for the C++ readers that ask it.
@@ -722,6 +716,22 @@ class PrinterPrintState {
         return &spool_latch_;
     }
 
+    /// What the firmware says the printer is busy with outside a print
+    /// (include/firmware_activity.h). @p label is untranslated; nullptr is idle.
+    /// @p holds_motion joins machine_motion_blocked. Main thread.
+    void set_firmware_activity(const char* label, bool holds_motion);
+    /// Re-renders the pre-translated banner text in the new language. Main thread.
+    void on_language_changed();
+    /// 1 while a firmware activity is shown: busy, and no job holds the
+    /// machine (the print screens show a print's own steps).
+    lv_subject_t* get_firmware_activity_shown_subject() {
+        return &firmware_activity_shown_;
+    }
+    /// The shown activity's text, translated.
+    lv_subject_t* get_firmware_activity_text_subject() {
+        return &firmware_activity_text_;
+    }
+
     /// Set or clear the spools-on-the-bed latch. @p extra_tokens are commands a
     /// running dry cycle needs past the send-layer allowlist. Main thread.
     void set_spool_latch(bool on, std::vector<std::string> extra_tokens = {});
@@ -729,9 +739,20 @@ class PrinterPrintState {
     [[nodiscard]] bool spool_latch_active() const {
         return spool_latch_active_.load();
     }
+    /// Commands that pass the latch beyond the allowlist: the running dry cycle's, plus
+    /// the standalone dryers' (kept current on its own, whatever the latch was set to).
     [[nodiscard]] std::vector<std::string> spool_latch_extra_tokens() const {
         std::lock_guard<std::mutex> lock(spool_latch_mutex_);
-        return spool_latch_tokens_;
+        std::vector<std::string> all = spool_latch_tokens_;
+        all.insert(all.end(), spool_latch_standalone_tokens_.begin(),
+                   spool_latch_standalone_tokens_.end());
+        return all;
+    }
+    /// The command tokens of the standalone dryers present now. They sit beside the
+    /// printer, not on the bed, so they pass the latch while it is set. Main thread.
+    void set_spool_latch_standalone_tokens(std::vector<std::string> tokens) {
+        std::lock_guard<std::mutex> lock(spool_latch_mutex_);
+        spool_latch_standalone_tokens_ = std::move(tokens);
     }
 
     /// Current PrintStartPhase enum value
@@ -859,6 +880,12 @@ class PrinterPrintState {
         return print_exception_message_;
     }
 
+    /// The latched descriptor exactly as the firmware sent it, as JSON text;
+    /// empty when none is latched. Main-thread only.
+    [[nodiscard]] const std::string& get_print_exception_json() const {
+        return print_exception_json_;
+    }
+
     /// The latched pause cause in a user's words (pause_descriptor's reason),
     /// empty when only the firmware's message describes it.
     [[nodiscard]] const std::string& get_print_exception_reason() const {
@@ -906,6 +933,23 @@ class PrinterPrintState {
     /// Set from the discovery snapshot, alongside the resume-macro capability.
     void set_plr_saved_file_gates_offer(bool gates) {
         plr_saved_file_gates_offer_ = gates;
+    }
+
+    /// Discovery found a firmware that raises its own recovery prompt at boot
+    /// (plr_firmware_prompts_recovery()). Set by PrinterState::set_hardware.
+    [[nodiscard]] bool plr_firmware_prompts_recovery() const {
+        return plr_firmware_prompts_recovery_;
+    }
+
+    void set_plr_firmware_prompts_recovery(bool prompts) {
+        plr_firmware_prompts_recovery_ = prompts;
+    }
+
+    /// Where the printer's firmware keeps the job copy it resumes from
+    /// (plr_job_copy_dir()), for mapping the copy print_stats names back to the
+    /// job. Set by PrinterState::set_hardware.
+    void set_plr_job_copy_dir(std::string dir) {
+        plr_job_copy_dir_ = std::move(dir);
     }
 
     /// The active recovery probe's capability marker (plr_parse_power_loss_signal
@@ -956,19 +1000,22 @@ class PrinterPrintState {
         return &plr_interrupted_flag_;
     }
 
+    /// Whether the firmware that prompts its own recovery saves its record
+    /// (plr_parse_firmware_restore_switch): 1, the default, or 0. Frames
+    /// without save_variables leave it; the offer controller resets it on
+    /// the disconnect edge.
+    lv_subject_t* get_plr_firmware_restore_saving_subject() {
+        return &plr_firmware_restore_saving_;
+    }
+
     /// True when the interrupted flag arrived as a boolean true. See
     /// get_plr_interrupted_flag_subject().
     [[nodiscard]] bool is_plr_interrupted_flag() const {
         return lv_subject_get_int(const_cast<lv_subject_t*>(&plr_interrupted_flag_)) != 0;
     }
 
-    // ========================================================================
     // Setters
-    // ========================================================================
 
-    /**
-     * @brief Set print outcome for UI badge display
-     */
     void set_print_outcome(PrintOutcome outcome);
 
     /**
@@ -996,15 +1043,9 @@ class PrinterPrintState {
     void set_print_psram_thumbnail(std::shared_ptr<helix::ui::EspPsramThumbnail> thumb);
 #endif
 
-    /**
-     * @brief Set display-ready print filename for UI binding
-     * @param name Clean display name
-     */
     void set_print_display_filename(const std::string& name);
 
-    /**
-     * @brief Set total layer count from file metadata
-     */
+    /// Total layer count from file metadata.
     void set_print_layer_total(int total);
 
     /**
@@ -1143,9 +1184,6 @@ class PrinterPrintState {
      */
     void set_print_start_time_left(const char* text);
 
-    /**
-     * @brief Clear predicted pre-print time remaining
-     */
     void clear_print_start_time_left();
 
     /**
@@ -1187,9 +1225,7 @@ class PrinterPrintState {
         excluded_work_share_ = share;
     }
 
-    // ========================================================================
     // State queries
-    // ========================================================================
 
     /**
      * @brief Get current print job state as enum
@@ -1199,6 +1235,20 @@ class PrinterPrintState {
      * the derived one.
      */
     PrintJobState get_print_job_state() const;
+
+    /**
+     * @brief When the current pause began, as the LVGL tick its status frame arrived.
+     *
+     * print_stats is never held back for coalescing, so a live frame arrives within
+     * one Moonraker hop of the sample it carries. nullopt while not paused, and for
+     * a pause first seen in a replayed snapshot, whose age is unknown. Main thread only.
+     */
+    [[nodiscard]] std::optional<uint32_t> pause_sample_tick() const {
+        return pause_sample_tick_;
+    }
+    void set_pause_sample_tick(std::optional<uint32_t> tick) {
+        pause_sample_tick_ = tick;
+    }
 
     /**
      * @brief Get the derived print lifecycle
@@ -1220,22 +1270,14 @@ class PrinterPrintState {
      */
     [[nodiscard]] PrintState get_print_lifecycle() const;
 
-    /**
-     * @brief Check if a new print can be started
-     * @return true if printer is in a state that allows starting a new print
-     */
+    /// The lifecycle before the current one: get_print_lifecycle_prev_subject(), typed.
+    [[nodiscard]] PrintState get_print_lifecycle_prev() const;
+
     [[nodiscard]] bool can_start_new_print() const;
 
-    /**
-     * @brief Check if a print workflow is currently in progress
-     * @return true during print preparation
-     */
+    /// True while the UI print-start workflow runs (preparation), not while printing.
     [[nodiscard]] bool is_print_in_progress() const;
 
-    /**
-     * @brief Check if currently in print start phase
-     * @return true if phase is not IDLE
-     */
     [[nodiscard]] bool is_in_print_start() const;
 
     /// Recompute and publish print_lifecycle from job state + pre-print phase.
@@ -1264,6 +1306,7 @@ class PrinterPrintState {
     };
     std::optional<StartRecord> pending_start_;   ///< sent, not yet confirmed. Main thread only
     std::optional<StartRecord> confirmed_start_; ///< the printer's last job, ours. Main thread only
+    std::optional<uint32_t> pause_sample_tick_;  ///< pause_sample_tick(). Main thread only
     friend class PrinterPrintStateTestAccess;
 
     /**
@@ -1342,6 +1385,8 @@ class PrinterPrintState {
     void apply_pause_cause(const nlohmann::json& stats, bool frame_has_exception);
     [[nodiscard]] InfoLayerFields apply_info_layers(const nlohmann::json& stats);
     void apply_print_counters(const nlohmann::json& stats, const PrintDurations& durations);
+    /// The remaining-time inputs as this print's subjects stand now.
+    [[nodiscard]] PrintEtaInputs eta_inputs();
     void apply_display_status(const nlohmann::json& status, bool whole_objects);
     void apply_extruder_filament_used(const nlohmann::json& status);
     void cache_gcode_z(const nlohmann::json& status);
@@ -1355,7 +1400,6 @@ class PrinterPrintState {
     /// virtual_sdcard): real data for this print, and proof the printer
     /// reports layers at all.
     void note_reported_layer(int layer, const char* source);
-    /// The total-layer twin of note_reported_layer().
     void note_reported_layer_total(int total, const char* source);
 
     /// Hold the current display progress until the next print starts. Called on
@@ -1477,15 +1521,22 @@ class PrinterPrintState {
     void create_extruder_filament_entry(int extruder_idx);
 
     // Print start progress subjects
-    helix::Subject print_start_phase_{};      // Integer: PrintStartPhase enum
-    helix::Subject print_lifecycle_{};        // Integer: PrintState enum (derived)
-    helix::Subject print_lifecycle_prev_{};   // Integer: PrintState enum, value before the current
-    helix::Subject job_holds_machine_{};      // Integer 0/1: job_holds_machine(print_lifecycle)
-    helix::Subject machine_motion_blocked_{}; // Integer 0/1: job_holds_machine_ || spool_latch_
-    helix::Subject spool_latch_{};            // Integer 0/1: spools lie on the bed
+    helix::Subject print_start_phase_{};       // Integer: PrintStartPhase enum
+    helix::Subject print_lifecycle_{};         // Integer: PrintState enum (derived)
+    helix::Subject print_lifecycle_prev_{};    // Integer: PrintState enum, value before the current
+    helix::Subject job_holds_machine_{};       // Integer 0/1: job_holds_machine(print_lifecycle)
+    helix::Subject machine_motion_blocked_{};  // Integer 0/1: job_holds_machine_ || spool_latch_
+                                               // || firmware_activity_holds_
+    helix::Subject firmware_activity_shown_{}; // Integer 0/1
+    helix::Subject firmware_activity_text_{};  // String
+    char firmware_activity_text_buf_[128] = {};
+    const char* firmware_activity_label_ = nullptr;
+    bool firmware_activity_holds_ = false;
+    helix::Subject spool_latch_{}; // Integer 0/1: spools lie on the bed
     std::atomic<bool> spool_latch_active_{false};
     mutable std::mutex spool_latch_mutex_;
     std::vector<std::string> spool_latch_tokens_;
+    std::vector<std::string> spool_latch_standalone_tokens_;
     void publish_machine_motion_blocked();
 
     /// The job we are preparing; empty when none. See begin_preparing().
@@ -1534,6 +1585,15 @@ class PrinterPrintState {
 
     // Share of the job's work in excluded objects, fed to eta_estimator_.
     double excluded_work_share_ = 0.0;
+
+    // print_duration and the file's byte position where this job's preparation
+    // handed over to printing, fed to eta_estimator_. Unset until that edge is
+    // seen in this job, so a reconnect mid-print takes nothing out of the rate.
+    struct EtaPrepEnd {
+        int clock_s = 0;
+        double file_fraction = -1.0;
+    };
+    EtaPrepEnd eta_prep_end_;
 
     // Layer tracking: true when real layer data received from print_stats.info or gcode fallback.
     // When false, current_layer is estimated from progress * total_layers.
@@ -1594,6 +1654,8 @@ class PrinterPrintState {
     std::string pl_recovery_file_;
     std::optional<std::string> plr_saved_file_;
     bool plr_saved_file_gates_offer_ = false;
+    bool plr_firmware_prompts_recovery_ = false;
+    std::string plr_job_copy_dir_;
 
     // Active recovery probe capability marker (plr_parse_power_loss_signal).
     // Integer: 1 once the key has been seen (presence, not value).
@@ -1604,6 +1666,7 @@ class PrinterPrintState {
     // value (1/0, booleans only; plr_backend owns the wire key).
     helix::Subject plr_resume_macro_{};
     helix::Subject plr_interrupted_flag_{};
+    helix::Subject plr_firmware_restore_saving_{};
 
     // Slicer progress from display_status (M73 gcode command)
     // When active, preferred over virtual_sdcard file-position progress
@@ -1636,6 +1699,7 @@ class PrinterPrintState {
     int print_exception_code_ = -1;
     std::string print_exception_message_;
     std::string print_exception_reason_;
+    std::string print_exception_json_;
     int print_exception_runout_lane_ = -1;
     /// print_stats frames parsed, and the one the latched exception arrived
     /// in: a pause takes an exception from its own frame, a later one, or the

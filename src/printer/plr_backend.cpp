@@ -31,6 +31,26 @@ constexpr const char* kGcodeParamBreakers = "\n\r;#*=\"\\";
 /// Path segment that ends the virtual_sdcard root in every Creality image.
 constexpr const char* kGcodesDirMarker = "/gcodes/";
 
+/// A firmware that resumes a power-loss job from its own copy of it, so print_stats
+/// names the copy for the rest of the job. The copy keeps the original's basename.
+/// The absolute directory names only that firmware's copy and maps on any printer;
+/// the relative one is too generic to map unless the printer is detected.
+struct PlrJobCopyProvider {
+    const char* name;
+    bool (*detect)(const PrinterDiscovery& hw);
+    const char* absolute_dir;
+    const char* relative_dir;
+};
+
+/// QIDI's Moonraker copies each job into printer_data/.cache before printing it
+/// (klippy_apis.py#start_print), and its power-loss resume reopens that copy by
+/// absolute path (virtual_sdcard.py#cmd_SDCARD_POWER_OFF_CONTINUES_PINT_FILE).
+/// Older firmware names the copy relative to printer_data.
+constexpr std::array<PlrJobCopyProvider, 1> kJobCopyProviders = {{
+    {"QIDI .cache", [](const PrinterDiscovery& hw) { return plr_resume_macro_present(hw); },
+     "/home/qidi/printer_data/.cache/", ".cache/"},
+}};
+
 using json = nlohmann::json;
 
 /// One recovery backend: which status fields it reads on a discovered printer,
@@ -77,17 +97,19 @@ bool saved_file_cleared(const PlrCapabilitySignals& caps) {
            caps.saved_recovery_file->empty();
 }
 
-const std::array<PlrProvider, 5>& providers() {
-    static const std::array<PlrProvider, 5> kProviders = {{
+const std::array<PlrProvider, 6>& providers() {
+    static const std::array<PlrProvider, 6> kProviders = {{
         // Snapmaker U1 fork: virtual_sdcard.pl_env_valid is the firmware's own
         // validation of the snapshot against MCU flash on boot, so the flag IS
         // availability. filament_detect marks the firmware in discovery.
         {PlrBackendType::SNAPMAKER, "snapmaker",
          [](const PrinterDiscovery& hw) {
-             return hw.has_snapmaker()
-                        ? json{{"virtual_sdcard",
-                                helix::json_util::string_array({"pl_env_valid", "file_path"})}}
-                        : json::object();
+             json_util::ObjectBuilder fields;
+             if (hw.has_snapmaker()) {
+                 fields.add("virtual_sdcard",
+                            json_util::string_array({"pl_env_valid", "file_path"}));
+             }
+             return fields.build();
          },
          [](const PlrCapabilitySignals& caps) { return caps.snapshot_valid; },
          [](const PlrCapabilitySignals&, const PlrProbeSession&) { return true; },
@@ -110,10 +132,12 @@ const std::array<PlrProvider, 5>& providers() {
         // nothing until then: a prompt shown first would keep the legacy resume.
         {PlrBackendType::QIDI, "qidi",
          [](const PrinterDiscovery& hw) {
-             return plr_resume_macro_present(hw)
-                        ? json{{"save_variables", nullptr},
-                               {"virtual_sdcard", helix::json_util::string_array({"file_path"})}}
-                        : json::object();
+             json_util::ObjectBuilder fields;
+             if (plr_resume_macro_present(hw)) {
+                 fields.add("save_variables", nullptr)
+                     .add("virtual_sdcard", json_util::string_array({"file_path"}));
+             }
+             return fields.build();
          },
          [](const PlrCapabilitySignals& caps) {
              return caps.resume_macro && caps.interrupted_flag;
@@ -135,8 +159,10 @@ const std::array<PlrProvider, 5>& providers() {
         // sidecar names no file.
         {PlrBackendType::CREALITY, "creality",
          [](const PrinterDiscovery& /*hw*/) {
-             return json{{"print_stats", helix::json_util::string_array({"power_loss"})},
-                         {"virtual_sdcard", helix::json_util::string_array({"file_path"})}};
+             json_util::ObjectBuilder fields;
+             fields.add("print_stats", json_util::string_array({"power_loss"}))
+                 .add("virtual_sdcard", json_util::string_array({"file_path"}));
+             return fields.build();
          },
          [](const PlrCapabilitySignals& caps) { return caps.probe_capable; },
          [](const PlrCapabilitySignals&, const PlrProbeSession& probe) {
@@ -145,6 +171,22 @@ const std::array<PlrProvider, 5>& providers() {
          [](const PlrCapabilitySignals&, const PlrProbeSession& probe) {
              return probe.recovery_file;
          }},
+        // A firmware whose own boot prompt offers the recovery. That prompt is
+        // the offer, so this row offers nothing and only keeps the plugin's
+        // recovery below from driving the machine beside it.
+        {PlrBackendType::FIRMWARE_PROMPT, "firmware prompt",
+         [](const PrinterDiscovery& hw) {
+             json_util::ObjectBuilder fields;
+             if (plr_firmware_prompts_recovery(hw)) {
+                 fields.add("save_variables", nullptr);
+             }
+             return fields.build();
+         },
+         [](const PlrCapabilitySignals& caps) {
+             return caps.firmware_prompts_recovery && caps.firmware_restore_saving;
+         },
+         [](const PlrCapabilitySignals&, const PlrProbeSession&) { return false; },
+         [](const PlrCapabilitySignals&, const PlrProbeSession&) { return std::string(); }},
         // The plugin's own snapshot and resume, last of all, so it never
         // displaces a firmware's own recovery.
         {PlrBackendType::GENERIC, "plugin", no_status_fields,
@@ -167,7 +209,44 @@ const PlrProvider* select_provider(const PlrCapabilitySignals& caps) {
 
 } // namespace
 
-std::string plr_creality_sdcard_relative_name(const std::string& path) {
+std::string plr_job_copy_dir(const PrinterDiscovery& hw) {
+    for (const auto& p : kJobCopyProviders) {
+        if (p.detect(hw)) {
+            return p.relative_dir;
+        }
+    }
+    return {};
+}
+
+namespace {
+
+/// The job a copy in a job-copy directory stands for: its basename, or nothing when
+/// the path names no file.
+std::string job_copy_original(const std::string& path) {
+    // The copy flattens folders, so a job from a subfolder maps to a root name that
+    // may be another file; nothing in the copy says where it came from.
+    const std::string base = path.substr(path.rfind('/') + 1);
+    return base == "." || base == ".." ? std::string() : base;
+}
+
+} // namespace
+
+std::string plr_resumed_job_name(const std::string& path, const std::string& job_copy_dir) {
+    auto in_dir = [&path](const std::string& dir) {
+        return !dir.empty() && path.rfind(dir, 0) == 0;
+    };
+    bool in_copy = in_dir(job_copy_dir);
+    for (const auto& p : kJobCopyProviders) {
+        in_copy = in_copy || in_dir(p.absolute_dir);
+    }
+    if (!in_copy) {
+        return plr_gcodes_relative_name(path);
+    }
+    const std::string original = job_copy_original(path);
+    return original.empty() ? path : original;
+}
+
+std::string plr_gcodes_relative_name(const std::string& path) {
     if (path.empty() || path.front() != '/') {
         return path; // already relative — nothing to strip
     }
@@ -186,9 +265,7 @@ std::string plr_creality_sdcard_relative_name(const std::string& path) {
     if (pos != std::string::npos) {
         return path.substr(pos + std::string(kGcodesDirMarker).size());
     }
-    spdlog::warn("[PLR] Creality recovery path '{}' has no recognizable gcodes root — "
-                 "sending it unchanged",
-                 path);
+    spdlog::debug("[PLR] '{}' has no recognizable gcodes root; leaving it unchanged", path);
     return path;
 }
 
@@ -223,6 +300,8 @@ const char* plr_backend_name(PlrBackendType backend) {
         return "qidi";
     case PlrBackendType::GENERIC:
         return "plugin";
+    case PlrBackendType::FIRMWARE_PROMPT:
+        return "firmware prompt";
     case PlrBackendType::NONE:
         break;
     }
@@ -242,6 +321,29 @@ bool plr_resume_macro_present(const PrinterDiscovery& hw) {
 
 bool plr_saved_file_gates_offer(const PrinterDiscovery& hw) {
     return hw.has_macro(kQidiResumeGcode) && !hw.has_macro(kQidiDetectMacro);
+}
+
+bool plr_firmware_prompts_recovery(const PrinterDiscovery& hw) {
+    return hw.has_macro(kZmodRestorePromptMacro) && hw.has_macro(kZmodRestoreActionMacro);
+}
+
+int plr_parse_firmware_restore_switch(const nlohmann::json& status) {
+    const json* sv = helix::json_util::find_object(status, "save_variables");
+    if (sv == nullptr) {
+        return -1;
+    }
+    const json* vars = helix::json_util::find_object(*sv, "variables");
+    if (vars == nullptr) {
+        return -1;
+    }
+    // save_variables sends its whole map, so a missing entry is unset: on. One
+    // rule with the plugin's restore_switch_on: an integer counts as its value,
+    // anything else (a string, a float, a bool, null) counts as on.
+    const json* value = json_util::find_member(*vars, kZmodRestoreSwitchVariable);
+    if (value == nullptr || !value->is_number_integer()) {
+        return 1;
+    }
+    return value->get<long long>() != 0 ? 1 : 0;
 }
 
 nlohmann::json plr_required_status_fields(const PrinterDiscovery& hw) {
@@ -393,7 +495,7 @@ PlrRecoveryPlan plr_build_plan(PlrBackendType backend, const std::string& recove
             // name is compared back against the sidecar's file_path, and a mismatch
             // DELETES the recovery data and prints from the beginning. Both hinge
             // on sending the relative name.
-            std::string wire_name = plr_creality_sdcard_relative_name(recovery_file);
+            std::string wire_name = plr_gcodes_relative_name(recovery_file);
             if (!plr_is_safe_recovery_filename(wire_name)) {
                 // The gcode embeds FILENAME=, so with nothing safe to substitute
                 // there is no command we can send at all.
@@ -428,6 +530,8 @@ PlrRecoveryPlan plr_build_plan(PlrBackendType backend, const std::string& recove
         plan.discard_rpc_method = kPlrDiscardRpc;
         break;
 
+    case PlrBackendType::FIRMWARE_PROMPT:
+        // The firmware's own prompt carries Restore and Discard.
     case PlrBackendType::NONE:
         break;
     }

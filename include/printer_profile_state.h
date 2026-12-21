@@ -9,6 +9,7 @@
 
 #include <lvgl.h>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -141,7 +142,7 @@ class PrinterProfileState {
         kinematics_.clear();
         db_enclosed_ = false;
         db_hides_dot_dirs_ = false;
-        timelapse_default_enabled_ = false;
+        db_timelapse_option_id_.clear();
         heat_soak_macro_.clear();
         firmware_option_defaults_.clear();
     }
@@ -152,8 +153,7 @@ class PrinterProfileState {
      * @param has_probe decides the strategy when the database names none
      * @return false when the type and strategy are what they already were
      */
-    bool set_printer_type(const std::string& type, bool has_probe, bool exclude_object_known,
-                          bool timelapse_available);
+    bool set_printer_type(const std::string& type, bool has_probe, bool exclude_object_known);
 
     /**
      * @brief Synthesize runtime-dependent options into the cached option set
@@ -168,7 +168,8 @@ class PrinterProfileState {
      *        (skip_wrappers::offerable()); a database option for the same
      *        step wins over the toggle.
      */
-    void apply_dynamic_options(bool exclude_object_known, bool timelapse_available,
+    void apply_dynamic_options(bool exclude_object_known, bool plugin_records_timelapse,
+                               bool timelapse_default,
                                const std::vector<skip_wrappers::Op>& skip_ops = {});
 
     /**
@@ -209,30 +210,36 @@ class PrinterProfileState {
      * True where discovery found per-head storage (set_z_offset_per_head()) or the
      * database says a tool change re-applies the head's stored offset
      * (`tool_change_resets_z_offset`). An absolute SET_GCODE_OFFSET Z= there lands
-     * on the mounted head's offset, so adjustments go relative and the manual
-     * Z-offset calibration, which ends in one, is not offered. Published as
+     * on the mounted head's offset, so adjustments go relative, and the manual
+     * Z-offset calibration is not offered where it ends in one
+     * (z_offset_cal_refused()). Published as
      * `z_offset_reapplied_per_head`.
      */
     bool z_offset_reapplied_per_head() const {
         return z_offset_per_head_ || db_tool_change_resets_z_offset_;
     }
 
-    /// Default for the synthesized timelapse option: the global
-    /// moonraker-timelapse `enabled` setting (#1094).
-    void set_timelapse_default_enabled(bool enabled) {
-        timelapse_default_enabled_ = enabled;
+    /**
+     * @brief Whether the manual Z-offset calibration is refused
+     *
+     * Only the firmware_managed strategy ends in an absolute SET_GCODE_OFFSET,
+     * which would land on the mounted head where each pickup re-applies the
+     * head's own offset. probe_calibrate and endstop store their result in the
+     * probe's z_offset or the endstop position, which a pickup leaves alone (a
+     * WonderMaker ZR, whose per-tool offsets are measured against T0's probe;
+     * the panel's mounted-tool question covers which head the probe belongs to,
+     * tool_offsets::probe_reference_tool()).
+     * Published as `z_offset_cal_refused`.
+     */
+    bool z_offset_cal_refused() const {
+        return z_offset_reapplied_per_head() &&
+               z_offset_calibration_strategy_ == ZOffsetCalibrationStrategy::FIRMWARE_MANAGED;
     }
 
     /// The soak macro the synthesized heat soak option runs ahead of the
     /// start; empty when the printer has none or the user turned it off.
     void set_heat_soak_macro(std::string macro) {
         heat_soak_macro_ = std::move(macro);
-    }
-
-    /// The database declares this printer's own timelapse option, so its firmware
-    /// records timelapses and the plugin's controls do not apply.
-    [[nodiscard]] bool firmware_owns_timelapse() const {
-        return firmware_owns_timelapse_;
     }
 
     /// Merge the settings a self-storing firmware holds, keyed by option id.
@@ -244,6 +251,16 @@ class PrinterProfileState {
     /// they overrode get their database defaults back;
     /// the caller re-runs apply_dynamic_options(). @return true when any were held
     bool clear_firmware_option_defaults();
+
+    /// The setting a self-storing firmware last reported for option @p id;
+    /// empty before its first report.
+    [[nodiscard]] std::optional<bool> firmware_option_value(const std::string& id) const;
+
+    /// The database's option for a timelapse the firmware records itself;
+    /// empty when the printer has none.
+    [[nodiscard]] const std::string& db_timelapse_option_id() const {
+        return db_timelapse_option_id_;
+    }
 
     const std::string& printer_type() const {
         return printer_type_;
@@ -305,6 +322,10 @@ class PrinterProfileState {
     lv_subject_t* get_z_offset_reapplied_per_head_subject() {
         return &z_offset_reapplied_per_head_;
     }
+    /// 1 when z_offset_cal_refused(), as an int for XML.
+    lv_subject_t* get_z_offset_cal_refused_subject() {
+        return &z_offset_cal_refused_;
+    }
 
   private:
     friend class PrinterProfileStateTestAccess;
@@ -331,8 +352,7 @@ class PrinterProfileState {
     bool db_enclosed_ = false;
     bool db_hides_dot_dirs_ = false;
     bool db_firmware_owns_error_heaters_ = false;
-    bool timelapse_default_enabled_ = false;
-    bool firmware_owns_timelapse_ = false;
+    std::string db_timelapse_option_id_;
     std::string heat_soak_macro_;
     /// What the firmware reports for each pre-print option it stores itself.
     /// Empty on printers whose firmware stores none.
@@ -343,6 +363,7 @@ class PrinterProfileState {
     helix::Subject z_offset_can_save_{};
     helix::Subject z_offset_tune_hint_{};
     helix::Subject z_offset_reapplied_per_head_{};
+    helix::Subject z_offset_cal_refused_{};
 };
 
 } // namespace helix

@@ -155,9 +155,7 @@ TEST_CASE("AFC.system still wins when present — it carries strictly more",
     CHECK(afc.extruder_infos() == std::vector<std::string>{"extruder", "extruder1"});
 }
 
-// ============================================================================
 // End-to-end: status payload in, toolchanger G-code out (#1200)
-// ============================================================================
 //
 // The only input is a status frame, so these prove the payload the firmware
 // really sends reaches the dispatch.
@@ -426,6 +424,8 @@ TEST_CASE("Per-extruder actions resolve names discovered from the status payload
     }
 
     SECTION("bowden_T1 resolves the hub from the same frame") {
+        // The hub states its length, as AFC_hub.py always does; until then nothing is sent.
+        afc.feed({{"AFC_hub Turtle_1", {{"state", false}, {"afc_bowden_length", 450.0}}}});
         REQUIRE(afc.execute_device_action("bowden_T1", std::any(500.0f)));
         CHECK(afc.sent("SET_BOWDEN_LENGTH HUB=Turtle_1 LENGTH=500"));
     }

@@ -221,7 +221,7 @@ PY
     [ "$status" -eq 0 ] || fail "$output"
 }
 
-# ------------------------------------------------------------- recover-r2.yml
+# recover-r2.yml
 
 # A recovery republishes a tag's manifest; an unsigned one beside the previous release's
 # signature is refused by every client, so it signs exactly as a release does.
@@ -294,7 +294,7 @@ PY
     [ "$status" -eq 0 ] || fail "$output"
 }
 
-# ------------------------------------------------------------- the script
+# the script
 
 placeholder() {
     printf 'untrusted comment: PLACEHOLDER\nPLACEHOLDER_RELEASE_PUBLIC_KEY\n' > "$BATS_TEST_TMPDIR/placeholder.pub"
@@ -360,7 +360,7 @@ keypair() {
     [ "$status" -ne 0 ] || fail "a dry-run signature verifies against the release key"
 }
 
-# ------------------------------------------------------------- the dev key
+# the dev key
 
 @test "the dev key signs the dev manifest, and its signature verifies against the dev public key" {
     command -v minisign >/dev/null || skip "minisign not installed"
@@ -421,7 +421,7 @@ keypair() {
     [[ "$output" == *"release-minisign-dev.pub does not hold a minisign public key"* ]] || fail "$output"
 }
 
-# --- helix-verify, install.sh's signature checker ---
+# helix-verify, install.sh's signature checker
 
 @test "helix-verify is built before both jobs that bundle install.sh, and both bundle its pins" {
     run python3 - "$YML" <<'PY'
@@ -480,7 +480,7 @@ PY
     [ "$status" -eq 0 ] || fail "$output"
 }
 
-# ------------------------------------------------- the release's own manifest (#2237)
+# the release's own manifest (#2237)
 
 @test "a release's own manifest is signed for its tag and its channels" {
     command -v minisign >/dev/null || skip "minisign not installed"
@@ -578,4 +578,27 @@ for name in ("Download the GitHub release manifest", "Attach the signed release 
 print("\n".join(bad)); sys.exit(1 if bad else 0)
 PY
     [ "$status" -eq 0 ] || fail "$output"
+}
+
+@test "only a release published to stable replaces the root install.sh (#2312)" {
+    # The upload step's root install.sh block, run with s3cp recording its destination.
+    local block
+    block=$(python3 - "$YML" <<'PY'
+import sys, yaml
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["upload-r2"]["steps"]
+run = next(s["run"] for s in steps if s.get("name") == "Upload artifacts and manifests to R2")
+start = run.index("# 3. Upload install.sh")
+end = run.index("esac", start) + len("esac")
+print(run[start:end])
+PY
+    )
+    [ -n "$block" ] || fail "no root install.sh block in the upload step"
+    for channels in "dev" "beta dev" "stable" "stable beta"; do
+        run bash -c 's3cp() { echo "PUT $2"; }; R2_BUCKET=b R2_PREFIX=; UPLOAD_CHANNELS="$1"; '"$block" _ "$channels"
+        [ "$status" -eq 0 ] || fail "$channels: $output"
+        case "$channels" in
+            *stable*) contains "PUT s3://b/install.sh" "$output" || fail "$channels: root not replaced" ;;
+            *) lacks "PUT s3://b/install.sh" "$output" || fail "$channels: root replaced" ;;
+        esac
+    done
 }

@@ -84,9 +84,7 @@ row() { # <status> <step>: the table row for step has that status
     printf '%s\n' "$output" | grep -Eq "^  $1 +$2 "
 }
 
-# --------------------------------------------------------------------------
 # The gate acts on the plan
-# --------------------------------------------------------------------------
 
 @test "a docs-only change builds nothing, runs the doc gates alone, and passes" {
     change docs/devel/BUILD_SYSTEM.md README.md
@@ -195,9 +193,7 @@ row() { # <status> <step>: the table row for step has that status
     grep -qx "make test-shell BATS_REQUIRED=1 BATS_APP=without BATS_ALL=1" "$CALLS"
 }
 
-# --------------------------------------------------------------------------
 # The plan
-# --------------------------------------------------------------------------
 
 plan_of() { # <stage> <changed path>...: "<verdict> <why>" for the stage
     local stage=$1
@@ -422,9 +418,7 @@ SELECTOR
     [[ "$(python3 "$SELECT" --root "$repo" plan --changed docs/x.md | awk -F'\t' '$1 == "ci-shards" { print $2 " " $3 }')" == "full the branch is release/9.9" ]] || fail "verdict differs"
 }
 
-# --------------------------------------------------------------------------
 # The C++ selection, on a fixture build: dependency files and a test binary
-# --------------------------------------------------------------------------
 
 # A tree of ten test units. test_a includes a.h, test_b b.h, and every unit
 # includes core.h; src/a.cpp implements a.h and src/a_extra.cpp extends it.
@@ -499,6 +493,28 @@ cxx() { # <root> <filter> <changed,...>: run the selector; the input file is $ro
     [ "$(cat "$root/out.txt")" = '"case a"' ]
 }
 
+@test "cxx: a changed class reaches the units including a header that owns it behind a forward declaration" {
+    local root
+    root=$(cxx_fixture)
+    # owner.h forward-declares Part and owner.cpp includes part.h: test_g reaches
+    # Part only through Owner. user.cpp includes part.h too, but user.h names no
+    # Part, so test_h (which includes user.h) is a caller's test, not an owner's.
+    printf 'class Part;\nclass Owner { Part& part(); };\n' >"$root/include/owner.h"
+    printf 'class User {};\n' >"$root/include/user.h"
+    printf 'obj/part.o: src/part.cpp include/part.h\n' >"$root/obj/part.d"
+    printf 'obj/owner.o: src/owner.cpp include/owner.h include/part.h\n' >"$root/obj/owner.d"
+    printf 'obj/user.o: src/user.cpp include/user.h include/part.h\n' >"$root/obj/user.d"
+    printf 'obj/tests/test_g.o: tests/unit/test_g.cpp include/owner.h include/core.h\n' >"$root/obj/tests/test_g.d"
+    printf 'obj/tests/test_h.o: tests/unit/test_h.cpp include/user.h include/core.h\n' >"$root/obj/tests/test_h.d"
+    run cxx "$root" "~[.] ~[slow]" src/part.cpp
+    [ "${lines[0]}" = "SELECT 1 case(s) in 1 file(s): 1 of 10 test units reached" ]
+    contains "tests/unit/test_g.cpp: includes include/owner.h, whose src/owner.cpp owns include/part.h" "$output"
+    [ "$(cat "$root/out.txt")" = '"case g"' ]
+    # A change to the class's header reaches the owner's units the same way.
+    run cxx "$root" "~[.] ~[slow]" include/part.h
+    [ "$(cat "$root/out.txt")" = '"case g"' ]
+}
+
 @test "cxx: a changed test unit selects itself; data selects the units that name it" {
     local root
     root=$(cxx_fixture)
@@ -554,9 +570,7 @@ cxx() { # <root> <filter> <changed,...>: run the selector; the input file is $ro
     [ "${lines[0]}" = "NONE 1 changed path(s), none reached by a test unit" ]
 }
 
-# --------------------------------------------------------------------------
 # mk/tests.mk's select_cases
-# --------------------------------------------------------------------------
 
 # A scratch Makefile with select_cases and a target that prints what it set,
 # beside a stub selector that records its arguments and answers $FAKE_VERDICT.
@@ -611,12 +625,10 @@ PY
     lacks "verdict=" "$output"
 }
 
-# --------------------------------------------------------------------------
 # mk/tests.mk's selected sweep, on a scratch Makefile: tests.mk's shard runner
 # and select_cases, the real unit-sweep and test-slow recipes, a stub selector,
 # a stub test binary and a live (stub) jobpool, which runs each batch of
 # shards in a fresh bash that sees only exported variables.
-# --------------------------------------------------------------------------
 
 sweep_makefile() {
     local dir="$BATS_TEST_TMPDIR/sweep"
@@ -722,9 +734,7 @@ SH
     contains "ran 4 of 4 selected case(s)" "$output"
 }
 
-# --------------------------------------------------------------------------
 # Release gates, reruns and stamps
-# --------------------------------------------------------------------------
 
 @test "valve: a release-prep branch runs everything" {
     local repo="$BATS_TEST_TMPDIR/relprep"
@@ -749,11 +759,12 @@ gate_clone() {
     local repo="$BATS_TEST_TMPDIR/clone"
     git init -q -b main "$repo"
     mkdir -p "$repo/scripts/lib" "$repo/.githooks/lib"
-    cp "$REPO_ROOT/scripts/land-gate.sh" "$REPO_ROOT/scripts/gate_select.py" "$repo/scripts/"
+    cp "$REPO_ROOT/scripts/land-gate.sh" "$REPO_ROOT/scripts/gate_select.py" \
+        "$REPO_ROOT/scripts/catch2_shard_tests.py" "$repo/scripts/"
     cp "$REPO_ROOT/scripts/lib/build_hosts.sh" "$REPO_ROOT/scripts/lib/sweep_location.sh" "$repo/scripts/lib/"
     cp "$REPO_ROOT/.githooks/lib/land-gate-stamp.sh" "$repo/.githooks/lib/"
     mkdir -p "$repo/src" && echo x >"$repo/src/a.cpp"
-    printf 'build/\n' >"$repo/.gitignore"
+    printf 'build/\n__pycache__/\n' >"$repo/.gitignore"
     git -C "$repo" add -A && git -C "$repo" -c user.email=t@e -c user.name=t commit -qm base
     echo "$repo"
 }
@@ -790,9 +801,7 @@ gate_clone() {
     [ ! -e "$HELIX_LAND_GATE_STAMP_DIR/$sha" ]
 }
 
-# --------------------------------------------------------------------------
 # Docs-only quality and python triggers
-# --------------------------------------------------------------------------
 
 @test "a docs-only change's quality sweep gets the changed paths, so every gate a .md wakes runs" {
     change docs/devel/BUILD_SYSTEM.md

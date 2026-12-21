@@ -26,7 +26,6 @@
 #include "core/timer_guard.h"
 #include "filament_database.h"
 #include "i_moonraker_api.h"
-#include "klipper_config_editor.h"
 #include "klippy_state.h"
 #include "locale_formats.h"
 #include "observe_language.h"
@@ -34,6 +33,10 @@
 #include "preset_materials.h"
 #include "print_lifecycle_state.h"
 #include "printer_discovery.h"
+#include "printer_network_state.h"
+#include "printer_print_state.h"
+#include "printer_state.h"
+#include "setting_rules.h"
 #include "temperature_service.h"
 #include "thermal_rate_model.h"
 #include "tool_fan_names.h"
@@ -275,6 +278,7 @@ void PIDCalibrationPanel::init_subjects() {
              [](lv_event_t*) { get_global_pid_cal_panel().handle_retry_clicked(); }},
             // Temperature chips: the slot is read from the chip's name.
             {"on_pid_preset_material", on_pid_preset_material},
+            {"on_pid_fan_slider_changed", on_fan_slider_changed},
             {"on_pid_back", [](lv_event_t*) { get_global_pid_cal_panel().handle_back_clicked(); }},
             {"on_pid_advanced",
              [](lv_event_t*) { get_global_pid_cal_panel().set_page(Page::ADVANCED); }},
@@ -342,12 +346,7 @@ void PIDCalibrationPanel::setup_widgets() {
         return;
     }
 
-    // Fan speed slider — imperative lv_obj_add_event_cb is required here because
-    // XML event_cb does not support VALUE_CHANGED events (continuous slider updates).
     fan_slider_ = helix::ui::find_required(overlay_root_, "fan_speed_slider", get_name());
-    if (fan_slider_) {
-        lv_obj_add_event_cb(fan_slider_, on_fan_slider_changed, LV_EVENT_VALUE_CHANGED, this);
-    }
 
     // Event callbacks are registered via XML <event_cb> elements
     // State visibility is controlled via subject binding in XML
@@ -1872,11 +1871,21 @@ void PIDCalibrationPanel::start_migration(CalibMethod target, bool adding_fan) {
 
     EmergencyStopOverlay::instance().suppress_recovery_dialog(helix::recovery_suppression::EXTRA);
 
+    // The answer arrives on the main thread, and not at all once the panel is gone; a run
+    // that has been left or aborted since is not this migration's to continue.
     auto token = run_lifetime_.token();
-    config_editor_.safe_multi_edit(
-        *api_, section, edits,
-        [this, token, target, names_fan]() {
-            token.defer([this, target, names_fan]() {
+    applier_.set_restart_timeout_ms(migration_restart_timeout_ms_);
+    const bool started = applier_.apply(
+        *api_,
+        helix::settings_apply::rules::restart_only(section, std::move(edits), std::move(expected)),
+        [this, token, target, names_fan](const helix::settings_apply::Result& result) {
+            token.defer("PIDCal::migration_done", [this, target, names_fan, result]() {
+                if (result.outcome != helix::settings_apply::Outcome::Applied) {
+                    spdlog::error("[PIDCal] Migration failed: {}", result.error);
+                    lv_subject_set_string(&subj_error_message_, result.error.c_str());
+                    set_state(State::ERROR);
+                    return;
+                }
                 current_control_ =
                     (target == CalibMethod::MPC) ? ControlType::MPC : ControlType::PID;
                 heater_names_cooling_fan_ = names_fan;
@@ -1884,15 +1893,12 @@ void PIDCalibrationPanel::start_migration(CalibMethod target, bool adding_fan) {
                 spdlog::info("[PIDCal] Migration complete, starting calibration");
                 begin_calibration_when_ready(target);
             });
-        },
-        [this, token](const std::string& err) {
-            token.defer([this, err]() {
-                spdlog::error("[PIDCal] Migration failed: {}", err);
-                lv_subject_set_string(&subj_error_message_, err.c_str());
-                set_state(State::ERROR);
-            });
-        },
-        migration_restart_timeout_ms_, std::move(expected));
+        });
+    if (!started) {
+        spdlog::error("[PIDCal] Migration not started: another config change is in flight");
+        lv_subject_set_string(&subj_error_message_, lv_tr("Failed to save configuration"));
+        set_state(State::ERROR);
+    }
 }
 
 void PIDCalibrationPanel::send_mpc_calibrate() {
@@ -2335,9 +2341,7 @@ void PIDCalibrationPanel::handle_switch_mpc_clicked() {
 // EVENT CALLBACKS
 
 void PIDCalibrationPanel::on_fan_slider_changed(lv_event_t* e) {
-    auto* panel = static_cast<PIDCalibrationPanel*>(lv_event_get_user_data(e));
-    if (!panel)
-        return;
+    auto* panel = &get_global_pid_cal_panel();
     auto* slider = lv_event_get_target_obj(e);
     int speed = lv_slider_get_value(slider);
     panel->fan_speed_ = speed;

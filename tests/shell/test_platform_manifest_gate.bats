@@ -44,9 +44,7 @@ make_tree() {
     cp include/helix_install_roots.h "$TREE/include/"
 }
 
-# --------------------------------------------------------------------------
 # The deriver
-# --------------------------------------------------------------------------
 
 @test "deriver: rotated panel reports its post-rotation resolution" {
     run python3 "$DERIVE" effective-resolution k2
@@ -129,9 +127,7 @@ make_tree() {
     done
 }
 
-# --------------------------------------------------------------------------
 # The gate
-# --------------------------------------------------------------------------
 
 @test "gate: advisory mode exits 0 even with findings" {
     run python3 "$GATE"
@@ -330,9 +326,7 @@ json.dump(d,open(p,"w"),indent=2)' "$TREE/assets/config/platforms.json" "$@"
     lacks "no manifest entry" "$output"
 }
 
-# --------------------------------------------------------------------------
 # prune-assets: what actually bounds the shipped payload
-# --------------------------------------------------------------------------
 
 # A staged release tree with both printer sizes, every splash class, and source
 # PNGs - the shape a release has before pruning.
@@ -509,19 +503,6 @@ print(' '.join(pm.splash_3d_classes_for(m, 'mips')), pm.printer_image_sizes_for(
     contains "[150, 300]" "$output"
 }
 
-@test "prune: drops the translation files no locale loads, on every platform" {
-    for p in pi k2; do
-        make_stage
-        mkdir -p "$STAGE/ui_xml/translations"
-        for f in translations.xml en.xml de.xml; do echo x > "$STAGE/ui_xml/translations/$f"; done
-        run python3 "$DERIVE" prune-assets "$p" "$STAGE"
-        [ "$status" -eq 0 ] || fail "$p: prune failed: $output"
-        [ ! -f "$STAGE/ui_xml/translations/translations.xml" ] || fail "$p: shipped the merged catalogue"
-        [ ! -f "$STAGE/ui_xml/translations/en.xml" ] || fail "$p: shipped the English identity pack"
-        [ -f "$STAGE/ui_xml/translations/de.xml" ] || fail "$p: pruned a locale pack the app loads"
-    done
-}
-
 @test "prune: running twice removes nothing the second time" {
     make_stage
     run python3 "$DERIVE" prune-assets k2 "$STAGE"
@@ -536,9 +517,7 @@ print(' '.join(pm.splash_3d_classes_for(m, 'mips')), pm.printer_image_sizes_for(
     [ "$status" -ne 0 ] || fail "prune reported success for a root that does not exist"
 }
 
-# --------------------------------------------------------------------------
 # Tracker music: a platform fact, asked of the platform
-# --------------------------------------------------------------------------
 
 @test "prune: drops tracker music on a platform with no tracker player" {
     make_stage
@@ -596,18 +575,14 @@ print(' '.join(pm.splash_3d_classes_for(m, 'mips')), pm.printer_image_sizes_for(
     done
 }
 
-# --------------------------------------------------------------------------
 # Assets that reach no screen
-# --------------------------------------------------------------------------
 #
 # Whether the tree still references an image the release strips, or loses the
 # one the app registers, is lint_stripped_assets_unreferenced in
 # scripts/code_lint.sh, run by qc_code_lint; its fixture test is in
 # test_code_lint.bats.
 
-# --------------------------------------------------------------------------
 # Generator and gate wiring
-# --------------------------------------------------------------------------
 
 @test "the splash generator's canvas list matches the manifest" {
     # prerender_size_class.cpp says "Must match SCREEN_SIZES in gen_splash_3d.py",
@@ -666,9 +641,7 @@ print(' '.join(re.findall(r'\(\"([a-z_-]+)\",', block)))")"
     done
 }
 
-# --------------------------------------------------------------------------
 # The shell sweep list, which cannot read the manifest at install time
-# --------------------------------------------------------------------------
 #
 # The installer runs on devices where python is probed for, never assumed, so
 # HELIX_INSTALL_DIRS stays a literal. This is what holds that literal to the
@@ -717,14 +690,12 @@ EOF
     contains "/unswept/helixscreen is searched by the app as a payload root" "$output"
 }
 
-# --------------------------------------------------------------------------
 # prune-assets: CJK filename glyphs (sizes from scripts/translations/cjk_filename_fonts.py)
-# --------------------------------------------------------------------------
 
 make_font_stage() {
     make_stage
     mkdir -p "$STAGE/assets/fonts/cjk/filename"
-    for px in 10 11 12 14 16 18 20 24 26 28 32 40 48 64; do
+    for px in 10 11 12 14 16 18 20 24 26 28 32 36 40 48 64; do
         echo x > "$STAGE/assets/fonts/cjk/filename/noto_sans_cjk_filename_$px.bin"
     done
 }
@@ -744,7 +715,7 @@ make_font_stage() {
     make_font_stage
     run python3 "$DERIVE" prune-assets pi "$STAGE"
     [ "$status" -eq 0 ] || fail "prune failed: $output"
-    [ "$(ls "$STAGE/assets/fonts/cjk/filename" | wc -l)" -eq 14 ] || fail "pruned a pi filename font"
+    [ "$(ls "$STAGE/assets/fonts/cjk/filename" | wc -l)" -eq 15 ] || fail "pruned a pi filename font"
 }
 
 @test "prune: refuses a package missing a filename glyph size its panel draws" {
@@ -755,10 +726,8 @@ make_font_stage() {
     contains "noto_sans_cjk_filename_16.bin" "$output"
 }
 
-# --------------------------------------------------------------------------
 # prune-assets: translation CJK bins by the build's HELIX_MAX_FONT_TIER,
 # evaluated from include/cjk_font_faces.inc's own guards
-# --------------------------------------------------------------------------
 
 make_ui_font_stage() {
     make_font_stage

@@ -21,6 +21,7 @@
 #include <bitset>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,6 +84,12 @@ class AmsBackendIndx : public AmsBackendToolChanger,
 
     [[nodiscard]] std::string nozzle_heat_blocked_reason() const override;
 
+    /// The Suite's LOAD_FILAMENT takes MEASURE=1, which records the measured heat
+    /// capacity for the tool, one with a material recorded included.
+    [[nodiscard]] bool supports_measured_load() const override {
+        return contract_.recognized && contract_.has_measured_load;
+    }
+
     /// INDX's `heat` line (INDX_SET_TEMP), its confirmed one where INDX
     /// publishes it, for a target above 0 on the Smart Head's extruder, so
     /// INDX's heat rules apply. nullopt (the heater command) without the screen
@@ -134,7 +141,9 @@ class AmsBackendIndx : public AmsBackendToolChanger,
     /// The tool changer's edit, plus the spool link written to the tool's own
     /// `T<n>.spool_id` macro variable where its macro declares one: that
     /// variable is the firmware's link, so a macro or another client that
-    /// changes it wins over the lane record.
+    /// changes it wins over the lane record. On the INDX Suite a new material
+    /// or color is also recorded in INDX with INDX_SET_MATERIAL, which
+    /// `indx_api.tools` states back.
     AmsError apply_user_edit(int slot_index, const SlotInfo& info) override;
 
   protected:
@@ -149,6 +158,7 @@ class AmsBackendIndx : public AmsBackendToolChanger,
     AmsError do_change_tool(int tool_number) override;
     AmsError do_park_active_tool() override;
     AmsError do_load_filament(int slot_index) override;
+    AmsError do_load_filament_measured(int slot_index) override;
     /// INDX_UNLOAD through the Suite's unload action, its confirmed line
     /// since the user chose Unload; otherwise the base's refusal (taking
     /// filament out is by hand).
@@ -197,11 +207,35 @@ class AmsBackendIndx : public AmsBackendToolChanger,
     /// load and every tool of a batch share. Caller holds mutex_.
     [[nodiscard]] AmsError load_refusal_locked(int slot) const;
 
-    /// Raise the half-seated fault as the backend's ERROR action while
-    /// seat_suspect holds, and withdraw it when it clears, so the error bridge
-    /// presents current_error() and its recovery buttons. True when the action
-    /// changed. Caller holds mutex_.
+    /// Raise the tool fault (a half-seated tool, or one INDX marks for
+    /// attention) as the backend's ERROR action while it holds, and withdraw it
+    /// when it clears, so the error bridge presents current_error() and its
+    /// recovery buttons. True when the action changed. Caller holds mutex_.
     bool apply_seat_fault_locked();
+
+    /// Follow `indx_api.stop` from @p before to state_: a new stop stands as
+    /// the backend's fault until the tool on the head changes, a later pickup
+    /// passes its check, or a print starts or ends. A stop already recorded
+    /// when this connection first reads it stands only while the print is
+    /// paused, and a later frame read while not @p paused retires it.
+    /// Caller holds mutex_.
+    void track_stop_locked(const helix::indx::Reading& before, bool paused);
+
+    /// INDX's record of each tool, with the spool it links, filed as the
+    /// firmware's reading for the lanes in @p tools. Caller holds mutex_.
+    void ingest_tool_records_locked(const std::set<int>& tools);
+
+    /// An INDX_SET_MATERIAL write and the type INDX records from it.
+    struct MaterialWrite {
+        std::string line; ///< empty when the material cannot go on a G-code line
+        std::string type; ///< as INDX states it back
+    };
+
+    /// The INDX_SET_MATERIAL write for an edit from @p before to @p info on
+    /// the Suite: nullopt when none is owed (no screen API or macro, the
+    /// material and color unchanged, or no material). Caller holds mutex_.
+    [[nodiscard]] std::optional<MaterialWrite>
+    set_material_line_locked(int slot_index, const SlotInfo& before, const SlotInfo& info) const;
 
     /// Fold the offsets @p status carries into the held ones; true when one
     /// changed. Caller holds mutex_.
@@ -223,6 +257,11 @@ class AmsBackendIndx : public AmsBackendToolChanger,
 
     /// apply_seat_fault_locked() holds the ERROR action. Under mutex_.
     bool seat_fault_raised_ = false;
+
+    /// The INDX stop that stands as a fault. Under mutex_.
+    std::optional<helix::indx::StopRecord> live_stop_;
+    /// live_stop_ came with this connection's first reading. Under mutex_.
+    bool stop_from_connect_ = false;
 
     /// The printer's measured offsets, read-only. Under mutex_.
     helix::tool_offsets::OffsetReader offset_reader_;
