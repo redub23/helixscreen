@@ -564,7 +564,8 @@ jobs:
     name: Build (iOS simulator)
     runs-on: xcode-27
     needs: [changes, test-shell, test-telemetry-worker]
-    if: ${{ success() && needs.changes.outputs.docs_only != 'true' }}
+    # Forks ship to their printers only, never iOS.
+    if: ${{ success() && needs.changes.outputs.docs_only != 'true' && github.repository == 'prestonbrown/helixscreen' }}
     # About 25 minutes cold; the ceiling is for a hung submodule fetch.
     timeout-minutes: 60
 
