@@ -9,6 +9,7 @@
 #include "core/timer_guard.h"
 #include "display_backend.h"
 #include "display_sleep_controller.h"
+#include "frame_pacing.h"
 #include "indev_delete_watch.h"
 #include "refresh_timing.h"
 #include "remote_screen_manager.h"
@@ -58,7 +59,9 @@
  */
 namespace helix {
 class Config;
-}
+class ImageCacheGovernor;
+enum class MemoryPressureLevel;
+} // namespace helix
 
 #if HELIX_ENABLE_SCREENSAVER
 namespace helix::ui {
@@ -345,6 +348,11 @@ class DisplayManager : public helix::ICalibrationSink {
         m_sleep.register_callback(std::move(cb));
     }
 
+    /// The redraw rate while someone touches the screen.
+    const helix::TouchPacer& touch_pacer() const {
+        return m_touch_pacer;
+    }
+
     /// What runs before the first frame after a sleep (DisplaySleepHost::settle_for_wake_frame).
     void set_wake_frame_settle(std::function<void()> settle) {
         m_settle_for_wake_frame = std::move(settle);
@@ -583,8 +591,9 @@ class DisplayManager : public helix::ICalibrationSink {
     /**
      * @brief The main loop's wait between passes
      *
-     * Awake, a plain delay(). While the display sleeps, waits on the input devices and
-     * the main-loop wake fd as well, returning early when one turns readable.
+     * While the display sleeps, or on a board that redraws at the panel's rate while
+     * touched, waits on the input devices and the main-loop wake fd as well, returning
+     * early when one turns readable. Otherwise a plain delay().
      */
     void wait_for_work(uint32_t ms);
 
@@ -641,6 +650,10 @@ class DisplayManager : public helix::ICalibrationSink {
         return m_resize_fanout_suspended;
     }
 
+    /// Holds LVGL's decoded-image cache at the board's budget, empty while memory is
+    /// under pressure. Main thread only.
+    void on_memory_pressure(helix::MemoryPressureLevel level);
+
   private:
     /// Re-apply the user's brightness 20 s after startup on boards whose stock firmware
     /// dims the panel behind our back (board::Info::firmware_dims_backlight_after_boot).
@@ -684,6 +697,7 @@ class DisplayManager : public helix::ICalibrationSink {
 
     // Backlight control
     std::unique_ptr<BacklightBackend> m_backlight;
+    std::unique_ptr<helix::ImageCacheGovernor> m_image_cache;
 
     // Per-channel framebuffer color correction (gamma + warmth)
     helix::ColorTransform m_color_transform;
@@ -697,6 +711,7 @@ class DisplayManager : public helix::ICalibrationSink {
     // Refresh pacing from the environment, parsed once by init() and applied after its
     // input devices exist, since new devices start at LVGL's default read period.
     helix::RefreshTiming m_refresh_timing;
+    helix::TouchPacer m_touch_pacer;
 
     std::function<void()> m_settle_for_wake_frame;
 
@@ -704,7 +719,8 @@ class DisplayManager : public helix::ICalibrationSink {
     // m_settle_for_wake_frame through references, so it must be declared after them.
     helix::DisplaySleepController m_sleep;
 
-    // Pauses fd-backed input read timers while the display sleeps; wait_for_work() polls.
+    // Waits on fd-backed input devices for wait_for_work(): asleep, and awake while
+    // m_touch_pacer is enabled.
     helix::SleepInputWait m_input_wait;
 
     bool m_touch_calibration_active = false; // suppresses the debug-touches ripple (#943)
@@ -728,6 +744,7 @@ class DisplayManager : public helix::ICalibrationSink {
     lv_obj_t* m_resize_screen = nullptr;
     // Its callback dereferences this manager, so it must not outlive it.
     helix::ui::LvglTimerGuard m_brightness_reassert_timer;
+    helix::ui::LvglTimerGuard m_image_cache_pressure_timer;
     // Armed while the pointer device is gone, retrying the backend's reopen
     // every kPointerReopenPeriodMs (#2069). Its callback dereferences this
     // manager, so it must not outlive it.
@@ -803,6 +820,12 @@ class DisplayManager : public helix::ICalibrationSink {
     /// creates the keyboard, then applies m_refresh_timing to the timers both
     /// devices just created.
     void finish_input_setup(int scroll_throw, int scroll_limit);
+
+    /// Keeps m_input_wait on the backend's devices while the pacer is enabled, off otherwise.
+    void watch_input_awake();
+
+    /// Decides the redraw rate while touched and logs it. Needs m_backend and m_display.
+    void start_touch_pacing();
 
     /// Create the backend's keyboard indev, report whether it is a physical
     /// keyboard to DisplaySettingsManager, and watch and group it.

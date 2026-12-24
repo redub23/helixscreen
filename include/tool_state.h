@@ -174,6 +174,11 @@ struct ToolTopology {
     /// parked, indexed like tool_to_slot. Empty where the backend does not
     /// say, which leaves no lane seated.
     std::vector<bool> tool_seated;
+    /// The G-code number each tool's head owns, indexed like tool_to_slot, -1
+    /// where unknown. Filled only where tools are heads: a head's number does
+    /// not follow its position when numbers skip (T0, T2). Empty where the
+    /// backend does not say, which names tool i by its position.
+    std::vector<int> tool_numbers;
     /// Every tool is its own nozzle, all driven and heated through one extruder
     /// (AmsBackend::heads_share_heater()).
     bool heads_share_heater = false;
@@ -322,6 +327,20 @@ class ToolState {
     [[nodiscard]] bool tools_are_lanes() const {
         return ams_topology_active_ && tools_are_lanes_;
     }
+
+    /// Whether a macro parameter that picks a tool picks one of several heads. False
+    /// where the tools are lanes: `T<n>` loads a lane there, while the tool changer
+    /// under it numbers heads, so nothing says which of the two a macro's `T` means.
+    [[nodiscard]] bool tool_numbers_pick_heads() const {
+        return has_multiple_toolheads() && !tools_are_lanes();
+    }
+
+    /// The number that picks the head @p tool_index is in a macro parameter: the one
+    /// `T<n>` mounts it by now, or its position where the printer numbers no tool.
+    /// nullopt where there is nothing to pick or no sure answer: one toolhead, tools
+    /// that are lanes, no such tool (an empty carriage), or a tool left without a number
+    /// beside others that have one.
+    [[nodiscard]] std::optional<int> gcode_tool_number(int tool_index) const;
 
     /// Request a tool change, delegating to AMS backend or falling back to Tn gcode.
     /// Callbacks are invoked asynchronously from the API response.
@@ -561,6 +580,7 @@ class ToolState {
     int ams_topology_tool_count_ = 0;
     std::vector<int> ams_topology_tool_to_slot_;
     std::vector<std::string> ams_topology_tool_extruder_;
+    std::vector<int> ams_topology_tool_numbers_;
     bool heads_share_heater_ = false;
     bool tools_are_lanes_ = false;
 

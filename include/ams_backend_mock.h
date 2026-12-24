@@ -6,6 +6,7 @@
 #include "ams_backend.h"
 #include "ams_dryer.h"
 #include "ams_gate_selector.h"
+#include "ams_loaded_lane_key.h"
 #include "ams_print_routing.h"
 #include "ams_slot_material_codes.h"
 #include "slot_registry.h"
@@ -35,19 +36,13 @@ class AmsBackendMock : public AmsBackend,
                        public IGateSelector,
                        public IDryer,
                        public IPrintRouting,
-                       public helix::ISlotMaterialCodes {
+                       public helix::ISlotMaterialCodes,
+                       public helix::ILoadedLaneKey {
   public:
-    /// The mock keeps whatever an edit gives a slot, colors included, unless
-    /// a test says otherwise (set_stores_multi_color_for_testing()).
+    /// The mock keeps whatever an edit gives a slot, colors included.
     [[nodiscard]] bool stores_multi_color() const override {
-        return stores_multi_color_;
+        return true;
     }
-    /// Test hook: answer stores_multi_color() as an extras-only store does.
-    void set_stores_multi_color_for_testing(bool value) {
-        stores_multi_color_ = value;
-    }
-
-    friend class AmsBackendMockTimingTestAccess;
 
     [[nodiscard]] void* capability(helix::TypeTag tag) override {
         if (tag == helix::type_tag<IGateSelector>()) {
@@ -61,6 +56,9 @@ class AmsBackendMock : public AmsBackend,
         }
         if (tag == helix::type_tag<helix::ISlotMaterialCodes>()) {
             return static_cast<helix::ISlotMaterialCodes*>(this);
+        }
+        if (tag == helix::type_tag<helix::ILoadedLaneKey>()) {
+            return static_cast<helix::ILoadedLaneKey*>(this);
         }
         return AmsBackend::capability(tag);
     }
@@ -103,6 +101,8 @@ class AmsBackendMock : public AmsBackend,
     // State queries
     [[nodiscard]] AmsSystemInfo get_system_info() const override;
     [[nodiscard]] AmsType get_type() const override;
+    /// Named as the backend the mock stands in for names it.
+    [[nodiscard]] std::string loaded_lane_key(int slot, int tool) const override;
     [[nodiscard]] SlotInfo get_slot_info(int slot_index) const override;
     [[nodiscard]] AmsAction get_current_action() const override;
     [[nodiscard]] int get_current_tool() const override;
@@ -128,37 +128,18 @@ class AmsBackendMock : public AmsBackend,
         return extruder_idx;
     }
 
-    /**
-     * @brief Test hook: make get_slot_for_extruder / tracks_consumption_natively() return
-     *        the given value. Test-only setter on the mock, not on a production backend:
-     *        the mock is test infrastructure.
-     */
-    void set_tracks_consumption_natively_for_testing(bool value) {
-        tracks_consumption_natively_ = value;
-    }
-
     /// Test hook: answer firmware_owns_lane_identity() as a box-held backend does.
     void set_firmware_owns_lane_identity_for_testing(bool value) {
         firmware_owns_lane_identity_ = value;
     }
 
-    /// Test hook: answer firmware_lacks_slot_material() for every slot.
-    void set_firmware_lacks_slot_material_for_testing(bool value) {
-        firmware_lacks_slot_material_ = value;
-    }
     [[nodiscard]] bool firmware_lacks_slot_material(int /*slot*/) const override {
-        return firmware_lacks_slot_material_;
+        return false;
     }
 
     /// Test hook: report a virtual bypass, drawn only while engaged, as AFC's is.
     void set_bypass_is_virtual_for_testing(bool value) {
         bypass_is_virtual_ = value;
-    }
-
-    /// Test hook: the firmware reports a bypass position, or stops reporting one.
-    void set_supports_bypass_for_testing(bool value) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        system_info_.supports_bypass = value;
     }
 
     /// Test hook: the toolhead reads filament, or reads none (bypass engaged with nothing fed).
@@ -935,12 +916,7 @@ class AmsBackendMock : public AmsBackend,
     bool mock_toolhead_unaccounted_ = false; ///< "unaccounted" scenario staged (gate input)
     std::optional<int> last_unload_slot_;    ///< slot unload_filament() last accepted
 
-    // Test override for native-tracking capability. False in production; tests
-    // flip this to exercise the FilamentConsumptionTracker gating path.
-    bool tracks_consumption_natively_ = false;
     bool firmware_owns_lane_identity_ = false;
-    bool firmware_lacks_slot_material_ = false;
-    bool stores_multi_color_ = true;
     bool bypass_is_virtual_ = false;
 
     // Test override for tool->slot identity mapping. False in production;

@@ -8,7 +8,7 @@
     "hostname_exclude": "Exclude this printer if the hostname matches this pattern",
     "kinematics_match": "Match against printer kinematics type (corexy, cartesian, delta, etc.)",
     "kinematics_exclude": "Exclude this printer if kinematics matches (e.g. cartesian excludes corexy-only brands)",
-    "object_exists": "Check if a Klipper object exists in /printer/objects/list (substring; '^' pins the pattern to the start of a name and '$' to its end, so '^box$' is exactly the object 'box')",
+    "object_exists": "Check if a Klipper object exists in /printer/objects/list (substring; '^' pins the pattern to the start of a name and '$' to its end, so '^box$' is exactly the object 'box'). Macros are not hardware: a pattern reaches a gcode_macro only when it names one ('gcode_macro RatOS'). The same holds for object_required and object_exclude",
     "stepper_count": "Count of Z steppers (z_count_1, z_count_2, z_count_3, z_count_4)",
     "sensor_match": "Match against temperature_sensor names",
     "fan_match": "Match against fan object names",
@@ -24,6 +24,8 @@
     "object_exclude": "As led_exclude, over the full Klipper object list",
     "mcu_match": "Match against MCU chip type or serial pattern",
     "build_volume_range": "Match against the X/Y stepper travel Klipper resolves from the configfile (position_max minus position_min per axis), not the bed mesh or the advertised print area. Travel is the print area plus whatever overtravel the config allows (the four entries authored from a real config show +10 to +58 mm), so a window drawn tightly around the marketing size misses the machine it describes; author min/max from a real configfile. A heuristic setting \"measure\": \"declared_bed\" matches the bed size the firmware config declares instead of travel",
+    "build_volume_required": "Exclude this printer if its size is known and falls outside the window (min_x, max_x, min_y, max_y, min_z, max_z). X and Y are the printable span, Z the height travel. An axis the configfile did not report never excludes, and neither does a size when a hostname_match of 90 or more names this model: an owner can change a travel limit. Siblings' windows should meet, so that no size rules out all of them. For siblings whose objects are the same and whose sizes differ.",
+    "build_volume_exclude": "Exclude this printer if every axis the window names is known and inside it. The counterpart of build_volume_required, for an entry whose look-alike has a size of its own.",
     "macro_match": "Match against G-code macro names (gcode_macro objects)",
     "macro_exclude": "Exclude this printer if a G-code macro is present",
     "tool_count": "Count of extruder tools (tool_count_1, tool_count_2, tool_count_4)",
@@ -172,7 +174,7 @@
           "field": "leds",
           "pattern": "chamber_l",
           "confidence": 0,
-          "reason": "A chamber light is the Pro's hardware; a machine carrying one is a 5M Pro, not a plain 5M"
+          "reason": "Leaves a machine that reports a chamber light to the Pro entries. The light does not prove a Pro: a plain 5M's config reports it too"
         },
         {
           "type": "sensor_match",
@@ -268,7 +270,7 @@
           "field": "leds",
           "pattern": "chamber_l",
           "confidence": 0,
-          "reason": "A chamber light is the Pro's hardware; a machine carrying one is a 5M Pro, not a plain 5M"
+          "reason": "Leaves a machine that reports a chamber light to the Pro entries. The light does not prove a Pro: a plain 5M's config reports it too"
         },
         {
           "type": "macro_match",
@@ -401,7 +403,7 @@
           "field": "leds",
           "pattern": "chamber_l",
           "confidence": 0,
-          "reason": "The chamber light is the only hardware that separates a 5M Pro from a plain 5M; a machine reporting no chamber light is not a Pro"
+          "reason": "A 5M Pro always reports a chamber light, so a machine without one is not a Pro. The light does not prove a Pro: a plain 5M's config reports it too"
         },
         {
           "type": "sensor_match",
@@ -519,7 +521,7 @@
           "field": "leds",
           "pattern": "chamber_l",
           "confidence": 0,
-          "reason": "The chamber light is the only hardware that separates a 5M Pro from a plain 5M; a machine reporting no chamber light is not a Pro"
+          "reason": "A 5M Pro always reports a chamber light, so a machine without one is not a Pro. The light does not prove a Pro: a plain 5M's config reports it too"
         },
         {
           "type": "macro_match",
@@ -725,13 +727,6 @@
           "pattern": "gcode_button extruder_grab1",
           "confidence": 0,
           "reason": "Exclude FlashForge Creator 5 Pro (head-dock grab sensors on both its firmwares; separate entry)"
-        },
-        {
-          "type": "object_exclude",
-          "field": "printer_objects",
-          "pattern": "zmod_afclite",
-          "confidence": 0,
-          "reason": "Exclude FlashForge Creator 5 on Z-Mod 1.7.4+ (the afclite shim serves its four heads; an AD5X's lanes run through zmod_ifs)"
         }
       ]
     },
@@ -1003,6 +998,17 @@
           "pattern": "v2-4",
           "confidence": 90,
           "reason": "Hostname contains 'v2-4'"
+        },
+        {
+          "type": "build_volume_exclude",
+          "min_x": 354,
+          "max_x": 371,
+          "min_y": 355,
+          "max_y": 366,
+          "min_z": 345,
+          "max_z": 349,
+          "confidence": 0,
+          "reason": "The Sovol SV08's own travel. It is a Voron 2.4 derivative that shares the 2.4's objects, and no 350 mm Voron 2.4 is configured to all three limits"
         }
       ]
     },
@@ -1068,6 +1074,13 @@
           "pattern": "v0",
           "confidence": 85,
           "reason": "Hostname contains 'v0'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "voronv0",
+          "confidence": 85,
+          "reason": "Hostname contains 'voronv0'"
         }
       ]
     },
@@ -1291,6 +1304,13 @@
           "pattern": "sw",
           "confidence": 60,
           "reason": "Hostname contains 'sw'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "voronsw",
+          "confidence": 60,
+          "reason": "Hostname contains 'voronsw'"
         }
       ]
     },
@@ -1311,6 +1331,8 @@
       "probe_type": "prtouch_v2",
       "preset": "k1",
       "preset_default": true,
+      "preset_default_on_tie": true,
+      "_preset_default_on_tie_comment": "The K1 and K1 Max differ in picture and name only, so a K1 preset install that ties between them saves this entry rather than none",
       "_preset_default_comment": "The k1 family's default: a K1 preset install whose detection names no K1 machine persists this entry, the base model, rather than database order",
       "print_start_profile": "creality_k1",
       "pre_print_options": {
@@ -1367,7 +1389,8 @@
           "field": "printer_objects",
           "pattern": "temperature_fan chamber_fan",
           "confidence": 80,
-          "reason": "Temperature-controlled chamber fan"
+          "reason": "Temperature-controlled chamber fan; the K1, K1 Max, K1C and K2 all report it, so it supports a match and never names the model",
+          "corroborating": true
         },
         {
           "type": "build_volume_range",
@@ -1392,6 +1415,13 @@
           "pattern": "k1",
           "confidence": 80,
           "reason": "Hostname contains 'k1'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk1",
+          "confidence": 80,
+          "reason": "Hostname contains 'crealityk1'"
         },
         {
           "type": "hostname_exclude",
@@ -1434,6 +1464,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 270,
+          "confidence": 0,
+          "reason": "A 220 mm bed; the K1 Max is the 300 mm machine of this family"
         }
       ]
     },
@@ -1510,7 +1546,8 @@
           "field": "printer_objects",
           "pattern": "temperature_fan chamber_fan",
           "confidence": 80,
-          "reason": "Temperature-controlled chamber fan"
+          "reason": "Temperature-controlled chamber fan; the K1, K1 Max, K1C and K2 all report it, so it supports a match and never names the model",
+          "corroborating": true
         },
         {
           "type": "object_exists",
@@ -1550,6 +1587,13 @@
           "pattern": "k1",
           "confidence": 80,
           "reason": "Hostname contains 'k1'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk1",
+          "confidence": 80,
+          "reason": "Hostname contains 'crealityk1'"
         },
         {
           "type": "hostname_exclude",
@@ -1592,6 +1636,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 270,
+          "confidence": 0,
+          "reason": "A 220 mm bed; the K1 Max is the 300 mm machine of this family"
         }
       ]
     },
@@ -1666,7 +1716,8 @@
           "field": "printer_objects",
           "pattern": "camera",
           "confidence": 60,
-          "reason": "Built-in camera (K1 Max has AI camera)"
+          "reason": "Camera object or macro; helper scripts add camera macros to any printer, so it supports a match and never names the model",
+          "corroborating": true
         },
         {
           "type": "build_volume_range",
@@ -1705,6 +1756,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "min_x": 270,
+          "confidence": 0,
+          "reason": "The K1 Max has a 300 mm bed; the K1, K1C and K1 SE have 220 mm"
         }
       ]
     },
@@ -1781,7 +1838,8 @@
           "field": "printer_objects",
           "pattern": "camera",
           "confidence": 60,
-          "reason": "Built-in camera (K1 Max has AI camera)"
+          "reason": "Camera object or macro; helper scripts add camera macros to any printer, so it supports a match and never names the model",
+          "corroborating": true
         },
         {
           "type": "object_exists",
@@ -1835,6 +1893,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "min_x": 270,
+          "confidence": 0,
+          "reason": "The K1 Max has a 300 mm bed; the K1, K1C and K1 SE have 220 mm"
         }
       ]
     },
@@ -1878,7 +1942,8 @@
             "default_enabled": true,
             "strategy": "pre_start_gcode",
             "gcode_template": "BED_MESH_CALIBRATE_START_PRINT GCODE_FILE='{file}' BED_TEMP={bed_temp} EXTRUDER_TEMP={extruder_temp}",
-            "emit_when_disabled": false
+            "emit_when_disabled": false,
+            "requires_macro": "BED_MESH_CALIBRATE_START_PRINT"
           },
           {
             "id": "ai_detect",
@@ -1966,6 +2031,13 @@
           "reason": "Hostname contains 'k2'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk2",
+          "confidence": 85,
+          "reason": "Hostname contains 'crealityk2'"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_ai",
@@ -2004,6 +2076,19 @@
           "confidence": 55,
           "reason": "Declared bed ~350mm (K2 Plus); separates Plus from Pro once the K2 platform is identified. Measures the bed size Creality's product_param macro declares (350x350 on a real K2 Plus) because stepper travel overshoots the bed: that K2 Plus travels -10 to 352.5 in X and -6.2 to 400 in Y",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Plus is the K2 with about 350 mm of height; the Pro has about 300 and the K2 about 260"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "motor_control",
+          "confidence": 0,
+          "reason": "Every K2 has closed-loop motors; a machine with only the K1-shared fan_feedback is not one"
         }
       ],
       "_print_start_default_phases_comment": "Measured on a K2 Plus 2026-08-18 (three captured prints): three homing rail rounds ~15s; nozzle wipe plus both BOX_NOZZLE_CLEAN passes ~60s; the bed-mesh toggle is optional (emit_when_disabled: false) and its check-passed validation runs ~6s - a failed check re-meshes (67-pt adaptive) and the prediction history learns that after the first such print. Heating is omitted - the thermal model owns those.",
@@ -2163,6 +2248,13 @@
           "reason": "Hostname contains 'k2'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk2",
+          "confidence": 85,
+          "reason": "Hostname contains 'crealityk2'"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_ai",
@@ -2201,6 +2293,19 @@
           "confidence": 55,
           "reason": "Declared bed ~350mm (K2 Plus); separates Plus from Pro once the K2 platform is identified. Measures the bed size Creality's product_param macro declares (350x350 on a real K2 Plus) because stepper travel overshoots the bed: that K2 Plus travels -10 to 352.5 in X and -6.2 to 400 in Y",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Plus is the K2 with about 350 mm of height; the Pro has about 300 and the K2 about 260"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "motor_control",
+          "confidence": 0,
+          "reason": "Every K2 has closed-loop motors; a machine with only the K1-shared fan_feedback is not one"
         }
       ]
     },
@@ -2341,6 +2446,12 @@
           "confidence": 55,
           "reason": "Stepper travel ~357mm (K2 Plus); separates this entry from its K2 Pro sibling (#2148). Measures travel, not a declared bed: the firmware declares no product_param bed. Its K2 Plus config travels -4 to 352.5 in X and -6.2 to 352 in Y, as two real units report; a Cartographer spacer moves Y's minimum to -0.4",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Plus is the K2 with about 350 mm of height; the Pro has about 300 and the K2 about 260"
         }
       ]
     },
@@ -2377,7 +2488,8 @@
             "default_enabled": true,
             "strategy": "pre_start_gcode",
             "gcode_template": "BED_MESH_CALIBRATE_START_PRINT GCODE_FILE='{file}' BED_TEMP={bed_temp} EXTRUDER_TEMP={extruder_temp}",
-            "emit_when_disabled": false
+            "emit_when_disabled": false,
+            "requires_macro": "BED_MESH_CALIBRATE_START_PRINT"
           },
           {
             "id": "ai_detect",
@@ -2465,6 +2577,13 @@
           "reason": "Hostname contains 'k2'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk2",
+          "confidence": 85,
+          "reason": "Hostname contains 'crealityk2'"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_ai",
@@ -2503,6 +2622,20 @@
           "confidence": 55,
           "reason": "Declared bed ~300mm (K2 Pro); separates Pro from Plus once the K2 platform is identified. Measures the bed size Creality's product_param macro declares; 300 is Creality's spec for the Pro, not a captured value. Stepper travel overshoots the bed: a reported K2 Pro has position_max 302 in X and 332 in Y",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 285,
+          "max_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Pro is the K2 with about 300 mm of height; the Plus has about 350 and the K2 about 260"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "motor_control",
+          "confidence": 0,
+          "reason": "Every K2 has closed-loop motors; a machine with only the K1-shared fan_feedback is not one"
         }
       ],
       "_print_start_default_phases_comment": "Measured on a K2 Plus 2026-08-18 (three captured prints): three homing rail rounds ~15s; nozzle wipe plus both BOX_NOZZLE_CLEAN passes ~60s; the bed-mesh toggle is optional (emit_when_disabled: false) and its check-passed validation runs ~6s - a failed check re-meshes (67-pt adaptive) and the prediction history learns that after the first such print. Heating is omitted - the thermal model owns those.",
@@ -2655,6 +2788,13 @@
           "reason": "Hostname contains 'k2'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk2",
+          "confidence": 85,
+          "reason": "Hostname contains 'crealityk2'"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_ai",
@@ -2693,6 +2833,20 @@
           "confidence": 55,
           "reason": "Declared bed ~300mm (K2 Pro); separates Pro from Plus once the K2 platform is identified. Measures the bed size Creality's product_param macro declares; 300 is Creality's spec for the Pro, not a captured value. Stepper travel overshoots the bed: a reported K2 Pro has position_max 302 in X and 332 in Y",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 285,
+          "max_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Pro is the K2 with about 300 mm of height; the Plus has about 350 and the K2 about 260"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "motor_control",
+          "confidence": 0,
+          "reason": "Every K2 has closed-loop motors; a machine with only the K1-shared fan_feedback is not one"
         }
       ]
     },
@@ -2814,6 +2968,13 @@
           "confidence": 55,
           "reason": "Stepper travel ~307mm (K2 Pro); separates this entry from its K2 Plus sibling (#2148). Measures travel, not a declared bed: the firmware declares no product_param bed. Its K2 Pro config travels -4 to 302 in X and -6.5 to 302 in Y; no real unit has been captured",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "min_z": 285,
+          "max_z": 325,
+          "confidence": 0,
+          "reason": "The K2 Pro is the K2 with about 300 mm of height; the Plus has about 350 and the K2 about 260"
         }
       ]
     },
@@ -2860,7 +3021,8 @@
             "default_enabled": true,
             "strategy": "pre_start_gcode",
             "gcode_template": "BED_MESH_CALIBRATE_START_PRINT GCODE_FILE='{file}' BED_TEMP={bed_temp} EXTRUDER_TEMP={extruder_temp}",
-            "emit_when_disabled": false
+            "emit_when_disabled": false,
+            "requires_macro": "BED_MESH_CALIBRATE_START_PRINT"
           },
           {
             "id": "ai_detect",
@@ -2949,6 +3111,13 @@
           "reason": "Hostname contains 'k2'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "crealityk2",
+          "confidence": 85,
+          "reason": "Hostname contains 'crealityk2'"
+        },
+        {
           "type": "object_exists",
           "field": "printer_objects",
           "pattern": "load_ai",
@@ -2973,6 +3142,19 @@
           "confidence": 55,
           "reason": "Declared bed ~260mm (base K2); separates the base K2 from the K2 Pro and K2 Plus once the K2 platform is identified. Measures the bed size Creality's product_param macro declares; 260 is Creality's spec for the base K2, not a captured value. The window is +/-10mm, symmetric like the Pro's 290-310 and the Plus's 340-360",
           "separator": true
+        },
+        {
+          "type": "build_volume_required",
+          "max_z": 285,
+          "confidence": 0,
+          "reason": "The K2 has about 260 mm of height; the Pro has about 300 and the Plus about 350"
+        },
+        {
+          "type": "object_required",
+          "field": "printer_objects",
+          "pattern": "motor_control",
+          "confidence": 0,
+          "reason": "Every K2 has closed-loop motors; a machine with only the K1-shared fan_feedback is not one"
         }
       ],
       "_print_start_default_phases_comment": "Measured on a K2 Plus 2026-08-18 (three captured prints): three homing rail rounds ~15s; nozzle wipe plus both BOX_NOZZLE_CLEAN passes ~60s; the bed-mesh toggle is optional (emit_when_disabled: false) and its check-passed validation runs ~6s - a failed check re-meshes (67-pt adaptive) and the prediction history learns that after the first such print. Heating is omitted - the thermal model owns those.",
@@ -3073,6 +3255,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 270,
+          "confidence": 0,
+          "reason": "A 220 mm bed; the K1 Max is the 300 mm machine of this family"
         }
       ]
     },
@@ -3182,6 +3370,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 270,
+          "confidence": 0,
+          "reason": "A 220 mm bed; the K1 Max is the 300 mm machine of this family"
         }
       ]
     },
@@ -3269,6 +3463,12 @@
           "pattern": "STM32H723",
           "confidence": 35,
           "reason": "STM32H723 MCU (Creality K1 series board)"
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 270,
+          "confidence": 0,
+          "reason": "A 220 mm bed; the K1 Max is the 300 mm machine of this family"
         }
       ]
     },
@@ -3350,6 +3550,13 @@
           "confidence": 30,
           "reason": "GD32F303 main MCU (Creality CR4NU board)",
           "corroborating": true
+        },
+        {
+          "type": "kinematics_exclude",
+          "field": "kinematics",
+          "pattern": "corexy",
+          "confidence": 0,
+          "reason": "The Hi is a bed slinger; z_align and prtouch_v3 on a CoreXY machine are the K2 series"
         }
       ]
     },
@@ -3382,9 +3589,9 @@
         {
           "type": "kinematics_match",
           "field": "kinematics",
-          "pattern": "corexy",
-          "confidence": 40,
-          "reason": "CoreXY kinematics (V3 is CoreXY unlike older Ender 3)"
+          "pattern": "corexz",
+          "confidence": 90,
+          "reason": "CoreXZ kinematics (the V3 line is CoreXZ, unlike older Ender 3s)"
         },
         {
           "type": "object_exists",
@@ -3806,6 +4013,7 @@
     },
     {
       "id": "creality_cr10",
+      "toolhead_style": "creality_cr10",
       "name": "Creality CR-10",
       "manufacturer": "Creality",
       "image": "creality-cr10.png",
@@ -4371,6 +4579,7 @@
     },
     {
       "id": "prusa_mk4",
+      "toolhead_style": "prusa_mk4",
       "name": "Prusa MK4",
       "manufacturer": "Prusa Research",
       "heater_power": {
@@ -4454,7 +4663,8 @@
           "field": "printer_objects",
           "pattern": "probe",
           "confidence": 40,
-          "reason": "Z probe present (SuperPinda or Omron inductive probe)"
+          "reason": "Z probe present (SuperPinda or Omron inductive probe)",
+          "corroborating": true
         },
         {
           "type": "build_volume_range",
@@ -4471,7 +4681,8 @@
           "field": "mcu",
           "pattern": "STM32G0B1",
           "confidence": 60,
-          "reason": "STM32G0B1 MCU (BTT SKR Mini E3 V3)"
+          "reason": "STM32G0B1 MCU (BTT SKR Mini E3 V3)",
+          "corroborating": true
         },
         {
           "type": "mcu_match",
@@ -4602,6 +4813,20 @@
           "confidence": 45,
           "reason": "RP2040 toolhead MCU (QIDI dual-MCU design)",
           "corroborating": true
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "^load_cell_probe$",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation: a Q2 reports probe_air or load_cell_probe; this model has neither"
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "probe_air",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation (Q2, Max 4, Plus 5), which probes with probe_air; this model has neither"
         }
       ]
     },
@@ -4723,6 +4948,13 @@
           "confidence": 45,
           "reason": "RP2040 toolhead MCU (QIDI dual-MCU design)",
           "corroborating": true
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "^load_cell_probe$",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation: a Q2 reports probe_air or load_cell_probe; this model probes with its smart_effector"
         }
       ]
     },
@@ -4832,6 +5064,20 @@
           "confidence": 45,
           "reason": "RP2040 toolhead MCU (QIDI dual-MCU design)",
           "corroborating": true
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "^load_cell_probe$",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation: a Q2 reports probe_air or load_cell_probe; this model has neither"
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "probe_air",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation (Q2, Max 4, Plus 5), which probes with probe_air; this model has neither"
         }
       ]
     },
@@ -4888,6 +5134,13 @@
           "reason": "Hostname contains 'q1'"
         },
         {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "qidiq1",
+          "confidence": 85,
+          "reason": "Hostname contains 'qidiq1'"
+        },
+        {
           "type": "macro_match",
           "field": "macros",
           "pattern": "M141",
@@ -4917,6 +5170,20 @@
           "confidence": 45,
           "reason": "RP2040 toolhead MCU (QIDI dual-MCU design)",
           "corroborating": true
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "^load_cell_probe$",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation: a Q2 reports probe_air or load_cell_probe; this model probes with its smart_effector"
+        },
+        {
+          "type": "object_exclude",
+          "field": "printer_objects",
+          "pattern": "probe_air",
+          "confidence": 0,
+          "reason": "Exclude the newer QIDI generation (Q2, Max 4, Plus 5), which probes with probe_air; this model probes with its smart_effector"
         }
       ]
     },
@@ -5177,6 +5444,13 @@
           "pattern": "q2",
           "confidence": 90,
           "reason": "Hostname contains 'q2'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "qidiq2",
+          "confidence": 90,
+          "reason": "Hostname contains 'qidiq2'"
         },
         {
           "type": "object_exclude",
@@ -5492,6 +5766,13 @@
         {
           "type": "hostname_match",
           "field": "hostname",
+          "pattern": "flsunsr",
+          "confidence": 96,
+          "reason": "Hostname contains 'flsunsr'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
           "pattern": "sr",
           "confidence": 85,
           "reason": "Hostname contains 'sr' (Super Racer)"
@@ -5578,10 +5859,18 @@
       },
       "heuristics": [
         {
-          "type": "object_required",
-          "field": "printer_objects",
-          "pattern": "delta_calibrate",
-          "reason": "The S1 is a delta; a reported object list without delta_calibrate is another machine"
+          "type": "kinematics_exclude",
+          "field": "kinematics",
+          "pattern": "cartesian",
+          "confidence": 0,
+          "reason": "The S1 is a delta"
+        },
+        {
+          "type": "kinematics_exclude",
+          "field": "kinematics",
+          "pattern": "corexy",
+          "confidence": 0,
+          "reason": "The S1 is a delta"
         },
         {
           "type": "kinematics_match",
@@ -5675,6 +5964,13 @@
           "pattern": "^box_light$",
           "confidence": 95,
           "reason": "FLSUN's box_light Klipper module (T1 enclosure light)"
+        },
+        {
+          "type": "object_exists",
+          "field": "printer_objects",
+          "pattern": "^t1_box_light$",
+          "confidence": 95,
+          "reason": "The T1 enclosure light module on Klipper builds that name it t1_box_light"
         },
         {
           "type": "object_exists",
@@ -5813,6 +6109,7 @@
     },
     {
       "id": "ratrig_vcore3",
+      "toolhead_style": "eva3",
       "name": "RatRig V-Core 3",
       "manufacturer": "RatRig",
       "image": "ratrig-vcore3.png",
@@ -5965,6 +6262,7 @@
     },
     {
       "id": "ratrig_vcore4",
+      "toolhead_style": "ratrig_vcore4",
       "name": "RatRig V-Core 4",
       "manufacturer": "RatRig",
       "image": "ratrig-vcore4.png",
@@ -6023,6 +6321,7 @@
     },
     {
       "id": "ratrig_vcore_idex",
+      "toolhead_style": "ratrig_vcore4",
       "name": "RatRig V-Core 4 IDEX",
       "manufacturer": "RatRig",
       "image": "ratrig-vcore4.png",
@@ -6254,6 +6553,12 @@
           "confidence": 25,
           "reason": "STM32F103 MCU (stock Sovol SV08 board)",
           "corroborating": true
+        },
+        {
+          "type": "build_volume_required",
+          "max_x": 430,
+          "confidence": 0,
+          "reason": "The SV08 has a 350 mm bed; the SV08 Max has 500 mm"
         }
       ]
     },
@@ -6341,6 +6646,12 @@
           "pattern": "sv08max",
           "confidence": 98,
           "reason": "Hostname contains 'sv08max'"
+        },
+        {
+          "type": "build_volume_required",
+          "min_x": 430,
+          "confidence": 0,
+          "reason": "The SV08 Max has a 500 mm bed; the SV08 has 350 mm"
         }
       ]
     },
@@ -7259,6 +7570,13 @@
           "pattern": "i3",
           "confidence": 65,
           "reason": "Hostname contains 'i3'"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "anycubici3",
+          "confidence": 65,
+          "reason": "Hostname contains 'anycubici3'"
         }
       ]
     },
@@ -8147,6 +8465,13 @@
           "pattern": "u1",
           "confidence": 90,
           "reason": "Hostname contains 'u1' (Snapmaker U1)"
+        },
+        {
+          "type": "hostname_match",
+          "field": "hostname",
+          "pattern": "snapmakeru1",
+          "confidence": 90,
+          "reason": "Hostname contains 'snapmakeru1'"
         },
         {
           "type": "tool_count",

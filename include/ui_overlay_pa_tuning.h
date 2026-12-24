@@ -12,6 +12,7 @@
 #include "display_awake_hold.h"
 #include "i_moonraker_api.h"
 #include "overlay_base.h"
+#include "pa_result_store.h"
 #include "pa_tuning.h"
 #include "setting_apply.h"
 #include "spoolman_types.h"
@@ -191,9 +192,6 @@ class PaTuningOverlay : public OverlayBase {
     /// otherwise. The Tune overlay's PA row goes through here during a run.
     bool nudge_by(float delta);
 
-    helix::pa::TestPrintParams build_params_for_test() const {
-        return build_params();
-    }
     void set_extruder_for_test(const std::string& extruder) {
         extruder_ = extruder;
     }
@@ -210,14 +208,6 @@ class PaTuningOverlay : public OverlayBase {
     /// What the setup screen shows, as on_activate() refreshes it.
     void refresh_setup_for_test() {
         refresh_setup();
-    }
-    /// Ask the printer for the acceleration the towers print at.
-    void query_max_accel_for_test() {
-        query_max_accel();
-    }
-    /// The Direct drive / Bowden chips.
-    void set_kind_for_test(helix::pa::ExtruderKind kind) {
-        set_kind(kind);
     }
     /// A head chip on the setup screen.
     void select_head_for_test(int head) {
@@ -321,20 +311,21 @@ class PaTuningOverlay : public OverlayBase {
     void apply_pick();
     void show_result();
     void save_to_spool();
+    /// The line under Save to Spool: what the lookup found, and the lane it also writes to.
+    std::string spoolman_status_text(std::optional<helix::pa::SpoolLookup> found) const;
     /// Ask, then write the result as pressure_advance in the extruder's config section.
     void save_to_config();
     void write_config();
     /// Store the result for the run's material (material_pa.h).
     void save_for_material();
-    /// Show @p spool_id as the spool Save to Spool writes to.
-    void fetch_result_spool(int spool_id);
     /// Whether sending K now is ours to do: always during our print, otherwise
     /// only while no job holds the machine.
     bool may_send() const;
     void send_k(float k);
     /// What the user calls the tuned extruder ("Tool 2", or "the extruder").
     std::string extruder_label() const;
-    void publish_to_moonraker(float k);
+    /// Record the result for other clients, naming the spool when there is one.
+    void publish_result();
     void close_session();
 
     void set_stage(Stage s);
@@ -368,6 +359,8 @@ class PaTuningOverlay : public OverlayBase {
     int layer_at_observe_ = 0;
     /// Spoolman's active spool when the result was shown, if any.
     std::optional<SpoolInfo> active_spool_;
+    /// The lane Save to Spool writes to, when one feeds the tuned tool and holds a spool.
+    std::optional<helix::pa::LaneTarget> lane_target_;
     bool raise_on_start_ = true;
     std::function<lv_obj_t*()> print_status_page_source_;
     bool start_analysis_in_flight_ = false;
@@ -430,6 +423,8 @@ class PaTuningOverlay : public OverlayBase {
     char spoolman_text_buf_[160] = {};
     helix::Subject can_save_spool_{};
     helix::Subject can_save_config_{};
+    /// 1 once a save has something to say, so its line shows on the smallest screens too.
+    helix::Subject save_reported_{};
     /// The result is a classic K, which Save for <material> stores.
     helix::Subject can_save_material_{};
 
@@ -494,5 +489,8 @@ class PaTuningOverlay : public OverlayBase {
 inline PaTuningOverlay& get_global_pa_tuning_overlay() {
     return lazy_global<PaTuningOverlay>("PaTuningOverlay");
 }
+
+/// Open the printed pressure advance test on top of @p parent_screen.
+void open_pa_tuning_overlay(lv_obj_t* parent_screen, IMoonrakerAPI* api);
 
 } // namespace helix::ui

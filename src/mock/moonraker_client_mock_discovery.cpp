@@ -450,6 +450,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         // toolchanger_addon keys off exactly these names.
         mock_objects.push_back("zmod");
         mock_objects.push_back("zmod_color");
+        mock_objects.push_back("gcode_macro PURGE_FILAMENT");
         mock_objects.push_back("save_variables");
         // Stock firmware's second X/Y driver latch, which its pressure-advance
         // sweep sets ([pa_adjust] in printer.base.cfg).
@@ -564,12 +565,14 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
             // The Kalico port's K2 Plus (tests/fixtures/printers/
             // creality_k2_plus_jacobean.json): `[belt_mdl x]` / `[belt_mdl y]`
             // tensioners, the BELT_TENSION macro, and motor_control's Python
-            // CALIBRATE_CUT_POS, which is no gcode_macro. `box` rides on
-            // is_mock_cfs() (HELIX_MOCK_AMS=cfs); the cutter calibration needs it.
+            // CALIBRATE_CUT_POS, which is no gcode_macro, and the nozzle load
+            // cell's `prtouch`, which homes Z before every print in the mixed
+            // probe mode. `box` rides on is_mock_cfs() (HELIX_MOCK_AMS=cfs); the
+            // cutter calibration needs it.
             for (const char* obj :
                  {"motor_control", "fan_feedback", "temperature_sensor mcu_temp",
                   "chamber_heater_circulation_fan chamber_heater_fan", "belt_mdl x", "belt_mdl y",
-                  "gcode_macro BELT_TENSION", "led_idle_manager"}) {
+                  "gcode_macro BELT_TENSION", "led_idle_manager", "prtouch"}) {
                 mock_objects.push_back(obj);
             }
             break;
@@ -952,6 +955,11 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     // with HELIX_MOCK_PRINTER=k1 to latch the K1 stock dialect.
     if (is_mock_cfs()) {
         mock_objects.push_back("box");
+        // A K2 Plus running the community box.py also carries the plugin's force gauge.
+        if (const char* fork = std::getenv("HELIX_MOCK_CFS_FORK");
+            fork != nullptr && std::string_view(fork) == "k2plus") {
+            mock_objects.push_back("helix_pa_gauge");
+        }
         spdlog::info("[MoonrakerClientMock] CFS mock: box status object");
     }
 
@@ -981,6 +989,8 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     // neutral object, which real discovery hands the generic backend.
     if (is_mock_lane_status()) {
         mock_objects.push_back("lane_status");
+    }
+    if (is_mock_lane_tags()) {
         mock_objects.push_back(kMockLaneTagsObject);
     }
 
@@ -1026,7 +1036,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         mock_config["pa_adjust"] = json::object();
     }
     // Add gcode_macro entries for param detection (shared with configfile.config response)
-    mock_config.merge_patch(mock_internal::get_mock_gcode_macro_config());
+    mock_config.merge_patch(mock_internal::get_mock_gcode_macro_config(printer_type_));
     mock_config.merge_patch(skip_wrapper_sections());
     // Probe section — shared with the configfile.config query/subscribe responses
     // so all three payloads describe the same probe.
@@ -1050,6 +1060,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
     const bool awd =
         std::find(all_objects.begin(), all_objects.end(), "motors_sync") != all_objects.end();
     awd_steppers_.store(awd);
+    mock_config["extruder"] = helix::mock::kMockExtruderDrive;
     mock_config.merge_patch(awd_stepper_sections());
     mock_config["stepper_z"] = {{"position_min", axis_min.z},
                                 {"position_max", axis_max.z},
@@ -1070,6 +1081,7 @@ void MoonrakerClientMock::Impl::populate_capabilities() {
         hw.parse_probe_xy_offset(mock_config);
         hw.parse_z_position_endstop(mock_config);
         hw.parse_calibration_in_config(mock_config);
+        hw.parse_extruder_drives(mock_config);
         if (awd) {
             hw.parse_stepper_geometry(mock_config);
         }

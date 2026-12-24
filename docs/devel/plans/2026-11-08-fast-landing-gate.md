@@ -105,12 +105,12 @@ Savings are against the 11-07 gates. "Detection" is what the gate could stop cat
 | 5 | Run `ui`, `plugin`, `no-mocks` and `quality` side by side after `app-build`; give `quality` a variable that skips `qc_python_tests` inside the gate, as `GITHUB_ACTIONS` already does | 150 to 200 s of serial tail; 65 to 90 CPU-s per gate | None. `python` still runs `tests/python` once. `quality` already shares the tree with a running make in local mode |
 | 6 | Skip steps a diff cannot affect: `plugin` without a change under the moonraker plugin or its fixtures, `esp32` and `no-mocks` already range-select | 25 to 45 s, off the critical path | Medium for `ui` and `python`, which reach most of the tree; do not path-gate them |
 | 7 | Split or rebalance the slowest CI shards | At most 60 s of a 132 to 267 s shard run, off the critical path | High. CI's 8-shard layout is the point of `ci-shards`: a use-after-free crashes only beside the neighbours CI gives it. Changing it here and not in `build.yml` loses that |
-| 8 | Test-impact selection for the C++ shards, reusing `mutate_diff.py#auto_tests_filter` (#2051, #1984) | At most the shard run, 2 to 4.5 min, on a lane that already finishes 20+ minutes before thelio's | High, measured below. Selection also saves no compile: the test binary is built whole either way |
+| 8 | Test-impact selection for the C++ shards, reusing `scripts/mutate_diff.py#auto_tests_filter` (#2051, #1984) | At most the shard run, 2 to 4.5 min, on a lane that already finishes 20+ minutes before thelio's | High, measured below. Selection also saves no compile: the test binary is built whole either way |
 | 9 | sccache or a shared cache between thelio and zeus | Small. ccache is already on both hosts; the losses come from invalidation and eviction (cut 2), not from a missing cache | None |
 
 ### Replaying stem selection against today's red gates
 
-`mutate_diff.py#auto_tests_filter`, run over each red gate's changed `src/` and `include/`
+`scripts/mutate_diff.py#auto_tests_filter`, run over each red gate's changed `src/` and `include/`
 files (source text at the red commit, test sources from main today), plus every changed test
 file. A file whose stem names too many tests returns no filter, which here means "run all".
 
@@ -162,7 +162,7 @@ above and from CI:
 | ea36bbac3e | main-batch46 | ci-shards | `tests/unit/test_print_status_widget_detailed_format.cpp:198` |
 | e5af2c8998 | main-batch46 | ci-shards | `tests/unit/test_persisted_setting.cpp:571` (the setting mirror, fixed in 08b7539ae1) |
 | 45e0c6567f | beta18 | ci-shards | `tests/unit/test_xml_bind_compose.cpp:269` |
-| 2efbeed9b5 | beta18 | ci-shards | `test_context_menu_row_width.cpp:207`, `test_printer_retarget.cpp:177` |
+| 2efbeed9b5 | beta18 | ci-shards | `test_context_menu.cpp`, `test_printer_retarget.cpp:177` |
 | e5d00a9b31 | beta18 | ci-shards | `test_prep_start_waiter.cpp:199`, `test_queued_job_start.cpp:516` |
 | eeaa26e97e | beta17-recut | ci-shards | sweep log for it is gone; rerun to name it |
 | 30381fe81f | beta18 | bats, quality | bats `not ok 575` (override_store_ assignment lint); quality: 2 `src/` files undecided for ESP32 |

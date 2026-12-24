@@ -470,6 +470,16 @@ MoonrakerClientMock::Impl::gcode_u1_feeding(const std::string& gcode) {
         } else if (has_token(gcode, "NOODLE_ENABLE=1")) {
             u1_noodle_enable_ = true;
         }
+        if (has_token(gcode, "NOODLE_SENSITIVITY=low")) {
+            u1_noodle_low_ = true;
+        } else if (has_token(gcode, "NOODLE_SENSITIVITY=high")) {
+            u1_noodle_low_ = false;
+        }
+        if (has_token(gcode, "CLEAN_BED_SENSITIVITY=low")) {
+            u1_clean_bed_low_ = true;
+        } else if (has_token(gcode, "CLEAN_BED_SENSITIVITY=high")) {
+            u1_clean_bed_low_ = false;
+        }
         if (has_token(gcode, "MAIN_ENABLE=0")) {
             u1_defect_main_enable_ = false;
         } else if (has_token(gcode, "MAIN_ENABLE=1")) {
@@ -1652,6 +1662,9 @@ int MoonrakerClientMock::Impl::gcode_script_body(const std::string& raw_gcode) {
         }
     } else if (has_token(g, "SET_PRESSURE_ADVANCE")) {
         gcode_set_pressure_advance(g);
+    }
+    if (is_command(g, "SET_EXTRUDER_ROTATION_DISTANCE")) {
+        gcode_set_rotation_distance(g);
     }
     if (is_command(g, "PRINT_PA_TOWER")) {
         if (auto tower = gcode_print_pa_tower(g)) {

@@ -81,8 +81,8 @@ constexpr ShellRow kShellRows[] = {
     {"afc", "\ncanvas ", "elegoo_canvas", nullptr, 0},
     // "htlf " is the type token: Claymore instances are often named HTLF_claymore_N.
     {"afc", "htlf ", "htlf", nullptr, 0},
-    // AFC types the HTLF Claymore "Claymore".
-    {"afc", "\nclaymore ", "htlf", nullptr, 0},
+    // AFC types the HTLF 2 "Claymore"; its enclosed shell has its own drawing.
+    {"afc", "\nclaymore ", "claymore", nullptr, 0},
     // Ahead of the Box Turtle row: AFC names read "<type> <instance>", and an instance may
     // be called anything.
     unreported_openams("afc", "openams", true),
@@ -154,8 +154,10 @@ constexpr ShellRow kShellRows[] = {
     {"bmcu", "BMCU"},
     {"box_turtle", "Box Turtle"},
     {"box_turtle_enclosed", "Box Turtle (enclosed)"},
+    {"box_turtle_11", "Box Turtle 1.1"},
     {"btt_vivid", "BTT ViViD"},
     {"cfs", "Creality CFS"},
+    {"claymore", "HTLF 2 Claymore"},
     {"elegoo_canvas", "Elegoo Canvas"},
     {"emu", "EMU"},
     {"ercf_rail", "ERCF"},

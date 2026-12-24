@@ -3,6 +3,7 @@
 
 #include "display_metrics.h"
 
+#include "core/breakpoint.h"
 #include "core/text_io.h"
 
 #include <algorithm>
@@ -195,7 +196,7 @@ ScaleDecision DisplayMetrics::decide_scale(int user_override_dpi,
     d.auto_scale = d.resolved.source == DpiSource::UserOverride
                        ? ui_scale_for_dpi(d.resolved.dpi)
                        : std::min(ui_scale_for_dpi(d.resolved.dpi / factor) * factor, kMaxScale);
-    d.ui_scale = scale_for_setting(scale_setting, d.auto_scale, factor);
+    d.ui_scale = resolve_setting_scale(scale_setting, d.auto_scale, factor, logical_w, logical_h);
     d.lvgl_dpi = static_cast<int32_t>(std::lround(kReferenceDpi * d.ui_scale));
     return d;
 }
@@ -307,6 +308,13 @@ double DisplayMetrics::setting_scale(int percent, double layout_factor) {
     return static_cast<double>(percent) / 100.0 * factor;
 }
 
+bool DisplayMetrics::scale_fits(int width, int height, double scale) {
+    const double long_side = std::max(width, height);
+    const double short_side = std::min(width, height);
+    return long_side >= UI_SCREEN_MICRO_W * scale - 1e-6 &&
+           short_side >= UI_SCREEN_MICRO_H * scale - 1e-6;
+}
+
 double DisplayMetrics::scale_for_setting(int user_scale_percent, double auto_scale,
                                          double layout_factor) {
     const double fallback = (std::isfinite(auto_scale) && auto_scale >= 1.0) ? auto_scale : 1.0;
@@ -315,6 +323,16 @@ double DisplayMetrics::scale_for_setting(int user_scale_percent, double auto_sca
         return fallback;
     }
     return std::clamp(setting_scale(user_scale_percent, layout_factor), 1.0, kMaxScale);
+}
+
+double DisplayMetrics::resolve_setting_scale(int user_scale_percent, double auto_scale,
+                                             double layout_factor, int width, int height) {
+    const double scale = scale_for_setting(user_scale_percent, auto_scale, layout_factor);
+    if (user_scale_percent != kScaleSettingAutomatic && width > 0 && height > 0 &&
+        !scale_fits(width, height, scale)) {
+        return scale_for_setting(kScaleSettingAutomatic, auto_scale, layout_factor);
+    }
+    return scale;
 }
 
 void DisplayMetrics::set_auto_scale(double scale) {

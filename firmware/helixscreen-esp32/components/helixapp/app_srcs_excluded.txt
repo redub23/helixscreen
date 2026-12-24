@@ -93,6 +93,7 @@ src/application/detect_printer_cmd.cpp  # not in the v1 Core+AMS cut
 src/application/discovery_steps.cpp  # desktop tail: update checker, telemetry, wizard prompts, timelapse; the firmware runs discovery_steps_core.cpp
 src/application/display_manager.cpp  # display backends and init(); the firmware compiles display_manager_sleep.cpp and adopts its board display in display_esp.cpp
 src/application/sleep_input_wait.cpp  # parks fd-backed Linux input timers while asleep; the K-Touch reads touch from a queue, not an fd
+src/application/frame_pacing.cpp  # redraws faster while touched on DRM boards; the firmware keeps its own fixed refresh
 src/application/refresh_period_hold.cpp  # not in the v1 Core+AMS cut
 src/application/rotation_probe.cpp  # not in the v1 Core+AMS cut
 src/application/process_guards.cpp  # not in the v1 Core+AMS cut
@@ -138,7 +139,6 @@ src/calibration/belt_gating.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_listen_session.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_pluck_run.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_settle.cpp  # not in the v1 Core+AMS cut
-src/calibration/belt_live_data.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_stream_client.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_tension_calibrator.cpp  # not in the v1 Core+AMS cut
 src/calibration/belt_tension_types.cpp  # not in the v1 Core+AMS cut
@@ -173,8 +173,10 @@ src/printer/ams_backend_mock_identity.cpp  # NOT the blanket rule: this one IS c
 src/printer/detection_manager.cpp  # not in the v1 Core+AMS cut
 src/printer/detection_source_table.cpp  # not in the v1 Core+AMS cut
 src/printer/lan_client_authorization.cpp  # not in the v1 Core+AMS cut
+src/printer/lane_pa_applier.cpp  # the lane PA applier and its job table need the Spoolman sync, which this cut leaves out
 src/printer/macro_fan_analyzer.cpp  # not in the v1 Core+AMS cut
 src/printer/macro_manager.cpp  # not in the v1 Core+AMS cut
+src/printer/pa_result_store.cpp  # not in the v1 Core+AMS cut
 src/printer/print_photos_controller.cpp  # built only with HELIX_HAS_CAMERA; the firmware has no camera
 src/printer/screws_tilt_share_text.cpp  # not in the v1 Core+AMS cut
 src/printer/signal_macro_names.cpp  # only macro_manager.cpp and moonraker_discovery_sequence.cpp call it, both outside the cut
@@ -239,6 +241,7 @@ src/diagnostics/kernel_log.cpp  # not in the v1 Core+AMS cut
 src/platform/http_android.cpp  # not in the v1 Core+AMS cut
 src/diagnostics/ingest_client.cpp  # rides tls_trust; the firmware has no TLS
 src/klipper/klippy_frame_decoder.cpp  # decodes klippy's UDS accel stream for the belt tuner, which requires co-location with klippy
+src/diagnostics/freeze_report.cpp  # read by the debug bundle and written by application_startup.cpp, both off the firmware
 src/diagnostics/log_collector.cpp  # not in the v1 Core+AMS cut
 src/diagnostics/log_path_probe.cpp  # not in the v1 Core+AMS cut
 src/diagnostics/logging_init.cpp  # not in the v1 Core+AMS cut
@@ -284,10 +287,11 @@ src/ui/effects/glass_gate.cpp  # glass needs 24 bpp and the K-Touch draws 16, so
 src/ui/effects/glass_shading.cpp  # glass needs 24 bpp and the K-Touch draws 16, so the firmware never shows it
 src/ui/print/ipp_print_modal.cpp  # not in the v1 Core+AMS cut
 src/ui/modals/ui_spaghetti_detection_modal.cpp  # not in the v1 Core+AMS cut
-src/ui/modals/toolhead_preset_config_modal.cpp  # the Toolhead widget, compiled out (HELIX_HAS_TOOLHEAD_WIDGET=0); the Motion panel stays
+src/ui/home/toolhead_preset_overlay.cpp  # the Toolhead widget, compiled out (HELIX_HAS_TOOLHEAD_WIDGET=0); the Motion panel stays
 src/ui/panel_widgets/toolhead_preset_slots.cpp  # the Toolhead widget, compiled out (HELIX_HAS_TOOLHEAD_WIDGET=0); the Motion panel stays
 src/ui/panel_widgets/toolhead_widget.cpp  # the Toolhead widget, compiled out (HELIX_HAS_TOOLHEAD_WIDGET=0); the Motion panel stays
 src/ui/ui_side_band.cpp  # the ultrawide side band, compiled out (HELIX_HAS_SIDE_BAND=0); the K-Touch panel is never ultrawide
+src/ui/overlay_prewarm.cpp  # started from application_startup.cpp, which the firmware excludes
 src/ui/panel_widgets/gcode_console_widget.cpp  # the home Console widget, compiled out (HELIX_HAS_CONSOLE=0): the K-Touch feature profile
 src/ui/panel_widgets/gcode_console_model.cpp  # used only by the home Console widget (HELIX_HAS_CONSOLE=0)
 src/ui/controls/ui_panel_console.cpp  # the G-code console, compiled out (HELIX_HAS_CONSOLE=0): the K-Touch feature profile
@@ -298,7 +302,7 @@ src/ui/debug/ui_snake_game.cpp  # the Snake easter egg, compiled out (HELIX_HAS_
 src/ui/controls/ui_panel_host_terminal.cpp  # the Host Terminal, compiled out (HELIX_HAS_HOST_TERMINAL=0): no pty on the firmware
 src/ui/calibration/pid_progress_tracker.cpp  # not in the v1 Core+AMS cut
 src/ui/calibration/calibration_intro_text.cpp  # only the excluded calibration intros use it; not in the v1 Core+AMS cut
-src/ui/notify/recovery_fault_modal.cpp  # not in the v1 Core+AMS cut
+src/ui/notify/recovery_fault_overlay.cpp  # not in the v1 Core+AMS cut
 src/ui/notify/recovery_modal_presenter.cpp  # not in the v1 Core+AMS cut
 src/content/splash_asset_choice.cpp  # not in the v1 Core+AMS cut
 src/ui/splash_screen.cpp  # not in the v1 Core+AMS cut
@@ -386,6 +390,7 @@ src/ui/wizard/ui_wizard_calibration.cpp  # opens the guided run, whose steps dri
 src/ui/wizard/ui_wizard_language_chooser.cpp  # not in the v1 Core+AMS cut
 src/ui/wizard/ui_wizard_led_select.cpp  # not in the v1 Core+AMS cut
 src/ui/wizard/ui_wizard_printer_identify.cpp  # not in the v1 Core+AMS cut
+src/ui/wizard/ui_wizard_region_units.cpp  # not in the v1 Core+AMS cut
 src/ui/wizard/ui_wizard_screen_power.cpp  # not in the v1 Core+AMS cut
 src/ui/wizard/ui_wizard_preferences.cpp  # not in the v1 Core+AMS cut
 src/ui/wizard/ui_wizard_summary.cpp  # not in the v1 Core+AMS cut
@@ -444,6 +449,9 @@ src/update/firmware_update.cpp  # firmware updates run on the printer's host; th
 src/update/firmware_update_runner.cpp  # firmware updates run on the printer's host; the K-Touch has no flasher to drive
 src/update/update_manager_status.cpp  # read only by update_checker and the Firmware Update page, both off the firmware
 src/ui/settings/ui_settings_firmware_update.cpp  # firmware updates run on the printer's host; the K-Touch has no flasher to drive
+src/settings/maker_settings.cpp  # settings of the printer the app runs on; the K-Touch runs on none
+src/platform/u1_stock_screen.cpp  # settings of the printer the app runs on; the K-Touch runs on none
+src/ui/settings/ui_maker_settings_section.cpp  # settings of the printer the app runs on; the K-Touch runs on none
 src/update/firmware_update_check.cpp  # firmware updates run on the printer's host; the K-Touch has no flasher to drive
 src/ui/panel_widgets/clock_face_view.cpp  # hosts the screensaver painters, which the firmware builds none of
 src/ui/panel_widgets/clock_face_picker.cpp  # picks among the screensaver painters, which the firmware builds none of
@@ -453,6 +461,10 @@ src/printer/tip_forming_flow.cpp  # not in the v1 Core+AMS cut
 src/ui/calibration/tip_forming_runner.cpp  # not in the v1 Core+AMS cut
 src/ui/calibration/ui_tip_forming_overlay.cpp  # not in the v1 Core+AMS cut
 src/ui/calibration/ui_tip_forming_sketch.cpp  # not in the v1 Core+AMS cut
+src/calibration/rotation_distance_flow.cpp  # not in the v1 Core+AMS cut
+src/ui/calibration/rotation_distance_runner.cpp  # not in the v1 Core+AMS cut
+src/ui/calibration/ui_rotation_distance_overlay.cpp  # not in the v1 Core+AMS cut
+src/ui/calibration/ui_rotation_distance_sketch.cpp  # not in the v1 Core+AMS cut
 src/content/user_icons.cpp  # HELIX_HAS_IMAGE_ICONS=0: no writable user icon folder
 src/ui/components/ui_user_icons.cpp  # HELIX_HAS_IMAGE_ICONS=0: no writable user icon folder
 src/application/web_setup_icons.cpp  # not in the v1 Core+AMS cut

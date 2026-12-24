@@ -57,14 +57,14 @@ These docs are **end-user facing**. They must be written for people who are NOT 
 | `guide/bluetooth-setup.md` | Enabling Bluetooth on Raspberry Pi and BTT Pi, UART conflicts, USB dongle setup |
 | `guide/barcode-scanner.md` | USB + Bluetooth barcode scanner setup, keymaps, BT-HID bonded-only workaround |
 | `guide/label-printing.md` | Label printer setup, supported printers (Brother/Phomemo/Niimbot/MakeID), Bluetooth pairing, labels printed for new Spoolman spools, troubleshooting |
-| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, belt balance, pressure advance, the First-Layer Coach (the `[respond]` line it needs), PID/MPC |
+| `guide/calibration.md` | The Calibration screen and its tiles, guided calibration (picking steps, before you start, running, the Z offset step, stopping, saving or discarding results, what restarts on Klipper vs Kalico), bed mesh, screws tilt, input shaper, probe/Z/tool offsets, vertical artifact compensation and check, extruder rotation distance, belt balance, pressure advance, the First-Layer Coach (the `[respond]` line it needs), PID/MPC |
 | `guide/touch-calibration.md` | Touch screen calibration, forcing recalibration, config reference |
 | `guide/settings.md` | Settings hub: the three groups (Screen, Printer, HelixScreen) and their pages |
 | `guide/settings/display.md` | Screen rotation, UI scale, brightness, screen dim, display sleep, screensaver, sleep while printing |
 | `guide/settings/appearance.md` | Dark mode, themes and the theme editor, Glass Effects, animations, widget labels, printer visuals (toolhead style, G-code preview, bed mesh render) |
 | `guide/settings/touch-input.md` | Touch calibration, debug viz, scroll engage distance, long press, home screen editing, scroll guard, scroll buttons, Android keyboard and navigation bar |
 | `guide/settings/sound.md` | Sounds, volume, UI sounds, sound themes, output device, custom themes, supported hardware, troubleshooting |
-| `guide/settings/printing.md` | Machine limits, motion, toolhead nozzle size and flow type, retraction, enclosure, multi-filament systems, Spoolman (with switching spools at each tool change), material temperatures, print cost, Z offset by material, cold load/unload, post-filament cooldown, tool-change confirmation, timelapse, macro buttons |
+| `guide/settings/printing.md` | Machine limits, motion, toolhead nozzle size and flow type, retraction, enclosure, bed plate, multi-filament systems, Spoolman (with switching spools at each tool change), material temperatures, print cost, Z offset by material, cold load/unload, post-filament cooldown, tool-change confirmation, timelapse, macro buttons |
 | `guide/settings/devices.md` | Hardware health, camera, print photos, fans, sensors, LEDs, power devices |
 | `guide/settings/led-settings.md` | LED strip selection, auto-state, macro devices, setup guides |
 | `guide/settings/safety.md` | Safety & Alerts: E-Stop confirmation, cancel escalation, macro confirmation, spaghetti detection, holding slicer prints that do not fit, print completion alert, on-screen alerts |

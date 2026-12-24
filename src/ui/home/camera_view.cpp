@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -136,7 +137,20 @@ bool CameraView::start(const std::string& source, const nlohmann::json& transfor
         spdlog::debug("[CameraView] start: no feed resolves for '{}' yet", source);
         return false;
     }
-    return start_feed(*feed, transform_config, images, std::move(on_frame), std::move(on_status));
+    if (!start_feed(*feed, transform_config, images, std::move(on_frame), std::move(on_status))) {
+        return false;
+    }
+    // The active printer's own camera may poll fast while that printer is proven idle.
+    if (shared_ && shared_->stream) {
+        shared_->stream->set_follow_active_printer(true);
+    }
+    return true;
+}
+
+void CameraView::set_tile_idle(bool idle) {
+    if (shared_ && shared_->stream) {
+        shared_->stream->set_tile_idle(idle);
+    }
 }
 
 bool CameraView::start_feed(const WebcamInfo& feed_in, const nlohmann::json& transform_config,
@@ -245,6 +259,8 @@ void CameraView::join(std::shared_ptr<Shared> shared, const CameraStream::Transf
         transform, target_w, target_h, target_fps_);
     shared_ = std::move(shared);
     retune(*shared_);
+    // The picture another view of this camera shows is this one's until a frame comes.
+    shared_->fan_out->redraw(sink_);
 }
 
 void CameraView::retune(Shared& shared) {
@@ -294,6 +310,27 @@ void CameraView::stop(std::initializer_list<lv_obj_t*> images) {
     spdlog::debug("[CameraView] Left the stream of '{}'", client_url(feed_));
 }
 
+std::string CameraView::feed_label(bool polling, int interval_ms) {
+    if (!polling) {
+        return lv_tr("Live");
+    }
+    if (interval_ms <= 500) {
+        return lv_tr("Snapshots, 2 per second");
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), lv_tr("Snapshots, every %d s"),
+                  std::max(1, (interval_ms + 500) / 1000));
+    return buf;
+}
+
+std::string CameraView::feed_label() const {
+    if (!shared_ || !shared_->stream) {
+        return {};
+    }
+    return feed_label(shared_->stream->is_polling_snapshots(),
+                      shared_->stream->current_snapshot_interval_ms());
+}
+
 void CameraView::set_max_fps(int fps) {
     // Called on every frame by some owners: no change, no retune.
     if (sink_ && sink_->set_max_fps(fps)) {
@@ -305,13 +342,28 @@ void CameraView::set_max_fps(int fps) {
     }
 }
 
+bool CameraView::feed_changed(const std::string& source) const {
+    const auto feed = CameraStream::resolve_from_printer(source);
+    return !feed || feed->stream_url != feed_.stream_url ||
+           feed->snapshot_url != feed_.snapshot_url;
+}
+
+void CameraView::redraw() {
+    if (sink_) {
+        shared_->fan_out->redraw(sink_);
+    }
+}
+
 void CameraView::apply_transform(const nlohmann::json& transform_config) {
     if (!sink_) {
         return;
     }
     const auto t = CameraStream::transform_from_config(transform_config, feed_);
-    sink_->set_transform(t);
+    if (!sink_->set_transform(t)) {
+        return;
+    }
     retune(*shared_);
+    shared_->fan_out->redraw(sink_);
     spdlog::debug("[CameraView] Transform: rotation={}, flip_h={}, flip_v={}",
                   static_cast<int>(t.rotation), t.flip_h, t.flip_v);
 }

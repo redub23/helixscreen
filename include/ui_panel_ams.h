@@ -257,6 +257,8 @@ class AmsPanel : public PanelBase {
     /// The picks that took effect (helix::ui::unit_art_effective_picks) when the slots were laid
     /// out: a change lays them out again, since the drawing decides where the spools stand.
     std::map<std::string, std::string> laid_out_drawings_;
+    /// helix::ui::lane_tools_layout_key() when the slots were laid out.
+    std::string laid_out_lane_tools_;
     bool open_ = false; ///< Pushed and not yet closed; a closed panel's observers wait
     /// Opened while the backend reported one unit. A backend that reports its units one at a
     /// time (multiACE's ACEs arrive after the SnapSwap) can turn that into several while the
@@ -273,7 +275,8 @@ class AmsPanel : public PanelBase {
 
     int current_slot_count_ = 0; ///< Number of slots currently created
     static constexpr int kMaxRelayoutPasses = helix::ui::kAmsDetailMaxRelayoutPasses;
-    int relayout_passes_ = 0; ///< how deep create_slots() is in laying a too-tall unit out again
+    /// How deep create_slots() / resize_slots() are in laying a too-tall unit out again.
+    int relayout_passes_ = 0;
     bool relayout_pending_ = false; ///< a relayout_if_capped() pass is queued
     lv_obj_t* slot_grid_ = nullptr; ///< Container for dynamically created slots
     helix::ui::WidgetRef lane_row_; ///< slot_grid_'s parent, the row the lanes scroll in
@@ -304,7 +307,7 @@ class AmsPanel : public PanelBase {
     /// When setting the path up capped the drawn unit's spools (@p capped), lays the slots out
     /// again at that size, once the caller's callback has returned.
     void relayout_if_capped(bool capped);
-    /// (Re)wire per-slot LIVE path observers for the current slot count (Task 1).
+    /// (Re)wire per-slot LIVE path observers for the current slot count.
     void setup_slot_path_observers(int slot_count);
     void setup_bypass_spool();
     void update_bypass_spool_position();
@@ -322,8 +325,16 @@ class AmsPanel : public PanelBase {
      */
     void create_slots(int count);
 
-    // Slot Count Observer
-    // on_slot_count_changed migrated to lambda observer factory
+    /// The slots create_slots() made, laid out again at the size the row now gives them; made
+    /// new (create_slots()) where they cannot be (ams_detail_resize_slots()).
+    void resize_slots(int count);
+
+    /// The path lays its lanes out at @p layout's slot width and overlap.
+    void set_path_slot_layout(const AmsSlotLayout& layout);
+
+    /// Lays the unit and its path out over the @p slot_count slots standing; a unit cut to fit
+    /// its path is laid out again by resize_slots(@p count).
+    void lay_out_slots(int slot_count, int count);
 
     // UI Update Handlers
 
@@ -334,8 +345,7 @@ class AmsPanel : public PanelBase {
 
     static void on_slot_clicked(lv_event_t* e);
 
-    // Observer Callbacks
-    // All observer callbacks migrated to lambda observer factory in init_subjects()
+    // Observer callbacks are lambdas from the observer factory, in init_subjects()
 
     // Path Canvas Callbacks
 

@@ -5,6 +5,7 @@
 
 #include "ui_ams_context_menu.h"
 #include "ui_ams_detail.h"
+#include "ui_ams_detail_labels.h"
 #include "ui_ams_environment_overlay.h"
 #include "ui_ams_lane_bar.h"
 #include "ui_ams_sidebar.h"
@@ -507,7 +508,8 @@ void AmsOverviewPanel::show_current_page(const AmsSystemInfo& info, bool relayou
 
     // A new drawing pick moves the spools, so it lays the page out again too.
     if (relayout || new_unit || detail_slot_count_ != std::min(unit.slot_count, kMaxDetailSlots) ||
-        helix::ui::unit_art_effective_picks(info) != laid_out_drawings_) {
+        helix::ui::unit_art_effective_picks(info) != laid_out_drawings_ ||
+        helix::ui::lane_tools_layout_key(info) != laid_out_lane_tools_) {
         create_detail_slots(info, page.unit_index);
     }
     helix::ui::ams_detail_sync_slot_states(detail_slot_widgets_, detail_slot_count_, info);
@@ -758,6 +760,11 @@ void AmsOverviewPanel::create_detail_slots(const AmsSystemInfo& info, int unit_p
     // The environment readout is keyed on the unit's own number.
     ams_detail_pre_show_env_indicator(detail_widgets_, info.units[unit_pos].unit_index);
     laid_out_drawings_ = helix::ui::unit_art_effective_picks(info);
+    if (const std::string tools = helix::ui::lane_tools_layout_key(info);
+        tools != laid_out_lane_tools_) {
+        helix::ui::ams_detail_layout::forget_layout_memory();
+        laid_out_lane_tools_ = tools;
+    }
 
     auto result = ams_detail_create_slots(detail_widgets_, detail_slot_widgets_, kMaxDetailSlots,
                                           unit_pos, on_detail_slot_clicked, this);
@@ -768,12 +775,29 @@ void AmsOverviewPanel::create_detail_slots(const AmsSystemInfo& info, int unit_p
                              result.layout);
     ams_detail_update_badges(detail_widgets_, detail_slot_widgets_, result.slot_count,
                              result.layout);
-    if (helix::ui::ams_detail_lay_out_unit(detail_widgets_, detail_slot_widgets_, result.slot_count,
+    lay_out_detail_slots(info, unit_pos, result.slot_count);
+}
+
+void AmsOverviewPanel::resize_detail_slots(const AmsSystemInfo& info, int unit_pos) {
+    ams_detail_pre_show_env_indicator(detail_widgets_, info.units[unit_pos].unit_index);
+    const auto result = helix::ui::ams_detail_resize_slots(detail_widgets_, detail_slot_widgets_,
+                                                           detail_slot_count_, unit_pos);
+    if (result.slot_count <= 0) {
+        create_detail_slots(info, unit_pos);
+        return;
+    }
+    lay_out_detail_slots(info, unit_pos, result.slot_count);
+}
+
+void AmsOverviewPanel::lay_out_detail_slots(const AmsSystemInfo& info, int unit_pos,
+                                            int slot_count) {
+    // A unit cut to fit its path keeps its slots: they take the smaller size in place.
+    if (helix::ui::ams_detail_lay_out_unit(detail_widgets_, detail_slot_widgets_, slot_count,
                                            unit_pos, detail_path_canvas_, relayout_passes_,
-                                           [&] { create_detail_slots(info, unit_pos); }))
+                                           [&] { resize_detail_slots(info, unit_pos); }))
         return;
 
-    spdlog::debug("[{}] Created {} detail slots via shared helpers", get_name(), result.slot_count);
+    spdlog::debug("[{}] Laid out {} detail slots via shared helpers", get_name(), slot_count);
 }
 
 void AmsOverviewPanel::destroy_detail_slots() {
@@ -798,7 +822,7 @@ void AmsOverviewPanel::update_path_canvas(const AmsSystemInfo& info) {
         relayout_passes_ < kMaxRelayoutPasses &&
         shown_unit_pos_ < static_cast<int>(info.units.size())) {
         ++relayout_passes_;
-        create_detail_slots(info, shown_unit_pos_);
+        resize_detail_slots(info, shown_unit_pos_);
         helix::ui::ams_detail_sync_slot_states(detail_slot_widgets_, detail_slot_count_, info);
         update_path_canvas(info);
         --relayout_passes_;

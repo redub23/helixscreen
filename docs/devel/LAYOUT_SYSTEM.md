@@ -519,7 +519,7 @@ from the content box alone.
 
 **Measured grids.** Content boxes read off a live instance
 (`HELIX_SCREEN_SIZE=<WxH> helix-screen --test -vv`, then the `[PanelWidgetManager] Grid
-layout:` / `Track geometry:` lines); pinned in `tests/unit/test_grid_square_cells.cpp`.
+layout:` / `Track geometry:` lines); pinned in `tests/unit/test_grid_layout.cpp`.
 
 | Panel | Tier | Content box | Gutter | Grid | Track (w x h) | Aspect |
 |-------|------|-------------|--------|------|---------------|--------|
@@ -704,6 +704,12 @@ the caller fall back to `build_default_grid`'s hardcoded printer image, print st
   the print status filling the rest of the image's height, and under the image the bed mesh
   and a tall fan stack beside a full-width temperature graph. A tool changer's strip takes the
   temperature tiles' place in the band. Tips are off.
+- the printer panels under a UI Scale setting, whose grid is not the one their scaled tier is
+  authored on. Each repeats the table of the tier that owns the grid: `tiny@12x8` (800x480 at
+  150%, 1024x600 at 175%) is medium's, `small@14x10` (1024x600 at 150%) is `tiny@14x10`'s,
+  `tiny@14x8` (1280x720 at 200%) is `medium@14x8`'s and `small@16x10` (1280x720 at 175%) is
+  `large@16x10`'s. In portrait, `tiny@8x12` is medium's, `tiny@10x14` and `small@10x14` are
+  large's, and `tiny@8x14` (720x1280 at 200%) is medium's with two more rows of print status
 
 What every table shares: notifications in the top-right corner; temperatures, fans and the
 spool slot (the AMS tile, or a pair of `ENV_FIL` readouts) beside the printer image;
@@ -725,7 +731,7 @@ the page, in the `serialize_pages()` payload, so a parked per-grid copy carries 
 ```json
 "pages": [ { "id": "main", "widgets": [ ... ],
              "default": { "template": "glance",
-                          "signature": "<tier>|<cols>|<rows>|<variant chain>|<preset>|<subject>=<value>,...|table=<version>|template=glance@1",
+                          "signature": "<tier>|<cols>|<rows>|<variant chain>|<preset>|<subject>=<value>,...|table=<version>|template=glance@2",
                           "hash": "<arrangement hash>" } } ]
 ```
 
@@ -747,16 +753,19 @@ the page, in the `serialize_pages()` payload, so a parked per-grid copy carries 
   hash still matches the whole layout; otherwise the layout loads as the user's.
 - **When it re-resolves:** at the top of `PanelWidgetManager::populate_widgets`
   (`refresh_live_default`), before enabled ids are collected and before the "Widget list
-  unchanged" early return. Only while the printer is connected and Klippy is READY (a teardown
-  or retarget zeroes subjects such as `ams_slot_count` and must not reshuffle the panel), only
+  unchanged" early return. Only while the printer is connected, Klippy is READY and a discovery
+  pass has completed (`printer_hardware_discovered`; a teardown or retarget zeroes subjects such
+  as `ams_slot_count`, and Klippy can report READY while they all still read 0), only
   for an unedited page, only when its signature differs, and not while home Edit Mode is open
   (`PanelWidgetConfig::set_edit_session_open`). The signature is compared before any entries
   are built. A changed signature saves once; an unchanged one writes nothing.
-- **Offline** (not CONNECTED): a pending block, or an unedited default whose grid changed, is
+- **Offline** (not CONNECTED, or READY before discovery completed): a pending block, or an unedited default whose grid changed, is
   resolved in memory so the panel has something to show, but the block stays pending (empty
   signature) and nothing is saved, since the subjects may still hold a previous printer's
   capabilities. A default that has already resolved is left as it is. The first READY populate
-  resolves the pending block from the printer's own values and writes once. While Klippy is
+  resolves the pending block from the printer's own values and writes once. An edit made before
+  that makes the page the user's: its hash no longer matches, so the pending block is left
+  unapplied, on this run and after a restart. While Klippy is
   starting on a connected printer nothing resolves at all. The gate observers `setup_gate_observers()` registers cover every `requires`
   subject the table names as well as the registry gates, so a capability arriving late (an AMS
   backend coming up after connect) re-resolves the panel.
@@ -996,7 +1005,7 @@ odd-aligned gap left by a half-cell neighbour, a growth that stops halfway into 
 gap, or a saved odd origin would each seat a whole-cell widget off a cell boundary. A whole-cell widget with only an
 odd-aligned gap left is reported as `GridFull` and disabled with a toast, which is the honest
 answer - there is no position in that grid it is allowed to occupy.
-`tests/unit/test_grid_half_cell_placement.cpp` covers the search, the growth and the load
+`tests/unit/test_grid_layout.cpp` covers the search, the growth and the load
 path.
 
 **Which widgets opt in.** Set the flag on an axis when half a cell of extra room buys

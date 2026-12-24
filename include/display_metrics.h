@@ -175,6 +175,9 @@ class DisplayMetrics {
     /// judged per layout pixel and the auto scale multiplied back by the factor. A
     /// user DPI override names the drawn surface's DPI and takes no factor. The
     /// stored setting is relative to the factor (scale_for_setting()).
+    ///
+    /// A stored setting whose scale does not fit the logical surface (scale_fits())
+    /// gives way to the automatic scale, the way the UI scale rows show it.
     static ScaleDecision decide_scale(int user_override_dpi,
                                       std::optional<double> platform_native_dpi, int native_w,
                                       int native_h, int logical_w, int logical_h,
@@ -232,9 +235,22 @@ class DisplayMetrics {
     static double scale_for_setting(int user_scale_percent, double auto_scale,
                                     double layout_factor = 1.0);
 
+    /// The scale a stored setting takes on a @p width x @p height surface: the
+    /// scale_for_setting() result, or the automatic scale when an explicit setting
+    /// does not fit (scale_fits()). A surface of unknown size (width or height
+    /// not above 0) skips the fit check. decide_scale() and the wizard's restart
+    /// decision both resolve a setting through here.
+    static double resolve_setting_scale(int user_scale_percent, double auto_scale,
+                                        double layout_factor, int width, int height);
+
     /// The effective UI scale @p percent of @p layout_factor asks for, before any
     /// clamp: what the settings row judges its steps by.
     static double setting_scale(int percent, double layout_factor);
+
+    /// True when @p scale leaves room for the smallest layout on a @p width x
+    /// @p height surface, in either orientation. A scale that does not fit draws a
+    /// layout narrower than any the UI is laid out for.
+    static bool scale_fits(int width, int height, double scale);
 
     /// The DPI-derived scale, before the stored setting had its say. The
     /// settings UI shows it as the "Automatic (150%)" hint, so it has to

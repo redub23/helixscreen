@@ -561,7 +561,6 @@ def list_cases(test_bin, spec):
 # than UI_BLOCK_USERS other components use (icon, header_bar, ui_button), and a
 # selection of more than UI_SELECTED_FRACTION of the files.
 
-UI_EXCLUDED = ('tests/ui/test_screens.py',)  # the goldens: never in CI's slice
 UI_SMOKE = (
     'tests/ui/test_navigation.py',
     'tests/ui/test_xml_expressions_boot.py',
@@ -584,16 +583,13 @@ UI_FULL = (
 )
 # The screens each file drives beyond the smoke set: their components, the
 # sources that build them and the data they show. The harness files (reset,
-# wait_idle, freeze, screenshot, diagnostics, goldens) drive the ctl server and
+# wait_idle, freeze, screenshot, diagnostics) drive the ctl server and
 # tests/ui/helix/, which UI_FULL already names.
 UI_TRIGGERS = {
     'tests/ui/test_active_spool_geometry.py': (
         'ui_xml/panel_widget_active_spool.xml', 'ui_xml/ams_loaded_card.xml',
         'src/ui/panel_widgets/active_spool_widget.*', 'src/ui/home/', 'src/printer/spoolman*',
         'include/spoolman*', 'ui_xml/home_panel.xml'),
-    'tests/ui/test_callouts_recipe.py': (
-        'scripts/screenshot-recipes.sh', 'ui_xml/home_panel.xml', 'src/ui/home/',
-        'src/ui/panel_widgets/'),
     'tests/ui/test_filament_grade_warning.py': (
         'ui_xml/print_select*', 'src/ui/print/ui_panel_print_select*', 'src/ui/print/print_select*',
         'src/printer/print_start_checks.cpp', 'src/printer/filament_variants.cpp',
@@ -603,7 +599,7 @@ UI_TRIGGERS = {
         'ui_xml/history_*', 'src/ui/print/ui_panel_history*', 'src/ui/print/ui_history*',
         'include/*history*', 'src/ui/settings/ui_panel_advanced*', 'ui_xml/advanced_panel.xml'),
     'tests/ui/test_modal_geometry.py': (
-        'ui_xml/ams_*', 'ui_xml/klipper_recovery_dialog.xml', 'ui_xml/recovery_fault_modal.xml',
+        'ui_xml/ams_*', 'ui_xml/klipper_recovery_dialog.xml', 'ui_xml/recovery_fault_overlay.xml',
         'ui_xml/fault_path*', 'src/ui/filament/', 'src/ui/modals/', 'src/ui/ui_emergency_stop.cpp',
         'include/ams_*'),
     'tests/ui/test_motion_small_screen_geometry.py': (
@@ -643,8 +639,7 @@ def ui_blocks(root):
 
 
 def ui_files(root):
-    return sorted(str(f.relative_to(root)) for f in (root / 'tests/ui').glob('test_*.py')
-                  if str(f.relative_to(root)) not in UI_EXCLUDED)
+    return sorted(str(f.relative_to(root)) for f in (root / 'tests/ui').glob('test_*.py'))
 
 
 def select_ui(root, changed):

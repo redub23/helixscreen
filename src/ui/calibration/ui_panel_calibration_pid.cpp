@@ -15,6 +15,7 @@
 #include "ams_state.h"
 #include "app_globals.h"
 #include "calibration_catalog_inputs.h"
+#include "calibration_config_results.h"
 #include "calibration_history_store.h"
 #include "calibration_run_steps.h"
 #include "config.h"
@@ -26,6 +27,7 @@
 #include "core/timer_guard.h"
 #include "filament_database.h"
 #include "i_moonraker_api.h"
+#include "json_utils.h"
 #include "klippy_state.h"
 #include "locale_formats.h"
 #include "observe_language.h"
@@ -896,6 +898,7 @@ void PIDCalibrationPanel::send_save_config() {
         api_, "Saving config... Klipper will restart.",
         [this]() {
             if (state_ == State::SAVING) {
+                record_kept_result();
                 set_state(State::COMPLETE);
             }
         },
@@ -907,6 +910,68 @@ void PIDCalibrationPanel::send_save_config() {
                 set_state(State::COMPLETE);
             }
         });
+}
+
+namespace {
+
+/// What a heater's stored result reads as: "Nozzle Kp 22.9 ..." or "Bed MPC".
+std::string heater_summary(const std::string& heater, const nlohmann::json& body) {
+    const std::string label = heater == "heater_bed" ? lv_tr("Bed") : lv_tr("Nozzle");
+    if (helix::json_util::safe_string(body, "control", "pid") == "mpc") {
+        return fmt::format("{} MPC", label);
+    }
+    if (!body.contains("kp")) {
+        return label;
+    }
+    return fmt::format("{} {}", label,
+                       helix::calibration::format_pid(helix::json_util::safe_double(body, "kp"),
+                                                      helix::json_util::safe_double(body, "ki"),
+                                                      helix::json_util::safe_double(body, "kd")));
+}
+
+} // namespace
+
+void PIDCalibrationPanel::record_kept_result() {
+    if (!api_ || run_heater_.empty()) {
+        return;
+    }
+    // The heaters tune one at a time: each keeps what the other recorded, with its own date.
+    auto& history = helix::calibration::CalibrationHistory::instance();
+    nlohmann::json values = nlohmann::json::object();
+    if (const auto* last = history.entry("heaters")) {
+        values = last->values;
+        // A record from before heaters kept their own dates (the guided run's, or an older
+        // save) carries one date for all of them: it is each heater's until replaced.
+        for (auto& [name, body] : values.items()) {
+            if (!body.is_object()) {
+                continue;
+            }
+            if (!body.contains("date")) {
+                body["date"] = last->date;
+            }
+            if (!body.contains("summary")) {
+                body["summary"] = heater_summary(name, body);
+            }
+        }
+    }
+    const bool mpc = selected_method_ == CalibMethod::MPC;
+    nlohmann::json heater = {{"control", mpc ? "mpc" : "pid"},
+                             {"date", helix::calibration::iso_date(std::time(nullptr))}};
+    if (!mpc) {
+        heater["kp"] = result_kp_;
+        heater["ki"] = result_ki_;
+        heater["kd"] = result_kd_;
+    }
+    heater["summary"] = heater_summary(run_heater_, heater);
+    values[run_heater_] = std::move(heater);
+
+    std::string joined;
+    for (const auto& [name, body] : values.items()) {
+        if (body.is_object() && body.contains("summary")) {
+            joined += (joined.empty() ? "" : ", ") + helix::json_util::safe_string(body, "summary");
+        }
+    }
+    history.record(*api_, "heaters", joined, values);
 }
 
 void PIDCalibrationPanel::fetch_old_pid_values() {
@@ -1335,6 +1400,7 @@ void PIDCalibrationPanel::handle_result_keep() {
     }
     // Klipper keeps the staged result until a save or a restart; nothing to send.
     spdlog::info("[PIDCal] Result: Keep for Now");
+    record_kept_result();
     set_state(State::IDLE);
     helix::nav::go_back();
 }
@@ -2151,8 +2217,11 @@ void PIDCalibrationPanel::update_heater_cards() {
     const auto* last = helix::calibration::CalibrationHistory::instance().entry("heaters");
     auto last_tuned = [last](const std::string& heater) -> std::string {
         if (last && last->values.is_object() && last->values.contains(heater)) {
-            const auto date = helix::calibration::parse_iso_date(last->date);
-            return date ? helix::locale::format_localized_month_day(&*date) : last->date;
+            // A heater tuned since the entry was last written has its own date.
+            const auto& body = last->values[heater];
+            const std::string text = helix::json_util::safe_string(body, "date", last->date);
+            const auto date = helix::calibration::parse_iso_date(text);
+            return date ? helix::locale::format_localized_month_day(&*date) : text;
         }
         return lv_tr("never");
     };

@@ -141,12 +141,18 @@ std::shared_ptr<bool> subjects_lifetime();
 /// True while an overlay covers the main panel: the push deactivated it.
 bool main_panel_covered();
 
+/// True while any overlay is open or on its way onto the stack.
+bool has_open_overlays();
+
 /// Open or close the printer switch menu under the navbar's printer badge.
 void toggle_printer_menu();
 
 /// The overlay on top of the nav stack; nullptr while a main panel is on top or after
 /// navigation shut down.
 lv_obj_t* top_overlay();
+
+/// The title of the printer fault the overlay on top shows; nullptr when it shows none.
+const char* top_overlay_fault_title();
 
 /// The app layout (navbar and panel slots); nullptr before it is set or after shutdown.
 lv_obj_t* app_layout();

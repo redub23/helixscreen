@@ -227,8 +227,8 @@ class PIDCalibrationPanel : public OverlayBase {
      */
     void cleanup() override;
 
-    /// Freed on close; the next open rebuilds it. A run is aborted on the way out
-    /// and its state lives in the subjects and members, never the widgets.
+    /// Freed on close, or kept for a fast reopen (OverlayRetention). A run is aborted on the way
+    /// out and its state lives in the subjects and members, never the widgets.
     bool destroy_on_close() const override {
         return true;
     }
@@ -639,6 +639,8 @@ class PIDCalibrationPanel : public OverlayBase {
 
     // Format a PID value with optional delta percentage against old value
     void format_pid_value(char* buf, size_t buf_size, float new_val, float old_val);
+    /// Records the tuned heater for the Calibration screen once its result is kept.
+    void record_kept_result();
 
     // Update the wattage display subject from heater_wattage_
     void update_wattage_display();

@@ -163,7 +163,7 @@ Data every copy shows the same way has one writer: a printer or manager subject,
 (`src/ui/panel_widgets/clock_model.cpp`). Repeated work (a fetch, a poll, a command guard)
 has one owner the copies hold and release, never one per copy
 (`src/ui/panel_widgets/print_stats_model.cpp`). Callbacks find their copy with
-`panel_widget_from_event<W>(e)`. `tests/unit/test_panel_widget_copies.cpp` builds two copies
+`panel_widget_from_event<W>(e)`. `tests/unit/test_panel_widget_basics.cpp` builds two copies
 of every widget and fails when the widget's own code publishes a subject both bind.
 
 **`include/value_status.h`** is the one classification for a reading a widget colours.
@@ -274,8 +274,8 @@ The shared decisions around them:
   `helix::BedPlateGesture` (`include/bed_plate_gesture.h`) and sends through
   `helix::ToolheadMoveSender` (`include/toolhead_move_sender.h`), and draws with
   `include/bed_plate_draw.h`, exactly as `MotionPanel`'s Bed tab does. Its preset slots
-  (`include/toolhead_preset_slots.h`, configured by `ToolheadPresetConfigModal` from
-  `on_edit_configure()`) run a macro through `run_home_macro()` (`include/home_macro_run.h`),
+  (`include/toolhead_preset_slots.h`, configured by `ToolheadPresetOverlay` from
+  `edit_settings_overlay()`) run a macro through `run_home_macro()` (`include/home_macro_run.h`),
   the Macro Button widget's path.
 
 ### Rules every sized widget follows
@@ -329,15 +329,15 @@ These are the checks a new widget in this family has to pass. The ones with a ga
   text, such as `BedMeshState`, exposes `retranslate()` for the same purpose.
 - **Classify every control against the toolhead-safety census.** A control that commands
   the toolhead or starts a print carries `moves_machine="true"` (see
-  [LVGL9_XML_GUIDE.md](LVGL9_XML_GUIDE.md#moves_machine)). `tests/unit/test_job_holds_machine.cpp`
-  walks every XML file that declares a control and fails unless the file is a row of
-  `kGuardedFiles` (with the guard count) or `kNoMachineControlFiles`. The family's rows:
+  [LVGL9_XML_GUIDE.md](LVGL9_XML_GUIDE.md#moves_machine)). `scripts/check_toolhead_census.py`
+  walks every XML file that declares a control and fails unless the file has a row in
+  `scripts/toolhead_census.txt`, with its guard count or `-` for none. The family's rows:
   `panel_widget_z_offset.xml` has two guards (Save and the steppers),
   `panel_widget_toolhead.xml` six (the plate, Move here, Home All and the three preset
   slots), `panel_widget_bed_mesh_tile.xml` one
   (Calibrate); `panel_widget_speed_flow.xml`, `speed_flow_part.xml`,
-  `panel_widget_host_health.xml` and `panel_widget_dryer.xml` command no motion and are in
-  `kNoMachineControlFiles`. The send layer is the
+  `panel_widget_host_health.xml` and `panel_widget_dryer.xml` command no motion and have
+  `-` rows. The send layer is the
   guarantee; the disabled state is the courtesy.
 - **Give a gate subject an owner row.** A widget with a `hardware_gate_subject` needs that
   name in `gate_subject_lifetime()` (`src/ui/home/panel_widget_manager.cpp#gate_subject_lifetime`),
@@ -576,7 +576,9 @@ whether a change is blocked, the action cells offered, and the rail's and detail
 slot counts its `<repeat>`s expand over (each copy hides the detail rows it has no room for).
 Every cell carries its filament colour as one band (`ui_xml/components/tool_switcher_band.xml`),
 sized per surface by the pure `tool_switcher_band()`: the lower part of the cell with the
-material name on it where one small line fits, else a plain bar. Each head's look follows
+material name on it where one small line fits, else a plain bar. A head known to be empty
+(`_empty`) says "Empty" on the neutral band or outlines the plain bar; an unknown one keeps the
+neutral band alone. A second line that is a temperature takes its heater's color (`_heat`). Each head's look follows
 `tool_switcher_seg_<i>_state` (`tool_switcher_cell_state()`): idle, mounted, or faulted while
 the changer reports an error. The per-head data the cells bind (filament band, temperature,
 mounted and target looks, the picker's and the target rows' labels) is published by
@@ -599,7 +601,7 @@ the picker.
 A widget whose tap opens an overlay or a main panel can show that view's own controls in
 place when it fills a page (prestonbrown/helixscreen#1931). It is a size, not a page type:
 nothing new is saved, and a full page is just an entry spanning the whole grid of a page
-other than the main page. Motion, Filament Operations and the three heater tiles opt in.
+other than the main page. Motion, Filament Operations, Files and the three heater tiles opt in.
 
 - **The rule** is `helix::cell_fills_extra_page()` (`include/grid_layout.h`). The manager
   evaluates it for every tile in `announce_tile_size()` and hands the answer to the widget
@@ -611,8 +613,11 @@ other than the main page. Motion, Filament Operations and the three heater tiles
   values `helix::FullPageState`: 0 a tile, 1 a full page, 2 a full page holding its view),
   which the tile's XML uses to hide its compact face and show `full_page_frame`
   (`ui_xml/full_page_frame.xml`): a `full_page_body`, a placeholder that hides at 2, and a
-  non-clickable swipe strip, so a drag that starts there always reaches the carousel. The
-  widget forwards `attach`, `detach`, `on_activate`, `on_deactivate` and its placement.
+  non-clickable swipe strip, so a drag that starts there always reaches the carousel. A
+  full-page widget derives from `helix::FullPageTileWidget`
+  (`src/ui/panel_widgets/full_page_tile_widget.h`), which owns the host and forwards
+  `attach`, `detach`, the delete hook, `on_activate`, `on_deactivate` and the placement;
+  the widget itself only names its function, its content and what a compact tap opens.
 - **The content** is a `helix::FullPageContent` (`include/full_page_content.h`):
   `embed()`, `release_embed()`, `embedded_root()` and `host_deleting()`. OverlayBase and
   PanelBase both implement it, so one host serves both kinds of view.
@@ -630,7 +635,8 @@ other than the main page. Motion, Filament Operations and the three heater tiles
   (building a deferred ESP32 panel first) and `release_embed()` hands it back with
   `reclaim_panel()`. A lent panel is skipped by every `show_only()`, and any switch to
   that panel reclaims it first, so the navigation bar always finds its tree at home.
-  Lending refuses the active panel. `PanelBase::on_lent_to_page()` runs on every move in
+  Lending refuses the active panel. Filament Operations lends the Filament panel and
+  Files lends the print file panel. `PanelBase::on_lent_to_page()` runs on every move in
   either direction; FilamentPanel publishes `filament_on_page` from it, and its XML binds
   that to drop the root padding and tighten the operation rows, which is what fits it
   above the strip at 480x272.
@@ -649,12 +655,12 @@ other than the main page. Motion, Filament Operations and the three heater tiles
   which lends it again. The navbar button and `ctl navigate filament` take the tree back
   before the Filament panel is shown. Modals sit above the home panel and leave the
   tree where it is.
-- **Jumps.** Each host names the function it serves (`"motion"`, `"filament"`,
+- **Jumps.** Each host names the function it serves (`"motion"`, `"filament"`, `"files"`,
   `"temp:<widget id>"`).
   A tile that would open that overlay asks `jump_to_full_page()` first, which moves the
   carousel through `HomePanel::show_page()`; it opens the overlay only when there is no
-  full page (the Filament tile requests the Filament panel instead, as its navigation bar
-  button does). The widget ids are `multi_instance` so a compact tile and a full page can
+  full page (the Filament and Files tiles open their main panel instead, as the navigation
+  bar does). The widget ids are `multi_instance` so a compact tile and a full page can
   coexist. A build that predates this keeps `motion:1` in the page's `retained` list.
 - **Edit mode.** A tree embedded while the session holds the page is disarmed with
   `disable_widget_clicks_recursive()`, so the session's restore re-arms it with the rest.
@@ -690,13 +696,9 @@ other than the main page. Motion, Filament Operations and the three heater tiles
   resolved width/flow/layout, distinct cell positions - not cached decisions
   (`[widget_size][nozzle_temps]`). Drive value-shape transitions through the
   real subjects to pin the re-decide.
-- The shared helpers have their own boundary tests (`[size_rung]`,
-  `[value_status]`); the speed/flow instance pins its decision in
-  `[speed_flow][layout]` and its bound outcome in `[widget_size][speed_flow]`. The
-  other family members follow the same two-tag shape: `[z_offset][layout]`,
-  `[dryer][layout]`, `[host_health][layout]`, `[toolhead][layout]`,
-  `[bed_mesh_tile][layout]` for the decision, and `[widget_size][<id>]` for the bound
-  outcome. `[dryer][summary]` pins the aggregation in `include/dryer_summary.h`.
+- The speed/flow instance pins its bound outcome in `[widget_size][speed_flow]`, and the
+  other family members in `[widget_size][<id>]`. `[host_health][layout]` pins that
+  widget's decision; `[dryer][summary]` pins the aggregation in `include/dryer_summary.h`.
 - `test_widget_content_fits.cpp` sweeps every widget at every shipping
   geometry at its authored minimum; its baseline entries are the honest
   record of which tiles sit below a widget's floor.

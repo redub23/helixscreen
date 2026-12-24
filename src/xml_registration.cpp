@@ -20,6 +20,7 @@
 #include "ui_carousel.h"
 #include "ui_cold_pull_tip_sketch.h"
 #if !defined(HELIX_PLATFORM_ESP32)
+#include "ui_rotation_distance_sketch.h"
 #include "ui_tip_forming_sketch.h"
 #endif
 #include "ui_component_header_bar.h"
@@ -438,7 +439,7 @@ void register_xml_components() {
     // <fault_path> + its fault_path_segment subject, embedded by the modals
     // that can show a positioned lane fault.
     helix::ui::fault_path_register();
-    // The hub card's subjects and jog callbacks, bound by recovery_fault_modal.xml.
+    // The hub card's subjects and jog callbacks, bound by recovery_fault_overlay.xml.
     helix::ui::recovery_hub_block_register();
     // NOTE: Other AMS widgets (ams_slot, filament_path_canvas) are
     // registered lazily in ui_panel_ams.cpp when the AMS panel is first accessed
@@ -487,9 +488,10 @@ void register_xml_components() {
     helix::ui::register_cold_pull_tip_sketch_widget(); // before the cold pull overlay XML
 #if !defined(HELIX_PLATFORM_ESP32)
     // Heater calibration is not in the ESP32 cut, and a reference here would link it.
-    helix::ui::register_heater_response_sketch_widget(); // before the heater calibration XML
-    helix::ui::register_pa_tower_widget();               // before the pressure advance tuner XML
-    helix::ui::register_tip_forming_sketch_widgets();    // before the tip forming tuner XML
+    helix::ui::register_heater_response_sketch_widget();   // before the heater calibration XML
+    helix::ui::register_pa_tower_widget();                 // before the pressure advance tuner XML
+    helix::ui::register_tip_forming_sketch_widgets();      // before the tip forming tuner XML
+    helix::ui::register_rotation_distance_sketch_widget(); // before the rotation distance XML
 #endif
 
     register_settings_panel_callbacks(); // Register callbacks before XML parse [L013]

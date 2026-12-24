@@ -110,6 +110,9 @@ void backend_refused(FilamentOpTicket ticket) {
 /// An op the UI marked busy will not run: drop the target pulse, release the
 /// held action and pull the backend's truth back so the buttons reappear.
 void release_operation() {
+    if (AmsBackend* backend = AmsState::instance().get_backend()) {
+        backend->note_operation_abandoned();
+    }
     AmsState::instance().set_pending_target_slot(-1);
     AmsState::instance().release_optimistic_action();
     AmsState::instance().sync_from_backend();
@@ -601,7 +604,9 @@ void AmsOperationSidebar::register_callbacks_static() {
          }},
         {"ams_sidebar_action_resized",
          [](lv_event_t* e) {
-             if (auto* self = from_event(e)) {
+             // The buttons are first sized while the panel is still being built, before
+             // setup() lists this sidebar; the gating refresh that follows fits the labels.
+             if (auto* self = open_sidebars().owner_of(lv_event_get_current_target_obj(e))) {
                  self->fit_action_labels();
              }
          }},
@@ -1020,6 +1025,14 @@ void AmsOperationSidebar::cleanup() {
     // A preheat still waiting outlives this sidebar: FilamentOpHeater runs the
     // op once the nozzle is hot. Only the stepper's held action goes with us.
     bypass_toggle_.cancel_pending();
+    if (fault_set_aside_) {
+        // The heater may still run the op, but nothing on screen shows it now,
+        // so a fault set aside for it stands again.
+        fault_set_aside_ = false;
+        if (AmsBackend* backend = AmsState::instance().get_backend()) {
+            backend->note_operation_abandoned();
+        }
+    }
     if (pending_load_slot_ >= 0) {
         AmsState::instance().release_optimistic_action();
         AmsState::instance().sync_from_backend();
@@ -1599,6 +1612,8 @@ void AmsOperationSidebar::start_operation(StepOperationType op_type, int target_
     // (prestonbrown/helixscreen#1057).
     AmsBackend* backend = AmsState::instance().get_backend();
     if (backend && backend->holds_optimistic_action()) {
+        backend->note_operation_pending();
+        fault_set_aside_ = true;
         AmsState::instance().hold_optimistic_action(kOptimisticPreheatHold);
     }
 }
@@ -1612,6 +1627,7 @@ void AmsOperationSidebar::fail_started_operation(const AmsError& error) {
 
 void AmsOperationSidebar::abandon_started_operation() {
     target_load_slot_ = -1;
+    fault_set_aside_ = false;
     release_operation();
 }
 
@@ -1792,7 +1808,7 @@ AmsOperationSidebar::OpInputs AmsOperationSidebar::read_op_inputs() const {
     // refuses on, instead of a fourth open-coded `action != IDLE && != ERROR`.
     return {/*system_busy=*/info && info->is_busy(),
             printer_state_.print_state().get_print_lifecycle(),
-            /*backend_self_homes=*/backend && backend->filament_ops_self_home(),
+            /*backend_self_homes=*/backend && backend->paused_refuses_filament_ops(),
             helix::ui::print_blocks_load_now(backend, printer_state_),
             /*paused_load_waits_on_home=*/backend && backend->self_home_skipped_when_homed() &&
                 !backend->load_unloads_toolhead_now()};
@@ -1830,7 +1846,7 @@ helix::ui::FilamentActionSet AmsOperationSidebar::read_filament_actions() const 
     } else if (direct) {
         helix::ui::OpButtonState lane = helix::ui::op_blocked_state(
             info && info->is_busy(), printer_state_.print_state().get_print_lifecycle(),
-            backend->filament_ops_self_home());
+            backend->paused_refuses_filament_ops());
         lane.slot_has_filament = true;
         lane.print_blocks_load = helix::ui::print_blocks_load_now(backend, printer_state_);
         actions.load.enabled = !helix::ui::compute_op_button_gating(lane).load_disabled;
@@ -1843,7 +1859,7 @@ helix::ui::MachineOpGating AmsOperationSidebar::read_machine_op_gating() const {
     AmsBackend* backend = AmsState::instance().get_backend();
     return helix::ui::compute_machine_op_gating(
         helix::ui::print_blocks_filament_op(printer_state_.print_state().get_print_lifecycle(),
-                                            backend && backend->filament_ops_self_home()),
+                                            backend && backend->paused_refuses_filament_ops()),
         /*reset_moves_filament=*/backend && backend->reset_moves_filament(),
         /*unit_offline=*/backend && !helix::unit_link_refusal(*backend).success());
 }
@@ -1899,7 +1915,8 @@ void AmsOperationSidebar::refresh_button_gating() {
     lv_subject_set_int(&s_enable_disabled, enable_blocked_by_job() ? 1 : 0);
 
     AmsBackend* backend = AmsState::instance().get_backend();
-    lv_subject_set_int(&s_supports_reset, backend && backend->supports_reset() ? 1 : 0);
+    lv_subject_set_int(&s_supports_reset,
+                       backend && backend->supports_reset() && backend->reset_available() ? 1 : 0);
     update_check_gates_visibility();
 
     // Cancel stands in for the action buttons while an operation runs that the
@@ -2367,7 +2384,16 @@ void AmsOperationSidebar::handle_load_with_preheat(int slot_index) {
 
 void AmsOperationSidebar::run_backend_op_after_preheat(
     FilamentHeatOp op, PreheatSkip skip, int slot_index,
-    helix::SharedCallback<void(FilamentOpTicket)> run) {
+    helix::SharedCallback<void(FilamentOpTicket)> dispatch) {
+    // The heater may run the op after this sidebar is gone.
+    auto alive = lifetime_.token();
+    helix::SharedCallback<void(FilamentOpTicket)> run = [this, alive,
+                                                         dispatch](FilamentOpTicket ticket) {
+        if (!alive.expired()) { // L081_OK: the heater runs ops on the main thread
+            fault_set_aside_ = false;
+        }
+        dispatch(ticket);
+    };
     FilamentOpHeater* heater = get_filament_op_heater();
     if (!heater) {
         spdlog::warn("[AmsSidebar] No FilamentOpHeater — running {} with no preheat",

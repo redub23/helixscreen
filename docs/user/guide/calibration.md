@@ -27,7 +27,7 @@ Each tile also says where that calibration stands:
 | **Never run · optional** | Nothing found; worth doing, but not needed for good prints |
 | **Run when needed** | A calibration to run only when you have a reason to, such as a specific print problem |
 
-Only a guided calibration (below) records a **Done** date. A calibration you run from its own tile updates your printer, but its tile keeps showing the value from the configuration.
+A guided calibration (below) and a saved rotation distance record a **Done** date. Any other calibration you run from its own tile updates your printer, but its tile keeps showing the value from the configuration.
 
 The calibration history lives on the printer, so every screen connected to the same printer sees the same dates.
 
@@ -388,6 +388,19 @@ On a Creator 5 Pro running Z-Mod, the printer runs its own tool offset calibrati
 
 The printer measures the chosen tools and keeps the results itself; a tool left out keeps its previous offsets. HelixScreen shows each step of the run as a notification, and when the run finishes it shows every tool's offset from the first tool in X, Y and Z. The first tool is marked *(reference)*, and a tool that was left out is marked *(previous measurement)*: its numbers are the offsets it keeps from an earlier run. The entry appears only when Z-Mod's `CALIBRATE_EXTRUDERS` macro is present, and it is refused while a print is running.
 
+### WonderMaker ZR Ultra and ZR Ultra-S
+
+> Added in 1.2.
+
+On a ZR whose config has the `ZR_CALIBRATE_TOOL_OFFSETS` macro from [wondermaker-zr-ultra-s-fixes](https://github.com/GHswitt/wondermaker-zr-ultra-s-fixes), the printer runs its own tool offset calibration, and the Tool Offsets screen above does not open. Instead:
+
+1. Navigate to **Advanced > Calibration > Tool offsets**, or tap **Tool Offsets** on the Controls panel.
+2. The printer shows its own dialog, **Tool offsets**. Clear the bed, then tap **Start**, or **Cancel** to back out.
+3. The printer homes, heats each nozzle to 200 °C, wipes it, and measures it on the bed and the sensor post. This takes about 20 minutes.
+4. A second dialog lists the new X, Y and Z offsets of every tool from T0, with the change from the saved ones in brackets. Tap **Save** to keep them, or **Discard** to leave the saved offsets as they are.
+
+If the measurement stops with an error, the saved offsets stay unchanged. The printer's stock calibration macros do not bring up this entry.
+
 ### VRTX
 
 > Added in 1.2.
@@ -510,6 +523,48 @@ Cut the formed end off, then push the filament back into its lane so the unit lo
 **Save** writes the values to the `[AFC_form_tip]` section of `AFC.cfg`, and AFC uses them from the next unload with no restart. If tip forming is turned off in AFC, HelixScreen asks whether to turn it on too. If `AFC.cfg` has no `[AFC_form_tip]` section, HelixScreen shows the lines to add by hand.
 
 Leaving without saving puts AFC's own values back. If you leave while the filament is moving, that happens once the move ends.
+---
+
+## Rotation Distance
+
+Rotation distance tells Klipper how much filament the extruder moves for each turn. When it is off, every print gets too much or too little plastic. This calibration measures it with a caliper. Run it when you build a printer, change the extruder or its gears, or see over- or under-extrusion on every filament.
+
+### What You Need
+
+- A caliper. A ruler is too coarse: being 1 mm off is already 1%
+- A marker
+- A loose piece of filament you can feed by hand, about 60 cm, enough for two runs. If a filament system has a lane loaded, unload it first
+
+The **Rotation distance** tile appears when your Klipper configuration sets a rotation distance for the extruder.
+
+### Measuring
+
+1. Navigate to **Advanced > Calibration > Rotation distance**.
+2. Pick the filament and tap **Start**. The nozzle heats.
+3. Push the filament in by hand. Tap **Load 25 mm** until plastic comes out of the nozzle.
+4. Pick a fixed point where the filament goes in, such as the inlet, the collet or the end of the Bowden tube. Mark the filament about 120 mm from it.
+5. Measure from that point to the mark, tap **Enter distance to mark** and type what the caliper shows. It does not have to be exactly 120.
+6. Tap **Extrude 100 mm**. The printer feeds it slowly, which takes just under two minutes, and the drawing follows the mark. A mark closer than 110 mm feeds less, down to 50 mm, which is less exact. Do not touch the filament.
+7. Measure from the same point to the mark again, tap **Enter remaining distance** and type it. If the mark disappeared into the extruder, tap **The mark went in**.
+
+The nozzle turns off as soon as the filament has been fed, or when you tap **Stop** or go back.
+
+### The Result
+
+The drawing shows where the mark stopped and where it should have stopped, with the gap in red. The gap is drawn larger than it is.
+
+| It says | What to do |
+|---------|------------|
+| **Already accurate** | Nothing. The difference is smaller than a caliper can tell |
+| **Extrudes 1.8% too little** (or too much) | Tap **Save**, or **Run again** first to see whether the result repeats. A save takes effect right away and stays after a restart. On an older Klipper it takes effect at the next Klipper restart, and the screen says so |
+| **Far off: check both distances** | Check the two numbers you typed first. If they are right, the gear ratio in your configuration probably belongs to another extruder. Tap **Fix the gears** and pick your extruder. This restarts Klipper. Then run it again to check it. If your extruder is not listed, tap **None of these** and run it again. When the second run agrees with the first, **Save anyway** appears. It saves the new rotation distance and leaves the gear ratio alone |
+| **The filament hardly moved** | Check that the extruder grips the filament, the nozzle is not clogged, and the motor turns the right way |
+| **Far too much came out** | Tap **Run again**. The next try feeds only 20 mm |
+
+Typed a wrong number? Tap **First distance** or **Remaining** to correct it. There is no need to extrude again.
+
+After you save, check the flow ratios in your slicer. They were tuned with the old value.
+
 ---
 
 ## Belt Balance
@@ -695,7 +750,7 @@ A picture of the tower stays on the left of every stage, so you always see where
 | Printing | The tower fills in from the bottom as layers print, with the value at the nozzle beside the layer line |
 | Picking | The finished tower, with the bands you can pick |
 
-1. Open **Advanced > Calibration > Pressure advance tuning**.
+1. Open **Advanced > Calibration > Pressure advance**. On a printer that measures pressure advance, tap **Print a test tower instead** on the screen that opens.
 
    ![Pressure Advance Tuning: material presets, Direct drive or Bowden, the Start K and End K range, and Print Tower](../../images/user/calibration-pa-tuning.png)
    <!-- TODO: new screenshot of the setup stage with the planned tower on the left -->

@@ -18,15 +18,17 @@
 
 namespace helix {
 
+class BundleTimeline;
+
 /**
  * @brief PrinterState/LVGL-derived inputs to the bundle's `printer` section.
  *
  * Captured on the main thread by snapshot_printer_state(), then carried into
- * the collect worker as plain data. The section used to read the subjects
- * itself, which meant lv_subject_get_string() / lv_subject_get_int() and a
- * reference into PrinterState's unguarded printer_type_ all ran on the
+ * the collect worker as plain data. The worker must not read the subjects
+ * itself: lv_subject_get_string() / lv_subject_get_int() and a
+ * reference into PrinterState's unguarded printer_type_ would run on the
  * HttpExecutor slow lane — a torn read at best, a use-after-free if
- * set_printer_type() landed mid-copy. Same shape as UpdateDiagnostics below,
+ * set_printer_type() lands mid-copy. Same shape as UpdateDiagnostics below,
  * and it makes the section assemblable in a test without a live PrinterState.
  */
 struct PrinterSnapshot {
@@ -123,7 +125,10 @@ class DebugBundleCollector {
     /// Collect, compress, and upload asynchronously.
     /// Callback is invoked on the UI thread via helix::ui::queue_update().
     using ResultCallback = std::function<void(const BundleResult&)>;
-    static void upload_async(const BundleOptions& options, ResultCallback callback);
+    /// @p on_uploading, when set, is invoked on the UI thread once collection and
+    /// compression are done and the POST starts.
+    static void upload_async(const BundleOptions& options, ResultCallback callback,
+                             std::function<void()> on_uploading = nullptr);
 
     /// What a bundle is built from once the main thread has read its share.
     struct PreparedBundle;
@@ -136,6 +141,10 @@ class DebugBundleCollector {
     /// The bundle as gzip-compressed JSON; empty when compression failed. Blocking
     /// and slow (it asks Moonraker and walks the host): HttpExecutor::slow() only.
     static std::vector<uint8_t> build_compressed(const PreparedBundle& prepared);
+
+    /// build_compressed() recording its steps into @p timeline.
+    static std::vector<uint8_t> build_compressed_timed(const PreparedBundle& prepared,
+                                                       BundleTimeline& timeline);
 
     /// Replaces collect() inside upload_async's worker, so a test can exercise the
     /// gate/compress/upload path without walking the host's /proc or asking
@@ -704,8 +713,9 @@ class DebugBundleCollector {
     /// don't exist (404) are skipped silently; other errors are recorded in-line.
     static nlohmann::json collect_platform_files();
 
-    /// Sanitize a string value for PII patterns (emails, credentials, webhooks, tokens, MACs)
-    static std::string sanitize_value(const std::string& value);
+    /// Sanitize a string value for PII patterns (emails, credentials, webhooks, tokens, MACs).
+    /// @p free_text marks prose a person typed, where a credential's name is usually just a word.
+    static std::string sanitize_value(const std::string& value, bool free_text = false);
 
     /// Recursively strip sensitive keys from JSON (public for integration testing)
     static nlohmann::json sanitize_json(const nlohmann::json& input, int depth = 0);
