@@ -35,10 +35,14 @@ struct PluginFeatureEntry {
     /// from `enabled` (plr: `enabled` also holds while a snapshot waits).
     std::optional<bool> saving;
     std::string reason; ///< why it is unavailable; empty when it is available
+    /// What the plugin changed in printer.cfg that Klipper must restart to
+    /// keep (a companion's include repair rewrote its SAVE_CONFIG block); empty
+    /// when nothing is pending.
+    std::string restart_message;
 
     bool operator==(const PluginFeatureEntry& o) const {
         return version == o.version && available == o.available && enabled == o.enabled &&
-               saving == o.saving && reason == o.reason;
+               saving == o.saving && reason == o.reason && restart_message == o.restart_message;
     }
     bool operator!=(const PluginFeatureEntry& o) const {
         return !(*this == o);
@@ -53,12 +57,19 @@ using PluginFeatureMap = std::map<std::string, PluginFeatureEntry>;
 enum class FeatureAnnounce {
     Always,
     IfChanged,
+    /// The connection's own discovery read: Always, and a restart the plugin
+    /// still reports pending is offered again on this connection.
+    NewConnection,
 };
 
 /// The `features` map of a server.helix.status result. Empty for a plugin
 /// that predates the map, or when it is not an object; an entry that is not
 /// an object is skipped.
 PluginFeatureMap parse_plugin_features(const nlohmann::json& status_result);
+
+/// The restart message of the first feature that carries one; empty when no
+/// restart is pending.
+std::string plugin_restart_message(const PluginFeatureMap& features);
 
 /// Whether the plugin reports feature @p name at contract @p min_version or
 /// newer, available or not. An unavailable entry still means the plugin reads
@@ -169,6 +180,7 @@ struct KnownPluginFeature {
 inline constexpr const char* kIfsAbsentReasons[] = {"no_adventurer_json", nullptr};
 inline constexpr const char* kAceAbsentReasons[] = {"no_ace_bridge", "ace_objects_carry_slots",
                                                     nullptr};
+inline constexpr const char* kForceSensorAbsentReasons[] = {"no_force_sensor", nullptr};
 inline constexpr const char* kStartToolsAbsentReasons[] = {"start_print_takes_no_tools", nullptr};
 inline constexpr const char* kSpoolmanAbsentReasons[] = {"no_spoolman", nullptr};
 
@@ -195,6 +207,9 @@ inline constexpr KnownPluginFeature kKnownPluginFeatures[] = {
      kIfsAbsentReasons},
     {"vendor_ace", TR_NOOP("ACE updates without polling"), "sync", PluginFeatureHome::None,
      kAceAbsentReasons},
+    {"klipper_companions", TR_NOOP("Klipper modules"), "puzzle_outline", PluginFeatureHome::None},
+    {"pa_gauge", TR_NOOP("Pressure advance from the nozzle sensor"), "gauge",
+     PluginFeatureHome::Printing, kForceSensorAbsentReasons},
     {"signal_macro_migration", TR_NOOP("Signal macro renaming"), "eye_off",
      PluginFeatureHome::None},
     {"companion_status", TR_NOOP("Status for companion displays"), "television_classic",
@@ -202,6 +217,14 @@ inline constexpr KnownPluginFeature kKnownPluginFeatures[] = {
     {"print_start_tools", TR_NOOP("Filament Mapping at print start"), "swap_horizontal",
      PluginFeatureHome::None, kStartToolsAbsentReasons},
 };
+
+/// Whether feature @p name works by editing printer.cfg (a companion's
+/// include, its SAVE_CONFIG block repair). A firmware that owns Klipper's
+/// configuration (helix::platform_defaults_to_external_updates(): the env
+/// flag, or a firmware package recognized by where it runs, as PAXX on a
+/// Snapmaker U1) carries the include itself, so
+/// the app neither enables these nor offers their switches there.
+bool plugin_feature_edits_printer_cfg(std::string_view name);
 
 /// What a reason code the plugin reports means, for the overview. Text is
 /// English; plugin_reason_text() translates it.
@@ -248,6 +271,10 @@ inline constexpr PluginReasonText kPluginReasonTexts[] = {
     {"no_ace_bridge", TR_NOOP("No ACE unit was found.")},
     {"ace_objects_carry_slots", TR_NOOP("Klipper already reports the ACE slots.")},
     {"bridge_unreadable", TR_NOOP("The ACE state can't be read.")},
+    {"no_force_sensor", TR_NOOP("This printer has no nozzle force sensor.")},
+    {"klipper_path_unknown", TR_NOOP("Moonraker doesn't say where Klipper is installed.")},
+    {"install_failed", TR_NOOP("The plugin couldn't install its Klipper module.")},
+    {"remove_failed", TR_NOOP("The plugin couldn't remove its Klipper module.")},
 };
 
 /// The overview's text for @p reason: a code in kPluginReasonTexts, read up to

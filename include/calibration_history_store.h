@@ -14,6 +14,7 @@
 #include <ctime>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -96,8 +97,19 @@ class CalibrationHistory {
         return resume_;
     }
 
+    /// @p step_id succeeded on this printer since the app connected to it: what
+    /// the firmware's configuration says only after its next restart.
+    [[nodiscard]] bool recorded_this_session(const std::string& step_id) const {
+        return recorded_this_session_.count(step_id) > 0;
+    }
+
     /// @p step_id's last result, or nullptr when it never ran.
     [[nodiscard]] const HistoryEntry* entry(const std::string& step_id) const;
+    /// The step id the latest record() of this session wrote; empty before any. Dates
+    /// carry no time, so this is the only order between two same-day results.
+    [[nodiscard]] const std::string& last_recorded() const {
+        return last_recorded_;
+    }
     [[nodiscard]] const History& entries() const {
         return history_;
     }
@@ -125,11 +137,14 @@ class CalibrationHistory {
     /// Recorded while no load has succeeded, not yet merged with its answer.
     History pending_;
     std::optional<ResumePoint> resume_;
+    /// Step ids record() has seen since the last clear().
+    std::set<std::string> recorded_this_session_;
     /// set_resume() ran while no load had succeeded: its point replaces the loaded one.
     bool resume_pending_ = false;
     /// A load() has answered with the stored history, or that there is none.
     bool loaded_ = false;
     uint64_t generation_ = 0;
+    std::string last_recorded_;
     helix::Subject version_;
     SubjectManager subjects_;
     helix::AsyncLifetimeGuard lifetime_;

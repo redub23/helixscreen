@@ -1043,6 +1043,9 @@ class MoonrakerClientMock::Impl {
     /// (SPEC.md §2.4) reporting a tag on lane1 and the UID last read on lane2.
     static constexpr const char* kMockLaneTagsObject = "lane_tags mock_reader";
     [[nodiscard]] nlohmann::json lane_tags_json() const;
+    /// Whether that reader is published: with the lane_status mock, and on an AFC rig under
+    /// HELIX_MOCK_AFC_TAGS=1.
+    [[nodiscard]] bool is_mock_lane_tags() const;
     /// Happy Hare mock hardware: "mmu" is published (moonraker_client_mock_happy_hare.cpp).
     bool is_mock_happy_hare() const;
     /// The Happy Hare `mmu` frame: a v4 ERCF unit whose state follows the MMU_* commands.
@@ -1827,6 +1830,8 @@ class MoonrakerClientMock::Impl {
     /// ConnectionState is DISCONNECTED and must not gate sends by itself).
     std::atomic<bool> sim_link_down_{false}; ///< also read by the restart thread
     std::atomic<bool> update_manager_busy_{false};
+    /// What SET_EXTRUDER_ROTATION_DISTANCE left in effect.
+    std::atomic<double> live_rotation_distance_{22.6789511};
     std::atomic<bool> awd_steppers_{false};   ///< see awd_stepper_sections()
     mutable std::mutex update_manager_mutex_; ///< guards the entries and the job
     std::map<std::string, MockUpdateEntry> update_manager_entries_;
@@ -2505,6 +2510,10 @@ class MoonrakerClientMock::Impl {
     std::atomic<bool> u1_defect_main_enable_{true};
     std::atomic<bool> u1_clean_bed_enable_{true};
     std::atomic<bool> u1_noodle_enable_{true};
+    /// noodle.sensitivity and clean_bed.sensitivity: "low" while true, "high"
+    /// otherwise, switched by NOODLE_SENSITIVITY= and CLEAN_BED_SENSITIVITY=.
+    std::atomic<bool> u1_noodle_low_{false};
+    std::atomic<bool> u1_clean_bed_low_{true};
 
     /// One feeder command line: walk the named channel through its states.
     /// HELIX_MOCK_BATCH_FAIL_SLOT=<n> swaps that channel's terminal for its
@@ -2577,14 +2586,6 @@ class MoonrakerClientMock::Impl {
     /// Read the HELIX_MOCK_MULTIACE_* knobs into the members (idempotent).
     void read_multiace_knobs();
 
-    // CFS mock (K1 stock dialect)
-    // HELIX_MOCK_AMS=cfs: pushes the `box` object so real discovery sets
-    // AmsType::CFS and the PRODUCTION AmsBackendCfs runs; try_create_mock()
-    // declines this value, same rule as the MedusaHC / IFS-module modes. Pair
-    // with HELIX_MOCK_PRINTER=k1 to latch the K1 macro dialect. gcode_script()
-    // answers the K1 calibration macros (BOX_FIND_CUT_POS,
-    // BOX_CUSTOM_COMMAND) with the response lines a real box firmware sends.
-    bool is_mock_cfs() const;
     /// The K2 Plus's `motor_control` and `fan_feedback` frames.
     void append_k2_status(json& status) const;
     // OpenAMS mock
@@ -2623,8 +2624,6 @@ class MoonrakerClientMock::Impl {
     /// Walk the dryer's countdown and the unit temperature by @p dt_s simulated seconds.
     void service_ace_dryer(double dt_s);
 
-    /// The `box` object frame, stock K1 shape (T1 unit, four bays).
-    [[nodiscard]] nlohmann::json cfs_box_status_json() const;
     /// Emit the BOX_FIND_CUT_POS response lines synchronously inside
     /// gcode_script, so they precede the RPC ack the way streamed gcode
     /// responses do against real hardware (the real sweep takes ~60s).
@@ -2687,6 +2686,17 @@ class MoonrakerClientMock::Impl {
     /// The configfile.settings sections the rig's config gives Klipper: each
     /// `[AFC_extruder <name>]` with its pins, distances and extruder_name; {} when no rig runs.
     [[nodiscard]] nlohmann::json afc_rig_config_sections() const;
+
+    // CFS mock (K1 stock dialect)
+    // HELIX_MOCK_AMS=cfs: pushes the `box` object so real discovery sets
+    // AmsType::CFS and the PRODUCTION AmsBackendCfs runs; try_create_mock()
+    // declines this value, same rule as the MedusaHC / IFS-module modes. Pair
+    // with HELIX_MOCK_PRINTER=k1 to latch the K1 macro dialect. gcode_script()
+    // answers the K1 calibration macros (BOX_FIND_CUT_POS,
+    // BOX_CUSTOM_COMMAND) with the response lines a real box firmware sends.
+    bool is_mock_cfs() const;
+    /// The `box` object frame, stock K1 shape (T1 unit, four bays).
+    [[nodiscard]] nlohmann::json cfs_box_status_json() const;
 
     // Bondtech INDX mock hardware (public for the mock tests)
     bool is_mock_indx() const;
@@ -2844,6 +2854,17 @@ class MoonrakerClientMock::Impl {
     std::string material_zoffset_next_file_;
     std::string material_zoffset_applied_;
     int material_zoffset_apply_count_ = 0;
+    /// The helix_lane_pa companion in helix_macro mode: the table HELIX_PA_TABLE loaded, the
+    /// file the running job came from, and what the last print start's PA macro applied.
+    std::string lane_pa_file_;
+    std::map<std::string, double> lane_pa_rows_;
+    std::string material_zoffset_job_file_;
+    std::string material_pa_applied_;
+    /// Whether @p printed, as print_stats names a job, is a print of the table's file: the
+    /// file itself or a staged copy of it.
+    [[nodiscard]] bool lane_pa_names_job(const std::string& printed) const;
+    /// One HELIX_PA_TABLE line into the mock companion's table; false for any other command.
+    bool apply_lane_pa_table_line(const std::string& cmd, const std::string& line);
     /// Accrues the inner fan's work time over @p dt simulated seconds.
     void service_purifier(double dt);
     /// Advance a simulated update_manager upgrade by @p dt seconds.
@@ -2892,6 +2913,8 @@ class MoonrakerClientMock::Impl {
     GcodeResult gcode_test_resonances(const std::string& gcode);
     GcodeResult gcode_set_led(const std::string& gcode);
     GcodeResult gcode_set_pressure_advance(const std::string& gcode);
+    /// Answers with the value in effect, as Klipper does with and without DISTANCE.
+    void gcode_set_rotation_distance(const std::string& gcode);
     GcodeResult gcode_tuning_tower(const std::string& gcode);
     GcodeResult gcode_print_pa_tower(const std::string& gcode);
     /// Applies the armed sweep for the layer the print has reached, and ends the

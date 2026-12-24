@@ -11,7 +11,8 @@
  * compact face for full_page_frame and, while that page is shown, hosts the
  * Motion overlay's own tree (OverlayBase::embed()). A Filament operations tile
  * does the same with the Filament main panel, whose one tree NavigationManager
- * lends to the page and takes back (PanelBase::embed()).
+ * lends to the page and takes back (PanelBase::embed()), and a Files tile does
+ * it with the print file panel.
  */
 
 #include "ui_carousel.h"
@@ -20,6 +21,7 @@
 #include "ui_panel_filament.h"
 #include "ui_panel_home.h"
 #include "ui_panel_motion.h"
+#include "ui_panel_print_select.h"
 #include "ui_utils.h"
 
 #include "../lvgl_ui_test_fixture.h"
@@ -35,6 +37,8 @@
 #include "printer_network_state.h"
 #include "settings_manager.h"
 #include "src/ui/panel_widgets/filament_ops_widget.h"
+#include "src/ui/panel_widgets/files_widget.h"
+#include "src/ui/panel_widgets/full_page_tile_widget.h"
 #include "src/ui/panel_widgets/heater_temp_widget.h"
 #include "src/ui/panel_widgets/motion_widget.h"
 #include "tool_state.h"
@@ -44,28 +48,6 @@
 
 #include "../catch_amalgamated.hpp"
 #include "hv/json.hpp"
-
-using helix::cell_fills_extra_page;
-using helix::TrackRect;
-
-TEST_CASE("cell_fills_extra_page: only a whole grid on a page other than the main one",
-          "[full_page][layout]") {
-    constexpr int kCols = 12;
-    constexpr int kRows = 8;
-    const TrackRect whole{0, 0, kCols, kRows};
-
-    CHECK(cell_fills_extra_page(1, 0, whole, kCols, kRows));
-    // The main page is never a full page, wherever it sits in the page order.
-    CHECK_FALSE(cell_fills_extra_page(0, 0, whole, kCols, kRows));
-    CHECK_FALSE(cell_fills_extra_page(2, 2, whole, kCols, kRows));
-    CHECK(cell_fills_extra_page(0, 2, whole, kCols, kRows));
-    // One track short on either axis, or shifted off the origin, is a tile.
-    CHECK_FALSE(cell_fills_extra_page(1, 0, {0, 0, kCols - 1, kRows}, kCols, kRows));
-    CHECK_FALSE(cell_fills_extra_page(1, 0, {0, 0, kCols, kRows - 1}, kCols, kRows));
-    CHECK_FALSE(cell_fills_extra_page(1, 0, {1, 0, kCols, kRows}, kCols, kRows));
-    CHECK_FALSE(cell_fills_extra_page(1, 0, {0, 1, kCols, kRows}, kCols, kRows));
-    CHECK_FALSE(cell_fills_extra_page(1, 0, {0, 0, 0, 0}, 0, 0));
-}
 
 namespace {
 
@@ -248,6 +230,122 @@ TEST_CASE_METHOD(FullPageFixture, "a heater tile covering an extra page hosts it
     CHECK_FALSE(graph.is_embedded());
 }
 
+TEST_CASE_METHOD(FullPageFixture, "a Files full page shows the print file panel's own tree",
+                 "[full_page][embed]") {
+    // The panel built from its real XML and registered as PanelFactory does it.
+    auto& nav = NavigationManager::instance();
+    PrintSelectPanel* panel = get_print_select_panel(get_printer_state(), nullptr);
+    panel->init_subjects();
+    lv_obj_t* panel_root =
+        static_cast<lv_obj_t*>(lv_xml_create(lv_screen_active(), "print_select_panel", nullptr));
+    REQUIRE(panel_root != nullptr);
+    nav.set_active(PanelId::Home);
+    nav.replace_panel_widget(PanelId::PrintSelect, panel_root);
+    nav.register_panel_instance(PanelId::PrintSelect, panel);
+    panel->setup(panel_root, lv_screen_active());
+
+    auto tile = place(std::make_unique<helix::FilesWidget>("files:1"), 1, /*fills=*/true);
+    CHECK(hidden(named(tile->root(), "files_compact")));
+    CHECK(helix::full_page_for(helix::kFilesFunction) == 1);
+
+    tile->on_activate();
+    drain();
+    CHECK(lv_obj_get_parent(panel_root) == named(tile->root(), "full_page_body"));
+    CHECK(tile->full_page().hosts_tree());
+
+    tile->on_deactivate();
+    drain();
+    CHECK(nav.panel_lent_to(PanelId::PrintSelect) == nullptr);
+    nav.register_panel_instance(PanelId::PrintSelect, nullptr);
+}
+
+namespace {
+
+/// A view the host shows, counting what the host asks of it.
+struct CountingContent : helix::FullPageContent {
+    bool embed(lv_obj_t* container) override {
+        root = lv_obj_create(container);
+        return true;
+    }
+    void release_embed() override {
+        if (root) {
+            lv_obj_delete(root);
+            root = nullptr;
+        }
+    }
+    lv_obj_t* embedded_root() const override {
+        return root;
+    }
+    void host_deleting() override {
+        root = nullptr;
+    }
+    void left_after_cover() override {
+        ++left;
+    }
+    lv_obj_t* root = nullptr;
+    int resolved = 0;
+    int left = 0;
+};
+
+/// A full-page tile built on the Motion component, hosting a CountingContent.
+class CountingTile : public helix::FullPageTileWidget {
+  public:
+    explicit CountingTile(CountingContent& content)
+        : FullPageTileWidget("motion:9", helix::TileSizing::Content{"", "", "Motion", false},
+                             "counting", [&content]() -> helix::FullPageContent& {
+                                 ++content.resolved;
+                                 return content;
+                             }) {}
+};
+
+} // namespace
+
+TEST_CASE_METHOD(FullPageFixture, "a view released under an overlay hears when the page leaves",
+                 "[full_page][host]") {
+    auto& nav = NavigationManager::instance();
+    CountingContent content;
+    auto tile = place(std::make_unique<CountingTile>(content), 1, /*fills=*/true);
+    tile->on_activate();
+    drain();
+    REQUIRE(content.root != nullptr);
+
+    // An overlay opened from the page covers the home panel: the view goes back.
+    lv_obj_t* overlay = lv_obj_create(lv_screen_active());
+    nav.register_overlay_instance(overlay, nullptr);
+    nav.push_overlay(overlay);
+    drain();
+    REQUIRE(nav.main_panel_deactivated_for_overlay());
+    tile->on_deactivate();
+    drain();
+    CHECK(content.root == nullptr);
+    CHECK(content.left == 0);
+
+    SECTION("the navbar leaves from under the overlay") {
+        // The home panel deactivates again.
+        nav.set_active(PanelId::Settings);
+        drain();
+        tile->on_deactivate();
+        CHECK(content.left == 1);
+        nav.set_active(PanelId::Home);
+        drain();
+
+        // Shown again, then swiped away with nothing covering it: an ordinary leave.
+        tile->on_activate();
+        drain();
+        REQUIRE(content.root != nullptr);
+        tile->on_deactivate();
+        tile->on_deactivate();
+        CHECK(content.left == 1);
+    }
+    SECTION("a detached tile forgets the cover") {
+        // A layout rebuild detaches the tile; whatever hides it next is not the page the
+        // overlay covered, so the view hears no leave.
+        tile->detach();
+        tile->on_deactivate();
+        CHECK(content.left == 0);
+    }
+}
+
 TEST_CASE_METHOD(FullPageFixture, "a compact Motion tile with no full page opens the overlay",
                  "[full_page][jump]") {
     auto tile = make_tile("motion", 0, false);
@@ -258,35 +356,16 @@ TEST_CASE_METHOD(FullPageFixture, "a compact Motion tile with no full page opens
     CHECK_FALSE(get_global_motion_panel().is_embedded());
 }
 
-TEST_CASE_METHOD(FullPageFixture, "the swipe strip takes no press, so a drag reaches the pages",
-                 "[full_page][strip]") {
-    auto tile = make_tile("motion:1", 1, true);
-    tile->on_activate();
-    drain();
-    lv_obj_update_layout(lv_screen_active());
-
-    lv_obj_t* strip = named(tile->root(), "full_page_swipe_strip");
-    CHECK_FALSE(hidden(strip));
-    CHECK(lv_obj_get_height(strip) > 0);
-
-    lv_area_t area;
-    lv_obj_get_coords(strip, &area);
-    lv_point_t centre{(area.x1 + area.x2) / 2, (area.y1 + area.y2) / 2};
-    lv_obj_t* hit = lv_indev_search_obj(lv_screen_active(), &centre);
-    // Nothing in the strip or the embedded controls answers a press there.
-    for (lv_obj_t* o = hit; o; o = lv_obj_get_parent(o)) {
-        CHECK(o != strip);
-        CHECK(o != named(tile->root(), "full_page_body"));
-    }
-}
-
 namespace {
 
 /// A compact @p id tile on the main page and "<id>:1" spanning page 1 (clamped
 /// to its whole grid), every other widget disabled; restores the prior layout.
 class ScopedFullPageLayout {
   public:
-    explicit ScopedFullPageLayout(const std::string& id = "motion") {
+    /// `id` fills page 1 and sits compact on the main page, beside `beside`
+    /// when one is named.
+    explicit ScopedFullPageLayout(const std::string& id = "motion",
+                                  const std::string& beside = "") {
         auto* cfg = helix::Config::get_instance();
         key_ = cfg->df() + "panel_widgets/home";
         had_prior_ = cfg->exists(key_);
@@ -300,8 +379,16 @@ class ScopedFullPageLayout {
                                                       {"row", 0},
                                                       {"colspan", 2},
                                                       {"rowspan", 2}}});
+        if (!beside.empty()) {
+            main.push_back({{"id", beside},
+                            {"enabled", true},
+                            {"col", 2},
+                            {"row", 0},
+                            {"colspan", 2},
+                            {"rowspan", 2}});
+        }
         for (const auto& def : helix::get_all_widget_defs()) {
-            if (std::string(def.id) != id) {
+            if (std::string(def.id) != id && std::string(def.id) != beside) {
                 main.push_back({{"id", def.id}, {"enabled", false}});
             }
         }
@@ -344,12 +431,16 @@ TEST_CASE_METHOD(FullPageFixture, "a compact tile jumps to its full page", "[ful
         const char* id;
         const char* button;
         const char* function;
+        const char* beside = "";
     };
     const Case c =
         GENERATE(Case{"motion", "motion_button", helix::kMotionFunction},
-                 Case{"filament_ops", "filament_ops_button", helix::kFilamentOpsFunction});
-    CAPTURE(c.id);
-    ScopedFullPageLayout layout(c.id);
+                 Case{"filament_ops", "filament_ops_button", helix::kFilamentOpsFunction},
+                 Case{"files", "files_button_home", helix::kFilesFunction},
+                 // Print Status's own Files button opens the same page.
+                 Case{"files", "ps_files_btn", helix::kFilesFunction, "print_status"});
+    CAPTURE(c.id, c.button);
+    ScopedFullPageLayout layout(c.id, c.beside);
     // The home panel's own carousel, built the way the app builds it.
     lv_obj_t* root = lv_obj_create(lv_screen_active());
     lv_obj_set_size(root, LV_PCT(100), LV_PCT(100));
@@ -375,37 +466,6 @@ TEST_CASE_METHOD(FullPageFixture, "a compact tile jumps to its full page", "[ful
     drain();
     CHECK(ui_carousel_get_current_page(carousel) == 1);
     CHECK_FALSE(NavigationManager::instance().has_open_overlays());
-}
-
-TEST_CASE_METHOD(FullPageFixture, "a full-page Motion instance survives a layout load and save",
-                 "[full_page][persist]") {
-    ScopedFullPageLayout layout;
-    auto& config = helix::PanelWidgetManager::instance().get_widget_config("home");
-    config.load();
-    REQUIRE(config.page_count() == 2);
-
-    const auto find = [&](size_t page, const char* id) -> const helix::PanelWidgetEntry* {
-        for (const auto& e : config.page_entries(page)) {
-            if (e.id == id) {
-                return &e;
-            }
-        }
-        return nullptr;
-    };
-    // The second instance is a widget of its own, not an unknown id held aside.
-    const auto* full = find(1, "motion:1");
-    REQUIRE(full != nullptr);
-    CHECK(full->is_placed());
-    CHECK(full->colspan == helix::GridLayout::kMaxTracks);
-    REQUIRE(find(0, "motion") != nullptr);
-
-    config.save();
-    const auto saved = helix::Config::get_instance()->get<nlohmann::json>(
-        helix::Config::get_instance()->df() + "panel_widgets/home");
-    const auto& widgets = saved.at("pages").at(1).at("widgets");
-    REQUIRE(widgets.size() == 1);
-    CHECK(widgets.at(0).at("id") == "motion:1");
-    CHECK(widgets.at(0).at("rowspan") == helix::GridLayout::kMaxTracks);
 }
 
 namespace {

@@ -103,11 +103,31 @@ class CameraView {
         return target_fps_;
     }
 
+    /// "Live" for a stream, "Snapshots, ..." with the pace for polled stills;
+    /// the stream's real mode, a fallback included. Empty without a stream.
+    std::string feed_label() const;
+
+    /// The label for a feed that is @p polling snapshots @p interval_ms apart.
+    static std::string feed_label(bool polling, int interval_ms);
+
+    /// A dashboard tile of another printer says whether it has proven that
+    /// printer idle; only then may its snapshots poll fast. No-op without a stream.
+    void set_tile_idle(bool idle);
+
     /// Cap this view's frames at @p fps; 0 pauses it. The stream decodes at
     /// the fastest rate its views want. No-op without a stream.
     void set_max_fps(int fps);
 
-    /// Re-apply rotation/flip from @p transform_config to this view's frames.
+    /// Whether @p source, a webcam name or "" for the automatic pick, no longer
+    /// resolves to the feed this view shows.
+    bool feed_changed(const std::string& source) const;
+
+    /// Hand the last picture to the frame callback again, for an owner whose image is
+    /// new. Nothing without a stream or a picture.
+    void redraw();
+
+    /// Re-apply rotation/flip from @p transform_config to this view's frames. The
+    /// picture on screen turns at once; nothing is fetched for it.
     void apply_transform(const nlohmann::json& transform_config);
 
     /// The token the running stream's callbacks are guarded by. stop()

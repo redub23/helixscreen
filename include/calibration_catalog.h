@@ -40,6 +40,7 @@ enum class StepKind : uint8_t {
     FirstLayerCoach,       ///< Z offset tuned by eye and touch on a test print
     VibrationCheck,        ///< the print speeds that shake the printer
     TipForming,            ///< the filament system's tip forming, tuned by eye
+    RotationDistance,      ///< filament fed per extruder turn, measured with a caliper
 };
 
 /// How much a step matters on this printer. Order is significance: Required first.
@@ -111,6 +112,8 @@ struct CatalogInputs {
     bool supports_ripple_check = false;
     /// The filament system forms tips on unloads that the screen can tune.
     bool has_tip_forming_tuning = false;
+    /// The active extruder's rotation_distance is in the config, to be measured and saved.
+    bool has_extruder_drive = false;
     /// The firmware applies each head's own Z offset at pickup. Hides the Z
     /// offset step only with the firmware_managed strategy, whose result is an
     /// absolute SET_GCODE_OFFSET (PrinterProfileState::z_offset_cal_refused()).
@@ -139,7 +142,7 @@ struct CatalogInputs {
 /// How many firmware routines calibration_routines.h knows.
 inline constexpr size_t kRoutineCount = 5;
 /// How many steps the catalog knows: the firmware routines, then its own.
-inline constexpr size_t kStepCount = kRoutineCount + 13;
+inline constexpr size_t kStepCount = kRoutineCount + 14;
 /// Every step id the catalog knows, in run order, whatever the printer has.
 [[nodiscard]] const std::array<const char*, kStepCount>& all_step_ids();
 /// The untranslated English name of the step @p id, or nullptr for an unknown id.
@@ -149,6 +152,15 @@ inline constexpr size_t kStepCount = kRoutineCount + 13;
 /// heater it tunes already has tuning in the config, whatever the database
 /// tier; its bed is Required while the bed has none.
 [[nodiscard]] std::vector<StepInfo> applicable_steps(const CatalogInputs& in);
+
+/// How the hub opens pressure advance: the one tile.
+enum class PaEntry : uint8_t {
+    None,        ///< no tile
+    Measured,    ///< the measured run's panel, which offers the printed test as a secondary button
+    PrintedTest, ///< the printed test directly: the printer cannot measure
+};
+/// The measured run when @p steps has it, else the printed test, else none.
+[[nodiscard]] PaEntry pressure_advance_entry(const std::vector<StepInfo>& steps);
 
 /// The prerequisites of every step in @p steps.
 [[nodiscard]] PrereqSet prerequisites_for(const std::vector<StepInfo>& steps);

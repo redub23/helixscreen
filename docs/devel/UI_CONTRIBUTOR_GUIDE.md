@@ -567,7 +567,7 @@ it, and with animations off nothing moves at all. Each drop rasterizes itself in
 ARGB8888 buffer it owns (re-rendered only when size, reading, phase or palette changes) and
 draws that as one image, so a frame costs one blit per drop. The pure geometry and the
 rasterizer live in `include/humidity_drop_geometry.h` (no LVGL; tested in
-`tests/unit/test_humidity_drop.cpp`, tag `[humidity_drop]`), the widget in
+`tests/unit/test_environment_sensors.cpp`, tag `[humidity_drop]`), the widget in
 `src/ui/filament/ui_humidity_drop.cpp`.
 
 ### spinner
@@ -764,7 +764,7 @@ rule itself is the pure `lv_xml_grid_fit_columns()`; code that has to size
 something per cell (a gradient buffer) asks `lv_xml_responsive_grid_get_fit(grid)`
 after `lv_obj_update_layout()` instead of repeating it. The rule is tested in
 helix-xml's suite (`tests/cases/test_responsive_grid.c`); where children land
-on this app's display config, in `tests/unit/test_responsive_grid.cpp`.
+on this app's display config, in `tests/unit/test_ui_layout_helpers.cpp`.
 
 Users: `macro_param_modal.xml` (fields; the card widens once there are two),
 `timelapse_videos_overlay.xml` (video cards, 140-230px), `belt_names_modal.xml`
@@ -901,6 +901,11 @@ row's widgets around; [LVGL9_XML_GUIDE.md](LVGL9_XML_GUIDE.md#rows-that-report-t
 has the C++ side.
 
 ### Dialogs: `dialog_frame`
+
+First check that it is a dialog at all: only a confirmation or a one-word answer is.
+Settings, lists and forms are slide-in panels on every screen size, and a lint rule refuses
+a new dialog that breaks this. The rule:
+[MODAL_SYSTEM.md § Dialog or panel](MODAL_SYSTEM.md#dialog-or-panel).
 
 Every titled dialog extends `dialog_frame` (`ui_xml/components/dialog_frame.xml`). The
 frame draws the card, the header (icon, title, optional close X), a body that scrolls past

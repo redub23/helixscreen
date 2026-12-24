@@ -78,6 +78,11 @@
 # than compiling their glyph data — see that file's header for the full symbol set.
 lib/monocypher/monocypher.c
 lib/monocypher/monocypher-ed25519.c
+lib/mldsa-native/mldsa/mldsa_native.c
+lib/slhdsa-c/slh_dsa.c
+lib/slhdsa-c/slh_shake.c
+lib/slhdsa-c/sha3_api.c
+lib/slhdsa-c/sha3_f1600.c
 src/abort/abort_manager.cpp
 src/application/asset_manager.cpp
 src/core/data_root_resolver.cpp
@@ -201,6 +206,7 @@ src/printer/qidi_fault_codes.cpp
 src/printer/qidi_status_parse.cpp
 src/printer/ams_backend_snapmaker.cpp
 src/printer/ams_backend_snapmaker_auto_load.cpp
+src/printer/ams_backend_snapmaker_spool_link.cpp
 src/printer/ams_backend_toolchanger.cpp
 src/printer/toolchanger_fw_load.cpp
 src/printer/ams_endless_spool.cpp
@@ -227,6 +233,7 @@ src/printer/reactor_clock.cpp
 src/printer/batch_feed_reconcile.cpp
 src/printer/cfs_daemon_sync.cpp
 src/printer/cfs_status_parse.cpp
+src/printer/lane_pressure_advance.cpp
 src/printer/lane_resolver.cpp
 src/printer/lane_apply.cpp
 src/printer/lane_source_store.cpp
@@ -310,6 +317,7 @@ src/printer/printer_motion_state.cpp
 src/printer/printer_network_state.cpp
 src/printer/printer_plugin_status_state.cpp
 src/printer/file_analysis.cpp
+src/printer/build_plate.cpp
 src/printer/fit_check.cpp
 src/printer/helix_plugin_features.cpp
 src/printer/vendor_state_push.cpp
@@ -375,6 +383,7 @@ src/printer/stepper_resonance_calibration.cpp
 src/printer/chamber_air_modes.cpp
 src/printer/chamber_air_state.cpp
 src/printer/pa_calibration.cpp
+src/printer/pa_source.cpp
 src/calibration/flashforge_pa_sweep.cpp
 src/calibration/flashforge_pa_sweep_run.cpp
 src/printer/pa_tuning.cpp
@@ -492,6 +501,7 @@ src/ui/calibration/bed_mesh_profile_name.cpp
 src/ui/home/callout_presenter.cpp
 src/ui/home/plate_glow.cpp
 src/ui/components/ui_plate_glow.cpp
+src/ui/home/camera_settings_overlay.cpp
 src/ui/home/camera_view.cpp
 src/ui/print/card_thumbnail_plan.cpp
 src/ui/controls/chamber_assignment_options.cpp
@@ -514,6 +524,7 @@ src/ui/filament/cold_pull_flow.cpp
 src/ui/filament/cold_pull_runner.cpp
 src/ui/filament/ui_cold_pull_overlay.cpp
 src/ui/filament/ui_cold_pull_tip_sketch.cpp
+src/ui/components/illustration_kit.cpp
 src/ui/home/grid_layout.cpp
 src/ui/components/helix_sparkline.cpp
 src/ui/print/job_queue_state.cpp
@@ -530,9 +541,10 @@ src/core/temp_unit_subject.cpp
 src/settings/locale_formats.cpp
 src/klipper/printer_discovery_list.cpp
 src/ui/modals/buffer_status_modal.cpp
-src/ui/modals/camera_config_modal.cpp
-src/ui/modals/clog_detection_config_modal.cpp
-src/ui/modals/favorite_macro_config_modal.cpp
+src/ui/home/clog_detection_overlay.cpp
+src/ui/home/favorite_macro_overlay.cpp
+src/ui/home/temp_graph_settings_overlay.cpp
+src/ui/home/tile_preview.cpp
 src/ui/modals/ui_hidden_network_modal.cpp
 src/ui/modals/macro_param_modal.cpp
 src/ui/modals/ui_preflight_check_modal.cpp
@@ -542,6 +554,7 @@ src/ui/modals/ui_runout_other_head_modal.cpp
 src/core/observer_factory.cpp
 src/core/operation_timeout_guard.cpp
 src/ui/overlay_base.cpp
+src/ui/overlay_retention.cpp
 src/ui/home/page_scroll_auto_inject.cpp
 src/ui/home/page_scroll_controller.cpp
 src/ui/home/panel_widget.cpp
@@ -567,6 +580,7 @@ src/ui/panel_widgets/fan_stack_widget.cpp
 src/ui/panel_widgets/fan_widget.cpp
 src/ui/panel_widgets/filament_ops_widget.cpp
 src/ui/panel_widgets/full_page_host.cpp
+src/ui/panel_widgets/full_page_tile_widget.cpp
 src/ui/panel_widgets/exclude_map_widget.cpp
 src/ui/panel_widgets/filament_buffer_widget.cpp
 src/ui/panel_widgets/filament_sensor_widget.cpp
@@ -620,6 +634,7 @@ src/printer/save_config_live.cpp
 # settings_apply: the one way a screen changes a Klipper setting (save, live command or RESTART).
 src/printer/setting_apply.cpp
 src/printer/setting_rules.cpp
+src/calibration/rotation_distance.cpp
 src/ui/screen_secrets.cpp
 src/ui/effects/scroll_blit.cpp
 src/ui/settings/setting_group.cpp
@@ -654,6 +669,7 @@ src/ui/filament/ui_ams_context_menu.cpp
 src/ui/filament/ui_ams_current_tool.cpp
 src/ui/filament/ui_ams_device_operations_overlay.cpp
 src/ui/filament/ui_ams_device_section_detail_overlay.cpp
+src/ui/filament/ui_device_action_row.cpp
 src/ui/filament/ui_cfs_chute_calibration_overlay.cpp
 src/ui/filament/ui_cfs_device_flows.cpp
 src/ui/filament/ui_indx_device_flows.cpp
@@ -668,6 +684,7 @@ src/ui/filament/ui_ams_environment_overlay.cpp
 src/ui/filament/ui_ams_dryer_entry.cpp
 src/ui/filament/ui_ams_zone_overview_overlay.cpp
 src/ui/printers/ui_printer_events_overlay.cpp
+src/ui/filament/ui_ams_lane_feed_overlay.cpp
 src/ui/filament/ui_ams_lane_pull_out_modal.cpp
 src/ui/filament/ui_ams_lane_bar.cpp
 src/ui/filament/ui_ams_lane_spool.cpp
@@ -723,6 +740,7 @@ src/ui/debug/ui_debug_bundle_modal.cpp
 src/ui/filament/ui_guided_load_modal.cpp
 src/ui/components/ui_dialog.cpp
 src/ui/effects/ui_effects.cpp
+src/ui/ui_config_restart_offer.cpp
 src/ui/ui_emergency_stop.cpp
 src/ui/print/ui_exclude_mode_controller.cpp
 src/ui/print/ui_exclude_object_badges.cpp
@@ -786,6 +804,7 @@ src/ui/ui_nav_panel_registry.cpp
 src/ui/ui_nav_switch_trace.cpp
 src/ui/ui_nav_transitions.cpp
 src/ui/ui_overlay_open_trace.cpp
+src/ui/ui_work_counter.cpp
 src/ui/printers/ui_nav_printer_badge.cpp
 src/ui/components/ui_navbar_button.cpp
 src/ui/notify/ui_notification.cpp
@@ -1161,7 +1180,6 @@ src/calibration/calibration_config_results.cpp
 # MOCK: src/printer/ams_backend_mock_identity.cpp
 src/core/host_identity.cpp
 src/application/env_refusal_notice.cpp
-src/platform/u1_stock_screen.cpp
 src/layout/home_layout_share.cpp
 src/ui/controls/opa_pulse.cpp
 src/rendering/toolhead_art_gen.cpp

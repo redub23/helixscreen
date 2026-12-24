@@ -8,6 +8,7 @@
 #include "chamber_heater_backend.h" // chamber::match, chamber::keyword_confidence
 #include "core/text_io.h"
 #include "display_numbering.h" // helix::ui::tool_label
+#include "gcode_help.h"
 #include "json_utils.h"
 #include "klipper_extruder_naming.h" // is_extruder_name
 #include "lane_status_parse.h"       // lane_status::kObject
@@ -876,6 +877,20 @@ void PrinterDiscovery::register_detected_ams_systems() {
     }
 }
 
+void PrinterDiscovery::parse_gcode_help(const nlohmann::json& response) {
+    for (const auto& command : macro_patterns::clean_nozzle_commands()) {
+        const auto listed = gcode_help_lists(response, command.c_str());
+        if (!listed) {
+            return;
+        }
+        nozzle_clean_command_ = *listed ? command : std::string();
+        if (*listed) {
+            spdlog::debug("[PrinterDiscovery] Nozzle clean command: {}", command);
+            return;
+        }
+    }
+}
+
 void PrinterDiscovery::parse_config_keys(const nlohmann::json& config) {
     if (!config.is_object()) {
         return;
@@ -915,6 +930,18 @@ void PrinterDiscovery::parse_config_keys(const nlohmann::json& config) {
     }
 
     has_accelerometer_ = !sections_of({hw::ObjectKind::Accelerometer}).empty();
+
+    helix_clean_nozzle_cleans_ = true;
+    if (const auto* clean = json_util::find_object(config, "gcode_macro HELIX_CLEAN_NOZZLE");
+        clean && json_util::safe_string(*clean, "gcode", "").find("brush_x") != std::string::npos) {
+        // The pack's gcode wipes only with both coordinates set; -1 is its "no
+        // brush". A user's own gcode that never reads them cleans its own way.
+        const auto placed = [clean](const char* key) {
+            return text_io::parse_leading<float>(json_util::safe_string(*clean, key, "-1"))
+                       .value_or(-1.0f) >= 0.0f;
+        };
+        helix_clean_nozzle_cleans_ = placed("variable_brush_x") && placed("variable_brush_y");
+    }
 
     if (config.contains("spoollink")) {
         has_spoollink_ = true;
@@ -1109,6 +1136,7 @@ void PrinterDiscovery::clear() {
     objects_.clear();
     sections_.clear();
     has_respond_.reset();
+    extruder_drives_.clear();
 
     // Hardware lists
     heaters_.clear();
@@ -1147,6 +1175,8 @@ void PrinterDiscovery::clear() {
     screws_tilt_builtin_.clear();
     helix_macros_.clear();
     nozzle_clean_macro_.clear();
+    nozzle_clean_command_.reset();
+    helix_clean_nozzle_cleans_.reset();
     purge_line_macro_.clear();
     heat_soak_macro_.clear();
 
@@ -1358,6 +1388,17 @@ void PrinterDiscovery::parse_stepper_geometry(const nlohmann::json& settings) {
                         helix::json_util::find_object(settings, "stepper_y1") != nullptr;
 }
 
+void PrinterDiscovery::parse_extruder_drives(const nlohmann::json& settings) {
+    extruder_drives_ = rotation_distance::drives_from(settings);
+}
+
+const rotation_distance::Drive*
+PrinterDiscovery::extruder_drive(const std::string& extruder) const {
+    const auto it = std::find_if(extruder_drives_.begin(), extruder_drives_.end(),
+                                 [&](const auto& d) { return d.section == extruder; });
+    return it == extruder_drives_.end() ? nullptr : &*it;
+}
+
 void PrinterDiscovery::parse_leveling_probe_points(const nlohmann::json& settings) {
     leveling_probe_points_.clear();
     auto read = [&](const char* section, PrintStartPhase phase) {
@@ -1395,13 +1436,23 @@ void PrinterDiscovery::order_tools_by_number(const nlohmann::json& toolchanger_s
 
     // klipper-toolchanger names each tool by its config section, "tool Left".
     static constexpr std::string_view kSectionPrefix = "tool ";
+    // HelixScreen parks a tool at a number this high during a swap.
+    static constexpr int kFirstSpareNumber = 1000;
     // tool_numbers[i] is the number of tool_names[i] (klipper/extras/toolchanger.py).
     const auto* numbers = json_util::find_array(toolchanger_status, "tool_numbers");
     const bool has_numbers = numbers != nullptr && numbers->size() == listed->size();
 
-    std::vector<std::string> ordered;
-    std::vector<int> ordered_numbers;
-    ordered.reserve(tool_names_.size());
+    // A tool's slot is its own number: the configured tool_number, which an
+    // ASSIGN_TOOL at runtime never changes. The listing's numbers are the
+    // assigned ones, so a remapped changer lists its heads out of slot order.
+    // A tool with no configured number falls back to its assigned one, unless
+    // that is a spare (>= kFirstSpareNumber, parked there during a swap).
+    struct Listed {
+        std::string name;
+        int assigned;
+        int slot_key; // -1: no usable own number
+    };
+    std::vector<Listed> listed_tools;
     for (size_t i = 0; i < listed->size(); ++i) {
         const auto& entry = (*listed)[i];
         if (!entry.is_string()) {
@@ -1413,14 +1464,38 @@ void PrinterDiscovery::order_tools_by_number(const nlohmann::json& toolchanger_s
         }
         const bool discovered =
             std::find(tool_names_.begin(), tool_names_.end(), name) != tool_names_.end();
-        if (discovered && std::find(ordered.begin(), ordered.end(), name) == ordered.end()) {
-            ordered.push_back(std::move(name));
-            int number = -1;
-            if (has_numbers && (*numbers)[i].is_number_integer()) {
-                number = (*numbers)[i].get<int>();
-            }
-            ordered_numbers.push_back(number);
+        const bool seen = std::any_of(listed_tools.begin(), listed_tools.end(),
+                                      [&](const Listed& l) { return l.name == name; });
+        if (!discovered || seen) {
+            continue;
         }
+        int assigned = -1;
+        if (has_numbers && (*numbers)[i].is_number_integer()) {
+            assigned = (*numbers)[i].get<int>();
+        }
+        int slot_key = -1;
+        if (const auto own = configured_tool_numbers_.find(helix::text_io::to_lower(name));
+            own != configured_tool_numbers_.end()) {
+            slot_key = own->second;
+        } else if (assigned >= 0 && assigned < kFirstSpareNumber) {
+            slot_key = assigned;
+        }
+        listed_tools.push_back({std::move(name), assigned, slot_key});
+    }
+    std::stable_sort(listed_tools.begin(), listed_tools.end(),
+                     [](const Listed& a, const Listed& b) {
+                         if ((a.slot_key < 0) != (b.slot_key < 0)) {
+                             return b.slot_key < 0;
+                         }
+                         return a.slot_key < b.slot_key;
+                     });
+
+    std::vector<std::string> ordered;
+    std::vector<int> ordered_numbers;
+    ordered.reserve(tool_names_.size());
+    for (auto& l : listed_tools) {
+        ordered.push_back(std::move(l.name));
+        ordered_numbers.push_back(l.assigned);
     }
     for (const auto& name : tool_names_) {
         if (std::find(ordered.begin(), ordered.end(), name) == ordered.end()) {

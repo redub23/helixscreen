@@ -89,7 +89,9 @@ class AmsContextMenu : public ContextMenu {
         MOUNT,            ///< Mount the tool this slot feeds
         PARK,             ///< Put the mounted tool back in its dock
         CLEAR_FAULT,      ///< Clear a fault the firmware still latches on this slot
-        MARK_AVAILABLE    ///< Tell the firmware a gate it marked empty has filament
+        MARK_AVAILABLE,   ///< Tell the firmware a gate it marked empty has filament
+        CALIBRATE_PA,     ///< Measure pressure advance for the filament at the nozzle
+        FEED_FILAMENT     ///< Jog an empty lane whose unit has no prep sensor, to its load sensor
     };
 
     using ActionCallback = std::function<void(MenuAction action, int slot_index)>;
@@ -163,6 +165,12 @@ class AmsContextMenu : public ContextMenu {
     // spool. An empty lane's stale metadata is cosmetic.
     static bool should_show_clear_spool(const SlotInfo& slot);
 
+    // Pure: whether "Calibrate PA" is offered for this slot. The printer measures
+    // the filament at the nozzle, so only the slot feeding it qualifies, and
+    // only while nothing else holds the machine.
+    static bool decide_offers_pa_calibration(bool printer_measures_pa, bool filament_at_nozzle,
+                                             bool print_blocks_op, bool system_busy);
+
   protected:
     const char* xml_component_name() const override {
         return "ams_context_menu";
@@ -229,6 +237,10 @@ class AmsContextMenu : public ContextMenu {
     /// clear must wait (clear_spool_blocked_by_print()). The reason rides the
     /// hint pair below, same shape as the unload hint.
     static helix::Subject slot_can_clear_subject_;
+    /// "Tools: T2, T0, T20" under the header of a lane that carries several tools.
+    static helix::Subject slot_tools_subject_;
+    static helix::Subject slot_tools_visible_subject_;
+    static char slot_tools_buf_[128];
     static helix::Subject slot_clear_hint_subject_;
     static helix::Subject slot_clear_hint_visible_subject_;
     static char slot_clear_hint_buf_[192];
@@ -236,6 +248,8 @@ class AmsContextMenu : public ContextMenu {
     /// disabled (busy, filament loaded, or a print blocks filament ops),
     /// 2 = enabled.
     static helix::Subject slot_preload_subject_;
+    // Feed Filament row (AmsLaneFeedOverlay::menu_row()): 0 hidden, 1 disabled, 2 enabled.
+    static helix::Subject slot_feed_subject_;
     // Why this head's Load is unavailable, from decide_slot_actions().
     static helix::Subject slot_load_hint_subject_;
     static helix::Subject slot_load_hint_visible_subject_;
@@ -244,6 +258,8 @@ class AmsContextMenu : public ContextMenu {
     // 1 disabled, 2 enabled.
     static helix::Subject slot_mount_subject_;
     static helix::Subject slot_park_subject_;
+    // 1 when Calibrate PA is offered for the slot.
+    static helix::Subject slot_pa_cal_subject_;
     // Clear error for a fault that outlived its dialog
     // (ILaneFaults::has_clearable_fault()): 0 hidden, 1 disabled, 2 enabled.
     static helix::Subject slot_clear_error_subject_;
@@ -305,8 +321,10 @@ class AmsContextMenu : public ContextMenu {
     void handle_gate_check();
     void handle_load_measured();
     void handle_preload();
+    void handle_feed_filament();
     void handle_mount();
     void handle_park();
+    void handle_calibrate_pa();
     void handle_edit();
     void handle_clear_spool();
     void handle_clear_fault();
@@ -454,8 +472,10 @@ class AmsContextMenu : public ContextMenu {
     static void on_gate_check_cb(lv_event_t* e);
     static void on_load_measured_cb(lv_event_t* e);
     static void on_preload_cb(lv_event_t* e);
+    static void on_feed_filament_cb(lv_event_t* e);
     static void on_mount_cb(lv_event_t* e);
     static void on_park_cb(lv_event_t* e);
+    static void on_pa_cal_cb(lv_event_t* e);
     static void on_edit_cb(lv_event_t* e);
     static void on_clear_spool_cb(lv_event_t* e);
     static void on_clear_fault_cb(lv_event_t* e);

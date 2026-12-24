@@ -769,8 +769,8 @@ void SpoolWizardOverlay::on_creation_success(const SpoolInfo& spool) {
         completion_callback_();
     }
 
-    // Close the wizard overlay
-    helix::nav::go_back();
+    // The answer can land while another panel covers the wizard: close this one.
+    close();
 }
 
 void SpoolWizardOverlay::on_creation_error(const std::string& message, int rollback_vendor_id,
@@ -1614,7 +1614,6 @@ void SpoolWizardOverlay::confirm_create_filament() {
         lv_subject_set_string(&summary_filament_subject_, summary_filament_buf_);
     }
 
-    // Repopulate the list and highlight the new entry
     populate_filament_list();
 
     // Find the new filament's index and set checked state

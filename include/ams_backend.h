@@ -83,6 +83,7 @@ struct BackendTraits {
     bool hub_on_toolhead = false;
     bool has_per_slot_loaded_authority = false;
     bool filament_ops_self_home = false;
+    bool filament_ops_mount_head = false;
     bool supports_reset = true;
     bool reset_moves_filament = false;
     bool supports_recover_with_state = false;
@@ -119,6 +120,7 @@ struct BackendTraits {
     bool remap_swaps_lanes = false;
     bool heads_share_heater = false;
     bool carriage_can_be_empty = false;
+    bool heads_are_fixed = false;
     bool firmware_owns_lane_identity = false;
     bool select_slot_moves_toolhead = false;
     bool clears_override_without_slot = false;
@@ -727,6 +729,24 @@ class AmsBackend : public AmsCapabilityHost {
     }
 
     /**
+     * @brief True when every tool is a head that never leaves the machine (IDEX,
+     *        several hot ends on one carriage): a tool change only makes another
+     *        head active.
+     *
+     * One head is always active, so carriage_can_be_empty() is false there, and
+     * no surface offers to pick a tool up or park one. An operation aimed at
+     * another head still changes to it first.
+     *
+     * The active head says nothing about filament, though the backend's
+     * is_filament_loaded() follows it so that its spool is the active one, and
+     * nothing about the other head being idle: IDEX copy and mirror modes print
+     * with both.
+     */
+    [[nodiscard]] bool heads_are_fixed() const {
+        return traits().heads_are_fixed;
+    }
+
+    /**
      * @brief True when Load is a firmware feed that cannot tell an inserted strand
      *        from a fed one.
      *
@@ -1092,6 +1112,34 @@ class AmsBackend : public AmsCapabilityHost {
      */
     [[nodiscard]] bool filament_ops_self_home() const {
         return traits().filament_ops_self_home;
+    }
+
+    /**
+     * @brief Does this backend's load or unload mount a docked head by itself?
+     *
+     * A load or unload of a docked head fetches that head first (the
+     * WonderMaker ZR with its head-mounting LOAD_FILAMENT / UNLOAD_FILAMENT), so
+     * on a PAUSED print the op hides a tool change and is refused like a
+     * self-homing one (paused_refuses_filament_ops()). Nothing homes, so a plain
+     * tool change is not refused: it answers to filament_ops_self_home() alone
+     * and gets the paused-swap confirmation.
+     *
+     * Default: false.
+     */
+    [[nodiscard]] bool filament_ops_mount_head() const {
+        return traits().filament_ops_mount_head;
+    }
+
+    /**
+     * @brief Does a PAUSED print refuse this backend's toolhead-motion filament ops?
+     *
+     * filament_ops_self_home() or filament_ops_mount_head(). Load, unload, purge
+     * and the other toolhead-motion ops read this. A tool change reads
+     * filament_ops_self_home() alone (tool_change_print_refusal(),
+     * AmsSubscriptionBackend::refuse_tool_change_if_printing()).
+     */
+    [[nodiscard]] bool paused_refuses_filament_ops() const {
+        return filament_ops_self_home() || filament_ops_mount_head();
     }
 
     /**
@@ -1553,7 +1601,7 @@ class AmsBackend : public AmsCapabilityHost {
      *
      * A runtime answer, unlike supports_reset(): one backend can drive machines
      * where the command exists and machines where it does not. The device
-     * operations overlay's Home button follows it.
+     * operations overlay's Home button and the sidebar's Reset button follow it.
      */
     [[nodiscard]] virtual bool reset_available() const {
         return true;
@@ -3077,6 +3125,35 @@ class AmsBackend : public AmsCapabilityHost {
     }
 
     /**
+     * @brief The UI started a load or unload it sends after its preheat
+     *
+     * Called before the preheat when holds_optimistic_action() is true. A fault
+     * the backend latched before now is what the user is retrying past, so it
+     * must neither end the held action nor raise again while the nozzle heats.
+     * Default: nothing.
+     */
+    virtual void note_operation_pending() {}
+
+    /**
+     * @brief The operation note_operation_pending() announced will not run
+     *
+     * Its preheat was canceled or failed, or the backend refused it. A fault
+     * set aside for it stands again. Default: nothing.
+     */
+    virtual void note_operation_abandoned() {}
+
+    /**
+     * @brief Whether the last operation's failure reached the user from the firmware
+     *
+     * True from a failure the firmware raised as its own coded fault, which
+     * GcodeErrorRouter shows decoded, until the next operation starts. A
+     * fallback error dialog for it would say less, a second time. Default: false.
+     */
+    [[nodiscard]] virtual bool failure_reported_by_firmware() const {
+        return false;
+    }
+
+    /**
      * @brief Whether an unload here is always a whole operation, never the
      *        first half of a swap
      *
@@ -3189,6 +3266,7 @@ class AmsBackend : public AmsCapabilityHost {
      * Load/Unload/Purge to a secondary row, because Resume alone recovers a runout.
      * Backends without this (basic runout sensors, most MMUs) need a manual Load
      * before resume, so they keep Load prominent. Default false (conservative).
+     * Speaks for the whole backend; IRunoutReload answers for one head.
      */
     [[nodiscard]] bool recovers_filament_on_resume() const {
         return traits().recovers_filament_on_resume;

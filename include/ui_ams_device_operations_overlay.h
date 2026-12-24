@@ -78,9 +78,6 @@ bool open_device_section(const std::string& section_id, const std::string& focus
  */
 class AmsDeviceOperationsOverlay : public OverlayBase {
   public:
-    /**
-     * @brief Destructor
-     */
     ~AmsDeviceOperationsOverlay() override;
 
     //
@@ -148,8 +145,11 @@ class AmsDeviceOperationsOverlay : public OverlayBase {
     /// matching BypassWidget::detach() and AmsOperationSidebar::cleanup(): the
     /// controller's self-observer must not fire an enable nobody is waiting on.
     void on_ui_destroyed() override;
+    /// Every close, kept tree or not: the same abort.
+    void on_dismissed() override;
 
   private:
+    void abandon_pending_bypass();
     //
     // Internal Methods
     //

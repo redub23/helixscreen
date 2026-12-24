@@ -177,6 +177,11 @@ class AmsEditOverlay : public OverlayBase {
     bool destroy_on_close() const override {
         return true;
     }
+    /// An editor seeded per open (the slot, its draft, the detail fields and
+    /// picker rows): every open builds a fresh tree.
+    bool keep_tree_when_closed() const override {
+        return false;
+    }
     void on_activate() override;
     /// A long-dwell screen: full width, never a layer over the page behind.
     [[nodiscard]] bool is_destination() const override {
@@ -297,8 +302,10 @@ class AmsEditOverlay : public OverlayBase {
     int size_chip_ = 0;
     float size_remaining_g_ = spool_assign::kDefaultSpoolGrams;
     float size_total_g_ = spool_assign::kDefaultSpoolGrams;
-    /// Assign Spool's list load is in flight; a cover that drops it re-arms it.
+    /// Assign Spool's list load is in flight.
     bool picker_pending_ = false;
+    /// A cover dropped that load while it was in flight; the next activation re-arms it.
+    bool picker_dropped_ = false;
     /// The lane history behind cached_spools_ (without Spoolman), index for index.
     std::vector<lane_spool_history::Entry> history_entries_;
     /// What the rendered list was built from, so a form tap that changes
@@ -476,6 +483,14 @@ class AmsEditOverlay : public OverlayBase {
     /// Fill both dropdowns from the staged settings.
     void populate_lane_dropdowns();
     void handle_tool_selected(int index);
+    /// The Pressure advance row: shown where lane records are kept, filled from the staged lane.
+    void update_pa_row();
+    /// Open the keypad on the lane's K; empty clears it.
+    void handle_pa_row();
+    /// Stage @p k as the lane's K, or clear it when unset. Returns why it is refused, else "".
+    std::string stage_pressure_advance(std::optional<float> k);
+    /// The extruder the lane feeds, whose nozzle a hand-entered K is recorded against.
+    [[nodiscard]] std::optional<std::string> lane_extruder() const;
     /// The tool list starts with None (the lane has no tool to unmap).
     bool tool_none_offered_ = true;
     void handle_backup_selected(int index);
@@ -539,10 +554,18 @@ class AmsEditOverlay : public OverlayBase {
     helix::Subject lane_visible_subject_{};  ///< 1 = the slot is a backend lane
     /// 1 = the lane row states what a runout does though nothing is editable.
     helix::Subject runout_stated_subject_{};
-    helix::Subject lane_tap_subject_{};         ///< spool_assign::LaneTap: what the lane row opens
-    helix::Subject tool_row_visible_subject_{}; ///< 1 = Assigned Tool row shows
-    helix::Subject tool_editable_subject_{};    ///< 0 = tool shown read-only
-    helix::Subject tool_refusal_subject_{};     ///< why the tool cannot be changed here
+    /// 1 when the lane page's runout card opens the unit's Endless Spool switch.
+    helix::Subject runout_card_switch_subject_{};
+    helix::Subject lane_tap_subject_{};       ///< spool_assign::LaneTap: what the lane row opens
+    helix::Subject pa_row_visible_subject_{}; ///< 1 = the Pressure advance row shows
+    helix::Subject pa_set_subject_{};         ///< 1 = the lane has a K of its own to clear
+    helix::Subject pa_value_subject_{};       ///< the lane's K, or "Not set"
+    char pa_value_buf_[24] = {0};
+    helix::Subject pa_note_subject_{}; ///< where the K came from, or what applies instead
+    char pa_note_buf_[96] = {0};
+    helix::Subject tool_row_visible_subject_{};   ///< 1 = Assigned Tool row shows
+    helix::Subject tool_editable_subject_{};      ///< 0 = tool shown read-only
+    helix::Subject tool_refusal_subject_{};       ///< why the tool cannot be changed here
     helix::Subject backup_row_visible_subject_{}; ///< 1 = Endless Spool row shows
     helix::Subject backup_editable_subject_{};    ///< 0 = backup shown read-only
     char title_buf_[96] = {0};
@@ -585,6 +608,9 @@ class AmsEditOverlay : public OverlayBase {
     void update_lane_line();
     /// The summary's lane row tapped: what ams_edit_lane_tap says it opens.
     void handle_lane_row();
+    /// A tap on the lane page's runout card: opens the unit's Endless Spool switch where it has
+    /// one.
+    void handle_runout_card();
     void update_empty_page();
     void update_tag_reset();
     /// What the summary shows as left on the spool, and of what size.

@@ -195,13 +195,6 @@ class GCodeOpsDetector {
     [[nodiscard]] ScanResult scan_content(std::string_view content) const;
 
     /**
-     * @brief Add a custom detection pattern
-     *
-     * @param pattern The pattern to add
-     */
-    void add_pattern(OperationPattern pattern);
-
-    /**
      * @brief Get the current configuration
      */
     [[nodiscard]] const DetectionConfig& config() const {
@@ -281,6 +274,12 @@ class GCodeOpsDetector {
     [[nodiscard]] static std::optional<CommandHit>
     find_first_command(std::string_view content, const std::set<std::string>& commands);
 };
+
+/// The value of @p key on the print start call in @p head, the first part of a
+/// G-code file. Empty when the call does not pass it, nullopt when @p head holds
+/// no print start call.
+[[nodiscard]] std::optional<std::string> print_start_param(std::string_view head,
+                                                           std::string_view key);
 
 } // namespace gcode
 } // namespace helix

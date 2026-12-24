@@ -199,6 +199,9 @@ class FilamentRunoutHandler {
     /// captured at show time. Gates whether the port-present observer drives the
     /// Resume block — non-auto-feed backends never gate Resume.
     bool autofeed_context_{false};
+    /// The runout head's port has read empty since the guidance opened, so filament
+    /// there now is a new spool.
+    bool port_was_empty_{false};
 
     /// True from a pause that showed no guidance until the guidance shows or the
     /// pause ends; the two observers below re-check while it holds.
@@ -272,6 +275,9 @@ class FilamentRunoutHandler {
     /// Gate Resume on the runout head's port reading, while guidance_current().
     void sync_resume_gate();
 
+    /// Say which feeder to refill, or that it holds filament to load.
+    void publish_refill_guidance(bool port_empty);
+
     /// Close the guidance and offer Resume on the head the printer moved the
     /// print to, once it has sat there idle and paused past the settle time.
     /// True when it did.
@@ -314,10 +320,10 @@ class FilamentRunoutHandler {
     /**
      * @brief Dispatch the dialog's "Unload filament" action.
      *
-     * The plan_unload() counterpart of dispatch_load(). This button used to call
-     * StandardMacros::execute() directly: no backend tier at all, no raw-gcode
-     * fallback, and a "Unload macro not configured" warning on a printer whose
-     * AMS backend would have handled it perfectly well.
+     * The plan_unload() counterpart of dispatch_load(). It goes through the plan,
+     * not StandardMacros::execute(), which has no backend tier and no raw-gcode
+     * fallback: a printer whose AMS backend handles unload would get "Unload macro
+     * not configured".
      *
      * The unload target is the current lane, and unload_target_is_loaded()'s
      * is_current_slot arm is what keeps it reachable here — a runout clears the

@@ -1030,6 +1030,9 @@ int Application::run(int argc, char** argv) {
 int Application::main_loop() {
     spdlog::info("[Application] Entering main loop");
     m_running = true;
+#ifdef __ANDROID__
+    helix::MainLoopHeartbeat::set_thread_id(gettid());
+#endif
 
     uint32_t start_time = DisplayManager::get_ticks();
     m_last_timeout_check = start_time;
@@ -1219,6 +1222,10 @@ int Application::main_loop() {
                     .count();
             TelemetryManager::instance().record_frame_time(static_cast<uint32_t>(frame_us));
 
+#ifdef __ANDROID__
+            watch_presented_frames(current_tick);
+#endif
+
             m_splash_manager.run_handoff_frame(m_display.get(), current_tick);
 
             // Benchmark mode - force redraws and report FPS
@@ -1239,6 +1246,9 @@ int Application::main_loop() {
                 // A running screensaver's refresh-period hold lowers the floor to pace its frames.
                 timing.loop_min_sleep_ms =
                     helix::active_refresh_period_hold().loop_min_sleep_ms(timing.loop_min_sleep_ms);
+                if (m_display->touch_pacer().fast()) {
+                    timing.loop_min_sleep_ms = helix::RefreshTiming::kMinLoopSleepMs;
+                }
                 const bool display_sleeping = m_display->is_display_sleeping();
                 // Set from the sleep state on every pass, so no wake path can leave it slow.
                 auto& update_queue = helix::ui::UpdateQueue::instance();
@@ -1363,6 +1373,9 @@ void Application::on_enter_foreground() {
         return;
     m_backgrounded = false;
     spdlog::info("[Application] Resuming from background");
+#ifdef __ANDROID__
+    restart_presented_frame_watch();
+#endif
 
     // 1. Re-enable rendering
     lv_display_enable_invalidation(lv_display_get_default(), true);

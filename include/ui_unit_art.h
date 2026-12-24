@@ -85,6 +85,11 @@ UnitColors unit_art_colors(const AmsUnit& unit);
 /// going or reordering with no pick in play change nothing.
 std::map<std::string, std::string> unit_art_effective_picks(const AmsSystemInfo& info);
 
+/// The lanes that carry several tools, with the tools: a lane's badge widens with them, which
+/// takes room from the labels over the unit and so sizes the drawing. A change lays the unit view
+/// out again, as a new drawing pick does.
+std::string lane_tools_layout_key(const AmsSystemInfo& info);
+
 /// The shell unit @p unit_index is drawn with: the user's pick, else detection.
 const tray::UnitShell* unit_art_shell_for(const AmsSystemInfo& info, int unit_index,
                                           bool has_dryer = false);
@@ -123,6 +128,19 @@ std::vector<UnitArtLane> dryer_drawn_lanes(const standalone_dryer::SpoolPosition
 
 /// Whether the widget currently shows its single flattened image.
 bool unit_art_is_flattened(lv_obj_t* art);
+
+/// While one lives, no drawing builds its flattened image; each that asked builds it once
+/// when the last hold ends, at the size it then has. A view that lays a drawing out at several
+/// sizes before it settles holds it, so the image is built once instead of per size.
+/// Meanwhile a held drawing has no pixel outline (unit_art_row_right_edges(),
+/// unit_art_column_tops()) at its new size.
+class UnitArtFlattenHold {
+  public:
+    UnitArtFlattenHold();
+    ~UnitArtFlattenHold();
+    UnitArtFlattenHold(const UnitArtFlattenHold&) = delete;
+    UnitArtFlattenHold& operator=(const UnitArtFlattenHold&) = delete;
+};
 
 /// Show @p glow inside the drawing. A widget without a drawing yet shows none.
 void unit_art_set_glow(lv_obj_t* art, UnitArtGlow glow);

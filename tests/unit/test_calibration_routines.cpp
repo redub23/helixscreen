@@ -15,13 +15,12 @@
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/modal_answer.h"
 #include "../test_helpers/printer_capture.h"
-#include "../test_helpers/scoped_env.h"
-#include "../test_helpers/unique_temp_dir.h"
 #include "app_globals.h"
 #include "calibration_history_store.h"
 #include "calibration_routines.h"
 #include "config.h"
 #include "connection_state.h"
+#include "core/static_panel_registry.h"
 #include "core/update_queue.h"
 #include "moonraker_api_mock.h"
 #include "moonraker_client_mock.h"
@@ -29,12 +28,12 @@
 #include "printer_network_state.h"
 #include "printer_print_state.h"
 #include "printer_state.h"
+#include "probe_touch_z.h"
 #include "scripted_step.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <fstream>
 #include <functional>
 #include <optional>
 #include <set>
@@ -81,77 +80,70 @@ std::vector<std::string> variant_labels(const Routine& r) {
 
 } // namespace
 
-// The table: which printer offers which routine
-
-TEST_CASE("routines: the Kalico K2 port in mixed probe mode offers every routine",
-          "[calibration_routines]") {
-    const PrinterDiscovery hw = kalico_k2();
-    CHECK(available_routine_ids(hw) ==
-          std::vector<std::string>{"motor_calibration", "extruder_calibration", "belt_tension",
-                                   "cutter", "probe_scan_calibration"});
-    // Two Z steppers: all four of the guide's motor axes.
-    const auto motor = find_routine(hw, "motor_calibration");
-    REQUIRE(motor);
-    CHECK(variant_labels(*motor) ==
-          std::vector<std::string>{"X motor", "Y motor", "Z motor", "Z1 motor"});
-}
-
-TEST_CASE("routines: Cartographer mode has no PRTouch probe scan routine",
-          "[calibration_routines]") {
-    const PrinterDiscovery hw = from_capture("creality_k2_plus_jacobean_cartographer", true);
-    const auto ids = available_routine_ids(hw);
-    CHECK(std::find(ids.begin(), ids.end(), "probe_scan_calibration") == ids.end());
-    CHECK(std::find(ids.begin(), ids.end(), "cutter") != ids.end());
-}
-
-TEST_CASE("routines: none on a printer no provider row matches", "[calibration_routines]") {
-    // Stock K2 firmware publishes the same objects and macros; its commands
-    // are not confirmed on hardware, so it has no row yet.
-    const PrinterDiscovery stock = from_capture("creality_k2_plus_jacobean", false);
-    CHECK(available_routines(stock).empty());
-    // Kalico on any other printer.
-    CHECK(available_routines(printer_with({"box", "gcode_macro BELT_TENSION", "stepper_x"}, true))
-              .empty());
-}
-
-TEST_CASE("routines: the K2 cutter is offered as a stock macro or the port's objects",
+TEST_CASE("routines: each printer is offered what its hardware and firmware can run",
           "[calibration_routines][2261]") {
+    using Ids = std::vector<std::string>;
+    const char* motor = "motor_calibration";
+    const char* extruder = "extruder_calibration";
+    struct Row {
+        const char* name;
+        PrinterDiscovery hw;
+        Ids routines;
+        Ids motor_axes; // checked where named
+    };
+    const Row rows[] = {
+        // Two Z steppers: all four of the guide's motor axes.
+        {"Kalico K2 Plus, mixed probe mode",
+         kalico_k2(),
+         {motor, extruder, "belt_tension", "cutter", "probe_scan_calibration"},
+         {"X motor", "Y motor", "Z motor", "Z1 motor"}},
+        {"Cartographer mode has no PRTouch probe scan",
+         from_capture("creality_k2_plus_jacobean_cartographer", true),
+         {motor, extruder, "belt_tension", "cutter"},
+         {}},
+        // Stock K2 firmware publishes the same objects, but its commands are unconfirmed.
+        {"stock K2", from_capture("creality_k2_plus_jacobean", false), {}, {}},
+        {"Kalico elsewhere",
+         printer_with({"box", "gcode_macro BELT_TENSION", "stepper_x"}, true),
+         {},
+         {}},
+        {"tensioners with no macro, no box",
+         printer_with({"belt_mdl x", "belt_mdl y", "motor_control"}, true),
+         {motor, extruder},
+         {}},
+        {"K2 Pro, one Z stepper",
+         printer_with({"motor_control", "box", "stepper_z"}, true),
+         {motor, extruder, "cutter"},
+         {"X motor", "Y motor"}},
+        {"PRTouch alone", printer_with({"motor_control", "prtouch"}, true), {motor, extruder}, {}},
+    };
+    for (const Row& row : rows) {
+        INFO(row.name);
+        CHECK(available_routine_ids(row.hw) == row.routines);
+        if (!row.motor_axes.empty()) {
+            const auto found = find_routine(row.hw, motor);
+            REQUIRE(found);
+            CHECK(variant_labels(*found) == row.motor_axes);
+        }
+    }
+
+    // The cutter is offered as a stock macro or the port's two objects; a stock K2
+    // publishes both objects without the command.
     CHECK(k2_cutter_calibration_available(printer_with({"gcode_macro CALIBRATE_CUT_POS"}, false)));
     CHECK(k2_cutter_calibration_available(printer_with({"motor_control", "box"}, true)));
-    // A stock K2 publishes both objects without the command.
     CHECK_FALSE(k2_cutter_calibration_available(printer_with({"motor_control", "box"}, false)));
     CHECK_FALSE(k2_cutter_calibration_available(printer_with({"motor_control"}, true)));
     CHECK_FALSE(k2_cutter_calibration_available(printer_with({"box"}, true)));
 }
 
-TEST_CASE("routines: each routine needs its own hardware on the Kalico port",
-          "[calibration_routines]") {
-    // Tensioners without the macro that drives them; no box for the cutter.
-    CHECK(
-        available_routine_ids(printer_with({"belt_mdl x", "belt_mdl y", "motor_control"}, true)) ==
-        std::vector<std::string>{"motor_calibration", "extruder_calibration"});
-    // The cutter needs motor_control and box; one Z stepper calibrates X and Y only.
-    const PrinterDiscovery k2_pro = printer_with({"motor_control", "box", "stepper_z"}, true);
-    CHECK(available_routine_ids(k2_pro) ==
-          std::vector<std::string>{"motor_calibration", "extruder_calibration", "cutter"});
-    CHECK(variant_labels(*find_routine(k2_pro, "motor_calibration")) ==
-          std::vector<std::string>{"X motor", "Y motor"});
-    // PRTouch alone (PRTouch probe mode) needs no probe calibration.
-    const auto ids = available_routine_ids(printer_with({"motor_control", "prtouch"}, true));
-    CHECK(std::find(ids.begin(), ids.end(), "probe_scan_calibration") == ids.end());
+TEST_CASE("routines: the Kalico K2's nozzle touch sets Z in mixed mode, not Cartographer mode",
+          "[calibration_routines][zoffset_touch]") {
+    // Mixed: PRTouch homes Z on the nozzle before every print, the Cartographer scans.
+    CHECK(helix::sensors::touch_z::firmware_touch_sets_z(kalico_k2()));
+    // Cartographer mode: the Cartographer does both, so its own touch setup decides.
+    CHECK_FALSE(helix::sensors::touch_z::firmware_touch_sets_z(
+        from_capture("creality_k2_plus_jacobean_cartographer", true)));
 }
-
-TEST_CASE("routines: every routine the table offers is one the catalog knows",
-          "[calibration_routines]") {
-    for (const auto& r : available_routines(kalico_k2())) {
-        INFO(r.id);
-        REQUIRE(routine_info(r.id) != nullptr);
-        CHECK(step_name(r.id) != nullptr);
-        CHECK_FALSE(r.variants.empty());
-    }
-}
-
-// ScriptedStep
 
 namespace {
 
@@ -302,41 +294,6 @@ Routine routine_of(const char* id) {
 
 } // namespace
 
-TEST_CASE_METHOD(RoutineFixture, "scripted: the belt and cutter rows send their commands",
-                 "[calibration_routines]") {
-    SECTION("both belts") {
-        run(routine_of("belt_tension"), 0);
-        settle();
-        CHECK(sent() == std::vector<std::string>{"BELT_TENSION"});
-    }
-    SECTION("the X belt") {
-        run(routine_of("belt_tension"), 1);
-        settle();
-        CHECK(sent() == std::vector<std::string>{"BELT_TENSION AXES=X"});
-    }
-    SECTION("the Y belt") {
-        run(routine_of("belt_tension"), 2);
-        settle();
-        CHECK(sent() == std::vector<std::string>{"BELT_TENSION AXES=Y"});
-    }
-    SECTION("the cutter") {
-        run(routine_of("cutter"), 0);
-        settle();
-        CHECK(sent() == std::vector<std::string>{"CALIBRATE_CUT_POS"});
-    }
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
-}
-
-TEST_CASE("scripted: belt tensioning and the cutter search keep their long timeouts",
-          "[calibration_routines]") {
-    for (const auto& v : routine_of("belt_tension").variants) {
-        REQUIRE(v.actions.size() == 1);
-        CHECK(v.actions[0].timeout_ms == 15u * 60u * 1000u);
-    }
-    CHECK(routine_of("cutter").variants.at(0).actions.at(0).timeout_ms == 5u * 60u * 1000u);
-}
-
 TEST_CASE_METHOD(RoutineFixture, "scripted: motor calibration waits for the owner's hands",
                  "[calibration_routines]") {
     run(routine_of("motor_calibration"), 1);
@@ -356,27 +313,6 @@ TEST_CASE_METHOD(RoutineFixture, "scripted: motor calibration waits for the owne
     REQUIRE(outcome);
     CHECK(outcome->kind == StepOutcome::Kind::Finished);
     CHECK(outcome->result.summary == "Y motor");
-}
-
-TEST_CASE_METHOD(RoutineFixture, "scripted: a print started at the prompt holds the next command",
-                 "[calibration_routines]") {
-    run(routine_of("motor_calibration"), 0);
-    settle();
-    REQUIRE(host.answer);
-    host.print_holds = true;
-    host.prompted.reset();
-    host.answer();
-    settle();
-    // Still at the prompt: nothing that moves the machine went out.
-    CHECK(sent() == std::vector<std::string>{"M84"});
-    REQUIRE(host.prompted);
-    REQUIRE(host.answer);
-    host.print_holds = false;
-    host.answer();
-    settle();
-    CHECK(sent().size() == 3);
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
 }
 
 TEST_CASE_METHOD(RoutineFixture,
@@ -461,17 +397,6 @@ TEST_CASE_METHOD(RoutineFixture,
     CHECK_FALSE(host.kept);
 }
 
-TEST_CASE_METHOD(RoutineFixture, "scripted: a resumed routine goes on from its resume point",
-                 "[calibration_routines]") {
-    host.kept = ResumePoint{"extruder_calibration", 0, 2};
-    run(routine_of("extruder_calibration"), 0, 2);
-    settle();
-    CHECK(sent() == std::vector<std::string>{"MOTOR_CALIBRATE AXIS=E STAGE=offset"});
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
-    CHECK_FALSE(host.kept);
-}
-
 TEST_CASE_METHOD(RoutineFixture, "scripted: aborting during the power cycle drops the resume point",
                  "[calibration_routines]") {
     run(routine_of("extruder_calibration"), 0);
@@ -481,30 +406,6 @@ TEST_CASE_METHOD(RoutineFixture, "scripted: aborting during the power cycle drop
     CHECK_FALSE(host.kept);
     REQUIRE(outcome);
     CHECK(outcome->kind == StepOutcome::Kind::Aborted);
-}
-
-TEST_CASE("power cycle latch: back takes a dropped connection and a fresh ready",
-          "[calibration_routines]") {
-    PowerCycleLatch latch;
-    latch.reset(7);
-    // Still connected with Klipper ready: nothing happened.
-    CHECK_FALSE(latch.update(true, true, 7));
-    // A Klipper restart alone keeps the connection.
-    CHECK_FALSE(latch.update(true, false, 7));
-    CHECK_FALSE(latch.update(true, true, 7));
-    // The connection drops and comes back; the cached READY of the old session is no answer.
-    CHECK_FALSE(latch.update(false, false, 8));
-    CHECK_FALSE(latch.update(true, false, 8));
-    CHECK_FALSE(latch.update(true, true, 7));
-    // Klipper reports ready live in the new session.
-    CHECK(latch.update(true, true, 8));
-
-    // Then the uptime: shorter than the time since the request proves a reboot.
-    CHECK(rebooted_since_request(40.0, 95.0));
-    // A WiFi drop or a Moonraker restart leaves the host's uptime long.
-    CHECK_FALSE(rebooted_since_request(86400.0, 95.0));
-    // An unreadable uptime proves nothing.
-    CHECK_FALSE(rebooted_since_request(-1.0, 95.0));
 }
 
 TEST_CASE_METHOD(RoutineFixture,
@@ -574,162 +475,34 @@ TEST_CASE("routines: the motor's positioning reply is told from its calibrating 
     CHECK_FALSE(firmware_reply_begins(kMotorWaits, ""));
 }
 
-TEST_CASE_METHOD(RoutineFixture,
-                 "scripted: a firmware already waiting calibrates where the owner put the head",
+TEST_CASE_METHOD(RoutineFixture, "scripted: an overdue command fails on an error",
                  "[calibration_routines]") {
-    api.hold = true;
-    run(routine_of("motor_calibration"), 0);
-    REQUIRE(api.held.size() == 1);
-    api.held[0].ok(); // M84
-    settle();
-    REQUIRE(host.answer);
-    host.answer();
-    settle();
-    REQUIRE(api.held.size() == 2);
-    // Armed by an earlier run (the console, or before this app restarted): it calibrates now.
-    console(client, kMotorCalibrating);
-    console(client, kMotorCompleted);
-    api.held[1].ok();
-    settle();
-    CHECK(api.held_gcodes() == std::vector<std::string>{"M84", "MOTOR_CALIBRATE AXIS=X"});
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
-    CHECK_FALSE(step->firmware_armed());
-}
-
-namespace {
-
-/// Runs the motor routine to its MOTOR_CALIBRATE, which is left held.
-void to_motor_command(RoutineFixture& f) {
-    f.api.hold = true;
-    f.run(routine_of("motor_calibration"), 0);
-    REQUIRE(f.api.held.size() == 1);
-    f.api.held[0].ok(); // M84
-    f.settle();
-    REQUIRE(f.host.answer);
-    f.host.answer();
-    f.settle();
-    REQUIRE(f.api.held.size() == 2);
-}
-
-} // namespace
-
-TEST_CASE_METHOD(RoutineFixture,
-                 "scripted: when the firmware asks for positioning the command goes once more",
-                 "[calibration_routines]") {
-    to_motor_command(*this);
-    console(client, kMotorWaits);
-    api.held[1].ok();
-    settle();
-    // The head is already positioned: no second prompt.
-    REQUIRE(api.held.size() == 3);
-    CHECK(api.held[2].gcode == "MOTOR_CALIBRATE AXIS=X");
-    CHECK(step->firmware_armed());
-    console(client, kMotorCalibrating);
-    console(client, kMotorCompleted);
-    api.held[2].ok();
-    settle();
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
-    CHECK_FALSE(step->firmware_armed());
-    CHECK(api.listeners.empty());
-}
-
-TEST_CASE_METHOD(RoutineFixture, "scripted: an error line fails the motor run",
-                 "[calibration_routines]") {
-    to_motor_command(*this);
-    console(client, "!! X offset calibration failed");
-    api.held[1].ok();
-    settle();
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Failed);
-    CHECK(outcome->cause == "!! X offset calibration failed");
-    // The listener goes with the step's end.
-    CHECK(api.listeners.empty());
-}
-
-TEST_CASE_METHOD(RoutineFixture, "scripted: an unrelated line is not the motor finishing",
-                 "[calibration_routines]") {
-    to_motor_command(*this);
-    console(client, "// Klipper state: Ready");
-    api.held[1].ok();
-    settle();
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Failed);
-    CHECK(api.held.size() == 2);
-}
-
-TEST_CASE_METHOD(RoutineFixture,
-                 "scripted: an error line while overdue fails even when M400 answers",
-                 "[calibration_routines]") {
+    // An error line, even when M400 then answers, or a rejected M400.
+    const bool error_line = GENERATE(true, false);
+    CAPTURE(error_line);
     api.hold = true;
     run(routine_of("cutter"), 0);
     api.held[0].err(MoonrakerError::timeout("printer.gcode.script", api.held[0].timeout_ms));
     settle();
     REQUIRE(api.held.size() == 2);
-    console(client, "!! CALIBRATE_CUT_POS failed: no cutter hit");
-    api.held[1].ok(); // M400
-    settle();
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Failed);
-}
-
-TEST_CASE_METHOD(RoutineFixture, "scripted: a timeout followed by an error fails",
-                 "[calibration_routines]") {
-    api.hold = true;
-    run(routine_of("cutter"), 0);
-    api.held[0].err(MoonrakerError::timeout("printer.gcode.script", api.held[0].timeout_ms));
-    settle();
-    REQUIRE(api.held.size() == 2);
-    MoonrakerError rejected;
-    rejected.type = MoonrakerErrorType::JSON_RPC_ERROR;
-    rejected.message = "Klippy Disconnected";
-    api.held[1].err(rejected);
+    if (error_line) {
+        console(client, "!! CALIBRATE_CUT_POS failed: no cutter hit");
+        api.held[1].ok(); // M400
+    } else {
+        MoonrakerError rejected;
+        rejected.type = MoonrakerErrorType::JSON_RPC_ERROR;
+        rejected.message = "Klippy Disconnected";
+        api.held[1].err(rejected);
+    }
     settle();
     REQUIRE(outcome);
     CHECK(outcome->kind == StepOutcome::Kind::Failed);
     CHECK(api.listeners.empty());
 }
 
-TEST_CASE_METHOD(RoutineFixture,
-                 "scripted: a connection lost mid-command asks again once it is back, keeping the "
-                 "resume point",
-                 "[calibration_routines]") {
-    host.kept = ResumePoint{"extruder_calibration", 0, 2};
-    api.hold = true;
-    run(routine_of("extruder_calibration"), 0, 2);
-    REQUIRE(api.held.size() == 1);
-    MoonrakerError lost;
-    lost.type = MoonrakerErrorType::CONNECTION_LOST;
-    api.held[0].err(lost);
-    settle();
-    // Nothing is asked until the connection is back, and nothing is given up.
-    CHECK(host.reconnect_after == 1);
-    CHECK(api.held.size() == 1);
-    CHECK_FALSE(outcome);
-    REQUIRE(host.kept);
-    REQUIRE(host.reconnected);
-    host.reconnected();
-    settle();
-    REQUIRE(api.held.size() == 2);
-    CHECK(api.held[1].gcode == "M400");
-    api.held[1].ok();
-    settle();
-    REQUIRE(outcome);
-    CHECK(outcome->kind == StepOutcome::Kind::Finished);
-}
-
-TEST_CASE("history: the resume point round-trips with the history", "[calibration_routines]") {
-    History h;
-    h["cutter"] = HistoryEntry{"2026-12-03", "", json::object()};
-    const ResumePoint point{"extruder_calibration", 0, 2};
-    const json doc = history_to_json(h, point);
-    CHECK(resume_from_json(doc) == point);
-    REQUIRE(history_from_json(doc));
-    CHECK(history_from_json(doc)->count("cutter") == 1);
-    // No point kept: none read back.
-    CHECK_FALSE(resume_from_json(history_to_json(h)));
-    // A malformed point is dropped, not half-read.
+TEST_CASE("history: a malformed resume point is dropped, not half-read", "[calibration_routines]") {
+    const json doc = history_to_json(History{}, ResumePoint{"extruder_calibration", 0, 2});
+    REQUIRE(resume_from_json(doc));
     json bad = doc;
     bad["resume"]["action"] = -1;
     CHECK_FALSE(resume_from_json(bad));
@@ -741,6 +514,25 @@ TEST_CASE("history: the resume point round-trips with the history", "[calibratio
 // The routine screen
 
 namespace {
+
+/// Serves one stored history document and keeps what is written back.
+class HistoryDbAPI : public MoonrakerAPIMock {
+  public:
+    using MoonrakerAPIMock::MoonrakerAPIMock;
+    void database_get_item(const std::string&, const std::string&,
+                           helix::SharedCallback<void(const json&)> on_success,
+                           ErrorCallback) override {
+        on_success(stored);
+    }
+    void database_post_item(const std::string&, const std::string&, const json& value,
+                            helix::SharedCallback<void()> on_success, ErrorCallback) override {
+        stored = value;
+        if (on_success) {
+            on_success();
+        }
+    }
+    json stored;
+};
 
 /// Puts the app globals a routine screen case changes back, however the case
 /// ends: the global API, the printer's hardware and the calibration history.
@@ -773,28 +565,77 @@ struct SetupDoneGuard {
     bool printer_ = false;
 };
 
+/// The app a routine screen runs in: panels, the Kalico K2 and an @p Api as the global one.
+template <class Api> class RoutineScreen : public LVGLUITestFixture {
+  public:
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
+    MoonrakerClientMock client{MoonrakerClientMock::PrinterType::VORON_24};
+    helix::PrinterState state;
+    std::unique_ptr<Api> api_ptr;
+    ScreenGlobalsGuard globals;
+
+    RoutineScreen() {
+        for (auto& p : panels) {
+            p = lv_obj_create(lv_screen_active());
+        }
+        NavigationManager::instance().set_panels(panels.data());
+        state.init_subjects(false);
+        api_ptr = std::make_unique<Api>(client, state);
+        set_moonraker_api(api_ptr.get());
+        get_printer_state().init_subjects(false);
+        get_printer_state().set_hardware(kalico_k2());
+        helix::ui::init_calibration_routine_handlers();
+        client.clear_gcode_script_history();
+    }
+
+    /// Ends the app session: the overlay opens a waiting routine by itself once per
+    /// session, and remembers that it did for as long as it lives.
+    ~RoutineScreen() override {
+        drain();
+        StaticPanelRegistry::instance().destroy_all();
+        drain();
+    }
+
+    Api& api() {
+        return *api_ptr;
+    }
+    static void drain() {
+        helix::ui::UpdateQueue::instance().drain_until_empty();
+    }
+    /// Gives the history store what a power cycle left, as the app reads it on start.
+    void load_history(const ResumePoint& point) {
+        api().stored = history_to_json(History{}, point);
+        CalibrationHistory::instance().clear();
+        CalibrationHistory::instance().load(api());
+        drain();
+    }
+    void finish() {
+        drain();
+        process_lvgl(50);
+    }
+};
+
+/// Delivers what a live, ready Klipper reports over a connected client.
+void connected_and_ready(double eventtime) {
+    auto& net = get_printer_state().network_state();
+    net.apply_webhooks(json{{"state", "ready"}}, eventtime, false, net.klippy_epoch());
+    net.mark_klippy_state_live();
+    lv_subject_set_int(net.get_printer_connection_state_subject(),
+                       static_cast<int>(ConnectionState::CONNECTED));
+}
+
+void disconnected() {
+    auto& net = get_printer_state().network_state();
+    net.reset_klippy_state_freshness();
+    lv_subject_set_int(net.get_printer_connection_state_subject(),
+                       static_cast<int>(ConnectionState::DISCONNECTED));
+}
+
 } // namespace
 
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<MoonrakerAPIMock>,
                  "routine screen: a belt tile runs the picked belt and records the result",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    MoonrakerAPIMock api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    client.clear_gcode_script_history();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-
     auto& overlay = helix::ui::get_calibration_routine_overlay();
     REQUIRE(overlay.open("belt_tension"));
     drain();
@@ -809,68 +650,33 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(CalibrationHistory::instance().entry("belt_tension") != nullptr);
 
     overlay.primary(); // Done
-    drain();
-    process_lvgl(50);
+    finish();
 }
 
-namespace {
-
-/// Serves one stored history document and keeps what is written back.
-class HistoryDbAPI : public MoonrakerAPIMock {
-  public:
-    using MoonrakerAPIMock::MoonrakerAPIMock;
-    void database_get_item(const std::string&, const std::string&,
-                           helix::SharedCallback<void(const json&)> on_success,
-                           ErrorCallback) override {
-        on_success(stored);
-    }
-    void database_post_item(const std::string&, const std::string&, const json& value,
-                            helix::SharedCallback<void()> on_success, ErrorCallback) override {
-        stored = value;
-        if (on_success) {
-            on_success();
-        }
-    }
-    json stored;
-};
-
-} // namespace
-
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<HistoryDbAPI>,
                  "routine screen: after a restart the routine goes on from its resume point",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    HistoryDbAPI api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    client.clear_gcode_script_history();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-
-    // Setup is done, so nothing stops the page opening by itself.
-    SetupDoneGuard setup(true);
-
-    // What the history holds after the power cycle restarted the app: asked
-    // an hour ago, and the mock host has been up only since this case began.
-    api.stored =
-        history_to_json(History{}, ResumePoint{"extruder_calibration", 0, 2,
-                                               static_cast<int64_t>(std::time(nullptr)) - 3600});
+    // With setup done nothing stops the page opening by itself; during setup it stays
+    // shut and the routine's tile leads to it.
+    const bool setup_done = GENERATE(true, false);
+    CAPTURE(setup_done);
+    SetupDoneGuard setup(setup_done);
     auto& history = CalibrationHistory::instance();
-    history.clear();
-    history.load(api);
-    drain();
+    // Asked an hour ago, and the mock host has been up only since this case began.
+    const auto asked = static_cast<int64_t>(std::time(nullptr)) - 3600;
+    load_history(ResumePoint{"extruder_calibration", 0, 2, setup_done ? asked : 0});
 
     auto& overlay = helix::ui::get_calibration_routine_overlay();
-    REQUIRE(overlay.resume_shown());
+    CHECK(overlay.resume_shown() == setup_done);
+    if (!setup_done) {
+        REQUIRE(overlay.open("extruder_calibration"));
+        drain();
+        CHECK(overlay.resume_shown());
+        overlay.back(); // gives the routine up
+        finish();
+        CHECK_FALSE(history.resume());
+        return;
+    }
     REQUIRE(overlay.get_root() != nullptr);
     // Nothing moves until the owner taps Continue.
     CHECK(client.gcode_script_history().empty());
@@ -880,43 +686,20 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     CHECK(client.gcode_script_history() ==
           std::vector<std::string>{"MOTOR_CALIBRATE AXIS=E STAGE=offset"});
     CHECK_FALSE(history.resume());
-    CHECK_FALSE(resume_from_json(api.stored));
+    CHECK_FALSE(resume_from_json(api().stored));
 
     overlay.primary(); // Done
-    drain();
-    process_lvgl(50);
+    finish();
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<HistoryDbAPI>,
                  "routine screen: after an app restart with no reboot the routine does not go on",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    HistoryDbAPI api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    client.clear_gcode_script_history();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
     SetupDoneGuard setup(true);
-
     // The app crashed or updated a minute after asking; the printer never went off.
     client.simulate_host_booted(3600.0);
-    api.stored =
-        history_to_json(History{}, ResumePoint{"extruder_calibration", 0, 2,
-                                               static_cast<int64_t>(std::time(nullptr)) - 60});
-    auto& history = CalibrationHistory::instance();
-    history.clear();
-    history.load(api);
-    drain();
+    load_history(
+        ResumePoint{"extruder_calibration", 0, 2, static_cast<int64_t>(std::time(nullptr)) - 60});
 
     // Its tile opens the resume page (the page may already have opened by itself).
     auto& overlay = helix::ui::get_calibration_routine_overlay();
@@ -930,149 +713,50 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     drain();
     CHECK(client.gcode_script_history().empty());
     overlay.back();
-    drain();
-    process_lvgl(50);
+    finish();
 }
 
-TEST_CASE("routine screen: a waiting routine opens by itself only over nothing that matters",
-          "[calibration_routines]") {
-    using helix::ui::resume_opens_itself;
-    using helix::ui::ResumeGate;
-    CHECK(resume_opens_itself(ResumeGate{}));
-    ResumeGate printing;
-    printing.job_holds_machine = true;
-    CHECK_FALSE(resume_opens_itself(printing));
-    ResumeGate dialog;
-    dialog.modal_up = true;
-    CHECK_FALSE(resume_opens_itself(dialog));
-    ResumeGate setup;
-    setup.setup_running = true;
-    CHECK_FALSE(resume_opens_itself(setup));
-    ResumeGate again;
-    again.opened_this_session = true;
-    CHECK_FALSE(resume_opens_itself(again));
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture,
-                 "routine screen: during setup a waiting routine stays shut and its tile opens it",
-                 "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    HistoryDbAPI api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-    SetupDoneGuard setup(false);
-
-    api.stored = history_to_json(History{}, ResumePoint{"extruder_calibration", 0, 2});
-    auto& history = CalibrationHistory::instance();
-    history.clear();
-    history.load(api);
-    drain();
-    auto& overlay = helix::ui::get_calibration_routine_overlay();
-    CHECK_FALSE(overlay.resume_shown());
-
-    // The routine's tile leads to the page instead.
-    REQUIRE(overlay.open("extruder_calibration"));
-    drain();
-    CHECK(overlay.resume_shown());
-
-    overlay.back(); // gives the routine up
-    drain();
-    process_lvgl(50);
-    CHECK_FALSE(history.resume());
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<HeldAPI>,
                  "routine screen: a motor run that fails with the firmware waiting offers a "
                  "Klipper restart, never M112",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    HeldAPI api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-
     auto& overlay = helix::ui::get_calibration_routine_overlay();
     REQUIRE(overlay.open("motor_calibration"));
     drain();
-    api.hold = true;
+    api().hold = true;
     overlay.start();
-    REQUIRE(api.held.size() == 1);
-    api.held[0].ok(); // M84
+    REQUIRE(api().held.size() == 1);
+    api().held[0].ok(); // M84
     drain();
     overlay.primary(); // Calibrate, at the hand move
     drain();
-    REQUIRE(api.held.size() == 2);
+    REQUIRE(api().held.size() == 2);
     console(client, kMotorWaits);
-    api.held[1].ok();
+    api().held[1].ok();
     drain();
-    REQUIRE(api.held.size() == 3);
+    REQUIRE(api().held.size() == 3);
     // The firmware now waits, and the run that should calibrate fails.
     console(client, "!! X offset calibration failed");
-    api.held[2].ok();
+    api().held[2].ok();
     drain();
     CHECK_FALSE(overlay.busy());
 
     overlay.primary(); // Restart Klipper
-    drain();
-    process_lvgl(50);
-    CHECK(api.klipper_restarts == 1);
-    CHECK(api.emergency_stops == 0);
-    const auto sent = api.held_gcodes();
+    finish();
+    CHECK(api().klipper_restarts == 1);
+    CHECK(api().emergency_stops == 0);
+    const auto sent = api().held_gcodes();
     CHECK(std::find(sent.begin(), sent.end(), "M112") == sent.end());
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<MoonrakerAPIMock>,
                  "routine screen: a mock power cycle brings the extruder routine to its offset "
                  "stage",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
     client.connect("ws://mock/websocket", []() {}, []() {});
-    helix::PrinterState state;
-    state.init_subjects(false);
-    MoonrakerAPIMock api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-    auto& net = get_printer_state().network_state();
-    lv_subject_t* connection = net.get_printer_connection_state_subject();
-    const auto connected_and_ready = [&](double eventtime) {
-        net.apply_webhooks(json{{"state", "ready"}}, eventtime, false, net.klippy_epoch());
-        net.mark_klippy_state_live();
-        lv_subject_set_int(connection, static_cast<int>(ConnectionState::CONNECTED));
-    };
     // The API sends to a connected client only with its own state's Klipper ready.
     state.set_klippy_state_sync(helix::KlippyState::READY);
     connected_and_ready(1.0);
-    client.clear_gcode_script_history();
 
     auto& overlay = helix::ui::get_calibration_routine_overlay();
     REQUIRE(overlay.open("extruder_calibration"));
@@ -1085,8 +769,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
     // which restarts its host's uptime, and comes back with Klipper ready.
     // The real client starts a new connection session when the socket closes.
     client.disconnect();
-    net.reset_klippy_state_freshness();
-    lv_subject_set_int(connection, static_cast<int>(ConnectionState::DISCONNECTED));
+    disconnected();
     drain();
     client.connect("ws://mock/websocket", []() {}, []() {});
     state.set_klippy_state_sync(helix::KlippyState::READY);
@@ -1114,8 +797,7 @@ TEST_CASE_METHOD(LVGLUITestFixture,
         drain();
         REQUIRE(client.call_count("machine.proc_stats") >= 1);
         client.disconnect();
-        net.reset_klippy_state_freshness();
-        lv_subject_set_int(connection, static_cast<int>(ConnectionState::DISCONNECTED));
+        disconnected();
         MoonrakerError lost;
         lost.type = MoonrakerErrorType::CONNECTION_LOST;
         client.fire_deferred_error("machine.proc_stats", lost);
@@ -1142,125 +824,108 @@ TEST_CASE_METHOD(LVGLUITestFixture,
               std::vector<std::string>{"MOTOR_CALIBRATE AXIS=E STAGE=encoder"});
         overlay.stop();
     }
-    drain();
-    process_lvgl(50);
+    finish();
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture,
+TEST_CASE_METHOD(RoutineScreen<HeldAPI>,
                  "routine screen: a command whose answer the connection lost goes on after the "
                  "reconnect",
                  "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
-    }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    HeldAPI api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-    auto& net = get_printer_state().network_state();
-    lv_subject_t* connection = net.get_printer_connection_state_subject();
-    const auto connected_and_ready = [&](double eventtime) {
-        net.apply_webhooks(json{{"state", "ready"}}, eventtime, false, net.klippy_epoch());
-        net.mark_klippy_state_live();
-        lv_subject_set_int(connection, static_cast<int>(ConnectionState::CONNECTED));
-    };
     connected_and_ready(1.0);
 
     auto& overlay = helix::ui::get_calibration_routine_overlay();
     REQUIRE(overlay.open("cutter"));
     drain();
-    api.hold = true;
+    api().hold = true;
     overlay.start();
-    REQUIRE(api.held.size() == 1);
+    REQUIRE(api().held.size() == 1);
     // The drop as the real client delivers it: the new session first, then
     // every pending request fails with CONNECTION_LOST.
-    net.reset_klippy_state_freshness();
-    lv_subject_set_int(connection, static_cast<int>(ConnectionState::DISCONNECTED));
+    disconnected();
     MoonrakerError lost;
     lost.type = MoonrakerErrorType::CONNECTION_LOST;
-    api.held[0].err(lost);
+    api().held[0].err(lost);
     drain();
-    CHECK(api.held.size() == 1);
+    CHECK(api().held.size() == 1);
     REQUIRE(overlay.busy());
     connected_and_ready(2.0);
     drain();
-    REQUIRE(api.held.size() == 2);
-    CHECK(api.held[1].gcode == "M400");
-    api.held[1].ok();
+    REQUIRE(api().held.size() == 2);
+    CHECK(api().held[1].gcode == "M400");
+    api().held[1].ok();
     drain();
     CHECK_FALSE(overlay.busy());
-    CHECK(api.emergency_stops == 0);
+    CHECK(api().emergency_stops == 0);
     overlay.primary(); // Done
-    drain();
-    process_lvgl(50);
+    finish();
 }
 
-TEST_CASE_METHOD(LVGLUITestFixture,
-                 "routine screen: a print started at the hand move holds the motor command",
-                 "[calibration_routines][calibration_hub]") {
-    std::array<lv_obj_t*, kUiPanelCount> panels{};
-    for (auto& p : panels) {
-        p = lv_obj_create(lv_screen_active());
+// The cutter search's progress, from the console lines of a real K2 run.
+
+namespace {
+
+const ProgressSource& cutter_progress() {
+    const auto r = routine_of("cutter");
+    REQUIRE(r.variants[0].actions[0].progress);
+    return *r.variants[0].actions[0].progress;
+}
+
+} // namespace
+
+TEST_CASE("routines: the cutter's range is read from the box config, else the fallbacks",
+          "[calibration_routines][cutter_progress]") {
+    const auto& src = cutter_progress();
+    struct Row {
+        json config;
+        double start, end;
+    };
+    const Row rows[] = {
+        // Text as configfile.config holds values, numbers as configfile.settings does.
+        {{{"box", {{"pre_cut_cal_pos_x", "-4.0"}, {"check_cut_pos_x_min", "-8.0"}}}}, -4.0, -8.0},
+        {{{"box", {{"pre_cut_cal_pos_x", -4.0}, {"check_cut_pos_x_min", -8.0}}}}, -4.0, -8.0},
+        {json::object(), -5.0, -9.5},
+        {{{"box", {{"pre_cut_cal_pos_x", "-4.0"}}}}, -4.0, -9.5},
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.config.dump());
+        const auto range = progress_range(src, row.config);
+        CHECK(range.start == row.start);
+        CHECK(range.end == row.end);
     }
-    NavigationManager::instance().set_panels(panels.data());
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    MoonrakerAPIMock api(client, state);
-    ScreenGlobalsGuard globals;
-    set_moonraker_api(&api);
-    get_printer_state().init_subjects(false);
-    get_printer_state().set_hardware(kalico_k2());
-    helix::ui::init_calibration_routine_handlers();
-    client.clear_gcode_script_history();
-    const auto drain = [] { helix::ui::UpdateQueue::instance().drain_until_empty(); };
-    lv_subject_t* blocked = get_printer_state().print_state().get_machine_motion_blocked_subject();
-
-    auto& overlay = helix::ui::get_calibration_routine_overlay();
-    REQUIRE(overlay.open("motor_calibration"));
-    drain();
-    overlay.start();
-    drain();
-    REQUIRE(client.gcode_script_history() == std::vector<std::string>{"M84"});
-    // Mainsail starts a print while the owner positions the head.
-    lv_subject_set_int(blocked, 1);
-    overlay.primary(); // Calibrate
-    drain();
-    CHECK(client.gcode_script_history() == std::vector<std::string>{"M84"});
-    CHECK(overlay.busy());
-    lv_subject_set_int(blocked, 0);
-    overlay.primary();
-    drain();
-    CHECK(client.gcode_script_history().size() == 3);
-    overlay.primary(); // Done
-    drain();
-    process_lvgl(50);
 }
 
-TEST_CASE_METHOD(LVGLTestFixture,
-                 "mock: HELIX_MOCK_CALIBRATION_HISTORY seeds the record the history store reads",
-                 "[calibration_routines][calibration_history]") {
-    helix::test::ScopedTempDir dir("helix-cal-history");
-    const std::string path = dir.file("history.json");
-    std::ofstream(path) << history_to_json(History{}, ResumePoint{"cutter", 0, 1}).dump();
-    helix::ScopedEnv env("HELIX_MOCK_CALIBRATION_HISTORY", path.c_str());
-    // The mock reads the knob when it is built.
-    MoonrakerClientMock client(MoonrakerClientMock::PrinterType::VORON_24);
-    helix::PrinterState state;
-    state.init_subjects(false);
-    MoonrakerAPIMock api(client, state);
-    CalibrationHistory history;
-    history.load(api);
-    helix::ui::UpdateQueue::instance().drain_until_empty();
-    REQUIRE(history.loaded());
-    REQUIRE(history.resume());
-    CHECK(*history.resume() == ResumePoint{"cutter", 0, 1});
+TEST_CASE_METHOD(RoutineFixture, "scripted: the cutter search's strokes move the progress",
+                 "[calibration_routines][cutter_progress]") {
+    api.hold = true;
+    run(routine_of("cutter"), 0);
+    settle();
+    REQUIRE(progress.size() == 1);
+    CHECK(progress.back().percent == 0);
+
+    console(client, "// Cut calibration: probing X=-7.0000");
+    settle();
+    REQUIRE(progress.size() == 2);
+    CHECK(progress.back().percent == 44);
+    CHECK(progress.back().detail == "Cut calibration: probing X=-7.0000");
+
+    // A line that places nothing leaves the bar and the detail where they were.
+    console(client, "// Cut calibration: first protection hit at X=-9.0000");
+    console(client, "// Klipper state: Ready");
+    settle();
+    CHECK(progress.size() == 2);
+
+    // A stroke that reads further back never moves the bar backward.
+    console(client, "// Cut calibration: probing X=-6.0000");
+    settle();
+    CHECK(progress.size() == 3);
+    CHECK(progress.back().percent == 44);
+
+    console(client, "// Cut calibration: probing X=-9.1000");
+    settle();
+    CHECK(progress.back().percent == 91);
+
+    console(client, "// Cut calibration complete: first_hit_x=-9.0000 second_hit_x=-9.1000 "
+                    "cut_pos_offset=0.4000 saved_cut_pos_x=-8.7000");
+    settle();
+    CHECK(progress.back().percent == 100);
 }

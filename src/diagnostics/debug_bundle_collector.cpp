@@ -9,6 +9,7 @@
 #include "core/log_redact.h"
 #include "core/text_io.h"
 #include "core/update_queue.h"
+#include "freeze_report.h"
 #include "helix_install_roots.h"
 #include "helix_regex.h"
 #include "helix_version.h"
@@ -30,6 +31,7 @@
 #include "printer_profile_state.h"
 #include "printer_state.h"
 #include "printer_versions_state.h"
+#include "system/bundle_timeline.h"
 #include "system/crash_history.h"
 #include "system/crash_record.h"
 #include "system/diag_upload_gate.h"
@@ -73,12 +75,21 @@ namespace helix {
 
 namespace {
 double read_uptime_s();
+
+/// The timeline of the bundle run on this thread, so collect() adds its steps
+/// to the same record as the dump, gzip and upload that follow it.
+BundleTimeline*& active_timeline() {
+    thread_local BundleTimeline* timeline = nullptr;
+    return timeline;
+}
 } // namespace
 
 // Main collect
 
 json DebugBundleCollector::collect(const BundleOptions& options) {
     json bundle;
+    BundleTimeline local_timeline;
+    BundleTimeline& tl = active_timeline() ? *active_timeline() : local_timeline;
 
     bundle["version"] = HELIX_VERSION;
     // The commit the binary was built from: scripts/debug-bundle.sh flags one
@@ -91,7 +102,7 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
     bundle["diag_upload_marked"] = diag::marked_build();
 
     if (!options.user_note.empty()) {
-        bundle["user_note"] = sanitize_value(options.user_note);
+        bundle["user_note"] = sanitize_value(options.user_note, /*free_text=*/true);
     }
 
     auto now = std::chrono::system_clock::now();
@@ -113,6 +124,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect diagnostics: {}", e.what());
     }
 
+    tl.mark("diagnostics");
+
     try {
         bundle["system"] = collect_system_info(
             diag, helix::diag::collect_host_census("", options.printer.print_active));
@@ -120,6 +133,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect system info: {}", e.what());
         bundle["system"] = json{{"error", e.what()}};
     }
+
+    tl.mark("system");
 
     // The resolved layout. A sibling of `system` rather than a nesting of it:
     // `system` answers what the machine is, this answers where this process put
@@ -131,6 +146,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["diagnostics"] = json{{"error", e.what()}};
     }
 
+    tl.mark("diagnostics_info");
+
     // Why the in-app updater is (or isn't) usable on this device. Kept as a
     // top-level sibling of `system` because the answer to "cannot update" is a
     // handful of specific predicates, not general host facts.
@@ -141,6 +158,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["update"] = json{{"error", e.what()}};
     }
 
+    tl.mark("update");
+
     try {
         // Only upload_async() may fill options.printer: it captures on the main
         // thread, and this runs on the slow lane where PrinterState is not safe
@@ -150,6 +169,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect printer info: {}", e.what());
         bundle["printer"] = json{{"error", e.what()}};
     }
+
+    tl.mark("printer");
 
     // Sanitized like klipper_log/moonraker_log below. This is defence in depth,
     // not the primary control: it catches MACs, tokens and emails, but an SSID
@@ -164,6 +185,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect log tail: {}", e.what());
     }
 
+    tl.mark("log_tail");
+
     // Link telemetry only (frequency, RSSI, quality, retry counters): no SSID,
     // BSSID or MAC may enter this section.
     bundle["network"] = helix::WifiLinkMonitor::instance().to_json();
@@ -175,6 +198,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         }
     }
 
+    tl.mark("network_ui_perf");
+
     // log_meta records the active sink target, the persistent level, and whether
     // the log_tail came from the live ring buffer or the on-disk cascade — so a
     // future reader knows whether debug detail was even being captured.
@@ -183,6 +208,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
     } catch (const std::exception& e) {
         spdlog::warn("[DebugBundle] Failed to collect log meta: {}", e.what());
     }
+
+    tl.mark("log_meta");
 
     // The launcher records every helix-screen exit code; the app's own log
     // cannot outlive the process it describes.
@@ -196,6 +223,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
     } catch (const std::exception& e) {
         spdlog::warn("[DebugBundle] Failed to collect launcher log: {}", e.what());
     }
+
+    tl.mark("launcher_log");
 
     // Crash data: report text, history, and device ID for R2 cross-referencing.
     // Use the canonical resolver so we look in the same directory CrashReporter
@@ -236,6 +265,13 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
             }
         }
 
+        // Where the UI was stuck the last time it froze on Android. Written by the
+        // frozen run, which could upload nothing itself.
+        const std::string freeze = helix::freeze_report::load();
+        if (!freeze.empty()) {
+            bundle["freeze_report"] = sanitize_text_block(freeze);
+        }
+
         auto crash_history = CrashHistory::instance().to_json();
         if (!crash_history.empty()) {
             bundle["crash_history"] = sanitize_json(crash_history);
@@ -249,12 +285,16 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect crash data: {}", e.what());
     }
 
+    tl.mark("crash_data");
+
     try {
         bundle["touch"] = collect_touch_info();
     } catch (const std::exception& e) {
         spdlog::warn("[DebugBundle] Failed to collect touch info: {}", e.what());
         bundle["touch"] = json{{"error", e.what()}};
     }
+
+    tl.mark("touch");
 
     try {
         bundle["settings"] = collect_sanitized_settings();
@@ -263,8 +303,12 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["settings"] = json{{"error", e.what()}};
     }
 
+    tl.mark("settings");
+
     // Read once: the moonraker and filament_system sections both select from it.
     const json object_list = fetch_object_list(get_moonraker_url());
+
+    tl.mark("object_list");
 
     try {
         bundle["moonraker"] = collect_moonraker_info(options.printer, object_list);
@@ -272,6 +316,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect moonraker info: {}", e.what());
         bundle["moonraker"] = json{{"error", e.what()}};
     }
+
+    tl.mark("moonraker");
 
     // Always, not only when the REST calls failed: knowing Moonraker was up AND
     // where it was bound is the control case that makes the down-case readable.
@@ -282,6 +328,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["moonraker_local"] = json{{"error", e.what()}};
     }
 
+    tl.mark("moonraker_local");
+
     // A daemon that exited on its own leaves no trace in its log; the kernel
     // says whether it was OOM-killed or crashed.
     try {
@@ -291,12 +339,16 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["kernel_log"] = json{{"error", e.what()}};
     }
 
+    tl.mark("kernel_log");
+
     try {
         bundle["filament_system"] = collect_filament_system_info(object_list);
     } catch (const std::exception& e) {
         spdlog::warn("[DebugBundle] Failed to collect filament system info: {}", e.what());
         bundle["filament_system"] = json{{"error", e.what()}};
     }
+
+    tl.mark("filament_system");
 
     try {
         auto platform_files = collect_platform_files();
@@ -308,6 +360,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["platform_files"] = json{{"error", e.what()}};
     }
 
+    tl.mark("platform_files");
+
     try {
         auto printer_config = collect_printer_config();
         if (!printer_config.empty()) {
@@ -317,6 +371,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         spdlog::warn("[DebugBundle] Failed to collect printer config: {}", e.what());
         bundle["printer_config"] = json{{"error", e.what()}};
     }
+
+    tl.mark("printer_config");
 
     try {
         json plugin_response;
@@ -331,6 +387,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         bundle["event_journal"] = json{{"error", e.what()}};
     }
 
+    tl.mark("event_journal");
+
     std::string klipper_log;
     LogOrigin klipper_origin;
     if (options.include_klipper_logs) {
@@ -340,6 +398,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
             spdlog::warn("[DebugBundle] Failed to collect klipper log: {}", e.what());
         }
     }
+
+    tl.mark("klipper_log", klipper_log.size());
 
     std::string moonraker_log;
     if (options.include_moonraker_logs) {
@@ -352,6 +412,8 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
             spdlog::warn("[DebugBundle] Failed to collect moonraker log: {}", e.what());
         }
     }
+
+    tl.mark("moonraker_log", moonraker_log.size());
 
     // A klippy.log tail is only evidence if it covers the running Klippy: a
     // file last written before Klippy's latest connection is some earlier
@@ -373,6 +435,7 @@ json DebugBundleCollector::collect(const BundleOptions& options) {
         }
         bundle["klipper_log"] = klipper_log;
     }
+    tl.mark("klipper_log_meta");
 
     return bundle;
 }
@@ -852,9 +915,13 @@ bool DebugBundleCollector::is_sensitive_key(const std::string& key) {
     // would be safer as an allowlist of the keys triage reads, with everything
     // else redacted.
     static const std::vector<std::string> sensitive_patterns = {
-        "token", "password",      "secret",       "key",    "webhook",  "credential",
-        "auth",  "serial_number", "serialnumber", "bearer", "pin_hash", "pin_misses",
-        "salt",  "psk",           "passphrase",   "ssid"};
+        "token", "password", "secret", "key", "webhook", "credential", "auth", "serial_number",
+        "serialnumber", "bearer", "pin_hash", "pin_misses", "salt", "psk", "passphrase", "ssid",
+        // FlashForge's Adventurer5M.json: the web console login, the LAN pairing code and the
+        // cloud accounts. A bare "pass" would take every `bypass` field.
+        "userpass", "lancode", "regcode", "pincode", "cloudaccount", "cloudserial", "appuserinfo",
+        // Config keys spelled the short way: `passwd`, `db_pwd`.
+        "passwd", "pwd"};
 
     // Klipper's `webhooks` object is klippy state and state_message, not a
     // notification URL; webhook URLs are caught by value in sanitize_value().
@@ -869,7 +936,15 @@ bool DebugBundleCollector::is_sensitive_key(const std::string& key) {
     return false;
 }
 
-std::string DebugBundleCollector::sanitize_value(const std::string& value) {
+// Credential key names and Authorization schemes, as pattern fragments. The crash
+// worker applies the same rules to older versions' bundles and must keep pace:
+// server/crash-worker/src/bundle-scrub.ts.
+#define HELIX_CREDENTIAL_NAMES                                                                     \
+    "password|passwd|pwd|passphrase|psk|secret|api[_-]?key|pin_hash|userpass|lancode|"             \
+    "printerserialnumber|(?:flash|polar)cloud(?:account|regcode|pincode|serialno)"
+#define HELIX_AUTH_SCHEMES "(?:bearer|basic|digest|token|apikey|oauth|negotiate)"
+
+std::string DebugBundleCollector::sanitize_value(const std::string& value, bool free_text) {
     if (value.empty())
         return value;
 
@@ -922,15 +997,17 @@ std::string DebugBundleCollector::sanitize_value(const std::string& value) {
         redact(crypt_record_re, "[REDACTED_HASH]");
 
         // Redact URL credentials: ://user:pass@ -> ://[REDACTED_CREDENTIALS]@
-        static const helix::Regex cred_url_re(R"(://[^@/\s]+:[^@/\s]+@)");
+        // The password runs to the last @ before the path: it may hold one itself.
+        static const helix::Regex cred_url_re(R"(://[^/:\s]*:[^/\s]+@)");
         redact(cred_url_re, "://[REDACTED_CREDENTIALS]@");
 
         // A notification URL (Apprise: tgram://, discord://, pover://,
         // mailto://...) carries its bot token, webhook key or login in the
         // part after "://". Web, websocket, local socket and file URLs keep a
-        // host or path worth reading; any other scheme keeps just its name.
+        // host or path worth reading, and so does our LVGL drive (A://.cache/x.bin); any
+        // other scheme keeps just its name, x:// (four Twitter keys) included.
         static const helix::Regex service_url_re(
-            R"(\b(?!(?:https?|wss?|unix|file)://)([A-Za-z][A-Za-z0-9+.-]*)://[^\s"'<>]+)",
+            R"(\b(?!(?:https?|wss?|unix|file|a)://)([A-Za-z][A-Za-z0-9+.-]*)://[^\s"'<>]+)",
             helix::Regex::ICase);
         redact(service_url_re, "$1://[REDACTED]");
 
@@ -940,39 +1017,64 @@ std::string DebugBundleCollector::sanitize_value(const std::string& value) {
                                                   helix::Regex::ICase);
         redact(webhook_path_re, "$1[REDACTED]");
 
-        // An Authorization value is a scheme name and its credential, in
-        // whatever shape the scheme takes (Bearer, Basic, Token, Digest k=v
-        // lists): the scheme stays, everything after it goes.
-        static const helix::Regex auth_scheme_re(
-            R"(((?:\b|[_.-])(?:authorization|auth)["']?\s*[:=]\s*[A-Za-z][\w-]*\s+)\S.*)",
-            helix::Regex::ICase);
-        redact(auth_scheme_re, "$1[REDACTED]");
-
         // A query parameter's value ends at the next & or whitespace.
         static const helix::Regex query_re(
-            R"(([?&](?:[\w-]*[_-])?(?:password|passwd|token|secret|api[_-]?key|apikey|auth)=)[^&\s#"']*)",
+            R"(([?&](?:[\w-]*[_-])?(?:)" HELIX_CREDENTIAL_NAMES
+            R"(|tokens?|auth(?:orization)?)=)(?!\[REDACTED)[^&\s#"']*)",
             helix::Regex::ICase);
         redact(query_re, "$1[REDACTED]");
 
-        // Redact the value of a credential-named key, keeping the key so the
-        // line still reads: Moonraker writes its config back to its log as
-        // `key = value`, Python dicts print `'api_key': '...'`, wpa_supplicant
-        // writes `psk="..."`. A quoted value ends at its unescaped closing
-        // quote; a bare one runs to the end of the line or the next `key:` /
-        // `key=`. A lone boolean is a setting about a credential
-        // (`enable_api_key = True`), not one. The lock PIN's record (`pin_hash`) and
-        // a token list (`paired_tokens`) are named as the settings that hold them.
-        static const helix::Regex key_value_re(
-            R"(((?:\b|[_.-]))"
-            R"((?:password|passwd|passphrase|psk|secret|tokens?|api[_-]?key|apikey|auth|)"
-            R"(authorization|pin_hash))"
-            R"(["']?\s*[:=]\s*))"
-            R"((?!\[REDACTED|[A-Za-z][\w-]*\s+\[REDACTED\]))"
-            R"((?!(?:true|false|yes|no|none|null|on|off)\s*(?:$|[,;&])))"
-            R"((?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|)"
-            R"([^\s"'].*?(?=\s*$|[,;&]\s*[\w.-]+["']?\s*[:=]|\s+[\w.-]+["']?\s*[:=]|&)))",
-            helix::Regex::ICase);
-        redact(key_value_re, "$1[REDACTED]");
+        if (free_text) {
+            // Prose names credentials without giving them ("the wifi password:
+            // does not work"), so only one word mixing letters and digits goes.
+            static const helix::Regex note_re(R"(((?:\b|[_.-])(?:)" HELIX_CREDENTIAL_NAMES
+                                              R"(|tokens?|auth(?:orization)?))"
+                                              R"(["']?\s*[:=]\s*(?:)" HELIX_AUTH_SCHEMES R"(\s+)?))"
+                                              R"((?=\S*[A-Za-z])(?=\S*\d)[^\s\[]\S{5,})",
+                                              helix::Regex::ICase);
+            redact(note_re, "$1[REDACTED]");
+            // These two are often digits only, and neither is a word of prose.
+            static const helix::Regex note_digits_re(
+                R"(((?:\b|[_.-])(?:lancode|pin_hash)["']?\s*[:=]\s*)["']?\d{4,}\S*)",
+                helix::Regex::ICase);
+            redact(note_digits_re, "$1[REDACTED]");
+        } else {
+            // An Authorization value is a scheme name and its credential, in
+            // whatever shape the scheme takes (Digest is a k=v list): the scheme
+            // stays, everything after it goes. A first word that is no scheme is
+            // part of the credential, which key_value_re takes whole.
+            static const helix::Regex auth_scheme_re(
+                R"(((?:\b|[_.-])auth(?:orization)?["']?\s*[:=]\s*)" HELIX_AUTH_SCHEMES
+                R"(\s+)(?!\[REDACTED)\S.*)",
+                helix::Regex::ICase);
+            redact(auth_scheme_re, "$1[REDACTED]");
+
+            // Redact the value of a credential-named key, keeping the key so the
+            // line still reads: Moonraker writes its config back to its log as
+            // `key = value`, Python dicts print `'api_key': '...'`, wpa_supplicant
+            // writes `psk="..."`. A quoted value ends at its closing quote when a
+            // separator, another key or the end of the line follows. Any other runs
+            // to the end of the line: a password may hold `&`, spaces or `word:`, so
+            // nothing in the line proves it is over. Not a credential: a lone switch
+            // word (`enable_api_key = True`) and a short count (`tokens: 12`, `token = 3`).
+            static const helix::Regex key_value_re(
+                R"(((?:\b|[_.-])(?:)" HELIX_CREDENTIAL_NAMES
+                R"(|(?:token(?!["']?\s*[:=]\s*\d(?:$|[\s,;}\])]))|)"
+                R"(tokens(?!["']?\s*[:=]\s*\d{1,6}(?:$|[\s,;}\])]))))"
+                R"(|auth(?:orization)?(?!["']?\s*[:=]\s*)" HELIX_AUTH_SCHEMES R"(\s+\[REDACTED)))"
+                R"(["']?\s*[:=]\s*)(?!["']?\[REDACTED))"
+                R"((?!(?:true|false|yes|no|none|null|on|off)[\s}\])]*(?:$|[,;](?:\s|$))))"
+                R"((?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'))"
+                R"((?=\s*(?:$|[,;&}\])])|\s+["']?[\w.-]+["']?\s*[:=])|\S.*))",
+                helix::Regex::ICase);
+            redact(key_value_re, "$1[REDACTED]");
+        }
+
+        // A Philips Hue bridge's login is the option `user` of Moonraker's [power]: a long
+        // opaque key, where any other `user` or `username` is a name worth reading.
+        static const helix::Regex opaque_user_re(
+            R"((\buser["']?\s*[:=]\s*["']?)[A-Za-z0-9_-]{30,})", helix::Regex::ICase);
+        redact(opaque_user_re, "$1[REDACTED]");
 
         // Redact email addresses. The last label must be alphabetic, because a
         // bare `<word>@<number>.<number><unit>` is a diagnostic value, not an
@@ -1745,8 +1847,8 @@ json DebugBundleCollector::bound_response(json resp, const char* map_key) {
 }
 
 json DebugBundleCollector::extract_gcode_macro_names(const json& object_list) {
-    static constexpr const char* PREFIX = "gcode_macro ";
-    static constexpr size_t PREFIX_LEN = 12; // strlen("gcode_macro ")
+    static constexpr const char* kPrefix = "gcode_macro ";
+    static constexpr size_t kPrefixLen = 12; // strlen("gcode_macro ")
 
     json result = json::array();
     if (!object_list.is_array())
@@ -1756,14 +1858,14 @@ json DebugBundleCollector::extract_gcode_macro_names(const json& object_list) {
         if (!obj.is_string())
             continue;
         const std::string name = obj.get<std::string>();
-        if (name.compare(0, PREFIX_LEN, PREFIX) != 0)
+        if (name.compare(0, kPrefixLen, kPrefix) != 0)
             continue;
         // Store the bare name: "gcode_macro A_CHANGE_FILAMENT" -> "A_CHANGE_FILAMENT".
         // A macro named exactly "gcode_macro " with nothing after it is not a
         // thing Klipper accepts, but an empty push would read as a real entry.
-        if (name.size() <= PREFIX_LEN)
+        if (name.size() <= kPrefixLen)
             continue;
-        result.push_back(name.substr(PREFIX_LEN));
+        result.push_back(name.substr(kPrefixLen));
         if (result.size() >= kMaxGcodeMacroNames)
             break;
     }
@@ -3158,14 +3260,35 @@ DebugBundleCollector::PreparedBundle DebugBundleCollector::prepare(const BundleO
 }
 
 std::vector<uint8_t> DebugBundleCollector::build_compressed(const PreparedBundle& prepared) {
-    spdlog::info("[DebugBundle] Collecting debug bundle...");
-    json bundle = prepared.collect ? prepared.collect(prepared.options) : collect(prepared.options);
-    std::string json_str = helix::json_util::safe_dump(bundle);
-    spdlog::info("[DebugBundle] Compressing {} bytes...", json_str.size());
-    return gzip_compress(json_str);
+    BundleTimeline timeline;
+    return build_compressed_timed(prepared, timeline);
 }
 
-void DebugBundleCollector::upload_async(const BundleOptions& options, ResultCallback callback) {
+std::vector<uint8_t> DebugBundleCollector::build_compressed_timed(const PreparedBundle& prepared,
+                                                                  BundleTimeline& timeline) {
+    spdlog::info("[DebugBundle] Collecting debug bundle...");
+    BundleTimeline*& active = active_timeline();
+    active = &timeline;
+    json bundle;
+    try {
+        bundle = prepared.collect ? prepared.collect(prepared.options) : collect(prepared.options);
+    } catch (...) {
+        active = nullptr;
+        throw;
+    }
+    active = nullptr;
+    // The time after collect()'s last own step, so no step is billed to json_dump.
+    timeline.mark("collect_tail");
+    std::string json_str = helix::json_util::safe_dump(bundle);
+    timeline.mark("json_dump", json_str.size());
+    spdlog::info("[DebugBundle] Compressing {} bytes...", json_str.size());
+    auto compressed = gzip_compress(json_str);
+    timeline.mark("gzip", compressed.size());
+    return compressed;
+}
+
+void DebugBundleCollector::upload_async(const BundleOptions& options, ResultCallback callback,
+                                        std::function<void()> on_uploading) {
     // The upload gate, before any collection or worker submission: a build that
     // may not ship diagnostics must not even assemble a bundle off-device
     // (prestonbrown/helixscreen#1410). The callback fires synchronously on the
@@ -3193,11 +3316,13 @@ void DebugBundleCollector::upload_async(const BundleOptions& options, ResultCall
     // to avoid head-of-line blocking REST calls AND to avoid raw std::thread spawn,
     // which crashes with std::terminate on AD5M under thread exhaustion (#837, #724).
     helix::http::HttpExecutor::slow().submit([prepared = std::move(prepared),
-                                              callback = std::move(callback), url]() {
+                                              callback = std::move(callback), url,
+                                              on_uploading = std::move(on_uploading)]() {
         BundleResult result;
+        BundleTimeline timeline;
 
         try {
-            const std::vector<uint8_t> compressed = build_compressed(prepared);
+            const std::vector<uint8_t> compressed = build_compressed_timed(prepared, timeline);
 
             if (compressed.empty()) {
                 result.error_message = "Compression failed";
@@ -3207,11 +3332,21 @@ void DebugBundleCollector::upload_async(const BundleOptions& options, ResultCall
             }
 
             spdlog::info("[DebugBundle] Uploading {} bytes...", compressed.size());
+            if (on_uploading) {
+                helix::ui::queue_update("DebugBundleCollector::on_uploading", on_uploading);
+            }
 
+            const auto post_start = BundleTimeline::Clock::now();
             auto [status, response_body] = helix::ingest::post(
                 url,
                 std::string(reinterpret_cast<const char*>(compressed.data()), compressed.size()),
                 30, "gzip");
+            timeline.record("upload",
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                BundleTimeline::Clock::now() - post_start)
+                                .count(),
+                            compressed.size());
+            timeline.log_summary();
 
             if (status >= 200 && status < 300) {
                 try {

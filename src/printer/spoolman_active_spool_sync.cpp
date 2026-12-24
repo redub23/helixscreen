@@ -6,9 +6,11 @@
 #include "ams_state.h"
 #include "app_globals.h"
 #include "core/update_queue.h"
+#include "filament_accounting.h"
 #include "i_moonraker_client.h"
 #include "i_moonraker_sub_apis.h"
 #include "json_utils.h"
+#include "lane_pa_applier.h"
 #include "pa_tuning.h"
 #include "printer_capabilities_state.h"
 #include "printer_print_state.h"
@@ -52,6 +54,11 @@ void try_assign_active_spool_to_tool(const SpoolInfo& spool) {
     auto& ams = AmsState::instance();
     auto* backend = ams.get_backend();
     if (!backend || !backend->supports_per_tool_spool_assignment())
+        return;
+
+    // A printer that switches the active spool names each lane's spool itself,
+    // and its switch can arrive before the tool change it belongs to.
+    if (printer_switches_active_spool(get_printer_state().get_discovery()))
         return;
 
     // The active tool's spool is the spool of the lane that feeds it, so the
@@ -133,38 +140,6 @@ void sync_external_spool(const SpoolInfo& spool, std::string log_context) {
                                 spdlog::info("[Application] External spool {}: {} (id={})",
                                              log_context, slot.spool_name, slot.spoolman_id);
                             });
-}
-
-void apply_saved_pressure_advance(const SpoolInfo& spool) {
-    if (!spool.pressure_advance) {
-        return;
-    }
-    auto& state = get_printer_state();
-    std::vector<helix::pa::SpoolOnExtruder> mounted;
-    const auto& tools = ToolState::instance().tools();
-    for (size_t i = 0; i < tools.size(); ++i) {
-        const auto lane = AmsState::instance().lane_feeding_tool(static_cast<int>(i));
-        if (lane && lane->info.spoolman_id > 0) {
-            mounted.push_back({lane->info.spoolman_id, tools[i].effective_heater()});
-        }
-    }
-    const std::string extruder = helix::pa::extruder_for_spool(
-        spool.id, mounted, state.temperature_state().active_extruder_name());
-    const bool printing = job_holds_machine(state.print_state().get_print_lifecycle());
-    const bool nonlinear = state.temperature_state().extruder_pa_model(extruder).nonlinear();
-    const bool tag_reader_owns = helix::spool_tags::controller().owns_pressure_advance();
-    if (!helix::pa::should_auto_apply_on_activation(printing, nonlinear, spool.pressure_advance,
-                                                    tag_reader_owns)) {
-        spdlog::info("[Application] Spool {} has K={:.4f} saved; not applied ({})", spool.id,
-                     *spool.pressure_advance,
-                     printing          ? std::string("during a print")
-                     : tag_reader_owns ? std::string("the spool tag reader sets PA")
-                                       : "nonlinear pressure-advance model on " + extruder);
-        return;
-    }
-    spdlog::info("[Application] Applying spool {}'s saved pressure advance {:.4f} to {}", spool.id,
-                 *spool.pressure_advance, extruder);
-    helix::tune::set_pressure_advance(get_moonraker_api(), extruder, *spool.pressure_advance);
 }
 
 void sync_from_status(ISpoolmanAPI& spoolman, bool connected, int active_spool_id) {
@@ -263,8 +238,8 @@ void on_active_spool_set(ISpoolmanAPI& spoolman, const nlohmann::json& data) {
             // Only on an activation, never on the startup sync: a reconnect
             // must not overwrite a K the user set by hand since.
             helix::ui::queue_update(
-                "spoolman_active_spool_sync::apply_saved_pressure_advance",
-                [spool = *spool_opt]() { apply_saved_pressure_advance(spool); });
+                "spoolman_active_spool_sync::apply_pressure_advance",
+                [spool = *spool_opt]() { helix::lane_pa::applier().on_spoolman_spool(spool); });
         },
         [spool_id](const MoonrakerError& err) {
             spdlog::warn("[Application] Failed to fetch notified spool {}: {}", spool_id,

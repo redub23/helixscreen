@@ -19,6 +19,7 @@
 #include "printer_state.h"
 #include "printer_temperature_state.h"
 #include "probe_sensor_manager.h"
+#include "probe_touch_z.h"
 #include "temperature_rules.h"
 #include "thermal_rate_model.h"
 #include "z_offset_calibration_approach.h"
@@ -65,10 +66,12 @@ CatalogInputs catalog_inputs_from(const PrinterState& state) {
     in.supports_ripple_check = has(Capability::SupportsRippleCheck);
     in.hide_manual_z_calibration = has(Capability::HideManualZCalibration);
 #if !defined(HELIX_PLATFORM_ESP32)
-    // The firmware's build leaves the tuner out.
+    // The firmware's build leaves both tuners out.
     if (AmsBackend* ams = AmsState::instance().get_backend()) {
         in.has_tip_forming_tuning = ams->as<ITipForming>() != nullptr;
     }
+    in.has_extruder_drive = state.get_discovery().extruder_drive(
+                                state.temperature_state().active_extruder_name()) != nullptr;
 #endif
     in.z_offset_reapplied_per_head = profile.z_offset_reapplied_per_head();
     in.z_strategy = profile.z_offset_calibration_strategy();
@@ -78,9 +81,11 @@ CatalogInputs catalog_inputs_from(const PrinterState& state) {
     }
     const auto probe = z_probe_type();
     in.nozzle_contact_probe = sensors::probe_contacts_nozzle(probe);
-    in.probe_sets_nozzle_height = sensors::probe_sets_nozzle_height(probe) ||
-                                  sensors::ProbeSensorManager::instance().z_probe_sets_z_by_touch();
     const auto& hardware = state.get_discovery();
+    in.probe_sets_nozzle_height =
+        sensors::probe_sets_nozzle_height(probe) ||
+        sensors::ProbeSensorManager::instance().z_probe_sets_z_by_touch() ||
+        sensors::touch_z::firmware_touch_sets_z(hardware);
     const auto& controls = hardware.heater_controls_in_config();
     in.has_heated_bed = hardware.has_heater_bed();
     in.nozzle_tuned = controls.count(state.temperature_state().active_extruder_name()) != 0;

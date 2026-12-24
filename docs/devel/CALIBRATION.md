@@ -49,13 +49,16 @@ cover those. The end-user view is [docs/user/guide/calibration.md](../user/guide
 | `include/ams_tip_forming.h` | `ITipForming`: the capability a filament system offers for it (AFC: `src/printer/ams_backend_afc_tip_forming.cpp`) |
 | `include/tip_forming_runner.h`, `src/ui/calibration/tip_forming_runner.cpp` | `TipFormRunner`: applies the flow's actions, owns the tune's heat, publishes `tip_form_*` |
 | `include/ui_tip_forming_overlay.h`, `src/ui/calibration/ui_tip_forming_overlay.cpp`, `ui_xml/tip_forming_overlay.xml`, `src/ui/calibration/ui_tip_forming_sketch.cpp` | Calibration -> Tip Forming, with `<hotend_side_view>` and `<tip_shape_sketch>` |
+| `include/rotation_distance.h`, `src/calibration/rotation_distance.cpp` | Rotation distance: the drive as the config reports it, the measure-and-trim formula and its verdicts, the known-extruder table. No LVGL |
+| `include/rotation_distance_flow.h`, `src/calibration/rotation_distance_flow.cpp` | `rotation_distance::Flow`: events in, actions out |
+| `include/rotation_distance_runner.h`, `src/ui/calibration/rotation_distance_runner.cpp` | `RotationDistanceRunner`: applies the flow's actions, owns the heat and the save, publishes `rot_dist_*` |
+| `include/ui_rotation_distance_overlay.h`, `src/ui/calibration/ui_rotation_distance_overlay.cpp`, `ui_xml/rotation_distance_overlay.xml`, `src/ui/calibration/ui_rotation_distance_sketch.cpp` | Calibration -> Rotation distance |
 
 Tests: `tests/unit/test_calibration_catalog.cpp` (`[calibration_catalog]`),
 `tests/unit/test_calibration_routines.cpp` (`[calibration_routines]`),
 `tests/unit/test_calibration_run.cpp` and `tests/unit/test_calibration_run_finish.cpp`
 (`[calibration_run]`), `tests/unit/test_calibration_history.cpp` (`[calibration_history]`,
-`[calibration_hub]`), `tests/unit/test_save_config_watch.cpp` (`[save_config]`),
-`tests/unit/test_save_config_policy.cpp` (`[save_config_policy]`),
+`[calibration_hub]`), `tests/unit/test_save_config.cpp` (`[save_config]`, `[save_config_policy]`),
 `tests/unit/test_pid_calibrate_collector.cpp` (`[pid_calibrate]`),
 `tests/unit/test_z_offset_calibration_send.cpp`, and the tip forming tuner's
 `tests/unit/test_tip_forming.cpp` (`[tip_forming]`), `test_tip_forming_flow.cpp`
@@ -109,6 +112,7 @@ constexpr std::array<StepRow, kBuiltinCount> kBuiltin{{
 | `first_layer_coach` | First-layer coach | OnRequest | always; the screen refuses to start without a reported Z offset or `[respond]` |
 | `vibration_check` | Vertical artifact check | OnRequest | `SupportsRippleCheck` |
 | `tip_forming` | Tip forming | OnRequest | the filament system forms tips the screen can tune |
+| `rotation_distance` | Rotation distance | OnRequest | the config gives the active extruder a `rotation_distance` |
 
 The "Shown when" column is `applies()` (`src/printer/calibration_catalog.cpp#applies`), which
 mirrors the capability conditions the Advanced panel's old calibration rows used.
@@ -124,8 +128,10 @@ adjusts each kept row for this printer:
 - **Z offset is absent** when the printer's firmware sets the nozzle height from its probe
   (`probe_sets_nozzle_height()`: Creality's PRTouch on the K1 and K2 series), or from a probe set
   up to touch the bed (`ProbeSensorManager::z_probe_sets_z_by_touch()`: a Cartographer with a touch
-  model, a Beacon with `home_method: contact`). Nothing is left to calibrate there, so neither the
-  Calibration screen nor the guided run offers it.
+  model, a Beacon with `home_method: contact`), or from a nozzle touch the firmware runs itself
+  (`touch_z::firmware_touch_sets_z()`: Jacobean's K2 `[prtouch]`, whose `PRTOUCH_HOME` sets Z at
+  every `START_PRINT` while a Cartographer does the scanning). Nothing is left to calibrate there,
+  so neither the Calibration screen nor the guided run offers it.
 - **A database tier replaces the default tier** for any step the printer's entry names.
 
 `CatalogInputs` is plain data so the catalog is testable without a printer.
@@ -222,8 +228,14 @@ runs any of it.
 | Kalico K2 port | `motor_calibration` | per motor (X, Y; Z and Z1 with a `stepper_z1`): `M84`, the hands-on prompt (printhead to the middle, bed to the bottom), `MOTOR_CALIBRATE AXIS=<m>`, and the same again at once when the firmware answers "Calibration should be run with the printhead in the middle and the bed at the bottom."; done on "MOTOR_CALIBRATE: completed" |
 | | `extruder_calibration` | `MOTOR_CALIBRATE AXIS=E STAGE=encoder`, a power cycle, Continue, `MOTOR_CALIBRATE AXIS=E STAGE=offset` |
 | | `belt_tension` | `BELT_TENSION`, or `BELT_TENSION AXES=X` / `AXES=Y` |
-| | `cutter` | `CALIBRATE_CUT_POS` |
+| | `cutter` | `CALIBRATE_CUT_POS`; its bar follows the firmware's `Cut calibration: probing X=<x>` lines between `[box] pre_cut_cal_pos_x` and `check_cut_pos_x_min` (fallbacks -5.0 and -9.5), 100% on `Cut calibration complete` |
 | | `probe_scan_calibration` | mixed probe mode (`[prtouch]` and `[cartographer]`): `G28`, `PRTOUCH_SCAN_CALIBRATE` |
+
+**Progress inside one command.** A `RoutineAction` may carry a `ProgressSource` (its console-line
+prefix, its done prefix, and the config keys holding the two ends of the range it counts across).
+`ScriptedStep` then reports `(finished actions + fraction of this one) / actions`, with the matched
+line as `StepProgress::detail`; the fraction never moves backward. An action with none, every other
+routine and any firmware row without one, counts finished actions only.
 
 **Running one.** Every routine tile on the Calibration screen calls `on_firmware_routine_clicked`
 with its step id. `CalibrationRoutineOverlay` shows the routine's intro (`calibration_intro`: what
@@ -318,6 +330,7 @@ starts from, is absent, so the tile falls back to its tier line.
 | `z_offset` | A Beacon proximity model's `model_offset`, else a Cartographer touch model's then scan model's `z_offset`, else the first probe-type section with a nonzero `z_offset`. Zero counts as untuned |
 | `heaters` | The `[extruder]` `control` when it is `pid`, `pid_v` or `mpc` ("PID", "MPC"). A vendor's shipped values count |
 | `bed_mesh` | A saved `[bed_mesh <name>]` profile, `default` preferred ("profile default") |
+| `probe_scan_calibration` | A saved `[cartographer scan_model <name>]`, `default` preferred ("model default"): what Jacobean's `PRTOUCH_SCAN_CALIBRATE` saves |
 | `input_shaper` | `shaper_type_<axis>` and `shaper_freq_<axis>` for each axis with a frequency above 0 ("X: MZV 36.7 · Y: EI 47.6") |
 
 **The fallback probe rule.** Jacobean's K2 firmware keeps a Creality `[prtouch]` section beside a
@@ -892,6 +905,69 @@ answer first, and only a save that lands is recorded. The nozzle is turned off a
 
 ---
 
+## Rotation Distance
+
+Calibration -> Rotation distance is Klipper's measure-and-trim procedure
+(Klipper's own Rotation Distance page), guided. The user marks hand-fed filament, types the
+caliper's reading from a fixed point to the mark, the printer extrudes, and the user types what
+is left. The new value is `old * actual / requested`.
+
+**Length.** 100 mm when the mark is at least 110 mm out. Nearer marks feed less, in 10 mm steps
+down to 50 mm at 60 mm (`extrude_length_for()`), so a slightly long result still leaves a mark. It
+goes out at 1 mm/s in 10 mm commands (less when
+`max_extrude_only_distance` is smaller), each with relative E and flow at 100% inside
+`SAVE_GCODE_STATE`. Stop acts between commands.
+
+**Which value it scales.** Klipper's status does not report `rotation_distance`, and
+`configfile.settings` keeps the startup value after a live change. The runner sends
+`SET_EXTRUDER_ROTATION_DISTANCE` without `DISTANCE` and reads the console answer
+(`parse_live_reply()`), falling back to the config.
+
+**When a save is live.** Klipper answers an unknown command with an info line, not an error, so a
+Klipper without `SET_EXTRUDER_ROTATION_DISTANCE` (before 2022-01-29) would seem to accept the save.
+Only an answer to the query above proves the command (`Flow::live_command_known()`). Without one
+the value is saved for the next restart, the screen says so, and it does not offer Run again:
+the old value still runs.
+
+**Verdicts** (`rotation_distance::evaluate()`):
+
+| Off by | Verdict | Offers |
+|--------|---------|--------|
+| up to 0.5% | Accurate | nothing to save: a caliper cannot tell |
+| up to 10% | Trim | Run again, or Save, live when the command is known, through `rules::rotation_distance()` |
+| more | GearSuspect | the known extruders that fit, or Run again. With no fit, or after "None of these", Save anyway (the distance alone, as for Trim) once a second pass lands within 5% of the first (`Flow::far_off_repeated()`): a mistyped distance looks the same as a wrong gear |
+| hardly moved | NoFeed | what to check |
+| mark went inside | MarkGone | a 20 mm pass, which only rules a gear error in or out |
+
+**Correcting a distance.** The result keeps both typed distances, and `Flow::correct_mark()` and
+`Flow::measured()` work it out again from a new one without another extrusion.
+
+**The drawing.** `<rotation_distance_sketch>` follows the stage: a caliper from the tube's rim to
+the mark, the strand moving while the printer feeds, and on the result the gap between where the
+mark stopped and where it should have. Klipper reports nothing while it extrudes, so the position
+comes from the time and the commanded speed (`Flow::extruding_mm()`), held at the end of each
+command until its reply. Its parts (strand, PTFE tube, caliper, shapes, text) are
+`include/illustration_kit.h`, for any drawn instruction. `HELIX_MOCK_EXTRUDE_REALTIME=1` makes the
+mock take as long as the printer does.
+
+**A wrong gear ratio.** The formula hides one behind an odd `rotation_distance`, so a result
+over 10% off is compared as filament per motor turn (`rotation_distance / gear_ratio`, scaled by
+what was measured) with `known_extruders()`. That number does not identify an extruder by itself
+(Clockwork 2 and Orbiter 2 are 2% apart), so the screen lists the fits and the user picks.
+Extruders geared as the config already says are left out. `rules::extruder_gearing()` writes
+`gear_ratio` and the measured `rotation_distance` together and restarts Klipper, and the screen
+asks for a second measurement.
+
+A new row in `known_extruders()` needs the maker's own published Klipper values, not a user's
+config.
+
+**What it refuses.** A job, a pending preheat, an extruder with no `rotation_distance`, and a
+lane seated in the toolhead (`AmsState::lane_seated()`): a filament system's filament cannot be
+marked and fed by hand. A tool change during the run ends it, since `G1 E` moves the active
+extruder.
+
+Each extruder section is measured on its own. The firmware (ESP32) build leaves the screen out.
+
 ## The First-Layer Coach
 
 Calibration -> First-layer coach (#1840) tunes the Z offset by eye and touch on a test
@@ -1023,6 +1099,9 @@ at once.
 - `./build/bin/helix-screen --test -vv`, then Advanced > Calibration, drives the screen and the
   run against the mock printer. `HELIX_MOCK_AMS=afc` adds the Tip forming tile: the mock rig
   serves `AFC/AFC.cfg` and `[AFC_form_tip]` as AFC ships them.
+- The mock's extruder is a Clockwork 2 (22.679, 50:10) and answers
+  `SET_EXTRUDER_ROTATION_DISTANCE`. The result follows the distances you type: 120 then 23 is a
+  trim, 120 then 42 is a gear mismatch with two fits.
 - `HELIX_MOCK_KALICO=1` makes the mock report Kalico: MPC heater control, and `SAVE_CONFIG
   RESTART=0` that writes without restarting
   ([MOCK_ENVIRONMENT_VARIABLES.md](MOCK_ENVIRONMENT_VARIABLES.md#helix_mock_kalico)).

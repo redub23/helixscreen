@@ -535,8 +535,11 @@ void NavigationManager::switch_to_panel_impl(int panel_id) {
     // for any overlays being cleared (e.g., settings overlay needs on_deactivate to save).
     // Persistent overlays (e.g., PrintStatusPanel) are SKIPPED — they continue
     // collecting data (temperature history) in the background across navbar switches.
-    for (lv_obj_t* panel : panel_stack_) {
-        bool is_persistent = persistent_overlay_instances_.count(panel) > 0;
+    // One held under an unasked cover is already deactivated, and is told it is left.
+    for (size_t i = 0; i < panel_stack_.size(); ++i) {
+        lv_obj_t* panel = panel_stack_[i];
+        const bool is_persistent =
+            persistent_overlay_instances_.count(panel) > 0 && !held_under_unasked(i);
 
         if (!is_persistent) {
             // Call on_deactivate() if this overlay has a registered instance
@@ -1079,6 +1082,12 @@ lv_obj_t* NavigationManager::top_overlay() const {
     return panels_.is_main_panel(top) ? nullptr : top;
 }
 
+const char* NavigationManager::top_overlay_fault_title() const {
+    lv_obj_t* top = top_overlay();
+    const IPanelLifecycle* view = top ? lifecycle_of(top) : nullptr;
+    return view ? view->fault_title() : nullptr;
+}
+
 void NavigationManager::publish_top_overlay() const {
     std::string id;
     if (panel_stack_.size() > 1 && panel_stack_.back()) {
@@ -1416,6 +1425,46 @@ IPanelLifecycle* NavigationManager::resolve_overlay_lifecycle(lv_obj_t* overlay_
     return it->second;
 }
 
+IPanelLifecycle* NavigationManager::lifecycle_at(size_t index) {
+    if (index == 0) {
+        return panels_.instance(static_cast<int>(active_panel_));
+    }
+    auto it = overlay_instances_.find(panel_stack_[index]);
+    return it != overlay_instances_.end() ? it->second : nullptr;
+}
+
+bool NavigationManager::held_under_unasked(size_t index) {
+    if (index + 1 >= panel_stack_.size()) {
+        return false;
+    }
+    for (size_t above = index + 1; above < panel_stack_.size(); ++above) {
+        const IPanelLifecycle* cover = lifecycle_at(above);
+        if (!cover || !cover->opens_unasked()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void NavigationManager::deactivate_covered(bool unasked) {
+    const auto reason = unasked ? DeactivateReason::Suspended : DeactivateReason::NavigateAway;
+    size_t index = panel_stack_.empty() ? 0 : panel_stack_.size() - 1;
+    while (true) {
+        IPanelLifecycle* view = lifecycle_at(index);
+        // A view opened over an unasked cover leaves what the cover held, too.
+        const bool holds_next = !unasked && index > 0 && view && view->opens_unasked();
+        if (view) {
+            spdlog::trace("[NavigationManager] Deactivating covered {} ({})", view->get_name(),
+                          deactivate_reason_name(reason));
+            view->on_deactivate(reason);
+        }
+        if (!holds_next) {
+            return;
+        }
+        --index;
+    }
+}
+
 void NavigationManager::push_overlay(lv_obj_t* overlay_panel, bool hide_previous) {
     if (!overlay_panel) {
         spdlog::error("[NavigationManager] Cannot push NULL overlay panel");
@@ -1512,24 +1561,9 @@ void NavigationManager::push_overlay(lv_obj_t* overlay_panel, bool hide_previous
 
         // Lifecycle: Deactivate what's currently visible before showing new overlay
         if (is_first_overlay) {
-            // Deactivate main panel when first overlay covers it
             mgr.main_panel_deactivated_for_overlay_ = true;
-            if (mgr.panels_.instance(static_cast<int>(mgr.active_panel_))) {
-                spdlog::trace("[NavigationManager] Deactivating main panel {} for overlay",
-                              static_cast<int>(mgr.active_panel_));
-                mgr.panels_.instance(static_cast<int>(mgr.active_panel_))
-                    ->on_deactivate(DeactivateReason::NavigateAway);
-            }
-        } else {
-            // Deactivate previous overlay if stacking
-            lv_obj_t* prev_overlay = mgr.panel_stack_.back();
-            auto it = mgr.overlay_instances_.find(prev_overlay);
-            if (it != mgr.overlay_instances_.end() && it->second) {
-                spdlog::trace("[NavigationManager] Deactivating previous overlay {}",
-                              it->second->get_name());
-                it->second->on_deactivate(DeactivateReason::NavigateAway);
-            }
         }
+        mgr.deactivate_covered(lc && lc->opens_unasked());
 
         lv_obj_t* screen = lv_obj_get_screen(overlay_panel);
         if (screen && is_first_overlay) {
@@ -1686,7 +1720,14 @@ void NavigationManager::close_overlay(lv_obj_t* overlay_panel) {
             return;
         }
         // Buried: drop it from the stack and retire it without disturbing the
-        // overlay that covers it (it is already hidden).
+        // overlay that covers it (it is already hidden). One held under an
+        // unasked cover has not been told it is left yet.
+        const auto index = static_cast<size_t>(it - mgr.panel_stack_.begin());
+        if (mgr.held_under_unasked(index)) {
+            if (IPanelLifecycle* view = mgr.lifecycle_at(index)) {
+                view->on_deactivate(DeactivateReason::NavigateAway);
+            }
+        }
         mgr.panel_stack_.erase(it);
         mgr.publish_top_overlay();
         mgr.retire_overlay(root);
@@ -2064,6 +2105,12 @@ lv_obj_t* top_overlay() {
                                              : NavigationManager::instance().top_overlay();
 }
 
+const char* top_overlay_fault_title() {
+    return NavigationManager::is_destroyed()
+               ? nullptr
+               : NavigationManager::instance().top_overlay_fault_title();
+}
+
 lv_obj_t* app_layout() {
     return NavigationManager::is_destroyed() ? nullptr : NavigationManager::instance().app_layout();
 }
@@ -2117,6 +2164,10 @@ std::shared_ptr<bool> subjects_lifetime() {
 
 bool main_panel_covered() {
     return NavigationManager::instance().main_panel_deactivated_for_overlay();
+}
+
+bool has_open_overlays() {
+    return NavigationManager::instance().has_open_overlays();
 }
 
 int side_navbar_width() {

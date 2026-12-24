@@ -8,6 +8,7 @@
 #include "core/observer_factory.h"
 #include "core/update_queue.h"
 #include "exception_policy.h"
+#include "gcode_ops_detector.h"
 #include "gcode_parser.h"
 #include "json_utils.h"
 #include "material_z_offset_state.h"
@@ -30,7 +31,9 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -386,6 +389,7 @@ void ActivePrintMediaManager::describe_archive_plate(const std::string& filename
             }
             spdlog::warn("[ActivePrintMediaManager] Reading plate {} of '{}' failed: {}", plate,
                          filename, error);
+            helix::material_zoffset::MaterialZOffsetState::instance().note_print_file_unreadable();
             schedule_thumbnail_retry(filename);
         });
     three_mf::ThreeMfReader(api_->transfers())
@@ -425,6 +429,89 @@ void ActivePrintMediaManager::describe_archive_plate(const std::string& filename
                 }),
             on_error);
 #endif
+}
+
+void ActivePrintMediaManager::note_start_material(const std::string& gcode_path,
+                                                  const FileMetadata* metadata) {
+    auto& offsets = helix::material_zoffset::MaterialZOffsetState::instance();
+    StartMaterialRead read;
+    read.gcode_path = gcode_path;
+    read.generation = start_material_generation_;
+    if (metadata) {
+        read.first_filament = helix::material_zoffset::first_filament(metadata->filament_type);
+    }
+    if (!offsets.material_from_print_file() || !api_) {
+        if (read.first_filament) {
+            offsets.note_print_file(*read.first_filament);
+        }
+        return;
+    }
+    // The filament list names every filament of the project, printed or not, so
+    // its first entry can be one this print never uses.
+    offsets.note_print_file_pending();
+    if (metadata && metadata->gcode_start_byte > 0) {
+        // Moonraker's start byte is the first G or M line, past any thumbnails;
+        // the start call can come a little before it.
+        constexpr uint64_t kLead = 16 * 1024;
+        constexpr size_t kStartBlockBytes = 32 * 1024;
+        const uint64_t start = metadata->gcode_start_byte;
+        read.offset = start > kLead ? start - kLead : 0;
+        read.length = static_cast<size_t>(start - read.offset) + kStartBlockBytes;
+        read.covers_start = true;
+    } else {
+        read.length = helix::kPrinterStopScanBytes;
+    }
+    read_start_material(read);
+}
+
+void ActivePrintMediaManager::read_start_material(const StartMaterialRead& read) {
+    api_->transfers().download_file_range(
+        "gcodes", read.gcode_path, read.offset, read.length,
+        [this, tok = lifetime_.token(), read](const std::string& head) {
+            // bg thread: parse locally only.
+            const auto material = helix::gcode::print_start_param(head, "MATERIAL");
+            // A window that may have ended before the start call says nothing
+            // about whether the file has one.
+            const bool whole = read.covers_start || head.size() < read.length;
+            tok.defer("ActivePrintMediaManager::start_material", [this, read, material, whole]() {
+                if (read.generation != start_material_generation_) {
+                    return;
+                }
+                auto& offsets = helix::material_zoffset::MaterialZOffsetState::instance();
+                if (material) {
+                    offsets.note_print_file(*material);
+                    return;
+                }
+                const bool guess = whole && read.first_filament;
+                spdlog::info("[ActivePrintMediaManager] No print start call found in '{}': {}",
+                             read.gcode_path,
+                             guess ? "taking its first filament " + *read.first_filament
+                                   : std::string("its material is unknown"));
+                if (guess) {
+                    offsets.note_print_file(*read.first_filament);
+                } else {
+                    offsets.note_print_file_unreadable();
+                }
+            });
+        },
+        lifetime_.bg_cb(
+            "ActivePrintMediaManager::start_material_error",
+            [this, read](const MoonrakerError& err) {
+                if (read.generation != start_material_generation_) {
+                    return;
+                }
+                spdlog::warn("[ActivePrintMediaManager] Could not read the start of '{}' for its "
+                             "material ({} retries left): {}",
+                             read.gcode_path, read.retries_left, err.message);
+                if (read.retries_left > 0 && api_) {
+                    StartMaterialRead again = read;
+                    --again.retries_left;
+                    read_start_material(again);
+                    return;
+                }
+                helix::material_zoffset::MaterialZOffsetState::instance()
+                    .note_print_file_unreadable();
+            }));
 }
 
 void ActivePrintMediaManager::process_filename(const char* raw_filename) {
@@ -576,6 +663,9 @@ void ActivePrintMediaManager::load_thumbnail_for_file(const std::string& filenam
     // The materials belong to the file being loaded; until its metadata says,
     // they are unknown.
     printer_state_.print_state().set_print_materials({});
+    ++start_material_generation_;
+    auto& offsets = helix::material_zoffset::MaterialZOffsetState::instance();
+    offsets.note_print_file_pending();
 
     // One staleness context per load. Creating it bumps thumbnail_load_generation_,
     // so every callback still in flight from an earlier load now reports stale.
@@ -594,6 +684,7 @@ void ActivePrintMediaManager::load_thumbnail_for_file(const std::string& filenam
     if (!helix::gcode::names_a_print_file(filename)) {
         spdlog::debug("[ActivePrintMediaManager] '{}' names no file - no metadata to load",
                       filename);
+        offsets.note_print_file_unreadable();
         return;
     }
 
@@ -637,8 +728,7 @@ void ActivePrintMediaManager::load_thumbnail_for_file(const std::string& filenam
                 }
 
                 printer_state_.print_state().set_print_materials(materials_in_metadata(metadata));
-                helix::material_zoffset::MaterialZOffsetState::instance().note_print_file(
-                    helix::material_zoffset::first_filament(metadata.filament_type));
+                note_start_material(metadata_filename, &metadata);
                 helix::print_cost::ActivePrintCost::instance().set_file(metadata_filename,
                                                                         metadata);
 
@@ -898,6 +988,7 @@ void ActivePrintMediaManager::load_thumbnail_for_file(const std::string& filenam
                                    "Thumbnail metadata fetch of '" + metadata_filename + "'",
                                    [this, filename, metadata_filename, ctx]() {
                                        self_serve_from_gcode(filename, metadata_filename, ctx);
+                                       note_start_material(metadata_filename, nullptr);
                                    })](const MoonrakerError& err) { retry(err.message); },
         true // silent - don't trigger RPC_ERROR event/toast
     );

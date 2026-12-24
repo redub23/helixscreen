@@ -17,8 +17,10 @@
 
 #include "image_cache_env.h"
 #include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::timer_cb: LVGL has no getter
+#include "memory_monitor.h"
 #include "print_lifecycle_state.h"
 #include "printer_print_state.h"
+#include "system/crash_handler.h"
 
 // Private LVGL header for direct flush_cb capture (matches application.cpp pattern)
 #include "ui_effects.h"
@@ -40,6 +42,7 @@
 #include "i_moonraker_client.h"
 #include "locale_formats.h"
 #include "lvgl.h"
+#include "lvgl/src/core/lv_global.h"                            // img_cache
 #include "lvgl/src/misc/cache/instance/lv_image_cache.h"        // not in the lvgl.h umbrella
 #include "lvgl/src/misc/cache/instance/lv_image_header_cache.h" // not in the lvgl.h umbrella
 #include "lvgl/src/misc/lv_timer_private.h" // lv_timer_t::period; LVGL has no period getter
@@ -72,6 +75,7 @@
 #include <cstdlib>
 #include <functional>
 #include <string>
+#include <thread>
 
 #ifdef HELIX_DISPLAY_SDL
 #include "app_globals.h" // For app_request_quit()
@@ -141,7 +145,8 @@ long env_count(const char* name, long fallback) {
     return parsed;
 }
 
-/// Sizes LVGL's decoded-image cache from the environment. 0, the default, leaves it off.
+/// Sizes LVGL's decoded-image cache: HELIX_IMAGE_CACHE_KB when set, else the board's
+/// memory tier decides (image_cache_budget_bytes).
 ///
 /// Any size is safe. An image whose decoded size exceeds the whole cache cannot be
 /// stored - LVGL reports that before it evicts anything - and
@@ -150,23 +155,40 @@ long env_count(const char* name, long fallback) {
 /// buys less, it does not blank anything.
 ///
 /// Decoded size is the source asset's w*h*4: lodepng always produces ARGB8888, so a
-/// 16bpp panel does not shrink it. Shipped printer PNGs reach 18 MB decoded, well beyond
-/// any cache worth giving an embedded board.
-void apply_image_cache_env() {
-    const long cache_kb = env_count("HELIX_IMAGE_CACHE_KB", 0);
-    const uint32_t bytes = helix::image_cache_bytes(cache_kb);
-    if (bytes == 0) {
-        return;
-    }
-    if (cache_kb > helix::kImageCacheMaxKb) {
+/// 16bpp panel does not shrink it. Shipped printer PNGs reach 10 MB decoded.
+uint32_t image_cache_budget() {
+    const long env_kb = env_count("HELIX_IMAGE_CACHE_KB", -1);
+    if (env_kb > helix::kImageCacheMaxKb) {
         spdlog::warn("[DisplayManager] HELIX_IMAGE_CACHE_KB={} is over the {} KB cap, using {} KB",
-                     cache_kb, helix::kImageCacheMaxKb, helix::kImageCacheMaxKb);
+                     env_kb, helix::kImageCacheMaxKb, helix::kImageCacheMaxKb);
     }
-    lv_image_cache_resize(bytes, false);
-    spdlog::info("[DisplayManager] Image cache: {} KB", bytes / 1024u);
+    const uint32_t bytes = helix::image_cache_budget_bytes(
+        env_kb >= 0 ? std::optional<long>(env_kb) : std::nullopt, helix::get_system_memory_info());
+    spdlog::info("[DisplayManager] Image cache budget: {} KB{}", bytes / 1024u,
+                 env_kb >= 0 ? " (HELIX_IMAGE_CACHE_KB)" : "");
+    return bytes;
 }
 
 } // namespace
+
+namespace helix {
+
+void apply_image_cache_bytes(uint32_t bytes) {
+    spdlog::info("[DisplayManager] Image cache: {} KB", bytes / 1024u);
+    if (bytes == 0) {
+        crash_handler::breadcrumb::note("lvgl_imgcache", "drop");
+        lv_image_cache_drop(nullptr);
+    }
+    lv_image_cache_resize(bytes, false);
+}
+
+} // namespace helix
+
+void DisplayManager::on_memory_pressure(helix::MemoryPressureLevel level) {
+    if (m_image_cache) {
+        m_image_cache->on_pressure(level);
+    }
+}
 
 void DisplayManager::schedule_brightness_reassert() {
     // Schedule delayed brightness override to counteract ForgeX's delayed_gcode.
@@ -199,9 +221,19 @@ bool DisplayManager::init(const Config& config) {
     lv_init();
 
     // lv_init() builds both cache objects even when lv_conf.h sizes them at 0,
-    // so they can be sized here rather than at compile time. Both default to 0,
-    // which is the behaviour every board ships with today.
-    apply_image_cache_env();
+    // so they can be sized here rather than at compile time.
+    m_image_cache = std::make_unique<helix::ImageCacheGovernor>(image_cache_budget());
+    m_image_cache->on_pressure(helix::MemoryPressureLevel::none);
+    m_image_cache->watch(helix::MemoryMonitor::instance());
+    // The governor empties the cache from a pressure responder at once; this poll catches
+    // the return to no pressure, which fires no responder. The monitor publishes its level
+    // lock-free, so reading it here stays on the main thread.
+    m_image_cache_pressure_timer.reset(lv_timer_create(
+        [](lv_timer_t* t) {
+            static_cast<DisplayManager*>(lv_timer_get_user_data(t))
+                ->on_memory_pressure(helix::MemoryMonitor::instance().pressure_level());
+        },
+        5000, this));
 
     // Register LVGL log handler immediately after lv_init() so that DRM/fbdev
     // driver errors are captured via spdlog (lv_init resets callbacks, so this
@@ -409,6 +441,7 @@ bool DisplayManager::init(const Config& config) {
                  m_refresh_timing.refr_period_ms, m_refresh_timing.scope_all ? "all" : "display",
                  m_refresh_timing.screensaver_refr_period_ms, m_refresh_timing.loop_min_sleep_ms,
                  m_refresh_timing.screensaver_loop_min_sleep_ms);
+    start_touch_pacing();
 
 #if HELIX_ENABLE_SCREENSAVER
     // The gate halves the screensaver budget during prints and keys stored levels by display path.
@@ -559,6 +592,7 @@ void DisplayManager::shutdown() {
 
     m_sleep.abandon_lvgl_state();
     m_brightness_reassert_timer.reset();
+    m_image_cache_pressure_timer.reset();
     m_pointer_reopen_timer.reset();
 
     // Release backends
@@ -796,6 +830,24 @@ void DisplayManager::finish_input_setup(int scroll_throw, int scroll_limit) {
     });
 }
 
+void DisplayManager::start_touch_pacing() {
+    helix::FramePacingFacts facts;
+    facts.board = helix::board::current();
+    facts.drm = m_backend->type() == DisplayBackendType::DRM;
+    facts.panel_mhz = m_backend->panel_refresh_mhz();
+    facts.cores = std::thread::hardware_concurrency();
+    facts.forced_period_ms = m_refresh_timing.touch_refr_period_ms;
+    facts.global_period_set = m_refresh_timing.refr_period_ms != 0;
+    const helix::FramePacing pacing = helix::decide_frame_pacing(facts);
+    m_touch_pacer.start(m_display, pacing,
+                        facts.global_period_set ? m_refresh_timing.refr_period_ms
+                                                : LV_DEF_REFR_PERIOD);
+    spdlog::info("[FramePacing] While touched: {} ({}; board {}, panel {:.2f} Hz, {} cores)",
+                 pacing.period_ms != 0 ? fmt::format("{} ms", pacing.period_ms) : "unchanged",
+                 pacing.reason, helix::board::current_info().key, facts.panel_mhz / 1000.0,
+                 facts.cores);
+}
+
 void DisplayManager::service_vt_switch() {
     if (!m_backend) {
         return;
@@ -843,12 +895,37 @@ void DisplayManager::setup_keyboard_group() {
 
 // Static Timing Functions
 
-void DisplayManager::wait_for_work(uint32_t ms) {
-    if (m_input_wait.active()) {
-        m_input_wait.wait(ms);
+void DisplayManager::watch_input_awake() {
+    if (!m_touch_pacer.enabled()) {
+        if (m_input_wait.active()) {
+            m_input_wait.end();
+        }
         return;
     }
-    delay(ms);
+    // Devices come and go: a USB touch panel plugged in, the volume keys opened later.
+    m_input_wait.watch_awake(m_backend->input_wake_sources(), m_touch_pacer.period_ms());
+}
+
+void DisplayManager::wait_for_work(uint32_t ms) {
+    m_touch_pacer.update(is_display_sleeping());
+    if (m_touch_pacer.fast()) {
+        // The pass before the touch worked out ms from the slower period.
+        ms = std::min(ms, m_touch_pacer.period_ms());
+    }
+    if (!is_display_sleeping() && m_backend) {
+        watch_input_awake();
+    }
+    if (!m_input_wait.active()) {
+        delay(ms);
+        return;
+    }
+    m_input_wait.wait(ms);
+    if (m_touch_pacer.fast() && m_touch_pacer.frame_due()) {
+        // The frame about to be drawn cannot start until the last one is on the panel, so
+        // that wait comes first and the frame shows where the finger is after it.
+        m_backend->wait_frame_shown();
+        m_input_wait.read_arrived();
+    }
 }
 
 void DisplayManager::delay(uint32_t ms) {

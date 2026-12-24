@@ -22,6 +22,7 @@ calibration_pid_panel.xml
 calibration_routine_overlay.xml
 calibration_run_overlay.xml
 calibration_tool_offset_panel.xml
+camera_settings_overlay.xml
 calibration_zoffset_panel.xml
 clock_face_picker.xml
 components/action_prompt_button.xml
@@ -43,7 +44,6 @@ components/calibration_run_pick_row.xml
 components/calibration_run_prereq_row.xml
 components/calibration_run_result_row.xml
 components/calibration_run_step_row.xml
-components/camera_config_modal.xml
 components/camera_fullscreen.xml
 components/dashboard_row.xml
 components/dashboard_tile.xml
@@ -78,6 +78,7 @@ panel_belt_tension.xml
 printer_dashboard_overlay.xml
 printer_image_tagger_overlay.xml
 qr_scanner_overlay.xml
+rotation_distance_overlay.xml
 rotation_probe_screen.xml
 screws_tilt_panel.xml
 screws_tilt_share_modal.xml
@@ -95,7 +96,7 @@ timelapse_settings_overlay.xml
 timelapse_video_card.xml
 timelapse_videos_overlay.xml
 tip_forming_overlay.xml
-toolhead_preset_config_modal.xml
+toolhead_preset_overlay.xml
 touch_calibration_overlay.xml
 update_notify_modal.xml
 wizard_ams_identify.xml
@@ -108,8 +109,10 @@ wizard_heater_select.xml
 wizard_language_chooser.xml
 wizard_led_select.xml
 wizard_printer_identify.xml
+wizard_region_units.xml
 wizard_screen_power.xml
 wizard_summary.xml
 wizard_telemetry.xml
 wizard_touch_calibration.xml
 wizard_wifi_setup.xml
+recovery_fault_overlay.xml

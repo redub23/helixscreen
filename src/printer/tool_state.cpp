@@ -11,6 +11,7 @@
 
 #include "tool_state.h"
 
+#include "ams_own_tool_numbers.h"
 #include "ams_state.h"
 #include "config.h"
 #include "core/data_root_resolver.h"
@@ -148,6 +149,7 @@ void ToolState::deinit_subjects() {
     ams_topology_tool_count_ = 0;
     ams_topology_tool_to_slot_.clear();
     ams_topology_tool_extruder_.clear();
+    ams_topology_tool_numbers_.clear();
     // The editable-axis subjects die below; the staged half of follows_axis()
     // must not outlive them into the next printer.
     firmware_staged_axes_ = {};
@@ -188,6 +190,7 @@ void ToolState::init_tools(const helix::PrinterDiscovery& hardware) {
     ams_topology_tool_count_ = 0;
     ams_topology_tool_to_slot_.clear();
     ams_topology_tool_extruder_.clear();
+    ams_topology_tool_numbers_.clear();
 
     // Which offsets this printer keeps per toolhead, and the model that reads
     // them. Asked once, here, because this is the only place ToolState sees
@@ -331,7 +334,8 @@ void ToolState::set_ams_topology(const ToolTopology& topo) {
 
     bool needs_rebuild = !ams_topology_active_ || ams_topology_tool_count_ != topo.tool_count ||
                          ams_topology_tool_to_slot_ != topo.tool_to_slot ||
-                         ams_topology_tool_extruder_ != topo.tool_extruder;
+                         ams_topology_tool_extruder_ != topo.tool_extruder ||
+                         ams_topology_tool_numbers_ != topo.tool_numbers;
     if (heads_share_heater_ != topo.heads_share_heater ||
         tools_are_lanes_ != topo.tools_are_lanes) {
         // Until the first topology, tools_ IS the printer's own tool list and
@@ -352,6 +356,7 @@ void ToolState::set_ams_topology(const ToolTopology& topo) {
     ams_topology_tool_count_ = topo.tool_count;
     ams_topology_tool_to_slot_ = topo.tool_to_slot;
     ams_topology_tool_extruder_ = topo.tool_extruder;
+    ams_topology_tool_numbers_ = topo.tool_numbers;
 
     if (needs_rebuild) {
         // Snapshot per-tool hardware mappings populated by init_tools() so we can
@@ -366,9 +371,16 @@ void ToolState::set_ams_topology(const ToolTopology& topo) {
         for (int i = 0; i < topo.tool_count; ++i) {
             ToolInfo t;
             t.index = i;
-            t.name = helix::ui::tool_label(i);
+            // A head is named by the number it owns, which skips where the
+            // printer's numbers do (T0, T2); position is the fallback.
+            const int own_number = i < static_cast<int>(topo.tool_numbers.size())
+                                       ? topo.tool_numbers[static_cast<size_t>(i)]
+                                       : -1;
+            const int label_index = own_number >= 0 ? own_number : i;
+            t.name = helix::ui::tool_label(label_index);
             // A lane is no physical tool: its head's label is head_identity()'s.
-            t.display_label = topo.tools_are_lanes ? std::string() : noun_tool_label(t.name, i);
+            t.display_label =
+                topo.tools_are_lanes ? std::string() : noun_tool_label(t.name, label_index);
             t.backend_index = 0; // fed by the filament system
             t.backend_slot =
                 (i < static_cast<int>(topo.tool_to_slot.size())) ? topo.tool_to_slot[i] : -1;
@@ -462,6 +474,7 @@ void ToolState::clear_ams_topology() {
     ams_topology_tool_count_ = 0;
     ams_topology_tool_to_slot_.clear();
     ams_topology_tool_extruder_.clear();
+    ams_topology_tool_numbers_.clear();
     heads_share_heater_ = false;
     tools_are_lanes_ = false;
     tools_.clear();
@@ -515,6 +528,28 @@ int ToolState::index_for_tool_number(int number) const {
     }
     const auto it = std::find(tool_numbers_.begin(), tool_numbers_.end(), number);
     return it == tool_numbers_.end() ? -1 : static_cast<int>(it - tool_numbers_.begin());
+}
+
+std::optional<int> ToolState::gcode_tool_number(int tool_index) const {
+    if (tool_index < 0 || tool_index >= tool_count() || !tool_numbers_pick_heads()) {
+        return std::nullopt;
+    }
+    std::vector<int> numbers = tool_numbers_;
+    // A tool changer's tools are its slots, in order, and only it knows what
+    // ASSIGN_TOOL moved.
+    AmsBackend* backend = AmsState::instance().get_backend();
+    if (const auto* live = backend ? backend->as<IOwnToolNumbers>() : nullptr;
+        live && ams_topology_active_) {
+        numbers.clear();
+        for (int slot = 0; slot < tool_count(); ++slot) {
+            numbers.push_back(live->lane_gcode_tool_number(slot));
+        }
+    }
+    if (std::all_of(numbers.begin(), numbers.end(), [](int n) { return n < 0; })) {
+        return tool_index;
+    }
+    const auto i = static_cast<size_t>(tool_index);
+    return i < numbers.size() && numbers[i] >= 0 ? std::optional<int>(numbers[i]) : std::nullopt;
 }
 
 std::string ToolState::own_part_fan_for_extruder(const std::string& extruder) const {
@@ -781,8 +816,13 @@ void ToolState::query_tool_offsets(IMoonrakerClient* client,
                 on_applied();
             }
         });
-    client->send_jsonrpc("printer.objects.query", nlohmann::json{{"objects", objects}},
-                         std::move(cb));
+    // Silent: every discovery pass asks again, a retried one included.
+    client->send_jsonrpc(
+        "printer.objects.query", nlohmann::json{{"objects", objects}}, std::move(cb),
+        [](const MoonrakerError& err) {
+            spdlog::debug("[ToolState] Tool offset query failed: {}", err.message);
+        },
+        0, /*silent=*/true);
 }
 
 std::vector<ToolInfo>& ToolState::object_tools() {

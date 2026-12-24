@@ -692,9 +692,10 @@ lv_obj_t* create_tile(lv_obj_t* container, WidgetSlot& slot, const TileCell& cel
 
 /// What the printer link says about the arrangement a populate is looking at.
 enum class LayoutReadiness {
-    Ready,    ///< CONNECTED and Klipper READY: capabilities are the printer's own
+    Ready,    ///< CONNECTED, Klipper READY, discovered: capabilities are the printer's own
     Starting, ///< CONNECTED, Klipper not READY: a transient, possibly torn-down view
-    Offline,  ///< not CONNECTED: capabilities may be another printer's or none
+    Offline,  ///< not CONNECTED, or not discovered yet: capabilities may be another
+              ///< printer's or none
 };
 
 LayoutReadiness layout_readiness() {
@@ -704,9 +705,14 @@ LayoutReadiness layout_readiness() {
         !klippy) {
         return LayoutReadiness::Offline;
     }
-    return lv_subject_get_int(klippy) == static_cast<int>(KlippyState::READY)
-               ? LayoutReadiness::Ready
-               : LayoutReadiness::Starting;
+    if (lv_subject_get_int(klippy) != static_cast<int>(KlippyState::READY)) {
+        return LayoutReadiness::Starting;
+    }
+    // Klipper can report READY long before discovery has read what the printer
+    // has, and every capability reads 0 until then.
+    lv_subject_t* discovered = lv_xml_get_subject(nullptr, "printer_hardware_discovered");
+    return discovered && lv_subject_get_int(discovered) != 0 ? LayoutReadiness::Ready
+                                                             : LayoutReadiness::Offline;
 }
 
 /// The parsed default table is ~3x its file and is wanted again only when a
@@ -912,9 +918,10 @@ PanelWidgetManager::populate_widgets(const std::string& panel_id, lv_obj_t* cont
     // it cleanly. Both halves of the condition are load-bearing — see the
     // write-back for why klippy_state alone is not enough.
     //
-    // Offline, an unedited default is resolved for display and left pending,
-    // unsaved: the capabilities in the subjects then may be a previous
-    // printer's. The first READY populate resolves it and writes once.
+    // Offline, or before discovery completes, an unedited default is resolved
+    // for display and left pending, unsaved: the capabilities in the subjects
+    // then may be a previous printer's or none. The first READY populate
+    // resolves it and writes once.
     const LayoutReadiness readiness = layout_readiness();
     const bool layout_state_transient = readiness == LayoutReadiness::Starting;
     const bool printer_ready = readiness == LayoutReadiness::Ready;
@@ -922,6 +929,14 @@ PanelWidgetManager::populate_widgets(const std::string& panel_id, lv_obj_t* cont
     // (a resolution enables and disables widgets, a restored grid is another
     // arrangement), so the list is collected again after one does.
     bool entries_replaced = false;
+    // A page the user arranged beside one still pending: its tracks move to the
+    // new grid first, since resolving the pending page stamps that grid on both.
+    if (!layout_state_transient && content_box_measured && widget_config.has_pending_anchors() &&
+        !widget_config.is_unedited_default() && !widget_config.grid_signature().empty() &&
+        widget_config.stamped_grid() != std::pair(grid_dims.cols, grid_dims.rows)) {
+        widget_config.switch_to_grid(grid_dims.cols, grid_dims.rows);
+        entries_replaced = true;
+    }
     if (layout_state_transient) {
         spdlog::debug("[PanelWidgetManager] '{}': deferring layout resolution — Klipper is not "
                       "READY, so this arrangement is transient",
@@ -1740,6 +1755,7 @@ PanelWidgetManager::swap_gated_tiles(const std::string& panel_id, lv_obj_t* cont
         lv_obj_t* tile;
         TileCell cell;
         uint32_t index;
+        bool now_gated;
     };
     std::vector<Target> targets;
     const auto& entries = get_widget_config(panel_id).page_entries(page_index);
@@ -1773,7 +1789,7 @@ PanelWidgetManager::swap_gated_tiles(const std::string& panel_id, lv_obj_t* cont
                                     lv_obj_get_style_grid_cell_row_pos(tile, LV_PART_MAIN),
                                     lv_obj_get_style_grid_cell_column_span(tile, LV_PART_MAIN),
                                     lv_obj_get_style_grid_cell_row_span(tile, LV_PART_MAIN)},
-                           static_cast<uint32_t>(lv_obj_get_index(tile))});
+                           static_cast<uint32_t>(lv_obj_get_index(tile)), flip.now_gated});
     }
 
     const CellMetrics metrics =
@@ -1784,14 +1800,17 @@ PanelWidgetManager::swap_gated_tiles(const std::string& panel_id, lv_obj_t* cont
     for (auto& t : targets) {
         auto inst = std::find_if(widgets.begin(), widgets.end(),
                                  [&t](const auto& w) { return w && t.entry->id == w->id(); });
+        WidgetReuseMap reuse;
         if (inst != widgets.end()) {
             (*inst)->detach_tile();
+            if (!t.now_gated && (*inst)->supports_reuse()) {
+                reuse[t.entry->id] = std::move(*inst);
+            }
             widgets.erase(inst);
         }
         helix::ui::safe_delete_deferred(t.tile);
 
-        WidgetReuseMap no_reuse;
-        auto slot = resolve_slot(panel_id, *t.entry, no_reuse);
+        auto slot = resolve_slot(panel_id, *t.entry, reuse);
         if (!slot) {
             continue;
         }
@@ -2101,7 +2120,8 @@ SubjectLifetime gate_subject_lifetime(const char* name) {
         std::strcmp(name, "klippy_state") == 0 ||
         std::strcmp(name, "printer_has_exclude_object") == 0 ||
         std::strcmp(name, "printer_has_bed_mesh") == 0 ||
-        std::strcmp(name, "printer_has_job_queue") == 0) {
+        std::strcmp(name, "printer_has_job_queue") == 0 ||
+        std::strcmp(name, "printer_hardware_discovered") == 0) {
         return get_printer_state().get_subjects_lifetime();
     }
     if (std::strcmp(name, "home_dryer_available") == 0) {
@@ -2115,10 +2135,11 @@ SubjectLifetime gate_subject_lifetime(const char* name) {
 
 std::vector<std::string> PanelWidgetManager::gate_subject_names(const nlohmann::json& overlay) {
     // The default layout table's subjects (slot candidates' gates and their
-    // `requires`) re-resolve a live default, and the connection pair decides
-    // when one may: a change that arrived while Klipper was not READY waits for
-    // READY to rebuild.
-    std::vector<std::string> gate_names = {"printer_connection_state", "klippy_state"};
+    // `requires`) re-resolve a live default, and the readiness subjects decide
+    // when one may: a change that arrived while Klipper was not READY, or while
+    // discovery was still running, waits for the last of them to rebuild.
+    std::vector<std::string> gate_names = {"printer_connection_state", "klippy_state",
+                                           "printer_hardware_discovered"};
     for (const auto& def : get_all_widget_defs()) {
         if (def.hardware_gate_subject) {
             gate_names.emplace_back(def.hardware_gate_subject);
@@ -2369,6 +2390,13 @@ void PanelWidgetManager::on_container_delete(lv_event_t* e) {
     }
     auto* container = static_cast<lv_obj_t*>(lv_event_get_current_target(e));
     PanelWidgetManager::instance().grid_descriptors_.erase(container);
+}
+
+void PanelWidgetManager::save_widget_config(const std::string& panel_id,
+                                            const std::string& widget_id,
+                                            const nlohmann::json& config) {
+    get_widget_config(panel_id).set_widget_config(widget_id, config);
+    ++widget_config_saves_;
 }
 
 PanelWidgetConfig& PanelWidgetManager::get_widget_config(const std::string& panel_id) {

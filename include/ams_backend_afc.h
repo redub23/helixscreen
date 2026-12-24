@@ -14,6 +14,7 @@
 #include "ams_lane_move.h"
 #include "ams_lane_recovery.h"
 #include "ams_load_sensor_place.h"
+#include "ams_loaded_lane_key.h"
 #include "ams_narration_matcher.h"
 #include "ams_next_spool.h"
 #include "ams_one_lane_per_spool.h"
@@ -189,6 +190,7 @@ struct AfcUnitInfo {
 };
 
 class AmsBackendAfc : public AmsSubscriptionBackend,
+                      public helix::ILoadedLaneKey,
                       public helix::ILaneRecovery,
                       public helix::ILaneMove,
                       public helix::INarrationMatcher,
@@ -271,6 +273,9 @@ class AmsBackendAfc : public AmsSubscriptionBackend,
             return static_cast<helix::IAmsStatistics*>(this);
         }
 #endif
+        if (tag == helix::type_tag<helix::ILoadedLaneKey>()) {
+            return static_cast<helix::ILoadedLaneKey*>(this);
+        }
         return AmsSubscriptionBackend::capability(tag);
     }
 
@@ -643,7 +648,11 @@ class AmsBackendAfc : public AmsSubscriptionBackend,
     /// LANE_MOVE LANE=<lane> DISTANCE=<mm>. AFC refuses it while printing but not
     /// while paused, so it works a strand out of the hub during a paused print.
     AmsError move_lane(int slot_index, float distance_mm,
-                       std::function<void()> on_done = nullptr) override;
+                       std::function<void(bool moved)> on_done = nullptr) override;
+    /// A lane of a unit type whose drive jogs and whose lane has a load sensor.
+    [[nodiscard]] bool lane_hand_feedable(int slot_index) const override;
+    /// The lane's `dist_hub`, when AFC published a positive one.
+    [[nodiscard]] std::optional<float> lane_hub_distance_mm(int slot_index) const override;
     /// AFC_hub's hub_clear_move_dis default (AFC_hub.py), which AFC's status does
     /// not publish, plus a margin.
     [[nodiscard]] float jog_travel_limit_mm(int slot_index) const override;
@@ -908,6 +917,10 @@ class AmsBackendAfc : public AmsSubscriptionBackend,
     void prepare_lane_repaint_locked(int slot_index, SlotInfo& slot) override;
     /// The lane's AFC config name (`lane1`), which a tag reader names it by.
     [[nodiscard]] std::string tag_lane_name(int slot_index) const override;
+    /// The lane name, which AFC's status names as `current_load`.
+    [[nodiscard]] std::string loaded_lane_key(int slot, int /*tool*/) const override {
+        return tag_lane_name(slot);
+    }
 
   private:
     /// Whether AFC has Spoolman configured, from its status `spoolman` (a URL,
@@ -1646,6 +1659,15 @@ class AmsBackendAfc : public AmsSubscriptionBackend,
     // query_lane_data() is one-shot and never retried. Cleared (re-parked) by
     // the replay itself if records still resolve to nothing.
     std::optional<std::vector<afc::LaneDataRecord>> pending_tool_lane_data_;
+
+    // Set at the end of the first status frame that mapped lanes; from then on
+    // nothing parks and the parked payload is gone. A T(n) record describes the
+    // lane that held T(n) when AFC wrote it, and AFC moves tools between lanes
+    // (SET_MAP, print-start mapping). Replayed against a later mapping it paints
+    // the tool's old lane onto its new one, and the lane's own status frame,
+    // which carries the same identity fields, never restates them to correct it.
+    // Reset with the registry in initialize_slots().
+    bool lane_data_parking_closed_ = false;
 
     // Lanes whose tool mapping the FIRMWARE asserted via a lane "map" field.
     // initialize_slots() seeds a 1:1 identity placeholder, and a T(n)-keyed

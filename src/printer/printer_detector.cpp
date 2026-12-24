@@ -24,6 +24,9 @@
 #include "probe_preparation.h"
 #include "probe_sensor_manager.h"
 #include "sort_small.h"
+#if !defined(HELIX_PLATFORM_ESP32)
+#include "system/telemetry_manager.h"
+#endif
 #include "thermal_rate_model.h"
 #include "width_sensor_manager.h"
 #include "wizard_config_paths.h"
@@ -36,6 +39,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -491,6 +496,79 @@ bool has_pattern(const std::vector<std::string>& objects, const std::string& pat
 
 namespace {
 
+/// Hostname patterns this short or shorter must be whole words: "sr", "u1" and
+/// "sw" sit inside ordinary words ("printsrv", "answer"), while a longer
+/// pattern names its model wherever it appears ("sovolzero", "mykobra3", and
+/// "k1c" in "k1cprinter", where the K1 pattern "k1" also matches).
+constexpr std::size_t kWholeWordMaxPatternLength = 2;
+
+/// True when a word ends and another begins between text[pos - 1] and text[pos].
+/// Either side may be off the string. Word edges are punctuation, a letter next
+/// to a digit, and a lowercase letter before an uppercase one, so factory names
+/// such as "K2Plus-50C1" and "FlsunSR" split where a person would.
+bool is_word_edge(const std::string& text, std::size_t pos) {
+    if (pos == 0 || pos >= text.size()) {
+        return true;
+    }
+    const auto before = static_cast<unsigned char>(text[pos - 1]);
+    const auto after = static_cast<unsigned char>(text[pos]);
+    if (!std::isalnum(before) || !std::isalnum(after)) {
+        return true;
+    }
+    if (static_cast<bool>(std::isdigit(before)) != static_cast<bool>(std::isdigit(after))) {
+        return true;
+    }
+    return std::islower(before) && std::isupper(after);
+}
+
+/// True when text[pos - 1] and text[pos] are two digits of one number.
+bool splits_number(const std::string& text, std::size_t pos) {
+    return pos > 0 && pos < text.size() &&
+           std::isdigit(static_cast<unsigned char>(text[pos - 1])) &&
+           std::isdigit(static_cast<unsigned char>(text[pos]));
+}
+
+/// helix::has_pattern for a hostname. A pattern longer than
+/// kWholeWordMaxPatternLength never cuts a number in two ("plus-5" is not in
+/// "K2Plus-50C1"). A shorter one has to be a whole word of the hostname, though
+/// a number may continue after its last digit ("v0" names "v01", not "sv08").
+bool has_hostname_pattern(const std::vector<std::string>& hostnames, const std::string& pattern) {
+    const bool anchored = !pattern.empty() && (pattern.front() == '^' || pattern.back() == '$');
+    if (anchored) {
+        return helix::has_pattern(hostnames, pattern);
+    }
+    const std::string wanted = helix::text_io::to_lower(pattern);
+    if (wanted.empty()) {
+        return false;
+    }
+    const bool whole_word = wanted.size() <= kWholeWordMaxPatternLength;
+    const bool ends_in_digit = std::isdigit(static_cast<unsigned char>(wanted.back())) != 0;
+    return std::any_of(hostnames.begin(), hostnames.end(), [&](const std::string& hostname) {
+        const std::string lowered = helix::text_io::to_lower(hostname);
+        for (std::size_t at = lowered.find(wanted); at != std::string::npos;
+             at = lowered.find(wanted, at + 1)) {
+            const std::size_t end = at + wanted.size();
+            if (whole_word) {
+                const bool end_ok =
+                    is_word_edge(hostname, end) || (ends_in_digit && splits_number(hostname, end));
+                if (is_word_edge(hostname, at) && end_ok) {
+                    return true;
+                }
+            } else if (!splits_number(hostname, at) && !splits_number(hostname, end)) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
+/// has_pattern, with the whole-word rule for the hostname field.
+bool field_has_pattern(const std::string& field, const std::vector<std::string>& values,
+                       const std::string& pattern) {
+    return field == "hostname" ? has_hostname_pattern(values, pattern)
+                               : has_pattern(values, pattern);
+}
+
 bool has_all_patterns(const std::vector<std::string>& objects, const json& patterns) {
     for (const auto& pattern : patterns) {
         if (!pattern.is_string())
@@ -632,6 +710,50 @@ bool check_build_volume_range(const BuildVolume& volume, const json& heuristic) 
 
     return true;
 }
+
+// Where a printer's size stands against a build_volume_required or
+// build_volume_exclude window. Each axis the window names is judged alone: X
+// and Y by the printable span, Z by the height travel. An axis the configfile
+// did not report is unknown, never outside.
+enum class SizeFit { Inside, Outside, Unknown };
+
+SizeFit fit_build_volume(const BuildVolume& volume, const json& heuristic) {
+    const std::array<std::tuple<const char*, const char*, float>, 3> axes{{
+        {"min_x", "max_x", helix::printable_axis_span(volume.x_min, volume.x_max)},
+        {"min_y", "max_y", helix::printable_axis_span(volume.y_min, volume.y_max)},
+        {"min_z", "max_z", volume.z_max},
+    }};
+    SizeFit fit = SizeFit::Inside;
+    for (const auto& [min_key, max_key, size] : axes) {
+        const float low = helix::json_util::safe_float(heuristic, min_key, 0.0f);
+        const float high = helix::json_util::safe_float(heuristic, max_key, 0.0f);
+        if (low <= 0.0f && high <= 0.0f) {
+            continue;
+        }
+        if (size <= 0.0f) {
+            fit = SizeFit::Unknown;
+        } else if ((low > 0.0f && size < low) || (high > 0.0f && size > high)) {
+            return SizeFit::Outside;
+        }
+    }
+    return fit;
+}
+
+// The Klipper objects an object_* rule reads. A macro is a name somebody chose,
+// not hardware, so it is left out unless the pattern asks for macros.
+std::vector<std::string> objects_for_pattern(const PrinterHardwareData& hardware,
+                                             const std::string& pattern) {
+    constexpr const char* kMacroPrefix = "gcode_macro ";
+    const std::string wanted = helix::text_io::to_lower(pattern);
+    if (wanted.find("gcode_macro") != std::string::npos) {
+        return hardware.printer_objects;
+    }
+    std::vector<std::string> objects;
+    std::copy_if(hardware.printer_objects.begin(), hardware.printer_objects.end(),
+                 std::back_inserter(objects),
+                 [&](const std::string& object) { return object.rfind(kMacroPrefix, 0) != 0; });
+    return objects;
+}
 } // namespace
 
 // Heuristic Execution Engine
@@ -651,7 +773,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         // Simple pattern matching in specified field
         auto field_data = get_field_data(hardware, field);
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
-        if (has_pattern(field_data, pattern)) {
+        if (field_has_pattern(field, field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Matched {} pattern '{}' (confidence: {})", type,
                           pattern, confidence);
             return confidence;
@@ -666,8 +788,9 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         if (!hardware.objects_reported) {
             return 0;
         }
-        auto field_data = get_field_data(hardware, field);
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
+        auto field_data = type == "object_required" ? objects_for_pattern(hardware, pattern)
+                                                    : get_field_data(hardware, field);
         if (!has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {}: '{}' absent from {}", type, pattern,
                           field);
@@ -678,8 +801,9 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         // Presence as evidence against: the entry's machine never carries this
         // pattern, so a snapshot that has it is some other machine. The
         // counterpart of *_required for the sibling that lacks the hardware.
-        auto field_data = get_field_data(hardware, field);
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
+        auto field_data = type == "object_exclude" ? objects_for_pattern(hardware, pattern)
+                                                   : get_field_data(hardware, field);
         if (has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {}: '{}' present in {}", type, pattern,
                           field);
@@ -689,6 +813,8 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
         // If hostname matches this pattern, exclude this printer entirely
         auto field_data = get_field_data(hardware, field);
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
+        // Plain substring: an exclusion names a sibling ("k1c" rules the K1 out of
+        // "k1cprinter"), and a missed exclusion saves the wrong model.
         if (has_pattern(field_data, pattern)) {
             spdlog::debug("[PrinterDetector] Excluded by {} pattern '{}'", type, pattern);
             return kHeuristicExclude;
@@ -732,7 +858,7 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
     } else if (type == "object_exists") {
         // Check if a Klipper object exists in the printer_objects list
         std::string pattern = helix::json_util::safe_string(heuristic, "pattern");
-        if (has_pattern(hardware.printer_objects, pattern)) {
+        if (has_pattern(objects_for_pattern(hardware, pattern), pattern)) {
             spdlog::debug("[PrinterDetector] Found object '{}' (confidence: {})", pattern,
                           confidence);
             return confidence;
@@ -773,6 +899,13 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
             spdlog::debug("[PrinterDetector] Matched build volume range (confidence: {})",
                           confidence);
             return confidence;
+        }
+    } else if (type == "build_volume_required" || type == "build_volume_exclude") {
+        const SizeFit fit = fit_build_volume(hardware.build_volume, heuristic);
+        if (fit == (type == "build_volume_required" ? SizeFit::Outside : SizeFit::Inside)) {
+            spdlog::debug("[PrinterDetector] Excluded by {}: {}", type,
+                          helix::json_util::safe_string(heuristic, "reason"));
+            return kHeuristicExclude;
         }
     } else if (type == "mcu_match") {
         // Match against MCU chip type
@@ -874,6 +1007,23 @@ int execute_heuristic(const json& heuristic, const PrinterHardwareData& hardware
     return 0; // No match
 }
 
+/// A hostname_match this strong names the model, not just its vendor or family.
+constexpr int kModelHostnameConfidence = 90;
+
+/// Whether the hostname names the model @p heuristics describe.
+bool hostname_names_model(const json& heuristics, const PrinterHardwareData& hardware) {
+    return std::any_of(heuristics.begin(), heuristics.end(), [&](const json& heuristic) {
+        return helix::json_util::safe_string(heuristic, "type") == "hostname_match" &&
+               helix::json_util::safe_int(heuristic, "confidence") >= kModelHostnameConfidence &&
+               execute_heuristic(heuristic, hardware) > 0;
+    });
+}
+
+bool is_size_exclusion(const json& heuristic) {
+    const std::string type = helix::json_util::safe_string(heuristic, "type");
+    return type == "build_volume_required" || type == "build_volume_exclude";
+}
+
 // Execute all heuristics for a printer and return combined confidence + reason
 PrinterDetectionResult execute_printer_heuristics(const json& printer,
                                                   const PrinterHardwareData& hardware) {
@@ -894,10 +1044,17 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
         bool separator;     // opted-in window naming the model within its family
     };
     std::vector<HeuristicMatch> matches;
+    std::string hostname_rule;
+    int hostname_rule_confidence = 0;
     bool declares_kinematics = false;
     bool kinematics_matched = false;
+    // An owner can change a travel limit, so size never overrides such a hostname.
+    const bool model_named = hostname_names_model(*heuristics, hardware);
 
     for (const auto& heuristic : *heuristics) {
+        if (model_named && is_size_exclusion(heuristic)) {
+            continue;
+        }
         const bool is_kinematics =
             helix::json_util::safe_string(heuristic, "type") == "kinematics_match";
         declares_kinematics = declares_kinematics || is_kinematics;
@@ -907,6 +1064,11 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
             spdlog::debug("[PrinterDetector] {} excluded by heuristic: {}", printer_name,
                           helix::json_util::safe_string(heuristic, "reason"));
             return {"", 0, "", 0};
+        }
+        if (confidence > hostname_rule_confidence &&
+            helix::json_util::safe_string(heuristic, "type") == "hostname_match") {
+            hostname_rule = helix::json_util::safe_string(heuristic, "pattern");
+            hostname_rule_confidence = confidence;
         }
         if (confidence > 0) {
             kinematics_matched = kinematics_matched || is_kinematics;
@@ -1003,6 +1165,7 @@ PrinterDetectionResult execute_printer_heuristics(const json& printer,
     PrinterDetectionResult result{printer_name, combined, reason, static_cast<int>(matches.size()),
                                   base_confidence};
     result.uncapped_confidence = base_confidence + bonus + separation;
+    result.hostname_rule = std::move(hostname_rule);
     return result;
 }
 } // namespace
@@ -1128,6 +1291,23 @@ PrinterDetectionResult PrinterDetector::detect(const PrinterHardwareData& hardwa
                 if (!separated && !same_machine) {
                     listed.push_back(&*it);
                     best_match.contenders.push_back(it->result.type_name);
+                }
+            }
+        }
+
+        if (best_match.confidence < kAutosaveMinConfidence && !best_match.ambiguous()) {
+            std::vector<const ScoredCandidate*> listed;
+            for (const auto& candidate : candidates) {
+                const bool same_machine =
+                    std::any_of(listed.begin(), listed.end(), [&](const ScoredCandidate* c) {
+                        return candidate.same_outcome_as(*c);
+                    });
+                if (!same_machine) {
+                    listed.push_back(&candidate);
+                    best_match.shortlist.push_back(candidate.result.type_name);
+                    if (listed.size() == kShortlistSize) {
+                        break;
+                    }
                 }
             }
         }
@@ -2022,14 +2202,97 @@ PrinterDetectionResult PrinterDetector::auto_detect(const helix::PrinterDiscover
     return detect(hw_data);
 }
 
+// Telemetry is the only reader, and the ESP32 build ships none.
+#if !defined(HELIX_PLATFORM_ESP32)
+namespace {
+/// Model name or alias -> its hostname_match patterns, from the database as
+/// shipped: the user's own copy and extensions carry names and patterns they
+/// typed. Parsed on first use and kept; only these members are built.
+const std::map<std::string, std::vector<std::string>>& shipped_hostname_rules() {
+    static const auto rules = [] {
+        std::map<std::string, std::vector<std::string>> out;
+        const auto text = helix::text_io::read_file(helix::get_data_dir() +
+                                                    "/assets/config/printer_database.json");
+        const auto wanted = [](int, json::parse_event_t event, json& parsed) {
+            if (event != json::parse_event_t::key) {
+                return true;
+            }
+            const auto* key = parsed.get_ptr<const std::string*>();
+            return *key == "printers" || *key == "name" || *key == "aliases" ||
+                   *key == "heuristics" || *key == "type" || *key == "pattern";
+        };
+        const json db = json::parse(text ? *text : std::string(), wanted,
+                                    /*allow_exceptions=*/false);
+        const json* printers = helix::json_util::find_array(db, "printers");
+        if (printers == nullptr) {
+            return out;
+        }
+        for (const auto& printer : *printers) {
+            auto& patterns = out[helix::json_util::safe_string(printer, "name")];
+            if (const json* heuristics = helix::json_util::find_array(printer, "heuristics")) {
+                for (const auto& heuristic : *heuristics) {
+                    if (helix::json_util::safe_string(heuristic, "type") == "hostname_match") {
+                        patterns.push_back(helix::json_util::safe_string(heuristic, "pattern"));
+                    }
+                }
+            }
+            if (const json* aliases = helix::json_util::find_array(printer, "aliases")) {
+                for (const auto& alias : *aliases) {
+                    if (const auto* former = alias.get_ptr<const std::string*>()) {
+                        out.try_emplace(*former);
+                    }
+                }
+            }
+        }
+        return out;
+    }();
+    return rules;
+}
+} // namespace
+
+std::string PrinterDetector::telemetry_name(const std::string& name) {
+    if (name.empty() || name == "Custom/Other" || name == "Unknown" ||
+        shipped_hostname_rules().count(name) != 0) {
+        return name;
+    }
+    return "user_defined";
+}
+
+bool PrinterDetector::is_shipped_hostname_rule(const std::string& name,
+                                               const std::string& pattern) {
+    const auto it = shipped_hostname_rules().find(name);
+    return it != shipped_hostname_rules().end() &&
+           std::find(it->second.begin(), it->second.end(), pattern) != it->second.end();
+}
+#endif // !HELIX_PLATFORM_ESP32
+
+void PrinterDetector::save_type(Config* config, const std::string& type_name, const char* source) {
+    const std::string key = config->df() + helix::wizard::PRINTER_TYPE;
+    const std::string previous = config->get<std::string>(key, "");
+    config->set<std::string>(key, type_name);
+    if (previous == type_name) {
+        return;
+    }
+    config->set<std::string>(config->df() + helix::wizard::kTypeSource, source);
+#if !defined(HELIX_PLATFORM_ESP32)
+    // Naming the models reads the shipped database, so only while telemetry is on.
+    auto& telemetry = TelemetryManager::instance();
+    if (telemetry.is_enabled()) {
+        telemetry.notify_setting_changed("printer_type", telemetry_name(previous),
+                                         telemetry_name(type_name));
+    }
+#endif
+}
+
 std::string PrinterDetector::apply_type_choice(Config* config, const std::string& type_name,
-                                               const helix::PrinterDiscovery& discovery) {
+                                               const helix::PrinterDiscovery& discovery,
+                                               const char* source) {
     if (!config || type_name.empty()) {
         spdlog::warn("[PrinterDetector] apply_type_choice called with no config or empty type");
         return {};
     }
 
-    config->set<std::string>(config->df() + helix::wizard::PRINTER_TYPE, type_name);
+    save_type(config, type_name, source);
 
     std::string applied;
     const std::string preset = get_preset_for_name(type_name);
@@ -2117,6 +2380,7 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
 
     // Run detection
     PrinterDetectionResult result = auto_detect(discovery);
+    const char* source = "auto";
 
     if (!meets_autosave_threshold(result)) {
         spdlog::info("[PrinterDetector] Detection below auto-save bar (best '{}' at {}%, "
@@ -2142,17 +2406,34 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
         // different one. A tie between two of the family's own machines saves
         // nothing: any name would be a guess between them, so the Printer
         // Manager's model row is where the choice is made
-        // (prestonbrown/helixscreen#1606).
+        // (prestonbrown/helixscreen#1606). The exception is a family whose
+        // default entry sets "preset_default_on_tie": its machines share every
+        // setting, so the default, or its variant in the tie, is saved.
         const std::string installed_preset = config->get_preset();
         const auto family_machines = std::count_if(
             result.contenders.begin(), result.contenders.end(), [&](const std::string& name) {
                 return preset_in_family(get_preset_for_name(name), installed_preset);
             });
         std::string resolved;
+        source = "preset";
         if (!installed_preset.empty() && family_machines < 2) {
             resolved = (result.detected() && preset_in_family(result.preset, installed_preset))
                            ? result.type_name
                            : get_name_for_preset(installed_preset);
+        } else if (!installed_preset.empty()) {
+            const std::string family_default = get_name_for_preset(installed_preset);
+            if (printer_flag(family_default, "preset_default_on_tie")) {
+                const auto tied_default =
+                    std::find_if(result.contenders.begin(), result.contenders.end(),
+                                 [&](const std::string& name) {
+                                     return name == family_default ||
+                                            relate_types(family_default, name).relation !=
+                                                TypeRelation::DifferentModel;
+                                 });
+                if (tied_default != result.contenders.end()) {
+                    resolved = *tied_default;
+                }
+            }
         }
 
         if (resolved.empty()) {
@@ -2174,7 +2455,7 @@ bool PrinterDetector::auto_detect_and_save(const helix::PrinterDiscovery& discov
                      result.type_name, result.confidence, result.reason);
     }
 
-    config->set<std::string>(config->df() + helix::wizard::PRINTER_TYPE, result.type_name);
+    save_type(config, result.type_name, source);
     if (!result.preset.empty()) {
         std::string applied = apply_preset_with_variants(config, result.preset, discovery);
         if (!applied.empty()) {
@@ -2344,7 +2625,10 @@ PrinterDetector::classify_type_mismatch(const std::string& saved_type,
         return MismatchDecision::Ambiguous;
     if (detected_type == saved_type)
         return MismatchDecision::MatchesSavedType;
-    if (saved_type.empty() || saved_type == "Custom/Other" || saved_type == "Unknown")
+    // A printer saved as Custom/Other or Unknown has no model to contradict, so
+    // the detected one is offered through the same prompt, and declining it is
+    // remembered like any other answer. An empty type is the wizard's to fill.
+    if (saved_type.empty())
         return MismatchDecision::SavedTypeNotSpecific;
     if (answered.saved == saved_type && answered.detected == detected_type)
         return MismatchDecision::AlreadyDismissed;

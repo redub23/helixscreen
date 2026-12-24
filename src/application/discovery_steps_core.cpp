@@ -21,6 +21,7 @@
 #include "light_button_config.h"
 #include "material_z_offset_state.h"
 #include "pa_calibration_run.h"
+#include "printer_capabilities_state.h"
 #include "printer_detector.h"
 #include "printer_discovery.h"
 #include "printer_fan_state.h"
@@ -29,11 +30,13 @@
 #include "printer_state.h"
 #include "spool_tag_service.h"
 #include "standalone_dryer.h"
+#include "standard_macros.h"
 #include "system/crash_handler.h"
 #include "system/telemetry_manager.h"
 #include "temp_graph_controller.h"
 #include "thermal_rate_model.h"
 #include "timelapse_state.h"
+#include "wizard_config_paths.h"
 #include "z_offset_persistence.h"
 
 #include <spdlog/spdlog.h>
@@ -203,6 +206,13 @@ void auto_detect_printer_step(DiscoveryContext& ctx) {
     PrinterDetector::auto_detect_and_save(ctx.hw, Config::get_instance());
 }
 
+// The objects-only stage resolved the macro slots without the config or the command
+// list, which say whether the printer cleans its nozzle with a command of its own.
+// After auto_detect_printer: the shipped sequences are keyed on the type.
+void standard_macros_step(DiscoveryContext& ctx) {
+    StandardMacros::instance().init(ctx.hw, get_saved_printer_type());
+}
+
 // Auto-heal + persist heater roles (batched single save, symmetry with fan roles above).
 // Ensures the validator sees resolved heater names so it does not emit a toast every boot
 // for a stale saved role that has a confident replacement.
@@ -247,7 +257,8 @@ void safety_limits_step(DiscoveryContext& ctx) {
 void apply_helix_plugin_info(const helix::HelixPluginInfo& info) {
     get_printer_state().set_helix_plugin_link_dir(info.symlink_dir);
     get_printer_state().set_helix_plugin_version(info.version);
-    get_printer_state().set_helix_plugin_features(info.features);
+    get_printer_state().set_helix_plugin_features(info.features,
+                                                  helix::FeatureAnnounce::NewConnection);
     // A plugin set to enabled: False serves nothing: it reads as not installed.
     get_printer_state().set_helix_plugin_disabled(info.present && !info.available);
     get_printer_state().set_helix_plugin_installed(info.available);
@@ -289,6 +300,12 @@ void settle_light_buttons_step(DiscoveryContext&) {
     settle_light_buttons();
 }
 
+// Last, so whatever persists a decision based on the capability subjects waits until every
+// step above has written them.
+void hardware_discovered_step(DiscoveryContext& ctx) {
+    ctx.api.printer_state().capabilities_state().set_hardware_discovered(true);
+}
+
 constexpr DiscoveryStep kCoreSteps[] = {
     {"set_hardware", false, set_hardware_step, nullptr},
     {"zoffset_persistence", false, zoffset_persistence_step, nullptr},
@@ -300,6 +317,7 @@ constexpr DiscoveryStep kCoreSteps[] = {
     {"status_dispatch", false, status_dispatch_step, "post_status_dispatch"},
     {"software_versions", false, software_versions_step, nullptr},
     {"auto_detect_printer", true, auto_detect_printer_step, nullptr},
+    {"standard_macros", false, standard_macros_step, nullptr},
     {"heal_heater_roles", true, heal_heater_roles_step, nullptr},
     {"safety_limits", false, safety_limits_step, nullptr},
     {"helix_plugin_check", false, helix_plugin_check_step, nullptr},
@@ -307,6 +325,7 @@ constexpr DiscoveryStep kCoreSteps[] = {
     {"pending_remap_recovery", false, pending_remap_recovery_step, nullptr},
     {"timelapse_mode_restore", false, timelapse_mode_restore_step, nullptr},
     {"settle_light_buttons", false, settle_light_buttons_step, nullptr},
+    {"hardware_discovered", false, hardware_discovered_step, nullptr},
 };
 
 } // namespace

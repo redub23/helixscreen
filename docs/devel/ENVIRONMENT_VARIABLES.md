@@ -441,13 +441,13 @@ HELIX_SCREEN_SIZE=medium
 
 ### `HELIX_IMAGE_CACHE_KB`
 
-Size of LVGL's decoded-image cache. `0` (the built-in default) means no image is ever held between draws: every re-show of a PNG decodes it again. The K1 platform hook exports `2048` because that board measurably gains from caching shipped printer images; the K2 and AD5X measured inside their own run-to-run spread and stay at 0.
+Size of LVGL's decoded-image cache, overriding the memory tier's default. Without a cache every redraw of a PNG decodes it again, once per draw-buffer band inside a masked or transformed layer. A good-tier board (448 MB or more) gets 8 MB, enough for a printer image, a four-lane unit drawing and a page of thumbnails; smaller boards get none. The K1 platform hook exports `2048`, measured on a K1C. Whatever the size, the cache is emptied and held empty while memory pressure is at `warning` or above.
 
 | Property | Value |
 |----------|-------|
-| **Values** | kilobytes of decoded-image cache, at most `65536` (64 MB; larger values are capped with a warning); `0` or unset disables caching |
-| **Default** | `0` (K1 hook: `2048`) |
-| **File** | `src/application/display_manager.cpp#apply_image_cache_env`, exported by `assets/config/platform/hooks-k1.sh` |
+| **Values** | kilobytes of decoded-image cache, at most `65536` (64 MB; larger values are capped with a warning); `0` disables caching |
+| **Default** | `8192` on the good memory tier, `0` below it (K1 hook: `2048`) |
+| **File** | `include/image_cache_env.h#image_cache_budget_bytes`, read in `src/application/display_manager.cpp#image_cache_budget`, exported by `assets/config/platform/hooks-k1.sh` |
 
 ### `HELIX_DPI`
 
@@ -622,6 +622,17 @@ When the period is longer than 33 ms, the main loop's awake sleep cap follows it
 ```bash
 HELIX_REFR_PERIOD_MS=16 ./build/bin/helix-screen --test -vv
 ```
+
+### `HELIX_TOUCH_REFR_PERIOD_MS`
+
+Refresh and animation period while someone touches the screen and until what they moved settles, in milliseconds. Boards with room for it pick their panel's rate themselves (`src/application/frame_pacing.cpp#decide_frame_pacing`); this overrides the choice on any board. `0` turns it off, which also puts touch reads back on LVGL's 33 ms timer. The startup log says what was decided: `[FramePacing] While touched: 16 ms (panel rate; ...)`. A board that cannot keep up (`include/frame_pacing.h#RenderBudget`) goes back to 33 ms for five minutes and tries again, resting twice as long each time, whatever set the period.
+
+| Property | Value |
+|----------|-------|
+| **Values** | Whole milliseconds, `8` to `100`, or `0` for off |
+| **Default** | Unset: the panel's rate on DRM boards with 4 or more cores, off elsewhere and while `HELIX_REFR_PERIOD_MS` is set |
+| **Invalid** | Ignored with a warning |
+| **File** | `include/refresh_timing_env.h`, `src/application/frame_pacing.cpp` |
 
 ### `HELIX_REFR_PERIOD_SCOPE`
 
@@ -2384,7 +2395,7 @@ The Snapmaker U1 restore-stock trigger file. The boot delegate the installer wri
 |----------|-------|
 | **Values** | A file path |
 | **Default** | `/home/lava/printer_data/config/helixscreen-restore-stock` (Moonraker's config root, so Mainsail and Fluidd can create it) |
-| **Files** | `scripts/snapmaker-u1-setup-autostart.sh` (step 4c delegate), `assets/config/platform/hooks-snapmaker-u1.sh` (export), `scripts/lib/installer/u1_stock_ui.sh` (`u1_restore_stock_ui`), `src/platform/u1_stock_screen.cpp` (`restore_stock_screen_offered`) |
+| **Files** | `scripts/snapmaker-u1-setup-autostart.sh` (step 4c delegate), `assets/config/platform/hooks-snapmaker-u1.sh` (export), `scripts/lib/installer/u1_stock_ui.sh` (`u1_restore_stock_ui`), `src/platform/u1_stock_screen.cpp` (`restore_stock_screen_offered`), `src/settings/maker_settings.cpp` (the Settings row) |
 
 Tests also set `HELIX_U1_RESTORE_LOG` and `HELIX_U1_ROOT` (a mock rootfs prefix for the delegate and `u1_restore_stock_ui`); boot runs with none of them set.
 
@@ -2466,6 +2477,8 @@ Exported by the firmware's launch hook; it may also sit in `helixscreen.env`. Wh
 - hides what would only fail (the `firmware_supervised` subject): Setup Timelapse, the Advanced panel's plugin Install and Uninstall rows, Install and Update Helper Macros there and on the Material Z-offset screen, Spoolman setup, Change and Remove, the PLR mesh-include rows, the timelapse macro card and Input Shaper's Save, which says to set the values in the firmware instead. The probe's configuration rows still show their values but take no edit, with the same note, and heater calibration tunes the control the heater already uses rather than offering a switch between PID and MPC. Other plugin install offers open the install dialog, which explains that the plugin comes from the firmware.
 
 Without the variable, two older safety nets still recognise a firmware's own package where they can (`helix::board::firmware_manages_updates()`, today PAXX's `/oem/apps/helixscreen` on a Snapmaker U1): the in-app updater stays off and the HelixPrint plugin is not offered for install. Nothing else keys on the path.
+
+The plugin cannot see the variable, so the firmware also sets `firmware_managed: True` in the `[helix_print]` section of `moonraker.conf`. With it the plugin never edits printer.cfg: the PLR mesh-include `add` and `remove` refuse with `plr_firmware_managed` (403), and the companion sync (the Klipper modules `pa_gauge` and `lane_pa` use) adds no include and repairs no SAVE_CONFIG block (`moonraker-plugin/helix_companions.py#ensure_include`). The app, under `helix::firmware_supervised()`, treats those features as unavailable and hides their switches (`include/helix_plugin_features.h#plugin_feature_edits_printer_cfg`); the firmware's own config has to load the companion sections.
 
 What the firmware provides instead: the HelixPrint plugin (`moonraker-plugin/helix_print.py` from the package, loaded the way it loads its other Moonraker components) with a `[helix_print]` section, the helper macro include if it wants the macro-backed features, and any Spoolman or timelapse configuration.
 

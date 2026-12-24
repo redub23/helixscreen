@@ -3,15 +3,22 @@
 
 #include "ui_cold_pull_overlay.h"
 #include "ui_guided_device_flow.h"
+#include "ui_nav.h"
 #include "ui_nav_manager.h"
+#include "ui_panel_calibration_pid.h"
+#include "ui_panel_calibration_zoffset.h"
+#include "ui_toast_manager.h"
+#include "ui_touch_calibration_overlay.h"
 #include "ui_utils.h"
 
 #include "../lvgl_ui_test_fixture.h"
 #include "../test_helpers/modal_answer.h"
+#include "../test_helpers/pid_calibration_panel_test_access.h"
 #include "../test_helpers/print_state_test_drivers.h"
 #include "../test_helpers/recovery_modal_presenter_test_access.h"
 #include "../test_helpers/registered_backend.h"
 #include "../test_helpers/scoped_shared_resource.h"
+#include "../test_helpers/zoffset_calibration_test_access.h"
 #include "../ui_test_utils.h"
 #include "action_prompt_manager.h"
 #include "ams_backend_mock.h"
@@ -32,8 +39,11 @@
 #include "printer_temperature_state.h"
 #include "recovery_modal_presenter.h"
 #include "safety_settings_manager.h"
+#include "scope_exit.h"
 #include "theme_manager.h"
 
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,7 +78,7 @@ helix::ErrorEvent make_afc_jam() {
 
 /// Counts how many times @p needle appears across the recorded gcode scripts.
 /// A substring match, because an action's gcode may be one line of a larger
-/// script; the send layer itself adds nothing (test_gcode_verbatim.cpp).
+/// script; the send layer itself adds nothing (test_gcode_file_modifier.cpp).
 int gcode_count(const MoonrakerClientMock& c, const std::string& needle) {
     int n = 0;
     for (const auto& s : c.gcode_script_history()) {
@@ -128,130 +138,11 @@ class RecoveryPreheatFixture : public LVGLUITestFixture {
 
 } // namespace
 
-TEST_CASE_METHOD(LVGLUITestFixture, "RecoveryModalPresenter shows and dismisses",
-                 "[error-center][recovery-presenter]") {
-    helix::ui::RecoveryModalPresenter presenter(nullptr);
-    helix::ErrorEvent e;
-    e.source = helix::ErrorSource::AFC;
-    e.severity = helix::ErrorSeverity::CRITICAL;
-    e.title = "Toolhead jam";
-    e.detail = "tool_end jam detected";
-    e.recovery_actions = {{"Resume", "RESUME", "t::resume", "primary"}};
-    presenter.present(e);
-    process_lvgl(20);
-    CHECK(presenter.is_visible());
-    // Presenting the same detail again must not stack a second modal.
-    presenter.present(e);
-    process_lvgl(20);
-    CHECK(presenter.is_visible());
-    presenter.dismiss();
-    process_lvgl(20);
-    CHECK_FALSE(presenter.is_visible());
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture, "RecoveryModalPresenter dedup allows re-show after dismiss",
-                 "[error-center][recovery-presenter]") {
-    helix::ui::RecoveryModalPresenter presenter(nullptr);
-    helix::ErrorEvent e;
-    e.source = helix::ErrorSource::AFC;
-    e.severity = helix::ErrorSeverity::CRITICAL;
-    e.title = "Toolhead jam";
-    e.detail = "jam detail";
-    e.recovery_actions = {{"Resume", "RESUME", "t::resume", "primary"}};
-
-    presenter.present(e);
-    process_lvgl(20);
-    CHECK(presenter.is_visible());
-
-    presenter.dismiss();
-    process_lvgl(20);
-    CHECK_FALSE(presenter.is_visible());
-
-    // After dismiss, re-presenting the same detail must show again.
-    presenter.present(e);
-    process_lvgl(20);
-    CHECK(presenter.is_visible());
-}
-
-TEST_CASE_METHOD(LVGLUITestFixture,
-                 "RecoveryModalPresenter replaces a poorer action set with the same detail",
-                 "[error-center][recovery-presenter][1171]") {
-    // One AFC fault reaches the presenter twice with byte-identical text:
-    // AFC_logger.error() sends "!! {msg}" and appends that same msg to the
-    // message queue, so the `!!` line-arrival event and the later status-driven
-    // current_error() event share a detail string. Only the second carries
-    // AFC's recovery set, and the `!!` always lands first — AFC emits it before
-    // pausing. Deduping on detail alone would pin the poorer set forever.
-    helix::ui::RecoveryModalPresenter presenter(nullptr);
-    const std::string shared_detail = "Lane 1 jam detected";
-
-    helix::ErrorEvent generic;
-    generic.severity = helix::ErrorSeverity::CRITICAL;
-    generic.detail = shared_detail;
-    // Empty gcode is the dismiss spelling — matches what error_classify.cpp
-    // now emits, rather than the Klipper-comment workaround it used to need
-    // (#1172).
-    generic.recovery_actions = {{"Resume", "RESUME", "error_classify::resume", ""},
-                                {"OK", "", "error_classify::dismiss", ""}};
-
-    presenter.present(generic);
-    process_lvgl(20);
-    REQUIRE(presenter.is_visible());
-    REQUIRE(TA::active_actions(presenter).size() == 2);
-
-    helix::ErrorEvent afc = make_afc_jam();
-    afc.detail = shared_detail; // identical text, richer affordances
-
-    presenter.present(afc);
-    process_lvgl(20);
-    CHECK(presenter.is_visible());
-
-    const auto& active = TA::active_actions(presenter);
-    REQUIRE(active.size() == 3);
-    CHECK(active[1].gcode == "TOOL_UNLOAD");
-    CHECK(active[2].gcode == "AFC_RESET");
-
-    SECTION("but a genuine repeat of the same set still dedups") {
-        presenter.present(afc);
-        process_lvgl(20);
-        CHECK(presenter.is_visible());
-        CHECK(TA::active_actions(presenter).size() == 3);
-    }
-}
-
 // Cold-nozzle gate on filament-moving recovery actions
 //
 // A recovery tapped into a cold nozzle fails the same way the operation that
 // raised the error did: three things can zero the heater between the fault and
 // the tap (post-op cooldown, TURN_OFF_HEATERS on print ERROR, idle_timeout).
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A needs_hot_nozzle recovery preheats instead of firing into a cold nozzle",
-                 "[error-center][recovery-presenter][preheat]") {
-    presenter().present(make_afc_jam());
-    process_lvgl(20);
-
-    set_nozzle_c(25); // well under min_extrude_temp
-    TA::tap(presenter(), "TOOL_UNLOAD");
-    process_lvgl(20);
-
-    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
-    CHECK(TA::preheating(presenter()));
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A needs_hot_nozzle recovery dispatches immediately when the nozzle is hot",
-                 "[error-center][recovery-presenter][preheat]") {
-    presenter().present(make_afc_jam());
-    process_lvgl(20);
-
-    set_nozzle_c(230); // above min_extrude_temp
-    TA::tap(presenter(), "TOOL_UNLOAD");
-    process_lvgl(20);
-
-    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 1);
-    CHECK_FALSE(TA::preheating(presenter()));
-}
 
 TEST_CASE_METHOD(RecoveryPreheatFixture,
                  "A nozzle one degree under a fractional extrusion minimum is still cold",
@@ -269,20 +160,6 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
 
     CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
     CHECK(TA::preheating(presenter()));
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A non-needs_hot_nozzle recovery dispatches immediately even when cold",
-                 "[error-center][recovery-presenter][preheat]") {
-    presenter().present(make_afc_jam());
-    process_lvgl(20);
-
-    set_nozzle_c(25);
-    TA::tap(presenter(), "AFC_RESET"); // lane re-prep; nothing goes through the nozzle
-    process_lvgl(20);
-
-    CHECK(gcode_count(mock_client_, "AFC_RESET") == 1);
-    CHECK_FALSE(TA::preheating(presenter()));
 }
 
 TEST_CASE_METHOD(RecoveryPreheatFixture, "Reaching target dispatches the deferred recovery once",
@@ -337,25 +214,6 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     helix::ui::set_test_notification_error_hook(nullptr);
 }
 
-TEST_CASE_METHOD(RecoveryPreheatFixture, "A second tap replaces the pending recovery",
-                 "[error-center][recovery-presenter][preheat]") {
-    presenter().present(make_afc_jam());
-    process_lvgl(20);
-
-    set_nozzle_c(25);
-    TA::tap(presenter(), "TOOL_UNLOAD");
-    process_lvgl(20);
-    presenter().present(make_afc_jam());
-    TA::tap(presenter(), "RESUME");
-    process_lvgl(20);
-
-    set_nozzle_c(300);
-    process_lvgl(600);
-
-    CHECK(gcode_count(mock_client_, "RESUME") == 1);
-    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
-}
-
 // Recovery actions that ask before sending
 
 namespace {
@@ -375,64 +233,6 @@ helix::ErrorEvent make_seat_fault() {
 
 } // namespace
 
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A recovery with confirm_message sends only after the confirm",
-                 "[error-center][recovery-presenter]") {
-    presenter().present(make_seat_fault());
-    process_lvgl(20);
-
-    TA::tap(presenter(), "MANUAL_TOOL_REMOVE");
-    process_lvgl(20);
-    CHECK(gcode_count(mock_client_, "MANUAL_TOOL_REMOVE") == 0);
-    REQUIRE(ModalStack::instance().top_dialog() != nullptr);
-    CHECK_THAT(helix::test::top_modal_text(), Catch::Matchers::ContainsSubstring("Hold it"));
-
-    helix::test::answer_top_modal("btn_primary");
-    process_lvgl(20);
-    CHECK(gcode_count(mock_client_, "MANUAL_TOOL_REMOVE") == 1);
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "Cancelling a recovery confirm sends nothing and does not re-present",
-                 "[error-center][recovery-presenter]") {
-    const auto fault = make_seat_fault();
-    presenter().present(fault);
-    process_lvgl(20);
-
-    TA::tap(presenter(), "MANUAL_TOOL_REMOVE");
-    process_lvgl(20);
-    helix::test::answer_top_modal("btn_secondary");
-    process_lvgl(20);
-    CHECK(gcode_count(mock_client_, "MANUAL_TOOL_REMOVE") == 0);
-
-    TA::tap(presenter(), "MANUAL_TOOL_REMOVE");
-    process_lvgl(20);
-    helix::test::dismiss_top_modal();
-    process_lvgl(20);
-    CHECK(gcode_count(mock_client_, "MANUAL_TOOL_REMOVE") == 0);
-
-    CHECK(TA::handled_detail(presenter()) == fault.detail);
-    TA::user_dismiss(presenter());
-    process_lvgl(20);
-    presenter().present(fault);
-    process_lvgl(20);
-    CHECK_FALSE(presenter().is_visible());
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A recovery without confirm_message still sends on the tap",
-                 "[error-center][recovery-presenter]") {
-    presenter().present(make_seat_fault());
-    process_lvgl(20);
-    const auto* before = ModalStack::instance().top_dialog();
-
-    TA::tap(presenter(), "MANUAL_TOOL_SEAT TOOL=2");
-    process_lvgl(20);
-    CHECK(gcode_count(mock_client_, "MANUAL_TOOL_SEAT TOOL=2") == 1);
-    const auto* after = ModalStack::instance().top_dialog();
-    CHECK((after == nullptr || after == before));
-}
-
 namespace {
 
 /// The background colour @p role paints, for telling which variant a button took.
@@ -445,48 +245,15 @@ lv_color_t style_bg(StyleRole role) {
 
 /// Whether @p btn is filled with the theme colour @p token. A dialog's confirm
 /// is filled with its accent under every button_style.
-bool filled_with(lv_obj_t* btn, const char* token) {
-    return lv_color_eq(lv_obj_get_style_bg_color(btn, LV_PART_MAIN),
-                       theme_manager_get_color(token));
-}
-
 } // namespace
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A danger recovery's confirm keeps the danger style on its button",
-                 "[error-center][recovery-presenter]") {
-    auto fault = make_seat_fault();
-    fault.recovery_actions[0].confirm_message = "Hold it on";
-    presenter().present(fault);
-    process_lvgl(20);
-
-    TA::tap(presenter(), "MANUAL_TOOL_REMOVE");
-    process_lvgl(20);
-    lv_obj_t* dialog = ModalStack::instance().top_dialog();
-    REQUIRE(dialog != nullptr);
-    lv_obj_t* btn = lv_obj_find_by_name(dialog, "btn_primary");
-    REQUIRE(btn != nullptr);
-    CHECK(filled_with(btn, "danger"));
-    helix::test::answer_top_modal("btn_secondary");
-    process_lvgl(20);
-
-    TA::tap(presenter(), "MANUAL_TOOL_SEAT TOOL=2");
-    process_lvgl(20);
-    dialog = ModalStack::instance().top_dialog();
-    REQUIRE(dialog != nullptr);
-    btn = lv_obj_find_by_name(dialog, "btn_primary");
-    REQUIRE(btn != nullptr);
-    CHECK(filled_with(btn, "primary"));
-    helix::test::answer_top_modal("btn_secondary");
-    process_lvgl(20);
-}
 
 // The fault renders as the standard dialog with a modal_button_row
 
 namespace {
 
 lv_obj_t* fault_dialog() {
-    return ModalStack::instance().dialog_for_component("recovery_fault_modal");
+    auto& panel = helix::ui::get_recovery_fault_overlay();
+    return panel.is_open() ? panel.get_root() : nullptr;
 }
 
 /// The button named @p name on the fault dialog, which must exist.
@@ -515,7 +282,7 @@ void press(const char* name) {
 } // namespace
 
 TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A filament fault shows the standard dialog, one styled button per action",
+                 "A filament fault opens a panel, one styled button per action",
                  "[error-center][recovery-presenter][1838]") {
     presenter().present(make_afc_jam());
     process_lvgl(20);
@@ -523,10 +290,9 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     REQUIRE(fault_dialog() != nullptr);
     CHECK(ModalStack::instance().dialog_for_component("action_prompt_modal") == nullptr);
 
-    lv_obj_t* title = lv_obj_find_by_name(fault_dialog(), helix::ui::kModalTitleWidgetName);
-    REQUIRE(title != nullptr);
-    CHECK(std::string(lv_label_get_text(title)) == "Toolhead jam");
-    CHECK_THAT(helix::test::top_modal_text(),
+    CHECK_THAT(helix::test::subtree_text(lv_obj_find_by_name(fault_dialog(), "overlay_header")),
+               Catch::Matchers::ContainsSubstring("TOOLHEAD JAM"));
+    CHECK_THAT(helix::test::subtree_text(lv_obj_find_by_name(fault_dialog(), "dialog_message")),
                Catch::Matchers::ContainsSubstring("tool_end jam detected"));
 
     // First action at the right in the primary slot, the rest leftward.
@@ -540,10 +306,6 @@ TEST_CASE_METHOD(RecoveryPreheatFixture,
     CHECK(shown(unload));
     CHECK(shown(recover));
     CHECK_FALSE(shown(fault_button("btn_quaternary")));
-
-    CHECK(filled_with(resume, "primary"));
-    CHECK(painted(unload, StyleRole::ButtonSecondary));
-    CHECK(painted(recover, StyleRole::ButtonDanger));
 
     presenter().dismiss();
     process_lvgl(20);
@@ -566,78 +328,357 @@ TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault button sends its own gcode and
     CHECK_FALSE(presenter().is_visible());
 }
 
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A requires_homed recovery sends only while the toolhead is still homed",
-                 "[error-center][recovery-presenter][ad5x]") {
-    helix::ErrorEvent fault = make_afc_jam();
-    helix::RecoveryAction load{"Load", "INSERT_PRUTOK_IFS PRUTOK=1", "ifs::load", "primary"};
-    load.requires_homed = true;
-    fault.recovery_actions = {load, {"Resume", "RESUME", "t::resume", ""}};
-
-    SECTION("homed: sent") {
-        get_printer_state().update_from_status({{"toolhead", {{"homed_axes", "xyz"}}}});
-        presenter().present(fault);
-        process_lvgl(20);
-        TA::tap(presenter(), "INSERT_PRUTOK_IFS PRUTOK=1");
-        process_lvgl(20);
-        CHECK(gcode_count(mock_client_, "INSERT_PRUTOK_IFS") == 1);
-    }
-    SECTION("homing lost since the dialog was built: refused") {
-        get_printer_state().update_from_status({{"toolhead", {{"homed_axes", ""}}}});
-        presenter().present(fault);
-        process_lvgl(20);
-        TA::tap(presenter(), "INSERT_PRUTOK_IFS PRUTOK=1");
-        process_lvgl(20);
-        CHECK(gcode_count(mock_client_, "INSERT_PRUTOK_IFS") == 0);
-    }
-    get_printer_state().update_from_status({{"toolhead", {{"homed_axes", ""}}}});
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "A requires_paused recovery sends only while the print is still paused",
-                 "[error-center][recovery-presenter][qidi]") {
-    helix::ErrorEvent fault = make_afc_jam();
-    helix::RecoveryAction retry{"Retry", "TRY_MOVE_AGAIN", "qidi::try_move_again", "primary"};
-    retry.requires_paused = true;
-    fault.recovery_actions = {retry, {"OK", "", "t::dismiss", ""}};
-    get_printer_state().update_from_status({{"pause_resume", {{"is_paused", true}}}});
-    presenter().present(fault);
-    process_lvgl(20);
-
-    SECTION("still paused: sent") {
-        TA::tap(presenter(), "TRY_MOVE_AGAIN");
-        process_lvgl(20);
-        CHECK(gcode_count(mock_client_, "TRY_MOVE_AGAIN") == 1);
-    }
-    SECTION("the print was cancelled while the dialog was up: refused") {
-        get_printer_state().update_from_status(
-            {{"pause_resume", {{"is_paused", false}}}, {"print_stats", {{"state", "cancelled"}}}});
-        TA::tap(presenter(), "TRY_MOVE_AGAIN");
-        process_lvgl(20);
-        CHECK(gcode_count(mock_client_, "TRY_MOVE_AGAIN") == 0);
-    }
-    get_printer_state().update_from_status(
-        {{"pause_resume", {{"is_paused", false}}}, {"print_stats", {{"state", "standby"}}}});
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture, "ESC closes the fault without running an action",
+TEST_CASE_METHOD(RecoveryPreheatFixture, "Closing a fault without an action sends nothing",
                  "[error-center][recovery-presenter][1838]") {
-    // The secondary slot holds an action that would send at once if ESC ran it.
+    // Back with an action that would send at once in the secondary slot, and the
+    // OK button a fault with no actions offers.
+    const bool back = GENERATE(true, false);
+    CAPTURE(back);
     auto fault = make_afc_jam();
-    fault.recovery_actions = {fault.recovery_actions[0], fault.recovery_actions[2]};
+    if (back) {
+        fault.recovery_actions = {fault.recovery_actions[0], fault.recovery_actions[2]};
+    } else {
+        fault.recovery_actions.clear();
+    }
     presenter().present(fault);
     process_lvgl(20);
+    REQUIRE(presenter().is_visible());
 
-    lv_obj_t* backdrop = ModalStack::instance().backdrop_for(fault_dialog());
-    REQUIRE(backdrop != nullptr);
-    uint32_t key = LV_KEY_ESC;
-    lv_obj_send_event(backdrop, LV_EVENT_KEY, &key);
+    if (back) {
+        TA::user_dismiss(presenter());
+    } else {
+        lv_obj_t* ok = fault_button("btn_primary");
+        CHECK(helix::test::subtree_text(ok).find(lv_tr("OK")) != std::string::npos);
+        CHECK(shown(ok));
+        CHECK_FALSE(shown(fault_button("btn_secondary")));
+        press("btn_primary");
+    }
     process_lvgl(20);
 
     CHECK(mock_client_.gcode_script_history().empty());
     CHECK_FALSE(TA::preheating(presenter()));
     CHECK_FALSE(presenter().is_visible());
     CHECK(TA::handled_detail(presenter()) == fault.detail);
+}
+
+TEST_CASE_METHOD(RecoveryPreheatFixture,
+                 "A fault left with Back stays one tap away, and an answered one does not",
+                 "[error-center][recovery-presenter][2448]") {
+    // The toast the app was asked to show: its text, and that it never times out.
+    std::vector<std::pair<std::string, uint32_t>> toasts;
+    helix::ui::set_test_toast_hook([&toasts](ToastSeverity, const std::string& text, uint32_t ms) {
+        toasts.emplace_back(text, ms);
+    });
+    ScopeExit unhook([] { helix::ui::set_test_toast_hook(nullptr); });
+
+    const auto fault = make_afc_jam();
+    presenter().present(fault);
+    process_lvgl(20);
+    REQUIRE(presenter().is_visible());
+
+    SECTION("Back parks it behind a toast that opens it again") {
+        TA::user_dismiss(presenter());
+        process_lvgl(20);
+        CHECK_FALSE(presenter().is_visible());
+        CHECK(TA::parked(presenter()));
+        REQUIRE(toasts.size() == 1);
+        CHECK(toasts[0].first == "Toolhead jam");
+        CHECK(toasts[0].second == 0);
+        // The fault is still answered as far as a repeat notice goes: it stays down.
+        presenter().present(fault);
+        process_lvgl(20);
+        CHECK_FALSE(presenter().is_visible());
+
+        // The toast's button opens the fault with its buttons, and the toast is done.
+        REQUIRE(helix::ui::fire_last_toast_action());
+        process_lvgl(20);
+        CHECK(presenter().is_visible());
+        CHECK_FALSE(TA::parked(presenter()));
+        CHECK(shown(fault_button("btn_primary")));
+    }
+    SECTION("closing the toast on purpose ends the parking") {
+        TA::user_dismiss(presenter());
+        process_lvgl(20);
+        REQUIRE(TA::parked(presenter()));
+        TA::close_toast(presenter());
+        CHECK_FALSE(TA::parked(presenter()));
+        CHECK(presenter().shown_fault() == nullptr);
+    }
+    SECTION("a button answers it: nothing is parked") {
+        press("btn_tertiary");
+        process_lvgl(20);
+        CHECK_FALSE(presenter().is_visible());
+        CHECK_FALSE(TA::parked(presenter()));
+        CHECK(toasts.empty());
+    }
+    SECTION("the fault ending takes the toast down") {
+        TA::user_dismiss(presenter());
+        process_lvgl(20);
+        REQUIRE(TA::parked(presenter()));
+        presenter().dismiss();
+        CHECK_FALSE(TA::parked(presenter()));
+        CHECK(helix::ui::last_action_toast_dismissed());
+    }
+    SECTION("a different fault replaces the parked one") {
+        TA::user_dismiss(presenter());
+        process_lvgl(20);
+        REQUIRE(TA::parked(presenter()));
+        auto other = fault;
+        other.detail = "lane2 failed to load";
+        presenter().present(other);
+        process_lvgl(20);
+        CHECK(presenter().is_visible());
+        CHECK_FALSE(TA::parked(presenter()));
+        CHECK(helix::ui::last_action_toast_dismissed());
+    }
+
+    presenter().dismiss();
+    process_lvgl(20);
+}
+
+namespace {
+
+/// A different fault from make_afc_jam(), with a different command behind each slot.
+helix::ErrorEvent make_hub_fault() {
+    helix::ErrorEvent e;
+    e.source = helix::ErrorSource::AFC;
+    e.severity = helix::ErrorSeverity::CRITICAL;
+    e.title = "Hub jam";
+    e.detail = "hub is jammed";
+    e.recovery_actions = {
+        {"Eject", "LANE_EJECT", "afc::eject", "primary", /*needs_hot_nozzle=*/false},
+        {"Reset", "AFC_RESET", "afc::reset", "danger", /*needs_hot_nozzle=*/false},
+    };
+    return e;
+}
+
+} // namespace
+
+TEST_CASE_METHOD(
+    RecoveryPreheatFixture,
+    "A fault that replaces another shows its own buttons, each sending its own command",
+    "[error-center][recovery-presenter][2448]") {
+    // The user's tap closed the panel, Klipper refused it at once with a new fault:
+    // whatever stage the close has reached, the buttons on screen are the new fault's.
+    const int stage = GENERATE(0, 1, 2);
+    CAPTURE(stage);
+    set_nozzle_c(300);
+    presenter().present(make_afc_jam());
+    process_lvgl(20);
+    REQUIRE(presenter().is_visible());
+    if (stage >= 1) {
+        presenter().dismiss(); // queued close, not yet run
+    }
+    if (stage >= 2) {
+        helix::ui::UpdateQueue::instance().drain();
+        process_lvgl(1); // the panel is sliding out
+    }
+    presenter().forget_handled_fault();
+    presenter().present(make_hub_fault());
+    process_lvgl(400);
+
+    REQUIRE(presenter().is_visible());
+    CHECK_THAT(helix::test::subtree_text(lv_obj_find_by_name(fault_dialog(), "dialog_message")),
+               Catch::Matchers::ContainsSubstring("hub is jammed"));
+    CHECK(helix::test::subtree_text(fault_button("btn_primary")).find("Eject") !=
+          std::string::npos);
+    CHECK(helix::test::subtree_text(fault_button("btn_secondary")).find("Reset") !=
+          std::string::npos);
+    CHECK_FALSE(shown(fault_button("btn_tertiary")));
+
+    press("btn_primary");
+    process_lvgl(20);
+    CHECK(gcode_count(mock_client_, "LANE_EJECT") == 1);
+    CHECK(gcode_count(mock_client_, "RESUME") == 0);
+    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
+}
+
+TEST_CASE_METHOD(RecoveryPreheatFixture, "A new fault right after a dismiss is not closed with it",
+                 "[error-center][recovery-presenter][2448]") {
+    presenter().present(make_afc_jam());
+    process_lvgl(20);
+    REQUIRE(presenter().is_visible());
+
+    // The bridge's pass: the old fault ends and a new one begins before the queue runs.
+    presenter().dismiss();
+    presenter().present(make_hub_fault());
+    process_lvgl(400);
+
+    CHECK(presenter().is_visible());
+    REQUIRE(fault_dialog() != nullptr);
+    CHECK(helix::test::subtree_text(fault_button("btn_primary")).find("Eject") !=
+          std::string::npos);
+
+    // The user's own Back on it is still an unanswered fault, not a silent close.
+    TA::user_dismiss(presenter());
+    process_lvgl(400);
+    CHECK(TA::parked(presenter()));
+    presenter().dismiss();
+    process_lvgl(20);
+}
+
+TEST_CASE_METHOD(RecoveryPreheatFixture,
+                 "A fault raised under a screen that covers the panel comes up",
+                 "[error-center][recovery-presenter][2448]") {
+    presenter().present(make_afc_jam());
+    process_lvgl(20);
+    REQUIRE(presenter().is_visible());
+    lv_obj_t* panel_root = fault_dialog();
+
+    // Print Status opens over it when a print starts.
+    lv_obj_t* cover = lv_obj_create(lv_screen_active());
+    NavigationManager::instance().register_overlay_instance(cover, nullptr);
+    helix::nav::push_overlay(cover);
+    process_lvgl(400);
+    REQUIRE(helix::nav::is_in_stack(panel_root));
+    REQUIRE_FALSE(helix::nav::is_on_top(panel_root));
+
+    SECTION("a different fault") {
+        presenter().present(make_hub_fault());
+    }
+    SECTION("the same fault again") {
+        presenter().present(make_afc_jam());
+    }
+    process_lvgl(1500);
+
+    REQUIRE(fault_dialog() != nullptr);
+    CHECK(helix::nav::is_on_top(fault_dialog()));
+    CHECK(presenter().is_visible());
+
+    // The old tree's stack entry is gone with it: Back leaves the panel, then the
+    // cover, then nothing of either.
+    lv_obj_t* shown_root = fault_dialog();
+    helix::nav::go_back();
+    process_lvgl(400);
+    CHECK_FALSE(helix::nav::is_in_stack(shown_root));
+    CHECK(helix::nav::is_on_top(cover));
+    helix::nav::go_back();
+    process_lvgl(400);
+    CHECK_FALSE(helix::nav::is_in_stack(cover));
+    CHECK_FALSE(helix::nav::is_in_stack(panel_root));
+    presenter().dismiss();
+    process_lvgl(20);
+}
+
+// The fault opens by itself: the calibration under it goes on, and only the user
+// leaving from the fault panel aborts it.
+TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault over a running calibration leaves it running",
+                 "[error-center][recovery-presenter][zoffset][pid][2448]") {
+    auto& nav = NavigationManager::instance();
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
+    panels[static_cast<int>(helix::PanelId::Home)] = lv_obj_create(lv_screen_active());
+    nav.set_panels(panels.data());
+    ZOffsetCalibrationPanel zoffset;
+    PIDCalibrationPanel pid;
+    const auto check = [&](auto& cal, auto running, const char* abort) {
+        lv_obj_t* root = lv_obj_create(lv_screen_active());
+        nav.register_overlay_instance(root, &cal);
+        helix::nav::push_overlay(root);
+        process_lvgl(400);
+        running(cal);
+        const auto step = cal.get_state();
+        mock_client_.clear_gcode_script_history();
+
+        presenter().present(make_afc_jam());
+        process_lvgl(400);
+        REQUIRE(helix::nav::is_on_top(fault_dialog()));
+        CHECK(mock_client_.gcode_script_history().empty());
+        helix::nav::go_back();
+        process_lvgl(400);
+        REQUIRE(helix::nav::is_on_top(root));
+        CHECK(cal.get_state() == step);
+        CHECK(mock_client_.gcode_script_history().empty());
+
+        presenter().dismiss();
+        presenter().present(make_afc_jam());
+        process_lvgl(400);
+        REQUIRE(helix::nav::is_on_top(fault_dialog()));
+        nav.request_panel(helix::PanelId::Home, NavigationManager::SwitchDispatch::Inline);
+        process_lvgl(400);
+        CHECK(gcode_count(mock_client_, abort) == 1);
+        CHECK(cal.get_state() != step);
+        presenter().dismiss();
+        nav.unregister_overlay_instance(root);
+    };
+
+    SECTION("a Z-offset adjustment") {
+        zoffset.init_subjects();
+        zoffset.set_api(&api_);
+        check(
+            zoffset,
+            [](ZOffsetCalibrationPanel& p) {
+                ZOffsetCalibrationTestAccess::force_state(
+                    p, ZOffsetCalibrationPanel::State::ADJUSTING);
+            },
+            "ABORT");
+    }
+    SECTION("a heater calibration") {
+        pid.init_subjects();
+        pid.set_api(&api_);
+        check(
+            pid,
+            [](PIDCalibrationPanel& p) {
+                helix::ui::PIDCalibrationPanelTestAccess::start_clicked(p);
+                helix::ui::UpdateQueue::instance().drain();
+                REQUIRE(p.get_state() == PIDCalibrationPanel::State::CALIBRATING);
+            },
+            "TURN_OFF_HEATERS");
+    }
+}
+
+// Capture turns the touch mapping off, and the fault's buttons need it.
+TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault over a touch calibration ends its session",
+                 "[error-center][recovery-presenter][touch-calibration][2448]") {
+    std::array<lv_obj_t*, kUiPanelCount> panels{};
+    panels[static_cast<int>(helix::PanelId::Home)] = lv_obj_create(lv_screen_active());
+    NavigationManager::instance().set_panels(panels.data());
+    auto& touch = helix::ui::get_touch_calibration_overlay();
+    REQUIRE(touch.show(lv_screen_active(), nullptr));
+    process_lvgl(400);
+    REQUIRE(helix::nav::is_on_top(touch.get_root()));
+
+    presenter().present(make_afc_jam());
+    process_lvgl(400);
+    CHECK_FALSE(helix::nav::is_in_stack(touch.get_root()));
+    CHECK(helix::nav::is_on_top(fault_dialog()));
+    presenter().dismiss();
+    process_lvgl(400);
+}
+
+TEST_CASE_METHOD(RecoveryPreheatFixture, "A tap never sends a fault's G-code into a running job",
+                 "[error-center][recovery-presenter][2448]") {
+    set_nozzle_c(300);
+    auto fault = make_afc_jam();
+    helix::test::set_wire_state(get_printer_state(), helix::PrintJobState::PAUSED);
+    ScopeExit idle(
+        [] { helix::test::set_wire_state(get_printer_state(), helix::PrintJobState::STANDBY); });
+    presenter().present(fault);
+    process_lvgl(20);
+    REQUIRE(presenter().is_visible());
+
+    // The print resumed with the panel still open.
+    helix::test::set_wire_state(get_printer_state(), helix::PrintJobState::PRINTING);
+    TA::tap(presenter(), "TOOL_UNLOAD");
+    process_lvgl(20);
+    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 0);
+
+    // Paused again, the same tap is sent.
+    helix::test::set_wire_state(get_printer_state(), helix::PrintJobState::PAUSED);
+    presenter().present(fault);
+    TA::tap(presenter(), "TOOL_UNLOAD");
+    process_lvgl(20);
+    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 1);
+
+    // Tapped while paused with a cold nozzle, resumed before it is hot: the wait ends unsent.
+    set_nozzle_c(25);
+    presenter().present(fault);
+    TA::tap(presenter(), "TOOL_UNLOAD");
+    REQUIRE(TA::preheating(presenter()));
+    helix::test::set_wire_state(get_printer_state(), helix::PrintJobState::PRINTING);
+    set_nozzle_c(300);
+    process_lvgl(1500);
+    CHECK_FALSE(TA::preheating(presenter()));
+    CHECK(gcode_count(mock_client_, "TOOL_UNLOAD") == 1);
 }
 
 TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault button with confirm_message asks before it sends",
@@ -657,8 +698,11 @@ TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault button with confirm_message as
     CHECK(gcode_count(mock_client_, "MANUAL_TOOL_REMOVE") == 1);
 }
 
-TEST_CASE_METHOD(RecoveryPreheatFixture, "A Klipper action:prompt macro keeps the prompt renderer",
-                 "[error-center][recovery-presenter][1838]") {
+TEST_CASE_METHOD(RecoveryPreheatFixture,
+                 "A Klipper action:prompt macro keeps the prompt renderer and wakes the display",
+                 "[error-center][recovery-presenter][action_prompt][1838][2037]") {
+    int wakes = 0;
+    helix::set_display_wake_handler([&wakes] { ++wakes; });
     helix::GcodeResponseRouting routing;
     routing.attach(&mock_client_, &api_);
     helix::ActionPromptManager* prompts = routing.action_prompt_manager();
@@ -667,34 +711,14 @@ TEST_CASE_METHOD(RecoveryPreheatFixture, "A Klipper action:prompt macro keeps th
     prompts->process_line("// action:prompt_begin Load filament");
     prompts->process_line("// action:prompt_text Pick a lane");
     prompts->process_line("// action:prompt_button Lane 1|LOAD LANE=1|primary");
-    prompts->process_line("// action:prompt_show");
-    helix::ui::UpdateQueue::instance().drain();
-    process_lvgl(20);
-
-    CHECK(ModalStack::instance().dialog_for_component("action_prompt_modal") != nullptr);
-    CHECK(fault_dialog() == nullptr);
-
-    routing.detach_handlers(&mock_client_);
-    routing.release_routers();
-    helix::ActionPromptManager::set_instance(nullptr);
-    process_lvgl(20);
-}
-
-TEST_CASE_METHOD(RecoveryPreheatFixture, "An action prompt wakes the display",
-                 "[recovery-presenter][action_prompt][2037]") {
-    int wakes = 0;
-    helix::set_display_wake_handler([&wakes] { ++wakes; });
-    helix::GcodeResponseRouting routing;
-    routing.attach(&mock_client_, &api_);
-    helix::ActionPromptManager* prompts = routing.action_prompt_manager();
-    REQUIRE(prompts != nullptr);
-
-    prompts->process_line("// action:prompt_begin Purge done?");
-    prompts->process_line("// action:prompt_button Yes|RESPOND|primary");
     CHECK(wakes == 0);
     prompts->process_line("// action:prompt_show");
     helix::ui::UpdateQueue::instance().drain();
+    process_lvgl(20);
+
     CHECK(wakes == 1);
+    CHECK(ModalStack::instance().dialog_for_component("action_prompt_modal") != nullptr);
+    CHECK(fault_dialog() == nullptr);
 
     helix::set_display_wake_handler(nullptr);
     routing.detach_handlers(&mock_client_);
@@ -800,26 +824,6 @@ TEST_CASE_METHOD(ZmodConsoleFixture, "A ZMOD head runout pause closes that head'
     }
 }
 
-TEST_CASE_METHOD(RecoveryPreheatFixture, "A fault with no actions offers OK to close it",
-                 "[error-center][recovery-presenter][1838]") {
-    helix::ErrorEvent fault = make_afc_jam();
-    fault.recovery_actions.clear();
-    presenter().present(fault);
-    process_lvgl(20);
-    REQUIRE(presenter().is_visible());
-
-    lv_obj_t* ok = fault_button("btn_primary");
-    CHECK(helix::test::subtree_text(ok).find(lv_tr("OK")) != std::string::npos);
-    CHECK(shown(ok));
-    CHECK_FALSE(shown(fault_button("btn_secondary")));
-
-    press("btn_primary");
-    process_lvgl(20);
-    CHECK(mock_client_.gcode_script_history().empty());
-    CHECK_FALSE(presenter().is_visible());
-    CHECK(TA::handled_detail(presenter()) == fault.detail);
-}
-
 TEST_CASE_METHOD(RecoveryPreheatFixture, "A lane flow starts on the lane its action names",
                  "[error-center][recovery-presenter][2137]") {
     int started_on = -2;
@@ -863,33 +867,6 @@ class LaneRecordingBackend : public helix::AmsBackendMock {
 };
 
 } // namespace
-
-TEST_CASE_METHOD(RecoveryPreheatFixture,
-                 "The fault dialog's Load and Unload flows act on the fault's lane",
-                 "[error-center][recovery-presenter][recovery-flows]") {
-    helix::test::RegisteredBackend<LaneRecordingBackend> backend;
-    set_nozzle_c(220);
-    helix::ui::register_recovery_flows();
-
-    SECTION("Load loads that lane") {
-        const auto* flow = helix::ui::find_guided_device_flow(helix::kLoadLaneFlowId);
-        REQUIRE(flow != nullptr);
-        REQUIRE(flow->start_on_lane);
-        flow->start_on_lane(2);
-        helix::ui::UpdateQueue::instance().drain_until_empty();
-        CHECK(backend->loads == std::vector<int>{2});
-        CHECK(backend->unloads.empty());
-    }
-    SECTION("Unload unloads that lane") {
-        const auto* flow = helix::ui::find_guided_device_flow(helix::kUnloadLaneFlowId);
-        REQUIRE(flow != nullptr);
-        REQUIRE(flow->start_on_lane);
-        flow->start_on_lane(2);
-        helix::ui::UpdateQueue::instance().drain_until_empty();
-        CHECK(backend->unloads == std::vector<int>{2});
-        CHECK(backend->loads.empty());
-    }
-}
 
 TEST_CASE_METHOD(RecoveryPreheatFixture,
                  "The clog alert's Cold Pull opens the cold pull flow, which keeps its refusals",

@@ -127,7 +127,7 @@ class InputShaperPanel : public OverlayBase {
      * @brief Get human-readable overlay name
      * @return "Input Shaper"
      */
-    /// Freed on close; the next open rebuilds it.
+    /// Freed on close, or kept for a fast reopen (OverlayRetention).
     bool destroy_on_close() const override {
         return true;
     }
@@ -198,7 +198,6 @@ class InputShaperPanel : public OverlayBase {
     void handle_calibrate_y_clicked();
     void handle_calibrate_all_clicked();
     void handle_cancel_clicked();
-    void handle_apply_clicked();
     void handle_close_clicked();
     void handle_retry_clicked();
     void handle_save_clicked();
@@ -238,7 +237,6 @@ class InputShaperPanel : public OverlayBase {
     /// Stop the live chart's stream and hide its host.
     void stop_preview();
     void cancel_calibration();
-    void apply_recommendation();
     void save_configuration();
     /// Applies the shaper save; a result that needs a restart asks first.
     void apply_shaper_change(helix::settings_apply::SettingChange change,
@@ -256,15 +254,6 @@ class InputShaperPanel : public OverlayBase {
     void on_preflight_error(const std::string& message);
     void continue_calibrate_all_y();
 
-    /**
-     * @brief Second half of the X-then-Y apply chain
-     *
-     * Takes the resolved Y values by value: they are worked out synchronously in
-     * apply_recommendation(), before the panel can be reset out from under the
-     * X-apply callback (Save closes the panel and clears the results).
-     */
-    void apply_y_after_x(const std::string& shaper_type, float freq);
-
     // Live-before snapshot: the config active when the current run began, so
     // the results cards can show what changed. Queried fresh at run start - the
     // config may have changed since the panel opened, and what SAVE_CONFIG
@@ -277,6 +266,10 @@ class InputShaperPanel : public OverlayBase {
     // Result callbacks (from IMoonrakerAPI)
     void on_calibration_result(const InputShaperResult& result);
     void on_calibration_error(const std::string& message);
+    /// Records a saved shaper for the Calibration screen, merged with the other axis.
+    void record_saved_shaper(const std::vector<helix::system::ConfigEdit>& edits);
+    /// Error for a run that never started (on_calibration_error ignores errors outside MEASURING).
+    void fail_before_start(const std::string& message);
 
     // UI update helpers
     void populate_current_config(const InputShaperConfig& config);
@@ -318,13 +311,9 @@ class InputShaperPanel : public OverlayBase {
      */
     void refresh_axis_display(char axis);
 
-    /// Shaper the user has chosen for an axis, falling back to the firmware recommendation.
-    /// Returns false when there is nothing valid to apply.
-    bool resolve_shaper_for_apply(char axis, std::string& out_type, float& out_freq) const;
-
-    /// Same resolution as resolve_shaper_for_apply(), keeping the metrics the
-    /// config write does not need but the caller may. Invalid when the axis has
-    /// no result and no selection.
+    /// The shaper the user chose for an axis, falling back to the firmware recommendation,
+    /// with the metrics the config write does not need. Invalid when the axis has no
+    /// result and no selection.
     [[nodiscard]] helix::calibration::SelectedShaper selected_shaper_for(char axis) const;
 
     // Widget/client references (overlay_root_ inherited from OverlayBase)
@@ -487,7 +476,6 @@ class InputShaperPanel : public OverlayBase {
     char current_axis_ = 'X';
     /// MEASURING and not yet past the sweep: the live chart has data to stream.
     bool sweeping_ = false;
-    char last_calibrated_axis_ = 'X'; ///< Axis most recently calibrated (for apply)
     std::string recommended_type_;
     float recommended_freq_ = 0.0f;
 
@@ -608,6 +596,14 @@ class InputShaperPanel : public OverlayBase {
 // Global instance accessor
 // Defined out of line: the ESP32 build, which excludes this panel, supplies its own.
 InputShaperPanel& get_global_input_shaper_panel();
+
+/// Gives a panel that is not on screen the app's API (and so its calibrator).
+void wire_input_shaper_panel(InputShaperPanel& panel, helix::IMoonrakerClient* client,
+                             helix::IMoonrakerAPI* api);
+
+/// Opens the panel wired to @p client and @p api: the one way in for every entry point.
+void open_input_shaper_panel(lv_obj_t* parent_screen, helix::IMoonrakerClient* client,
+                             helix::IMoonrakerAPI* api);
 
 /**
  * @brief Register XML event callbacks for input shaper panel
