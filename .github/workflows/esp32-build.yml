@@ -76,6 +76,8 @@ env:
 
 jobs:
   build:
+    # Forks ship to their printers only, never ESP32 boards.
+    if: ${{ github.repository == 'prestonbrown/helixscreen' }}
     runs-on: ubuntu-latest
     # actions: read lets the size gate find main's last green run and its size artifact.
     permissions:
