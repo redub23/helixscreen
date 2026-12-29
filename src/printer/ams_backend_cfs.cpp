@@ -332,10 +332,10 @@ std::optional<helix::ErrorEvent> AmsBackendCfs::current_error() const {
         detail += lv_tr("Fix the cause, then run the command again. A Klipper restart also clears "
                         "the error.");
     }
-    return helix::make_ams_fault_event(
-        helix::ErrorSource::CFS,
-        firmware_error_shown_ ? lv_tr("CFS error") : lv_tr("Filament operation failed"),
-        std::move(detail), std::move(actions));
+    return helix::make_ams_fault_event(helix::ErrorSource::CFS,
+                                       firmware_error_shown_ ? lv_tr("CFS error")
+                                                             : lv_tr("Filament operation failed"),
+                                       std::move(detail), std::move(actions));
 }
 
 std::string AmsBackendCfs::describe_fork_errors(const nlohmann::json& errors) {

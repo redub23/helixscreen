@@ -87,15 +87,9 @@ jobs:
         mkdir -p /tmp/.ccache-k2
         printf 'max_size = 2G\ncompression = true\n' > /tmp/.ccache-k2/ccache.conf
 
+    # Reads the layer cache upstream's warm jobs publish; a release never writes one.
     - name: Build K2 toolchain image
-      run: |
-        docker buildx build \
-          --cache-from type=gha,scope=toolchain-k2 \
-          --cache-to type=gha,mode=max,scope=toolchain-k2 \
-          --load \
-          -t helixscreen/toolchain-k2 \
-          -f docker/Dockerfile.k2 \
-          docker/
+      run: scripts/ci/toolchain_image.sh k2
 
     - name: Cross-compile for K2
       env:
